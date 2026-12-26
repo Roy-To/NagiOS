@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use super::super::ApplicationChildState;
-use super::choice::Choice;
+use super::choice::{Choice, ExitWait};
 
 /// Answers Home's question, if there is one. `true` once a choice is held.
 pub(crate) fn answer_question<App: Copy>(
@@ -53,20 +53,24 @@ pub(crate) fn wait_for_exit<App: Copy>(
     mut child: impl FnMut() -> ApplicationChildState,
     mut idle: impl FnMut() -> bool,
 ) -> bool {
-    while let Some(limit) = choice.exit_limit() {
-        // Taken before the look, so that one look always follows the limit.
-        let last_look = Instant::now() >= limit;
+    while choice.is_held() {
+        // Take the time before looking at the child, so there is always one
+        // look after the deadline. The worker may advance the phase meanwhile.
+        let looked_at = Instant::now();
         if !live() {
             break;
         }
-        match child() {
-            ApplicationChildState::Live => {}
-            // Home can be faster than the thread that answered it.
-            ApplicationChildState::Exited if choice.is_unsettled() => {}
-            ApplicationChildState::Exited => return true,
+        let exited = match child() {
+            ApplicationChildState::Live => false,
+            ApplicationChildState::Exited => true,
             ApplicationChildState::Unknown => break,
+        };
+        match choice.observe_exit(looked_at, exited) {
+            ExitWait::Exited => return true,
+            ExitWait::Ended => return false,
+            ExitWait::Waiting => {}
         }
-        if last_look || !idle() {
+        if !idle() {
             break;
         }
     }

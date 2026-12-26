@@ -429,8 +429,9 @@ fn a_home_that_is_faster_than_the_worker_keeps_its_choice() {
         let start = Instant::now();
         choice.answer(number, Some(Shell::Notes), start);
         assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Approved);
-        // The answer is written here, and Home reads it.
         assert_eq!(choice.exit_limit(), Some(start + 2 * SECOND));
+        assert!(choice.begin_delivery(start, ANSWER_LIMIT));
+        // The answer is written here, and Home reads it.
         if child_ends_too {
             assert!(choice.is_unsettled(), "the launch thread must still wait");
         }
@@ -505,8 +506,10 @@ fn a_cancelled_choice_opens_nothing() {
         |choice, number| choice.answer(number, None, Instant::now()),
         |choice, number| choice.answer(number, Some(Shell::Notes), Instant::now()),
         |choice, number| {
-            choice.answer(number, Some(Shell::Notes), Instant::now());
-            choice.answer_written(Instant::now());
+            let now = Instant::now();
+            choice.answer(number, Some(Shell::Notes), now);
+            assert!(choice.begin_delivery(now, ANSWER_LIMIT));
+            choice.answer_written(now);
         },
     ];
     for (index, step) in steps.into_iter().enumerate() {
@@ -605,7 +608,9 @@ fn held(written: bool) -> Choice<Shell> {
     choice.ask("org.nagi.notes".into()).unwrap();
     assert!(answer_question(&choice, |_| Some(Shell::Notes)));
     if written {
-        choice.answer_written(Instant::now());
+        let now = Instant::now();
+        assert!(choice.begin_delivery(now, ANSWER_LIMIT));
+        choice.answer_written(now);
     }
     choice
 }
@@ -707,7 +712,9 @@ fn a_question_is_answered_before_a_frame_is_drawn() {
         let draw = || choice.ask("org.nagi.notes".into()).is_some() && drawn;
         assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
         assert!(choice.is_held());
-        choice.answer_written(Instant::now());
+        let now = Instant::now();
+        assert!(choice.begin_delivery(now, ANSWER_LIMIT));
+        choice.answer_written(now);
         assert!(wait_for_exit(&choice, || true, || EXITED, idle));
         assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
     }
@@ -758,6 +765,7 @@ fn an_app_asked_for_during_a_slow_frame_can_be_asked_for_again() {
 fn the_choice_survives_until_home_exited() {
     for exits_first in [true, false] {
         let choice = Arc::new(held(false));
+        assert!(choice.begin_delivery(Instant::now(), ANSWER_LIMIT));
         let exited = Arc::new(AtomicBool::new(exits_first));
         let (worker_choice, child) = (Arc::clone(&choice), Arc::clone(&exited));
         let worker = thread::spawn(move || {
@@ -776,6 +784,81 @@ fn the_choice_survives_until_home_exited() {
         worker.join().unwrap();
         assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
     }
+}
+
+#[test]
+fn delivery_that_crosses_the_approval_deadline_keeps_the_choice() {
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let approved = Instant::now() - 2 * SECOND;
+    choice.answer(number, Some(Shell::Notes), approved);
+    assert!(choice.begin_delivery(approved + 2 * SECOND - MARGIN, ANSWER_LIMIT));
+    let looks = Cell::new(0);
+    let child = || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 1 {
+            choice.answer_written(Instant::now());
+            LIVE
+        } else {
+            EXITED
+        }
+    };
+    assert!(wait_for_exit(&choice, || true, child, || true));
+    assert_eq!(choice.take(Some(0)), Some(Shell::Notes));
+    assert_eq!(choice.take(Some(0)), None);
+}
+
+#[test]
+fn a_cancelled_approval_cannot_begin_delivery() {
+    let now = Instant::now();
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    choice.answer(number, Some(Shell::Notes), now);
+    choice.cancel();
+    assert!(!choice.begin_delivery(now, ANSWER_LIMIT));
+    assert_eq!(choice.take(Some(0)), None);
+}
+
+#[test]
+fn a_stalled_delivery_is_dropped_at_its_last_deadline() {
+    let now = Instant::now();
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let started = now - 2 * SECOND;
+    choice.answer(number, Some(Shell::Notes), started);
+    assert!(choice.begin_delivery(started, ANSWER_LIMIT));
+    assert!(choice.exit_limit().unwrap() < now);
+    assert!(!wait_for_exit(&choice, || true, || EXITED, || true));
+    choice.answer_written(now);
+    assert_eq!(choice.take(Some(0)), None);
+}
+
+#[test]
+fn delivery_is_dropped_on_safety_stop_or_write_failure() {
+    for failed_write in [false, true] {
+        let now = Instant::now();
+        let choice = Choice::new();
+        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        choice.answer(number, Some(Shell::Notes), now);
+        assert!(choice.begin_delivery(now, ANSWER_LIMIT));
+        assert!(!choice.begin_delivery(now, ANSWER_LIMIT));
+        if failed_write {
+            choice.answering_ended();
+        } else {
+            assert!(!wait_for_exit(&choice, || false, || LIVE, || true));
+        }
+        choice.answer_written(now);
+        assert_eq!(choice.take(Some(0)), None);
+    }
+}
+
+fn delivered_at(written: Instant) -> Choice<Shell> {
+    let choice = Choice::new();
+    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    choice.answer(number, Some(Shell::Notes), written);
+    assert!(choice.begin_delivery(written, ANSWER_LIMIT));
+    choice.answer_written(written);
+    choice
 }
 
 /// U-2: a Home that does not exit is stopped after two seconds.
@@ -799,9 +882,8 @@ fn the_wait_for_home_is_limited() {
 #[test]
 fn an_exit_just_before_the_limit_counts() {
     for exits in [true, false] {
-        let choice = held(false);
         // 50 ms are left.
-        choice.answer_written(Instant::now() - (2 * SECOND - Duration::from_millis(50)));
+        let choice = delivered_at(Instant::now() - (2 * SECOND - Duration::from_millis(50)));
         let exited = Cell::new(false);
         let looks = Cell::new(0);
         let child = || {
@@ -820,13 +902,11 @@ fn an_exit_just_before_the_limit_counts() {
     }
 
     // The launch thread was held up before its first look.
-    let choice = held(false);
-    choice.answer_written(Instant::now() - 3 * SECOND);
+    let choice = delivered_at(Instant::now() - 3 * SECOND);
     assert!(wait_for_exit(&choice, || true, || EXITED, idle));
 
     // A lost Session still wins over an exit.
-    let choice = held(false);
-    choice.answer_written(Instant::now() - 3 * SECOND);
+    let choice = delivered_at(Instant::now() - 3 * SECOND);
     assert!(!wait_for_exit(&choice, || false, || EXITED, idle));
     assert_eq!(choice.take(Some(0)), None);
 }
@@ -838,6 +918,9 @@ fn the_wait_ends_at_once_when_anything_is_lost() {
     for written in [true, false] {
         for lost in ["session", "child", "input"] {
             let choice = held(written);
+            if !written {
+                assert!(choice.begin_delivery(Instant::now(), ANSWER_LIMIT));
+            }
             let started = Instant::now();
             let turns = Cell::new(0);
             let works = |part| turns.get() < 3 || part != lost;

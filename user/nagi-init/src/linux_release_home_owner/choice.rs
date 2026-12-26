@@ -11,8 +11,10 @@
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long the launch thread waits to learn whether the answer was written.
-const WRITTEN_LIMIT: Duration = Duration::from_secs(2);
+/// How long an approval can wait for the worker to begin writing.
+const BEGIN_LIMIT: Duration = Duration::from_secs(2);
+/// Time for the worker to record the result after its socket deadline.
+const DELIVERY_GRACE: Duration = Duration::from_millis(100);
 /// How long Home may take to exit after the answer was written.
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 
@@ -33,6 +35,11 @@ enum State<App> {
         app: App,
         at: Instant,
     },
+    /// The worker claimed the approval and is writing without the lock.
+    Delivering {
+        app: App,
+        deadline: Instant,
+    },
     /// Home was told.
     Accepted {
         app: App,
@@ -50,6 +57,12 @@ pub(crate) enum Verdict {
     Approved,
     /// Write nothing and end.
     Dropped,
+}
+
+pub(crate) enum ExitWait {
+    Waiting,
+    Exited,
+    Ended,
 }
 
 pub(crate) struct Choice<App> {
@@ -119,11 +132,34 @@ impl<App: Copy> Choice<App> {
         }
     }
 
-    /// `open_accepted` was written completely at `written`.
+    /// Claim the approval just before writing. Cancellation that won first
+    /// leaves nothing to send.
+    pub(crate) fn begin_delivery(&self, now: Instant, answer_limit: Duration) -> bool {
+        let mut state = self.lock();
+        let State::Approved { app, at } = state.1 else {
+            return false;
+        };
+        if now >= at + BEGIN_LIMIT {
+            state.1 = State::Dropped;
+            return false;
+        }
+        state.1 = State::Delivering {
+            app,
+            deadline: now + answer_limit + DELIVERY_GRACE,
+        };
+        true
+    }
+
+    /// `open_accepted` was written completely at `written`. A safety stop
+    /// or the last deadline can still make the choice unusable.
     pub(crate) fn answer_written(&self, written: Instant) {
         let mut state = self.lock();
-        if let State::Approved { app, .. } = state.1 {
-            state.1 = State::Accepted { app, written };
+        if let State::Delivering { app, deadline } = state.1 {
+            state.1 = if written < deadline {
+                State::Accepted { app, written }
+            } else {
+                State::Dropped
+            };
         }
     }
 
@@ -161,28 +197,45 @@ impl<App: Copy> Choice<App> {
         self.changed.notify_all();
     }
 
-    /// Until when the launch thread leaves Home alone to exit by itself. `None`
-    /// without a held choice.
-    pub(crate) fn exit_limit(&self) -> Option<Instant> {
-        match self.lock().1 {
-            State::Approved { at, .. } => Some(at + WRITTEN_LIMIT),
-            State::Accepted { written, .. } => Some(written + EXIT_LIMIT),
+    fn deadline(state: &State<App>) -> Option<Instant> {
+        match state {
+            State::Approved { at, .. } => Some(*at + BEGIN_LIMIT),
+            State::Delivering { deadline, .. } => Some(*deadline),
+            State::Accepted { written, .. } => Some(*written + EXIT_LIMIT),
             _ => None,
         }
     }
 
-    /// Whether the launch thread holds a choice, so Home gets no more keys.
-    pub(crate) fn is_held(&self) -> bool {
-        matches!(
-            self.lock().1,
-            State::Approved { .. } | State::Accepted { .. }
-        )
+    /// Use the deadline of the current phase. In particular, a timeout from
+    /// before delivery started cannot drop a delivery already in progress.
+    pub(crate) fn observe_exit(&self, looked_at: Instant, exited: bool) -> ExitWait {
+        let mut state = self.lock();
+        if exited && matches!(state.1, State::Accepted { .. }) {
+            return ExitWait::Exited;
+        }
+        if Self::deadline(&state.1).is_some_and(|limit| looked_at < limit) {
+            return ExitWait::Waiting;
+        }
+        state.1 = State::Dropped;
+        ExitWait::Ended
     }
 
-    /// Whether it is still open if Home will be told. A child that has already
-    /// exited is kept until this is settled.
+    /// Whether the launch thread holds a choice, so Home gets no more keys.
+    pub(crate) fn is_held(&self) -> bool {
+        Self::deadline(&self.lock().1).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exit_limit(&self) -> Option<Instant> {
+        Self::deadline(&self.lock().1)
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_unsettled(&self) -> bool {
-        matches!(self.lock().1, State::Approved { .. })
+        matches!(
+            self.lock().1,
+            State::Approved { .. } | State::Delivering { .. }
+        )
     }
 
     /// No choice was held, Home did not exit in time, or something it needs ended.

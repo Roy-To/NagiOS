@@ -130,8 +130,12 @@ fn serve<App: Copy, Session: LiveSession>(
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
                 let accepted = owner.ask_to_open(&io, id)?;
-                io.deadline = Instant::now() + ANSWER_LIMIT;
+                let reply_started = Instant::now();
+                io.deadline = reply_started + ANSWER_LIMIT;
                 if accepted {
+                    if !owner.choice.begin_delivery(reply_started, ANSWER_LIMIT) {
+                        return Err(unavailable());
+                    }
                     end.reply(&mut io, &HomeResult::OpenAccepted)?;
                     owner.choice.answer_written(Instant::now());
                     return Ok(());
