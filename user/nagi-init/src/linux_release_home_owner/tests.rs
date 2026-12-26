@@ -398,6 +398,71 @@ fn a_lost_session_or_child_gets_no_answer() {
     }
 }
 
+/// Linux Host: the exact child exits while the launch thread is deciding.
+#[test]
+fn a_real_child_exit_ends_a_pending_open_without_a_reply() {
+    use nagi_init_spawn_contract::test_pidfd_for_existing_process;
+    use std::process::{Command, Stdio};
+
+    let (mut home, socket) = UnixStream::pair().unwrap();
+    home.set_read_timeout(Some(5 * SECOND)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let owner = HomeOwner {
+        apps: Some(apps()),
+        app_id: AppId::from_identifier(HOME.as_bytes()),
+        grant: Box::new(|_| GrantCheck::ConsentRequired),
+        choice: Arc::new(Choice::<Shell>::new()),
+        session: FakeSession(Arc::new(AtomicBool::new(true))),
+    };
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_fd = test_pidfd_for_existing_process(child.id());
+    let stdin = child.stdin.take().unwrap();
+    thread::scope(|scope| {
+        let owner = &owner;
+        let worker = scope.spawn(move || {
+            let child_fd = child_fd.unwrap();
+            let result = serve(
+                owner,
+                &socket,
+                child_fd.as_raw_fd().unwrap(),
+                &AtomicBool::new(false),
+            );
+            owner.choice.answering_ended();
+            result
+        });
+        let mut end = HomeEnd::new();
+        let request = end.send(&mut home, &open("org.nagi.notes"));
+        let until = Instant::now() + MARGIN;
+        let question = loop {
+            if let Some(question) = owner.choice.question() {
+                break Some(question);
+            }
+            if Instant::now() >= until {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "the fixture exited on EOF");
+        request.unwrap();
+        let (number, _) = question.expect("open was pending before the child exited");
+        assert!(end.receive(&mut home).is_err());
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        owner
+            .choice
+            .answer(number, Some(Shell::Notes), Instant::now());
+        assert_eq!(owner.choice.take(Some(0)), None);
+    });
+}
+
 // Opening an app.
 
 /// U-1: Home may close its screen and exit as soon as it read the answer.
