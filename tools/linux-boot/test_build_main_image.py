@@ -216,9 +216,16 @@ class KnownFailureTests(unittest.TestCase):
 class TrendTests(unittest.TestCase):
     def run_trends(self, boot_times, rss):
         subject = longrun.LongRun(Path("bundle"), Path("out"), "en", len(boot_times))
-        subject.timings = [{"cycle": number + 1, "to unlock screen": boot,
-                            "qemu rss mib at desktop": memory}
-                           for number, (boot, memory) in enumerate(zip(boot_times, rss))]
+        subject.timings = [{
+            "cycle": number + 1,
+            "to display taken": boot,
+            "unlock to desktop": boot,
+            "qemu rss mib at desktop": memory,
+            "open notes": 0.1,
+            "open calendar": 0.1,
+            "open files": 0.1,
+            "qemu rss mib after apps": memory,
+        } for number, (boot, memory) in enumerate(zip(boot_times, rss))]
         return subject.trends(), subject.checks
 
     def test_steady_timings_pass(self):
@@ -232,9 +239,9 @@ class TrendTests(unittest.TestCase):
 
     def test_a_slowdown_and_growing_memory_fail(self):
         report, checks = self.run_trends([6.0] * 6 + [12.0] * 6, [900.0] * 6 + [1200.0] * 6)
-        self.assertFalse(checks["to unlock screen does not grow with use"])
+        self.assertFalse(checks["to display taken does not grow with use"])
         self.assertFalse(checks["qemu rss mib at desktop does not grow with use"])
-        self.assertEqual(report["to unlock screen"]["last five"], 12.0)
+        self.assertEqual(report["to display taken"]["last five"], 12.0)
 
 
 class CalendarTitleTests(unittest.TestCase):
