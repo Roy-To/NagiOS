@@ -4,6 +4,9 @@ use crate::address_bar::{normalize_address, AddressError};
 
 pub const MAX_BOOKMARKS: usize = 500;
 pub const MAX_BOOKMARK_TITLE_BYTES: usize = 512;
+/// Stored size of all bookmarks. They share one 16 KiB snapshot with the tabs
+/// and the history, and a snapshot that does not fit is not saved at all.
+pub const MAX_BOOKMARK_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct BookmarkId(pub u64);
@@ -15,6 +18,14 @@ pub struct Bookmark {
     pub title: String,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+impl Bookmark {
+    /// Bytes this bookmark takes in the stored record: the ID, the lengths and
+    /// text of the address and the title, and two times.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        8 + 2 + self.url.len() + 2 + self.title.len() + 8 + 8
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,28 +61,44 @@ impl BookmarkStore {
         now: u64,
     ) -> Result<BookmarkId, BookmarkError> {
         let url = normalize_address(input_url).map_err(BookmarkError::InvalidAddress)?;
+        let title = super::history::bounded_text(title, MAX_BOOKMARK_TITLE_BYTES);
+        let used = self.stored_bytes();
         if let Some(existing) = self.entries.iter_mut().find(|item| item.url == url) {
-            existing.title = super::history::bounded_text(title, MAX_BOOKMARK_TITLE_BYTES);
+            let grown = (used + title.len()).saturating_sub(existing.title.len());
+            if grown > used.max(MAX_BOOKMARK_BYTES) {
+                return Err(BookmarkError::CapacityReached);
+            }
+            existing.title = title;
             // Ticks start over with each boot; the time never moves back.
             existing.updated_at = existing.updated_at.max(now);
             return Ok(existing.id);
         }
-        if self.entries.len() >= MAX_BOOKMARKS {
+        let bookmark = Bookmark {
+            id: BookmarkId(self.next_id),
+            url,
+            title,
+            created_at: now,
+            updated_at: now,
+        };
+        if !self.has_room_for(&bookmark) {
             return Err(BookmarkError::CapacityReached);
         }
-        let id = BookmarkId(self.next_id);
         self.next_id = self
             .next_id
             .checked_add(1)
             .ok_or(BookmarkError::IdsExhausted)?;
-        self.entries.push(Bookmark {
-            id,
-            url,
-            title: super::history::bounded_text(title, MAX_BOOKMARK_TITLE_BYTES),
-            created_at: now,
-            updated_at: now,
-        });
+        let id = bookmark.id;
+        self.entries.push(bookmark);
         Ok(id)
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.entries.iter().map(Bookmark::stored_bytes).sum()
+    }
+
+    fn has_room_for(&self, bookmark: &Bookmark) -> bool {
+        self.entries.len() < MAX_BOOKMARKS
+            && self.stored_bytes() + bookmark.stored_bytes() <= MAX_BOOKMARK_BYTES
     }
 
     pub fn remove(&mut self, id: BookmarkId) -> Result<Bookmark, BookmarkError> {
@@ -87,12 +114,33 @@ impl BookmarkStore {
         self.entries.iter().find(|item| item.id == id)
     }
 
+    /// The bookmark of a page, whichever way its address is written.
+    pub fn find(&self, input_url: &str) -> Result<Option<BookmarkId>, BookmarkError> {
+        let url = normalize_address(input_url).map_err(BookmarkError::InvalidAddress)?;
+        let saved = self.entries.iter().find(|item| item.url == url);
+        Ok(saved.map(|bookmark| bookmark.id))
+    }
+
+    /// Whether a page that is not saved yet can be added.
+    pub fn can_add(&self, input_url: &str, title: &str) -> bool {
+        normalize_address(input_url).is_ok_and(|url| {
+            self.has_room_for(&Bookmark {
+                id: BookmarkId(self.next_id),
+                url,
+                title: super::history::bounded_text(title, MAX_BOOKMARK_TITLE_BYTES),
+                created_at: 0,
+                updated_at: 0,
+            })
+        })
+    }
+
     pub fn open_url(&self, id: BookmarkId) -> Result<&str, BookmarkError> {
         self.get(id)
             .map(|bookmark| bookmark.url.as_str())
             .ok_or(BookmarkError::NotFound)
     }
 
+    /// Bookmarks that were saved before are all kept, whatever their size.
     pub(crate) fn from_entries(entries: Vec<Bookmark>) -> Result<Self, BookmarkError> {
         if entries.len() > MAX_BOOKMARKS {
             return Err(BookmarkError::CapacityReached);
@@ -169,15 +217,18 @@ mod tests {
     #[test]
     fn full_store_updates_existing_url_but_rejects_a_new_one() {
         let mut bookmarks = BookmarkStore::new();
-        for index in 0..MAX_BOOKMARKS {
+        let mut added = 0;
+        while bookmarks.can_add(&format!("https://{added}.example/"), "Original") {
             bookmarks
                 .add_or_update(
-                    &format!("https://{index}.example/"),
+                    &format!("https://{added}.example/"),
                     "Original",
-                    (index + 1) as u64,
+                    (added + 1) as u64,
                 )
                 .unwrap();
+            added += 1;
         }
+        assert!(added > 100, "{added}");
         let first_id = bookmarks.entries()[0].id;
         let first_created_at = bookmarks.entries()[0].created_at;
 
@@ -185,7 +236,7 @@ mod tests {
             .add_or_update("https://0.example/", "Renamed", 1000)
             .unwrap();
         assert_eq!(updated, first_id);
-        assert_eq!(bookmarks.entries().len(), MAX_BOOKMARKS);
+        assert_eq!(bookmarks.entries().len(), added);
         let entry = bookmarks.get(first_id).unwrap();
         assert_eq!(entry.created_at, first_created_at);
         assert_eq!(entry.title, "Renamed");
@@ -197,6 +248,61 @@ mod tests {
             Err(BookmarkError::CapacityReached)
         );
         assert_eq!(bookmarks.entries(), entries_before.as_slice());
+    }
+
+    fn saved(index: u64, url_bytes: usize) -> Bookmark {
+        let url = format!("https://{index:04}.example/");
+        Bookmark {
+            id: BookmarkId(index + 1),
+            url: format!("{url}{}", "x".repeat(url_bytes - url.len())),
+            title: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn the_size_limit_is_exact_and_counts_the_address_and_the_title() {
+        // 28 bytes besides the text, so these take 1024 bytes each.
+        let entries: Vec<_> = (0..7).map(|index| saved(index, 996)).collect();
+        assert!(entries.iter().all(|entry| entry.stored_bytes() == 1024));
+        let url = "https://last.example/";
+        let room = 1024 - 28 - url.len();
+        // The title is cut to 512 bytes, so the address takes the rest.
+        let url = format!("{url}{}", "y".repeat(room - 500));
+        for (title_bytes, fits) in [(500, true), (501, false)] {
+            let mut bookmarks = BookmarkStore::from_entries(entries.clone()).unwrap();
+            let title = "t".repeat(title_bytes);
+            assert_eq!(bookmarks.can_add(&url, &title), fits);
+            let added = bookmarks.add_or_update(&url, &title, 2);
+            assert_eq!(added.is_ok(), fits, "{added:?}");
+            assert_eq!(bookmarks.entries().len(), if fits { 8 } else { 7 });
+            if fits {
+                assert_eq!(bookmarks.stored_bytes(), MAX_BOOKMARK_BYTES);
+                // A longer title of a saved page does not fit either.
+                let full = bookmarks.entries().to_vec();
+                assert_eq!(
+                    bookmarks.add_or_update(&url, &"t".repeat(501), 3),
+                    Err(BookmarkError::CapacityReached)
+                );
+                assert_eq!(bookmarks.entries(), full);
+                assert!(bookmarks.add_or_update(&url, "short", 3).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn bookmarks_saved_beyond_the_size_limit_are_kept_and_can_be_removed() {
+        let entries: Vec<_> = (0..10).map(|index| saved(index, 996)).collect();
+        let mut bookmarks = BookmarkStore::from_entries(entries.clone()).unwrap();
+        assert_eq!(bookmarks.entries(), entries);
+        // Renaming one to the same length is not growth.
+        assert!(bookmarks.add_or_update(&entries[0].url, "", 5).is_ok());
+        for entry in &entries[..3] {
+            assert!(!bookmarks.can_add("new.example", "New"), "{entry:?}");
+            bookmarks.remove(entry.id).unwrap();
+        }
+        assert!(bookmarks.can_add("new.example", "New"));
     }
 
     #[test]
