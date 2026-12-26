@@ -50,9 +50,6 @@ pub struct HomeFrame {
     pub phase: HomePhase,
     pub title: String,
     pub status: String,
-    /// PID 1 refused the most recent open request, so the status is an error
-    /// in addition to the selected row's ordinary availability.
-    pub open_refused: bool,
     /// Some apps could not be read and are not in `rows`.
     pub incomplete: bool,
     pub rows: Vec<HomeRow>,
@@ -249,12 +246,18 @@ impl HomeScreen {
             phase: self.phase,
             title: text("home.title"),
             status,
-            open_refused: self.open_refused,
             incomplete: self.incomplete,
             rows,
             keys,
             search_key: text("home.key_search"),
         }
+    }
+
+    /// Accessibility items for the current frame. Unlike the frame-only
+    /// helper in the surface module, this includes the owner's refusal as an
+    /// alert while the list remains visible.
+    pub fn items(&self) -> Vec<crate::surface::ScreenItem> {
+        crate::surface::home_items_with_refusal(&self.frame(), self.open_refused)
     }
 }
 

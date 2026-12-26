@@ -16,7 +16,7 @@ use crate::home::{HomeData, HomeSnapshot};
 use crate::search::SearchCoordinator;
 use crate::{
     ActionAvailability, AppAvailability, AppRegistry, CapabilityContext, CompositeAppRegistry,
-    HomeApp, HomeController, HomeError, HomeKeyAction, HomePhase, HomeScreen, Locale,
+    HomeApp, HomeController, HomeError, HomeFrame, HomeKeyAction, HomePhase, HomeScreen, Locale,
     LocalizationCatalog, PackageRegistryAdapter, RegistryError, RegistrySnapshot, TypedAction,
 };
 
@@ -551,12 +551,17 @@ fn an_owner_refusal_keeps_the_app_selected_and_explains_that_it_did_not_open() {
         let frame = screen.frame();
         let chosen = frame.rows.iter().find(|row| row.selected).unwrap();
         let chosen_id = chosen.app_id;
+        assert!(screen
+            .items()
+            .iter()
+            .all(|item| item.node.name.as_str() != "home.open_refused"));
         screen.receive_open_refused(chosen_id);
 
         let frame = screen.frame();
         assert_eq!(frame.status, text(locale, "home.open_refused"));
         let refusal = text(locale, "home.open_refused");
-        let error_nodes = home_items(&frame)
+        let error_nodes = screen
+            .items()
             .into_iter()
             .filter(|item| item.node.name.as_str() == "home.open_refused")
             .collect::<Vec<_>>();
@@ -569,11 +574,29 @@ fn an_owner_refusal_keeps_the_app_selected_and_explains_that_it_did_not_open() {
             HomeKeyAction::Launch(TypedAction::LaunchApp { app_id: chosen_id })
         );
         assert_eq!(screen.handle_key(KeyCode::ArrowDown), HomeKeyAction::Redraw);
-        assert!(home_items(&screen.frame())
+        assert!(screen
+            .items()
             .iter()
             .all(|item| item.node.name.as_str() != "home.open_refused"));
         assert_ne!(screen.frame().status, refusal);
     }
+}
+
+#[test]
+fn the_public_home_frame_keeps_its_existing_initializer_shape() {
+    let frame = HomeFrame {
+        phase: HomePhase::Ready,
+        title: "Home".to_owned(),
+        status: "No apps".to_owned(),
+        incomplete: false,
+        rows: Vec::new(),
+        keys: Vec::new(),
+        search_key: "Search".to_owned(),
+    };
+
+    let items = home_items(&frame);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].node.role, AccessibleRole::Status);
 }
 
 #[test]

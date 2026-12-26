@@ -23,6 +23,12 @@ with localized English and Japanese text and an accessible error state that
 clears when the selection changes; `open_accepted` exits cleanly so
 PID 1 can start the app after Home is gone.
 
+The public `HomeFrame` keeps its existing fields and struct-literal shape.
+`HomeScreen::items()` carries the screen's owner-refusal state into the
+accessibility items and adds the localized Alert only for that refusal; it is
+removed when the selection changes. The existing frame-only `home_items`
+function remains available for callers that construct a frame directly.
+
 A successful owner listing supplies Home's local `apps.discover` filter so the
 listed apps can be found in Search and sent back for opening; PID 1 still
 decides whether to accept the open. An unavailable listing supplies no search
@@ -32,9 +38,10 @@ Japanese names instead of the owner-supplied manifest name.
 The Host tests cover both listing states, refusal followed by a different
 accepted app, search and opening through the owner channel, the unavailable
 listing remaining unauthorized, known-name localization in both languages,
-the localized refusal status and its glyphs, and Escape closing Home before
-the first picture while the owner is still answering. The pinned
-`nightly-2025-08-01` aarch64 macOS Host passed 163 tests and warning-denied
+the localized refusal status and its glyphs, the existing `HomeFrame`
+initializer shape, and Escape closing Home before the first picture while the
+owner is still answering. The pinned `nightly-2025-08-01` aarch64 macOS Host
+passed 164 tests and warning-denied
 all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
 execution and QEMU were not run. PID 1, manifests, images, storage, Session and
 workflows are unchanged, and the current image still supplies no descriptor 4.
