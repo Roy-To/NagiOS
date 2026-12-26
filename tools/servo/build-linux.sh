@@ -80,12 +80,20 @@ if [[ "$mode" == embed-probe ]]; then
     patch="$tools_dir/patches/0002-use-embedder-connected-tcp.patch"
     git apply --check "$patch"
     git apply "$patch"
-    mkdir -p crates
-    cp -R -- "$tools_dir/../../crates/nagi-network-broker-contract" crates/
-    cp -R -- "$tools_dir/../../user/nagi-servo-broker-fixture" .
+    contract="$tools_dir/../../crates/nagi-network-broker-contract"
+    broker="$tools_dir/../../user/nagi-servo-broker-fixture"
+    mkdir -p crates/nagi-network-broker-contract/src nagi-servo-broker-fixture/src
+    # These copies are members of the extracted Servo workspace.
+    sed '/^\[workspace\]$/d' "$contract/Cargo.toml" > crates/nagi-network-broker-contract/Cargo.toml
+    sed -e '/^\[workspace\]$/d' -e 's|../../crates/nagi-network-broker-contract|../crates/nagi-network-broker-contract|' \
+        "$broker/Cargo.toml" > nagi-servo-broker-fixture/Cargo.toml
+    cp -- "$contract/src/lib.rs" crates/nagi-network-broker-contract/src/
+    cp -- "$broker/src/lib.rs" nagi-servo-broker-fixture/src/
     patch="$tools_dir/patches/0003-register-broker-fixture.patch"
     git apply --check "$patch"
     git apply "$patch"
+    rustup run "$SERVO_RUST" cargo metadata --locked --format-version 1 \
+        --filter-platform "$target" > "$work/embed-metadata.json"
     cargo_command=(test --package nagi-servo-embed-probe --lib)
 fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
