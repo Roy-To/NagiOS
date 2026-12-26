@@ -5481,3 +5481,23 @@ fn in_memory_listing_keeps_folders_first_and_preserves_equal_folded_names() {
         ]
     );
 }
+
+#[test]
+fn sandbox_listing_orders_real_entries_by_kind_and_folded_name() {
+    let temp = TempSandbox::new();
+    for folder in ["Zulu", "alpha-folder"] {
+        fs::create_dir(temp.path().join(folder)).unwrap();
+    }
+    for file in ["Été.txt", "beta.txt", "Alpha.txt"] {
+        fs::write(temp.path().join(file), b"").unwrap();
+    }
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    let entries = provider.list(&Location::root()).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha-folder", "Zulu", "Alpha.txt", "beta.txt", "Été.txt"]
+    );
+}

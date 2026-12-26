@@ -900,16 +900,7 @@ impl FilesystemProvider for SandboxProvider {
                     })?,
             );
         }
-        entries.sort_by(|left, right| {
-            (left.kind != EntryKind::Folder)
-                .cmp(&(right.kind != EntryKind::Folder))
-                .then_with(|| {
-                    left.name
-                        .as_str()
-                        .to_lowercase()
-                        .cmp(&right.name.as_str().to_lowercase())
-                })
-        });
+        crate::backend::sort_directory_entries(&mut entries);
         Ok(entries)
     }
 
