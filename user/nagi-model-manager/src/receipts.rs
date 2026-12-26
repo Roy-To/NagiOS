@@ -1118,6 +1118,46 @@ mod tests {
         );
         assert_eq!(state.borrow().writes, 2);
     }
+
+    #[test]
+    fn restart_can_retry_model_reopen_without_rewriting_the_registration() {
+        let (mut manager, state, manifest, cancel) = setup();
+        let candidate = capture(&mut manager, &manifest, &cancel);
+        let receipt = manager
+            .commit_verified_install(&5, &manifest, candidate, &cancel)
+            .unwrap();
+        let revision = receipt.committed_revision();
+        drop(manager);
+        let mut restarted = Manager::new(
+            Authority(state.clone()),
+            Artifacts(state.clone()),
+            Store(state.clone()),
+        );
+
+        let previous_captures = state.borrow().captures;
+        state.borrow_mut().unavailable = true;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Unavailable)
+        );
+        assert_eq!(state.borrow().captures, previous_captures);
+        state.borrow_mut().unavailable = false;
+        state.borrow_mut().read_error = true;
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Err(ReceiptError::Artifact(RuntimeError::ArtifactUnavailable))
+        );
+        assert_eq!(state.borrow().captures, previous_captures + 1);
+        state.borrow_mut().read_error = false;
+
+        assert_eq!(
+            restarted.reopen_receipts(&5, &manifest, revision, &cancel),
+            Ok(receipt)
+        );
+        assert_eq!(state.borrow().captures, previous_captures + 2);
+        assert_eq!(state.borrow().writes, 1);
+        assert_eq!(state.borrow().revision, revision);
+    }
     #[test]
     fn reopen_requires_the_current_store_revision_but_accepts_an_older_receipt() {
         let (mut manager, state, manifest, cancel) = setup();
