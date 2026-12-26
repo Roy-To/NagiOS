@@ -991,6 +991,49 @@ mod tests {
         document
     }
 
+    #[test]
+    fn sdk_manifest_consumer_receives_identity_display_and_state_fields() {
+        use super::with_manifest_document;
+        use nagi_sdk::app_contract::{
+            AppEntrypoint, AppOrigin, AppStateVersion, DisplayName, EntrypointKind,
+            StateCompatibility, APP_MANIFEST_SCHEMA_VERSION, SDK_CONTRACT_VERSION,
+        };
+
+        with_manifest_document(&complete_manifest(), |contract| {
+            assert_eq!(contract.schema_version, APP_MANIFEST_SCHEMA_VERSION);
+            assert_eq!(contract.sdk_contract_version, SDK_CONTRACT_VERSION);
+            assert_eq!(contract.identity.identifier(), "com.nagi.sdk-fixture.notes");
+            assert_eq!(contract.identity.version(), "0.1.0");
+            assert_eq!(contract.identity.origin(), AppOrigin::FirstParty);
+            assert_eq!(contract.identity.publisher_id(), Some("com.nagi"));
+            assert_eq!(
+                contract.display_name,
+                DisplayName {
+                    en_us: "Notes Fixture",
+                    ja_jp: Some("メモ例"),
+                }
+            );
+            assert_eq!(contract.supported_locales, ["en-US", "ja-JP"]);
+            assert_eq!(contract.icon, Some("appres://.icon.svg"));
+            assert_eq!(
+                contract.entrypoint,
+                AppEntrypoint {
+                    kind: EntrypointKind::Native,
+                    target: "bin/notes.napp",
+                }
+            );
+            assert_eq!(
+                contract.state,
+                StateCompatibility {
+                    current: AppStateVersion(2),
+                    minimum_readable: AppStateVersion(1),
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn check(pointer: &str, value: Value, message: &str) {
         let mut document = complete_manifest();
         *document.pointer_mut(pointer).unwrap() = value;
