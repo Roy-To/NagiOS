@@ -1910,6 +1910,76 @@ fn stored_albert_references_keep_page_only_empty_and_multiline_selections_distin
 }
 
 #[test]
+fn reordered_quotes_from_one_albert_page_reopen_with_their_distinct_blocks() {
+    let sandbox = TempDirectory::new();
+    let (before, after) = {
+        let app = make_app(
+            Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("arranged quotations").unwrap();
+        let first = app
+            .add_albert_reference(
+                &session,
+                AlbertReference {
+                    selection: Some("original highlight".to_owned()),
+                    ..restart_fixture_reference()
+                },
+            )
+            .unwrap();
+        let prose = app.new_block_id();
+        session
+            .append_block(Block::new(prose, BlockKind::Paragraph("discussion".into())))
+            .unwrap();
+        let second = app
+            .add_albert_reference(
+                &session,
+                AlbertReference {
+                    selection: Some("later highlight".to_owned()),
+                    ..restart_fixture_reference()
+                },
+            )
+            .unwrap();
+        let before = session.flush().unwrap();
+        assert_eq!(
+            before
+                .blocks
+                .iter()
+                .map(|block| block.id)
+                .collect::<Vec<_>>(),
+            [first, prose, second]
+        );
+        session.move_block(second, 0).unwrap();
+        let after = session.flush().unwrap();
+        app.close_note(before.id).unwrap();
+        (before, after)
+    };
+
+    let store = HostPreviewStore::open(sandbox.path()).unwrap();
+    let reopened = store.load(before.id).unwrap().unwrap();
+    assert_eq!(reopened, after);
+    assert_eq!(
+        reopened.blocks,
+        [
+            before.blocks[2].clone(),
+            before.blocks[0].clone(),
+            before.blocks[1].clone()
+        ]
+    );
+    assert_eq!(reopened.revision, before.revision + 1);
+    let markdown = nagi_notes::export_markdown(&reopened);
+    let later = markdown.find("> later highlight").unwrap();
+    let original = markdown.find("> original highlight").unwrap();
+    let prose = markdown.find("discussion").unwrap();
+    assert!(later < original && original < prose);
+    assert_eq!(
+        store.load_revision(before.id, before.revision).unwrap(),
+        Some(before)
+    );
+}
+
+#[test]
 fn markdown_import_does_not_promote_unsafe_targets_to_clickable_references() {
     let imported = nagi_notes::import_markdown(
         ObjectId(71),
