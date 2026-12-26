@@ -32,3 +32,18 @@ The opt-in Linux test uses `NAGI_FIXTURE_LLAMA_COMPLETION` and
 `NAGI_FIXTURE_GRANITE`; it checks cancellation, a subsequent real answer, and
 process teardown. It reports combined load-and-generation time and answer
 size, without recording the prompt or answer text. This is a Host measurement.
+
+The optional `--llama-profiles BASELINE AVX2 MODEL` mode receives two trusted,
+fixed executables. It selects AVX2 only when every required feature is usable,
+including OS support for the AVX state. The pinned model is still verified
+before serving requests, and both modes disable weight repacking.
+
+For each real request the fixture uses the shared Resource Manager account with
+a fresh Linux `MemAvailable` measurement. It uses the existing 3 GiB model
+fixture minimum and no foreground reservation because this is a standalone
+Host exercise. Measurement failure and insufficient memory have separate
+responses. The reservation is held until the exact child is reaped, including
+cancellation and expiry. With no live child, the model is unloaded immediately.
+The prototype never converts a spawn acknowledgement into a claim that resident
+memory has been allocated. Product thresholds, shared foreground reservations,
+and image trust remain with their existing owners.

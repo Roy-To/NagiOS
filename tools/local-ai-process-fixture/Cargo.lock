@@ -27,7 +27,12 @@ name = "nagi-local-ai-process-fixture"
 version = "0.1.0"
 dependencies = [
  "nagi-local-ai-channel",
+ "nagi-model",
 ]
+
+[[package]]
+name = "nagi-model"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"
