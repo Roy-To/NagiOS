@@ -3734,6 +3734,34 @@ mod tests {
 
     #[test]
     fn product_body_edit_keeps_draft_when_save_readback_is_unknown() {
+        assert_unconfirmed_body_edit(|view| view.apply_input(key(INPUT_KEY_ENTER, true)));
+    }
+
+    #[test]
+    fn clicking_notes_save_after_unknown_readback_keeps_the_draft_without_writing_again() {
+        let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+        assert_unconfirmed_body_edit(|view| {
+            view.draw(&mut canvas);
+            let save = view
+                .pointer_controls
+                .iter()
+                .find(|control| control.code == Some(INPUT_KEY_ENTER))
+                .expect("drawn Save control");
+            view.apply_input(SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    x: save.target.x as u16,
+                    y: save.target.y as u16,
+                    button: 1,
+                    pressed: true,
+                },
+                ..key(0, false)
+            })
+        });
+    }
+
+    fn assert_unconfirmed_body_edit(
+        mut save: impl FnMut(&mut NotesProductView) -> ProductInputOutcome,
+    ) {
         let seed = InMemoryNoteStore::new();
         let mut initial = NoteDocument::new(ObjectId(0x26), "Saved title", Timestamp(1));
         initial.blocks.push(Block::new(
@@ -3756,19 +3784,13 @@ mod tests {
             view.apply_input(key(30, true)),
             ProductInputOutcome::Refresh
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::SaveRejected
-        );
+        assert_eq!(save(&mut view), ProductInputOutcome::SaveRejected);
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         assert_eq!(
             view.body_draft.as_ref().map(|(_, text)| text.as_str()),
             Some("existing bodya")
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::SaveRejected
-        );
+        assert_eq!(save(&mut view), ProductInputOutcome::SaveRejected);
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         assert_eq!(view.refusal, Some(super::Refusal::Unconfirmed));
         assert_eq!(view.selected_document.as_ref(), Some(&initial));
