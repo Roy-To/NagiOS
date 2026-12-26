@@ -893,6 +893,30 @@ mod tests {
         }
     }
 
+    fn pointer_input(bounds: FilesCanvasRect) -> SurfaceInputEvent {
+        SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (bounds.x + bounds.width / 2) as u16,
+                y: (bounds.y + bounds.height / 2) as u16,
+            },
+            ..key_input(0)
+        }
+    }
+
+    fn draw_and_press(view: &mut OwnerView, app: &mut FilesApp, code: u16) -> InputDisposition {
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::JaJp);
+        let rect = view
+            .pointer_controls
+            .iter()
+            .find(|(control, _)| *control == code)
+            .expect("requested Files pointer control is not drawn")
+            .1;
+        view.on_input(app, pointer_input(rect)).unwrap()
+    }
+
     #[test]
     fn narrow_files_view_keeps_a_pointer_exit_from_each_mode() {
         let (stream, mut owner) = UnixStream::pair().unwrap();
@@ -1698,6 +1722,89 @@ mod tests {
             line == crate::localization::text(Locale::EnUs, "files.error.conflict").unwrap()
         }));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn files_pointer_restores_the_drawn_trash_selection_through_the_owner() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let first = Location::parse("first.txt").unwrap();
+        let second = Location::parse("second.txt").unwrap();
+        provider.insert_file(&first, b"stay in trash").unwrap();
+        provider.insert_file(&second, b"restore this").unwrap();
+        let first = provider.trash(&first).unwrap();
+        let second = provider.trash(&second).unwrap();
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Restore,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for index in 0..5 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                match index {
+                    0 | 3 => assert!(matches!(request, Request::List { trash: false, .. })),
+                    1 | 4 => assert!(matches!(request, Request::List { trash: true, .. })),
+                    2 => assert!(matches!(
+                        &request,
+                        Request::Restore { trash_id, destination: None, name: None }
+                            if trash_id == &second.id.to_string()
+                    )),
+                    _ => unreachable!(),
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+            service
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 20),
+            InputDisposition::StateChanged
+        );
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 180, Locale::JaJp);
+        let target = view
+            .trash_pointer_rows
+            .iter()
+            .find(|(id, _)| *id == second.id)
+            .unwrap()
+            .1;
+        view.on_input(&mut app, pointer_input(target)).unwrap();
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(second.id));
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 28),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(
+            view.trash.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [first.id]
+        );
+        let [restored] = app.state.entries.as_slice() else {
+            panic!("expected only the selected file to be restored");
+        };
+        assert_eq!(restored.id, second.id);
+        assert_eq!(
+            server
+                .join()
+                .unwrap()
+                .open_file(restored, crate::Actor::User)
+                .unwrap()
+                .0,
+            b"restore this"
+        );
     }
 
     #[test]
