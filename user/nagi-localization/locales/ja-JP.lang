@@ -43,6 +43,7 @@ desktop.files.search.empty=該当なし
 desktop.files.search.matches=結果:
 desktop.files.search.unavailable=検索できません
 desktop.terminal.title=端末
+desktop.home.title=ホーム
 albert.permission.title=権限
 albert.permission.origin=サイト
 albert.permission.feature=機能
