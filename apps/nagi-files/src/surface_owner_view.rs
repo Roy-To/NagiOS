@@ -186,7 +186,10 @@ impl OwnerView {
                 width,
                 y,
                 locale,
-                &[(1, "Cancel", "取消", true), (28, "Apply", "確定", true)],
+                &[
+                    (1, "files.pointer.cancel", true),
+                    (28, "files.pointer.apply", true),
+                ],
             );
         } else if self.keys.in_trash() {
             let populated = !self.trash.is_empty();
@@ -196,10 +199,10 @@ impl OwnerView {
                 y,
                 locale,
                 &[
-                    (1, "Back", "戻る", true),
-                    (103, "<", "<", populated),
-                    (108, ">", ">", populated),
-                    (28, "Restore", "復元", populated),
+                    (1, "files.pointer.back", true),
+                    (103, "files.pointer.previous_item", populated),
+                    (108, "files.pointer.next_item", populated),
+                    (28, "files.pointer.restore", populated),
                 ],
             );
         } else {
@@ -209,11 +212,11 @@ impl OwnerView {
                 y,
                 locale,
                 &[
-                    (19, "Rename", "改名", focus_on_screen),
-                    (50, "Move", "移動", focus_on_screen),
-                    (46, "Copy", "コピー", focus_on_screen),
-                    (32, "Dup", "複製", focus_on_screen),
-                    (111, "Trash", "削除", focus_on_screen),
+                    (19, "files.pointer.rename", focus_on_screen),
+                    (50, "files.pointer.move", focus_on_screen),
+                    (46, "files.pointer.copy", focus_on_screen),
+                    (32, "files.pointer.duplicate", focus_on_screen),
+                    (111, "files.pointer.trash", focus_on_screen),
                 ],
             );
             self.draw_pointer_row(
@@ -224,16 +227,19 @@ impl OwnerView {
                 &[
                     (
                         POINTER_PREVIOUS_PAGE,
-                        "Prev",
-                        "前へ",
+                        "files.pointer.previous_page",
                         self.has_previous_page,
                     ),
-                    (POINTER_NEXT_PAGE, "Next", "次へ", self.has_next_page),
-                    (14, "Up", "上へ", !app.state.location.is_root()),
-                    (28, "Open", "開く", focus_on_screen),
-                    (49, "New", "作成", true),
-                    (20, "Bin", "ごみ箱", true),
-                    (1, "Exit", "閉じる", true),
+                    (
+                        POINTER_NEXT_PAGE,
+                        "files.pointer.next_page",
+                        self.has_next_page,
+                    ),
+                    (14, "files.pointer.parent", !app.state.location.is_root()),
+                    (28, "files.pointer.open", focus_on_screen),
+                    (49, "files.pointer.new", true),
+                    (20, "files.pointer.bin", true),
+                    (1, "files.pointer.close", true),
                 ],
             );
         }
@@ -245,23 +251,23 @@ impl OwnerView {
         width: i32,
         y: i32,
         locale: Locale,
-        buttons: &[(u16, &str, &str, bool)],
+        buttons: &[(u16, &str, bool)],
     ) {
         let cell = (width - 12) / buttons.len() as i32;
-        for (i, &(code, en, ja, enabled)) in buttons.iter().enumerate() {
+        for (i, &(code, key, enabled)) in buttons.iter().enumerate() {
             if !enabled {
                 continue;
             }
+            let Some(label) = crate::localization::text(locale, key) else {
+                continue;
+            };
             let x = 6 + i as i32 * cell;
             let rect = FilesCanvasRect::new(x, y + 2, cell - 4, POINTER_ROW_HEIGHT - 4);
             canvas.fill_rect(rect, ColorRole::Surface);
             canvas.frame_rect(rect, ColorRole::Border);
             canvas.text(
                 FilesCanvasRect::new(rect.x + 4, rect.y + 2, rect.width - 8, rect.height - 4),
-                match locale {
-                    Locale::EnUs => en,
-                    Locale::JaJp => ja,
-                },
+                label,
                 TypeRole::Caption,
                 ColorRole::TextSecondary,
             );
@@ -828,9 +834,10 @@ mod tests {
             );
         }
         assert_eq!(app.state.focused, Some(original));
+        let open_label = crate::localization::text(Locale::EnUs, "files.pointer.open").unwrap();
         let mut canvas = OverlayCanvas::default();
         view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
-        assert!(!canvas.texts.iter().any(|label| label == "Open"));
+        assert!(!canvas.texts.iter().any(|label| label == open_label));
         assert_eq!(
             view.on_input(&mut app, click(1, true, 110, 60)).unwrap(),
             InputDisposition::StateChanged
@@ -838,7 +845,21 @@ mod tests {
         assert_eq!(app.state.focused, Some(app.state.entries[3].id));
         assert_eq!(view.resource_scroll(), Some(3));
         view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
-        assert!(canvas.texts.iter().any(|label| label == "Open"));
+        assert!(canvas.texts.iter().any(|label| label == open_label));
+        let mut japanese = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut japanese, &app, 320, 200, Locale::JaJp);
+        for key in [
+            "files.pointer.open",
+            "files.pointer.rename",
+            "files.pointer.move",
+            "files.pointer.copy",
+        ] {
+            assert!(japanese
+                .texts
+                .iter()
+                .any(|caption| Some(caption.as_str())
+                    == crate::localization::text(Locale::JaJp, key)));
+        }
         let press = |view: &mut OwnerView, app: &mut FilesApp, code| {
             let button = view
                 .pointer_controls

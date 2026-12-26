@@ -4314,6 +4314,28 @@ fn search_matches_changed_tags_on_the_selected_refreshed_row_without_indexing_fi
 fn localization_has_matching_nonempty_english_and_japanese_keys_and_fallback() {
     let english = localization::keys(localization::EN_US);
     let japanese = localization::keys(localization::JA_JP);
+    for key in [
+        "files.pointer.cancel",
+        "files.pointer.apply",
+        "files.pointer.back",
+        "files.pointer.previous_item",
+        "files.pointer.next_item",
+        "files.pointer.restore",
+        "files.pointer.rename",
+        "files.pointer.move",
+        "files.pointer.copy",
+        "files.pointer.duplicate",
+        "files.pointer.trash",
+        "files.pointer.previous_page",
+        "files.pointer.next_page",
+        "files.pointer.parent",
+        "files.pointer.open",
+        "files.pointer.new",
+        "files.pointer.bin",
+        "files.pointer.close",
+    ] {
+        assert!(english.contains(&key), "missing Files pointer label {key}");
+    }
     assert_eq!(english, japanese);
     assert!(english.iter().all(|key| {
         localization::text(Locale::EnUs, key).is_some_and(|value| !value.is_empty())
