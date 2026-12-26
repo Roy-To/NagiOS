@@ -156,13 +156,15 @@ fn serve<M: MemoryMeasurement>(
 ) -> Result<(), FrameError> {
     let mut reader = stream.try_clone().map_err(FrameError::Io)?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let reader_task = std::thread::spawn(move || loop {
-        let frame = read_frame(&mut reader);
-        let done = !matches!(&frame, Ok(Some(_)));
-        if tx.send(frame).is_err() || done {
-            break;
-        }
-    });
+    let reader_task = std::thread::Builder::new()
+        .spawn(move || loop {
+            let frame = read_frame(&mut reader);
+            let done = !matches!(&frame, Ok(Some(_)));
+            if tx.send(frame).is_err() || done {
+                break;
+            }
+        })
+        .map_err(FrameError::Io)?;
 
     let work_limit = if engine.is_some() {
         LLAMA_WORK_LIMIT

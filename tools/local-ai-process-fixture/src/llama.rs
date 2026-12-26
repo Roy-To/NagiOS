@@ -130,16 +130,19 @@ impl Llama {
             .spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
-        let output_too_large = Arc::new(AtomicBool::new(false));
-        let reported_limit = output_too_large.clone();
-        let output = thread::spawn(move || capture_output(stdout, &reported_limit));
-        Ok(Inference {
+        let mut inference = Inference {
             child,
-            input: Some(input),
-            output: Some(output),
-            output_too_large,
-        })
+            input: None,
+            output: None,
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        // Install the child guard before either fallible worker creation.
+        inference.input =
+            Some(thread::Builder::new().spawn(move || stdin.write_all(prompt.as_bytes()))?);
+        let reported_limit = inference.output_too_large.clone();
+        inference.output =
+            Some(thread::Builder::new().spawn(move || capture_output(stdout, &reported_limit))?);
+        Ok(inference)
     }
 }
 
