@@ -79,7 +79,9 @@ if [[ "$client" == NetworkManager ]]; then
     mount -t tmpfs -o mode=0755 tmpfs /run/NetworkManager
     mount -t tmpfs -o mode=0755 tmpfs /var/lib/NetworkManager
     mount -t tmpfs -o mode=0755 tmpfs /etc/NetworkManager
-    mkdir -m 700 /etc/NetworkManager/system-connections
+    mkdir -m 700 /etc/NetworkManager/{conf.d,system-connections}
+    # Mask Ubuntu's device policy only inside the fixture's private tmpfs.
+    touch /etc/NetworkManager/conf.d/10-globally-managed-devices.conf
     cat > /etc/NetworkManager/NetworkManager.conf <<'CONFIG'
 [main]
 plugins=keyfile
@@ -89,7 +91,10 @@ rc-manager=unmanaged
 no-auto-default=*
 auth-polkit=false
 [keyfile]
-unmanaged-devices=interface-name:peer0
+unmanaged-devices=*,except:interface-name:probe0
+[device-probe]
+match-device=interface-name:probe0
+managed=true
 [connectivity]
 enabled=false
 CONFIG
