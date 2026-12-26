@@ -909,7 +909,11 @@ fn sandbox_agent_move_collision_records_failure_without_replacing_either_resourc
     let occupied_path = Location::parse("archive/report.txt").unwrap();
     fs::create_dir(temp.path().join(archive.as_str())).unwrap();
     fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
-    fs::write(temp.path().join(occupied_path.as_str()), b"destination bytes").unwrap();
+    fs::write(
+        temp.path().join(occupied_path.as_str()),
+        b"destination bytes",
+    )
+    .unwrap();
     let activity = ActivityRecorder::default();
     let mut files = FilesService::new(
         SandboxProvider::new(temp.path()).unwrap(),
