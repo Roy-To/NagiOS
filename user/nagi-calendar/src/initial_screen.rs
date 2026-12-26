@@ -607,6 +607,21 @@ pub(super) fn event_editor(
     creating: bool,
     error: Option<EditorError>,
 ) -> InitialFrame {
+    event_editor_view(ready, locale, editor, creating, error).frame
+}
+
+pub(super) struct EditorView {
+    pub(super) frame: InitialFrame,
+    pub(super) pointer_fields: Vec<(usize, AgendaCanvasRect)>,
+}
+
+pub(super) fn event_editor_view(
+    ready: SurfaceReady,
+    locale: Locale,
+    editor: &CalendarEditor,
+    creating: bool,
+    error: Option<EditorError>,
+) -> EditorView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let mut canvas = Canvas::new(width, height);
@@ -663,10 +678,13 @@ pub(super) fn event_editor(
                 let y = top + row as i32 * line_pitch;
                 canvas.text(8, y, line, rgba(ColorRole::TextSecondary));
             }
-            return InitialFrame {
-                width,
-                height,
-                rgba8: canvas.rgba8,
+            return EditorView {
+                frame: InitialFrame {
+                    width,
+                    height,
+                    rgba8: canvas.rgba8,
+                },
+                pointer_fields: Vec::new(),
             };
         }
     }
@@ -691,6 +709,7 @@ pub(super) fn event_editor(
 
     let box_width = i32::from(width).saturating_sub(16);
     let value_width = 8 + box_width - 4 - EDITOR_VALUE_X;
+    let mut pointer_fields = Vec::new();
     for (row, (field, value)) in form
         .fields
         .iter()
@@ -717,12 +736,17 @@ pub(super) fn event_editor(
                 rgba(ColorRole::Border),
             );
         }
-        canvas.text(
-            12,
-            box_y + 6,
-            text(locale, field.control.name.as_str()),
-            rgba(ColorRole::TextSecondary),
-        );
+        let label = text(locale, field.control.name.as_str());
+        if error != Some(EditorError::DiscardAsked)
+            && box_y + EDITOR_BOX_HEIGHT <= fields_bottom
+            && text_width(label) + 4 <= box_width
+        {
+            pointer_fields.push((
+                first + row,
+                AgendaCanvasRect::new(8, box_y, box_width, EDITOR_BOX_HEIGHT),
+            ));
+        }
+        canvas.text(12, box_y + 6, label, rgba(ColorRole::TextSecondary));
         // Keep the place where typing goes in view while focused, with some of
         // the text after it.
         let shown = if focused {
@@ -769,10 +793,13 @@ pub(super) fn event_editor(
             rgba(ColorRole::TextSecondary),
         );
     }
-    InitialFrame {
-        width,
-        height,
-        rgba8: canvas.rgba8,
+    EditorView {
+        frame: InitialFrame {
+            width,
+            height,
+            rgba8: canvas.rgba8,
+        },
+        pointer_fields,
     }
 }
 

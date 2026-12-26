@@ -351,3 +351,32 @@ fn agenda_pointer_footer_draws_catalog_labels_in_both_languages() {
         }
     }
 }
+
+#[test]
+fn editor_pointer_targets_use_the_fields_drawn_at_each_surface_size() {
+    use crate::initial_screen::event_editor_view;
+
+    let editor = editor("Plan1", 3);
+    for locale in LOCALES {
+        for height in [200, 112, 20] {
+            let view = event_editor_view(ready(320, height), locale, &editor, true, None);
+            assert!(view.pointer_fields.iter().any(|&(index, _)| index == 3));
+            for &(index, rect) in &view.pointer_fields {
+                let label = text(locale, LABELS[index]);
+                let (x, y) = find(&view.frame, label, ColorRole::TextSecondary).unwrap();
+                assert!(pointer_contains(rect, x as u16, y as u16));
+                assert!(!pointer_contains(rect, (rect.x - 1) as u16, y as u16));
+            }
+        }
+        let question = event_editor_view(
+            ready(320, 200),
+            locale,
+            &editor,
+            true,
+            Some(EditorError::DiscardAsked),
+        );
+        assert!(question.pointer_fields.is_empty());
+        let tiny = event_editor_view(ready(34, 20), locale, &editor, true, None);
+        assert!(tiny.pointer_fields.is_empty());
+    }
+}
