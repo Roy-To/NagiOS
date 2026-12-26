@@ -411,6 +411,57 @@ mod tests {
     }
 
     #[test]
+    fn memory_rejection_keeps_the_connection_available_for_a_fresh_measurement() {
+        struct Samples(std::cell::Cell<usize>);
+
+        impl MemoryMeasurement for Samples {
+            fn currently_available_bytes(&self) -> Option<u64> {
+                let index = self.0.get();
+                self.0.set(index + 1);
+                [
+                    None,
+                    Some(FIXTURE_MODEL_MINIMUM_BYTES - 1),
+                    Some(FIXTURE_MODEL_MINIMUM_BYTES),
+                ]
+                .get(index)
+                .copied()
+                .flatten()
+            }
+        }
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                false,
+                Some(llama::Llama::missing_fixture_executable()),
+                Samples(std::cell::Cell::new(0)),
+            )
+        });
+        for (id, expected) in [
+            (1, Failure::MemoryUnavailable),
+            (2, Failure::InsufficientMemory),
+            (3, Failure::EngineExited),
+        ] {
+            write_frame(
+                &mut client,
+                id,
+                &Message::Client(Client::Start("fixture".into())),
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Terminal(Terminal::Failed(expected))))
+            );
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn expiration_before_spawn_is_a_request_scoped_deadline() {
         for elapsed in [Duration::ZERO, POLL] {
             let (mut client, server) = UnixStream::pair().unwrap();
