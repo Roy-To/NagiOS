@@ -47,12 +47,17 @@ class RealAiEvidenceTest(unittest.TestCase):
             root = Path(tmp)
             model = root / "fixture.gguf"
             model.write_bytes(b"fixture")
+            model.chmod(0o600)
             disk = root / "model.raw"
             pin = {"size_bytes": 7, "sha256": hashlib.sha256(b"fixture").hexdigest()}
             digest = stage_model_disk(model, disk, pin)
             extracted = subprocess.check_output(
                 ["debugfs", "-R", "cat granite.gguf", disk], stderr=subprocess.DEVNULL)
             self.assertEqual(extracted, b"fixture")
+            entry = subprocess.check_output(
+                ["debugfs", "-R", "stat granite.gguf", disk], stderr=subprocess.DEVNULL)
+            self.assertIn(b"Mode:  0444", entry)
+            self.assertEqual(model.stat().st_mode & 0o777, 0o600)
             self.assertEqual(len(digest), 64)
             with self.assertRaises(FileExistsError):
                 stage_model_disk(model, disk, pin)

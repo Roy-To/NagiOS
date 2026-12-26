@@ -32,10 +32,9 @@ def stage_model_disk(model, destination, pin):
         temporary = Path(temporary)
         stage = temporary / "stage"
         stage.mkdir(mode=0o755)
-        try:
-            os.link(model, stage / "granite.gguf")
-        except OSError:
-            shutil.copyfile(model, stage / "granite.gguf")
+        staged_model = stage / "granite.gguf"
+        shutil.copyfile(model, staged_model)
+        staged_model.chmod(0o444)
         disk = temporary / "model.raw"
         with disk.open("xb") as stream:
             stream.truncate(pin["size_bytes"] + 64 * 1024 * 1024)
