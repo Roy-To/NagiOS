@@ -324,10 +324,10 @@ fn main() -> Result<(), FrameError> {
         [flag, baseline, optimized, model] if flag == "--llama-profiles" => {
             let profile = admission::CpuProfile::detected();
             let chosen = profile.executable(baseline, optimized);
-            (
-                false,
-                Some(llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?),
-            )
+            let engine =
+                llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?;
+            eprintln!("nagi-ai-fixture: completion-profile={}", profile.label());
+            (false, Some(engine))
         }
         _ => return Err(FrameError::Invalid),
     };

@@ -78,6 +78,13 @@ impl CpuProfile {
             Self::Avx2 => avx2,
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Avx2 => "avx2",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +107,8 @@ mod tests {
         let avx2 = OsStr::new("avx2-completion");
         assert_eq!(CpuProfile::Baseline.executable(baseline, avx2), baseline);
         assert_eq!(CpuProfile::Avx2.executable(baseline, avx2), avx2);
+        assert_eq!(CpuProfile::Baseline.label(), "baseline");
+        assert_eq!(CpuProfile::Avx2.label(), "avx2");
         #[cfg(not(target_arch = "x86_64"))]
         assert_eq!(CpuProfile::detected(), CpuProfile::Baseline);
     }
