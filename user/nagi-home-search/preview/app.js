@@ -467,7 +467,7 @@
       state.selectedIndex = -1;
       renderResults(target);
     } catch (error) {
-      if (error.name === "AbortError") return;
+      if (abort.signal.aborted || requestId !== state.activeRequestId || error.name === "AbortError") return;
       target.replaceChildren(emptyState(catalog("search.error"), ""));
     }
   }
