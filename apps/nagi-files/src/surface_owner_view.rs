@@ -20,6 +20,8 @@ const OVERLAY_CAPTION_HEIGHT: i32 = 16;
 const OVERLAY_LINE_HEIGHT: i32 = 12;
 const MAX_TRASH_VISIBLE_LINES: usize = 7;
 const POINTER_ROW_HEIGHT: i32 = 20;
+const POINTER_PREVIOUS_PAGE: u16 = 104;
+const POINTER_NEXT_PAGE: u16 = 109;
 
 pub(super) struct OwnerView {
     channel: UnixStream,
@@ -220,11 +222,18 @@ impl OwnerView {
                 y + POINTER_ROW_HEIGHT,
                 locale,
                 &[
+                    (
+                        POINTER_PREVIOUS_PAGE,
+                        "Prev",
+                        "前へ",
+                        self.has_previous_page,
+                    ),
+                    (POINTER_NEXT_PAGE, "Next", "次へ", self.has_next_page),
                     (14, "Up", "上へ", !app.state.location.is_root()),
                     (28, "Open", "開く", focus_on_screen),
                     (49, "New", "作成", true),
                     (20, "Bin", "ごみ箱", true),
-                    (1, "Close", "閉じる", true),
+                    (1, "Exit", "閉じる", true),
                 ],
             );
         }
@@ -312,9 +321,13 @@ impl OwnerView {
                     (rect.x..rect.x + rect.width).contains(&x)
                         && (rect.y..rect.y + rect.height).contains(&y)
                 }) {
-                    SurfaceInputKind::Key {
-                        code,
-                        pressed: true,
+                    match code {
+                        POINTER_PREVIOUS_PAGE => return self.step_owner_page(app, false),
+                        POINTER_NEXT_PAGE => return self.step_owner_page(app, true),
+                        code => SurfaceInputKind::Key {
+                            code,
+                            pressed: true,
+                        },
                     }
                 } else {
                     return self.select_pointer_row(app, x, y);
@@ -336,44 +349,10 @@ impl OwnerView {
                     && self.has_next_page
                     && focused_row == app.state.entries.len().checked_sub(1)
                 {
-                    let cursor = app
-                        .state
-                        .entries
-                        .last()
-                        .map(crate::owner_channel::PageCursor::from_file_entry)
-                        .ok_or_else(unexpected)?;
-                    self.preview.clear();
-                    self.rejected = false;
-                    self.copy_conflict = false;
-                    self.restore_conflict = false;
-                    self.load_page(
-                        app,
-                        app.state.location.clone(),
-                        Some(cursor),
-                        None,
-                        Some(false),
-                    )?;
-                    return Ok(InputDisposition::StateChanged);
+                    return self.step_owner_page(app, true);
                 }
                 if *code == 103 && self.has_previous_page && focused_row == Some(0) {
-                    let cursor = app
-                        .state
-                        .entries
-                        .first()
-                        .map(crate::owner_channel::PageCursor::from_file_entry)
-                        .ok_or_else(unexpected)?;
-                    self.preview.clear();
-                    self.rejected = false;
-                    self.copy_conflict = false;
-                    self.restore_conflict = false;
-                    self.load_page(
-                        app,
-                        app.state.location.clone(),
-                        None,
-                        Some(cursor),
-                        Some(true),
-                    )?;
-                    return Ok(InputDisposition::StateChanged);
+                    return self.step_owner_page(app, false);
                 }
             }
         }
@@ -410,6 +389,39 @@ impl OwnerView {
             }
             self.rejected = true;
         }
+        Ok(InputDisposition::StateChanged)
+    }
+
+    fn step_owner_page(
+        &mut self,
+        app: &mut FilesApp,
+        forward: bool,
+    ) -> io::Result<InputDisposition> {
+        let entries = &app.state.entries;
+        let edge = if forward {
+            entries.last()
+        } else {
+            entries.first()
+        };
+        let cursor = edge
+            .map(crate::owner_channel::PageCursor::from_file_entry)
+            .ok_or_else(unexpected)?;
+        let (after, before) = if forward {
+            (Some(cursor), None)
+        } else {
+            (None, Some(cursor))
+        };
+        self.preview.clear();
+        self.rejected = false;
+        self.copy_conflict = false;
+        self.restore_conflict = false;
+        self.load_page(
+            app,
+            app.state.location.clone(),
+            after,
+            before,
+            Some(!forward),
+        )?;
         Ok(InputDisposition::StateChanged)
     }
 
@@ -1064,6 +1076,77 @@ mod tests {
         assert!(top >= 0);
         assert!(canvas.texts.iter().any(|line| line == "restore.txt"));
         assert!(canvas.fills[0].height <= 28);
+    }
+
+    #[test]
+    fn pointer_pages_use_owner_cursors_from_any_visible_row() {
+        let mut provider = InMemoryProvider::new();
+        for index in 0..70 {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..3 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let select_page = |view: &mut OwnerView, app: &mut FilesApp, label: &str, code| {
+            let mut canvas = OverlayCanvas::default();
+            view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::EnUs);
+            assert!(canvas.texts.contains(&label.to_string()));
+            let target = view
+                .pointer_controls
+                .iter()
+                .find(|(key, _)| *key == code)
+                .unwrap()
+                .1;
+            view.on_input(
+                app,
+                SurfaceInputEvent {
+                    kind: SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed: true,
+                        x: target.x as u16,
+                        y: target.y as u16,
+                    },
+                    ..key_input(0)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            select_page(&mut view, &mut app, "Next", 109),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-064");
+        assert_eq!(
+            app.state.focused,
+            app.state.entries.first().map(|entry| entry.id)
+        );
+        assert_eq!(
+            select_page(&mut view, &mut app, "Prev", 104),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-000");
+        assert_eq!(
+            app.state.focused,
+            app.state.entries.last().map(|entry| entry.id)
+        );
+        server.join().unwrap();
     }
 
     #[test]
