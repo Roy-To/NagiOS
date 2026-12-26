@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-use nagi_albert::browser_state::BrowserState;
+use nagi_albert::browser_state::{BrowserState, NavigationEventResult};
 use nagi_albert::chrome_surface::{place_page, render_chrome, PAGE_TOP};
 use nagi_albert::input::{address_key_action, chrome_action_at};
 use nagi_albert::navigation::{NavigationPhase, NavigationRequest};
@@ -37,11 +37,6 @@ struct FakeEngine {
 }
 
 impl FakeEngine {
-    fn load(&mut self, url: &str) -> &'static str {
-        *self = Self::default();
-        Self::title(url)
-    }
-
     fn title(url: &str) -> &'static str {
         match url {
             FIRST_PAGE => "Albert sample",
@@ -140,7 +135,7 @@ fn draw_text(frame: &mut [u8], mut x: u32, y: u32, room: u32, text: &str, color:
 
 struct Preview {
     state: BrowserState,
-    engine: FakeEngine,
+    engines: BTreeMap<TabId, FakeEngine>,
     tick: u64,
     panel: Option<PanelState>,
     locale: Locale,
@@ -151,7 +146,7 @@ impl Preview {
     fn new() -> Self {
         Self {
             state: BrowserState::new(),
-            engine: FakeEngine::default(),
+            engines: BTreeMap::new(),
             tick: 0,
             panel: None,
             locale: Locale::EnUs,
@@ -166,9 +161,23 @@ impl Preview {
             .unwrap_or("")
     }
 
+    fn active_engine(&self) -> Option<&FakeEngine> {
+        self.state
+            .active_tab_id()
+            .and_then(|tab| self.engines.get(&tab))
+    }
+
+    fn page(&self) -> Vec<u8> {
+        let url = self.url();
+        self.active_engine().map_or_else(
+            || FakeEngine::default().page(url),
+            |engine| engine.page(url),
+        )
+    }
+
     #[cfg(test)]
     fn scroll(&self) -> u8 {
-        self.engine.scroll
+        self.active_engine().map_or(0, |engine| engine.scroll)
     }
 
     fn dispatch(&mut self, action: Action) -> Result<(), String> {
@@ -182,6 +191,7 @@ impl Preview {
             ui::dispatch(&mut self.state, action, self.tick).map_err(|e| format!("{e:?}"))?;
         if let Some(tab) = closing.filter(|&tab| self.state.tab(tab).is_none()) {
             self.pending.remove(&tab);
+            self.engines.remove(&tab);
         }
         match outcome {
             BrowserChromeOutcome::Navigate(request) => {
@@ -189,7 +199,9 @@ impl Preview {
                 self.finish_navigation(request, false)?;
             }
             BrowserChromeOutcome::Changed if previous_tab != self.state.active_tab_id() => {
-                self.engine = FakeEngine::default();
+                if let Some(engine) = previous_tab.and_then(|tab| self.engines.get_mut(&tab)) {
+                    engine.wheel_remainder = 0;
+                }
             }
             _ => {}
         }
@@ -208,9 +220,14 @@ impl Preview {
                 "Fixture could not open the page",
             )
         } else {
-            let title = self.engine.load(&request.url);
-            self.state
-                .complete_navigation(request.tab_id, request.id, title, self.tick)
+            let title = FakeEngine::title(&request.url);
+            let outcome =
+                self.state
+                    .complete_navigation(request.tab_id, request.id, title, self.tick);
+            if matches!(outcome, Ok(NavigationEventResult::Applied)) {
+                self.engines.remove(&request.tab_id);
+            }
+            outcome
         };
         result.map(|_| ()).map_err(|e| format!("{e:?}"))
     }
@@ -234,11 +251,14 @@ impl Preview {
         };
         let tab = self.state.active_tab_id().ok_or("no active tab")?;
         self.tick += 1;
-        self.pending.remove(&tab);
-        let title = self.engine.load(destination);
-        self.state
-            .content_navigated(tab, destination, title, self.tick)
+        let outcome = self
+            .state
+            .content_navigated(tab, destination, FakeEngine::title(destination), self.tick)
             .map_err(|e| format!("{e:?}"))?;
+        if outcome == NavigationEventResult::Applied {
+            self.pending.remove(&tab);
+            self.engines.remove(&tab);
+        }
         Ok(())
     }
 
@@ -324,14 +344,14 @@ impl Preview {
     fn wheel(&mut self, delta: i16) {
         if let Some(panel) = &mut self.panel {
             panel.move_by(&self.state, -i32::from(delta) as isize / 120);
-        } else {
-            self.engine.wheel(delta);
+        } else if let Some(tab) = self.state.active_tab_id() {
+            self.engines.entry(tab).or_default().wheel(delta);
         }
     }
 
     fn frame(&self) -> Result<Vec<u8>, String> {
         let mut frame = vec![0; HEIGHT as usize * STRIDE];
-        let page = self.engine.page(self.url());
+        let page = self.page();
         place_page(&mut frame, WIDTH, HEIGHT, STRIDE, &page, HEIGHT - PAGE_TOP)
             .and_then(|_| render_chrome(&mut frame, WIDTH, HEIGHT, STRIDE, &ui::view(&self.state)))
             .map_err(|e| format!("{e:?}"))?;
@@ -473,6 +493,37 @@ mod tests {
     }
 
     #[test]
+    fn tabs_keep_independent_scroll_until_their_page_changes() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        let first = preview.state.active_tab_id().unwrap();
+        preview.command("wheel -360").unwrap();
+        assert_eq!(preview.scroll(), 3);
+
+        preview.dispatch(Action::NewTab).unwrap();
+        let second = preview.state.active_tab_id().unwrap();
+        preview.command("address https://example.test/ja").unwrap();
+        assert_eq!(preview.scroll(), 0);
+        preview.command("wheel -240").unwrap();
+
+        preview.dispatch(Action::SelectTab(first)).unwrap();
+        assert_eq!(preview.scroll(), 3);
+        preview.command("request https://example.test/ja").unwrap();
+        preview.open_link().unwrap();
+        preview.command("finish failed").unwrap();
+        assert_eq!(preview.scroll(), 3);
+        preview.command("request https://example.test/ja").unwrap();
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.scroll(), 0);
+
+        preview.dispatch(Action::SelectTab(second)).unwrap();
+        assert_eq!(preview.scroll(), 2);
+        preview.dispatch(Action::CloseTab(second)).unwrap();
+        assert_eq!(preview.scroll(), 0);
+        assert!(!preview.engines.contains_key(&second));
+    }
+
+    #[test]
     fn pointer_hits_only_the_painted_button_in_the_preview_footer() {
         let mut preview = Preview::new();
         let y = panels::NAV_Y + 3;
@@ -589,7 +640,7 @@ mod tests {
         let nav_start = panels::NAV_Y as usize * STRIDE;
         assert_eq!(
             &frame[PAGE_BYTES_START..nav_start],
-            &preview.engine.page(preview.url())[..nav_start - PAGE_BYTES_START]
+            &preview.page()[..nav_start - PAGE_BYTES_START]
         );
     }
 }
