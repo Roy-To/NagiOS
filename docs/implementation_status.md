@@ -9,9 +9,13 @@ final release evidence as open. No item is closed because a Host test alone
 exists, and the document does not reproduce private reports or remediation
 steps.
 
-This is a documentation change only. M29.05 remains open and release-blocking
-until the release candidate has fixed evidence for every row. Product Linux,
-QEMU, and target security acceptance were not run.
+The disposition rules and release gate distinguish an OPEN item from an
+explicit, responsible-owner non-blocker decision. Reassigning an OPEN item's
+tracking owner or due gate does not change its release decision. A Python Host
+regression checks the three documented outcomes; all 26 Python Host tests
+passed. M29.05 remains open and release-blocking until the release candidate
+has fixed evidence for every row. Product Linux, QEMU, and target security
+acceptance were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 

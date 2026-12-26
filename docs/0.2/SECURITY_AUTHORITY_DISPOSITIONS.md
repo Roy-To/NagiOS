@@ -14,11 +14,15 @@ reproducible in this file.
 
 ## Disposition rules
 
-- An open item blocks the 0.2 release until a fixed revision links the change
-  and negative tests, or the responsible security/authority owner records why
-  it is not a release blocker. A missing proof is not a clean disposition.
+- An item whose current disposition is **OPEN** blocks the 0.2 release until a
+  fixed revision links the change and negative tests, or the responsible
+  security/authority owner records why it is **NOT A RELEASE BLOCKER**. An
+  explicit non-blocker decision records its public-safe reason and fixed
+  revision. A missing proof is not a clean disposition.
 - Closing an item requires its release condition to be met. A merged change by
   itself is not enough when the item also requires a target or restart test.
+- Reassignment changes only the tracking owner or gate; it never changes an
+  OPEN disposition or the release decision.
 - Private vulnerability reports are handled through GitHub private reporting
   and are not reproduced here. Before release, the security owner must record a
   separate private confirmation that no unresolved report remains.
@@ -36,7 +40,19 @@ reproducible in this file.
 | NOTIFY-01 | Notification actions | Action activation still needs a reviewed disposition combining visibility/read authority with action authority. Public tracking is in #1091 and its continuation Draft #1195. | **OPEN — code and target evidence.** | The fixed release revision enforces both requirements without revealing an unreadable item, and the negative target cases pass. |
 | CONTRACT-01 | Public contract | The 0.2 public contract must not expose a first-party-only secret API. Draft #1201 adds a Host inspection; it is not merged. | **OPEN — review and integration evidence.** | The public-contract check is present at the release commit and passes with negative controls. |
 | KERNEL-01 | Kernel boundary | Product policy must remain outside a modified kernel. The current pin records no downstream patch, and Draft #1207 adds a Host guard. | **OPEN — review and integration evidence.** | The release commit retains an unmodified upstream kernel plus ordinary configuration, or a separately reviewed architecture decision replaces it; the guard passes. |
-| RELEASE-01 | Release gate | There is no final 0.2 release candidate with a complete security/authority negative run tied to its immutable source and build fingerprint. | **OPEN — release evidence.** | The release gate links a fixed Linux candidate, the negative permission suite, restart cases, service failures, and the private-report confirmation; all blockers above are closed or explicitly reassigned with an owner and due gate. |
+| RELEASE-01 | Release gate | There is no final 0.2 release candidate with a complete security/authority negative run tied to its immutable source and build fingerprint. | **OPEN — release evidence.** | The release gate links a fixed Linux candidate, the negative permission suite, restart cases, service failures, and the private-report confirmation; every other row has a recorded disposition: closed with fixed evidence or **NOT A RELEASE BLOCKER** after an explicit decision by the responsible security/authority owner. Reassignment alone does not satisfy this condition. |
 
-The 0.2 release must not claim M29.05 PASS while any row above remains open or
-while the private-report confirmation is absent.
+## Disposition decision examples
+
+An explicit owner decision in these examples records a public-safe reason at a
+fixed revision. It changes the current disposition; an assignment or due gate
+does not.
+
+| Example | Release decision |
+| --- | --- |
+| OPEN with no reassignment | BLOCK |
+| OPEN after reassignment | BLOCK |
+| NOT A RELEASE BLOCKER after explicit owner decision | DOES NOT BLOCK THIS ITEM |
+
+The 0.2 release must not claim M29.05 PASS while any row above remains OPEN,
+any disposition is missing, or the private-report confirmation is absent.
