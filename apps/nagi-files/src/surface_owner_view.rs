@@ -338,6 +338,8 @@ impl OwnerView {
                             pressed: true,
                         },
                     }
+                } else if let Some(id) = self.trash_row_at(x, y) {
+                    return Ok(self.select_trash_row(id));
                 } else {
                     return self.select_pointer_row(app, x, y);
                 }
@@ -432,6 +434,23 @@ impl OwnerView {
             Some(!forward),
         )?;
         Ok(InputDisposition::StateChanged)
+    }
+
+    fn trash_row_at(&self, x: i32, y: i32) -> Option<ResourceId> {
+        self.trash_pointer_rows.iter().find_map(|&(id, rect)| {
+            ((rect.x..rect.x + rect.width).contains(&x)
+                && (rect.y..rect.y + rect.height).contains(&y))
+            .then_some(id)
+        })
+    }
+
+    fn select_trash_row(&mut self, id: ResourceId) -> InputDisposition {
+        if self.keys.select_trash(&self.trash, id) {
+            self.wheel = VerticalWheel::default();
+            InputDisposition::StateChanged
+        } else {
+            InputDisposition::Unchanged
+        }
     }
 
     fn select_pointer_row(
@@ -1095,6 +1114,31 @@ mod tests {
         let (id, bounds) = view.trash_pointer_rows[0];
         assert_eq!(id, crate::ResourceId(5));
         assert_eq!((bounds.x, bounds.y, bounds.height), (6, top + 14, 12));
+
+        view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
+        let (first_id, first_row) = view.trash_pointer_rows[0];
+        assert_ne!(first_id, id);
+        let click = |button, pressed| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x: first_row.x as u16,
+                y: first_row.y as u16,
+            },
+            ..key_input(0)
+        };
+        for event in [click(2, true), click(1, false)] {
+            assert_eq!(
+                view.on_input(&mut app, event).unwrap(),
+                InputDisposition::Unchanged
+            );
+            assert_eq!(view.keys.trash_selection(&view.trash), Some(id));
+        }
+        assert_eq!(
+            view.on_input(&mut app, click(1, true)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
 
         view.keys.begin_restore_as(
             id,
