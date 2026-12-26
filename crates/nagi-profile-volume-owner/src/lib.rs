@@ -1392,6 +1392,18 @@ mod tests {
         );
         assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
 
+        let other_key = ObjectId(object_id.0 + 1);
+        assert_eq!(
+            storage.with_active_snapshot(|_, provider| {
+                provider.compare_and_replace(other_key, Some(first.revision), b"wrong key")
+            }),
+            Ok(ConditionalWriteOutcome::NotApplied {
+                error: SingleObjectSnapshotStorageError::ObjectIdMismatch
+            })
+        );
+        assert!(!path.join(format!("{:016x}", other_key.0)).exists());
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
         let stale = storage
             .with_active_snapshot(|key, provider| {
                 assert_eq!(
