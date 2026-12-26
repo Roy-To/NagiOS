@@ -121,6 +121,24 @@ fn busy_cancel_and_later_request_do_not_publish_the_first_answer() {
 }
 
 #[test]
+fn a_cancel_for_another_request_keeps_the_active_request_running() {
+    let mut fixture = Fixture::start(true);
+    fixture.start_work(1);
+    fixture.send(2, Client::Cancel);
+    fixture.send(3, Client::Start("next".into()));
+    assert_eq!(
+        fixture.next(),
+        (3, Message::Terminal(Terminal::Failed(Failure::Busy)))
+    );
+    fixture.send(1, Client::Cancel);
+    assert_eq!(
+        fixture.next(),
+        (1, Message::Terminal(Terminal::Failed(Failure::Cancelled)))
+    );
+    fixture.disconnect_and_wait(true);
+}
+
+#[test]
 fn held_work_expires_and_next_question_can_finish() {
     let mut fixture = Fixture::start(true);
     fixture.start_work(1);
