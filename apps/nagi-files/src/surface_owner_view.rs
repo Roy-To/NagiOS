@@ -873,8 +873,18 @@ mod tests {
     }
 
     #[test]
-    fn narrow_files_view_keeps_a_pointer_exit_from_browsing_and_name_input() {
-        let (stream, _owner) = UnixStream::pair().unwrap();
+    fn narrow_files_view_keeps_a_pointer_exit_from_each_mode() {
+        let (stream, mut owner) = UnixStream::pair().unwrap();
+        let owner = thread::spawn(move || {
+            let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::List { trash: true, .. }));
+            let reply = Reply::TrashListed {
+                entries: Vec::new(),
+            };
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+        });
         let mut view = OwnerView::new(stream);
         let mut app = FilesApp::new(Location::root());
         let press_visible_button = |view: &mut OwnerView, app: &mut FilesApp, label| {
@@ -911,6 +921,18 @@ mod tests {
             InputDisposition::StateChanged
         );
         assert!(view.name_input().is_none());
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(20)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        owner.join().unwrap();
+        assert!(view.keys.in_trash());
+        assert_eq!(
+            press_visible_button(&mut view, &mut app, "files.pointer.back"),
+            InputDisposition::StateChanged
+        );
+        assert!(!view.keys.in_trash());
         assert_eq!(
             press_visible_button(&mut view, &mut app, "files.pointer.close"),
             InputDisposition::Close
