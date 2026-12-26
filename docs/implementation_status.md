@@ -1,18 +1,56 @@
-## Kernel boundary excludes Nagi product policy — 2026-12-26
+# Home stops waiting for its owner — 2026-12-25
 
-Status: **PARTIAL for 0.2-M09; Host source inspection added.**
-`tests/test_kernel_policy_boundary.py` checks the fixed Linux 6.18.65 kernel
-input used by Nagi. It requires an empty downstream patch list, no patch files
-in the kernel pin, and no `patch -p`, `git apply`, or `quilt import` command in
-the build script. The Kconfig fragment must contain only ordinary Kconfig
-assignments, must not introduce `CONFIG_NAGI_*`, and every value must agree with
-the checked-in full upstream configuration and the manifest's required symbols.
+Status: **PARTIAL for 0.2-M26; PID 1 does not answer Home yet.** Home gives up
+on the app list 2 seconds after its process started, and on opening an app after
+3 seconds. It goes on reading keys and drawing while it waits. After a limit it
+closes the owner channel, says that the list could not be loaded or that the app
+could not be opened, and stays open.
 
-The negative controls inject a downstream patch declaration, a patch file, a
-patch command, a Nagi-specific Kconfig symbol, and a full-config mismatch; each
-must be reported. The checked-in boundary has no finding. This is a Host source
-inspection only: no kernel build or QEMU boot was run here, so an existing
-manifest build receipt is not treated as a new acceptance result.
+If Home ends without having read the answer to an open, it exits with a code
+other than 0, so PID 1 must not start the app. Both limits are first guesses, to
+be measured in boot tests. The tests ran on a macOS host against a simulated
+owner. Product Linux and QEMU were not run.
+
+# Home owner-channel client — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; client only, with no PID 1 connection yet.**
+`nagi-home-product` now adopts an optional connected AF_UNIX owner stream on
+descriptor 4 and uses `nagi-home-owner-channel` version 1 to list apps and send
+the selected app back. The product keeps its existing unreadable-list state
+when PID 1 supplies no owner stream or answers `apps_unavailable`; it renders a
+successful empty list separately. `open_refused` keeps Home open on that app
+with localized English and Japanese text, and `open_accepted` exits cleanly so
+PID 1 can start the app after Home is gone.
+
+A successful owner listing supplies Home's local `apps.discover` filter so the
+listed apps can be found in Search and sent back for opening; PID 1 still
+decides whether to accept the open. An unavailable listing supplies no search
+permission. Known Settings and Calendar IDs use the Home catalog's English and
+Japanese names instead of the owner-supplied manifest name.
+
+The Host tests cover both listing states, refusal followed by a different
+accepted app, search and opening through the owner channel, the unavailable
+listing remaining unauthorized, known-name localization in both languages,
+and the localized refusal status and its glyphs. The pinned
+`nightly-2025-08-01` aarch64 macOS Host passed 152 tests and warning-denied
+all-targets Clippy. The x86-64 Linux all-targets check passed; product Linux
+execution and QEMU were not run. PID 1, manifests, images, storage, Session and
+workflows are unchanged, and the current image still supplies no descriptor 4.
+
+## Home owner channel contract, version 1 — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; used by the feature-gated Home client.**
+`crates/nagi-home-owner-channel` holds the frames, types, limits and message
+order for listing apps, opening one and searching files and notes, between Home
+and PID 1. It also keeps the order of the answers when a request overtakes a
+search. It checks form only: PID 1 still has to decide whether an app is
+installed, startable and permitted, and no search runs behind it yet.
+
+The Home product's `linux-product-entry` feature enables the dependency,
+and the Home surface uses the client to list and open apps. The PID 1
+responder and the package/image provision of the owner descriptor are still
+pending in this change.
+The contract tests ran on macOS Host; product Linux and QEMU were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
@@ -60,6 +98,40 @@ wire format, product code, manifest, storage format, or package was changed.
 The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
 `nagi-action-ipc` library tests and warning-denied all-targets Clippy.
 Product Linux and QEMU were not run.
+
+## M17 action risk and common model coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host evidence only.** The Files Action API now
+checks the catalogued descriptor's risk before dispatch. An `Unknown` risk
+returns `ConfirmationRequired` before the service can run, while the current
+`Read`, `Modify`, and `Destructive` descriptors retain their explicit dispatch
+paths. The regression also requires every current catalog entry to have an
+explicit risk and keeps permanent deletion destructive and confirmation-bound.
+
+M17.04 now has a public-contract regression showing that a first-party Notes
+identity gets no undeclared intent route and no implicit capability path: the
+same undeclared intent is rejected and the same capability request reaches the
+resolver and is denied for first-party and synthetic third-party identities.
+No product code or public contract was changed for this coverage.
+
+M17.05 now has a Host integration regression that performs a real Notes create
+and a real Files rename. Both operations advance the shared Activity,
+checkpoint, and revision stores, appear through `OpenActivityEvent`, and expose
+their checkpoints through `OpenCheckpoint`. The shared ObjectId plus the
+Activity/checkpoint action types are the common model exercised here; the test
+does not claim a new public Action schema.
+
+On the pinned `nightly-2025-08-01` aarch64 macOS Host, `nagi-files` passed 156
+library tests plus seven preview acceptance tests, `nagi-pkg` passed 24 unit
+tests (one existing artifact-dependent test ignored), three manifest CLI
+tests, six diagnostic tests, and two README-flow tests, and
+`nagi-first-party-integration` passed 35 library tests plus the new integration
+test. Warning-denied all-target Clippy passed for `nagi-pkg` and the integration
+crate; `nagi-files` passed with its three pre-existing warnings limited to the
+unchanged files and lint names. Targeted rustfmt and `git diff --check` passed.
+Public API, wire, storage format, manifest, workflow, authentication, Session,
+storage ownership, signatures, and `nagi-init` are unchanged. Product Linux and
+QEMU were not run.
 
 ## Home has a product executable and session — 2026-12-24
 

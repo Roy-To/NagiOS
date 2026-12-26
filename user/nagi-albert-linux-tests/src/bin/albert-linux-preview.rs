@@ -1,0 +1,333 @@
+//! Linux Host entry for Albert with fixed, network-free page images.
+use std::io::{self, BufRead, Write};
+
+use nagi_albert::browser_state::BrowserState;
+use nagi_albert::chrome_surface::{place_page, render_chrome, PAGE_TOP};
+use nagi_albert::input::{address_key_action, chrome_action_at};
+use nagi_albert::ui::{self, BrowserChromeAction as Action, BrowserChromeOutcome};
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 200;
+const STRIDE: usize = WIDTH as usize * 4;
+#[cfg(test)]
+const PAGE_BYTES_START: usize = PAGE_TOP as usize * STRIDE;
+#[allow(dead_code)]
+#[path = "../../../nagi-init/src/font_japanese_generated.rs"]
+mod font;
+
+const FIRST_PAGE: &str = "https://example.test/en";
+const SECOND_PAGE: &str = "https://example.test/ja";
+const LINK_X: std::ops::Range<u32> = 12..132;
+const LINK_Y: std::ops::Range<u32> = 10..30;
+const MAX_SCROLL: u8 = 6;
+
+#[derive(Default)]
+struct FakeEngine {
+    scroll: u8,
+    wheel_remainder: i32,
+}
+
+impl FakeEngine {
+    fn load(&mut self, url: &str) -> &'static str {
+        *self = Self::default();
+        Self::title(url)
+    }
+
+    fn title(url: &str) -> &'static str {
+        match url {
+            FIRST_PAGE => "Albert sample",
+            SECOND_PAGE => "メモ",
+            _ => "Fixture",
+        }
+    }
+
+    fn wheel(&mut self, delta: i16) {
+        let units = self.wheel_remainder + i32::from(delta);
+        self.scroll = (i32::from(self.scroll) - units / 120).clamp(0, i32::from(MAX_SCROLL)) as u8;
+        self.wheel_remainder = units % 120;
+    }
+
+    fn page(&self, url: &str) -> Vec<u8> {
+        let background = match url {
+            FIRST_PAGE => [224, 241, 236, 255],
+            SECOND_PAGE => [245, 232, 214, 255],
+            _ => [230, 233, 239, 255],
+        };
+        let mut pixels = Vec::with_capacity((HEIGHT - PAGE_TOP) as usize * STRIDE);
+        for y in 0..HEIGHT - PAGE_TOP {
+            for x in 0..WIDTH {
+                let color = if LINK_X.contains(&x) && LINK_Y.contains(&y) {
+                    [27, 99, 118, 255]
+                } else if x >= 12
+                    && x < 196 - u32::from(self.scroll) * 8
+                    && (48..114).contains(&y)
+                    && (y + u32::from(self.scroll) * 5) % 15 < 3
+                {
+                    [67, 92, 105, 255]
+                } else {
+                    background
+                };
+                pixels.extend_from_slice(&color);
+            }
+        }
+        let mut x = 20;
+        for character in Self::title(url).chars() {
+            let (rows, width) = fixture_glyph(character);
+            for (dy, bits) in rows.iter().enumerate() {
+                for dx in 0..width {
+                    if bits & (1 << (width - dx - 1)) != 0 {
+                        let index = (15 + dy) * STRIDE + (x + dx) * 4;
+                        pixels[index..index + 4].copy_from_slice(&[248, 248, 248, 255]);
+                    }
+                }
+            }
+            x += width + 1;
+        }
+        pixels
+    }
+}
+
+fn fixture_glyph(character: char) -> ([u16; 9], usize) {
+    if character.is_ascii() {
+        let table = font::APP_SMALL_ASCII_GLYPHS_7X9;
+        let index = table
+            .binary_search_by_key(&(character as u8), |(code, _)| *code)
+            .expect("known fixture glyph");
+        (table[index].1, 7)
+    } else {
+        let table = font::JAPANESE_GLYPHS;
+        let index = table
+            .binary_search_by_key(&(character as u32), |(code, _)| *code)
+            .expect("known fixture glyph");
+        (table[index].1, 9)
+    }
+}
+
+struct Preview {
+    state: BrowserState,
+    engine: FakeEngine,
+    tick: u64,
+}
+
+impl Preview {
+    fn new() -> Self {
+        Self {
+            state: BrowserState::new(),
+            engine: FakeEngine::default(),
+            tick: 0,
+        }
+    }
+
+    fn url(&self) -> &str {
+        self.state
+            .active_tab()
+            .and_then(|tab| tab.navigation().current_url())
+            .unwrap_or("")
+    }
+
+    #[cfg(test)]
+    fn scroll(&self) -> u8 {
+        self.engine.scroll
+    }
+
+    fn dispatch(&mut self, action: Action) -> Result<(), String> {
+        let previous_tab = self.state.active_tab_id();
+        self.tick += 1;
+        let outcome =
+            ui::dispatch(&mut self.state, action, self.tick).map_err(|e| format!("{e:?}"))?;
+        match outcome {
+            BrowserChromeOutcome::Navigate(request) => {
+                let title = self.engine.load(&request.url);
+                self.state
+                    .complete_navigation(request.tab_id, request.id, title, self.tick)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            BrowserChromeOutcome::Changed if previous_tab != self.state.active_tab_id() => {
+                self.engine = FakeEngine::default();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn open_link(&mut self) -> Result<(), String> {
+        let destination = if self.url() == FIRST_PAGE {
+            SECOND_PAGE
+        } else {
+            FIRST_PAGE
+        };
+        let tab = self.state.active_tab_id().ok_or("no active tab")?;
+        self.tick += 1;
+        let title = self.engine.load(destination);
+        self.state
+            .content_navigated(tab, destination, title, self.tick)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
+    fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
+        if let Some(action) = chrome_action_at(&ui::view(&self.state), WIDTH, x, y) {
+            return self.dispatch(action);
+        }
+        if LINK_X.contains(&x) && y.checked_sub(PAGE_TOP).is_some_and(|y| LINK_Y.contains(&y)) {
+            return self.open_link();
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, code: u16, control: bool, shifted: bool) -> Result<(), String> {
+        let action = match (control, code) {
+            (true, 20) => Some(Action::NewTab),
+            (true, 38) => Some(Action::FocusAddressBar),
+            (true, 105) => self
+                .state
+                .active_tab_id()
+                .filter(|&tab| self.state.can_go_back(tab))
+                .map(|_| Action::Back),
+            (true, 15) => {
+                let view = ui::view(&self.state);
+                view.tabs
+                    .iter()
+                    .position(|tab| tab.active)
+                    .map(|index| Action::SelectTab(view.tabs[(index + 1) % view.tabs.len()].id))
+            }
+            _ if self.state.address_bar().is_focused() => {
+                address_key_action(code, control, shifted)
+            }
+            (false, 28 | 96) => return self.open_link(),
+            _ => None,
+        };
+        action.map_or(Ok(()), |action| self.dispatch(action))
+    }
+
+    fn wheel(&mut self, delta: i16) {
+        self.engine.wheel(delta);
+    }
+
+    fn frame(&self) -> Result<Vec<u8>, String> {
+        let mut frame = vec![0; HEIGHT as usize * STRIDE];
+        let page = self.engine.page(self.url());
+        place_page(&mut frame, WIDTH, HEIGHT, STRIDE, &page, HEIGHT - PAGE_TOP)
+            .and_then(|_| render_chrome(&mut frame, WIDTH, HEIGHT, STRIDE, &ui::view(&self.state)))
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(frame)
+    }
+
+    fn command(&mut self, line: &str) -> Result<(), String> {
+        if let Some(address) = line.strip_prefix("address ") {
+            self.dispatch(Action::SetAddressText(address.to_owned()))?;
+            return self.dispatch(Action::SubmitAddress);
+        }
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["click", x, y] => self.click(
+                x.parse().map_err(|_| "invalid x")?,
+                y.parse().map_err(|_| "invalid y")?,
+            ),
+            ["wheel", delta] => {
+                self.wheel(delta.parse().map_err(|_| "invalid wheel delta")?);
+                Ok(())
+            }
+            ["key", code] => self.key(code.parse().map_err(|_| "invalid key code")?, false, false),
+            ["key", "ctrl", code] => {
+                self.key(code.parse().map_err(|_| "invalid key code")?, true, false)
+            }
+            _ => Err("expected address, click, wheel, or key command".to_owned()),
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut preview = Preview::new();
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            preview.command(&line).map_err(io::Error::other)?;
+        }
+    }
+    let frame = preview.frame().map_err(io::Error::other)?;
+    let mut output = io::stdout().lock();
+    write!(output, "P6\n{WIDTH} {HEIGHT}\n255\n")?;
+    for pixel in frame.chunks_exact(4) {
+        output.write_all(&pixel[..3])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_link_wheel_back_and_tab_use_the_existing_chrome() {
+        let mut preview = Preview::new();
+        let blank = preview.frame().unwrap();
+        preview.click(90, 30).unwrap();
+        assert!(preview.state.address_bar().is_focused());
+        preview.click(20, PAGE_TOP + 16).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+        let page = preview.frame().unwrap();
+        assert_ne!(page, blank);
+        preview.wheel(-120);
+        assert_eq!(preview.scroll(), 1);
+        let scrolled = preview.frame().unwrap();
+        assert_eq!(&scrolled[..PAGE_BYTES_START], &page[..PAGE_BYTES_START]);
+        assert_ne!(&scrolled[PAGE_BYTES_START..], &page[PAGE_BYTES_START..]);
+
+        preview.click(20, PAGE_TOP + 16).unwrap();
+        assert_eq!(preview.url(), SECOND_PAGE);
+        preview.click(12, 30).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+
+        preview.click(WIDTH - 2, 10).unwrap();
+        assert_eq!(preview.state.tabs().len(), 2);
+        assert_ne!(preview.url(), FIRST_PAGE);
+        preview.click(8, 10).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+    }
+
+    #[test]
+    fn english_and_japanese_fixtures_render_page_text_below_the_chrome() {
+        let mut preview = Preview::new();
+        let mut title_frames = Vec::new();
+        for (url, title) in [(FIRST_PAGE, "Albert sample"), (SECOND_PAGE, "メモ")] {
+            preview.command(&format!("address {url}")).unwrap();
+            assert_eq!(ui::view(&preview.state).page_title, title);
+            let frame = preview.frame().unwrap();
+            let label_start = PAGE_BYTES_START + 15 * STRIDE;
+            let label_end = label_start + 9 * STRIDE;
+            assert!(frame[label_start..label_end]
+                .chunks_exact(4)
+                .any(|pixel| pixel == [248, 248, 248, 255]));
+            title_frames.push(frame[..PAGE_BYTES_START].to_vec());
+        }
+        assert_ne!(title_frames[0], title_frames[1]);
+    }
+
+    #[test]
+    fn keyboard_address_navigation_and_page_activation_render_a_frame() {
+        let mut preview = Preview::new();
+        preview.key(38, true, false).unwrap();
+        // US evdev codes for example.test/en.
+        for code in [18, 45, 30, 50, 25, 38, 18, 52, 20, 18, 31, 20, 53, 18, 49] {
+            preview.key(code, false, false).unwrap();
+        }
+        preview.key(28, false, false).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+        preview.key(28, false, false).unwrap();
+        assert_eq!(preview.url(), SECOND_PAGE);
+        preview.key(105, true, false).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+        preview.key(20, true, false).unwrap();
+        assert_eq!(preview.state.tabs().len(), 2);
+        preview.key(15, true, false).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+        let long = format!("address https://example.test/{}", "x".repeat(230));
+        preview.command(&long).unwrap();
+        let frame = preview.frame().unwrap();
+        assert_eq!(frame.len(), (WIDTH * HEIGHT * 4) as usize);
+        assert_eq!(
+            &frame[PAGE_BYTES_START..],
+            preview.engine.page(preview.url())
+        );
+    }
+}

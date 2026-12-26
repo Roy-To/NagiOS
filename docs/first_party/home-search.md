@@ -109,10 +109,21 @@ list only and takes up to 256 bytes of text. The session starts nothing: it ends
 with the typed action the user chose, and its caller decides what to do.
 
 `nagi-home-product` is the executable. It takes `--locale en-US` or `ja-JP` and
-the surface on descriptor 3. **Nothing gives it the installed apps or carries out
-an action yet**, so it uses `NoAppList`, claims no permission and says that the
-app list could not be loaded. It never shows fixture apps. No package or image
-contains it. The way to hand over the list and the chosen app is not decided.
+the surface on descriptor 3. PID 1 may also give it the version 1 Home owner
+channel on descriptor 4. Home then reads the apps the owner permits and sends
+the one chosen by the user back to the owner before exiting. An unavailable
+owner listing is shown as a failed load, separately from a successful empty
+list. A refused open keeps Home visible and selects that app with a localized
+message; an accepted open exits cleanly so PID 1 can start the app after Home
+is gone. A successful owner listing lets Home search the shown apps and send
+the selected one back; an unavailable listing grants no search permission, and
+PID 1 still decides whether to open the app. Home never treats those entries as
+its own authority. Settings and Calendar use the Home catalog's localized
+names in both languages, whatever display names their owner sends.
+
+PID 1 does not supply descriptor 4 yet. Without it the executable uses
+`NoAppList`, claims no permission and says that the app list could not be
+loaded. It never shows fixture apps. No package or image contains it.
 
 ## Verification and remaining runtime integration
 

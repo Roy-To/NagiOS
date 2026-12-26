@@ -138,7 +138,9 @@ fn calendar_key_event(event: SurfaceInputEvent) -> Option<InputEvent> {
             code,
             value: if pressed { 1 } else { 0 },
         }),
-        SurfaceInputKind::PointerMotion { .. } | SurfaceInputKind::PointerButton { .. } => None,
+        SurfaceInputKind::PointerMotion { .. }
+        | SurfaceInputKind::PointerButton { .. }
+        | SurfaceInputKind::PointerWheel { .. } => None,
     }
 }
 

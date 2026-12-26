@@ -56,6 +56,10 @@ impl FilesSurfaceAdapter {
         self.client.initialize()
     }
 
+    pub(crate) fn negotiate_launched_pointer_wheel(&mut self) -> Result<(), SurfaceClientError> {
+        self.client.negotiate_launched_pointer_wheel()
+    }
+
     /// Split frame output, blocking physical input, and cancellation according
     /// to the shared C2 contract. The input reader must not block the app loop.
     pub fn into_split(
