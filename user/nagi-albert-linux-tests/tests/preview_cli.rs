@@ -255,3 +255,22 @@ fn closing_the_drawn_active_tab_keeps_the_other_pending_request() {
     let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
     assert_eq!(&completed[page.clone()], &japanese[page]);
 }
+
+#[test]
+fn an_empty_bookmark_list_ignores_row_activation_and_restores_the_page_on_dismissal() {
+    let initial = "language ja-JP\naddress https://example.test/ja\nwheel -240\n";
+    let panel = format!("{initial}click 108 177\n");
+    let page = render_preview(initial);
+    let empty = render_preview(&panel);
+    assert!(empty != page, "the list did not draw its empty state");
+
+    let attempted = format!("{panel}click 42 93\nkey 28\nwheel -600\n");
+    assert!(
+        render_preview(&attempted) == empty,
+        "an empty list accepted input for a missing row"
+    );
+    assert!(
+        render_preview(&format!("{attempted}click 108 177\n")) == page,
+        "dismissing the list did not restore the previous scroll position"
+    );
+}
