@@ -3279,6 +3279,114 @@ fn m14_04_persistence_policy_may_add_redaction_to_public_values() {
     }));
 }
 
+fn assert_activation_denial_is_recorded_as(
+    denied: NotificationOperation,
+    expected: NotificationEventCode,
+    other: NotificationEventCode,
+) {
+    let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![action("notes.open")],
+        ),
+    );
+    let open = ActionId::new("notes.open").unwrap();
+    diagnostics.events.borrow_mut().clear();
+    shared.0.borrow_mut().denied = vec![denied];
+    let response = match denied {
+        NotificationOperation::Read => NotificationError::NotFound,
+        _ => NotificationError::PermissionDenied,
+    };
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &open),
+        Err(response)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+    let events = diagnostics.events.borrow().clone();
+    let denial = |code| {
+        events.iter().any(|event: &NotificationDiagnosticEvent| {
+            event.code == code
+                && event.notification_id == Some(id)
+                && event.reason == Some(NotificationReasonCode::PermissionDenied)
+        })
+    };
+    assert!(denial(expected), "{denied:?}: {events:?}");
+    assert!(!denial(other), "{denied:?}: {events:?}");
+    shared.0.borrow_mut().denied.clear();
+    assert!(service.activate_action(&caller("A"), id, &open).is_ok());
+    assert_eq!(shared.0.borrow().action_provider_calls, 1);
+}
+
+#[test]
+fn m14_05_action_activation_does_not_expose_unreadable_notification_state() {
+    let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+    let publish_record = |service: &mut _| {
+        publish(
+            service,
+            "A",
+            request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                Priority::Normal,
+                Some(Timestamp(200)),
+                None,
+                vec![action("notes.open")],
+            ),
+        )
+    };
+    let active = publish_record(&mut service);
+    let dismissed = publish_record(&mut service);
+    service.dismiss(&caller("A"), dismissed).unwrap();
+    let missing = NotificationId::new([0xff; MAX_NOTIFICATION_ID_BYTES]).unwrap();
+    let open = ActionId::new("notes.open").unwrap();
+    let no_action = ActionId::new("notes.missing").unwrap();
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Read];
+    for (id, action_id) in [
+        (active, &open),
+        (active, &no_action),
+        (dismissed, &open),
+        (missing, &open),
+    ] {
+        assert_eq!(
+            service.activate_action(&caller("A"), id, action_id),
+            Err(NotificationError::NotFound)
+        );
+    }
+    clock.set(201);
+    assert_eq!(
+        service.activate_action(&caller("A"), active, &open),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+}
+
+#[test]
+fn m14_05_activation_requires_current_read_and_records_it_as_a_capability_denial() {
+    assert_activation_denial_is_recorded_as(
+        NotificationOperation::Read,
+        NotificationEventCode::CapabilityDenied,
+        NotificationEventCode::ActionDenied,
+    );
+}
+
+#[test]
+fn m14_05_missing_resolve_action_is_recorded_as_an_action_denial() {
+    assert_activation_denial_is_recorded_as(
+        NotificationOperation::ResolveAction,
+        NotificationEventCode::ActionDenied,
+        NotificationEventCode::CapabilityDenied,
+    );
+}
+
 #[test]
 fn m14_05_provider_sees_only_the_stored_descriptor_and_its_failure_fails_closed() {
     let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
@@ -3502,4 +3610,81 @@ fn m14_06_released_deferred_item_keeps_publish_time_order_and_delivery_state() {
             until: Timestamp(200)
         }
     );
+}
+
+#[test]
+fn notification_service_restores_read_and_dismissed_states_in_a_fresh_instance() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, _) = make_service(quota);
+    let make_notice = |title| {
+        request(
+            "app.notes",
+            public_text(title),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let read = publish(&mut service, "A", make_notice("read"));
+    let dismissed = publish(&mut service, "A", make_notice("dismissed"));
+    let other = publish(&mut service, "B", make_notice("other profile"));
+    service.mark_read(&caller("A"), read).unwrap();
+    service.dismiss(&caller("A"), dismissed).unwrap();
+    let before_a = store.snapshot("A").unwrap();
+    let before_b = store.snapshot("B").unwrap();
+    drop(service);
+
+    // Rebuild the Host service from snapshots captured at successful commits.
+    // The production persistence adapter is outside this reference test.
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), before_a.clone());
+    persistence
+        .inner
+        .inject_snapshot("B".into(), before_b.clone());
+    let (mut reopened, _, _, after, _) = service_with_ids(
+        quota,
+        PolicyFailureMode::Reject,
+        persistence,
+        SequenceIds::increasing(10),
+    );
+    let active = query_active(&mut reopened, "A");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, read);
+    assert_eq!(active[0].read_state, ReadState::Read);
+    let dismissed_rows = reopened
+        .query(
+            &caller("A"),
+            NotificationQuery {
+                limit: 10,
+                lifecycle: Some(LifecycleState::Dismissed),
+                ..NotificationQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dismissed_rows.len(), 1);
+    assert_eq!(dismissed_rows[0].id, dismissed);
+    assert_eq!(dismissed_rows[0].read_state, ReadState::Read);
+    assert_eq!(query_active(&mut reopened, "B")[0].id, other);
+    assert_eq!(after.snapshot("A"), Some(before_a));
+    assert_eq!(after.snapshot("B"), Some(before_b.clone()));
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    after.fail_next_commit.set(true);
+    assert!(reopened
+        .publish(&caller("A"), make_notice("not committed"))
+        .is_err());
+    assert_eq!(query_active(&mut reopened, "A")[0].id, read);
+
+    let new_notice = publish(&mut reopened, "A", make_notice("after restart"));
+    let ids: Vec<_> = query_active(&mut reopened, "A")
+        .into_iter()
+        .map(|notice| notice.id)
+        .collect();
+    assert_eq!(ids, [read, new_notice]);
+    assert_eq!(after.snapshot("B"), Some(before_b));
+    assert_eq!(after.commit_attempts.get(), 2);
 }

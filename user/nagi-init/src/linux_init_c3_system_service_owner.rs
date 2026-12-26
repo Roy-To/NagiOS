@@ -3196,11 +3196,10 @@ fn retire_owner_state_until(
                 retire_owner_state_effect_until(state, deadline, poll_interval)?;
                 return Err(c3_journal_io_error(C3SlotJournalError::Unknown));
             }
-            let transition_result = journal.transition_next_until(
+            let transition_result = journal.transition_retired_until(
                 catalog_generation,
                 c3_launch_generation,
                 scope_binding_digest,
-                C3SlotState::ClearedAndAbsent,
                 deadline,
                 || retire_owner_state_effect_until(state, deadline, poll_interval),
             );
@@ -4099,6 +4098,20 @@ fn poll_and_record_absence_until(
             super::log_pid1_stderr(format_args!(
                 "nagi-init: release Identity exit code={:?} signal={:?}",
                 status.exit_code, status.signal
+            ));
+        }
+        if let (Some(launch), Some(status)) = (&observed_launch, exact_exit) {
+            let event = super::linux_service_lifecycle_log::Observation::from_exit(
+                status.exit_code,
+                status.signal,
+            );
+            super::log_pid1_stderr(format_args!(
+                "{}",
+                event.line(
+                    &launch.scope.service_id,
+                    launch.scope.catalog_generation.get(),
+                    launch.scope.c3_launch_generation.get(),
+                )
             ));
         }
         record_current_absent_after_reap(state, deadline, observed_launch.as_ref(), exact_exit)?;
