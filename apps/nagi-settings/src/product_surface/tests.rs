@@ -776,6 +776,61 @@ fn settings_pointer_focus_outline_moves_only_at_the_drawn_row_edges() {
 }
 
 #[test]
+fn settings_pointer_saves_only_when_pressed_inside_the_drawn_preference_row() {
+    use nagi_desktop_surface_contract::SurfaceInputKind;
+
+    let store = Rc::new(PointerSettingsStore::default());
+    let mut open = || Ok(Rc::clone(&store));
+    let mut mirror = |_| Ok(());
+    let mut change_password = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let event = |x: i32, y: i32, pressed| SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed,
+        x: x as u16,
+        y: y as u16,
+    };
+    let left = ROW_LEFT;
+    let right = ROW_LEFT + ROW_WIDTH;
+    let top = ROWS_TOP + 3 * ROW_STEP;
+    let bottom = top + ROW_HEIGHT;
+
+    for (x, y) in [
+        (left - 1, top),
+        (right, top),
+        (left, top - 1),
+        (left, bottom),
+    ] {
+        assert_eq!(
+            settings.handle_surface_input(&mut keyboard, event(x, y, true)),
+            ProductSettingsAction::Ignored,
+            "click at ({x}, {y}) outside the Dark row"
+        );
+    }
+    assert_eq!(settings.presentation().focus(), 0);
+    assert_eq!(store.writes.get(), 0);
+
+    let expected = preferences(Locale::EnUs, ThemeMode::Dark);
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, event(right - 1, bottom - 1, true)),
+        ProductSettingsAction::Redraw(expected)
+    );
+    assert_eq!(settings.presentation().focus(), 3);
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, event(right - 1, bottom - 1, false)),
+        ProductSettingsAction::Ignored
+    );
+    assert_eq!(store.saved.get(), Some(expected));
+    assert_eq!(store.writes.get(), 1);
+}
+
+#[test]
 fn desktop_primary_press_uses_the_drawn_settings_row_and_preserves_the_action_gate() {
     use nagi_desktop_surface_contract::SurfaceInputKind;
 
