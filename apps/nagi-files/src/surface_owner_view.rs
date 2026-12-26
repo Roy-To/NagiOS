@@ -335,11 +335,7 @@ impl OwnerView {
             current,
             self.trash.len() - 1,
         );
-        if self.keys.select_trash(&self.trash, self.trash[next].id) {
-            InputDisposition::StateChanged
-        } else {
-            InputDisposition::Unchanged
-        }
+        self.select_trash_row(self.trash[next].id)
     }
 
     pub(super) fn on_input(
@@ -375,7 +371,11 @@ impl OwnerView {
                         },
                     }
                 } else if let Some(id) = self.trash_row_at(x, y) {
-                    return Ok(self.select_trash_row(id));
+                    let result = self.select_trash_row(id);
+                    if result == InputDisposition::StateChanged {
+                        self.wheel = VerticalWheel::default();
+                    }
+                    return Ok(result);
                 } else {
                     return self.select_pointer_row(app, x, y);
                 }
@@ -482,7 +482,7 @@ impl OwnerView {
 
     fn select_trash_row(&mut self, id: ResourceId) -> InputDisposition {
         if self.keys.select_trash(&self.trash, id) {
-            self.wheel = VerticalWheel::default();
+            self.rejected = false;
             InputDisposition::StateChanged
         } else {
             InputDisposition::Unchanged
@@ -721,10 +721,6 @@ impl OwnerView {
                 "files.owner.name"
             };
             (caption, vec![name.to_owned()])
-        } else if self.copy_conflict {
-            ("files.error.conflict", Vec::new())
-        } else if self.rejected {
-            ("files.error.permission", Vec::new())
         } else if self.keys.in_trash() {
             let selected = self.keys.trash_selection(&self.trash);
             let focus = self
@@ -747,7 +743,16 @@ impl OwnerView {
                     format!("{mark} {}", entry.original_location.as_str())
                 })
                 .collect();
-            ("files.owner.trash", lines)
+            let caption = if self.rejected {
+                "files.error.permission"
+            } else {
+                "files.owner.trash"
+            };
+            (caption, lines)
+        } else if self.copy_conflict {
+            ("files.error.conflict", Vec::new())
+        } else if self.rejected {
+            ("files.error.permission", Vec::new())
         } else if !self.preview.is_empty() {
             (
                 "files.owner.preview",
@@ -1151,7 +1156,15 @@ mod tests {
         assert_eq!(id, crate::ResourceId(5));
         assert_eq!((bounds.x, bounds.y, bounds.height), (6, top + 14, 12));
 
+        // A denied restore may leave the user in the trash. The warning
+        // must not take away the rows needed to choose another item.
+        view.rejected = true;
+        canvas.texts.clear();
         view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|line| {
+            line == crate::localization::text(Locale::EnUs, "files.error.permission").unwrap()
+        }));
+        assert!(view.trash_pointer_rows.len() > 1);
         let (first_id, first_row) = view.trash_pointer_rows[0];
         assert_ne!(first_id, id);
         let click = |button, pressed| SurfaceInputEvent {
@@ -1175,6 +1188,8 @@ mod tests {
             InputDisposition::StateChanged
         );
         assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
+        assert!(!view.rejected);
+        view.rejected = true;
 
         view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
         let (_, row) = view.trash_pointer_rows[0];
@@ -1204,6 +1219,7 @@ mod tests {
             view.keys.trash_selection(&view.trash),
             Some(crate::ResourceId(4))
         );
+        assert!(!view.rejected);
 
         view.keys.begin_restore_as(
             id,
