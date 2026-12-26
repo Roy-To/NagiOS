@@ -487,14 +487,14 @@ fn the_product_draws_the_unavailable_list_within_its_first_picture_budget() {
     pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
     let started = Instant::now();
     let child = start_home_product(surface, owner);
-    let mut end = OwnerEnd::new();
-    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
 
-    // Do not connect the surface for 1.5 seconds after the list was requested.
-    // A new two-second budget at connection time would exceed the limit.
+    // Home starts the list request after the surface handshake. A new
+    // two-second budget at that point would exceed the first-frame limit.
     std::thread::sleep(Duration::from_millis(1500));
     desktop.initialize().unwrap();
     desktop.focus(1).unwrap();
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
     while desktop.receive_frame().unwrap() != Some(true) {}
     let drew_after = started.elapsed();
     assert!(desktop.presented_frame().unwrap().pixels == expected);
@@ -510,7 +510,7 @@ fn the_product_draws_the_unavailable_list_within_its_first_picture_budget() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn the_product_keeps_a_timely_listing_when_the_surface_connects_later() {
+fn the_product_draws_a_timely_listing_after_a_delayed_surface_connection() {
     let apps = vec![owner_app("org.nagi.notes", "Notes")];
     let expected =
         picture_from_owner_listing(Locale::EnUs, HomeResult::Apps { apps: apps.clone() });
@@ -518,15 +518,14 @@ fn the_product_keeps_a_timely_listing_when_the_surface_connects_later() {
     let (owner, mut pid_one) = UnixStream::pair().unwrap();
     pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
     let child = start_home_product(surface, owner);
+
+    // Complete the surface handshake late, with time left to answer the list.
+    std::thread::sleep(Duration::from_millis(1200));
+    desktop.initialize().unwrap();
+    desktop.focus(1).unwrap();
     let mut end = OwnerEnd::new();
     assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
     end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
-
-    // Start the surface after the list deadline has passed. The owner reply
-    // was timely and must still supply the first rendered application list.
-    std::thread::sleep(Duration::from_millis(2200));
-    desktop.initialize().unwrap();
-    desktop.focus(1).unwrap();
     while desktop.receive_frame().unwrap() != Some(true) {}
     assert!(desktop.presented_frame().unwrap().pixels == expected);
 
@@ -554,7 +553,7 @@ fn the_product_exit_status_distinguishes_answered_and_unanswered_opens() {
         (Open::Refused, 0),
         (Open::Accepted, 0),
     ] {
-        let (surface, mut desktop) = surface_pair((320, 200));
+        let (surface, mut desktop) = surface_pair((640, 480));
         let (owner, mut pid_one) = UnixStream::pair().unwrap();
         pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
         let child = start_home_product(surface, owner);
@@ -580,6 +579,8 @@ fn the_product_exit_status_distinguishes_answered_and_unanswered_opens() {
                 .unwrap());
         };
         if !matches!(open, Open::None) {
+            press(&mut desktop, DOWN);
+            while desktop.receive_frame().unwrap() != Some(true) {}
             let requested_at = Instant::now();
             press(&mut desktop, ENTER);
             assert_eq!(
