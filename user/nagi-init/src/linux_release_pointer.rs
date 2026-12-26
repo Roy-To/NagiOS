@@ -302,7 +302,7 @@ mod linux {
             write_record(&mut input, EV_KEY, BTN_LEFT, 0);
             write_record(&mut input, EV_SYN, SYN_REPORT, 0);
 
-            super::super::super::reset_pointer_route(&mut pointer);
+            super::super::super::prepare_pointer_for_displayed_frame(&mut pointer, false);
             let pointer = pointer.as_mut().unwrap();
             assert!(pointer.read_report().unwrap().is_none());
 
@@ -321,6 +321,65 @@ mod linux {
                     }]
                 );
             }
+        }
+
+        #[cfg(feature = "linux-home-app")]
+        #[test]
+        fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
+            use super::super::super::{
+                home_owner::launching::open_in_turn, prepare_pointer_for_displayed_frame,
+                with_application_pointer_route,
+            };
+            use super::super::{SurfaceInputKind, EV_KEY, EV_SYN, SYN_REPORT};
+            use crate::desktop_shell_model::AppId;
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            let mut edge = |pressed| {
+                write_record(&mut input, EV_KEY, BTN_LEFT, i32::from(pressed));
+                write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            };
+            let mut opened = Vec::new();
+            edge(true); // Queued on the Desktop before Home launches.
+            open_in_turn(AppId::Home, |app| {
+                let next = with_application_pointer_route(&mut pointer, |pointer| {
+                    assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+                    opened.push(app);
+
+                    edge(true); // Arrives while this app is painting its first frame.
+                    prepare_pointer_for_displayed_frame(pointer, false);
+                    assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+
+                    edge(true);
+                    prepare_pointer_for_displayed_frame(pointer, true);
+                    let report = pointer.as_mut().unwrap().read_report().unwrap().unwrap();
+                    assert!(!report.reset);
+                    assert_eq!(
+                        report.events,
+                        [SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed: true,
+                            x: 10,
+                            y: 6,
+                        }]
+                    );
+
+                    // Release queued before the old surface returns.
+                    edge(false);
+                    Ok::<_, ()>((app == AppId::Home).then_some(AppId::Notes))
+                })?;
+                assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
+                if next.is_some() {
+                    edge(true); // Queued between Home and the selected launch.
+                }
+                Ok::<_, ()>(next)
+            })
+            .unwrap();
+            assert_eq!(opened, [AppId::Home, AppId::Notes]);
         }
 
         #[test]
