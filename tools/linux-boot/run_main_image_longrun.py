@@ -35,15 +35,20 @@ check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
+import os
 import shutil
 import statistics
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 from main_image_data import DataError, read_data
+from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, FlowError, Guest, qcode, scrub_secret,
 )
@@ -124,21 +129,28 @@ class LongRun:
         s = self.s
         started = time.monotonic()
         guest = s.boot()
-        timing: dict[str, float] = {"cycle": cycle}
-        if cycle == 1:
-            s.register(guest)
-        else:
-            timing["to display taken"] = wait_timed(guest, DISPLAY_READY, started, 120)
-            line = [line for line in guest.lines() if DISPLAY_READY in line][-1]
-            if not line.rstrip().endswith("result=ok"):
-                raise FlowError(f"the display did not start in cycle {cycle}: {line.strip()}")
-        self.unlock_screen = guest.settle(s.run / "pending.png")
-        guest.type(s.password)
-        unlock = time.monotonic()
-        guest.keys("ret")
-        timing["unlock to desktop"] = wait_timed(guest, DESKTOP_READY, unlock, 120)
-        guest.settle(s.run / "pending.png")
-        timing["qemu rss mib at desktop"] = round(rss_kib(guest) / 1024, 1)
+        try:
+            timing: dict[str, float] = {"cycle": cycle}
+            if cycle == 1:
+                s.register(guest)
+            else:
+                timing["to display taken"] = wait_timed(guest, DISPLAY_READY, started, 120)
+                line = [line for line in guest.lines() if DISPLAY_READY in line][-1]
+                if not line.rstrip().endswith("result=ok"):
+                    raise FlowError(f"the display did not start in cycle {cycle}: {line.strip()}")
+            self.unlock_screen = guest.settle(s.run / "pending.png")
+            guest.type(s.password)
+            unlock = time.monotonic()
+            guest.keys("ret")
+            timing["unlock to desktop"] = wait_timed(guest, DESKTOP_READY, unlock, 120)
+            guest.settle(s.run / "pending.png")
+            timing["qemu rss mib at desktop"] = round(rss_kib(guest) / 1024, 1)
+        except (FlowError, OSError, RuntimeError, TimeoutError) as startup_error:
+            try:
+                guest.stop()
+            except (OSError, RuntimeError, TimeoutError) as cleanup_error:
+                raise startup_error from cleanup_error
+            raise
         return guest, timing
 
     def open_app(self, guest: Guest, timing: dict, app: str, tab: bool) -> None:
@@ -284,24 +296,43 @@ class LongRun:
         """
         if len(self.timings) < 11:
             return {"not judged": f"{len(self.timings)} cycles; 11 or more are needed"}
+        complete = len(self.timings) == self.cycles and all(
+            type(timing.get("cycle")) is int and timing["cycle"] == cycle
+            for cycle, timing in enumerate(self.timings, start=1)
+        )
+        self.checks["trend cycles are complete and ordered"] = complete
+        if not complete:
+            return {"not judged": "cycle identities are incomplete or unordered"}
         report: dict[str, object] = {}
-        for key in self.timings[1]:
-            if key in ("cycle", "signed out"):
+        for key in (
+            "to display taken", "unlock to desktop", "qemu rss mib at desktop",
+            "open notes", "open calendar", "open files", "qemu rss mib after apps",
+        ):
+            values = [timing.get(key) for timing in self.timings[1:]]
+            if not all(type(value) in (int, float) and math.isfinite(value) and value >= 0
+                       for value in values):
+                report[key] = {"not judged": "incomplete samples"}
+                self.checks[f"{key} does not grow with use"] = False
                 continue
-            values = [timing[key] for timing in self.timings[1:] if key in timing]
             first, last = statistics.median(values[:5]), statistics.median(values[-5:])
             limit = first * 1.25 if key.startswith("qemu rss") else first * 1.5 + 0.5
             report[key] = {"first five": first, "last five": last, "limit": round(limit, 2)}
             self.checks[f"{key} does not grow with use"] = last <= limit
         return report
 
-    def run(self) -> dict:
+    def run(self, expected_source: str) -> dict:
         s = self.s
         s.run.mkdir(mode=0o700, parents=True)
-        shutil.copyfile(s.bundle / "data-template.raw", s.data)
-        result: dict = {"locale": s.locale, "cycles": self.cycles,
+        result: dict = {"scope": "development_guest", "locale": s.locale,
+                        "cycles": self.cycles,
                         "note": "Check of main. Not 0.2 release acceptance."}
         try:
+            result.update(evidence(s.bundle, expected_source))
+            shutil.copyfile(s.bundle / "data-template.raw", s.data)
+            with s.data.open("rb") as data:
+                copied_digest = hashlib.file_digest(data, "sha256").hexdigest()
+            if copied_digest != result["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
             for number in range(1, self.cycles + 1):
                 self.cycle(number)
             self.checks[f"everything from {self.cycles} cycles kept"] = True
@@ -311,7 +342,7 @@ class LongRun:
             self.checks["no file system damage"] = not self.repairs
             result["trends"] = self.trends()
             result["passed"] = all(self.checks.values())
-        except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
@@ -341,7 +372,13 @@ def main() -> None:
     if args.cycles < 1:
         parser.error("--cycles must be at least 1")
     args.output.mkdir(mode=0o700)
-    result = LongRun(args.bundle.resolve(), args.output.resolve(), args.locale, args.cycles).run()
+    expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+        text=True,
+    ).strip()
+    result = LongRun(args.bundle.resolve(), args.output.resolve(), args.locale, args.cycles).run(
+        expected_source
+    )
     print(json.dumps({key: result.get(key) for key in ("locale", "cycles", "passed", "error",
                                                        "trends", "sizes")}))
     sys.exit(0 if result["passed"] else 1)
