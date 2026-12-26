@@ -179,3 +179,24 @@ request https://example.test/will-be-abandoned\n";
     ));
     assert_eq!(&next[page.clone()], &japanese[page]);
 }
+
+#[test]
+fn pointer_forward_restores_the_next_page_and_retires_a_pending_request() {
+    let before = "\
+address https://example.test/en\n\
+address https://example.test/ja\n\
+click 12 30\n\
+request https://example.test/pending\n";
+    let loading = render_preview(before);
+    let forwarded_commands = format!("{before}click 37 30\n");
+    let forwarded = render_preview(&forwarded_commands);
+    let japanese = render_preview("address https://example.test/ja\n");
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert_ne!(&loading[page.clone()], &forwarded[page.clone()]);
+    assert_eq!(&forwarded[page.clone()], &japanese[page]);
+
+    let stale = run_preview(&format!("{forwarded_commands}finish ok\n"));
+    assert!(!stale.status.success());
+    assert!(stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("no pending fixture request"));
+}
