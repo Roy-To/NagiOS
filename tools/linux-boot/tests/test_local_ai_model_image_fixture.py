@@ -99,6 +99,42 @@ class LocalAiImageTests(unittest.TestCase):
                     self.assertEqual(fallback["engine_sha256"], fixture.digest(fixture.PAYLOADS["engine-x86_64"]))
                     self.assertEqual(fallback["model_sha256"], record["model_sha256"])
 
+    def test_old_generation_remains_selectable_until_the_new_pair_is_complete(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = Path(root) / "old"
+            staged = Path(root) / "staged"
+            old_pin = fixture.create(old, 12, MKE2FS)
+            new_pin = fixture.create(staged, 13, MKE2FS)
+            old_descriptor = (old / fixture.DESCRIPTOR).read_bytes()
+            old_image_pin = fixture.digest((old / fixture.system.IMAGE_NAME).read_bytes())
+            incomplete = staged / "staged.img"
+            (staged / fixture.system.IMAGE_NAME).rename(incomplete)
+
+            def select(path, pin, generation):
+                return self.run_tool("select-runtime", str(path), "--descriptor-sha256", pin,
+                                     "--generation", str(generation), "--debugfs", DEBUGFS)
+
+            pending = select(staged, new_pin, 13)
+            self.assertNotEqual(pending.returncode, 0)
+            self.assertEqual(pending.stdout, "")
+            before = select(old, old_pin, 12)
+            self.assertEqual(before.returncode, 0, before.stderr)
+            old_selection = json.loads(before.stdout)
+            self.assertEqual(old_selection["generation"], 12)
+            self.assertEqual(old_selection["profile"], "baseline")
+
+            incomplete.rename(staged / fixture.system.IMAGE_NAME)
+            promoted = select(staged, new_pin, 13)
+            self.assertEqual(promoted.returncode, 0, promoted.stderr)
+            new_selection = json.loads(promoted.stdout)
+            self.assertEqual(new_selection["descriptor_sha256"], new_pin)
+            self.assertEqual(new_selection["generation"], 13)
+            wrong_pin = select(staged, old_pin, 13)
+            self.assertNotEqual(wrong_pin.returncode, 0)
+            self.assertEqual(wrong_pin.stdout, "")
+            self.assertEqual((old / fixture.DESCRIPTOR).read_bytes(), old_descriptor)
+            self.assertEqual(fixture.digest((old / fixture.system.IMAGE_NAME).read_bytes()), old_image_pin)
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
