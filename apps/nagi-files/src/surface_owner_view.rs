@@ -550,11 +550,7 @@ impl OwnerView {
                         destination: None,
                         name: None,
                     })? {
-                        Reply::Changed { .. } => {
-                            let directory = app.state.location.clone();
-                            self.refresh(app, directory)?;
-                            return self.refresh_trash();
-                        }
+                        Reply::Changed { .. } => return self.refresh_after_restore(app),
                         Reply::RestoreConflict { destination } => {
                             let item = self
                                 .trash
@@ -584,11 +580,7 @@ impl OwnerView {
                         name: Some(name.as_str().to_owned()),
                     })?;
                     match reply {
-                        Reply::Changed { .. } => {
-                            let directory = app.state.location.clone();
-                            self.refresh(app, directory)?;
-                            return self.refresh_trash();
-                        }
+                        Reply::Changed { .. } => return self.refresh_after_restore(app),
                         Reply::RestoreConflict { .. } => {
                             self.keys.begin_restore_as(id, destination, &name);
                             self.restore_conflict = true;
@@ -617,6 +609,13 @@ impl OwnerView {
             }
         }
         Ok(())
+    }
+
+    fn refresh_after_restore(&mut self, app: &mut FilesApp) -> io::Result<()> {
+        // The restore was acknowledged. Drop old choices before either readback.
+        self.trash.clear();
+        self.refresh(app, app.state.location.clone())?;
+        self.refresh_trash()
     }
 
     fn refresh_trash(&mut self) -> io::Result<()> {
@@ -1401,6 +1400,53 @@ mod tests {
         assert_eq!(view.trash[0].id, trashed.id);
         view.on_input(&mut app, key_input(1)).unwrap(); // Escape
         view.on_input(&mut app, key_input(20)).unwrap();
+        assert!(view.rejected);
+        assert!(view.trash.is_empty());
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn completed_restore_is_not_left_selectable_when_folder_readback_is_rejected() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let path = Location::parse("report.txt").unwrap();
+        provider.insert_file(&path, b"restore fixture").unwrap();
+        let trashed = provider.trash(&path).unwrap();
+        let rights = CapabilitySet::from_grants(
+            [CapabilityRight::Enumerate, CapabilityRight::Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..2 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+            let readback = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(readback, Request::List { trash: false, .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+            let provider = service.provider_mut();
+            assert_eq!(provider.metadata(&path).unwrap().id, trashed.id);
+            assert_eq!(provider.read_file(&path, 64).unwrap(), b"restore fixture");
+            assert!(provider.list_trash().unwrap().is_empty());
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.on_input(&mut app, key_input(20)).unwrap(); // T
+        assert_eq!(view.trash[0].id, trashed.id);
+        view.on_input(&mut app, key_input(28)).unwrap(); // Enter
         assert!(view.rejected);
         assert!(view.trash.is_empty());
         assert_eq!(
