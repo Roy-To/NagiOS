@@ -46,3 +46,12 @@ class TraceSummaryTests(unittest.TestCase):
     def test_pidfd_getfd_is_measured_with_the_other_denied_calls(self):
         report = summarize(["17 pidfd_getfd(4, 9, 0) = -1 EPERM (Operation not permitted)\n"])
         self.assertEqual(report["pidfd_getfd"], {"EPERM": 1})
+
+    def test_truncated_arguments_do_not_classify_a_clone_as_a_process(self):
+        report = summarize([
+            "17 clone3({flags=CLONE_VM ...}, 88) = 23\n",
+            "18 clone3({flags=CLONE_THREAD, ...}, 88) = 24\n",
+        ])
+        self.assertEqual(report["clone3_unknown"], {"success": 1})
+        self.assertEqual(report["clone3_process"], {})
+        self.assertEqual(report["clone3_thread"], {"success": 1})

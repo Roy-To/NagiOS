@@ -37,7 +37,7 @@ def category(name, call):
     flags = match[1].split("|")
     if "CLONE_THREAD" in flags:
         return name + "_thread"
-    if flags != ["0"] and not all(CLONE_FLAG_NAME.fullmatch(flag) for flag in flags):
+    if "..." in args or (flags != ["0"] and not all(CLONE_FLAG_NAME.fullmatch(flag) for flag in flags)):
         return name + "_unknown"
     return name + "_process"
 
