@@ -29,3 +29,16 @@ class TraceSummaryTests(unittest.TestCase):
         self.assertEqual(report["sendmsg"], {"unknown_result": 1})
         self.assertEqual(report["unmatched_resume"], {"fork": 1})
         self.assertEqual(report["io_uring_enter"], {})
+
+    def test_numeric_or_elided_flags_do_not_prove_process_creation(self):
+        report = summarize([
+            "17 clone3({flags=0x10000}, 88) = 23\n",
+            "18 clone3({flags=CLONE_VM|0x10000}, 88) = 24\n",
+            "19 clone(child_stack=NULL, flags=SIGCHLD) = 25\n",
+            "20 clone3({flags=CLONE_VM|CLONE_THREAD}, 88) = 26\n",
+            "21 clone3({flags=CLONE_VM|...}, 88) = 27\n",
+        ])
+        self.assertEqual(report["clone3_unknown"], {"success": 3})
+        self.assertEqual(report["clone3_process"], {})
+        self.assertEqual(report["clone_process"], {"success": 1})
+        self.assertEqual(report["clone3_thread"], {"success": 1})
