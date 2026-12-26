@@ -578,13 +578,15 @@ mod tests {
                 PayloadDigest::of(init),
             )
             .unwrap();
-            let (file, len) = signed(&manifest, &DEVELOPER_PREVIEW_SIGNING_SECRET);
+            let (file, len) = signed(&manifest, &OTHER_SECRET);
             bundle(&file[..len], kernel, init)
         };
         let (slot_a, len_a) = image(b"1.0.0", 5, KERNEL_A, INIT_A);
         let (slot_b, len_b) = image(b"2.0.0", 6, KERNEL_B, INIT_B);
         let (older, len_older) = image(b"0.9.0", 4, KERNEL_B, INIT_B);
-        let key = &TRUSTED_SLOT_SIGNING_PUBLIC_KEY;
+        let key = &ed25519_dalek::SigningKey::from_bytes(&OTHER_SECRET)
+            .verifying_key()
+            .to_bytes();
 
         let confirmed = UpdateBundle::verify(&slot_a[..len_a], key).unwrap();
         let candidate = UpdateBundle::verify(&slot_b[..len_b], key).unwrap();
