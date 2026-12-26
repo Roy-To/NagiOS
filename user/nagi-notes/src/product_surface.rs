@@ -3712,31 +3712,33 @@ mod tests {
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
 
         // Starting to type again does not confirm the previous write.
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_TAB, true)),
-            ProductInputOutcome::Refresh
-        );
-        assert_eq!(
-            view.apply_input(key(31, true)),
-            ProductInputOutcome::Refresh
-        );
-        let editing = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
-        assert_eq!(
-            editing.error,
-            super::wrap_text(view.localizer.text("product.save_rejected"), 300)
-        );
-        assert_eq!(
-            view.fields()[1]
-                .error_message
-                .as_ref()
-                .map(|key| key.as_str()),
-            Some("product.save_rejected")
-        );
-        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        for (edit_key, focused_field) in [(INPUT_KEY_TAB, 1), (INPUT_KEY_ENTER, 0)] {
+            assert_eq!(
+                view.apply_input(key(edit_key, true)),
+                ProductInputOutcome::Refresh
+            );
+            assert_eq!(
+                view.apply_input(key(31, true)),
+                ProductInputOutcome::Refresh
+            );
+            let editing = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
+            assert_eq!(
+                editing.error,
+                super::wrap_text(view.localizer.text("product.save_rejected"), 300)
+            );
+            assert_eq!(
+                view.fields()[focused_field]
+                    .error_message
+                    .as_ref()
+                    .map(|key| key.as_str()),
+                Some("product.save_rejected")
+            );
 
-        view.save_pending_draft(std::time::Instant::now());
-        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
-        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+            view.save_pending_draft(std::time::Instant::now());
+            assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+            assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+            assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+        }
 
         let reopened = NotesProductView::with_store(Locale::EnUs, store);
         assert_eq!(reopened.selected_document.as_ref(), Some(&persisted));
