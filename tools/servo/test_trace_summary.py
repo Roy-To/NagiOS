@@ -42,3 +42,7 @@ class TraceSummaryTests(unittest.TestCase):
         self.assertEqual(report["clone3_process"], {})
         self.assertEqual(report["clone_process"], {"success": 1})
         self.assertEqual(report["clone3_thread"], {"success": 1})
+
+    def test_pidfd_getfd_is_measured_with_the_other_denied_calls(self):
+        report = summarize(["17 pidfd_getfd(4, 9, 0) = -1 EPERM (Operation not permitted)\n"])
+        self.assertEqual(report["pidfd_getfd"], {"EPERM": 1})

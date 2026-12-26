@@ -8,7 +8,7 @@ import re
 
 CALLS = (
     "clone", "clone3", "fork", "vfork", "sendmsg", "sendmmsg",
-    "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "io_uring_setup", "io_uring_enter", "io_uring_register", "pidfd_getfd",
 )
 LINE = re.compile(r"^(\d+)\s+(.+)$")
 START = re.compile(r"^(\w+)\(")
