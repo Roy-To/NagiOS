@@ -1,6 +1,8 @@
 """Tests for parsing the pinned llama.cpp loader output."""
 
 import importlib.util
+import io
+import json
 import tempfile
 from unittest.mock import patch
 from pathlib import Path
@@ -11,6 +13,31 @@ SPEC = importlib.util.spec_from_file_location(
 )
 module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(module)
+
+
+class CompletionMeasurementTest(unittest.TestCase):
+    def complete(self, **metrics):
+        timings = {"prompt_n": 3, "predicted_n": 2, "predicted_per_second": 1.5}
+        timings.update(metrics)
+        wire = io.BytesIO(
+            b'data: {"content":"synthetic"}\n'
+            + b"data: "
+            + json.dumps({"stop": True, "timings": timings}).encode()
+            + b"\n"
+        )
+        with patch.object(module, "response", return_value=wire):
+            return module.completion("http://unused", "fixture", output_limit=2)
+
+    def test_final_token_counts_must_be_positive_integers_within_the_output_limit(self):
+        for values in (
+            {"prompt_n": True}, {"prompt_n": 0}, {"predicted_n": True},
+            {"predicted_n": 1.5}, {"predicted_n": 3},
+        ):
+            with self.subTest(values=values):
+                with self.assertRaisesRegex(RuntimeError, "invalid completion token counts"):
+                    self.complete(**values)
+        valid = self.complete()
+        self.assertEqual((valid["input_tokens"], valid["output_tokens"]), (3, 2))
 
 
 class LoaderMetadataTest(unittest.TestCase):

@@ -103,13 +103,18 @@ def completion(url, prompt, output_limit=64):
                 first = time.monotonic() - started
             if message.get("stop"):
                 timings = message.get("timings")
-    if first is None or not timings or timings.get("predicted_n", 0) < 1:
+    if first is None or not isinstance(timings, dict):
         raise RuntimeError("completion did not contain text and final token measurements")
+    input_tokens = timings.get("prompt_n")
+    output_tokens = timings.get("predicted_n")
+    if (type(input_tokens) is not int or input_tokens < 1
+            or type(output_tokens) is not int or not 1 <= output_tokens <= output_limit):
+        raise RuntimeError("invalid completion token counts")
     return {
         "first_text_seconds": round(first, 4),
         "completion_seconds": round(time.monotonic() - started, 4),
-        "input_tokens": timings["prompt_n"],
-        "output_tokens": timings["predicted_n"],
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "output_tokens_per_second": timings["predicted_per_second"],
     }
 
