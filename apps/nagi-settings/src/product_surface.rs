@@ -247,8 +247,10 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: u16, y: u16) -> ProductSettingsAction {
-        self.notice = None;
         let action = self.panel.on_pointer_motion(x, y);
+        if matches!(action, SettingsAction::Redraw) {
+            self.notice = None;
+        }
         if let Some(index) = row_at(x, y) {
             self.focus = index;
         }

@@ -174,11 +174,30 @@ fn password_change_unavailable_keeps_settings_open_and_renders_reason() {
             assert!(display_width(value) <= bounds.width);
         }
 
+        for (x, y) in [(0, 0), (ROW_LEFT + 2, ROWS_TOP + 4 * ROW_STEP + 2)] {
+            assert_eq!(
+                settings.handle_pointer_motion(x as u16, y as u16),
+                ProductSettingsAction::Ignored
+            );
+            assert_eq!(
+                settings.presentation().notice,
+                Some(ProductSettingsNotice::PasswordChangeUnavailable)
+            );
+        }
         assert_eq!(
             settings.handle_input(ProductSettingsInput::FocusNext),
             ProductSettingsAction::Redraw(settings.preferences())
         );
         assert_eq!(settings.presentation().focus(), 5);
+        assert_eq!(settings.presentation().notice, None);
+
+        settings.show_password_change_unavailable();
+        assert_eq!(
+            settings
+                .handle_pointer_motion((ROW_LEFT + 2) as u16, (ROWS_TOP + 4 * ROW_STEP + 2) as u16),
+            ProductSettingsAction::Redraw(settings.preferences())
+        );
+        assert_eq!(settings.presentation().focus(), 4);
         assert_eq!(settings.presentation().notice, None);
     }
 }
