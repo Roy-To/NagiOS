@@ -1906,6 +1906,15 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
         let visible = service.search(other_app, &capped_query).unwrap();
         assert_eq!(result_ids(&visible), [page_id]);
         assert!(service.get_object(other_app, hidden_id).is_none());
+
+        let observed_mismatch = SearchQuery {
+            observed: Some(SearchTimeRange::new(Some(176), None)),
+            ..page_observed
+        };
+        assert_eq!(
+            service.search(other_app, &observed_mismatch).unwrap(),
+            crate::SearchResponse::default()
+        );
     }
 
     let filtered = FixtureVisibility {
