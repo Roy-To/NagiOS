@@ -456,6 +456,37 @@ fn files_search_uses_the_query_canonical_form_before_provider_filtering() {
 }
 
 #[test]
+fn files_exact_title_precedes_prefixes_and_opens_the_matched_object() {
+    let host = IntegratedHost::new().unwrap();
+    let resource = {
+        let mut files = host.files.lock().unwrap();
+        let provider = files.provider_mut();
+        insert_preview_file(provider, "受領票.txt の写し", b"prefix candidate").unwrap();
+        insert_preview_file(provider, "過去の受領票.txt", b"suffix candidate").unwrap();
+        insert_preview_file(provider, "受領票.txt", b"exact candidate").unwrap()
+    };
+    let object = host.files_objects.resolve(resource).unwrap();
+    let response = host.search("受領票.txt", Locale::JaJp).unwrap();
+    let files: Vec<_> = response
+        .results
+        .iter()
+        .filter(|result| result.provider_id.as_str() == "files")
+        .collect();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].identity, SearchIdentity::Object(object));
+    assert_eq!(files[0].title, "受領票.txt");
+    assert!(!files[0].is_fixture);
+    let action = files[0].action.as_ref().expect("typed Files action");
+    let crate::OpenedObject::File { entry, contents } =
+        host.open(action, &host_preview_capabilities()).unwrap()
+    else {
+        panic!("exact search result must open a file");
+    };
+    assert_eq!(entry.id, resource);
+    assert_eq!(contents, b"exact candidate");
+}
+
+#[test]
 fn files_search_returns_every_candidate_before_the_shared_result_limit() {
     let host = IntegratedHost::new().unwrap();
     let mut expected = Vec::new();
@@ -919,6 +950,65 @@ fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
             .map(|result| &result.action),
         Some(Some(TypedAction::OpenCheckpoint { checkpoint_id: found })) if *found == checkpoint_id
     ));
+}
+
+#[test]
+fn wayback_keeps_separate_prewrite_versions_for_one_files_resource() {
+    let host = IntegratedHost::new().unwrap();
+    let path = Location::parse("Versioned.txt").unwrap();
+    let (original_id, writes) = {
+        let mut files = host.files.lock().unwrap();
+        let id =
+            insert_preview_file(files.provider_mut(), path.as_str(), b"original payload").unwrap();
+        let original = files.metadata(&path).unwrap();
+        let (changed, first) = files
+            .write_file(&original, b"middle payload", FilesActor::User)
+            .unwrap();
+        let (latest, second) = files
+            .write_file(&changed, b"current payload", FilesActor::User)
+            .unwrap();
+        assert_eq!(latest.id, id);
+        assert_eq!(files.read_file(&path).unwrap(), b"current payload");
+        (id, [first, second])
+    };
+    assert_ne!(writes[0].transaction_id, writes[1].transaction_id);
+    let object = host.files_objects.resolve(original_id).unwrap();
+    let mut checkpoints = Vec::new();
+    for (write, input) in writes
+        .iter()
+        .zip([b"original payload".as_slice(), b"middle payload"])
+    {
+        assert!(matches!(
+            &write.checkpoint,
+            nagi_files::HookStatus::Created(_)
+        ));
+        let transaction = write.transaction_id.0;
+        let checkpoint = host
+            .history
+            .file_checkpoint_for_transaction(transaction)
+            .unwrap()
+            .unwrap();
+        let snapshots = host
+            .history
+            .file_snapshot_for_transaction(transaction)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].location, path.as_str());
+        assert_eq!(snapshots[0].contents, input);
+        assert!(has_provider_identity(
+            &host.search("Versioned.txt", Locale::EnUs).unwrap(),
+            "files",
+            &SearchIdentity::Object(object),
+        ));
+        checkpoints.push(checkpoint);
+    }
+    assert_ne!(checkpoints[0], checkpoints[1]);
+    assert!(host
+        .search("middle payload", Locale::EnUs)
+        .unwrap()
+        .results
+        .is_empty());
 }
 
 #[test]
