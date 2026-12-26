@@ -155,3 +155,22 @@ class EvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertEqual(result["error"], "guest stopped before READY")
             self.assertEqual(result["cleanup_error"], "serial capture unavailable")
+
+    def test_a_nonobject_bundle_manifest_fails_with_a_receipt(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "build.json").write_text("[]")
+            with (
+                patch.dict(flow.os.environ, {"GITHUB_SHA": "a" * 40}),
+                patch.object(flow, "Guest") as guest,
+            ):
+                result = flow.Flow(bundle, root / "report", "en").run()
+            guest.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error"], "bundle manifest must be a JSON object")
+            self.assertEqual(json.loads((root / "report/result.json").read_text()), result)
