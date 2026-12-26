@@ -149,7 +149,7 @@
     input.value = value;
     const hint = element("span", "search-hint", catalog("search.keyboard_help"));
     wrap.append(input, hint);
-    input.addEventListener("input", () => {
+    const updateSearch = () => {
       state.query = input.value;
       cancelActiveSearch();
       state.results = [];
@@ -163,7 +163,8 @@
       }
       renderLoading(target);
       state.debounce = window.setTimeout(() => runSearch(input.value, target), 120);
-    });
+    };
+    input.addEventListener("input", updateSearch);
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
@@ -178,9 +179,7 @@
         if (!homeField) navigate("home", "");
         else {
           input.value = "";
-          state.query = "";
-          cancelActiveSearch();
-          document.getElementById("home-search-results").replaceChildren();
+          updateSearch();
         }
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
