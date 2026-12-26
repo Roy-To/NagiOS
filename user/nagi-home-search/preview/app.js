@@ -30,6 +30,7 @@
   const localeSelect = document.getElementById("locale-select");
   const banner = document.getElementById("preview-banner");
   const dialog = document.getElementById("action-dialog");
+  let cancelQuestion = () => {};
   const toast = document.getElementById("toast");
   const offlineFallback = {
     "home.load_error": "Home preview is unavailable.",
@@ -167,6 +168,72 @@
     return wrap;
   }
 
+  function renderQuestion() {
+    const panel = element("section", "surface ask-panel");
+    const title = element("h2", "", catalog("ask.title"));
+    title.id = "ask-title";
+    panel.setAttribute("aria-labelledby", title.id);
+
+    const form = element("form", "ask-form");
+    const fieldLabel = element("label", "", catalog("ask.question"));
+    const field = element("textarea", "ask-field");
+    field.id = "ask-question";
+    field.rows = 3;
+    field.autocomplete = "off";
+    fieldLabel.htmlFor = field.id;
+
+    const resultLabel = element("label", "", catalog("ask.scenario"));
+    const scenarios = element("select");
+    scenarios.id = "ask-scenario";
+    resultLabel.htmlFor = scenarios.id;
+    for (const [value, key] of [["answer", "answer_option"], ["unavailable", "unavailable"],
+      ["insufficient", "insufficient"], ["failed", "failed"]]) {
+      const option = element("option", "", catalog(`ask.${key}`));
+      option.value = value;
+      scenarios.append(option);
+    }
+
+    const controls = element("div", "ask-controls");
+    const example = element("button", "button button-quiet", catalog("ask.use_sample"));
+    example.type = "button";
+    example.addEventListener("click", () => {
+      field.value = catalog("ask.sample");
+      field.focus();
+    });
+    const send = element("button", "button button-primary", catalog("ask.send"));
+    send.type = "submit";
+    const stop = element("button", "button button-quiet", catalog("ask.cancel"));
+    stop.type = "button";
+    stop.setAttribute("aria-disabled", "true");
+    const status = element("p", "ask-status");
+    status.setAttribute("role", "status");
+    const fake = createFakeQuestion(({ phase }) => {
+      const busy = phase === "loading" || phase === "generating";
+      send.setAttribute("aria-disabled", String(busy));
+      stop.setAttribute("aria-disabled", String(!busy));
+      status.textContent = catalog(`ask.${phase}`);
+    });
+    cancelQuestion = () => fake.cancel();
+    stop.addEventListener("click", cancelQuestion);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (send.getAttribute("aria-disabled") === "true") return;
+      if (!fake.ask(field.value, scenarios.value)) status.textContent = catalog("ask.invalid");
+    });
+    form.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if (event.key === "Escape" && fake.cancel()) event.preventDefault();
+      if (event.target === field && event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+    controls.append(send, stop, example);
+    form.append(fieldLabel, field, resultLabel, scenarios, controls, status);
+    panel.append(title, form);
+    return panel;
+  }
+
   function renderHome() {
     app.replaceChildren();
     const heading = element("div", "page-heading");
@@ -269,13 +336,7 @@
     else section.append(emptyState(catalog("home.no_apps"), ""));
     app.append(section);
 
-    const intent = element("section", "intent-card");
-    intent.append(element("p", "", catalog("home.intent_entry")));
-    const intentButton = element("button", "button button-quiet", catalog("availability.coming_soon"));
-    intentButton.type = "button";
-    intentButton.addEventListener("click", () => showAction(catalog("home.intent_entry"), { type: "open_intent_entry" }, catalog("availability.coming_soon")));
-    intent.append(intentButton);
-    app.append(intent);
+    app.append(renderQuestion());
     updateNavigation();
     if (state.query.trim()) runSearch(state.query, document.getElementById("home-search-results"));
   }
@@ -517,6 +578,8 @@
   }
 
   function render() {
+    cancelQuestion();
+    cancelQuestion = () => {};
     if (!state.home) return;
     banner.textContent = catalog("home.preview_notice");
     if (state.page === "search") renderSearch();
