@@ -261,19 +261,15 @@ struct Autosave {
 
 impl Autosave {
     fn edited(&mut self, now: Instant) {
-        if matches!(
-            self.failure,
-            Some(Refusal::TitleRequired | Refusal::Unsupported)
-        ) {
-            // The next edit may correct invalid input. A storage failure keeps
-            // its existing retry deadline or remains fenced.
-            self.first_edit = None;
-            self.retry_delay = None;
-            self.deadline = Some(now + Duration::from_secs(2));
-            return;
-        }
-        let first = *self.first_edit.get_or_insert(now);
-        if self.failure.is_none() {
+        // The next edit may correct invalid input. Keep the warning and
+        // schedule under the same idle and continuous input bounds.
+        if self.failure.is_none()
+            || matches!(
+                self.failure,
+                Some(Refusal::TitleRequired | Refusal::Unsupported)
+            )
+        {
+            let first = *self.first_edit.get_or_insert(now);
             self.deadline =
                 Some((now + Duration::from_secs(2)).min(first + Duration::from_secs(10)));
         }
@@ -283,8 +279,9 @@ impl Autosave {
         let delay = self.retry_delay.map_or(Duration::from_secs(5), |last| {
             (last * 2).min(Duration::from_secs(60))
         });
+        self.first_edit = None;
         self.failure = Some(refusal);
-        self.retry_delay = Some(delay);
+        self.retry_delay = retryable.then_some(delay);
         self.deadline = retryable.then_some(now + delay);
     }
 
@@ -3184,6 +3181,21 @@ mod tests {
         assert_eq!(view.autosave.failure(), None);
         assert_eq!(view.title_draft.as_deref(), Some("s"));
         assert_eq!(store.load(original.id).unwrap().unwrap().title, "s");
+    }
+
+    #[test]
+    fn product_autosave_bounds_continuous_edits_after_an_invalid_draft() {
+        use std::time::{Duration, Instant};
+
+        let mut autosave = super::Autosave::default();
+        let start = Instant::now();
+        autosave.failed(start, super::Refusal::TitleRequired, false);
+        for second in 1..=10 {
+            autosave.edited(start + Duration::from_secs(second));
+        }
+
+        assert_eq!(autosave.deadline(), Some(start + Duration::from_secs(11)));
+        assert_eq!(autosave.failure(), Some(super::Refusal::TitleRequired));
     }
 
     #[test]
