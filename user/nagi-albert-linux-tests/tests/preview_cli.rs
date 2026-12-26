@@ -230,3 +230,28 @@ finish failed\n";
         "Reload did not display the completed status"
     );
 }
+
+#[test]
+fn closing_the_drawn_active_tab_keeps_the_other_pending_request() {
+    let first = "address https://example.test/en\nrequest https://example.test/ja\n";
+    let tabs = format!(
+        "{first}key ctrl 20\naddress https://example.test/ja\nrequest https://example.test/en\n"
+    );
+    let first_loading = render_preview(first);
+    let second_loading = render_preview(&tabs);
+    let after_close = format!("{tabs}click 170 10\n");
+    let first_after_close = render_preview(&after_close);
+    assert!(
+        second_loading != first_after_close,
+        "click did not close the second tab"
+    );
+    assert!(
+        first_after_close == first_loading,
+        "the first loading frame changed"
+    );
+
+    let completed = render_preview(&format!("{after_close}finish ok\n"));
+    let japanese = render_preview("address https://example.test/ja\n");
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert_eq!(&completed[page.clone()], &japanese[page]);
+}
