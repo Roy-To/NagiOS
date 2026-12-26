@@ -1026,6 +1026,54 @@ fn dropping_the_service_unloads_once_and_unload_is_idempotent() {
 }
 
 #[test]
+fn reload_after_unload_requires_a_new_read_of_the_model_artifact() {
+    let mut service = service();
+    let cap = capability();
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+    service.unload().unwrap();
+
+    service.artifacts.missing = true;
+    let missing_request = ModelRequest {
+        request_id: 2,
+        ..request(&cap)
+    };
+    assert_eq!(
+        service.generate(&missing_request, &NeverCancel),
+        Err(RuntimeError::ArtifactUnavailable.into())
+    );
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+
+    service.artifacts.missing = false;
+    let original = service.artifacts.bytes[0];
+    service.artifacts.bytes[0] = original.wrapping_add(1);
+    let modified_request = ModelRequest {
+        request_id: 3,
+        ..request(&cap)
+    };
+    assert_eq!(
+        service.generate(&modified_request, &NeverCancel),
+        Err(RuntimeError::IntegrityMismatch.into())
+    );
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+
+    service.artifacts.bytes[0] = original;
+    let fresh_request = ModelRequest {
+        request_id: 4,
+        input: "new question after reload",
+        ..request(&cap)
+    };
+    let response = service.generate(&fresh_request, &NeverCancel).unwrap();
+    assert_eq!(response.request_id, 4);
+    assert!(response.text.ends_with("new question after reload"));
+    assert_eq!(service.artifacts.opens.get(), 4);
+    assert_eq!(service.backend().fake.load_count, 2);
+    assert_eq!(service.state(), LifecycleState::Ready);
+}
+
+#[test]
 fn streaming_unavailable_does_not_load_and_provider_view_uses_checked_service() {
     struct Sink;
     impl TextChunkSink for Sink {
