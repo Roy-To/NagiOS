@@ -256,3 +256,9 @@ class ScenarioEvidenceTests(unittest.TestCase):
         )
         self.assertIs(checks["at 32 keys/s: one new note saved"], False)
         self.assertIs(checks["at 32 keys/s: note body whole"], False)
+
+    def test_incomplete_key_timing_records_do_not_prove_the_queue_kept_up(self):
+        complete = [(0.0, 0.002), (0.020, 0.022)]
+        self.assertTrue(scenarios.sends_keep_up(complete, "ab", 7))
+        for sends in ([], complete[:1], [*complete, (0.040, 0.042)]):
+            self.assertFalse(scenarios.sends_keep_up(sends, "ab", 7))
