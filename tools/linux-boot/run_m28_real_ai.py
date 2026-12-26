@@ -23,9 +23,10 @@ from run_main_image_flow import (
 
 
 MEASUREMENT_VCPUS = 4
+REGISTRATION_SAVED = "NAGI_LINUX_OWNER_REGISTRATION_SAVED"
 DESKTOP_STARTUP_MARKERS = {
     "registration_ready": REGISTRATION_READY,
-    "registration_saved": "NAGI_LINUX_OWNER_REGISTRATION_SAVED",
+    "registration_saved": REGISTRATION_SAVED,
     "login_authenticated": "nagi-init: release Login authenticated",
     "login_committed": "nagi-init: release Login session committed",
     "desktop_entered": "nagi-init: release Desktop entered",
@@ -86,6 +87,13 @@ class MeasurementFlow(Flow):
     def __init__(self, bundle, output, locale):
         super().__init__(bundle, output, locale)
         self.samples = {}
+
+    def unlock(self, guest, when):
+        if when == "after registration":
+            guest.wait_for(REGISTRATION_SAVED, 120)
+            if REGISTRATION_SAVED not in guest.lines():
+                raise FlowError("owner registration marker was not an exact record")
+        super().unlock(guest, when)
 
     def shot(self, guest, name, step):
         if name in OPEN_SHOTS:

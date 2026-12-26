@@ -132,6 +132,27 @@ class MeasurementRunTest(unittest.TestCase):
                     self.assertEqual(report["error_type"], "FileNotFoundError")
                 self.assertNotIn("serial snapshot unavailable", json.dumps(report))
 
+    def test_initial_unlock_waits_for_the_owner_registration_commit(self):
+        flow = object.__new__(MeasurementFlow)
+        guest = Mock()
+        saved_marker = "NAGI_LINUX_OWNER_REGISTRATION_SAVED"
+        guest.wait_for.side_effect = FlowError("owner registration did not commit")
+        with patch.object(Flow, "unlock") as unlock:
+            with self.assertRaisesRegex(FlowError, "owner registration did not commit"):
+                flow.unlock(guest, "after registration")
+            unlock.assert_not_called()
+            guest.wait_for.assert_called_once_with(saved_marker, 120)
+
+            guest.wait_for.side_effect = None
+            guest.lines.return_value = ["unrelated: " + saved_marker]
+            with self.assertRaisesRegex(FlowError, "not an exact record"):
+                flow.unlock(guest, "after registration")
+            unlock.assert_not_called()
+
+            guest.lines.return_value = [saved_marker]
+            flow.unlock(guest, "after registration")
+            unlock.assert_called_once_with(guest, "after registration")
+
     def test_open_sample_requires_the_settled_app_frame_before_engine_reap(self):
         sample = "nagi-m28-ai: sample mem_available_kib=4000 engine_rss_kib=2000 output_bytes=20"
         for stopped in (False, True):
