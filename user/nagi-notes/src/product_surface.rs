@@ -19,7 +19,10 @@ use self::product_key_alphanumeric as key_alphanumeric;
 use libnagi::{keyboard::key_alphanumeric, login::INPUT_KEY_BACKSPACE};
 #[cfg(not(target_os = "linux"))]
 const INPUT_KEY_BACKSPACE: u16 = 14;
-use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
+use nagi_abi::{
+    INPUT_BUTTON_PRIMARY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB,
+    INPUT_KEY_UP,
+};
 use nagi_desktop_surface_contract::{
     SurfaceInputEvent, SurfaceInputKind, VerticalWheel, MAX_FRAME_BYTES,
 };
@@ -48,8 +51,12 @@ const INPUT_KEY_LEFT_SHIFT: u16 = 42;
 const INPUT_KEY_RIGHT_SHIFT: u16 = 54;
 /// The letter that starts a new note while no text is being typed.
 const NEW_NOTE_KEY: u8 = b'n';
+const INPUT_KEY_NEW_NOTE: u16 = 49;
 /// The letter that opens the trash, and leaves it again.
 const TRASH_KEY: u8 = b't';
+const INPUT_KEY_TRASH: u16 = 20;
+const POINTER_CONTROL_HEIGHT: i32 = 12;
+const POINTER_CONTROL_GAP: i32 = 2;
 
 const DEFAULT_WIDTH: u16 = 640;
 const DEFAULT_HEIGHT: u16 = 480;
@@ -268,6 +275,7 @@ struct NotesProductView {
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    pointer_controls: Vec<PointerControl>,
     body_wheel: VerticalWheel,
     /// The selected note was last drawn with what tells it from the others.
     named_on_screen: bool,
@@ -333,6 +341,7 @@ impl NotesProductView {
             body_scroll: 0,
             body_extent: BodyExtent::default(),
             body_wheel_target: None,
+            pointer_controls: Vec::new(),
             body_wheel: VerticalWheel::default(),
             named_on_screen: false,
             shift: HeldShift::default(),
@@ -564,13 +573,35 @@ impl NotesProductView {
             return self.set_body_scroll(next);
         }
 
-        let SurfaceInputKind::Key { code, pressed } = event.kind else {
-            return ProductInputOutcome::Unchanged;
+        let code = match event.kind {
+            SurfaceInputKind::Key { code, pressed } => {
+                self.shift.follow(code, pressed);
+                if !pressed {
+                    return ProductInputOutcome::Unchanged;
+                }
+                code
+            }
+            SurfaceInputKind::PointerButton {
+                button: INPUT_BUTTON_PRIMARY,
+                pressed: true,
+                x,
+                y,
+            } => {
+                let Some(control) = self
+                    .pointer_controls
+                    .iter()
+                    .find(|control| control.target.contains(x, y))
+                else {
+                    return ProductInputOutcome::Unchanged;
+                };
+                let Some(code) = control.code else {
+                    self.discard_asked = false;
+                    return ProductInputOutcome::Refresh;
+                };
+                code
+            }
+            _ => return ProductInputOutcome::Unchanged,
         };
-        self.shift.follow(code, pressed);
-        if !pressed {
-            return ProductInputOutcome::Unchanged;
-        }
         let code = match code {
             INPUT_KEY_KEYPAD_ENTER => INPUT_KEY_ENTER,
             code => code,
@@ -595,6 +626,66 @@ impl NotesProductView {
             }
             outcome => outcome,
         }
+    }
+
+    fn control_labels(&self) -> Vec<(Option<u16>, &'static str)> {
+        if !(self.lists_notes()
+            || self.storage_state == ProductStorageState::NewDraft
+            || self.trash)
+        {
+            return Vec::new();
+        }
+        if self.discard_asked {
+            return vec![
+                (None, "product.pointer_keep"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_discard"),
+            ];
+        }
+        if matches!(self.delete, DeleteState::Asked | DeleteState::Shown) {
+            return vec![
+                (Some(INPUT_KEY_DELETE), "product.pointer_confirm"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_cancel"),
+            ];
+        }
+        if self.title_draft.is_some() || self.body_draft.is_some() {
+            let mut controls = vec![
+                (Some(INPUT_KEY_ENTER), "product.pointer_save"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_cancel"),
+            ];
+            if self.body_draft.is_some() {
+                controls.push((Some(INPUT_KEY_TAB), "product.pointer_paragraph"));
+            }
+            return controls;
+        }
+        let mut controls = Vec::new();
+        if self.notes.len() > 1 {
+            controls.extend([
+                (Some(INPUT_KEY_UP), "product.pointer_prev"),
+                (Some(INPUT_KEY_DOWN), "product.pointer_next"),
+            ]);
+        }
+        if self.trash {
+            if self.reads_saved_note() {
+                controls.push((Some(INPUT_KEY_ENTER), "product.pointer_restore"));
+            }
+            controls.push((Some(INPUT_KEY_ESCAPE), "product.pointer_back"));
+        } else {
+            if self.can_start_note() {
+                controls.push((Some(INPUT_KEY_NEW_NOTE), "product.pointer_new"));
+            }
+            if self.reads_saved_note() {
+                controls.extend([
+                    (Some(INPUT_KEY_ENTER), "product.pointer_title"),
+                    (Some(INPUT_KEY_TAB), "product.pointer_body"),
+                    (Some(INPUT_KEY_DELETE), "product.pointer_delete"),
+                ]);
+            }
+            if self.can_open_trash() {
+                controls.push((Some(INPUT_KEY_TRASH), "product.pointer_trash"));
+            }
+            controls.push((Some(INPUT_KEY_ESCAPE), "product.pointer_close"));
+        }
+        controls
     }
 
     fn apply_key(&mut self, code: u16) -> ProductInputOutcome {
@@ -1207,6 +1298,7 @@ impl NotesProductView {
         }
         self.body_extent = shown.body;
         self.body_wheel_target = shown.body_wheel_target;
+        self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
         if self.delete == DeleteState::Asked && shown.delete_question {
             self.delete = DeleteState::Shown;
@@ -1729,11 +1821,19 @@ impl WheelTarget {
     }
 }
 
-/// What the next key has to know about the drawn screen.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PointerControl {
+    // The keep-editing button dismisses a question without typing a key.
+    code: Option<u16>,
+    target: WheelTarget,
+}
+
+/// What the next input has to know about the drawn screen.
+#[derive(Debug, Default, Eq, PartialEq)]
 struct Shown {
     body: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    pointer_controls: Vec<PointerControl>,
     /// What names the note is on the screen.
     names_note: bool,
     /// So is the question whether to delete it.
@@ -1898,6 +1998,18 @@ impl NotesProductCanvas {
 
         let card_width = width - margin * 2;
         let text_width = card_width - CARD_PADDING * 2;
+        let controls: Vec<_> = view
+            .control_labels()
+            .into_iter()
+            .map(|(code, key)| {
+                let label = view.localizer.text(key);
+                (code, label, (text_advance(label) + 6).max(15))
+            })
+            .collect();
+        let controls_width: i32 = controls
+            .iter()
+            .map(|&(_, _, w)| w + POINTER_CONTROL_GAP)
+            .sum();
         let Arrangement {
             content,
             parts,
@@ -2005,12 +2117,62 @@ impl NotesProductCanvas {
                 height: body.extent.visible_lines as i32 * LINE_HEIGHT,
             })
         });
+        let delete_question = names_note && content.asking && parts.contains(&Part::Error);
+        let discard_question = view.discard_asked && parts.contains(&Part::Error);
+        let mut pointer_controls = Vec::new();
+        let control_y = if parts.contains(&Part::Heading) {
+            layout.card_y + 1
+        } else {
+            layout.card_y - POINTER_CONTROL_HEIGHT
+        };
+        if control_y >= 0 && controls_width <= text_width {
+            let mut x = line_x;
+            let y = control_y;
+            for (code, label, width) in controls {
+                if (view.trash && code == Some(INPUT_KEY_ENTER) && !names_note)
+                    || (view.delete == DeleteState::Asked
+                        && code == Some(INPUT_KEY_DELETE)
+                        && !delete_question)
+                    || (view.discard_asked && !discard_question)
+                {
+                    continue;
+                }
+                if view.discard_asked && code == Some(INPUT_KEY_ESCAPE) {
+                    // A second click at the editing Cancel button must not discard.
+                    x = line_x + text_width - width;
+                }
+                let target = WheelTarget {
+                    x,
+                    y,
+                    width,
+                    height: POINTER_CONTROL_HEIGHT,
+                };
+                self.fill_rect(
+                    x,
+                    y,
+                    width,
+                    POINTER_CONTROL_HEIGHT,
+                    rgba(color(LIGHT_THEME, ColorRole::Surface)),
+                );
+                self.frame_rect(
+                    x,
+                    y,
+                    width,
+                    POINTER_CONTROL_HEIGHT,
+                    rgba(color(LIGHT_THEME, ColorRole::Border)),
+                );
+                self.draw_line(x + 3, y + 1, label, width - 6, 1, secondary);
+                pointer_controls.push(PointerControl { code, target });
+                x += width + POINTER_CONTROL_GAP;
+            }
+        }
         Shown {
             body: body.extent,
             body_wheel_target,
             names_note,
-            delete_question: names_note && content.asking && parts.contains(&Part::Error),
-            discard_question: view.discard_asked && parts.contains(&Part::Error),
+            delete_question,
+            discard_question,
+            pointer_controls,
         }
     }
 
@@ -2643,6 +2805,93 @@ mod tests {
                 None => panic!("product Notes closed before committing its frame"),
             }
         }
+    }
+
+    #[test]
+    fn pointer_notes_controls_follow_the_drawn_view_and_confirmation() {
+        use nagi_abi::INPUT_BUTTON_PRIMARY;
+
+        let (mut view, _) = open_note(Locale::EnUs, "First", "Body");
+        let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+        let click = |view: &mut NotesProductView, canvas: &mut NotesProductCanvas, code| {
+            view.draw(canvas);
+            let target = view
+                .pointer_controls
+                .iter()
+                .find(|control| control.code == code)
+                .unwrap_or_else(|| panic!("missing drawn button {code:?}"))
+                .target;
+            view.apply_input(SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    x: target.x as u16,
+                    y: target.y as u16,
+                    button: INPUT_BUTTON_PRIMARY,
+                    pressed: true,
+                },
+                ..key(0, false)
+            })
+        };
+
+        view.draw(&mut canvas);
+        let target = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ENTER))
+            .unwrap()
+            .target;
+        for (button, pressed) in [(INPUT_BUTTON_PRIMARY, false), (2, true)] {
+            let event = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    x: target.x as u16,
+                    y: target.y as u16,
+                    button,
+                    pressed,
+                },
+                ..key(0, false)
+            };
+            assert_eq!(view.apply_input(event), ProductInputOutcome::Unchanged);
+        }
+
+        assert_eq!(
+            click(&mut view, &mut canvas, Some(super::INPUT_KEY_NEW_NOTE)),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.title_draft.is_some());
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ENTER));
+        assert_eq!(view.notes.len(), 2);
+
+        let newest = view.selected_index;
+        click(&mut view, &mut canvas, Some(INPUT_KEY_DOWN));
+        assert_ne!(view.selected_index, newest);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_TAB));
+        assert!(view.body_draft.is_some());
+        press(&mut view, 30);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert!(view.discard_asked);
+        click(&mut view, &mut canvas, None);
+        assert!(view.has_unsaved_text() && !view.discard_asked);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert!(view.body_draft.is_none());
+
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_DELETE));
+        assert_eq!(view.notes.len(), 2);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert_eq!(view.notes.len(), 2);
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_DELETE));
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_DELETE));
+        assert_eq!(view.notes.len(), 1);
+        click(&mut view, &mut canvas, Some(super::INPUT_KEY_TRASH));
+        assert!(view.trash);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ENTER));
+        assert!(view.trash);
+        click(&mut view, &mut canvas, Some(INPUT_KEY_ESCAPE));
+        assert!(!view.trash);
+        assert_eq!(view.notes.len(), 2);
     }
 
     #[test]
