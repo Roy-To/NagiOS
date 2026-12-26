@@ -51,7 +51,8 @@ def with_workload(bundle, worker, output):
     if {"nagi-m28-product-init", "tmp/m28-workload"} & names:
         raise ValueError("the workload paths already exist in the bundle")
     files = [("nagi-m28-product-init" if name == "init" else name,
-              fields[1], payload) for name, fields, payload in entries]
+              fields[1], payload) for name, fields, payload in entries
+             if name != "TRAILER!!!"]
     devices = {name: (fields[9], fields[10]) for name, fields, _ in entries
                if fields[1] & 0o170000 in (0o020000, 0o060000)}
     files.append(("init", 0o100755, worker.read_bytes()))

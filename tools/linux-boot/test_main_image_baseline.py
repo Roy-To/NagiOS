@@ -1,7 +1,11 @@
 """Tests for M28 baseline evidence classified without starting a guest."""
+import tempfile
 import unittest
+from pathlib import Path
 
-from run_main_image_baseline import assess, load_window
+from boot_acceptance import _parse_newc_records
+from build_main_image import newc
+from run_main_image_baseline import assess, load_window, with_workload
 
 START = "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs"
 STOP = "nagi-m28: workload=stopped signal=15"
@@ -25,3 +29,16 @@ class BaselineTest(unittest.TestCase):
         self.assertTrue(assess([START, STOP], APPS, saved, True)["passed"])
         self.assertFalse(assess([START, STOP], APPS, saved, False)["passed"])
         self.assertFalse(assess([START, STOP], {"notes": 0.1}, saved, True)["passed"])
+
+    def test_wrapper_keeps_the_product_init_and_single_trailer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "initramfs.cpio").write_bytes(newc([("init", 0o100755, b"product")], {}))
+            worker = root / "worker"
+            worker.write_bytes(b"synthetic")
+            with_workload(root, worker, root / "wrapped")
+            init, entries = _parse_newc_records((root / "wrapped/initramfs.cpio").read_bytes())
+            self.assertEqual(init, b"synthetic")
+            self.assertEqual([name for name, _, _ in entries].count("TRAILER!!!"), 1)
+            self.assertEqual({name: payload for name, _, payload in entries}
+                             ["nagi-m28-product-init"], b"product")
