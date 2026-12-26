@@ -160,6 +160,19 @@ class MeasurementPreflightTest(unittest.TestCase):
             fetch.assert_not_called()
 
 
+class MeasurementEvidenceTest(unittest.TestCase):
+    def test_existing_server_log_stops_the_trial_without_overwriting_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder)
+            log = cache / "llama-server.log"
+            log.write_bytes(b"previous trial evidence")
+            with patch.object(module.subprocess, "Popen", side_effect=RuntimeError("unexpected launch")) as spawn:
+                with self.assertRaises(FileExistsError):
+                    module.measure(Path("server"), Path("model.gguf"), cache)
+            spawn.assert_not_called()
+            self.assertEqual(log.read_bytes(), b"previous trial evidence")
+
+
 class CompletionMeasurementTest(unittest.TestCase):
     def consume(self, *events):
         wire = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n" for event in events))

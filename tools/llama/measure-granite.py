@@ -191,7 +191,7 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, e
         "--n-gpu-layers", "0", "--threads", str(threads), "--ctx-size", "1024",
         "--parallel", "1", "--no-webui", "--no-warmup", "--log-verbosity", "4", *engine_args,
     ]
-    with (cache / "llama-server.log").open("wb") as log:
+    with (cache / "llama-server.log").open("xb") as log:
         started = time.monotonic()
         process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
         try:
