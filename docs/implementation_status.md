@@ -20,7 +20,7 @@ fetching it again. Cache hits continue to be verified. No workflow, public API,
 manifest, wire format, saved format, package, or product runtime code changed.
 
 The pinned `nightly-2025-08-01` aarch64 macOS Host passed all 154
-`nagi-bootstrap` library tests, its 34 CLI integration tests and six run-receipt
+`nagi-cli` library tests, its 34 CLI integration tests and six run-receipt
 tests, warning-denied all-targets Clippy, rustfmt, and a real `./nagi fetch`
 that re-downloaded and verified a missing pinned font artifact. Product Linux
 acceptance and QEMU were not run.
