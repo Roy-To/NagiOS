@@ -1346,7 +1346,7 @@ fn rename_without_replace(
     destination_parent: &Dir,
     destination_name: &str,
 ) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
         rustix::fs::renameat_with(
             source_parent,
@@ -1357,7 +1357,7 @@ fn rename_without_replace(
         )
         .map_err(std::io::Error::from)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
         source_parent.rename(source_name, destination_parent, destination_name)
     }
@@ -1367,6 +1367,31 @@ fn rename_without_replace(
 mod copy_rollback_tests {
     use super::*;
     use crate::tests::TempSandbox;
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn exclusive_publish_preserves_an_occupied_destination() {
+        let temp = TempSandbox::new();
+        std::fs::write(temp.path().join("completed"), b"new body").unwrap();
+        std::fs::write(temp.path().join("destination"), b"existing body").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let error = rename_without_replace(
+            &provider.root_dir,
+            "completed",
+            &provider.root_dir,
+            "destination",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(temp.path().join("completed")).unwrap(),
+            b"new body"
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("destination")).unwrap(),
+            b"existing body"
+        );
+    }
 
     #[test]
     fn rollback_preserves_an_existing_destination_after_creation_is_refused() {
