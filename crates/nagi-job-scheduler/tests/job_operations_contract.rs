@@ -716,12 +716,12 @@ fn sample_worker_reports_oversized_output() {
 
 #[test]
 fn host_fixture_rejects_output_over_the_capture_limit() {
-    let oversized = run_host_fixture_until(
+    let Err(oversized) = run_host_fixture_until(
         "sample_worker_reports_oversized_output",
         SAMPLE_WORKER_TIMEOUT,
-    )
-    .err()
-    .expect("oversized worker output must be rejected");
+    ) else {
+        panic!("oversized worker output must be rejected");
+    };
     assert_eq!(oversized.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -740,12 +740,12 @@ fn host_fixture_checks_each_stream_and_accepts_the_exact_limit() {
     let input = vec![b'x'; MAX_FIXTURE_STREAM_BYTES as usize];
     assert_eq!(read_fixture_stream(&input[..]).unwrap(), input);
 
-    let error = run_host_fixture_until(
+    let Err(error) = run_host_fixture_until(
         "sample_worker_reports_oversized_stderr",
         SAMPLE_WORKER_TIMEOUT,
-    )
-    .err()
-    .expect("oversized stderr must be rejected despite the completion on stdout");
+    ) else {
+        panic!("oversized stderr must be rejected despite the completion on stdout");
+    };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
