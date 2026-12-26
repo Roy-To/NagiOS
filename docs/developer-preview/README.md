@@ -181,6 +181,9 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 
 ホスト依存関係は `./nagi doctor`、ローカルの診断結果は
 `./nagi diagnostics`、検証結果は `./nagi verify` で確認できます。
+JSON を保全する場合は `./nagi diagnostics --json --output diagnostics.json`
+のように保存先を指定します。報告書を保存できた場合も、検証の判定は
+報告書の結果とコマンドの終了コードで確認します。
 ホストだけを確認する場合は `./nagi smoke --host-only` を使います。
 開発イメージの実行記録は `./nagi dev status`、検証と診断は
 `./nagi dev verify` と `./nagi dev diagnose` で確認できます。
