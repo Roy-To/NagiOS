@@ -203,7 +203,7 @@ class KnownFailureTests(unittest.TestCase):
 
     def test_fast_typing_pass_does_not_say_fixed(self):
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(scenarios.exit_code("fast-typing", self.result()), 0)
+            self.assertEqual(scenarios.exit_code("fast-typing", self.result(stored=True)), 0)
         self.assertIn("some runs only", printed.call_args[0][0])
 
     def test_anything_else_failing_is(self):

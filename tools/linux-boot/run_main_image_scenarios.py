@@ -1078,13 +1078,14 @@ def exit_code(name: str, result: dict) -> int:
     Prints a GitHub Actions warning for a known failure, and a notice when a
     known failure no longer fails.
     """
-    if result.get("error") or result.get("cleanup failures"):
+    passed = result.get("passed")
+    if type(passed) is not bool or result.get("error") or result.get("cleanup failures"):
         return 1
     checks = result.get("checks")
     if (not isinstance(checks, dict) or not checks
             or any(type(observed) is not bool for observed in checks.values())):
         return 1
-    if result["passed"] is True:
+    if passed:
         if not all(checks.values()):
             return 1
         if name in INTERMITTENT:

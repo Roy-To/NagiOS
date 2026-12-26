@@ -152,3 +152,11 @@ class ScenarioEvidenceTests(unittest.TestCase):
                         "passed": passed, "locale": "en", "checks": checks,
                         "cleanup failures": ["archive serial-boot1.log"],
                     }), 1)
+
+    def test_known_failure_requires_the_scenario_to_explicitly_report_failure(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for incomplete in ({}, {"passed": None}, {"passed": 0}):
+                with self.subTest(incomplete=incomplete), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        **incomplete, "locale": "en", "checks": {"saved": False},
+                    }), 1)
