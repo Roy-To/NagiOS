@@ -1,12 +1,15 @@
-//! Standalone synthetic process for exercising M16 request framing over one
-//! inherited socket. No model files, product runtime, or Session adapter.
+//! Standalone fixture for M16 request framing over one inherited socket.
 
 #![forbid(unsafe_code)]
+
+mod admission;
+mod llama;
 
 use nagi_local_ai_channel::{
     read_frame, write_frame, Admission, Client, Failure, FrameError, Lifecycle, Message, Stage,
     Stop, Terminal,
 };
+use nagi_model::{MemoryAdmissionAccount, MemoryReservation};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -14,6 +17,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const WORK_LIMIT: Duration = Duration::from_secs(2);
+const LLAMA_WORK_LIMIT: Duration = Duration::from_secs(150);
+const POLL: Duration = Duration::from_millis(20);
+// Granite's existing fixture minimum, pending E-11 product measurements.
+const FIXTURE_MODEL_MINIMUM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const WRITE_LIMIT: Duration = Duration::from_millis(500);
 
 struct DeadlineWriter<'a> {
@@ -55,30 +62,77 @@ fn failure(stream: &UnixStream, id: u64, reason: Failure) -> Result<(), FrameErr
     )
 }
 
-struct Work {
+struct Work<'a> {
     id: u64,
     deadline: Instant,
     hold: bool,
+    inference: Option<llama::Inference>,
+    // Drop the child before releasing its reservation on every exit path.
+    _reservation: Option<MemoryReservation<'a, admission::HostMemory>>,
+}
+
+impl Work<'_> {
+    fn wait_time(&self, now: Instant) -> Duration {
+        let left = self.deadline.saturating_duration_since(now);
+        if self.hold {
+            left
+        } else if self.inference.is_some() {
+            left.min(POLL)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn result(&mut self) -> io::Result<Option<Terminal>> {
+        if let Some(inference) = self.inference.as_mut() {
+            inference.result()
+        } else if self.hold {
+            Ok(None)
+        } else {
+            Ok(Some(Terminal::Answer("synthetic answer".to_owned())))
+        }
+    }
 }
 
 fn stop_work(
-    work: &mut Option<Work>,
+    work: &mut Option<Work<'_>>,
     lifecycle: &mut Lifecycle,
     id: u64,
 ) -> Result<(), FrameError> {
     if work.as_ref().map(|active| active.id) != Some(id) {
         return Err(FrameError::Invalid);
     }
-    // Synthetic work runs only in this loop. Clearing it leaves no worker
-    // that can resume the request after the acknowledgement.
-    *work = None;
+    let mut active = work.take().ok_or(FrameError::Invalid)?;
+    if let Some(inference) = active.inference.as_mut() {
+        inference.stop().map_err(FrameError::Io)?;
+    }
     if !lifecycle.confirm_stopped(id, Instant::now()) {
         return Err(FrameError::Invalid);
     }
     Ok(())
 }
 
-fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
+fn write_reply(
+    stream: &UnixStream,
+    lifecycle: &mut Lifecycle,
+    id: u64,
+    now: Instant,
+) -> Result<(), FrameError> {
+    let terminal = lifecycle
+        .begin_write(id, now, WRITE_LIMIT)
+        .ok_or(FrameError::Invalid)?;
+    let sent = send(stream, id, &Message::Terminal(terminal), now + WRITE_LIMIT);
+    if !lifecycle.finish_write(id, Instant::now(), sent.is_ok()) {
+        return sent.and(Err(FrameError::Io(io::ErrorKind::TimedOut.into())));
+    }
+    Ok(())
+}
+
+fn serve(
+    stream: UnixStream,
+    mut hold_first: bool,
+    engine: Option<llama::Llama>,
+) -> Result<(), FrameError> {
     let mut reader = stream.try_clone().map_err(FrameError::Io)?;
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || loop {
@@ -90,7 +144,8 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
     });
 
     let mut lifecycle = Lifecycle::default();
-    let mut work: Option<Work> = None;
+    let resources = MemoryAdmissionAccount::new(admission::HostMemory, 0);
+    let mut work = None;
     loop {
         let now = Instant::now();
         if let Some(Stop::WorkDeadline(id)) = lifecycle.expire(now) {
@@ -100,11 +155,7 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
 
         let event = match &work {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(active) => rx.recv_timeout(if active.hold {
-                active.deadline.saturating_duration_since(now)
-            } else {
-                Duration::ZERO
-            }),
+            Some(active) => rx.recv_timeout(active.wait_time(now)),
         };
         match event {
             Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
@@ -112,22 +163,49 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
                 return Ok(());
             }
             Ok(Err(error)) => return Err(error),
-            Ok(Ok(Some((id, Message::Client(Client::Start(_)))))) => {
+            Ok(Ok(Some((id, Message::Client(Client::Start(prompt)))))) => {
                 let now = Instant::now();
-                let deadline = now + WORK_LIMIT;
+                let deadline = now
+                    + if engine.is_some() {
+                        LLAMA_WORK_LIMIT
+                    } else {
+                        WORK_LIMIT
+                    };
                 match lifecycle.start(id, deadline) {
                     Admission::Accepted => {
+                        let reservation = if engine.is_some() {
+                            match admission::reserve(&resources, FIXTURE_MODEL_MINIMUM_BYTES) {
+                                Ok(token) => Some(token),
+                                Err(reason) => {
+                                    let now = Instant::now();
+                                    if !lifecycle.approve(id, Terminal::Failed(reason), now) {
+                                        return Err(FrameError::Invalid);
+                                    }
+                                    write_reply(&stream, &mut lifecycle, id, now)?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let inference = engine
+                            .as_ref()
+                            .map(|engine| engine.start(prompt))
+                            .transpose()
+                            .map_err(FrameError::Io)?;
+                        let stage = if inference.is_some() {
+                            Stage::LoadingModel
+                        } else {
+                            Stage::Generating
+                        };
                         work = Some(Work {
                             id,
                             deadline,
                             hold: std::mem::take(&mut hold_first),
+                            inference,
+                            _reservation: reservation,
                         });
-                        send(
-                            &stream,
-                            id,
-                            &Message::Stage(Stage::Generating),
-                            now + WRITE_LIMIT,
-                        )?;
+                        send(&stream, id, &Message::Stage(stage), now + WRITE_LIMIT)?;
                     }
                     Admission::Busy => failure(&stream, id, Failure::Busy)?,
                     Admission::Stale | Admission::Closed => return Err(FrameError::Invalid),
@@ -141,25 +219,23 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
             }
             Ok(Ok(Some(_))) => return Err(FrameError::Invalid),
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(active) = work.as_ref().filter(|active| !active.hold) {
-                    let now = Instant::now();
-                    let id = active.id;
-                    if lifecycle.stage_allowed(id, now) {
-                        work = None;
-                        let answer = Terminal::Answer("synthetic answer".to_owned());
-                        if !lifecycle.approve(id, answer, now) {
-                            return Err(FrameError::Invalid);
-                        }
-                        let terminal = lifecycle
-                            .begin_write(id, now, WRITE_LIMIT)
-                            .ok_or(FrameError::Invalid)?;
-                        let sent =
-                            send(&stream, id, &Message::Terminal(terminal), now + WRITE_LIMIT);
-                        if !lifecycle.finish_write(id, Instant::now(), sent.is_ok()) {
-                            return sent.and(Err(FrameError::Io(io::ErrorKind::TimedOut.into())));
-                        }
-                    }
+                let Some(active) = work.as_mut() else {
+                    continue;
+                };
+                let now = Instant::now();
+                let id = active.id;
+                if !lifecycle.stage_allowed(id, now) {
+                    continue;
                 }
+                let Some(answer) = active.result().map_err(FrameError::Io)? else {
+                    continue;
+                };
+                let ready = Instant::now();
+                if !lifecycle.approve(id, answer, ready) {
+                    continue;
+                }
+                work = None;
+                write_reply(&stream, &mut lifecycle, id, ready)?;
             }
         }
     }
@@ -167,9 +243,24 @@ fn serve(stream: UnixStream, mut hold_first: bool) -> Result<(), FrameError> {
 
 fn main() -> Result<(), FrameError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let hold_first = match args.as_slice() {
-        [] => false,
-        [flag] if flag == "--hold-first" => true,
+    let (hold_first, engine) = match args.as_slice() {
+        [] => (false, None),
+        [flag] if flag == "--hold-first" => (true, None),
+        [flag, executable, model] if flag == "--llama" => (
+            false,
+            Some(llama::Llama::verify(executable.into(), model.into()).map_err(FrameError::Io)?),
+        ),
+        [flag, baseline, optimized, model] if flag == "--llama-profiles" => {
+            let chosen = if admission::avx2_available() {
+                optimized
+            } else {
+                baseline
+            };
+            (
+                false,
+                Some(llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?),
+            )
+        }
         _ => return Err(FrameError::Invalid),
     };
     let fd = io::stdin()
@@ -178,5 +269,5 @@ fn main() -> Result<(), FrameError> {
         .map_err(FrameError::Io)?;
     let stream = UnixStream::from(fd);
     stream.peer_addr().map_err(FrameError::Io)?;
-    serve(stream, hold_first)
+    serve(stream, hold_first, engine)
 }
