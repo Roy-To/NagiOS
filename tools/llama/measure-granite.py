@@ -110,12 +110,15 @@ def completion(url, prompt, output_limit=64):
     if (type(input_tokens) is not int or input_tokens < 1
             or type(output_tokens) is not int or not 1 <= output_tokens <= output_limit):
         raise RuntimeError("invalid completion token counts")
+    rate = timings.get("predicted_per_second")
+    if type(rate) not in (int, float) or not 0 < rate < float("inf"):
+        raise RuntimeError("invalid completion token rate")
     return {
         "first_text_seconds": round(first, 4),
         "completion_seconds": round(time.monotonic() - started, 4),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "output_tokens_per_second": timings["predicted_per_second"],
+        "output_tokens_per_second": rate,
     }
 
 

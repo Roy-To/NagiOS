@@ -40,6 +40,14 @@ class CompletionMeasurementTest(unittest.TestCase):
         self.assertEqual((valid["input_tokens"], valid["output_tokens"]), (3, 2))
 
 
+    def test_final_rate_must_be_positive_and_finite(self):
+        for rate in (True, None, 0, -1, float("nan"), float("inf"), "1.5"):
+            with self.subTest(rate=rate):
+                with self.assertRaisesRegex(RuntimeError, "invalid completion token rate"):
+                    self.complete(predicted_per_second=rate)
+        self.assertEqual(self.complete()["output_tokens_per_second"], 1.5)
+
+
 class LoaderMetadataTest(unittest.TestCase):
     def test_reads_fixed_width_loader_counts(self):
         log = (
