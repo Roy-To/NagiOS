@@ -437,6 +437,50 @@ mod tests {
     }
 
     #[test]
+    fn a_late_memory_admission_releases_its_reservation_before_the_next_request() {
+        const TEST_WORK_LIMIT: Duration = Duration::from_millis(300);
+
+        struct DelayedFirstAdmission(std::cell::Cell<bool>);
+        impl MemoryMeasurement for DelayedFirstAdmission {
+            fn currently_available_bytes(&self) -> Option<u64> {
+                if !self.0.replace(true) {
+                    std::thread::sleep(TEST_WORK_LIMIT + POLL);
+                }
+                Some(FIXTURE_MODEL_MINIMUM_BYTES)
+            }
+        }
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        for id in [1, 2] {
+            tx.send(Ok(Some((
+                id,
+                Message::Client(Client::Start("fixture".into())),
+            ))))
+            .unwrap();
+        }
+        tx.send(Ok(None)).unwrap();
+        serve_requests(
+            &server,
+            &rx,
+            false,
+            Some(llama::Llama::missing_fixture_executable()),
+            DelayedFirstAdmission(std::cell::Cell::new(false)),
+            TEST_WORK_LIMIT,
+        )
+        .unwrap();
+        for (id, reason) in [(1, Failure::Deadline), (2, Failure::EngineExited)] {
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Terminal(Terminal::Failed(reason))))
+            );
+        }
+    }
+
+    #[test]
     fn admission_latency_does_not_spend_the_stage_write_budget() {
         struct SlowMemory;
         impl MemoryMeasurement for SlowMemory {
