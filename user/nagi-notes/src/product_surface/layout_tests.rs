@@ -1146,6 +1146,37 @@ fn paging_with_the_keyboard_does_not_carry_a_partial_wheel_notch() {
 }
 
 #[test]
+fn clicking_the_notes_scroll_track_starts_a_fresh_wheel_gesture() {
+    let mut view = open(Locale::JaJp, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    let track = view.body_scrollbar.unwrap().track;
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(
+        click(&mut view, track.x, track.y + track.height - 1),
+        ProductInputOutcome::Refresh
+    );
+    let page = view.body_extent.visible_lines.saturating_sub(1).max(1);
+    assert_eq!(view.body_scroll, page);
+    show(&mut view, size);
+
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, page);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, page + 3);
+    assert!(!view.has_unsaved_text());
+}
+
+#[test]
 fn primary_click_pages_notes_above_or_below_the_drawn_scroll_thumb() {
     let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
     let size = (320, 200);
