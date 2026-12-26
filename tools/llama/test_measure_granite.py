@@ -172,6 +172,29 @@ class MeasurementEvidenceTest(unittest.TestCase):
             spawn.assert_not_called()
             self.assertEqual(log.read_bytes(), b"previous trial evidence")
 
+    def test_a_templated_prompt_must_be_nonempty_text_before_inference(self):
+        for payload in ({"prompt": []}, {"prompt": " \t"}, {"other": "value"}, []):
+            with (
+                self.subTest(payload=payload),
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(module.subprocess, "Popen") as spawn,
+                patch.object(module, "wait_ready"),
+                patch.object(module, "memory_status", return_value={"VmHWM": 64}),
+                patch.object(
+                    module, "response", return_value=io.BytesIO(json.dumps(payload).encode())
+                ),
+                patch.object(module, "completion") as complete,
+            ):
+                child = spawn.return_value
+                child.poll.return_value = None
+                with self.assertRaisesRegex(RuntimeError, "invalid templated prompt"):
+                    module.measure(
+                        Path("server"), Path("model.gguf"), Path(folder), prompts=(("ja", "質問"),)
+                    )
+                complete.assert_not_called()
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once_with(timeout=10)
+
 
 class CompletionMeasurementTest(unittest.TestCase):
     def consume(self, *events):

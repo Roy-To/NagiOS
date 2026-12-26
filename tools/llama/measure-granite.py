@@ -202,7 +202,10 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, e
             for label, question in prompts:
                 template_request = {"messages": [{"role": "user", "content": question}]}
                 with response(url + "/apply-template", template_request) as stream:
-                    prompt = json.load(stream)["prompt"]
+                    template = json.load(stream)
+                prompt = template.get("prompt") if isinstance(template, dict) else None
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise RuntimeError("invalid templated prompt from llama-server")
                 metrics = completion(url, prompt, output_limit)
                 metrics.update(prompt=label, sequence=len(results) + 1)
                 results.append(metrics)
