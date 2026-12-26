@@ -235,22 +235,31 @@ fn a_non_executable_single_profile_is_refused_before_model_readback() {
 
 #[test]
 fn invalid_profile_pair_is_rejected_before_model_and_transport_initialization() {
-    let output = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"))
-        .args([
-            "--llama-profiles",
-            "/usr/bin/true",
+    for (optimized, expected) in [
+        (
             "/usr/bin/./true",
-            "/dev/null/unused-model",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("two fixture CPU profiles must refer to distinct executables"));
-    assert!(!diagnostic.contains("completion-profile="));
-    assert!(!diagnostic.contains("unused-model"));
+            "two fixture CPU profiles must refer to distinct executables",
+        ),
+        ("/usr/bin", "the fixture needs a regular executable"),
+        ("/dev/null", "the fixture needs a regular executable"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"))
+            .args([
+                "--llama-profiles",
+                "/usr/bin/true",
+                optimized,
+                "/dev/null/unused-model",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{optimized}");
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!diagnostic.contains("completion-profile="));
+        assert!(!diagnostic.contains("unused-model"));
+    }
 }
 
 #[test]
