@@ -606,9 +606,10 @@ impl CalendarProductRuntime {
                     let mut names_event = false;
                     let mut shows_selection = false;
                     let mut pointer_rows = Vec::new();
+                    let mut pointer_fields = Vec::new();
                     let mut detail_wheel = None;
                     let (mut frame, controls) = if let Some(current_editor) = editor.as_ref() {
-                        let frame = crate::initial_screen::event_editor(
+                        let view = crate::initial_screen::event_editor_view(
                             content_ready,
                             locale,
                             current_editor.editor(),
@@ -634,7 +635,8 @@ impl CalendarProductRuntime {
                                 (28, "calendar.pointer.save"),
                             ]
                         };
-                        (frame, choices)
+                        pointer_fields = view.pointer_fields;
+                        (view.frame, choices)
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
                             content_ready,
@@ -857,6 +859,26 @@ impl CalendarProductRuntime {
                             x,
                             y,
                         } => {
+                            let editor_field = pointer_fields.iter().find_map(|&(index, rect)| {
+                                pointer_contains(rect, x, y).then_some(index)
+                            });
+                            if let Some((current_editor, index)) = editor.as_mut().zip(editor_field)
+                            {
+                                let editor = current_editor.editor_mut();
+                                let focused = editor.focused();
+                                if focused != index {
+                                    let direction = if index > focused {
+                                        KeyCode::ArrowDown
+                                    } else {
+                                        KeyCode::ArrowUp
+                                    };
+                                    for _ in 0..focused.abs_diff(index) {
+                                        editor.handle(CalendarKey::Navigation(direction));
+                                    }
+                                    editor_error = None;
+                                }
+                                continue;
+                            }
                             if let Some(&(index, _)) = pointer_rows
                                 .iter()
                                 .find(|&&(_, rect)| pointer_contains(rect, x, y))

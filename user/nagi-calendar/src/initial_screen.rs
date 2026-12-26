@@ -600,6 +600,7 @@ pub(super) fn can_ask_to_discard(ready: SurfaceReady, locale: Locale) -> bool {
     discard_question(ready, locale).is_some()
 }
 
+#[cfg(test)]
 pub(super) fn event_editor(
     ready: SurfaceReady,
     locale: Locale,

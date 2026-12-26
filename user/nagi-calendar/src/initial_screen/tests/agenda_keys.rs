@@ -380,3 +380,42 @@ fn editor_pointer_targets_use_the_fields_drawn_at_each_surface_size() {
         assert!(tiny.pointer_fields.is_empty());
     }
 }
+
+#[test]
+fn primary_pointer_press_focuses_the_drawn_calendar_editor_field() {
+    let (snapshot, _) = stored(0, "");
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let press = |x, y, button, pressed| SurfaceInputKind::PointerButton {
+        button,
+        pressed,
+        x: x as u16,
+        y: y as u16,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let new = text(Locale::EnUs, "calendar.pointer.new");
+            let (x, y) = find(&agenda, new, ColorRole::TextSecondary).unwrap();
+            let form = next_frame(&[press(x, y, 1, true)]);
+            let label = text(Locale::EnUs, LABELS[3]);
+            let (x, y) = find(&form, label, ColorRole::TextSecondary).unwrap();
+            assert_ne!(pixel(&form, 8, y), Some(rgba(ColorRole::Border)));
+            let focused = next_frame(&[
+                press(x, y, 1, false),
+                press(x, y, 2, true),
+                press(x, y, 1, true),
+            ]);
+            let (_, y) = find(&focused, label, ColorRole::TextSecondary).unwrap();
+            assert_eq!(pixel(&focused, 8, y), Some(rgba(ColorRole::Border)));
+            let _ = next_frame(&[escape]);
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
