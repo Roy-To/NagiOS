@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import statistics
 import struct
@@ -285,10 +286,16 @@ class LongRun:
         if len(self.timings) < 11:
             return {"not judged": f"{len(self.timings)} cycles; 11 or more are needed"}
         report: dict[str, object] = {}
-        for key in self.timings[1]:
-            if key in ("cycle", "signed out"):
+        for key in (
+            "to display taken", "unlock to desktop", "qemu rss mib at desktop",
+            "open notes", "open calendar", "open files", "qemu rss mib after apps",
+        ):
+            values = [timing.get(key) for timing in self.timings[1:]]
+            if not all(type(value) in (int, float) and math.isfinite(value) and value >= 0
+                       for value in values):
+                report[key] = {"not judged": "incomplete samples"}
+                self.checks[f"{key} does not grow with use"] = False
                 continue
-            values = [timing[key] for timing in self.timings[1:] if key in timing]
             first, last = statistics.median(values[:5]), statistics.median(values[-5:])
             limit = first * 1.25 if key.startswith("qemu rss") else first * 1.5 + 0.5
             report[key] = {"first five": first, "last five": last, "limit": round(limit, 2)}
