@@ -85,6 +85,102 @@ pass than when it was added. It has a read-only token, uses no secrets and boots
 nothing. These are Host tests: they do not replace product Linux or QEMU
 acceptance, which were not run.
 
+## C3 journal appends are all or nothing — 2026-12-24
+
+Status: **PARTIAL; draft held until boundary review resumes, because this
+changes PID 1's journal.** Refs #1119, plan B (cause 1) and tests U-1 and U-2 in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+A full Data volume could cut a C3 journal record short, and a record that cannot
+be read stops every later start. `user/nagi-init/src/c3_journal_append.rs` now
+appends a record in one of two ways:
+
+- PID 1 reserves the record's blocks first, without changing the file length. If
+  there is no room, nothing is written. A record that precedes its effect is
+  then `RejectedBeforeWrite`, and the effect does not run.
+- If the write itself stops midway, PID 1 restores and syncs the original
+  length. The result stays `Unknown`, so this start still stops.
+
+A record that follows an effect stays `Unknown` in both cases, and the same boot
+still cannot reuse an unfinished launch. The record format, the reader, the
+receipt rules and Identity storage are unchanged.
+
+Not covered: Data that already holds a cut-short record, power loss between the
+short write and the restore (both plan C), and cause 2 (plan B part 2, D-4). A
+start on a full volume still stops.
+
+Real ENOSPC on ext4, product Linux and QEMU were not run.
+
+## PID 1 shows why startup stopped — 2026-12-24
+
+Status: **PARTIAL; Host rendering and Linux type checks only. Draft held until
+boundary review resumes, because this changes PID 1.** Refs #1119, plan S in
+`docs/architecture/data-full-boot-1119-investigation.md`.
+
+When the release start stops before the login screen, PID 1 now draws one
+screen in English and Japanese and keeps it while it waits. The saved language
+is not readable that early, so both are shown. There are three reasons:
+
+- `data_full`: Data has too little space for a start. PID 1 reads the free
+  blocks after the stop and allows for ext4's internal reserve. The threshold
+  is an estimate and only chooses the message.
+- `previous_start_unconfirmed`: the C3 journal outcome is unknown, or Identity
+  recovery was rejected, and space is not the problem.
+- `other`: anything else before the login screen.
+
+The decision to stop, the fail-closed wait, the journal, receipts, Data and the
+login are unchanged. The screen never opens the keyboard. If it cannot be drawn,
+PID 1 logs that and waits as before.
+
+The reason is dropped only once the sign-in screen was drawn. Opening the
+keyboard or the display, or reading the owner's name, can fail before that, and
+those stops now show the reason too.
+
+Not covered: stops before the lifecycle starts (boot packages, System or Data
+mount) and failures after the login screen has taken over the display. The
+advice to free space works for a stopped Data volume only once the journal
+fixes (plans B and C) are in; until then #1119 still stops after space returns.
+In these messages `v` and `,` are drawn upside down until #1111 is merged.
+
+The three screens were rendered on a macOS arm64 Host. Product Linux and QEMU
+were not run, so the screen has not been seen on a booted system.
+
+## PID 1 reads queued keys in batches — 2026-12-24
+
+Status: **PARTIAL; Host module tests only. Draft held until boundary review
+resumes, because this changes PID 1.** Refs #1128.
+
+While an app was open, the release Desktop loop in
+`user/nagi-init/src/linux_release_desktop.rs` read one evdev record per pass
+and could paint a whole frame before each read. One key edge is about three
+records and the kernel keeps 64 for this reader, so a slow painter could let
+the buffer overflow, and the kernel then drops everything unread.
+
+- Each pass now reads the records that are already waiting, in order, up to 64.
+  Only the first read may wait. The session, child and frame checks still run
+  once per pass, and the worker still checks the session for every key it sends.
+- Keys read before a sync loss are delivered first, then every key the app
+  still holds is released, so no key stays pressed.
+- A closing Escape ends the batch. Keys before it are handed to the app's
+  queue first; records after it stay unread for the Desktop, as before.
+- When the app closes, PID 1 logs `release app keyboard sync losses=N`. The
+  line holds the count only, including zero, never key codes or text.
+
+- If the keyboard cannot be read any more, the app closes as before, after the
+  keys read until then are handed to its queue.
+
+One behaviour differs: if an app exits by itself, the keys PID 1 has already
+read but the app has not handled are discarded with that app. That is up to one
+batch, plus what is still in the 16-key worker queue and the app's own channel.
+Before, the keys of that batch could reach the Desktop. The Desktop's own input loop, logout, authentication,
+Session, storage and permissions are unchanged.
+
+The seven new tests use a model of the 64-record kernel buffer. With the limit
+set back to one record, the model of typing 32 characters a second against an
+80 ms painter loses keys; with 64 it loses none. The 80 ms figure is an
+assumption, not a measurement. Product Linux and QEMU were not run, so whether
+the guest overflowed in #1128, and whether this fixes it, is unconfirmed.
+
 ## Files copy destination Japanese glyph coverage — 2026-12-24
 
 Status: **PARTIAL for 0.2-M07; the Files product wording now uses glyphs
