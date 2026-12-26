@@ -783,6 +783,68 @@ fn sandbox_directory_rename_keeps_children_without_claiming_a_wayback_snapshot()
 }
 
 #[test]
+fn sandbox_checkpoint_accepts_a_regular_file_at_the_wayback_capture_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const FILE_SIZE: u64 = 16 * 1024 * 1024;
+    struct CheckpointAtLimit {
+        expected_id: crate::ResourceId,
+        expected_location: Location,
+    }
+
+    impl CheckpointHook for CheckpointAtLimit {
+        fn checkpoint_before(&mut self, _: &WaybackCheckpointRequest) -> Result<String, String> {
+            Err("expected a snapshot of the file".into())
+        }
+
+        fn checkpoint_before_with_snapshots(
+            &mut self,
+            request: &WaybackCheckpointRequest,
+            snapshots: &[crate::CheckpointSnapshot],
+        ) -> Result<String, String> {
+            assert_eq!(request.action_id, "files.rename");
+            assert_eq!(snapshots.len(), 1);
+            let snapshot = &snapshots[0];
+            assert_eq!(snapshot.resource_id, self.expected_id);
+            assert_eq!(snapshot.location, self.expected_location);
+            assert_eq!(snapshot.contents.len() as u64, FILE_SIZE);
+            assert!(snapshot.contents.starts_with(b"synthetic private prefix"));
+            assert!(snapshot.contents.ends_with(b"tail"));
+            Ok("checkpoint-at-limit".into())
+        }
+    }
+
+    let sandbox = TempSandbox::new();
+    let old = Location::parse("old").unwrap();
+    let mut file = File::create(sandbox.path().join(old.as_str())).unwrap();
+    file.write_all(b"synthetic private prefix").unwrap();
+    file.seek(SeekFrom::Start(FILE_SIZE - 4)).unwrap();
+    file.write_all(b"tail").unwrap();
+    drop(file);
+
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&old).unwrap();
+    let activity = ActivityRecorder::default();
+    let mut service = FilesService::new(provider, full_capabilities())
+        .with_checkpoint_hook(CheckpointAtLimit {
+            expected_id: original.id,
+            expected_location: old,
+        })
+        .with_activity_sink(activity.clone());
+
+    let (renamed, result) = service
+        .rename(&original, &FileName::parse("new").unwrap(), Actor::User)
+        .unwrap();
+    assert_eq!(renamed.id, original.id);
+    assert_eq!(renamed.size_bytes, Some(FILE_SIZE));
+    assert_eq!(result.checkpoint, HookStatus::Created("checkpoint-at-limit".into()));
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transaction_id, result.transaction_id);
+    assert!(!format!("{:?}", events[0]).contains("synthetic private prefix"));
+}
+
+#[test]
 fn sandbox_rename_preserves_a_file_beyond_the_wayback_capture_limit() {
     use std::io::{Read, Write};
 
