@@ -1339,6 +1339,53 @@ mod tests {
     use super::*;
     use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
 
+    fn trash_confirmation_fixture() -> (FilesService<InMemoryProvider, CapabilitySet>, TrashEntry) {
+        let mut service = FilesService::new(
+            InMemoryProvider::new(),
+            CapabilitySet::from_grants(
+                [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
+            ),
+        );
+        let source = service
+            .provider_mut()
+            .insert_file(&Location::parse("report.txt").unwrap(), b"report")
+            .unwrap();
+        let (trashed, _) = service.trash(&source, Actor::User).unwrap();
+        (service, trashed)
+    }
+
+    #[test]
+    fn permanent_delete_rechecks_permission_after_confirmation_is_requested() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let challenge = service.request_permanent_delete(trashed.id).unwrap();
+        let allowed = service.authorizer.clone();
+        service.authorizer.grant(CapabilityGrant::deny(
+            trashed.original_location.clone(),
+            CapabilityRight::PermanentDelete,
+        ));
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge.clone(), Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed.clone()]);
+
+        service.authorizer = allowed;
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        let fresh = service.request_permanent_delete(trashed.id).unwrap();
+        service.confirm_permanent_delete(fresh, Actor::User).unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+    }
+
     #[test]
     fn restoring_a_file_retires_its_pending_delete_confirmations() {
         let mut service = FilesService::new(
