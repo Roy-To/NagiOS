@@ -1433,6 +1433,49 @@ mod save_crash_tests {
         assert_eq!(reopened.read_file(&moved, 32).unwrap(), b"saved body");
     }
 
+    #[test]
+    fn save_with_no_readback_does_not_record_a_successful_activity() {
+        use crate::{
+            ActivityEvent, ActivityOutcome, ActivitySink, Actor, CapabilityGrant, CapabilityRight,
+            CapabilitySet, FilesService,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordedActivity(Arc<Mutex<Vec<ActivityOutcome>>>);
+
+        impl ActivitySink for RecordedActivity {
+            fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+                self.0.lock().unwrap().push(event.result.clone());
+                Ok(())
+            }
+        }
+
+        let temp = TempSandbox::new();
+        let original = Location::parse("report.txt").unwrap();
+        let from = temp.path().join(original.as_str());
+        let to = temp.path().join("moved.txt");
+        fs::write(&from, b"old").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let selected = provider.metadata(&original).unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Write,
+        )]);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let mut service = FilesService::new(provider, rights)
+            .with_activity_sink(RecordedActivity(results.clone()));
+        let moved = to.clone();
+        WRITE_READBACK.set(Some(Box::new(move || fs::rename(from, moved).unwrap())));
+
+        let error = service.write_file(&selected, b"new", Actor::User).unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(
+            *results.lock().unwrap(),
+            [ActivityOutcome::Failed(FilesErrorKind::PartialFailure)]
+        );
+        assert_eq!(fs::read(to).unwrap(), b"new");
+    }
+
     pub(super) fn interrupt_at(step: &'static str) {
         INTERRUPT_AT.with(|selected| {
             if selected.get() == Some(step) {
