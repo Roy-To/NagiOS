@@ -1,3 +1,38 @@
+## Activity and Home Host acceptance evidence — 2026-12-26
+
+Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
+no product-code change.**
+`tests/first-party-integration/tests/m25_m26_host_acceptance.rs` now explicitly
+checks that failed and partial Activity results have truthful English and
+Japanese wording (M25.02), Activity detail rendering omits redacted document
+content and sensitive byte counts (M25.09), and Home search removes a private
+provider result before returning results unless the caller has its visibility
+capability (M26.04). All three tests passed on the unchanged product code, which
+records these Host presentation and coordination behaviors as implemented.
+
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed the first-party
+integration package's 35 library tests and three new acceptance tests, plus
+warning-denied all-targets Clippy. The Activity and Home milestones remain
+PARTIAL: no product Linux or QEMU acceptance was run. The tests-only change does
+not alter public APIs, manifests, wire formats, saved formats, permissions,
+authentication, Session, signing, `nagi-init`, or workflows.
+
+## Action wire rejection coverage — 2026-12-25
+
+Status: **PARTIAL for 0.2-M17; Host wire tests only.** The ADR 0045
+`action@1` codec now has explicit negative coverage for intent length prefixes
+above 127 bytes, an empty intent with trailing bytes, truncated and invalid
+UTF-8 intents, unknown result statuses, object IDs on non-success results,
+counts above the 15-object wire limit, inconsistent result lengths, and
+trailing result bytes. The exact 128-byte maximum intent round trip remains
+covered.
+
+The existing codec already rejected these malformed inputs, so no public API,
+wire format, product code, manifest, storage format, or package was changed.
+The pinned `nightly-2025-08-01` aarch64 macOS Host passed all four
+`nagi-action-ipc` library tests and warning-denied all-targets Clippy.
+Product Linux and QEMU were not run.
+
 ## M17 action risk and common model coverage — 2026-12-25
 
 Status: **PARTIAL for 0.2-M17; Host evidence only.** The Files Action API now
