@@ -465,7 +465,7 @@ impl SandboxProvider {
             name.as_str(),
             &mut activity,
         ) {
-            Ok(()) => self.entry_from_directory(destination, &target_parent, name),
+            Ok(()) => self.entry_after_change(destination, &target_parent, name),
             Err(error) => match self.remove_tree(&target_parent, name.as_str()) {
                 Ok(()) => Err(error.at(target_location)),
                 Err(_) => Err(FilesError::new(FilesErrorKind::PartialFailure).at(target_location)),
@@ -1487,6 +1487,28 @@ mod save_crash_tests {
             .all(|entry| entry.id != original));
         assert_eq!(reopened.metadata(&target).unwrap().id, original);
         assert_eq!(reopened.read_file(&target, 32).unwrap(), b"move fixture");
+    }
+
+    #[test]
+    fn copy_with_missing_readback_reports_partial_failure_and_preserves_both_files() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("before.txt").unwrap();
+        let name = FileName::parse("copy.txt").unwrap();
+        let target = Location::root().join(&name);
+        fs::write(temp.path().join(source.as_str()), b"copy fixture").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let original = provider.metadata(&source).unwrap().id;
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider
+            .copy(&source, &Location::root(), &name, &CancellationToken::new())
+            .unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&source).unwrap().id, original);
+        assert_ne!(reopened.metadata(&target).unwrap().id, original);
+        assert_eq!(reopened.read_file(&source, 32).unwrap(), b"copy fixture");
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"copy fixture");
     }
 
     #[test]
