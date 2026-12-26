@@ -599,6 +599,13 @@ impl BrowserState {
             .map_err(BrowserStateError::Bookmark)
     }
 
+    pub fn remove_bookmark(&mut self, bookmark_id: BookmarkId) -> Result<(), BrowserStateError> {
+        self.bookmarks
+            .remove(bookmark_id)
+            .map(drop)
+            .map_err(BrowserStateError::Bookmark)
+    }
+
     pub fn open_bookmark(
         &mut self,
         tab_id: TabId,

@@ -164,8 +164,8 @@ fn a_press_chooses_exactly_the_file_drawn_there() {
             let mut drawn = vec![None; height as usize];
             for (index, entry) in picker.entries().iter().enumerate() {
                 if let Some(y) = row_of(&frame, 320, &entry.name, index == selected) {
-                    // A row starts two pixels above its text.
-                    drawn[y as usize - 2..y as usize + 9].fill(Some(index));
+                    // A row starts one pixel above its bitmaps.
+                    drawn[y as usize - 1..y as usize + 10].fill(Some(index));
                 }
             }
             for (y, expected) in drawn.into_iter().enumerate() {
