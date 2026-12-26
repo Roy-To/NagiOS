@@ -76,17 +76,30 @@ class ModelDownloadTest(unittest.TestCase):
 
 
 class CompletionMeasurementTest(unittest.TestCase):
+    def consume(self, *events):
+        wire = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n" for event in events))
+        with patch.object(module, "response", return_value=wire):
+            return module.completion("http://unused", "fixture", output_limit=2)
+
     def complete(self, **metrics):
         timings = {"prompt_n": 3, "predicted_n": 2, "predicted_per_second": 1.5}
         timings.update(metrics)
-        wire = io.BytesIO(
-            b'data: {"content":"synthetic"}\n'
-            + b"data: "
-            + json.dumps({"stop": True, "timings": timings}).encode()
-            + b"\n"
-        )
-        with patch.object(module, "response", return_value=wire):
-            return module.completion("http://unused", "fixture", output_limit=2)
+        return self.consume({"content": "synthetic"}, {"stop": True, "timings": timings})
+
+    def test_completion_has_one_typed_terminal_event_after_text(self):
+        text = {"content": "synthetic"}
+        timings = {"prompt_n": 3, "predicted_n": 2, "predicted_per_second": 1.5}
+        terminal = {"stop": True, "timings": timings}
+        for events in (
+            (text, {**terminal, "stop": "true"}),
+            ({"content": ["not text"]}, terminal),
+            (text, terminal, terminal),
+            (terminal, text),
+        ):
+            with self.subTest(events=events):
+                with self.assertRaisesRegex(RuntimeError, "invalid completion event"):
+                    self.consume(*events)
+        self.assertEqual(self.consume(text, terminal)["output_tokens"], 2)
 
     def test_final_token_counts_must_be_positive_integers_within_the_output_limit(self):
         for values in (

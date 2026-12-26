@@ -104,11 +104,19 @@ def completion(url, prompt, output_limit=64):
             if payload == b"[DONE]":
                 break
             message = json.loads(payload)
-            if first is None and message.get("content"):
+            if timings is not None or not isinstance(message, dict):
+                raise RuntimeError("invalid completion event")
+            content = message.get("content", "")
+            stop = message.get("stop", False)
+            if not isinstance(content, str) or type(stop) is not bool:
+                raise RuntimeError("invalid completion event")
+            if first is None and content:
                 first = time.monotonic() - started
-            if message.get("stop"):
+            if stop:
                 timings = message.get("timings")
-    if first is None or not isinstance(timings, dict):
+                if first is None or not isinstance(timings, dict):
+                    raise RuntimeError("invalid completion event")
+    if timings is None:
         raise RuntimeError("completion did not contain text and final token measurements")
     input_tokens = timings.get("prompt_n")
     output_tokens = timings.get("predicted_n")
