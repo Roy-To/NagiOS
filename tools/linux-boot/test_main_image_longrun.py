@@ -32,6 +32,15 @@ class TrendEvidenceTests(unittest.TestCase):
                 self.assertEqual(report["open notes"], {"not judged": "incomplete samples"})
 
 
+    def test_a_duplicate_cycle_cannot_supply_two_observations(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        for cycle in range(1, 12):
+            run.timings.append({"cycle": min(cycle, 10), "open notes": 0.2})
+
+        self.assertEqual(run.trends(), {"not judged": "cycle identities are incomplete or unordered"})
+        self.assertFalse(run.checks["trend cycles are complete and ordered"])
+
+
 class LongRunBootTests(unittest.TestCase):
     def test_registration_failure_reaps_guest_and_keeps_original_error(self):
         run = LongRun(Path("unused"), Path("unused"), "en", 11)

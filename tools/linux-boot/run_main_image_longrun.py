@@ -296,6 +296,13 @@ class LongRun:
         """
         if len(self.timings) < 11:
             return {"not judged": f"{len(self.timings)} cycles; 11 or more are needed"}
+        complete = len(self.timings) == self.cycles and all(
+            type(timing.get("cycle")) is int and timing["cycle"] == cycle
+            for cycle, timing in enumerate(self.timings, start=1)
+        )
+        self.checks["trend cycles are complete and ordered"] = complete
+        if not complete:
+            return {"not judged": "cycle identities are incomplete or unordered"}
         report: dict[str, object] = {}
         for key in (
             "to display taken", "unlock to desktop", "qemu rss mib at desktop",
