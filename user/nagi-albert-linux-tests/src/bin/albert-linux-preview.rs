@@ -305,13 +305,17 @@ impl Preview {
         self.panel = Some(PanelState::new(kind));
     }
 
+    fn toggle_panel(&mut self, kind: Panel) {
+        if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+            self.panel = None;
+        } else {
+            self.open_panel(kind);
+        }
+    }
+
     fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
         if let Some(kind) = panels::panel_at(x, y) {
-            if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
-                self.panel = None;
-            } else {
-                self.open_panel(kind);
-            }
+            self.toggle_panel(kind);
             return Ok(());
         }
         if self.panel.is_some() {
@@ -334,7 +338,7 @@ impl Preview {
             _ => None,
         };
         if let Some(kind) = panel {
-            self.open_panel(kind);
+            self.toggle_panel(kind);
             return Ok(());
         }
         if let Some(panel) = &mut self.panel {
@@ -676,6 +680,28 @@ mod tests {
         }
         preview.command("key 96").unwrap();
         assert_eq!(preview.url(), SECOND_PAGE);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_toggle_the_same_lists_as_footer_buttons() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("bookmark").unwrap();
+        let page = preview.frame().unwrap();
+        for (shortcut, kind, button) in [
+            ("key ctrl 35", Panel::History, "click 12 171"),
+            ("key ctrl 48", Panel::Bookmarks, "click 94 171"),
+            ("key ctrl shift 15", Panel::Tabs, "click 180 171"),
+        ] {
+            preview.command(shortcut).unwrap();
+            assert_eq!(preview.panel.as_ref().map(|panel| panel.kind), Some(kind));
+            preview.command(shortcut).unwrap();
+            assert!(preview.panel.is_none());
+            preview.command(button).unwrap();
+            preview.command(shortcut).unwrap();
+            assert!(preview.panel.is_none());
+            assert_eq!(preview.frame().unwrap(), page);
+        }
     }
 
     #[test]
