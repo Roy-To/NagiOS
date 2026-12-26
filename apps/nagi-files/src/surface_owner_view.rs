@@ -19,6 +19,7 @@ const MIN_PANE_HEIGHT_WITH_FOCUSED_ROW: i32 = 67;
 const OVERLAY_CAPTION_HEIGHT: i32 = 16;
 const OVERLAY_LINE_HEIGHT: i32 = 12;
 const MAX_TRASH_VISIBLE_LINES: usize = 7;
+const POINTER_ROW_HEIGHT: i32 = 20;
 
 pub(super) struct OwnerView {
     channel: UnixStream,
@@ -143,9 +144,15 @@ impl OwnerView {
         self.resource_scroll
     }
 
-    pub(super) fn pointer_strip_height(width: i32, height: i32) -> i32 {
-        if width >= 300 && height >= 130 {
-            20
+    pub(super) fn pointer_strip_height(&self, width: i32, height: i32) -> i32 {
+        let rows = if self.keys.name_input().is_some() || self.keys.in_trash() {
+            1
+        } else {
+            2
+        };
+        let strip = rows * POINTER_ROW_HEIGHT;
+        if width >= 300 && height - strip >= 110 {
+            strip
         } else {
             0
         }
@@ -160,7 +167,7 @@ impl OwnerView {
         locale: Locale,
     ) {
         self.pointer_controls.clear();
-        let strip = Self::pointer_strip_height(width, height);
+        let strip = self.pointer_strip_height(width, height);
         if strip == 0 {
             return;
         }
@@ -169,33 +176,75 @@ impl OwnerView {
                 .iter()
                 .any(|entry| Some(entry.id) == app.state.focused)
         });
-        let buttons: &[(u16, &str, &str, bool)] = if self.keys.name_input().is_some() {
-            &[(1, "Cancel", "取消", true), (28, "Apply", "確定", true)]
-        } else if self.keys.in_trash() {
-            &[
-                (1, "Back", "戻る", true),
-                (103, "<", "<", !self.trash.is_empty()),
-                (108, ">", ">", !self.trash.is_empty()),
-                (28, "Restore", "復元", !self.trash.is_empty()),
-            ]
-        } else {
-            &[
-                (14, "Up", "上へ", !app.state.location.is_root()),
-                (28, "Open", "開く", focus_on_screen),
-                (49, "New", "作成", true),
-                (20, "Bin", "ごみ箱", true),
-                (1, "Close", "閉じる", true),
-            ]
-        };
         let y = height - strip;
         canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
+        if self.keys.name_input().is_some() {
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[(1, "Cancel", "取消", true), (28, "Apply", "確定", true)],
+            );
+        } else if self.keys.in_trash() {
+            let populated = !self.trash.is_empty();
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[
+                    (1, "Back", "戻る", true),
+                    (103, "<", "<", populated),
+                    (108, ">", ">", populated),
+                    (28, "Restore", "復元", populated),
+                ],
+            );
+        } else {
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[
+                    (19, "Rename", "改名", focus_on_screen),
+                    (50, "Move", "移動", focus_on_screen),
+                    (46, "Copy", "コピー", focus_on_screen),
+                    (32, "Dup", "複製", focus_on_screen),
+                    (111, "Trash", "削除", focus_on_screen),
+                ],
+            );
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y + POINTER_ROW_HEIGHT,
+                locale,
+                &[
+                    (14, "Up", "上へ", !app.state.location.is_root()),
+                    (28, "Open", "開く", focus_on_screen),
+                    (49, "New", "作成", true),
+                    (20, "Bin", "ごみ箱", true),
+                    (1, "Close", "閉じる", true),
+                ],
+            );
+        }
+    }
+
+    fn draw_pointer_row(
+        &mut self,
+        canvas: &mut impl FilesCanvas,
+        width: i32,
+        y: i32,
+        locale: Locale,
+        buttons: &[(u16, &str, &str, bool)],
+    ) {
         let cell = (width - 12) / buttons.len() as i32;
         for (i, &(code, en, ja, enabled)) in buttons.iter().enumerate() {
             if !enabled {
                 continue;
             }
             let x = 6 + i as i32 * cell;
-            let rect = FilesCanvasRect::new(x, y + 2, cell - 4, strip - 4);
+            let rect = FilesCanvasRect::new(x, y + 2, cell - 4, POINTER_ROW_HEIGHT - 4);
             canvas.fill_rect(rect, ColorRole::Surface);
             canvas.frame_rect(rect, ColorRole::Border);
             canvas.text(
@@ -778,6 +827,33 @@ mod tests {
         assert_eq!(view.resource_scroll(), Some(3));
         view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
         assert!(canvas.texts.iter().any(|label| label == "Open"));
+        let press = |view: &mut OwnerView, app: &mut FilesApp, code| {
+            let button = view
+                .pointer_controls
+                .iter()
+                .find(|(key, _)| *key == code)
+                .unwrap_or_else(|| panic!("missing visible Files control {code}"))
+                .1;
+            view.on_input(app, click(1, true, button.x as u16, button.y as u16))
+                .unwrap()
+        };
+        for (code, name) in [(19, "row-3"), (50, ""), (46, "")] {
+            assert_eq!(
+                press(&mut view, &mut app, code),
+                InputDisposition::StateChanged
+            );
+            assert_eq!(view.name_input(), Some((name, false)));
+            view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+            assert_eq!(
+                press(&mut view, &mut app, 1),
+                InputDisposition::StateChanged
+            );
+            assert!(view.name_input().is_none());
+            view.resource_scroll = Some(3);
+            view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        }
+        assert!(view.pointer_controls.iter().any(|(code, _)| *code == 32));
+        assert!(view.pointer_controls.iter().any(|(code, _)| *code == 111));
         let new = view
             .pointer_controls
             .iter()
