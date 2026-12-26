@@ -3311,6 +3311,62 @@ fn files_component_copies_selected_resource_within_visible_folder_and_selects_co
 }
 
 #[test]
+fn files_component_copy_to_another_folder_keeps_the_source_view_after_conflict() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("archive")).unwrap();
+    fs::write(temp.path().join("report.txt"), b"source").unwrap();
+    fs::write(temp.path().join("archive/report.txt"), b"occupied").unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::root());
+    component.refresh().unwrap();
+    let source = component
+        .state()
+        .entries
+        .iter()
+        .find(|entry| entry.name.as_str() == "report.txt")
+        .unwrap()
+        .id;
+    component.select(source, false).unwrap();
+    let archive = Location::parse("archive").unwrap();
+    let cancellation = CancellationToken::new();
+    let conflict = component
+        .copy_selected(
+            &archive,
+            &FileName::parse("report.txt").unwrap(),
+            Actor::User,
+            &cancellation,
+        )
+        .unwrap_err();
+    assert_eq!(conflict.kind, FilesErrorKind::Conflict);
+    assert_eq!(component.state().focused, Some(source));
+    assert_file_bytes(temp.path().join("archive/report.txt"), b"occupied");
+
+    let (copied, operation) = component
+        .copy_selected(
+            &archive,
+            &FileName::parse("report-copy.txt").unwrap(),
+            Actor::User,
+            &cancellation,
+        )
+        .unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert_ne!(copied.id, source);
+    assert_eq!(component.state().location, Location::root());
+    assert_eq!(component.state().focused, Some(source));
+    assert!(!component.state().entries.iter().any(|row| row.id == copied.id));
+    assert_file_bytes(temp.path().join("report.txt"), b"source");
+    assert_file_bytes(temp.path().join("archive/report.txt"), b"occupied");
+
+    component.navigate(archive).unwrap();
+    component.select(copied.id, false).unwrap();
+    let (contents, _) = component.open_selected(Actor::User).unwrap().unwrap();
+    assert_eq!(contents, b"source");
+}
+
+#[test]
 fn files_component_moves_selected_resource_within_visible_folder_and_updates_row() {
     const CONTENTS: &[u8] = b"same-folder move preserves the resource";
 
