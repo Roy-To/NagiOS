@@ -108,6 +108,8 @@ def verify_bundle(bundle, expected_source):
     if not re.fullmatch(r"[0-9a-f]{40}", expected_source):
         raise ValueError("expected a fixed Git source")
     build = json.loads((bundle / "build.json").read_text())
+    if not isinstance(build, dict):
+        raise ValueError("bundle manifest must be a JSON object")
     if build.get("source") != expected_source:
         raise ValueError("bundle source differs from the expected source")
     artifacts = {name: sha256_file(bundle / name) for name in BUNDLE_FILES}

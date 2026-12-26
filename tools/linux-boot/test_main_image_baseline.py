@@ -215,3 +215,14 @@ class BaselineTest(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "workload paths"):
                     with_workload(root, worker, Path(tempfile.mkdtemp(dir=root)) / "derived",
                                   ((path, 0o100755, b"extra"),))
+
+    def test_nonobject_manifest_preflight_does_not_start_a_guest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build.json").write_text("[]")
+            with patch("run_main_image_baseline.TimedGuest") as guest:
+                result = run(root, root / "worker", root / "result", "en", "1" * 40)
+            guest.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error_type"], "ValueError")
+            self.assertEqual(json.loads((root / "result/result.json").read_text()), result)
