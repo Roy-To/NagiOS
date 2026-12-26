@@ -1,0 +1,113 @@
+name: Files M28 real AI four-app measurement
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/files-m28-real-ai.yml'
+      - 'tools/linux-boot/m28_real_ai*'
+      - 'tools/linux-boot/run_m28_real_ai.py'
+      - 'tools/linux-boot/test_*m28*'
+      - 'tools/linux-boot/run_main_image_baseline.py'
+      - 'tools/linux-boot/run_main_image_flow.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: files-m28-real-ai-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  measurement:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    name: Build and measure the isolated real-AI test image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      M28_EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the reviewed source before building
+        run: test "$(git rev-parse HEAD)" = "$M28_EXPECTED_SOURCE"
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rust-src --component clippy --target x86_64-unknown-linux-musl
+          cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
+            -p nagi-bootstrap -- fetch
+      - name: Fetch and verify the published v0.1.1 kernel and its modules
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir v011
+          cd v011
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          SUMS
+      - name: Build the boot bundle from this commit with a throwaway key
+        run: |
+          python3 -B tools/linux-boot/build_main_image.py . "$RUNNER_TEMP/v011" \
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle"
+          git diff --exit-code
+          cat "$RUNNER_TEMP/bundle/build.json"
+      - name: Check the evidence contract and build the measurement wrapper
+        run: |
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_*m28*'
+          python3 -B -m unittest discover -s tools/linux-boot -p test_main_image_baseline.py
+          musl-gcc -std=c11 -Wall -Wextra -Werror -O2 -static \
+            tools/linux-boot/m28_real_ai_guest.c -o "$RUNNER_TEMP/m28-real-ai"
+      - name: Build the fixed CPU-only musl completion executable
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/m28-llama"
+          tools/llama/build-linux-musl.sh "$output"
+          roots=("$output"/build.*/cmake)
+          test "${#roots[@]}" -eq 1
+          cmake --build "${roots[0]}" --target llama-completion --parallel 2
+          binary="${roots[0]}/bin/llama-completion"
+          strip --strip-unneeded "$binary"
+          program_headers=$(readelf -l "$binary")
+          dynamic_entries=$(readelf -d "$binary")
+          if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then
+            echo "Expected a static completion executable" >&2
+            exit 1
+          fi
+          printf 'M28_COMPLETION=%s\n' "$binary" >> "$GITHUB_ENV"
+      - name: Verify the locked GGUF outside the checkout
+        run: |
+          python3 -B - "$RUNNER_TEMP/m28-model" <<'PY'
+          import importlib
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          sys.path.insert(0, "tools/llama")
+          benchmark = importlib.import_module("measure-granite")
+          with Path("third_party/models.lock").open("rb") as lock:
+              pin = tomllib.load(lock)["models"]["granite_4_2_3b"]
+          cache = Path(sys.argv[1])
+          cache.mkdir(mode=0o700)
+          model = benchmark.fetch_model(cache, pin)
+          benchmark.verify_model(model, pin)
+          with Path(os.environ["GITHUB_ENV"]).open("a") as env:
+              env.write(f"M28_MODEL={model}\n")
+          PY
+      - name: Measure the ordinary four-app flow during real generation
+        run: |
+          python3 -B tools/linux-boot/run_m28_real_ai.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/m28-real-ai" "$M28_COMPLETION" "$M28_MODEL" \
+            "$RUNNER_TEMP/measurement" --expected-source "$M28_EXPECTED_SOURCE"

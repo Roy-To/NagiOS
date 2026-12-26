@@ -31,6 +31,9 @@ linux-calendar-app = [
     "dep:nagi-desktop-surface-contract",
     "nagi-calendar-product/linux-product-entry",
 ]
+# PID 1's side of the Home owner channel. No launch uses it yet, and no product
+# build enables it.
+linux-home-app = ["desktop-login", "dep:nagi-home-owner-channel"]
 system-service-readiness = []
 production-session = []
 linux-service-action-bridge = [
@@ -121,6 +124,7 @@ nagi-calendar-core = { path = "../../crates/nagi-calendar-core" }
 nagi-calendar-product = { path = "../nagi-calendar", default-features = false }
 nagi-calendar-input-adapter = { path = "../../crates/nagi-calendar-input-adapter" }
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }
+nagi-home-owner-channel = { path = "../../crates/nagi-home-owner-channel", optional = true }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 libc = "=0.2.189"
 linux-peer-credentials-supplier = { path = "candidates/linux-broker-stage25/stage25/task39-contract-overlay" }

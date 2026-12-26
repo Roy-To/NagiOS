@@ -57,10 +57,16 @@ pub(super) fn is_cut_short(
     };
     // Kinds are Intent to PriorBootClearedWithClaim. A genesis record (4) is
     // only ever the first one.
+    let possible_states = match tail.get(9) {
+        None => return true,
+        Some(1 | 2) => 1..=3,
+        Some(3) => 0..=0,
+        Some(5 | 6) => 2..=2,
+        Some(_) => return false,
+    };
     if tail
-        .get(9)
-        .is_some_and(|kind| !matches!(kind, 1..=3 | 5..=6))
-        || tail.get(10).is_some_and(|state| *state > 3)
+        .get(10)
+        .is_some_and(|state| !possible_states.contains(state))
     {
         return false;
     }
@@ -312,6 +318,22 @@ mod tests {
         for revision in 6..9 {
             bytes.extend(record(BOOT_JOURNAL_VERSION, 1, revision, &scope()));
             assert!(!cut_short(&bytes));
+        }
+    }
+
+    #[test]
+    fn a_state_its_kind_never_has_is_not_cut_short() {
+        for kind in [1, 2, 3, 5, 6] {
+            for state in 0..=4 {
+                let possible = match kind {
+                    1 | 2 => matches!(state, 1..=3),
+                    3 => state == 0,
+                    _ => state == 2,
+                };
+                let mut tail = JOURNAL_MAGIC.to_vec();
+                tail.extend([BOOT_JOURNAL_VERSION, kind, state]);
+                assert_eq!(cut_short(&tail), possible, "kind {kind} state {state}");
+            }
         }
     }
 

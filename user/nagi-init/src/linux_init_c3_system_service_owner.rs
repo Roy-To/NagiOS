@@ -3196,11 +3196,10 @@ fn retire_owner_state_until(
                 retire_owner_state_effect_until(state, deadline, poll_interval)?;
                 return Err(c3_journal_io_error(C3SlotJournalError::Unknown));
             }
-            let transition_result = journal.transition_next_until(
+            let transition_result = journal.transition_retired_until(
                 catalog_generation,
                 c3_launch_generation,
                 scope_binding_digest,
-                C3SlotState::ClearedAndAbsent,
                 deadline,
                 || retire_owner_state_effect_until(state, deadline, poll_interval),
             );

@@ -31,6 +31,16 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    pub(super) fn closes(event: &SurfaceInputEvent) -> bool {
+        matches!(
+            event.kind,
+            SurfaceInputKind::Key {
+                code: 1,
+                pressed: true
+            }
+        )
+    }
+
     /// What a key press means. Releases, Shift, pointers and other keys give
     /// nothing.
     pub(super) fn press(&mut self, event: &SurfaceInputEvent) -> Option<Press> {

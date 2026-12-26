@@ -214,3 +214,33 @@ fn manifest_validate_rejects_escaped_keys_equivalent_to_existing_members() {
     let duplicate = canonical.replacen('{', r#"{"schema\u0056ersion":99,"#, 1);
     assert_duplicate_json_rejected(&canonical, duplicate, "duplicate-escaped-key");
 }
+
+#[test]
+fn one_public_manifest_entry_rejects_invalid_id_version_and_capability() {
+    let baseline: Value = serde_json::from_str(include_str!(
+        "../../../sdk/rust/fixtures/manifests/notes.json"
+    ))
+    .unwrap();
+    let accepted = validate_document(&baseline, "public-manifest-positive");
+    assert!(accepted.status.success());
+
+    for (index, (pointer, value)) in [
+        ("/id", json!("Notes")),
+        ("/version", json!("01.0.0")),
+        ("/requestedCapabilities/0/id", json!("storage/read")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut candidate = baseline.clone();
+        *candidate.pointer_mut(pointer).unwrap() = value;
+        let rejected = validate_document(&candidate, &format!("public-manifest-negative-{index}"));
+        assert_eq!(rejected.status.code(), Some(2), "{pointer}");
+        assert!(rejected.stdout.is_empty(), "{pointer}");
+        let stderr = String::from_utf8(rejected.stderr).unwrap();
+        assert!(
+            stderr.starts_with("invalid manifest: "),
+            "{pointer}: {stderr}"
+        );
+    }
+}
