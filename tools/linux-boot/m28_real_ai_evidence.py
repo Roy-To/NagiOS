@@ -28,7 +28,7 @@ def model_pin(lock=MODEL_LOCK):
 
 def stage_model_disk(model, destination, pin):
     """Populate a private filesystem image for the separate read-only test drive."""
-    if model.stat().st_size != pin["size_bytes"] or sha256_file(model) != pin["sha256"]:
+    if model.stat().st_size != pin["size_bytes"]:
         raise ValueError("model does not match the pinned GGUF")
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         temporary = Path(temporary)
@@ -36,11 +36,16 @@ def stage_model_disk(model, destination, pin):
         stage.mkdir(mode=0o755)
         staged_model = stage / "granite.gguf"
         shutil.copyfile(model, staged_model)
+        if staged_model.stat().st_size != pin["size_bytes"] or sha256_file(staged_model) != pin["sha256"]:
+            raise ValueError("staged model does not match the pinned GGUF")
         staged_model.chmod(0o444)
         disk = temporary / "model.raw"
         with disk.open("xb") as stream:
-            stream.truncate(pin["size_bytes"] + 64 * 1024 * 1024)
-        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-m", "0",
+            stream.truncate(pin["size_bytes"] + 128 * 1024 * 1024)
+        # Pin the filesystem geometry for this read-only disk. Image data and
+        # ext4 metadata get the full capacity without a size-dependent journal.
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0",
+                        "-i", "65536", "-O", "^has_journal",
                         "-L", "NAGI_M28_MODEL", "-d", stage, disk], check=True)
         # Do not allow a second invocation to replace an existing receipt input.
         os.link(disk, destination)

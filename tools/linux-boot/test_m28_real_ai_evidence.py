@@ -68,6 +68,11 @@ class RealAiEvidenceTest(unittest.TestCase):
             self.assertIn(b"Mode:  0444", entry)
             self.assertEqual(model.stat().st_mode & 0o777, 0o600)
             self.assertEqual(len(digest), 64)
+            listing = subprocess.check_output(
+                ["debugfs", "-R", "stats", disk], stderr=subprocess.DEVNULL)
+            features = next(line for line in listing.splitlines()
+                            if line.startswith(b"Filesystem features:"))
+            self.assertNotIn(b"has_journal", features.split())
             with self.assertRaises(FileExistsError):
                 stage_model_disk(model, disk, pin)
             model.write_bytes(b"changed")
