@@ -161,6 +161,44 @@ class MeasurementPreflightTest(unittest.TestCase):
 
 
 class MeasurementEvidenceTest(unittest.TestCase):
+    def test_matrix_does_not_label_inconsistent_loader_metadata_as_one_profile(self):
+        configs = {("baseline", threads): (Path("baseline"), ()) for threads in (2, 4)}
+
+        def trial(_server, _model, directory, threads, prompts, _limit, _args):
+            tensor_count = 99 if inconsistent and threads == 4 else 97
+            (directory / "llama-server.log").write_text(
+                f"llama_model_loader: - type q4_K: {tensor_count} tensors\n"
+            )
+            return {
+                "server_ready_seconds": 1,
+                "server_peak_rss_kib": 100,
+                "requests": [
+                    {
+                        "prompt": label,
+                        "input_tokens": 8,
+                        "first_text_seconds": 0.1,
+                        "completion_seconds": 0.2,
+                        "output_tokens": 2,
+                        "output_tokens_per_second": 10,
+                    }
+                    for label, _ in prompts
+                ],
+            }
+
+        for inconsistent in (False, True):
+            with (
+                self.subTest(inconsistent=inconsistent),
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(module, "measure", side_effect=trial),
+            ):
+                if inconsistent:
+                    with self.assertRaisesRegex(RuntimeError, "inconsistent GGUF loader metadata"):
+                        module.measure_matrix(configs, Path("model.gguf"), Path(folder))
+                else:
+                    report = module.measure_matrix(configs, Path("model.gguf"), Path(folder))
+                    self.assertEqual(report["gguf"]["baseline"]["tensor_types"], {"q4_K": 97})
+                    self.assertEqual([len(case["trials"]) for case in report["matrix"]], [3, 3])
+
     def test_matrix_refuses_a_later_occupied_trial_before_starting_any_trial(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(module, "measure") as measure:
             cache = Path(folder)

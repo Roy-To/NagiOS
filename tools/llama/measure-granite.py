@@ -273,9 +273,10 @@ def measure_matrix(configs, model, cache):
             result = measure(server, model, trial, threads, prompts, 16, engine_args)
             log = (trial / "llama-server.log").read_text(errors="replace")
             result["weight_buffers_mib"] = weight_buffers(log)
+            current_metadata = gguf_metadata(log)
+            if metadata.setdefault(profile, current_metadata) != current_metadata:
+                raise RuntimeError(f"inconsistent GGUF loader metadata for {profile}")
             cases[profile, threads].append(result)
-            if profile not in metadata:
-                metadata[profile] = gguf_metadata(log)
     matrix = []
     for (profile, threads), trials in cases.items():
         line = {
