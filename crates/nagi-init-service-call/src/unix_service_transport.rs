@@ -507,9 +507,9 @@ mod tests {
     };
     use nagi_sdk::AppId;
     use nagi_service_contract::{
-        CancellationToken, ContractVersion, IpcError, IpcErrorCode, OperationId, RequestEnvelope,
-        RequestId, ResponseEnvelope, ServiceClient, ServiceDescriptor, ServiceDiscovery, ServiceId,
-        ServiceOperation,
+        CancellationToken, ContractVersion, CorrelationId, IpcError, IpcErrorCode, OperationId,
+        RequestEnvelope, RequestId, ResponseEnvelope, ServiceClient, ServiceDescriptor,
+        ServiceDiscovery, ServiceId, ServiceOperation, TraceId,
     };
 
     use super::{
@@ -525,8 +525,8 @@ mod tests {
     fn svc_request(id: u128, payload: &[u8]) -> RequestEnvelope {
         RequestEnvelope::new(
             RequestId::new(id).unwrap(),
-            None,
-            None,
+            Some(CorrelationId::new(id + 100).unwrap()),
+            Some(TraceId::new(id + 200).unwrap()),
             ServiceId::new(TEST_SERVICE).unwrap(),
             ContractVersion::new(1, 0).unwrap(),
             OperationId::new(TEST_OPERATION).unwrap(),
@@ -738,6 +738,11 @@ mod tests {
 
     fn ready_response(request: &RequestEnvelope, response: ResponseEnvelope) -> ResponseEnvelope {
         assert_eq!(response.metadata().request_id(), request.request_id());
+        assert_eq!(
+            response.metadata().correlation_id(),
+            request.correlation_id()
+        );
+        assert_eq!(response.metadata().trace_id(), request.trace_id());
         assert_eq!(response.metadata().service_id(), request.service_id());
         assert_eq!(
             response.metadata().contract_version(),
@@ -779,6 +784,101 @@ mod tests {
     }
 
     #[test]
+    fn two_calls_complete_in_peer_order_with_their_own_results() {
+        let (first_stream, first_peer) = UnixStream::pair().unwrap();
+        let (second_stream, second_peer) = UnixStream::pair().unwrap();
+        let (transport, provider) = transport(
+            first_stream,
+            Duration::from_secs(3),
+            ExplicitTestMapping { reject: false },
+        );
+        provider.streams.lock().unwrap().push_back(second_stream);
+        let client = ServiceClient::new(Arc::new(transport));
+        let first_request = svc_request(71, b"first request");
+        let second_request = svc_request(72, b"second request");
+        let mut first = Box::pin(client.call(first_request.clone(), CancellationToken::new()));
+        assert!(matches!(poll_once(first.as_mut()), Poll::Pending));
+
+        let second_peer = respond_once(
+            second_peer,
+            b"second reply",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let second = poll_ready(client.call(second_request.clone(), CancellationToken::new()));
+        let second = ready_response(&second_request, second);
+        assert_eq!(second.result().unwrap(), b"second reply");
+        second_peer.join().unwrap();
+        assert!(matches!(poll_once(first.as_mut()), Poll::Pending));
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+
+        let first_peer = respond_once(
+            first_peer,
+            b"first reply",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let first = ready_response(&first_request, poll_ready(first));
+        assert_eq!(first.result().unwrap(), b"first reply");
+        first_peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancelling_one_active_call_preserves_the_other_call() {
+        let (first_stream, mut first_peer) = UnixStream::pair().unwrap();
+        let (second_stream, second_peer) = UnixStream::pair().unwrap();
+        first_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (transport, provider) = transport(
+            first_stream,
+            Duration::from_secs(3),
+            ExplicitTestMapping { reject: false },
+        );
+        provider.streams.lock().unwrap().push_back(second_stream);
+        let client = ServiceClient::new(Arc::new(transport));
+        let first_request = svc_request(73, b"cancel this call");
+        let second_request = svc_request(74, b"finish this call");
+        let cancellation = CancellationToken::new();
+        let second_cancellation = CancellationToken::new();
+        let mut first = Box::pin(client.call(first_request.clone(), cancellation.clone()));
+        let mut second = Box::pin(client.call(second_request.clone(), second_cancellation.clone()));
+        assert!(matches!(poll_once(first.as_mut()), Poll::Pending));
+        assert!(matches!(poll_once(second.as_mut()), Poll::Pending));
+        let frame = receive(&mut first_peer).unwrap().unwrap();
+        assert_eq!(
+            IpcEnvelope::decode(&frame).unwrap().payload,
+            b"cancel this call"
+        );
+
+        cancellation.cancel();
+        let cancelled = ready_response(&first_request, poll_ready(first));
+        assert_eq!(
+            cancelled.result().unwrap_err().code(),
+            IpcErrorCode::Cancelled
+        );
+        assert_eq!(first_peer.read(&mut [0_u8; 1]).unwrap(), 0);
+        assert!(!second_cancellation.is_cancelled());
+        assert!(matches!(poll_once(second.as_mut()), Poll::Pending));
+
+        let second_peer = respond_once(
+            second_peer,
+            b"independent reply",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let completed = ready_response(&second_request, poll_ready(second));
+        assert_eq!(completed.result().unwrap(), b"independent reply");
+        assert!(!second_cancellation.is_cancelled());
+        second_peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn a_completed_call_cannot_reuse_the_checked_out_stream() {
         let (client_stream, peer_stream) = UnixStream::pair().unwrap();
         let peer = respond_once(
@@ -811,6 +911,65 @@ mod tests {
                 .code(),
             IpcErrorCode::Unavailable
         );
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancelled_or_expired_calls_leave_the_single_call_stream_available() {
+        let (client_stream, peer_stream) = UnixStream::pair().unwrap();
+        let (transport, provider) = transport(
+            client_stream,
+            Duration::from_secs(2),
+            ExplicitTestMapping { reject: false },
+        );
+        let client = ServiceClient::new(Arc::new(transport));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let request = svc_request(60, b"cancelled before dispatch");
+        let response = poll_ready(client.call(request.clone(), cancelled));
+        assert_eq!(
+            ready_response(&request, response)
+                .result()
+                .unwrap_err()
+                .code(),
+            IpcErrorCode::Cancelled
+        );
+        let expired = CancellationToken::new();
+        let request = svc_request(61, b"expired before dispatch");
+        let response =
+            poll_ready(client.call_with_deadline(request.clone(), expired.clone(), Instant::now()));
+        assert_eq!(
+            ready_response(&request, response)
+                .result()
+                .unwrap_err()
+                .code(),
+            IpcErrorCode::DeadlineExceeded
+        );
+        assert!(expired.is_cancelled());
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 0);
+
+        let peer = respond_once(
+            peer_stream,
+            b"available reply",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let request = svc_request(62, b"valid call");
+        let live_call = CancellationToken::new();
+        let response = poll_ready(client.call_with_deadline(
+            request.clone(),
+            live_call.clone(),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        assert_eq!(
+            ready_response(&request, response).result().unwrap(),
+            b"available reply"
+        );
+        peer.join().unwrap();
+        assert!(!live_call.is_cancelled());
+        assert!(expired.is_cancelled());
         assert_eq!(provider.checked_out.load(Ordering::SeqCst), 1);
     }
 
@@ -1010,6 +1169,228 @@ mod tests {
         assert_eq!(response.metadata().request_id(), request.request_id());
         assert!(response.result().is_err());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn disconnecting_one_peer_leaves_the_other_call_pending() {
+        let (first_stream, mut first_peer) = UnixStream::pair().unwrap();
+        let (second_stream, second_peer) = UnixStream::pair().unwrap();
+        first_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (transport, provider) = transport(
+            first_stream,
+            Duration::from_secs(3),
+            ExplicitTestMapping { reject: false },
+        );
+        provider.streams.lock().unwrap().push_back(second_stream);
+        let client = ServiceClient::new(Arc::new(transport));
+        let first_request = svc_request(75, b"first connection");
+        let second_request = svc_request(76, b"second connection");
+        let second_token = CancellationToken::new();
+        let mut first = Box::pin(client.call(first_request.clone(), CancellationToken::new()));
+        let mut second = Box::pin(client.call(second_request.clone(), second_token.clone()));
+        assert!(matches!(poll_once(first.as_mut()), Poll::Pending));
+        assert!(matches!(poll_once(second.as_mut()), Poll::Pending));
+
+        let frame = receive(&mut first_peer).unwrap().unwrap();
+        assert_eq!(
+            IpcEnvelope::decode(&frame).unwrap().payload,
+            b"first connection"
+        );
+        drop(first_peer);
+
+        let lost = ready_response(&first_request, poll_ready(first));
+        assert_eq!(
+            lost.result().unwrap_err().code(),
+            IpcErrorCode::TransportFailure
+        );
+        assert!(!second_token.is_cancelled());
+        assert!(matches!(poll_once(second.as_mut()), Poll::Pending));
+
+        let unavailable_request = svc_request(77, b"no spare connection");
+        let unavailable =
+            poll_ready(client.call(unavailable_request.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&unavailable_request, unavailable)
+                .result()
+                .unwrap_err()
+                .code(),
+            IpcErrorCode::Unavailable
+        );
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+        assert!(matches!(poll_once(second.as_mut()), Poll::Pending));
+
+        let peer = respond_once(
+            second_peer,
+            b"second response",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let result = ready_response(&second_request, poll_ready(second));
+        assert_eq!(result.result().unwrap(), b"second response");
+        peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+
+        let (fresh_stream, fresh_peer) = UnixStream::pair().unwrap();
+        provider.streams.lock().unwrap().push_back(fresh_stream);
+        let peer = respond_once(
+            fresh_peer,
+            b"reply on the new connection",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let retried =
+            poll_ready(client.call(unavailable_request.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&unavailable_request, retried)
+                .result()
+                .unwrap(),
+            b"reply on the new connection"
+        );
+        peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_graceful_peer_write_shutdown_preserves_its_complete_reply() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (transport, provider) = transport(
+            client_stream,
+            Duration::from_secs(3),
+            ExplicitTestMapping { reject: false },
+        );
+        let client = ServiceClient::new(Arc::new(transport));
+        let request = svc_request(81, b"reply before shutdown");
+        let mut call = Box::pin(client.call(request.clone(), CancellationToken::new()));
+        assert!(matches!(poll_once(call.as_mut()), Poll::Pending));
+        let frame = receive(&mut peer).unwrap().unwrap();
+        let received = IpcEnvelope::decode(&frame).unwrap();
+        assert_eq!(received.payload, request.payload());
+        send(
+            &mut peer,
+            &IpcEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                source: NIPC_DESTINATION,
+                destination: Some(NIPC_SOURCE),
+                kind: MessageKind::Response,
+                correlation_id: received.correlation_id,
+                request_id: received.request_id,
+                ordering: received.ordering,
+                payload_type: "candidate.echo.reply@1",
+                payload: b"final reply",
+            },
+        )
+        .unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let response = ready_response(&request, poll_ready(call));
+        assert_eq!(response.result().unwrap(), b"final reply");
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_short_deadline_leaves_the_concurrent_longer_call_pending() {
+        let (short_stream, mut short_peer) = UnixStream::pair().unwrap();
+        let (long_stream, long_peer) = UnixStream::pair().unwrap();
+        short_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (transport, provider) = transport(
+            short_stream,
+            Duration::from_secs(5),
+            ExplicitTestMapping { reject: false },
+        );
+        provider.streams.lock().unwrap().push_back(long_stream);
+        let client = ServiceClient::new(Arc::new(transport));
+
+        let short_request = svc_request(82, b"short deadline");
+        let long_request = svc_request(83, b"long deadline");
+        let long_token = CancellationToken::new();
+        let now = Instant::now();
+        let mut short = Box::pin(client.call_with_deadline(
+            short_request.clone(),
+            CancellationToken::new(),
+            now + Duration::from_millis(400),
+        ));
+        let mut long = Box::pin(client.call_with_deadline(
+            long_request.clone(),
+            long_token.clone(),
+            now + Duration::from_secs(5),
+        ));
+        assert!(matches!(poll_once(short.as_mut()), Poll::Pending));
+        assert!(matches!(poll_once(long.as_mut()), Poll::Pending));
+        let frame = receive(&mut short_peer).unwrap().unwrap();
+        assert_eq!(
+            IpcEnvelope::decode(&frame).unwrap().payload,
+            short_request.payload()
+        );
+
+        let timed_out = ready_response(&short_request, poll_ready(short));
+        assert_eq!(
+            timed_out.result().unwrap_err().code(),
+            IpcErrorCode::DeadlineExceeded
+        );
+        assert_eq!(short_peer.read(&mut [0]).unwrap(), 0);
+        assert!(!long_token.is_cancelled());
+        assert!(matches!(poll_once(long.as_mut()), Poll::Pending));
+
+        let peer = respond_once(
+            long_peer,
+            b"reply with remaining time",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let response = ready_response(&long_request, poll_ready(long));
+        assert_eq!(response.result().unwrap(), b"reply with remaining time");
+        peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_peer_closed_before_dispatch_leaves_the_next_stream_available() {
+        let (closed_stream, closed_peer) = UnixStream::pair().unwrap();
+        let (healthy_stream, healthy_peer) = UnixStream::pair().unwrap();
+        drop(closed_peer);
+        let (transport, provider) = transport(
+            closed_stream,
+            Duration::from_secs(3),
+            ExplicitTestMapping { reject: false },
+        );
+        provider.streams.lock().unwrap().push_back(healthy_stream);
+        let client = ServiceClient::new(Arc::new(transport));
+        let request = svc_request(84, b"call with expired connection");
+        let result = poll_ready(client.call(request.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&request, result)
+                .result()
+                .unwrap_err()
+                .code(),
+            IpcErrorCode::TransportFailure
+        );
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.streams.lock().unwrap().len(), 1);
+
+        let peer = respond_once(
+            healthy_peer,
+            b"reply from the remaining stream",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let request = svc_request(85, b"call with available connection");
+        let result = poll_ready(client.call(request.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&request, result).result().unwrap(),
+            b"reply from the remaining stream",
+        );
+        peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
     }
 
     #[test]
