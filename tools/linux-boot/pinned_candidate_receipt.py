@@ -108,8 +108,14 @@ def main():
         flows = {}
         for locale in ("en", "ja"):
             result = args.flows / locale / "result.json"
-            if result.exists():
+            try:
                 flows[locale] = read(result)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                if args.outcome == "success":
+                    raise
+                flows[locale] = None
         print(json.dumps(
             complete(args.directory, args.run, args.attempt, args.outcome,
                      build, flows, pins),

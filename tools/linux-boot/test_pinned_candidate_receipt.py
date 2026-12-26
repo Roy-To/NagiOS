@@ -92,3 +92,25 @@ class PinnedReceiptTests(unittest.TestCase):
             }, {})
             self.assertEqual(result["guest_flows"], {"en": False, "ja": False})
             self.assertEqual(result["scope"], "incomplete")
+
+    def test_unreadable_guest_result_still_allows_an_incomplete_receipt(self):
+        from unittest.mock import patch
+        from pinned_candidate_receipt import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            receipts = path / "receipts"
+            flows = path / "flows"
+            receipts.mkdir()
+            (flows / "ja").mkdir(parents=True)
+            (flows / "ja/result.json").write_text('{"passed":')
+            begin(receipts, "1" * 40, "2" * 40, 106, 1)
+            argv = ["receipt", "complete", str(receipts), "106", "1",
+                    "--outcome", "failed", "--bundle", str(path / "bundle"),
+                    "--flows", str(flows)]
+            with patch("sys.argv", argv):
+                main()
+            result = json.loads((receipts / "completed.json").read_text())
+            self.assertEqual(result["outcome"], "failed")
+            self.assertEqual(result["guest_flows"], {"ja": False})
+            self.assertEqual(result["scope"], "incomplete")
