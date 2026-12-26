@@ -1446,8 +1446,14 @@ impl<S: Read + Write> SurfaceClient<S> {
     /// Advertise only when the sealed release launch environment identifies
     /// a Desktop that understands the initial capability event.
     pub fn negotiate_launched_pointer_wheel(&mut self) -> Result<(), SurfaceClientError> {
-        if std::env::var_os(POINTER_WHEEL_LAUNCH_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
-        {
+        self.negotiate_pointer_wheel(std::env::var_os(POINTER_WHEEL_LAUNCH_ENV).as_deref())
+    }
+
+    fn negotiate_pointer_wheel(
+        &mut self,
+        launch_hint: Option<&std::ffi::OsStr>,
+    ) -> Result<(), SurfaceClientError> {
+        if launch_hint == Some(std::ffi::OsStr::new("1")) {
             self.advertise_pointer_wheel_support()?;
         }
         Ok(())
@@ -2117,6 +2123,28 @@ mod tests {
     }
 
     #[test]
+    fn wheel_launch_hint_leaves_legacy_surface_frame_exchange_unchanged() {
+        for value in [
+            None,
+            Some(std::ffi::OsStr::new("0")),
+            Some(std::ffi::OsStr::new("01")),
+        ] {
+            let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+            let config = route_config();
+            let mut server =
+                SurfaceServer::new(desktop_stream, owner(), config, assignment()).unwrap();
+            let mut client = SurfaceClient::new(app_stream, config);
+            server.initialize().unwrap();
+            client.initialize().unwrap();
+            client.negotiate_pointer_wheel(value).unwrap();
+            client.present_frame(2, 2, &[0; 16]).unwrap();
+            for expected in [false, false, true] {
+                assert_eq!(server.receive_frame().unwrap(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
     fn surface_wheel_opt_in_is_read_before_the_first_frame() {
         let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
         let config = route_config();
@@ -2134,7 +2162,9 @@ mod tests {
         assert!(!server
             .dispatch_input(InputSecurityMode::Ordinary, wheel)
             .unwrap());
-        client.advertise_pointer_wheel_support().unwrap();
+        client
+            .negotiate_pointer_wheel(Some(std::ffi::OsStr::new("1")))
+            .unwrap();
         assert_eq!(server.receive_frame().unwrap(), Some(false));
         assert!(client.advertise_pointer_wheel_support().is_err());
         client.present_frame(2, 2, &[0; 16]).unwrap();

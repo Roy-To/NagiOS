@@ -643,6 +643,17 @@ mod tests {
         );
         assert_eq!(view.resource_scroll, Some(3));
         assert_eq!(app.state.focused, Some(selected));
+        let mut canvas = OverlayCanvas::default();
+        crate::canvas::draw_three_pane_at(
+            &mut canvas,
+            view.panes_bounds.unwrap(),
+            &app.state.layout(),
+            "",
+            Locale::EnUs,
+            view.resource_scroll(),
+        );
+        assert!(canvas.texts.iter().any(|text| text.ends_with("row-3")));
+
         assert_eq!(
             view.on_input(&mut app, wheel(110, -32768)).unwrap(),
             InputDisposition::StateChanged
