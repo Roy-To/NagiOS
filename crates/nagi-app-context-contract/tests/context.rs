@@ -20,40 +20,75 @@ const SELECTION: ObjectRevision = ObjectRevision {
 
 #[test]
 fn restart_restores_the_logical_session_without_restoring_live_context() {
+    const CHILD: &str = "NAGI_CONTEXT_CONTRACT_CHILD";
+    const TEST: &str = "restart_restores_the_logical_session_without_restoring_live_context";
+    if let Ok(id) = std::env::var(CHILD) {
+        let saved = LogicalSession {
+            scope: OWNER,
+            id: AppSessionId(id.parse().expect("synthetic logical session ID")),
+        };
+        let wrong_app = AppScope {
+            app: AppId(9),
+            ..OWNER
+        };
+        let wrong_profile = AppScope {
+            profile: NonZeroU64::new(9).unwrap(),
+            ..OWNER
+        };
+        for scope in [wrong_app, wrong_profile] {
+            assert!(matches!(
+                ContextSession::resume(saved, scope, NEW),
+                Err(ContextError::Denied)
+            ));
+        }
+        let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+        assert_eq!(resumed.checkpoint(), saved);
+        assert_eq!(
+            resumed.publish(OLD, PublishedContext::default()),
+            Err(ContextError::StaleExecution)
+        );
+        let mut checked = Vec::new();
+        let view = resumed
+            .acquire(ContextFields::Objects, |scope, target| {
+                assert_eq!(scope, OWNER);
+                checked.push(target);
+                true
+            })
+            .unwrap();
+        assert_eq!(view.session.id, LOGICAL);
+        assert_eq!(view.context, PublishedContext::default());
+        assert_eq!(checked, [ContextTarget::Application]);
+        return;
+    }
+
     let mut previous = ContextSession::open(OWNER, LOGICAL, OLD);
     previous
         .publish(
             OLD,
             PublishedContext {
                 document: Some(DOCUMENT),
-                selection: None,
+                selection: Some(SELECTION),
             },
         )
         .unwrap();
     let saved = previous.checkpoint();
-    let wrong_app = AppScope {
-        app: AppId(9),
-        ..OWNER
-    };
-    let wrong_profile = AppScope {
-        profile: NonZeroU64::new(9).unwrap(),
-        ..OWNER
-    };
-    assert!(ContextSession::resume(saved, wrong_app, NEW).is_err());
-    assert!(ContextSession::resume(saved, wrong_profile, NEW).is_err());
-
-    let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
-    assert_eq!(resumed.checkpoint(), saved);
-    assert_eq!(
-        resumed.publish(OLD, PublishedContext::default()),
-        Err(ContextError::StaleExecution)
+    drop(previous);
+    // Pass only the logical ID as a fixture argument. The authenticated
+    // scope is supplied independently. This is not a storage encoding.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(CHILD, saved.id.0.to_string())
+        .output()
+        .expect("start the exact Host fixture");
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
     );
-    assert_eq!(
-        resumed
-            .acquire(ContextFields::Objects, |_, _| true,)
-            .unwrap()
-            .context,
-        PublishedContext::default()
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "the child must run the selected fixture"
     );
 }
 
@@ -92,6 +127,18 @@ fn acquisition_rechecks_permissions_and_discloses_only_requested_fields() {
     assert_eq!(filtered.context.document, Some(DOCUMENT));
     assert_eq!(filtered.context.selection, None);
 
+    let selection_only = session
+        .acquire(ContextFields::Objects, |_, target| {
+            matches!(
+                target,
+                ContextTarget::Application | ContextTarget::Selection(SELECTION)
+            )
+        })
+        .unwrap();
+    assert_eq!(selection_only.context.document, None);
+    assert_eq!(selection_only.context.selection, Some(SELECTION));
+    assert_eq!(selection_only.session, filtered.session);
+
     let revoked = session.acquire(ContextFields::Objects, |_, target| {
         assert_eq!(target, ContextTarget::Application);
         false
@@ -102,4 +149,233 @@ fn acquisition_rechecks_permissions_and_discloses_only_requested_fields() {
         session.acquire(ContextFields::Objects, |_, _| true),
         Err(ContextError::StaleExecution)
     );
+}
+
+#[test]
+fn an_old_revision_permission_cannot_authorize_the_republished_document() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    let changed = ObjectRevision {
+        revision: NonZeroU64::new(2).unwrap(),
+        ..DOCUMENT
+    };
+    let allowed_at_first = |_, target| {
+        matches!(
+            target,
+            ContextTarget::Application | ContextTarget::Document(DOCUMENT)
+        )
+    };
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let first = session
+        .acquire(ContextFields::Objects, allowed_at_first)
+        .unwrap();
+    assert_eq!(first.context.document, Some(DOCUMENT));
+
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(changed),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let mut checked = Vec::new();
+    let filtered = session
+        .acquire(ContextFields::Objects, |scope, target| {
+            checked.push(target);
+            allowed_at_first(scope, target)
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [ContextTarget::Application, ContextTarget::Document(changed)]
+    );
+    assert_eq!(filtered.context.document, None);
+    assert_eq!(filtered.session, first.session);
+
+    let authorized = session
+        .acquire(ContextFields::Objects, |_, target| {
+            target == ContextTarget::Application || target == ContextTarget::Document(changed)
+        })
+        .unwrap();
+    assert_eq!(authorized.context.document, Some(changed));
+}
+
+#[test]
+fn delayed_publish_and_detach_from_the_old_execution_preserve_the_live_view() {
+    let previous = ContextSession::open(OWNER, LOGICAL, OLD);
+    let saved = previous.checkpoint();
+    let mut resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+    let live = PublishedContext {
+        document: Some(DOCUMENT),
+        selection: Some(SELECTION),
+    };
+    resumed.publish(NEW, live).unwrap();
+
+    assert_eq!(
+        resumed.publish(OLD, PublishedContext::default()),
+        Err(ContextError::StaleExecution)
+    );
+    assert_eq!(resumed.detach(OLD), Err(ContextError::StaleExecution));
+    assert_eq!(
+        resumed.acquire(ContextFields::Objects, |_, _| true),
+        Ok(ContextView {
+            session: saved,
+            context: live,
+        })
+    );
+
+    resumed.detach(NEW).unwrap();
+    assert_eq!(resumed.checkpoint(), saved);
+    assert_eq!(
+        resumed.publish(NEW, live),
+        Err(ContextError::StaleExecution)
+    );
+    assert_eq!(
+        resumed.acquire(ContextFields::Objects, |_, target| {
+            assert_eq!(target, ContextTarget::Application);
+            true
+        }),
+        Err(ContextError::StaleExecution)
+    );
+}
+
+#[test]
+fn document_permissions_do_not_follow_the_object_into_the_selection_field() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    session
+        .publish(
+            OLD,
+            PublishedContext {
+                document: Some(DOCUMENT),
+                selection: None,
+            },
+        )
+        .unwrap();
+    let allow_document = |_, target| {
+        matches!(
+            target,
+            ContextTarget::Application | ContextTarget::Document(DOCUMENT)
+        )
+    };
+    assert_eq!(
+        session
+            .acquire(ContextFields::Objects, allow_document)
+            .unwrap()
+            .context
+            .document,
+        Some(DOCUMENT)
+    );
+
+    let selection_only = PublishedContext {
+        document: None,
+        selection: Some(DOCUMENT),
+    };
+    session.publish(OLD, selection_only).unwrap();
+    let mut checked = Vec::new();
+    let view = session
+        .acquire(ContextFields::Objects, |scope, target| {
+            checked.push(target);
+            allow_document(scope, target)
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ContextTarget::Application,
+            ContextTarget::Selection(DOCUMENT)
+        ]
+    );
+    assert_eq!(view.context, PublishedContext::default());
+    assert_eq!(
+        session
+            .acquire(ContextFields::Objects, |_, target| {
+                target == ContextTarget::Application || target == ContextTarget::Selection(DOCUMENT)
+            })
+            .unwrap()
+            .context,
+        selection_only
+    );
+}
+
+#[test]
+fn retiring_one_view_keeps_another_logical_session_for_the_same_app() {
+    let next_id = AppSessionId(8);
+    let mut first = ContextSession::open(OWNER, LOGICAL, OLD);
+    let mut second = ContextSession::open(OWNER, next_id, NEW);
+    let first_view = PublishedContext {
+        document: Some(DOCUMENT),
+        selection: None,
+    };
+    let second_view = PublishedContext {
+        document: Some(SELECTION),
+        selection: None,
+    };
+    first.publish(OLD, first_view).unwrap();
+    second.publish(NEW, second_view).unwrap();
+
+    first.detach(OLD).unwrap();
+    assert_eq!(
+        first.acquire(ContextFields::Objects, |_, _| true),
+        Err(ContextError::StaleExecution)
+    );
+    let second = second
+        .acquire(ContextFields::Objects, |owner, target| {
+            owner == OWNER
+                && matches!(
+                    target,
+                    ContextTarget::Application | ContextTarget::Document(SELECTION)
+                )
+        })
+        .unwrap();
+    assert_eq!(second.session.id, next_id);
+    assert_eq!(second.context, second_view);
+}
+
+#[test]
+fn clearing_a_selection_keeps_the_document_and_stops_selection_checks() {
+    let mut session = ContextSession::open(OWNER, LOGICAL, OLD);
+    let full = PublishedContext {
+        document: Some(DOCUMENT),
+        selection: Some(SELECTION),
+    };
+    session.publish(OLD, full).unwrap();
+    assert_eq!(
+        session
+            .acquire(ContextFields::Objects, |_, _| true)
+            .unwrap()
+            .context,
+        full
+    );
+    let document_only = PublishedContext {
+        selection: None,
+        ..full
+    };
+    session.publish(OLD, document_only).unwrap();
+
+    let mut checked = Vec::new();
+    let current = session
+        .acquire(ContextFields::Objects, |scope, target| {
+            assert_eq!(scope, OWNER);
+            checked.push(target);
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        checked,
+        [
+            ContextTarget::Application,
+            ContextTarget::Document(DOCUMENT)
+        ]
+    );
+    assert_eq!(current.context, document_only);
+    assert_eq!(current.session.id, LOGICAL);
 }
