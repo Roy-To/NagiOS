@@ -767,6 +767,21 @@ fn sandbox_rename_without_read_right_does_not_capture_a_wayback_snapshot() {
     );
 }
 
+#[test]
+fn sandbox_directory_rename_keeps_children_without_claiming_a_wayback_snapshot() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("old")).unwrap();
+    fs::write(temp.path().join("old/entry"), b"nested body").unwrap();
+
+    let reopened = rename_without_checkpoint(&temp, full_capabilities(), "regular files only");
+    assert_eq!(
+        reopened
+            .read_file(&Location::parse("new/entry").unwrap(), 1024)
+            .unwrap(),
+        b"nested body"
+    );
+}
+
 fn rename_without_checkpoint(
     temp: &TempSandbox,
     grants: CapabilitySet,
