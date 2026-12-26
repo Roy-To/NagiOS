@@ -16,10 +16,10 @@ use crate::search::SearchCategory;
 
 mod home;
 mod items;
-#[cfg(all(unix, feature = "linux-product-entry"))]
-pub(crate) use home::draw_home_with_targets;
 pub(crate) use home::home_items_with_refusal;
 pub use home::{draw_home, home_items};
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub(crate) use home::{draw_home_with_targets, SearchEntryTarget};
 pub use items::{search_items, ScreenItem};
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]

@@ -21,7 +21,9 @@ use crate::home::HomeData;
 use crate::registry::{
     AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
-use crate::surface::{draw_home_with_targets, draw_with_targets, RowTarget, SearchImage};
+use crate::surface::{
+    draw_home_with_targets, draw_with_targets, RowTarget, SearchEntryTarget, SearchImage,
+};
 use crate::{
     AppRegistry, CapabilityContext, CapabilityId, HomeController, HomeDataSource, HomeError,
     HomeKeyAction, HomeScreen, Locale, RegistryError, SearchContext, SearchCoordinator, SearchKey,
@@ -326,6 +328,7 @@ struct Session {
     keys: Keys,
     home: HomeScreen,
     home_targets: Vec<RowTarget<AppId>>,
+    search_entry: Option<SearchEntryTarget>,
     wheel: VerticalWheel,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
@@ -364,6 +367,7 @@ impl Session {
             keys: Keys::default(),
             home: HomeScreen::new(locale),
             home_targets: Vec::new(),
+            search_entry: None,
             wheel: VerticalWheel::default(),
             search: None,
             search_targets: Vec::new(),
@@ -398,6 +402,7 @@ impl Session {
                 let frame = search.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
                 self.home_targets.clear();
+                self.search_entry = None;
                 let (image, targets) = draw_with_targets(&frame, width, height);
                 self.search_targets = targets;
                 (image, selected)
@@ -405,9 +410,10 @@ impl Session {
             None => {
                 let frame = self.home.frame();
                 let selected = frame.rows.iter().any(|row| row.selected);
-                let (image, targets) = draw_home_with_targets(&frame, width, height);
+                let (image, targets, search_entry) = draw_home_with_targets(&frame, width, height);
                 self.search_targets.clear();
                 self.home_targets = targets;
+                self.search_entry = search_entry;
                 (image, selected)
             }
         };
@@ -529,6 +535,9 @@ impl Session {
         } = event.kind
         {
             self.wheel = VerticalWheel::default();
+            if self.search_entry.is_some_and(|entry| entry.contains(x, y)) {
+                return self.apply_to_home(Press::Navigation(KeyCode::Tab));
+            }
             return self.open_clicked_row(x, y);
         }
         let press = self.keys.press(&event)?;

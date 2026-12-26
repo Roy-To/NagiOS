@@ -457,6 +457,17 @@ fn tab_opens_search_whatever_became_of_the_app_list() {
 }
 
 #[test]
+fn the_drawn_search_hint_has_a_button_outline() {
+    for locale in LOCALES {
+        let frame = ready(locale, apps(3)).frame();
+        let image = draw_home(&frame, 320, 200);
+        let (x, y) = find(&image, &frame.search_key, ColorRole::TextSecondary)
+            .expect("the Search entry is readable");
+        assert_eq!(pixel(&image, x - 2, y - 2), Some(rgba(ColorRole::Border)));
+    }
+}
+
+#[test]
 fn the_search_hint_never_displaces_anything_else() {
     for locale in LOCALES {
         let mut screen = ready(locale, apps(3));
@@ -653,7 +664,7 @@ fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
     let mut screen = ready(Locale::EnUs, apps(9));
     screen.handle_key(KeyCode::End);
     let frame = screen.frame();
-    let (image, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+    let (image, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
     assert_eq!(
         targets.last().map(|hit| hit.id),
         frame.rows.last().map(|row| row.app_id)
@@ -669,6 +680,6 @@ fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
         assert!(target.contains(x as u16, y as u16), "{}", row.name);
         assert!(!target.contains(0, y as u16));
     }
-    let (_, tiny_targets) = super::home::draw_home_with_targets(&frame, 24, 200);
+    let (_, tiny_targets, _) = super::home::draw_home_with_targets(&frame, 24, 200);
     assert!(tiny_targets.is_empty());
 }
