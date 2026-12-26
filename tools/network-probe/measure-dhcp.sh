@@ -11,11 +11,6 @@ interfaces=$(ip -o link show)
 test "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)"
 mount --make-rprivate /
 ip link set lo up
-ip link add probe0 type veth peer name peer0
-ip address add 192.0.2.1/24 dev peer0
-ip link set peer0 up
-ip link set probe0 up
-
 server=
 service=
 bus=
@@ -28,12 +23,40 @@ cleanup() {
     done
 }
 trap cleanup EXIT
-dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 --bind-interfaces \
-    --interface=peer0 --dhcp-range=192.0.2.10,192.0.2.10,255.255.255.0,10m \
-    --dhcp-option=3 --dhcp-option=6 --dhcp-leasefile="$root/leases" >server.log 2>&1 &
+# Give the DHCP endpoint its own network stack so the client has no server
+# address on a local route. The veth pair has no connection to the runner.
+unshare --net -- bash -euc '
+    touch "$1/server-ns"
+    for _ in {1..100}; do
+        [[ ! -f "$1/peer-ready" ]] || break
+        sleep 0.05
+    done
+    test -f "$1/peer-ready"
+    ip link set lo up
+    ip address add 192.0.2.1/24 dev peer0
+    ip link set peer0 up
+    exec dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 --bind-interfaces \
+        --interface=peer0 --dhcp-range=192.0.2.10,192.0.2.10,255.255.255.0,10m \
+        --dhcp-option=3 --dhcp-option=6 --log-dhcp --dhcp-leasefile="$1/leases"
+' _ "$root" >server.log 2>&1 &
 server=$!
-sleep 0.3
-kill -0 "$server"
+for _ in {1..100}; do
+    [[ ! -f "$root/server-ns" ]] || break
+    kill -0 "$server"
+    sleep 0.05
+done
+test -f "$root/server-ns"
+test "$(readlink /proc/self/ns/net)" != "$(readlink "/proc/$server/ns/net")"
+ip link add probe0 type veth peer name peer0
+ip link set peer0 netns "$server"
+ip link set probe0 up
+touch "$root/peer-ready"
+for _ in {1..100}; do
+    if grep -Fq 'DHCP, IP range' server.log; then break; fi
+    kill -0 "$server"
+    sleep 0.05
+done
+grep -Fq 'DHCP, IP range' server.log
 
 cat > lease.sh <<'SCRIPT'
 #!/bin/sh
@@ -86,7 +109,7 @@ PROFILE
     for _ in {1..50}; do [[ ! -S "$root/bus" ]] || break; sleep 0.02; done
     test -S "$root/bus"
     started=$(date +%s%N)
-    /usr/sbin/NetworkManager --no-daemon --pid-file "$root/nm.pid" >client.log 2>&1 &
+    /usr/sbin/NetworkManager --debug --log-level=INFO --pid-file "$root/nm.pid" >client.log 2>&1 &
 else
     test "$client" = udhcpc
     started=$(date +%s%N)
@@ -101,7 +124,10 @@ for _ in {1..300}; do
     kill -0 "$service"
     sleep 0.05
 done
-test -n "${obtained:-}"
+if [[ -z ${obtained:-} ]]; then
+    echo "no DHCP address installed on probe0 by $client within the measurement deadline" >&2
+    exit 1
+fi
 sleep 5
 kill -0 "$service"
 ip -4 -o addr show dev probe0 | grep -Fq '192.0.2.10/24'
