@@ -68,3 +68,50 @@ fn expiry_and_exit_ignore_old_child_events() {
     service.child_reaped(next);
     assert_eq!(service.state(), State::Failed);
 }
+
+#[test]
+fn renewal_replaces_the_lease_generation_and_expiry_as_one_state() {
+    let mut service = NetworkService::new(LINK);
+    let Command::Start { child, .. } = service.link_up(LINK, 1, 10) else {
+        panic!("expected start");
+    };
+    assert_eq!(
+        service.client_event(child, 2, Event::Bound(LEASE, 20)),
+        Command::None
+    );
+    let State::Online {
+        generation: first, ..
+    } = service.state()
+    else {
+        panic!("expected original lease");
+    };
+
+    let renewed = Lease {
+        address: Ipv4Addr::new(192, 0, 2, 18),
+        ..LEASE
+    };
+    assert_eq!(
+        service.client_event(child, 19, Event::Bound(renewed, 30)),
+        Command::None
+    );
+    let State::Online {
+        generation,
+        lease,
+        deadline,
+    } = service.state()
+    else {
+        panic!("expected renewed lease");
+    };
+    assert_ne!(generation, first);
+    assert_eq!((lease, deadline), (renewed, 30));
+    assert_eq!(service.tick(20), Command::None);
+    assert!(matches!(service.state(), State::Online { .. }));
+    assert_eq!(service.tick(30), Command::Stop(child));
+    assert_eq!(service.state(), State::Failed);
+    assert_eq!(service.link_up(LINK, 31, 40), Command::None);
+    service.child_reaped(child);
+    assert!(matches!(
+        service.link_up(LINK, 32, 40),
+        Command::Start { child: replacement, .. } if replacement != child
+    ));
+}
