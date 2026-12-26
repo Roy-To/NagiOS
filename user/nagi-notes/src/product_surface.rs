@@ -274,7 +274,7 @@ struct NotesProductView {
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
-    body_scrollbar: Option<WheelTarget>,
+    body_scrollbar: Option<BodyScrollbar>,
     pointer_controls: Vec<PointerControl>,
     body_wheel: VerticalWheel,
     /// The selected note was last drawn with what tells it from the others.
@@ -563,10 +563,13 @@ impl NotesProductView {
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
             if !self.can_scroll_with_pointer()
-                || ![self.body_wheel_target, self.body_scrollbar]
-                    .into_iter()
-                    .flatten()
-                    .any(|target| target.contains(x, y))
+                || ![
+                    self.body_wheel_target,
+                    self.body_scrollbar.map(|bar| bar.track),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|target| target.contains(x, y))
             {
                 self.body_wheel = VerticalWheel::default();
                 return ProductInputOutcome::Unchanged;
@@ -594,6 +597,22 @@ impl NotesProductView {
                 x,
                 y,
             } => {
+                if let Some(bar) = self
+                    .body_scrollbar
+                    .filter(|bar| self.can_scroll_with_pointer() && bar.track.contains(x, y))
+                {
+                    let y = i32::from(y);
+                    if (bar.thumb_top..bar.thumb_bottom).contains(&y) {
+                        return ProductInputOutcome::Unchanged;
+                    }
+                    let page = if y < bar.thumb_top {
+                        INPUT_KEY_PAGE_UP
+                    } else {
+                        INPUT_KEY_PAGE_DOWN
+                    };
+                    self.body_wheel = VerticalWheel::default();
+                    return self.scroll_body(page);
+                }
                 let Some(control) = self
                     .pointer_controls
                     .iter()
@@ -1838,6 +1857,13 @@ impl WheelTarget {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BodyScrollbar {
+    track: WheelTarget,
+    thumb_top: i32,
+    thumb_bottom: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PointerControl {
     // The keep-editing button dismisses a question without typing a key.
     code: Option<u16>,
@@ -1849,7 +1875,7 @@ struct PointerControl {
 struct Shown {
     body: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
-    body_scrollbar: Option<WheelTarget>,
+    body_scrollbar: Option<BodyScrollbar>,
     pointer_controls: Vec<PointerControl>,
     /// What names the note is on the screen.
     names_note: bool,
@@ -2205,7 +2231,7 @@ impl NotesProductCanvas {
         content: &ScreenContent,
         body: &BodyLines,
         scroll: usize,
-    ) -> Option<WheelTarget> {
+    ) -> Option<BodyScrollbar> {
         let BodyExtent {
             visible_lines,
             max_scroll,
@@ -2254,22 +2280,34 @@ impl NotesProductCanvas {
         height: i32,
         first_line: usize,
         body: &BodyLines,
-    ) -> WheelTarget {
+    ) -> BodyScrollbar {
         let extent = body.extent;
         let share = |lines: usize, of: usize, length: i32| {
             (i64::from(length) * lines as i64 / of.max(1) as i64) as i32
         };
         let bar = share(extent.visible_lines, body.lines.len(), height).clamp(4, height.max(4));
-        let offset = share(first_line, extent.max_scroll, height - bar);
+        let travel = height - bar;
+        let offset = share(first_line, extent.max_scroll, travel);
+        // Keep the active track available in both directions while between
+        // the endpoints, even when the thumb moves by less than a full pixel.
+        let offset = if first_line > 0 && first_line < extent.max_scroll && travel > 1 {
+            offset.clamp(1, travel - 1)
+        } else {
+            offset
+        };
         let track = rgba(color(LIGHT_THEME, ColorRole::Border));
         let thumb = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
         self.fill_rect(x, y, 2, height, track);
         self.fill_rect(x, y + offset, 2, bar, thumb);
-        WheelTarget {
-            x,
-            y,
-            width: 2,
-            height,
+        BodyScrollbar {
+            track: WheelTarget {
+                x,
+                y,
+                width: 2,
+                height,
+            },
+            thumb_top: y + offset,
+            thumb_bottom: y + offset + bar,
         }
     }
 

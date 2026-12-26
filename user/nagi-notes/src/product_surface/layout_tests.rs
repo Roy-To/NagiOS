@@ -1005,3 +1005,51 @@ fn notes_wheel_reaches_the_visible_scroll_track_but_not_its_outside_edge() {
     );
     assert_eq!(view.body_scroll, 3);
 }
+
+#[test]
+fn primary_click_pages_notes_above_or_below_the_drawn_scroll_thumb() {
+    let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    let track = view.body_scrollbar.unwrap().track;
+    let page = view.body_extent.visible_lines.saturating_sub(1).max(1);
+    let click = |view: &mut NotesProductView, y, button, pressed| {
+        view.apply_input(SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence: 1,
+            kind: SurfaceInputKind::PointerButton {
+                x: track.x as u16,
+                y: y as u16,
+                button,
+                pressed,
+            },
+        })
+    };
+
+    let bottom = track.y + track.height - 1;
+    for (y, button, pressed) in [(bottom, 2, true), (bottom, 1, false), (track.y, 1, true)] {
+        assert_eq!(
+            click(&mut view, y, button, pressed),
+            ProductInputOutcome::Unchanged
+        );
+    }
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        click(&mut view, bottom, 1, true),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, page);
+    let scrolled = show(&mut view, size);
+    assert_eq!(
+        pixel(&scrolled, track.x, track.y),
+        Some(role(ColorRole::Border))
+    );
+    assert_eq!(
+        click(&mut view, track.y, 1, true),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert!(!view.has_unsaved_text());
+}
