@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1411,6 +1411,18 @@ mod save_crash_tests {
     }
 
     #[test]
+    fn tag_index_reopens_a_crlf_row_and_a_final_row_without_a_newline() {
+        let temp = TempSandbox::new();
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir(&internal).unwrap();
+        fs::write(internal.join(TAG_INDEX_FILE), b"1\t616263\r\n2\t646566").unwrap();
+        let internal = Dir::open_ambient_dir(&internal, cap_std::ambient_authority()).unwrap();
+        let index = load_tags_index(&internal).unwrap();
+        assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
+        assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
+    }
+
+    #[test]
     fn save_crash_tags_require_directory_sync_after_index_replacement() {
         let temp = TempSandbox::new();
         fs::write(temp.path().join("item"), b"item").unwrap();
@@ -1954,13 +1966,10 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
-    let mut tag_file = open_read_file(internal, TAG_INDEX_FILE)?;
-    let mut contents = String::new();
-    tag_file
-        .read_to_string(&mut contents)
-        .map_err(map_io_error)?;
+    let tag_file = BufReader::new(open_read_file(internal, TAG_INDEX_FILE)?);
     let mut tags_by_id = BTreeMap::new();
-    for line in contents.lines() {
+    for line in tag_file.lines() {
+        let line = line.map_err(map_io_error)?;
         let (id, encoded_tags) = line
             .split_once('\t')
             .ok_or_else(|| FilesError::new(FilesErrorKind::CorruptMetadata))?;
