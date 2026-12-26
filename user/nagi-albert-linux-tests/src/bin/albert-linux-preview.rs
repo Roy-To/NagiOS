@@ -6,6 +6,10 @@ use nagi_albert::chrome_surface::{place_page, render_chrome, PAGE_TOP};
 use nagi_albert::input::{address_key_action, chrome_action_at};
 use nagi_albert::ui::{self, BrowserChromeAction as Action, BrowserChromeOutcome};
 
+#[path = "../albert_preview/panels.rs"]
+mod panels;
+use panels::{Panel, PanelState};
+
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 200;
 const STRIDE: usize = WIDTH as usize * 4;
@@ -72,7 +76,7 @@ impl FakeEngine {
         }
         let mut x = 20;
         for character in Self::title(url).chars() {
-            let (rows, width) = fixture_glyph(character);
+            let (rows, width) = glyph(character);
             for (dy, bits) in rows.iter().enumerate() {
                 for dx in 0..width {
                     if bits & (1 << (width - dx - 1)) != 0 {
@@ -87,19 +91,45 @@ impl FakeEngine {
     }
 }
 
-fn fixture_glyph(character: char) -> ([u16; 9], usize) {
+fn glyph(character: char) -> ([u16; 9], usize) {
     if character.is_ascii() {
         let table = font::APP_SMALL_ASCII_GLYPHS_7X9;
-        let index = table
+        table
             .binary_search_by_key(&(character as u8), |(code, _)| *code)
-            .expect("known fixture glyph");
-        (table[index].1, 7)
+            .map_or(([0; 9], 7), |index| (table[index].1, 7))
     } else {
         let table = font::JAPANESE_GLYPHS;
-        let index = table
+        table
             .binary_search_by_key(&(character as u32), |(code, _)| *code)
-            .expect("known fixture glyph");
-        (table[index].1, 9)
+            .map_or_else(|_| glyph('?'), |index| (table[index].1, 9))
+    }
+}
+
+fn paint_rect(frame: &mut [u8], x: u32, y: u32, width: u32, height: u32, color: [u8; 4]) {
+    for row in y..(y + height).min(HEIGHT) {
+        for column in x..(x + width).min(WIDTH) {
+            let offset = row as usize * STRIDE + column as usize * 4;
+            frame[offset..offset + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+fn draw_text(frame: &mut [u8], mut x: u32, y: u32, room: u32, text: &str, color: [u8; 4]) {
+    let limit = (x + room).min(WIDTH);
+    for character in text.chars() {
+        let (rows, width) = glyph(character);
+        if x + width as u32 > limit {
+            break;
+        }
+        for (dy, bits) in rows.iter().enumerate().take((HEIGHT - y) as usize) {
+            for dx in 0..width {
+                if bits & (1 << (width - dx - 1)) != 0 {
+                    let offset = (y as usize + dy) * STRIDE + (x as usize + dx) * 4;
+                    frame[offset..offset + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        x += width as u32 + 1;
     }
 }
 
@@ -107,6 +137,7 @@ struct Preview {
     state: BrowserState,
     engine: FakeEngine,
     tick: u64,
+    panel: Option<PanelState>,
 }
 
 impl Preview {
@@ -115,6 +146,7 @@ impl Preview {
             state: BrowserState::new(),
             engine: FakeEngine::default(),
             tick: 0,
+            panel: None,
         }
     }
 
@@ -165,7 +197,31 @@ impl Preview {
         Ok(())
     }
 
+    fn activate_panel(&mut self, position: Option<(u32, u32)>) -> Result<(), String> {
+        let Some(action) = self
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.action(&self.state, position))
+        else {
+            return Ok(());
+        };
+        self.panel = None;
+        let navigates_history = matches!(action, Action::SetAddressText(_));
+        self.dispatch(action)?;
+        if navigates_history {
+            self.dispatch(Action::SubmitAddress)?;
+        }
+        Ok(())
+    }
+
     fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
+        if let Some(kind) = panels::panel_at(x, y) {
+            self.panel = Some(PanelState::new(kind));
+            return Ok(());
+        }
+        if self.panel.is_some() {
+            return self.activate_panel(Some((x, y)));
+        }
         if let Some(action) = chrome_action_at(&ui::view(&self.state), WIDTH, x, y) {
             return self.dispatch(action);
         }
@@ -176,6 +232,26 @@ impl Preview {
     }
 
     fn key(&mut self, code: u16, control: bool, shifted: bool) -> Result<(), String> {
+        let panel = match (control, shifted, code) {
+            (true, false, 35) => Some(Panel::History),
+            (true, false, 48) => Some(Panel::Bookmarks),
+            (true, true, 15) => Some(Panel::Tabs),
+            _ => None,
+        };
+        if let Some(kind) = panel {
+            self.panel = Some(PanelState::new(kind));
+            return Ok(());
+        }
+        if let Some(panel) = &mut self.panel {
+            match code {
+                1 => self.panel = None,
+                28 | 96 => return self.activate_panel(None),
+                103 => panel.move_by(&self.state, -1),
+                108 => panel.move_by(&self.state, 1),
+                _ => {}
+            }
+            return Ok(());
+        }
         let action = match (control, code) {
             (true, 20) => Some(Action::NewTab),
             (true, 38) => Some(Action::FocusAddressBar),
@@ -201,7 +277,11 @@ impl Preview {
     }
 
     fn wheel(&mut self, delta: i16) {
-        self.engine.wheel(delta);
+        if let Some(panel) = &mut self.panel {
+            panel.move_by(&self.state, -i32::from(delta) as isize / 120);
+        } else {
+            self.engine.wheel(delta);
+        }
     }
 
     fn frame(&self) -> Result<Vec<u8>, String> {
@@ -210,6 +290,14 @@ impl Preview {
         place_page(&mut frame, WIDTH, HEIGHT, STRIDE, &page, HEIGHT - PAGE_TOP)
             .and_then(|_| render_chrome(&mut frame, WIDTH, HEIGHT, STRIDE, &ui::view(&self.state)))
             .map_err(|e| format!("{e:?}"))?;
+        if let Some(panel) = &self.panel {
+            panel.draw(&mut frame, &self.state, false);
+        }
+        panels::draw_nav(
+            &mut frame,
+            self.panel.as_ref().map(|panel| panel.kind),
+            false,
+        );
         Ok(frame)
     }
 
@@ -219,6 +307,11 @@ impl Preview {
             return self.dispatch(Action::SubmitAddress);
         }
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["bookmark"] => self.dispatch(Action::AddBookmark),
+            ["panel", name] => {
+                self.panel = Some(PanelState::new(Panel::parse(name).ok_or("unknown panel")?));
+                Ok(())
+            }
             ["click", x, y] => self.click(
                 x.parse().map_err(|_| "invalid x")?,
                 y.parse().map_err(|_| "invalid y")?,
@@ -231,7 +324,10 @@ impl Preview {
             ["key", "ctrl", code] => {
                 self.key(code.parse().map_err(|_| "invalid key code")?, true, false)
             }
-            _ => Err("expected address, click, wheel, or key command".to_owned()),
+            ["key", "ctrl", "shift", code] => {
+                self.key(code.parse().map_err(|_| "invalid key code")?, true, true)
+            }
+            _ => Err("expected address, bookmark, panel, click, wheel, or key command".to_owned()),
         }
     }
 }
@@ -256,6 +352,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_bookmarks_and_tabs_open_the_drawn_rows() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("bookmark").unwrap();
+        preview.command("address https://example.test/ja").unwrap();
+        let page = preview.frame().unwrap();
+        preview.click(24, 177).unwrap();
+        assert_ne!(preview.frame().unwrap(), page);
+        preview.key(108, false, false).unwrap();
+        preview.key(28, false, false).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+
+        preview.command("address https://example.test/ja").unwrap();
+        preview.click(108, 177).unwrap();
+        preview.click(42, 93).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+
+        preview.key(20, true, false).unwrap();
+        preview.key(15, true, true).unwrap();
+        preview.click(42, 93).unwrap();
+        assert_eq!(preview.url(), FIRST_PAGE);
+    }
 
     #[test]
     fn pointer_link_wheel_back_and_tab_use_the_existing_chrome() {
@@ -325,9 +445,10 @@ mod tests {
         preview.command(&long).unwrap();
         let frame = preview.frame().unwrap();
         assert_eq!(frame.len(), (WIDTH * HEIGHT * 4) as usize);
+        let nav_start = panels::NAV_Y as usize * STRIDE;
         assert_eq!(
-            &frame[PAGE_BYTES_START..],
-            preview.engine.page(preview.url())
+            &frame[PAGE_BYTES_START..nav_start],
+            &preview.engine.page(preview.url())[..nav_start - PAGE_BYTES_START]
         );
     }
 }
