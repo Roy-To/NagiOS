@@ -85,3 +85,22 @@ fn switching_tabs_keeps_each_pending_navigation_with_its_own_tab() {
     assert_ne!(&first_pending[status.clone()], &second_tab[status.clone()]);
     assert_eq!(&first_done[status.clone()], &second_tab[status]);
 }
+
+#[test]
+fn the_localized_bookmark_list_opens_the_japanese_page_from_a_drawn_row() {
+    let render = |locale: &str, end: &str| {
+        render_preview(&format!(
+            "language {locale}\naddress https://example.test/ja\nbookmark\naddress https://example.test/en\nclick 108 177\n{end}"
+        ))
+    };
+    let japanese_list = render("ja-JP", "");
+    let english_list = render("en-US", "");
+    let reopened = render("ja-JP", "click 42 93\n");
+    let direct = render_preview("language ja-JP\naddress https://example.test/ja\n");
+
+    let heading = 69 * RGB_STRIDE..78 * RGB_STRIDE;
+    assert_ne!(&japanese_list[heading.clone()], &english_list[heading]);
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert_ne!(&japanese_list[page.clone()], &reopened[page.clone()]);
+    assert_eq!(&reopened[page.clone()], &direct[page]);
+}
