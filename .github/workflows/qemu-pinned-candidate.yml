@@ -11,10 +11,11 @@ on:
 permissions:
   contents: read
 
-# A separate group per dispatch avoids replacing a queued run. Retrying the
-# same dispatch preserves the group and gets a separate attempt receipt.
+# Separate candidates may run concurrently. GitHub retains up to 100 waiting
+# dispatches per candidate instead of replacing the previous pending request.
 concurrency:
-  group: minagi-pinned-candidate-${{ github.run_id }}
+  group: minagi-pinned-candidate-${{ inputs.candidate }}
+  queue: max
   cancel-in-progress: false
 
 jobs:

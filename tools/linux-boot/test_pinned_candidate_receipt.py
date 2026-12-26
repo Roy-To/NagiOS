@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from main_image_evidence import REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
 
 
@@ -28,10 +29,26 @@ class PinnedReceiptTests(unittest.TestCase):
                 )
             }}
             begin(path, source, "2" * 40, 101, 1)
-            with self.assertRaises(ValueError):
-                complete(path, 101, 1, "success", build, {"en": True}, {})
             pins = {name: value for name, value in build.items() if name != "source"}
-            complete(path, 101, 1, "success", build, {"en": True, "ja": True}, pins)
+
+            def flow(locale):
+                return {"source": source, "artifacts": pins, "locale": locale,
+                        "scope": "development_guest", "passed": True,
+                        "criteria": dict.fromkeys(REQUIRED_CRITERIA, True)}
+
+            flows = {"en": flow("en"), "ja": flow("ja")}
+            bad = [
+                {"en": True, "ja": True},
+                {"en": flow("en")},
+                {**flows, "ja": dict(flow("ja"), source="3" * 40)},
+                {**flows, "ja": dict(flow("ja"), artifacts=dict(pins, init="c" * 64))},
+                {**flows, "ja": dict(flow("ja"), criteria={"stored_notes": True})},
+                {**flows, "ja": flow("en")},
+            ]
+            for rows in bad:
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    complete(path, 101, 1, "success", build, rows, pins)
+            complete(path, 101, 1, "success", build, flows, pins)
             result = json.loads((path / "completed.json").read_text())
             self.assertEqual(result["scope"], "development_guest")
             self.assertEqual(result["artifacts"], pins)
