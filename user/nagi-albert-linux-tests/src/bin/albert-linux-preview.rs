@@ -473,6 +473,28 @@ mod tests {
     }
 
     #[test]
+    fn pointer_hits_only_the_painted_button_in_the_preview_footer() {
+        let mut preview = Preview::new();
+        let y = panels::NAV_Y + 3;
+        for x in [7, 88, 91, 172, 175, 256, 259, 260] {
+            preview.click(x, y).unwrap();
+            assert!(
+                preview.panel.is_none(),
+                "inactive footer pixel {x} opened a panel"
+            );
+        }
+        for (edge, kind) in [
+            (87, Panel::History),
+            (92, Panel::Bookmarks),
+            (255, Panel::Tabs),
+        ] {
+            preview.click(edge, y).unwrap();
+            assert_eq!(preview.panel.as_ref().map(|panel| panel.kind), Some(kind));
+            preview.key(1, false, false).unwrap();
+        }
+    }
+
+    #[test]
     fn history_bookmarks_and_tabs_open_the_drawn_rows() {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();

@@ -5,7 +5,9 @@ use nagi_localization::{text, Locale};
 use super::{draw_text, paint_rect, HEIGHT, WIDTH};
 
 pub(super) const NAV_Y: u32 = 168;
-const NAV_WIDTH: u32 = 84;
+const NAV_SLOT_WIDTH: u32 = 84;
+const NAV_BUTTON_WIDTH: u32 = NAV_SLOT_WIDTH - 4;
+const NAV_LEFT: u32 = 8;
 const ROW_Y: u32 = 84;
 const ROW_HEIGHT: u32 = 16;
 const VISIBLE_ROWS: usize = ((NAV_Y - ROW_Y) / ROW_HEIGHT) as usize;
@@ -15,6 +17,12 @@ pub(super) enum Panel {
     History,
     Bookmarks,
     Tabs,
+}
+
+const PANELS: [Panel; 3] = [Panel::History, Panel::Bookmarks, Panel::Tabs];
+
+fn nav_button_x(index: usize) -> u32 {
+    NAV_LEFT + index as u32 * NAV_SLOT_WIDTH
 }
 
 impl Panel {
@@ -66,12 +74,15 @@ impl Panel {
 }
 
 pub(super) fn panel_at(x: u32, y: u32) -> Option<Panel> {
-    if !(NAV_Y..NAV_Y + ROW_HEIGHT).contains(&y) || x < 8 {
+    if !(NAV_Y..NAV_Y + ROW_HEIGHT).contains(&y) {
         return None;
     }
-    [Panel::History, Panel::Bookmarks, Panel::Tabs]
-        .get(((x - 8) / NAV_WIDTH) as usize)
-        .copied()
+    PANELS.into_iter().enumerate().find_map(|(index, panel)| {
+        let left = nav_button_x(index);
+        (left..left + NAV_BUTTON_WIDTH)
+            .contains(&x)
+            .then_some(panel)
+    })
 }
 
 pub(super) struct PanelState {
@@ -168,22 +179,19 @@ pub(super) fn draw_nav(pixels: &mut [u8], active: Option<Panel>, locale: Locale)
         HEIGHT - NAV_Y,
         [232, 239, 240, 255],
     );
-    for (index, panel) in [Panel::History, Panel::Bookmarks, Panel::Tabs]
-        .into_iter()
-        .enumerate()
-    {
-        let x = 8 + index as u32 * NAV_WIDTH;
+    for (index, panel) in PANELS.into_iter().enumerate() {
+        let x = nav_button_x(index);
         let background = if active == Some(panel) {
             [25, 79, 91, 255]
         } else {
             [44, 95, 103, 255]
         };
-        paint_rect(pixels, x, NAV_Y, NAV_WIDTH - 4, ROW_HEIGHT, background);
+        paint_rect(pixels, x, NAV_Y, NAV_BUTTON_WIDTH, ROW_HEIGHT, background);
         draw_text(
             pixels,
             x + 4,
             NAV_Y + 3,
-            NAV_WIDTH - 12,
+            NAV_BUTTON_WIDTH - 8,
             panel.label(locale),
             [255; 4],
         );
