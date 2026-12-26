@@ -273,7 +273,7 @@ mod linux {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use super::*;
         use std::io::Write;
         use std::os::fd::OwnedFd;
@@ -368,8 +368,13 @@ mod linux {
             assert!(device.read_report().unwrap().is_none());
         }
 
+        #[cfg(not(feature = "linux-home-app"))]
         #[test]
         fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
+            exercise_two_application_pointer_handoff();
+        }
+
+        pub(in super::super::super) fn exercise_two_application_pointer_handoff() {
             use super::super::super::{
                 flush_pointer, prepare_pointer_for_displayed_frame, with_application_pointer_route,
                 AppPointerRoute,
@@ -605,6 +610,8 @@ mod linux {
     }
 }
 
+#[cfg(all(target_os = "linux", test, feature = "linux-home-app"))]
+pub(super) use linux::tests::exercise_two_application_pointer_handoff;
 #[cfg(target_os = "linux")]
 pub(super) use linux::PointerDevice;
 
