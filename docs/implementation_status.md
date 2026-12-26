@@ -1,3 +1,15 @@
+# PID 1's reap receipt says how an app ended — 2026-12-25
+
+Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
+that PID 1 gets after reaping an app now also carries the exit code or the
+signal. It is still published only after the exact child was reaped, its record
+revoked and its lease retired. Opening the app chosen in Home will need exit
+code 0 (`docs/architecture/home-launch-0.2-design.md` in Draft #1172, step 3-1).
+
+The Linux builds were type-checked. The lifecycle tests ran on an x86-64 macOS
+host in a private copy with stubbed storage types. Product Linux and QEMU were
+not run, and no public CI job selects these tests.
+
 ## Activity and Home Host acceptance evidence — 2026-12-26
 
 Status: **PARTIAL for 0.2-M25 and 0.2-M26; Host acceptance evidence added with
