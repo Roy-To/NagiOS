@@ -15,9 +15,13 @@ impl MemoryMeasurement for HostMemory {
 }
 
 fn parse_available(status: &str) -> Option<u64> {
-    let line = status
+    let mut available = status
         .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+        .filter_map(|line| line.strip_prefix("MemAvailable:"));
+    let line = available.next()?;
+    if available.next().is_some() {
+        return None;
+    }
     let mut fields = line.split_whitespace();
     let kib = fields.next()?.parse::<u64>().ok()?;
     if fields.next()? != "kB" || fields.next().is_some() {
@@ -131,6 +135,14 @@ mod tests {
         );
         drop(held);
         assert!(reserve(&available, 8).is_ok());
+    }
+
+    #[test]
+    fn conflicting_available_memory_samples_are_unavailable() {
+        assert_eq!(
+            parse_available("MemAvailable: 1536 kB\nMemAvailable: 4096 kB\n"),
+            None
+        );
     }
 
     #[test]
