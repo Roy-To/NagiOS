@@ -100,6 +100,10 @@
     return new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "";
   }
 
+  function searchHash(query) {
+    return query ? `#/search?q=${encodeURIComponent(query)}` : "#/search";
+  }
+
   function navigate(page, query = state.query) {
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
@@ -107,7 +111,7 @@
     state.query = query;
     state.category = "everything";
     resetSearchResults();
-    const hash = page === "search" ? `#/search${query ? `?q=${encodeURIComponent(query)}` : ""}` : "#/";
+    const hash = page === "search" ? searchHash(query) : "#/";
     if (location.hash !== hash) location.hash = hash;
     render();
     if (page === "search") {
@@ -449,6 +453,10 @@
 
   async function runSearch(query, target) {
     if (!target) return;
+    if (state.page === "search") {
+      const hash = searchHash(query.trim() ? query : "");
+      if (location.hash !== hash) history.replaceState(history.state, "", hash);
+    }
     if (!query.trim()) {
       resetSearchResults();
       state.query = "";
