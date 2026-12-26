@@ -420,3 +420,32 @@ fn moving_past_a_normalized_noop_starts_a_fresh_autosave_window() {
         assert!(view.autosave.deadline().unwrap() >= next_edit + Duration::from_secs(2));
     });
 }
+
+#[test]
+fn discarding_a_known_unapplied_save_cancels_its_pending_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let inner = InMemoryNoteStore::new();
+    let original = inner.commit(&note(1, Some("body")), 0).unwrap();
+    let store = Arc::new(FullStore {
+        inner,
+        full: AtomicBool::new(true),
+    });
+    let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+    press(&mut view, INPUT_KEY_TAB);
+    press(&mut view, KEY_A);
+    let attempt = view.autosave.deadline().unwrap();
+    view.save_pending_draft(attempt);
+    assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+    let retry = view.autosave.deadline().unwrap();
+
+    assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+    assert_eq!(view.autosave.deadline(), None);
+    assert_reason(&mut view, None);
+
+    store.full.store(false, Ordering::SeqCst);
+    view.save_pending_draft(retry);
+    assert_eq!(view.autosave.deadline(), None);
+    assert_eq!(store.load(original.id).unwrap(), Some(original.clone()));
+    assert_eq!(store.load_revision(original.id, 2).unwrap(), None);
+}
