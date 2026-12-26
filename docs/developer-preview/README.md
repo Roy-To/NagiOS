@@ -55,13 +55,13 @@ Windows PowerShell:
 
 `doctor` は開発ホストのツールを調べます。`doctor --allow-missing` は
 不足依存の診断用で、通常の `doctor` やビルド／受け入れ確認の成功を
-代替しません。`fetch` はロックされた外部ソースを取得・検証するため、
-ネットワーク接続と大きな空き容量が必要になる場合があります。
+代替しません。`fetch` は `third_party/sources.lock` の smoltcp 固定情報を
+確認し、フォントキャッシュを準備します。キャッシュの準備にはネットワーク接続が
+必要になる場合があります。
 
-`build`、`test`、`lint` はホスト互換 Cargo package を対象にします。
-x86-64 ホストでは `nagi-kernel` を除く workspace を確認し、ARM64 など
-非 x86-64 ホストでは x86-64 syscall stub に依存しない明示的な package
-集合を確認します。
+`build`、`test`、`lint` は x86-64 ホストで Cargo workspace 全体を
+対象にします。ARM64 など非 x86-64 ホストでは、x86-64 syscall stub に
+依存しない明示的な package 集合を対象にします。
 
 Linux 開発イメージの起動には、署名済み initramfs、カーネル、System、
 実行用 Data コピーを記録した準備済み Task24 の `preflight.json` が必要です。
@@ -145,7 +145,6 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 - Model Manager はモデル manifest、取得元 pin、成果物ハッシュ検証、
   provider-neutral runtime 契約を持ちます。現在の実装状態では Nagi 内の
   llama.cpp backend、モデル保管／ロードサービス、Granite 推論は未接続です。
-  `fetch` による llama.cpp ソース取得は、ゲスト推論の実装やモデル配布ではありません。
 - M21 の AI サービスは検証・実行境界と `file.search` adapter を持ちますが、
   production guest service と認証済み caller policy は未接続です。
   `app.launch`、`file.copy`、`file.move`、`system.volume.set` の本番 handler が
@@ -180,9 +179,12 @@ cargo run --manifest-path tools/nagi-pkg/Cargo.toml --offline --locked -- \
 ログは実行時に CLI が表示した出力先を使います。登録済みの受け入れ試験では
 `--verbose` で採取した出力全体を確認できます。
 
-現在の CLI には仕様書で定義された `nagi diagnose bundle` コマンドは
-ありません。利用可能なホスト診断は `./nagi doctor`、ゲスト診断は各受け入れ
-コマンドのシリアルログです。診断束が実装済みであるかのように案内しないでください。
+ホスト依存関係は `./nagi doctor`、ローカルの診断結果は
+`./nagi diagnostics`、検証結果は `./nagi verify` で確認できます。
+ホストだけを確認する場合は `./nagi smoke --host-only` を使います。
+開発イメージの実行記録は `./nagi dev status`、検証と診断は
+`./nagi dev verify` と `./nagi dev diagnose` で確認できます。
+ゲストの挙動は、対象の実行で取得したシリアルログと照合してください。
 
 `./nagi clean` はリポジトリ内の生成物 `target/` と `out/` を削除します。
 ログ、QEMU の永続ディスク、生成した package/image が必要な場合は、
