@@ -26,7 +26,10 @@ fetch() {
     if [[ ! -f $archive ]]; then
         curl --fail --show-error --silent --location --max-time 300 \
             --proto '=https' --proto-redir '=https' --continue-at - --output "$archive.part" "$url"
-        check_sha "$sha" "$archive.part"
+        if ! check_sha "$sha" "$archive.part"; then
+            rm -- "$archive.part"
+            return 1
+        fi
         mv -- "$archive.part" "$archive"
     fi
     check_sha "$sha" "$archive"
