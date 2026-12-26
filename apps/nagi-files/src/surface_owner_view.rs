@@ -1808,6 +1808,67 @@ mod tests {
     }
 
     #[test]
+    fn files_pointer_keeps_back_but_removes_restore_when_trash_becomes_empty() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::List { trash: true, .. }));
+            let reply = Reply::TrashListed { entries: vec![] };
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 20),
+            InputDisposition::StateChanged
+        );
+        server.join().unwrap();
+        view.trash.push(TrashEntry {
+            id: crate::ResourceId(1),
+            original_location: Location::parse("restored.txt").unwrap(),
+            kind: crate::EntryKind::File,
+            size_bytes: Some(1),
+            deleted_at: 0,
+        });
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::JaJp);
+        let former_restore = view
+            .pointer_controls
+            .iter()
+            .find(|(code, _)| *code == 28)
+            .unwrap()
+            .1;
+
+        view.trash.clear();
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::JaJp);
+        assert_eq!(
+            view.pointer_controls
+                .iter()
+                .map(|(code, _)| *code)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            canvas.texts,
+            [crate::localization::text(Locale::JaJp, "files.pointer.back").unwrap()]
+        );
+        assert_eq!(
+            view.on_input(&mut app, pointer_input(former_restore))
+                .unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert!(view.keys.in_trash());
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 1),
+            InputDisposition::StateChanged
+        );
+        assert!(!view.keys.in_trash());
+    }
+
+    #[test]
     fn typed_restore_conflict_opens_the_existing_alternate_name_editor() {
         assert_restore_conflict(|view, app, code| view.on_input(app, key_input(code)).unwrap());
     }
