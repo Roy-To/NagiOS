@@ -872,8 +872,27 @@ mod tests {
                 .unwrap_err(),
             PackageServiceSessionOwnerError::InstalledPackageBytesMismatch
         );
-        let lease = reopened
-            .lease_for_system_service_dispatch(&current)
+        drop(reopened);
+        drop(reopened_store);
+
+        let reopened_after_update = open_store();
+        let owner_after_update = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            policy,
+            &reopened_after_update,
+            &reopened_after_update,
+        )
+        .unwrap();
+        let persisted = owner_after_update
+            .read_installed_system_service_package(id, &reopened_after_update)
+            .unwrap();
+        assert_eq!(persisted, newer_bytes);
+        let restored = owner_after_update
+            .capture_for_system_service(&persisted, id)
+            .unwrap();
+        assert_eq!(restored.generation(), current.generation());
+        let lease = owner_after_update
+            .lease_for_system_service_dispatch(&restored)
             .unwrap();
         let [updated_app] = PackageRegistryAdapter::new(lease.inventory())
             .list()
@@ -886,7 +905,7 @@ mod tests {
             Some("Updated Signed Notes")
         );
         let updated = PackageSecurityProvider::new(Some(&public), lease.inventory())
-            .inspect(&current_bytes)
+            .inspect(&persisted)
             .unwrap();
         assert_eq!(
             updated.installation,
