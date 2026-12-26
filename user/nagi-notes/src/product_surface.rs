@@ -1499,8 +1499,12 @@ impl NotesProductView {
             .filter(|_| self.can_scroll_with_pointer());
         self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
-        if self.delete == DeleteState::Asked && shown.delete_question {
-            self.delete = DeleteState::Shown;
+        if matches!(self.delete, DeleteState::Asked | DeleteState::Shown) {
+            self.delete = if shown.delete_question {
+                DeleteState::Shown
+            } else {
+                DeleteState::Asked
+            };
         }
     }
 
@@ -2349,9 +2353,7 @@ impl NotesProductCanvas {
             let y = control_y;
             for (code, label, width) in controls {
                 if (view.trash && code == Some(INPUT_KEY_ENTER) && !names_note)
-                    || (view.delete == DeleteState::Asked
-                        && code == Some(INPUT_KEY_DELETE)
-                        && !delete_question)
+                    || (content.asking && code == Some(INPUT_KEY_DELETE) && !delete_question)
                     || (view.discard_asked && !discard_question)
                 {
                     continue;
