@@ -223,9 +223,9 @@ fn text_the_stored_form_cannot_keep_is_named_as_such_and_stays_on_screen() {
     }
 }
 
-struct FullStore {
-    inner: InMemoryNoteStore,
-    full: std::sync::atomic::AtomicBool,
+pub(super) struct FullStore {
+    pub(super) inner: InMemoryNoteStore,
+    pub(super) full: std::sync::atomic::AtomicBool,
 }
 
 impl NoteStore for FullStore {
