@@ -181,6 +181,13 @@ impl AppKeyInput {
         &mut self,
         worker: &SyncSender<AppKey>,
     ) -> Result<bool, mpsc::SendError<AppKey>> {
+        self.flush_with(|key| Ok(flush_input(&mut Some(key), worker)?.is_some()))
+    }
+
+    pub(super) fn flush_with<E>(
+        &mut self,
+        mut send: impl FnMut(AppKey) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         loop {
             if self.pending.is_empty() {
                 if std::mem::take(&mut self.lost_after_pending) {
@@ -195,13 +202,12 @@ impl AppKeyInput {
                         }));
                 }
             }
-            let mut next = self.pending.front().copied();
-            if next.is_none() {
+            let Some(key) = self.pending.front().copied() else {
                 return Ok(true);
-            }
-            let Some(key) = flush_input(&mut next, worker)? else {
-                return Ok(false);
             };
+            if !send(key)? {
+                return Ok(false);
+            }
             self.pending.pop_front();
             if key.pressed {
                 self.pressed.insert(key.code);

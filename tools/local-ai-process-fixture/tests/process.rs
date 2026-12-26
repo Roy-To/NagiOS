@@ -14,15 +14,16 @@ struct Fixture {
 
 impl Fixture {
     fn start(hold_first: bool) -> Self {
+        let args: &[&str] = if hold_first { &["--hold-first"] } else { &[] };
+        Self::start_with(args, Duration::from_secs(5))
+    }
+
+    fn start_with(args: &[&str], timeout: Duration) -> Self {
         let (connection, child_socket) = UnixStream::pair().unwrap();
-        connection
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        connection.set_read_timeout(Some(timeout)).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
-        if hold_first {
-            command.arg("--hold-first");
-        }
+        command.args(args);
         Self {
             connection,
             child: command.spawn().unwrap(),
@@ -147,4 +148,39 @@ fn disconnect_drops_active_work_and_an_invalid_frame_closes_the_process() {
         .unwrap();
     assert!(read_frame(&mut malformed.connection).unwrap().is_none());
     malformed.wait(false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the pinned Linux llama-completion and Granite model"]
+fn real_engine_cancels_then_completes_and_exits() {
+    let engine = std::env::var("NAGI_FIXTURE_LLAMA_COMPLETION").unwrap();
+    let model = std::env::var("NAGI_FIXTURE_GRANITE").unwrap();
+    let mut fixture = Fixture::start_with(&["--llama", &engine, &model], Duration::from_secs(180));
+    fixture.send(
+        1,
+        Client::Start("Write a short explanation of rain.".into()),
+    );
+    assert_eq!(fixture.next(), (1, Message::Stage(Stage::LoadingModel)));
+    fixture.send(1, Client::Cancel);
+    assert_eq!(
+        fixture.next(),
+        (1, Message::Terminal(Terminal::Failed(Failure::Cancelled)))
+    );
+
+    let started = Instant::now();
+    fixture.send(2, Client::Start("Ice floats in water because".into()));
+    assert_eq!(fixture.next(), (2, Message::Stage(Stage::LoadingModel)));
+    let (id, result) = fixture.next();
+    assert_eq!(id, 2);
+    let Message::Terminal(Terminal::Answer(answer)) = result else {
+        panic!("expected generated answer, got {result:?}");
+    };
+    assert!(!answer.trim().is_empty());
+    println!(
+        "load_and_generate_seconds={:.3} answer_bytes={}",
+        started.elapsed().as_secs_f64(),
+        answer.len()
+    );
+    fixture.disconnect_and_wait(true);
 }
