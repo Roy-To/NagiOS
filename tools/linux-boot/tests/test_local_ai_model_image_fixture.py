@@ -147,6 +147,17 @@ class LocalAiImageTests(unittest.TestCase):
             self.assertEqual((old / fixture.DESCRIPTOR).read_bytes(), old_descriptor)
             self.assertEqual(fixture.digest((old / fixture.system.IMAGE_NAME).read_bytes()), old_image_pin)
 
+    def test_invalid_generation_cannot_create_or_select_a_fixture(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "invalid"
+            for generation in (True, 0, -1, 1.0, 1 << 64):
+                with self.subTest(generation=generation):
+                    with self.assertRaisesRegex(ValueError, "nonzero unsigned"):
+                        fixture.create(output, generation, MKE2FS)
+                    self.assertFalse(output.exists())
+                    with self.assertRaisesRegex(ValueError, "nonzero unsigned"):
+                        fixture.verify(output, "0" * 64, generation, DEBUGFS)
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"

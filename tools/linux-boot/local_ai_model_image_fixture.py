@@ -36,6 +36,11 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def require_generation(generation: int) -> None:
+    if type(generation) is not int or not 1 <= generation <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("generation must be a nonzero unsigned 64-bit integer")
+
+
 def descriptor(generation: int, storage: dict) -> dict:
     return {
         "schema": SCHEMA,
@@ -66,6 +71,7 @@ def read_descriptor(path: Path) -> bytes:
 
 
 def create(output: Path, generation: int, mke2fs: str) -> str:
+    require_generation(generation)
     with tempfile.TemporaryDirectory(prefix="model-image-fixture-") as temporary:
         staging = Path(temporary)
         for name, payload in PAYLOADS.items():
@@ -97,6 +103,7 @@ class VerifiedFixture:
 
 
 def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFixture:
+    require_generation(generation)
     raw = read_descriptor(output / DESCRIPTOR)
     if digest(raw) != pin:
         raise ValueError("fixture descriptor does not match the supplied pin")
@@ -148,8 +155,10 @@ def main() -> None:
         command.add_argument("output", type=Path)
         command.add_argument("--generation", type=int, required=True)
     args = parser.parse_args()
-    if not 1 <= args.generation <= 0xFFFFFFFFFFFFFFFF:
-        parser.error("generation must be a nonzero unsigned 64-bit integer")
+    try:
+        require_generation(args.generation)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         if args.command == "create":
             print(create(args.output, args.generation, args.mke2fs))
