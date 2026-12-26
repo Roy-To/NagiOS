@@ -48,15 +48,17 @@ workflows are unchanged, and the current image still supplies no descriptor 4.
 
 ## Home owner channel contract, version 1 — 2026-12-25
 
-Status: **PARTIAL for 0.2-M26; a contract crate that nothing uses yet.**
+Status: **PARTIAL for 0.2-M26; Home's product client uses the crate, but PID 1 does not connect to it yet.**
 `crates/nagi-home-owner-channel` holds the frames, types, limits and message
 order for listing apps and opening one, between Home and PID 1. Search is not
 in it. It checks form only: PID 1 still has to decide whether an app is
 installed, startable and permitted.
 
-The contract is not final until its boundary review. Home and `nagi-init` do
-not depend on the crate, and no manifest or image changed. The tests ran on a
-macOS Host; product Linux and QEMU were not run.
+The contract is not final until its boundary review. The Home product feature
+depends on the crate and sends these frames when PID 1 supplies descriptor 4.
+PID 1 does not depend on the crate yet, and no package manifest or image
+provides descriptor 4. The tests ran on a macOS Host; product Linux and QEMU
+were not run.
 
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
