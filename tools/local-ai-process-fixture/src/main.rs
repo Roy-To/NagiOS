@@ -439,6 +439,33 @@ printf '%s' "$prompt"
     }
 
     #[test]
+    fn disconnect_with_a_spawned_engine_closes_the_fixture_promptly() {
+        let fixture = TestEngine::new("exec /bin/sleep 30");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_secs(5);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let (finished, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            finished
+                .send(serve(server, false, Some(fixture.engine()), FixedMemory))
+                .unwrap();
+        });
+        write_frame(
+            &mut client,
+            1,
+            &Message::Client(Client::Start("fixture".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Some((1, Message::Stage(Stage::LoadingModel)))
+        );
+        client.shutdown(Shutdown::Both).unwrap();
+        result.recv_timeout(timeout).unwrap().unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn buffered_unrelated_cancels_do_not_defer_completed_work() {
         let (mut client, server) = UnixStream::pair().unwrap();
         client
