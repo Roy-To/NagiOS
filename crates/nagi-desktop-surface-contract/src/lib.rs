@@ -2013,6 +2013,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn public_surface_contracts_stay_device_neutral_and_accept_generic_input() {
+        let small_ready = assignment();
+        let full_ready = SurfaceReady {
+            max_width: MAX_SURFACE_WIDTH,
+            max_height: MAX_SURFACE_HEIGHT,
+            ..small_ready
+        };
+        let small_ready_payload = small_ready.encode_payload().unwrap();
+        let full_ready_payload = full_ready.encode_payload().unwrap();
+        assert_eq!(small_ready_payload.len(), SURFACE_READY_BYTES);
+        assert_eq!(full_ready_payload.len(), SURFACE_READY_BYTES);
+        assert_eq!(&small_ready_payload[..16], &full_ready_payload[..16]);
+        assert_ne!(small_ready_payload, full_ready_payload);
+        assert_eq!(SurfaceReady::decode(&small_ready_payload), Ok(small_ready));
+        assert_eq!(SurfaceReady::decode(&full_ready_payload), Ok(full_ready));
+
+        let small_frame = begin(1, 32, 24);
+        let full_frame = begin(1, MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT);
+        let small_frame_payload = small_frame.encode_payload().unwrap();
+        let full_frame_payload = full_frame.encode_payload().unwrap();
+        assert_eq!(small_frame_payload.len(), FRAME_BEGIN_BYTES);
+        assert_eq!(full_frame_payload.len(), FRAME_BEGIN_BYTES);
+        assert_eq!(&small_frame_payload[..24], &full_frame_payload[..24]);
+        assert_eq!(FrameBegin::decode(&small_frame_payload), Ok(small_frame));
+        assert_eq!(FrameBegin::decode(&full_frame_payload), Ok(full_frame));
+
+        for (kind, tag) in [
+            (
+                SurfaceInputKind::Key {
+                    code: 30,
+                    pressed: true,
+                },
+                1,
+            ),
+            (SurfaceInputKind::PointerMotion { x: 7, y: 8 }, 2),
+            (
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: false,
+                    x: 7,
+                    y: 8,
+                },
+                3,
+            ),
+            (
+                SurfaceInputKind::PointerWheel {
+                    x: 7,
+                    y: 8,
+                    horizontal: 0,
+                    vertical: 120,
+                },
+                4,
+            ),
+        ] {
+            let event = SurfaceInputEvent {
+                surface_id: 3,
+                surface_generation: 5,
+                focus_generation: 1,
+                sequence: 9,
+                kind,
+            };
+            let payload = event.encode_payload().unwrap();
+            assert_eq!(payload[32], tag);
+            assert_eq!(
+                SurfaceInputEvent::decode(&event_envelope(INPUT_EVENT_PAYLOAD_TYPE, &payload)),
+                Ok(event)
+            );
+        }
+    }
+
     fn route_config() -> SurfaceClientConfig {
         SurfaceClientConfig {
             app_id: AppId::from_identifier(b"org.nagi.notes"),
