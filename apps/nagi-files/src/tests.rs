@@ -5450,3 +5450,25 @@ fn sandbox_preview_reader_enforces_the_requested_byte_limit() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
 }
+
+#[test]
+fn in_memory_copy_cannot_put_a_folder_inside_itself() {
+    let mut provider = InMemoryProvider::new();
+    let source = Location::parse("source").unwrap();
+    let nested = Location::parse("source/nested").unwrap();
+    provider.insert_folder(&source).unwrap();
+    let nested_entry = provider.insert_folder(&nested).unwrap();
+    let name = FileName::parse("copy").unwrap();
+
+    let root_error = provider
+        .copy(&Location::root(), &nested, &name, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(root_error.kind, FilesErrorKind::InvalidLocation);
+
+    let error = provider
+        .copy(&source, &nested, &name, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
+    assert_eq!(provider.list(&source).unwrap(), vec![nested_entry]);
+    assert!(provider.list(&nested).unwrap().is_empty());
+}

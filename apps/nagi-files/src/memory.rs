@@ -176,12 +176,18 @@ impl InMemoryProvider {
         mut check_active: impl FnMut() -> Result<(), FilesError>,
     ) -> Result<FileEntry, FilesError> {
         check_active()?;
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
+        }
         self.require_folder(destination)?;
         let target = destination.join(name);
         if self.nodes.contains_key(&target) {
             return Err(FilesError::new(FilesErrorKind::Conflict).at(target));
         }
         let source_paths = self.subtree_paths(source)?;
+        if target.is_within(source) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+        }
         let mut additions = Vec::new();
         for old_path in source_paths {
             check_active()?;
