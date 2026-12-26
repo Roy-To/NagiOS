@@ -128,8 +128,13 @@
   }
 
   function updateNavigation() {
-    document.getElementById("nav-home").classList.toggle("active", state.page === "home");
-    document.getElementById("nav-search").classList.toggle("active", state.page === "search");
+    for (const page of ["home", "search"]) {
+      const link = document.getElementById(`nav-${page}`);
+      const current = state.page === page;
+      link.classList.toggle("active", current);
+      if (current) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
   }
 
   function applyStaticLocalization() {
