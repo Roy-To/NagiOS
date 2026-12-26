@@ -127,3 +127,38 @@ fn a_slow_subscriber_resnapshots_without_disturbing_an_up_to_date_subscriber() {
         Changes::Events(vec![third, next])
     );
 }
+
+#[test]
+fn unchanged_settings_do_not_evict_the_only_retained_change() {
+    let mut service = watch(1, 1);
+    let initial = service.snapshot();
+    let language = service
+        .apply(Update::Language(Language::JaJp))
+        .unwrap()
+        .unwrap();
+    let changed = service.snapshot();
+
+    for update in [
+        Update::Language(Language::JaJp),
+        Update::Notifications(true),
+        Update::Model(ModelPreference::Automatic),
+    ] {
+        assert_eq!(service.apply(update), Ok(None));
+    }
+    assert_eq!(service.snapshot(), changed);
+    assert_eq!(
+        service.changes_since(initial.cursor),
+        Changes::Events(vec![language])
+    );
+
+    let back = service
+        .apply(Update::Language(Language::EnUs))
+        .unwrap()
+        .unwrap();
+    assert_eq!(service.snapshot().settings, initial.settings);
+    assert_ne!(service.snapshot().cursor, initial.cursor);
+    assert_eq!(
+        service.changes_since(changed.cursor),
+        Changes::Events(vec![back])
+    );
+}
