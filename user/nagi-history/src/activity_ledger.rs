@@ -1038,17 +1038,33 @@ mod tests {
         }
     }
 
+    struct ActivityDirectory(std::path::PathBuf);
+
+    impl ActivityDirectory {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(std::format!(
+                "nagi-activity-reopen-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            std::fs::create_dir(&root).expect("reserve a fresh Activity fixture directory");
+            Self(root)
+        }
+    }
+
+    impl Drop for ActivityDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn reopening_the_two_slot_archive_reads_the_latest_confirmed_activity() {
-        let root = std::env::temp_dir().join(std::format!(
-            "nagi-activity-reopen-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir(&root).expect("reserve a fresh Activity fixture directory");
+        let directory = ActivityDirectory::new();
+        let root = &directory.0;
         let (mut ledger, sequence) = new_move_ledger();
         let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
         let length = ledger.serialize_recoverable(&mut archive).unwrap();
@@ -1064,7 +1080,7 @@ mod tests {
             .write_archive(&archive[..length])
             .unwrap();
 
-        let mut reopened = ActivityLedgerArchiveBackend::new(FileStore(root));
+        let mut reopened = ActivityLedgerArchiveBackend::new(FileStore(root.clone()));
         let length = reopened.load_archive(&mut archive).unwrap().unwrap();
         let loaded = ActivityLedger::restore_recoverable(&archive[..length]).unwrap();
         let record = loaded.record_at(0).unwrap();
