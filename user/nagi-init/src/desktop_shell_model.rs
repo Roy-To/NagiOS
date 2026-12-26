@@ -22,6 +22,8 @@ pub(super) enum AppId {
     Files,
     #[cfg(any(linux_task24_settings, feature = "linux-settings-surface"))]
     Settings,
+    #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
+    Home,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +87,8 @@ const FILES_TILE: Rect = Rect::new(112, 104, 96, 70);
     all(nagi_release_build, feature = "linux-calendar-app")
 )))]
 const NOTES_TILE: Rect = Rect::new(167, 24, 145, 70);
+#[cfg(all(nagi_release_build, feature = "linux-home-app"))]
+const HOME_TILE: Rect = Rect::new(8, 104, 96, 70);
 const LOGOUT_BUTTON: Rect = Rect::new(244, 1, 74, 18);
 
 #[cfg(any(test, nagi_release_build))]
@@ -99,6 +103,8 @@ fn visible_routes() -> Vec<(AppId, Rect)> {
     routes.push((AppId::Files, FILES_TILE));
     #[cfg(all(nagi_release_build, feature = "linux-settings-surface"))]
     routes.push((AppId::Settings, SETTINGS_TILE));
+    #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
+    routes.push((AppId::Home, HOME_TILE));
     routes
 }
 
@@ -155,6 +161,9 @@ impl ShellModel {
                         all(nagi_release_build, feature = "linux-settings-surface")
                     ))]
                     ShellFocus::App(AppId::Settings),
+                    // Last, so the way to every other app stays the same.
+                    #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
+                    ShellFocus::App(AppId::Home),
                     ShellFocus::Logout,
                 ];
                 let current = order
@@ -274,6 +283,14 @@ impl ShellModel {
             self.focus == ShellFocus::App(AppId::Settings),
             self.theme,
         );
+        #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
+        draw_window(
+            painter,
+            HOME_TILE,
+            nagi_localization::text(self.locale, "desktop.home.title").as_bytes(),
+            self.focus == ShellFocus::App(AppId::Home),
+            self.theme,
+        );
         #[cfg(all(linux_task24_settings, not(nagi_release_build)))]
         if self.settings {
             draw_window(
@@ -305,6 +322,35 @@ mod tests {
             event_type: INPUT_EVENT_KEY,
             code,
             value,
+        }
+    }
+
+    #[cfg(all(nagi_release_build, feature = "linux-home-app"))]
+    #[test]
+    fn home_has_a_free_place_and_notes_is_still_selected_first() {
+        let mut tiles = visible_routes();
+        let (last, home) = tiles.pop().expect("Home is the last tile");
+        assert_eq!(last, AppId::Home);
+        assert!(home.y + home.height <= 200);
+        for (app, tile) in tiles {
+            assert!(
+                home.x + home.width <= tile.x
+                    || tile.x + tile.width <= home.x
+                    || tile.y + tile.height <= home.y,
+                "{app:?}"
+            );
+        }
+        let mut model = ShellModel::new(Locale::JaJp);
+        let enter = key(INPUT_KEY_ENTER, 1);
+        assert_eq!(model.on_key(enter), ShellAction::Launch(AppId::Notes));
+        let (x, y) = (home.x as u16, home.y as u16);
+        assert_eq!(model.pointer_button(1, false, x, y), ShellAction::Ignored);
+        assert_eq!(
+            model.pointer_button(1, true, x, y),
+            ShellAction::Launch(AppId::Home)
+        );
+        for (locale, title) in [(Locale::EnUs, "Home"), (Locale::JaJp, "ホーム")] {
+            assert_eq!(nagi_localization::text(locale, "desktop.home.title"), title);
         }
     }
 
