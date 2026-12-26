@@ -139,25 +139,15 @@ impl Inference {
             return Ok(None);
         };
         let input = self.join_input();
-        let output = self.join_output()?;
-        let reply = if output.len() > MAX_ANSWER_BYTES {
-            Terminal::Failed(Failure::OutputTooLarge)
-        } else if !status.success() || input.is_err() {
+        let output = self.join_output();
+        if !status.success() || input.is_err() || output.is_err() {
             eprintln!(
-                "completion child status: {status}; input delivered: {}",
-                input.is_ok()
+                "completion child status: {status}; input delivered: {}; output read: {}",
+                input.is_ok(),
+                output.is_ok()
             );
-            Terminal::Failed(Failure::EngineExited)
-        } else {
-            match String::from_utf8(output) {
-                Ok(text) if !text.trim().is_empty() => Terminal::Answer(text),
-                _ => {
-                    eprintln!("completion child returned no usable text");
-                    Terminal::Failed(Failure::EngineExited)
-                }
-            }
-        };
-        Ok(Some(reply))
+        }
+        Ok(Some(completed_reply(status.success(), input, output)))
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
@@ -180,8 +170,55 @@ impl Inference {
     }
 }
 
+fn completed_reply(success: bool, input: io::Result<()>, output: io::Result<Vec<u8>>) -> Terminal {
+    let Ok(output) = output else {
+        return Terminal::Failed(Failure::EngineExited);
+    };
+    if output.len() > MAX_ANSWER_BYTES {
+        return Terminal::Failed(Failure::OutputTooLarge);
+    }
+    if !success || input.is_err() {
+        return Terminal::Failed(Failure::EngineExited);
+    }
+    match String::from_utf8(output) {
+        Ok(text) if !text.trim().is_empty() => Terminal::Answer(text),
+        _ => Terminal::Failed(Failure::EngineExited),
+    }
+}
+
 impl Drop for Inference {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reaped_engine_returns_only_a_bounded_nonempty_answer() {
+        assert_eq!(
+            completed_reply(true, Ok(()), Err(io::ErrorKind::BrokenPipe.into())),
+            Terminal::Failed(Failure::EngineExited)
+        );
+        for bytes in [vec![0xff], b" \t\n".to_vec()] {
+            assert_eq!(
+                completed_reply(true, Ok(()), Ok(bytes)),
+                Terminal::Failed(Failure::EngineExited)
+            );
+        }
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(vec![b'x'; MAX_ANSWER_BYTES + 1])),
+            Terminal::Failed(Failure::OutputTooLarge)
+        );
+        assert_eq!(
+            completed_reply(false, Ok(()), Ok(b"discard".to_vec())),
+            Terminal::Failed(Failure::EngineExited)
+        );
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(b"answer".to_vec())),
+            Terminal::Answer("answer".into())
+        );
     }
 }
