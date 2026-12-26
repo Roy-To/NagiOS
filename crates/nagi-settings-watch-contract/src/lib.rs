@@ -203,34 +203,47 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_revision_preserves_the_snapshot_and_last_replay_event() {
+    fn exhausted_revision_preserves_the_snapshot_and_wrapped_replay_suffix() {
         let mut watch = SettingsWatch::new(
             NonZeroU64::MIN,
-            NonZeroUsize::MIN,
+            NonZeroUsize::new(3).unwrap(),
             Settings {
                 language: Language::EnUs,
                 notifications: true,
                 model: ModelPreference::Automatic,
             },
         );
-        watch.current.cursor.revision = u64::MAX - 1;
-        let before = watch.snapshot();
-        let last_update = Update::Model(ModelPreference::Lite);
-        let last = watch.apply(last_update).unwrap().unwrap();
+        watch.current.cursor.revision = u64::MAX - 5;
+        let updates = [
+            Update::Notifications(false),
+            Update::Language(Language::JaJp),
+            Update::Model(ModelPreference::Standard),
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite),
+        ];
+        let events = updates.map(|update| watch.apply(update).unwrap().unwrap());
         let final_snapshot = watch.snapshot();
-        assert_eq!(last.cursor.revision, u64::MAX);
+        assert_eq!(final_snapshot.cursor.revision, u64::MAX);
         assert_eq!(final_snapshot.settings.model, ModelPreference::Lite);
 
         assert_eq!(
             watch.apply(Update::Notifications(false)),
             Err(RevisionExhausted)
         );
-        assert_eq!(watch.apply(last_update), Ok(None));
+        assert_eq!(watch.apply(updates[4]), Ok(None));
         assert_eq!(watch.snapshot(), final_snapshot);
         assert_eq!(
-            watch.changes_since(before.cursor),
-            Changes::Events(vec![last])
+            watch.changes_since(events[0].cursor),
+            Changes::Resnapshot(final_snapshot)
         );
-        assert_eq!(watch.changes_since(last.cursor), Changes::Events(vec![]));
+        assert_eq!(
+            watch.changes_since(events[1].cursor),
+            Changes::Events(events[2..].to_vec())
+        );
+        assert_eq!(
+            watch.changes_since(events[3].cursor),
+            Changes::Events(vec![events[4]])
+        );
+        assert_eq!(watch.changes_since(events[4].cursor), Changes::Events(vec![]));
     }
 }
