@@ -1125,6 +1125,27 @@ mod tests {
     }
 
     #[test]
+    fn reopening_two_incomplete_activity_slots_reports_corruption() {
+        let directory = ActivityDirectory::new();
+        write_prepared_and_committed_activity(&directory.0);
+        let store = FileStore(directory.0.clone());
+        for slot in [ArchiveSlot::A, ArchiveSlot::B] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(store.slot_path(slot))
+                .unwrap()
+                .set_len(SLOT_HEADER_BYTES as u64)
+                .unwrap();
+        }
+        let mut reopened = ActivityLedgerArchiveBackend::new(store);
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        assert_eq!(
+            reopened.load_archive(&mut archive),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
+    #[test]
     fn two_slot_store_recovers_previous_ledger_when_new_slot_is_corrupt() {
         let (mut ledger, sequence) = new_move_ledger();
         let mut backend = ActivityLedgerArchiveBackend::new(MemoryStore::default());
