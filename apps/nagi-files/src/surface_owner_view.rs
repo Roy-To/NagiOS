@@ -1521,6 +1521,36 @@ mod tests {
 
     #[test]
     fn duplicate_key_creates_and_focuses_a_copy_through_the_owner_channel() {
+        assert_duplicate_through_owner(|_, _| key_input(32));
+    }
+
+    #[test]
+    fn duplicate_button_creates_and_focuses_a_copy_through_the_owner_channel() {
+        assert_duplicate_through_owner(|view, app| {
+            view.set_panes_bounds(FilesCanvasRect::new(0, 0, 320, 110));
+            let mut canvas = OverlayCanvas::default();
+            view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::JaJp);
+            assert!(canvas.texts.iter().any(|text| text == "複製"));
+            let (_, target) = view
+                .pointer_controls
+                .iter()
+                .find(|(code, _)| *code == 32)
+                .unwrap();
+            SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: target.x as u16,
+                    y: target.y as u16,
+                },
+                ..key_input(0)
+            }
+        });
+    }
+
+    fn assert_duplicate_through_owner(
+        input: impl FnOnce(&mut OwnerView, &FilesApp) -> SurfaceInputEvent,
+    ) {
         let mut provider = InMemoryProvider::new();
         provider
             .insert_file(&Location::parse("document.txt").unwrap(), b"body")
@@ -1545,7 +1575,9 @@ mod tests {
                 .unwrap();
 
             let duplicate = read_message(&mut owner, MAX_REQUEST).unwrap();
-            assert!(matches!(duplicate, Request::Duplicate { .. }));
+            assert!(
+                matches!(&duplicate, Request::Duplicate { resource } if resource.location == "document.txt")
+            );
             let reply = dispatch(&mut service, duplicate);
             owner
                 .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
@@ -1557,6 +1589,7 @@ mod tests {
             owner
                 .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
                 .unwrap();
+            service
         });
 
         let mut view = OwnerView::new(client);
@@ -1565,8 +1598,9 @@ mod tests {
         let source = app.state.entries[0].id;
         app.state.select(source, false).unwrap();
 
+        let event = input(&mut view, &app);
         assert_eq!(
-            view.on_input(&mut app, key_input(32)).unwrap(),
+            view.on_input(&mut app, event).unwrap(),
             InputDisposition::StateChanged
         );
         let copy = app
@@ -1577,7 +1611,19 @@ mod tests {
             .expect("duplicate was not returned to the product view");
         assert_ne!(copy.id, source);
         assert_eq!(app.state.focused, Some(copy.id));
-        server.join().unwrap();
+        let mut service = server.join().unwrap();
+        let original = app
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.id == source)
+            .unwrap();
+        for entry in [original, copy] {
+            assert_eq!(
+                service.open_file(entry, crate::Actor::User).unwrap().0,
+                b"body"
+            );
+        }
     }
 
     #[test]
