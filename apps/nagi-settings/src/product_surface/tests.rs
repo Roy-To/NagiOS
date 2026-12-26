@@ -405,6 +405,28 @@ fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
     );
     assert_eq!(settings.presentation().focus(), 1);
     assert_eq!(writes.get(), 0);
+
+    settings.show_password_change_unavailable();
+    let gap = (ROWS_TOP + ROW_STEP + ROW_HEIGHT) as u16;
+    assert_eq!(
+        settings.handle_pointer_button(x, gap),
+        ProductSettingsAction::Ignored
+    );
+    assert_eq!(
+        settings.presentation().notice,
+        Some(ProductSettingsNotice::PasswordChangeUnavailable)
+    );
+    assert_eq!(
+        settings.handle_pointer_button(x, y),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().notice, None);
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+    assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(writes.get(), 0);
 }
 
 #[test]

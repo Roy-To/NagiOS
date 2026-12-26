@@ -258,14 +258,17 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_pointer_button(&mut self, x: u16, y: u16) -> ProductSettingsAction {
-        self.notice = None;
+        let Some(index) = row_at(x, y) else {
+            return ProductSettingsAction::Ignored;
+        };
+        let dismissed_notice = self.notice.take().is_some();
         let previous_focus = self.focus;
         let action = self.panel.on_primary_pointer_button(x, y);
-        if let Some(index) = row_at(x, y) {
-            self.focus = index;
-        }
+        self.focus = index;
         let result = self.apply(action);
-        if matches!(result, ProductSettingsAction::Ignored) && self.focus != previous_focus {
+        if matches!(result, ProductSettingsAction::Ignored)
+            && (dismissed_notice || self.focus != previous_focus)
+        {
             ProductSettingsAction::Redraw(self.preferences())
         } else {
             result
