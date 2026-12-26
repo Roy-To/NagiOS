@@ -11,7 +11,7 @@ use nagi_model::ObjectId;
 
 use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::{HostObjectIdSource, ObjectIdSource};
-use crate::markdown::{decode_stored_v1, encode_stored_v1, MarkdownError};
+use crate::markdown::{decode_stored_v1, encode_stored_checked, encode_stored_v1, MarkdownError};
 
 const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -533,6 +533,16 @@ impl NoteStore for HostPreviewStore {
         saved.revision = revision;
         Ok(saved)
     }
+}
+
+/// The profile store's form of one revision, refused if it would not read back
+/// the same or is larger than one saved note may be.
+pub(crate) fn encode_note_record(note: &NoteDocument) -> Result<String, StoreError> {
+    let encoded = encode_stored_checked(note).map_err(StoreError::InvalidDocument)?;
+    if encoded.len() > MAX_STORED_NOTE_BYTES {
+        return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
+    }
+    Ok(encoded)
 }
 
 fn validate_candidate(note: &NoteDocument, expected_revision: u64) -> Result<(), StoreError> {
