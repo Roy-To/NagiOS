@@ -5138,6 +5138,47 @@ fn sandbox_permanent_delete_reports_index_failure_and_consumes_confirmation() {
 }
 
 #[test]
+fn sandbox_permanent_delete_of_tree_preserves_recreated_path_and_other_trash() {
+    let temp = TempSandbox::new();
+    fs::create_dir_all(temp.path().join("project/nested")).unwrap();
+    fs::write(temp.path().join("project/nested/report.txt"), b"old tree").unwrap();
+    fs::write(temp.path().join("keep.txt"), b"other trash").unwrap();
+    let project = Location::parse("project").unwrap();
+    let keep = Location::parse("keep.txt").unwrap();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let directory = service.metadata(&project).unwrap();
+    let retained = service.metadata(&keep).unwrap();
+    let (erased, _) = service.trash(&directory, Actor::User).unwrap();
+    let (retained, _) = service.trash(&retained, Actor::User).unwrap();
+    fs::create_dir_all(temp.path().join("project/nested")).unwrap();
+    fs::write(temp.path().join("project/nested/report.txt"), b"new tree").unwrap();
+
+    let confirmation = service.request_permanent_delete(erased.id).unwrap();
+    let result = service
+        .confirm_permanent_delete(confirmation, Actor::User)
+        .unwrap();
+    assert_eq!(result.affected, [erased.id]);
+    drop(service);
+
+    let mut reopened = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let current = reopened.metadata(&project).unwrap();
+    assert_ne!(current.id, erased.id);
+    assert_file_bytes(temp.path().join("project/nested/report.txt"), b"new tree");
+    let trash = reopened.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, retained.id);
+    let (restored, _) = reopened.restore(retained.id, Actor::User).unwrap();
+    assert_eq!(restored.id, retained.id);
+    assert_file_bytes(temp.path().join("keep.txt"), b"other trash");
+}
+
+#[test]
 fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("report.txt").unwrap();
