@@ -1809,6 +1809,17 @@ mod tests {
 
     #[test]
     fn typed_restore_conflict_opens_the_existing_alternate_name_editor() {
+        assert_restore_conflict(|view, app, code| view.on_input(app, key_input(code)).unwrap());
+    }
+
+    #[test]
+    fn pointer_restore_conflict_keeps_the_alternate_name_editor_available() {
+        assert_restore_conflict(draw_and_press);
+    }
+
+    fn assert_restore_conflict(
+        input: impl Fn(&mut OwnerView, &mut FilesApp, u16) -> InputDisposition,
+    ) {
         use crate::FilesystemProvider;
         use std::fs;
 
@@ -1869,11 +1880,11 @@ mod tests {
         let mut app = FilesApp::new(Location::root());
         view.refresh(&mut app, Location::root()).unwrap();
         assert_eq!(
-            view.on_input(&mut app, key_input(20)).unwrap(),
+            input(&mut view, &mut app, 20),
             InputDisposition::StateChanged
         );
         assert_eq!(
-            view.on_input(&mut app, key_input(28)).unwrap(),
+            input(&mut view, &mut app, 28),
             InputDisposition::StateChanged
         );
         assert!(view.keys.in_trash());
@@ -1881,10 +1892,13 @@ mod tests {
         assert!(view.restore_conflict);
         assert_eq!(view.trash[0].id, trashed.id);
         assert_eq!(
-            view.on_input(&mut app, key_input(28)).unwrap(),
+            input(&mut view, &mut app, 28),
             InputDisposition::StateChanged
         );
         assert!(view.restore_conflict);
+        assert_eq!(view.keys.name_input(), Some(("report.txt", false)));
+        assert_eq!(view.trash[0].id, trashed.id);
         server.join().unwrap();
+        assert_eq!(fs::read(root.0.join("report.txt")).unwrap(), b"current");
     }
 }
