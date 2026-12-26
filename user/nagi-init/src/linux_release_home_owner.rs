@@ -5,8 +5,7 @@
 //! second, the launch thread checks the app and holds the choice; this worker
 //! only tells Home. Searching is not available yet.
 //!
-//! Nothing starts this worker yet. The design is
-//! `docs/architecture/home-launch-0.2-design.md`.
+//! The design is `docs/architecture/home-launch-0.2-design.md`.
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -25,6 +24,8 @@ use nagi_model::AppId;
 pub(super) mod choice;
 #[path = "linux_release_home_owner/grants.rs"]
 pub(super) mod grants;
+#[path = "linux_release_home_owner/launching.rs"]
+pub(super) mod launching;
 #[cfg(test)]
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;
@@ -129,8 +130,12 @@ fn serve<App: Copy, Session: LiveSession>(
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
                 let accepted = owner.ask_to_open(&io, id)?;
-                io.deadline = Instant::now() + ANSWER_LIMIT;
+                let reply_started = Instant::now();
+                io.deadline = reply_started + ANSWER_LIMIT;
                 if accepted {
+                    if !owner.choice.begin_delivery(reply_started, ANSWER_LIMIT) {
+                        return Err(unavailable());
+                    }
                     end.reply(&mut io, &HomeResult::OpenAccepted)?;
                     owner.choice.answer_written(Instant::now());
                     return Ok(());
@@ -296,8 +301,12 @@ impl<Session: LiveSession> OwnerIo<'_, Session> {
             }
             let result = self.session.with_live(|| {
                 self.check_child()?;
-                // The peer may close while C1 revalidates the Session.
+                // C1 revalidation may outlast the socket readiness and
+                // deadline observed outside this lease.
                 self.check_order()?;
+                if Instant::now() >= self.deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 operation(self.socket)
             })?;
             match result {
