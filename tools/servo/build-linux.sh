@@ -92,9 +92,12 @@ if [[ "$mode" == embed-probe ]]; then
     patch="$tools_dir/patches/0003-register-broker-fixture.patch"
     git apply --check "$patch"
     git apply "$patch"
+    patch="$tools_dir/patches/0004-probe-embedder-tcp-refusal.patch"
+    git apply --check "$patch"
+    git apply "$patch"
     rustup run "$SERVO_RUST" cargo metadata --locked --format-version 1 \
         --filter-platform "$target" > "$work/embed-metadata.json"
-    cargo_command=(test --package nagi-servo-embed-probe --lib)
+    cargo_command=(test --package nagi-servo-embed-probe --package servo-net --lib)
 fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
 [[ "$actual_rust" == "$SERVO_RUST" ]] || { echo 'Servo Rust pin mismatch.' >&2; exit 1; }
