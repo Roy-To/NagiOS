@@ -2213,7 +2213,10 @@ mod tests {
             CapabilityRight::PermanentDelete,
         ];
         with_owner_scoped_root(
-            |_, root| root.create_file_new(Path::new(location.as_str()), b"pending confirmation"),
+            |_, root| {
+                root.create_file_new(Path::new(location.as_str()), b"pending confirmation")?;
+                Ok(())
+            },
             |root| {
                 let (id, old_confirmation) =
                     with_files_service(root, owner_grants(&rights), |files| {
