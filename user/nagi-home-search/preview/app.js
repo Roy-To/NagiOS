@@ -31,12 +31,13 @@
     ["actions", "search.category.actions"],
     ["workspaces", "search.category.workspaces"],
   ];
+  const initialSearch = searchQueryFromHash();
   const state = {
     locale: "en-US",
     strings: {},
     home: null,
-    page: location.hash.startsWith("#/search") ? "search" : "home",
-    query: searchQueryFromHash(),
+    page: initialSearch === null ? "home" : "search",
+    query: initialSearch ?? "",
     requestId: Date.now() * 1000,
     activeRequestId: null,
     searchAbort: null,
@@ -97,7 +98,11 @@
   }
 
   function searchQueryFromHash() {
-    return new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "";
+    const hash = location.hash;
+    if (hash === "#/search") return "";
+    const prefix = "#/search?";
+    if (!hash.startsWith(prefix)) return null;
+    return new URLSearchParams(hash.slice(prefix.length)).get("q") || "";
   }
 
   function searchHash(query) {
@@ -675,8 +680,9 @@
   });
   window.addEventListener("pagehide", () => cancelQuestion());
   window.addEventListener("hashchange", () => {
-    const page = location.hash.startsWith("#/search") ? "search" : "home";
-    const query = page === "search" ? searchQueryFromHash() : state.query;
+    const search = searchQueryFromHash();
+    const page = search === null ? "home" : "search";
+    const query = search ?? state.query;
     if (page === state.page && query === state.query) return;
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
