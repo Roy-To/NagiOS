@@ -1,3 +1,19 @@
+## Kernel boundary excludes Nagi product policy — 2026-12-26
+
+Status: **PARTIAL for 0.2-M09; Host source inspection added.**
+`tests/test_kernel_policy_boundary.py` checks the fixed Linux 6.18.65 kernel
+input used by Nagi. It requires an empty downstream patch list, no patch files
+in the kernel pin, and no `patch -p`, `git apply`, or `quilt import` command in
+the build script. The Kconfig fragment must contain only ordinary Kconfig
+assignments, must not introduce `CONFIG_NAGI_*`, and every value must agree with
+the checked-in full upstream configuration and the manifest's required symbols.
+
+The negative controls inject a downstream patch declaration, a patch file, a
+patch command, a Nagi-specific Kconfig symbol, and a full-config mismatch; each
+must be reported. The checked-in boundary has no finding. This is a Host source
+inspection only: no kernel build or QEMU boot was run here, so an existing
+manifest build receipt is not treated as a new acceptance result.
+
 # PID 1's reap receipt says how an app ended — 2026-12-25
 
 Status: **PARTIAL for 0.2-M26; nothing reads the new value yet.** The receipt
