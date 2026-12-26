@@ -130,6 +130,11 @@ pub fn run_product_surface_session_with_store(
     // A normal teardown may still have a live storage owner. The store's
     // existing Session and write-outcome checks apply during the final attempt.
     view.save_pending_draft(Instant::now());
+    let save_result = if view.autosave.failure().is_some() {
+        Err(io::Error::other("Notes closed with an unconfirmed save"))
+    } else {
+        Ok(())
+    };
     // Dropping the queue releases a reader that waits for room in it, and the
     // cancellation one that waits for the stream.
     drop(events);
@@ -137,7 +142,10 @@ pub fn run_product_surface_session_with_store(
     let reader_result = reader
         .join()
         .map_err(|_| io::Error::other("Notes surface input reader panicked"));
-    result.and(cancel_result).and(reader_result)
+    save_result
+        .and(result)
+        .and(cancel_result)
+        .and(reader_result)
 }
 
 /// Applies the keys in the order they came. Text that is already waiting is
