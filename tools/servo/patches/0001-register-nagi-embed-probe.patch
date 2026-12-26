@@ -1,0 +1,29 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -4,6 +4,7 @@
+     "components/media/examples",
+     "components/xpath",
+     "ffi/capi",
++    "nagi-servo-embed-probe",
+     "ports/servoshell",
+     "tests/capi",
+     "tests/unit/*",
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5577,6 +5577,16 @@
+  "rustc-hash 1.1.0",
+  "serde",
+  "thiserror 2.0.20",
++]
++
++[[package]]
++name = "nagi-servo-embed-probe"
++version = "0.1.0"
++dependencies = [
++ "dpi",
++ "rustls",
++ "servo",
++ "url",
+ ]
+
+ [[package]]
