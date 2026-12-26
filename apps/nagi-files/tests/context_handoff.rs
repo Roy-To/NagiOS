@@ -155,8 +155,12 @@ fn files_selection_stays_bound_to_the_owner_mapped_identity_after_rename() {
         .insert_file(&Location::parse("second.txt").unwrap(), b"another file")
         .unwrap();
     let grants = CapabilitySet::from_grants(
-        [CapabilityRight::Enumerate, CapabilityRight::Rename]
-            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        [
+            CapabilityRight::Enumerate,
+            CapabilityRight::Rename,
+            CapabilityRight::Write,
+        ]
+        .map(|right| CapabilityGrant::allow(Location::root(), right)),
     );
     let mut service = FilesService::new(provider, grants);
     let mut files = FilesApp::new(Location::root());
@@ -204,5 +208,42 @@ fn files_selection_stays_bound_to_the_owner_mapped_identity_after_rename() {
             .context
             .selection,
         Some(object)
+    );
+    let (updated, _) = service
+        .write_file(&renamed, b"updated", nagi_files::Actor::User)
+        .unwrap();
+    files.refresh(&mut service).unwrap();
+    assert_eq!(files.state.focused, Some(original.id));
+    assert_eq!(updated.id, original.id);
+
+    let current = ObjectRevision {
+        revision: NonZeroU64::new(2).unwrap(),
+        ..object
+    };
+    files
+        .publish_context(&mut FixturePublisher {
+            session: &mut context,
+            execution,
+            mapped: (updated.id, current),
+        })
+        .unwrap();
+    assert_eq!(
+        context
+            .acquire(ContextFields::Objects, allows_object)
+            .unwrap()
+            .context,
+        PublishedContext::default()
+    );
+    let allows_current = |owner, target| {
+        owner == scope
+            && (target == ContextTarget::Application || target == ContextTarget::Selection(current))
+    };
+    assert_eq!(
+        context
+            .acquire(ContextFields::Objects, allows_current)
+            .unwrap()
+            .context
+            .selection,
+        Some(current)
     );
 }
