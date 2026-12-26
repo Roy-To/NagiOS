@@ -77,6 +77,9 @@ if [[ "$mode" == embed-probe ]]; then
     cp -- "$probe/src/lib.rs" nagi-servo-embed-probe/src/
     git apply --check "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
     git apply "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
+    patch="$tools_dir/patches/0002-use-embedder-connected-tcp.patch"
+    git apply --check "$patch"
+    git apply "$patch"
     cargo_command=(test --package nagi-servo-embed-probe --lib)
 fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)

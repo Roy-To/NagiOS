@@ -15,7 +15,7 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
 const FIXTURE: &str = r#"data:text/html,<body%20style='margin:0;background:rgb(0,128,0)'><div%20style='width:32px;height:32px;background:rgb(255,0,0)'%20onclick="this.style.background='rgb(0,0,255)'"></div>"#;
 
-fn load_fixture() -> Result<(Servo, WebView), String> {
+fn load_fixture(url: Url) -> Result<(Servo, WebView), String> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "could not install the TLS provider".to_owned())?;
@@ -27,9 +27,7 @@ fn load_fixture() -> Result<(Servo, WebView), String> {
         .make_current()
         .map_err(|error| format!("could not make the CPU surface current: {error:?}"))?;
     let servo = ServoBuilder::default().build();
-    let webview = WebViewBuilder::new(&servo, surface)
-        .url(Url::parse(FIXTURE).expect("valid local fixture"))
-        .build();
+    let webview = WebViewBuilder::new(&servo, surface).url(url).build();
     Ok((servo, webview))
 }
 
@@ -54,10 +52,66 @@ fn capture_frame(servo: &Servo, webview: &WebView) -> Result<RgbaImage, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    const BROKER_HOST: &str = "nagi-servo-probe.invalid";
+    const BROKER_PORT: u16 = 18080;
+
+    fn provide_fixture_connection() -> thread::JoinHandle<io::Result<()>> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback HTTP fixture");
+        let client = TcpStream::connect(listener.local_addr().unwrap()).expect("supplied TCP");
+        let (mut server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        let connection = Mutex::new(Some(client));
+        let provider = Arc::new(move |host: &str, port: u16| {
+            if host != BROKER_HOST || port != BROKER_PORT {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            connection.lock().unwrap().take().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "test connection already consumed",
+                )
+            })
+        });
+        assert!(servo::set_embedder_tcp_provider(provider).is_ok());
+
+        thread::spawn(move || {
+            let mut request = BufReader::new(&server);
+            let mut line = String::new();
+            request.read_line(&mut line)?;
+            assert_eq!(line, "GET /fixture HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if request.read_line(&mut line)? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let page = FIXTURE
+                .strip_prefix("data:text/html,")
+                .unwrap()
+                .replace("%20", " ");
+            write!(
+                server,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            )
+        })
+    }
 
     #[test]
     fn renders_one_html_frame_into_memory_and_delivers_a_click() {
-        let (servo, webview) = load_fixture().expect("Servo fixture");
+        let server = provide_fixture_connection();
+        let url = Url::parse(&format!("http://{BROKER_HOST}:{BROKER_PORT}/fixture")).unwrap();
+        let (servo, webview) = load_fixture(url).expect("Servo fixture");
         let frame = capture_frame(&servo, &webview).expect("Servo screenshot");
         assert_eq!(frame.dimensions(), (WIDTH, HEIGHT));
         assert_eq!(frame.get_pixel(16, 16).0, [255, 0, 0, 255]);
@@ -81,5 +135,9 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "Servo did not apply the click");
         }
+        server
+            .join()
+            .expect("fixture HTTP thread")
+            .expect("served over supplied TCP");
     }
 }
