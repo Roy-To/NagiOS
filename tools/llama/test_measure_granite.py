@@ -1,5 +1,6 @@
 """Tests for parsing the pinned llama.cpp loader output."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -13,6 +14,37 @@ SPEC = importlib.util.spec_from_file_location(
 )
 module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(module)
+
+
+def fixture_lock(contents):
+    return {
+        "file_name": "model.gguf",
+        "repository": "fixture/model",
+        "revision": "fixture-revision",
+        "size_bytes": len(contents),
+        "sha256": hashlib.sha256(contents).hexdigest(),
+    }
+
+
+class ModelDownloadTest(unittest.TestCase):
+    def test_a_failed_download_leaves_no_partial_and_can_be_retried(self):
+        content = b"synthetic model"
+        locked = fixture_lock(content)
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder)
+            other = cache / "keep"
+            other.write_bytes(b"existing")
+            for received in (content[:-1], content + b"extra", b"x" * len(content)):
+                with self.subTest(received=received), patch.object(
+                    module, "urlopen", return_value=io.BytesIO(received)
+                ):
+                    with self.assertRaises(ValueError):
+                        module.fetch_model(cache, locked)
+                    self.assertEqual(list(cache.iterdir()), [other])
+            with patch.object(module, "urlopen", return_value=io.BytesIO(content)):
+                self.assertEqual(module.fetch_model(cache, locked).read_bytes(), content)
+            self.assertEqual(other.read_bytes(), b"existing")
+            self.assertEqual({file.name for file in cache.iterdir()}, {"keep", "model.gguf"})
 
 
 class CompletionMeasurementTest(unittest.TestCase):

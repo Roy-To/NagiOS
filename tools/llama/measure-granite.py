@@ -11,6 +11,7 @@ import re
 import socket
 from statistics import median
 import subprocess
+import tempfile
 import time
 import tomllib
 from urllib.error import URLError
@@ -48,16 +49,17 @@ def fetch_model(cache, model):
         return target
 
     url = f'{model["repository"]}/resolve/{model["revision"]}/{model["file_name"]}'
-    partial = target.with_suffix(".gguf.part")
-    with urlopen(url, timeout=90) as source, partial.open("wb") as destination:
-        remaining = model["size_bytes"]
-        while chunk := source.read(1024 * 1024):
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise ValueError("Granite download exceeds the model lock size")
-            destination.write(chunk)
-    verify_model(partial, model)
-    partial.replace(target)
+    with tempfile.TemporaryDirectory(dir=cache, prefix=".granite-download-") as staging:
+        partial = Path(staging) / target.name
+        with urlopen(url, timeout=90) as source, partial.open("xb") as destination:
+            remaining = model["size_bytes"]
+            while chunk := source.read(1024 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Granite download exceeds the model lock size")
+                destination.write(chunk)
+        verify_model(partial, model)
+        partial.replace(target)
     return target
 
 
