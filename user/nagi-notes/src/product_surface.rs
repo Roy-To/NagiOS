@@ -129,9 +129,11 @@ pub fn run_product_surface_session_with_store(
     });
     // A normal teardown may still have a live storage owner. The store's
     // existing Session and write-outcome checks apply during the final attempt.
-    let save_result = match view.save_pending_draft(Instant::now()) {
-        PendingSave::Unconfirmed => Err(io::Error::other("Notes closed with an unconfirmed save")),
-        PendingSave::Unchanged | PendingSave::Confirmed => Ok(()),
+    view.save_pending_draft(Instant::now());
+    let save_result = if view.autosave.failure().is_some() {
+        Err(io::Error::other("Notes closed with an unconfirmed save"))
+    } else {
+        Ok(())
     };
     // Dropping the queue releases a reader that waits for room in it, and the
     // cancellation one that waits for the stream.
