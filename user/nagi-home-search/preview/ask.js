@@ -47,7 +47,8 @@ function bindQuestionKeys(form, field, send, cancel) {
     if (event.key === "Escape" && cancel()) event.preventDefault();
     if (event.key !== "Enter") return;
     if (event.target === send && event.repeat) event.preventDefault();
-    if (event.target === field && !event.shiftKey) {
+    const modified = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey;
+    if (event.target === field && !modified) {
       event.preventDefault();
       if (!event.repeat) form.requestSubmit();
     }
