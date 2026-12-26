@@ -232,32 +232,43 @@ mod linux {
 
         pub(in super::super) fn read_report(&mut self) -> io::Result<Option<Report>> {
             for _ in 0..MAX_RECORDS {
-                // Linux x86_64 input_event: timeval then type, code and value.
-                let mut bytes = [0; 24];
-                match self.device.read(&mut bytes) {
-                    Ok(24) => {}
-                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                    Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        return Ok(None)
-                    }
-                    Err(error) => return Err(error),
-                }
-                let record = Record {
-                    kind: u16::from_ne_bytes([bytes[16], bytes[17]]),
-                    code: u16::from_ne_bytes([bytes[18], bytes[19]]),
-                    value: i32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
+                let Some(record) = self.read_record()? else {
+                    break;
                 };
                 if let Some(report) = self.state.push(record) {
                     return Ok(Some(report));
                 }
             }
             Ok(None)
+        }
+
+        /// No event read at the previous surface can activate the next one.
+        /// If the device cannot be drained within the bound, drop it.
+        pub(in super::super) fn reset_route(&mut self) -> io::Result<()> {
+            self.state.reset();
+            self.state.recovering = false;
+            for _ in 0..4 * MAX_RECORDS {
+                if self.read_record()?.is_none() {
+                    return Ok(());
+                }
+            }
+            Err(io::Error::other("pointer still has input at route switch"))
+        }
+
+        fn read_record(&mut self) -> io::Result<Option<Record>> {
+            // Linux x86_64 input_event: timeval then type, code and value.
+            let mut bytes = [0; 24];
+            match self.device.read(&mut bytes) {
+                Ok(24) => Ok(Some(Record {
+                    kind: u16::from_ne_bytes([bytes[16], bytes[17]]),
+                    code: u16::from_ne_bytes([bytes[18], bytes[19]]),
+                    value: i32::from_ne_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+                })),
+                Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(error),
+            }
         }
     }
 

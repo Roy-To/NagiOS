@@ -132,6 +132,10 @@ pub(super) fn run(
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
+    let mut pointer = pointer::PointerDevice::open(
+        libnagi::SURFACE_WIDTH as u16,
+        libnagi::SURFACE_HEIGHT as u16,
+    );
     let mut children = AppLifecycle::new(LinuxProcessOs);
     let mut placement_id = 1u64;
     console.begin_desktop_display_observation();
@@ -144,23 +148,53 @@ pub(super) fn run(
         desktop
             .with_live_session_effect(|_| ())
             .map_err(|_| release_login_revoked("before_input", "session"))?;
-        let input = console
-            .next_desktop_input(Duration::from_millis(50))
-            .map_err(|_| BackendError::Unavailable)?;
-        check_desktop_liveness(boot, &mut login_live, "after_input")?;
-        let event = match input {
-            DesktopInput::Idle | DesktopInput::Other => continue,
-            DesktopInput::SyncLost => {
-                // The shell uses only press edges and has no held-key state.
-                // Repaint its current focus; the console discards to SYN_REPORT.
-                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
-                continue;
+        let report = match pointer.as_mut().map(pointer::PointerDevice::read_report) {
+            Some(Ok(report)) => report,
+            Some(Err(_)) => {
+                pointer = None;
+                None
             }
-            DesktopInput::Key(event) => event,
+            None => None,
         };
-        let action = desktop
-            .with_live_session_effect(|_| model.on_key(event))
-            .map_err(|_| release_login_revoked("desktop_input", "session"))?;
+        let received_pointer = report.is_some();
+        let pointer_action = if let Some(report) = report {
+            check_desktop_liveness(boot, &mut login_live, "after_pointer")?;
+            desktop
+                .with_live_session_effect(|_| shell_pointer_action(&mut model, report))
+                .map_err(|_| release_login_revoked("desktop_pointer", "session"))?
+        } else {
+            ShellAction::Ignored
+        };
+        let action = if matches!(pointer_action, ShellAction::Launch(_)) {
+            pointer_action
+        } else {
+            let wait = if received_pointer {
+                0
+            } else if pointer.is_some() {
+                10
+            } else {
+                50
+            };
+            let input = console
+                .next_desktop_input(Duration::from_millis(wait))
+                .map_err(|_| BackendError::Unavailable)?;
+            check_desktop_liveness(boot, &mut login_live, "after_input")?;
+            match input {
+                DesktopInput::Idle | DesktopInput::Other => pointer_action,
+                // The shell uses only press edges, so only its focus needs repainting.
+                DesktopInput::SyncLost => ShellAction::Redraw,
+                DesktopInput::Key(event) => {
+                    let key_action = desktop
+                        .with_live_session_effect(|_| model.on_key(event))
+                        .map_err(|_| release_login_revoked("desktop_input", "session"))?;
+                    if key_action == ShellAction::Ignored {
+                        pointer_action
+                    } else {
+                        key_action
+                    }
+                }
+            }
+        };
         match action {
             ShellAction::Ignored => {}
             ShellAction::Redraw => {
@@ -169,6 +203,7 @@ pub(super) fn run(
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
                 let mut open = |app| {
+                    reset_pointer_route(&mut pointer);
                     placement_id = placement_id
                         .checked_add(1)
                         .ok_or(BackendError::Unavailable)?;
@@ -201,6 +236,7 @@ pub(super) fn run(
                         }
                         _ => fence_app_cleanup(console, false, (&mut children, ())),
                     };
+                    reset_pointer_route(&mut pointer);
                     check_desktop_liveness(boot, &mut login_live, "after_app")?;
                     Ok(chosen)
                 };
@@ -212,6 +248,44 @@ pub(super) fn run(
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
+    }
+}
+
+fn reset_pointer_route(pointer: &mut Option<pointer::PointerDevice>) {
+    if pointer
+        .as_mut()
+        .is_some_and(|device| device.reset_route().is_err())
+    {
+        *pointer = None;
+    }
+}
+
+fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> ShellAction {
+    if report.reset {
+        return ShellAction::Ignored;
+    }
+    let mut redraw = false;
+    for event in report.events {
+        let action = match event {
+            SurfaceInputKind::PointerMotion { x, y } => model.pointer_motion(x, y),
+            SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            } => model.pointer_button(button, pressed, x, y),
+            _ => ShellAction::Ignored,
+        };
+        match action {
+            ShellAction::Launch(_) => return action,
+            ShellAction::Redraw => redraw = true,
+            _ => {}
+        }
+    }
+    if redraw {
+        ShellAction::Redraw
+    } else {
+        ShellAction::Ignored
     }
 }
 
