@@ -118,9 +118,25 @@ class ReadbackStagingTests(unittest.TestCase):
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 fixture.readback_payload(command, b"model", "model.gguf")
-        timed_waits = [call for call in waits.call_args_list if call.kwargs.get("timeout") is not None]
+        timed_waits = [
+            call for call in waits.call_args_list if call.kwargs.get("timeout") is not None
+        ]
         self.assertEqual(len(timed_waits), 1)
         self.assertEqual(timed_waits[0].args[0].poll(), -signal.SIGKILL)
+
+    def test_payload_readback_requires_exact_bytes_and_a_successful_exit(self):
+        def command(tail, status):
+            return [
+                sys.executable, "-c",
+                f"import os; os.write(1, b'mo'); os.write(1, {tail!r}); raise SystemExit({status})",
+            ]
+
+        fixture.readback_payload(command(b"del", 0), b"model", "model.gguf")
+        with self.assertRaisesRegex(ValueError, "synthetic payload mismatch: model.gguf"):
+            fixture.readback_payload(command(b"delx", 0), b"model", "model.gguf")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            fixture.readback_payload(command(b"del", 4), b"model", "model.gguf")
+        self.assertEqual(error.exception.returncode, 4)
 
     def test_image_staging_is_chunked_and_requires_exactly_the_expected_bytes(self):
         class RecordingSource(io.BytesIO):
