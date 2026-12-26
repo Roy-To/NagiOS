@@ -1035,7 +1035,7 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
     }
 
     let sandbox = TempDirectory::new();
-    let note_id = {
+    let saved = {
         let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
         let app = make_app(
             store,
@@ -1053,8 +1053,9 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
         let saved = session.flush().unwrap();
         assert_eq!(saved.revision, 1);
         app.close_note(saved.id).unwrap();
-        saved.id
+        saved
     };
+    let note_id = saved.id;
 
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST])
@@ -1074,6 +1075,19 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
     );
 
     let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let mut stale_edit = saved.clone();
+    stale_edit.title = "stale parent edit".to_owned();
+    assert_eq!(
+        store.commit(&stale_edit, saved.revision),
+        Err(StoreError::RevisionConflict {
+            expected: 1,
+            actual: 2,
+        })
+    );
+    assert_eq!(
+        store.load_revision(note_id, saved.revision).unwrap(),
+        Some(saved)
+    );
     let app = make_app(
         store,
         Arc::new(RecordingActivity::default()),
