@@ -57,4 +57,4 @@ jobs:
       - name: Measure the four-app baseline under load
         run: |
           python3 -B tools/linux-boot/run_main_image_baseline.py "$RUNNER_TEMP/bundle" \
-            "$RUNNER_TEMP/m28-workload" "$RUNNER_TEMP/m28-result"
+            "$RUNNER_TEMP/m28-workload" "$RUNNER_TEMP/m28-result" --expected-source "$GITHUB_SHA"

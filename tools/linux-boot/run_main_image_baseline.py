@@ -15,6 +15,7 @@ from run_main_image_flow import (
     DESKTOP_READY, Flow, FlowError, Guest, saved_text, scrub_secret,
 )
 
+BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
 START = "nagi-m28: workload=started memory_mib=512 cpu_workers=1 io=initramfs"
 STOP = "nagi-m28: workload=stopped signal=15"
 APPS = ("notes", "calendar", "files", "settings")
@@ -90,28 +91,46 @@ class Baseline(Flow):
         return super().shot(guest, name, step)
 
 
-def run(bundle, worker, output, locale):
+def sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_bundle(bundle, expected_source):
+    if not re.fullmatch(r"[0-9a-f]{40}", expected_source):
+        raise ValueError("expected a fixed Git source")
+    build = json.loads((bundle / "build.json").read_text())
+    if build.get("source") != expected_source:
+        raise ValueError("bundle source differs from the expected source")
+    artifacts = {name: sha256_file(bundle / name) for name in BUNDLE_FILES}
+    init, _ = _parse_newc_records((bundle / "initramfs.cpio").read_bytes())
+    artifacts["init"] = hashlib.sha256(init).hexdigest()
+    if any(build.get(name) != digest for name, digest in artifacts.items()):
+        raise ValueError("bundle content differs from the build receipt")
+    return artifacts
+
+
+def run(bundle, worker, output, locale, expected_source):
     output.mkdir(mode=0o700)
     result = {"scope": "development_guest", "passed": False, "locale": locale,
               "machine": {"vcpus": 4, "memory_mib": 8192},
               "fault_target": "synthetic initramfs workload",
               "audio": "unmeasured: baseline QEMU argv has no audio device"}
-    with_workload(bundle, worker, output / "bundle")
-    result["source"] = json.loads((bundle / "build.json").read_text())["source"]
-    result["artifacts"] = {}
-    for name, path in {
-        **{name: output / "bundle" / name for name in
-           ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")},
-        "workload": worker,
-    }.items():
-        with path.open("rb") as stream:
-            result["artifacts"][name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    flow = Baseline(output / "bundle", output, locale)
-    run_dir = output / "run"
-    run_dir.mkdir(mode=0o700)
-    data = run_dir / "data.raw"
-    shutil.copyfile(bundle / "data-template.raw", data)
+    data = output / "run/data.raw"
+    flow = None
     try:
+        result["original_artifacts"] = verify_bundle(bundle, expected_source)
+        result["source"] = expected_source
+        with_workload(bundle, worker, output / "bundle")
+        result["artifacts"] = {name: sha256_file(output / "bundle" / name)
+                               for name in BUNDLE_FILES}
+        result["artifacts"]["workload"] = sha256_file(worker)
+        flow = Baseline(output / "bundle", output, locale)
+        run_dir = data.parent
+        run_dir.mkdir(mode=0o700)
+        shutil.copyfile(bundle / "data-template.raw", data)
+        if sha256_file(data) != result["original_artifacts"]["data-template.raw"]:
+            raise ValueError("initial Data copy differs from the verified template")
         guest = TimedGuest(flow.bundle, run_dir, 1)
         try:
             flow.first_boot(guest)
@@ -138,7 +157,7 @@ def run(bundle, worker, output, locale):
         result["error_type"] = type(error).__name__
     finally:
         data.unlink(missing_ok=True)
-        if scrub_secret(output, flow.password):
+        if flow is not None and scrub_secret(output, flow.password):
             result["passed"] = False
             result["error_type"] = "secret_scrubbed"
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -151,8 +170,10 @@ def main():
     parser.add_argument("worker", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--locale", choices=("en", "ja"), default="en")
+    parser.add_argument("--expected-source", required=True)
     args = parser.parse_args()
-    report = run(args.bundle.resolve(), args.worker.resolve(), args.output.resolve(), args.locale)
+    report = run(args.bundle.resolve(), args.worker.resolve(), args.output.resolve(), args.locale,
+                 args.expected_source)
     print(json.dumps(report))
     raise SystemExit(0 if report["passed"] else 1)
 
