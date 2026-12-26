@@ -412,8 +412,8 @@ pub(super) mod files {
 #[cfg(test)]
 mod tests {
     use super::{
-        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey, AppKeyInput,
-        KeyBatchEnd, KeyRecord, LatestFrame, KEY_BATCH_RECORDS,
+        flush_input, start_with_input, wait_for_return, with_nonblocking_socket, AppKey,
+        AppKeyInput, KeyBatchEnd, KeyRecord, LatestFrame, KEY_BATCH_RECORDS,
     };
     use std::collections::VecDeque;
     use std::io;
