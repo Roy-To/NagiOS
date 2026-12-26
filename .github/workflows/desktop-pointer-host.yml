@@ -27,3 +27,10 @@ jobs:
           persist-credentials: false
       - name: Run the surface contract
         run: cargo test --locked -p nagi-desktop-surface-contract
+      - name: Run the Linux pointer reader tests
+        env:
+          RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime --cfg linux_task24_notes_consumer
+        run: >
+          cargo test --release --locked --manifest-path user/nagi-init/Cargo.toml
+          --features desktop-login,linux-service-action-bridge,system-service-readiness,production-session
+          --bin nagi-init -- linux_release_desktop::pointer::
