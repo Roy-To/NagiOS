@@ -144,6 +144,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cursor_ahead_of_the_current_revision_replaces_the_view() {
+        let mut watch = SettingsWatch::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::MIN,
+            Settings {
+                language: Language::EnUs,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            },
+        );
+        let initial = watch.snapshot();
+        let update = watch.apply(Update::Notifications(false)).unwrap().unwrap();
+        let current = watch.snapshot();
+        let ahead = Cursor {
+            revision: current.cursor.revision + 1,
+            ..current.cursor
+        };
+
+        assert_eq!(watch.changes_since(ahead), Changes::Resnapshot(current));
+        assert_eq!(
+            watch.changes_since(initial.cursor),
+            Changes::Events(vec![update])
+        );
+        assert_eq!(watch.snapshot(), current);
+    }
+
+    #[test]
     fn exhausted_revision_preserves_the_snapshot_and_last_replay_event() {
         let mut watch = SettingsWatch::new(
             NonZeroU64::MIN,
