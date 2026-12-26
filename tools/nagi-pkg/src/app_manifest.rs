@@ -530,12 +530,12 @@ mod tests {
         use nagi_init_package_provider::{
             linux_package_persistence::LinuxInstalledPackagePersistence,
             package_trust::{
-                PackageServiceSessionOwner, PackageServiceSessionOwnerError,
-                SdkManifestInstallError,
+                InstallationState, PackageSecurityProvider, PackageServiceSessionOwner,
+                PackageServiceSessionOwnerError, SdkManifestInstallError,
             },
         };
         use nagi_package::{
-            build_xapp, InstallPolicy, PackageError, PackageService, PackageView, SIGNATURE_BYTES,
+            build_xapp, InstallPolicy, PackageError, PackageService, SIGNATURE_BYTES,
         };
         use std::os::unix::fs::MetadataExt;
 
@@ -736,7 +736,18 @@ mod tests {
             .capture_for_system_service(&installed_bytes, id)
             .unwrap();
         assert_eq!(installed.manifest_id(), id);
-        let manifest = PackageView::parse(&installed_bytes).unwrap().manifest();
+        let lease = reopened
+            .lease_for_system_service_dispatch(&installed)
+            .unwrap();
+        let provider = PackageSecurityProvider::new(Some(&public), lease.inventory());
+        let inspection = provider.inspect(&installed_bytes).unwrap();
+        assert_eq!(
+            inspection.installation,
+            InstallationState::Installed {
+                generation: installed.generation(),
+            }
+        );
+        let manifest = inspection.verified_package.manifest();
         assert_eq!(manifest.name(), b"Signed Notes");
         assert_eq!(manifest.version(), b"0.1.0");
         assert_eq!(manifest.entry(), b"notes.napp");
