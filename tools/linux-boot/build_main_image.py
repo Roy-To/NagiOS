@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Build a Minagi x86-64 boot bundle from this checkout with a throwaway key.
+
+This is for the scheduled main-branch QEMU check, not for releases. It uses the
+release PID 1 features and the published v0.1.1 kernel. A fresh Ed25519 key
+signs every product-signed input. The key lives in a private temporary
+directory, is never printed and is deleted before this script exits. Its
+public half replaces release/linux-0.1/public/ed25519.raw only for the build;
+the original file is restored afterwards.
+
+Output directory: kernel.bzImage, initramfs.cpio, system.raw,
+data-template.raw, build.json (hashes only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from boot_acceptance import _parse_newc_records  # noqa: E402
+from build_dev_service_cpio import _entry  # noqa: E402
+from task24_release_gate import (  # noqa: E402
+    EXPECTED_MARKERS, check_rustflags, validate_login_markers, validate_marker_counts,
+)
+
+TOOLCHAIN = "nightly-2025-08-01"
+TARGET = "x86_64-unknown-linux-musl"
+PID1_FEATURES = (
+    "linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,"
+    "production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface"
+)
+PID1_CFGS = (
+    "linux_boot_identity_runtime", "linux_boot_owner_registration",
+    "linux_task24_owner_co_location", "linux_task24_initial_login_runtime",
+    "linux_task24_notes_consumer", "linux_dev_ws10", "linux_dev_notes_performance",
+    "linux_dev_system_mount",
+)
+# (system file, manifest, Cargo manifest, binary, features)
+APPS = (
+    ("login.xapp", "user/nagi-init/manifests/org.nagi.login.manifest",
+     "tools/linux-boot/task24-login/Cargo.toml", "task24-login", None),
+    ("notes.xapp", "user/nagi-init/manifests/org.nagi.notes.manifest",
+     "user/nagi-notes/Cargo.toml", "nagi-notes-linux-product", "linux-product"),
+    ("files.xapp", None, "apps/nagi-files/Cargo.toml", "nagi-files-linux-product", "linux-product"),
+    ("settings.xapp", "apps/nagi-settings/manifests/org.nagi.settings.manifest",
+     "apps/nagi-settings/Cargo.toml", "nagi-settings", "linux-settings-product"),
+    ("calendar.xapp", "user/nagi-init/manifests/org.nagi.calendar.manifest",
+     "user/nagi-calendar/Cargo.toml", "nagi-calendar-product", None),
+)
+CATALOG_DOMAIN = b"Nagi Linux boot system service catalog v1\0"
+SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
+SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
+KEY_FILE = Path("release/linux-0.1/public/ed25519.raw")
+DATA_TEMPLATE_BYTES = 128 * 1024 * 1024
+
+
+def run(argv, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run([str(part) for part in argv], check=True, **kwargs)
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class Signer:
+    """Throwaway Ed25519 key. Only signatures and the public key leave it."""
+
+    def __init__(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="minagi-test-key-"))
+        self.key = self.directory / "key.pem"
+        try:
+            run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", self.key],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            der = run(["openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER"],
+                      capture_output=True).stdout
+        except BaseException:
+            self.close()
+            raise
+        self.public = der[-32:]
+
+    def sign(self, message: bytes) -> bytes:
+        payload = self.directory / "message"
+        payload.write_bytes(message)
+        signature = run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key,
+                         "-in", payload], capture_output=True).stdout
+        payload.unlink()
+        if len(signature) != 64:
+            raise RuntimeError("OpenSSL returned an invalid Ed25519 signature")
+        return signature
+
+    def close(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+def cargo_build(repo: Path, manifest: str, binary: str, features, env: dict, extra=()) -> Path:
+    command = ["cargo", f"+{TOOLCHAIN}", "build" if not extra else "rustc",
+               "--manifest-path", repo / manifest, "--locked", "--release", "--target", TARGET,
+               "--bin", binary, "--message-format=json-render-diagnostics"]
+    if features:
+        command += ["--no-default-features", "--features", features] if extra else ["--features", features]
+    if extra:
+        command += ["--", *extra]
+    result = run(command, cwd=repo, env=env, stdout=subprocess.PIPE, text=True)
+    paths = [record["executable"] for record in map(json.loads, result.stdout.splitlines())
+             if record.get("reason") == "compiler-artifact" and record.get("executable")
+             and record["target"]["name"] == binary]
+    if len(paths) != 1:
+        raise RuntimeError(f"expected one {binary} executable, got {len(paths)}")
+    return Path(paths[0])
+
+
+def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Path]:
+    sysroot = run(["rustc", f"+{TOOLCHAIN}", "--print", "sysroot"], capture_output=True,
+                  text=True).stdout.strip()
+    libdir = run(["rustc", f"+{TOOLCHAIN}", "--print", "target-libdir", "--target", TARGET],
+                 capture_output=True, text=True).stdout.strip()
+    base = {key: value for key, value in os.environ.items() if "RUSTFLAGS" not in key}
+    base["CARGO_TARGET_DIR"] = str(work / "target")
+    base["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = (
+        f"{sysroot}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld")
+    # Static non-PIE ELFs (ET_EXEC), as PID 1 requires. The no_std Identity and
+    # Login use their build.sh flags; std apps keep musl's own crt1.o startup
+    # (see issue #1095).
+    apps = dict(base, CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static",
+                CARGO_PROFILE_RELEASE_OPT_LEVEL="z", CARGO_PROFILE_RELEASE_PANIC="abort",
+                CARGO_PROFILE_RELEASE_LTO="true", CARGO_PROFILE_RELEASE_STRIP="true",
+                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
+    services = dict(apps, NAGI_LOGIN_PACKAGE_MANIFEST=str(repo / APPS[0][1]),
+                    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=(
+                        f"-C relocation-model=static -C link-self-contained=no "
+                        f"-L native={libdir}/self-contained -l static=c"))
+    # The product Identity (org.nagi.identity). tools/linux-boot/task24-identity-ready
+    # is the development fixture and identifies as org.nagi.dev.task24-identity.
+    built = {"task24-identity-ready.elf": cargo_build(
+        repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
+    for index, (name, _, manifest, binary, features) in enumerate(APPS):
+        built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
+    # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
+    # requires a clean tree and therefore cannot run with the swapped key.
+    pid1 = dict(base, NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY=str(public_key))
+    pid1.pop("NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256", None)
+    check_rustflags(repo, pid1)  # also refuses rustflags in Cargo config files
+    cfgs = [arg for cfg in PID1_CFGS for arg in ("--cfg", cfg)]
+    built["init"] = cargo_build(repo, "user/nagi-init/Cargo.toml", "nagi-init", PID1_FEATURES, pid1, cfgs)
+    for name, path in built.items():
+        if int.from_bytes(path.read_bytes()[24:32], "little") == 0:
+            raise RuntimeError(f"{name} has no entry point (see issue #1095)")
+    elf = built["init"].read_bytes()
+    validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
+    validate_login_markers(elf, "release")
+    return built
+
+
+def package(tool: Path, signer: Signer, public: Path, work: Path, mode: str, *inputs) -> Path:
+    region = work / f"{Path(inputs[-1]).name}.region"
+    run([tool, mode, *inputs[:-1], region])
+    signature = work / f"{region.name}.sig"
+    signature.write_bytes(signer.sign(region.read_bytes()))
+    run([tool, "attach", region, signature, public, inputs[-1]])
+    return Path(inputs[-1])
+
+
+def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
+    output = bytearray()
+    for inode, (name, mode, payload) in enumerate(files, start=1):
+        nlink = 2 if mode & 0o170000 == 0o040000 else 1
+        _entry(output, name, inode=inode, mode=mode, nlink=nlink, payload=payload,
+               rdevmajor=devices.get(name, (0, 0))[0], rdevminor=devices.get(name, (0, 0))[1])
+    _entry(output, "TRAILER!!!", inode=0, mode=0, nlink=1)
+    return bytes(output)
+
+
+def build(repo: Path, assets: Path, work: Path, output: Path) -> None:
+    key_path = repo / KEY_FILE
+    original_key = key_path.read_bytes()
+    signer = Signer()  # cleans up after itself if key generation fails
+    try:
+        key_path.write_bytes(signer.public)
+        public = work / "test-public.raw"
+        public.write_bytes(signer.public)
+        built = build_executables(repo, work, public)
+        tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
+        run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
+             repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
+        tool = work / "target/release/nagi-main-boot-image"
+
+        staging = work / "system"
+        staging.mkdir(mode=0o755)
+        for name, manifest, *_ in APPS:
+            if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
+                manifest = work / "org.nagi.files.manifest"
+                manifest.write_bytes((repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest")
+                                     .read_bytes() + b"entry=files.elf\n")
+            package(tool, signer, public, work, "app-region", repo / manifest if isinstance(manifest, str)
+                    else manifest, built[name], staging / name)
+        identity = staging / "task24-identity-ready.elf"
+        shutil.copyfile(built["task24-identity-ready.elf"], identity)
+        identity.chmod(0o755)
+        identity_xapp = package(tool, signer, public, work, "identity-region", identity,
+                                work / "identity.xapp")
+        catalog = work / "catalog.bin"
+        run([tool, "catalog-preimage", identity, public, catalog])
+        catalog.write_bytes(catalog.read_bytes() + signer.sign(CATALOG_DOMAIN + catalog.read_bytes()))
+        run([tool, "store", catalog, identity_xapp, public, work / "package-store"])
+
+        output.mkdir(mode=0o700)
+        size = sum(path.stat().st_size for path in staging.iterdir())
+        blocks = max(4096, (size * 2) // 4096 + 1024)
+        run([sys.executable, "-B", repo / "tools/linux-boot/release_system_image.py", "create",
+             "--verified-staging", staging, "--output", work / "system-out", "--data-blocks", blocks])
+        shutil.copyfile(work / "system-out/system.raw", output / "system.raw")
+        metadata = (work / "system-out/system-boot-metadata.unsigned.json").read_bytes()
+        metadata += signer.sign(SYSTEM_DOMAIN + metadata)
+
+        data_uuid = str(uuid.uuid4())
+        data = output / "data-template.raw"
+        with data.open("xb") as stream:
+            stream.truncate(DATA_TEMPLATE_BYTES)
+        run(["mke2fs", "-q", "-t", "ext4", "-U", data_uuid, data])
+        for directory in ("accounts", "snapshots"):
+            run(["debugfs", "-w", "-R", f"mkdir {directory}", data], stderr=subprocess.DEVNULL)
+            run(["debugfs", "-w", "-R", f"set_inode_field {directory} mode 040700", data],
+                stderr=subprocess.DEVNULL)
+        selection = (b"nagi-data-selection 1\nmode=identity\nfilesystem-uuid=" + data_uuid.encode()
+                     + b"\naccounts=accounts\nsnapshots=snapshots\n")
+        selection += signer.sign(SELECTION_DOMAIN + selection)
+    finally:
+        key_path.write_bytes(original_key)
+        signer.close()
+
+    _, records = _parse_newc_records((assets / "initramfs.cpio").read_bytes(),
+                                     retain_payloads=None)
+    modules = [(name, fields[1], payload) for name, fields, payload in records
+               if name == "lib" or name.startswith("lib/")]
+    files = [("dev", 0o40755, b""), ("package-store", 0o40700, b""), ("proc", 0o40555, b""),
+             ("run", 0o40755, b""), ("run/nagi", 0o40700, b""), ("sys", 0o40555, b""),
+             ("system", 0o40755, b""), ("tmp", 0o41777, b""),
+             ("dev/console", 0o20600, b""), ("dev/null", 0o20666, b""), ("dev/ttyS0", 0o20600, b""),
+             ("catalog.bin", 0o100600, catalog.read_bytes()),
+             ("init", 0o100755, built["init"].read_bytes())]
+    files += [(f"package-store/{path.name}", 0o100600, path.read_bytes())
+              for path in sorted((work / "package-store").iterdir())]
+    files += [("nagi-data-selection.signed", 0o100644, selection),
+              ("nagi-system-boot-metadata.signed", 0o100644, metadata), *modules]
+    devices = {"dev/console": (5, 1), "dev/null": (1, 3), "dev/ttyS0": (4, 64)}
+    (output / "initramfs.cpio").write_bytes(newc(files, devices))
+    shutil.copyfile(assets / "kernel.bzImage", output / "kernel.bzImage")
+    record = {name: sha256((output / name).read_bytes())
+              for name in ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")}
+    record["init"] = sha256(built["init"].read_bytes())
+    record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                           text=True).stdout.strip()
+    record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
+    (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("repo", type=Path)
+    parser.add_argument("release_assets", type=Path, help="verified v0.1.1 kernel and initramfs")
+    parser.add_argument("work", type=Path, help="new scratch directory")
+    parser.add_argument("output", type=Path, help="new bundle directory")
+    args = parser.parse_args()
+    args.work.mkdir(mode=0o700)
+    build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve())
+
+
+if __name__ == "__main__":
+    main()

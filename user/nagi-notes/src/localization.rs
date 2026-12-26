@@ -124,7 +124,9 @@ impl Localizer {
             "product.input_full",
             "product.save_hint",
             "product.editing_save_hint",
+            "product.next_paragraph_hint",
             "product.cancel_hint",
+            "product.discard_confirm",
             "product.close_hint",
             "product.delete_hint",
             "product.delete_confirm",
@@ -189,6 +191,20 @@ mod tests {
         assert!(english.keys().eq(japanese.keys()));
         for key in english.keys().filter(|key| key.starts_with("product.")) {
             assert!(Localizer::required_keys().contains(key), "{key}");
+        }
+    }
+
+    /// The Desktop names the app on its tile, before Notes is opened.
+    #[test]
+    fn japanese_uses_the_name_that_the_desktop_shows() {
+        let desktop = parse_catalog(include_str!("../../nagi-localization/locales/ja-JP.lang"));
+        let name = desktop["desktop.notes.title"];
+        let japanese = parse_catalog(JA_JP);
+        for key in ["product.surface_title", "product.note_position"] {
+            assert!(japanese[key].ends_with(name), "{key}: {}", japanese[key]);
+        }
+        for (key, value) in japanese {
+            assert!(!value.contains("ノート"), "{key}: {value}");
         }
     }
 }

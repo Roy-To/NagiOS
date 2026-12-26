@@ -47,13 +47,16 @@ fn refused(keys: &[u16]) -> (Vec<&'static str>, Vec<usize>) {
     let owner = run_product(SIZE, MemoryOwner::new(stored(1, "").0), |next_frame| {
         next_frame(&[]);
         next_frame(&[N]);
-        // A space at the end of a title draws nothing, so send it with the
-        // next key.
-        for keys in keys.split_inclusive(|&key| key != SPACE) {
-            next_frame(keys);
+        // Every key is seen, also a space at the end of a title.
+        for &key in keys {
+            next_frame(&[key]);
         }
         result = Some(shown(&next_frame(&[ENTER])));
-        next_frame(&[ESCAPE]);
+        if keys.iter().all(|&key| key == TAB) {
+            next_frame(&[ESCAPE]);
+        } else {
+            discard(next_frame);
+        }
     });
     assert_eq!(owner.writes, 0, "{keys:?}");
     result.unwrap()
@@ -100,15 +103,45 @@ fn each_unusable_date_or_time_is_focused() {
 #[test]
 fn an_end_that_is_not_after_the_start_is_named_and_focused() {
     let message = vec!["calendar.end_not_after_start"];
-    // A new event runs from 0900 to 1000.
+    // A new event runs from 0900 to 1000. The end no longer follows the start
+    // once it is typed, even if it is the same.
     for start in [[ONE, ZERO, ZERO, ZERO], [ONE, ONE, ZERO, ZERO]] {
-        let keys = [vec![A], retype(2, &start)].concat();
+        let end = retype(4, &[ONE, ZERO, ZERO, ZERO]);
+        let back_to_start = [[TAB; 3].as_slice(), &[BACKSPACE; 4], &start].concat();
+        let keys = [vec![A], end, back_to_start].concat();
         assert_eq!(refused(&keys), (message.clone(), vec![4]), "{start:?}");
     }
     // The date is what is wrong when the event ends on an earlier day.
     let year_1111 = [ONE, ONE, ONE, ONE, ONE, ZERO, ONE, ZERO];
     let keys = [vec![A], retype(3, &year_1111)].concat();
     assert_eq!(refused(&keys), (message, vec![3]));
+}
+
+#[test]
+fn a_later_start_takes_the_end_along_on_screen_and_saves() {
+    let owner = run_product(SIZE, MemoryOwner::new(stored(1, "").0), |next_frame| {
+        next_frame(&[]);
+        next_frame(&[N]);
+        let mut frame = next_frame(&[A]);
+        for key in retype(2, &[ONE, ONE, ZERO, ZERO]) {
+            frame = next_frame(&[key]);
+        }
+        let shows = |time| find(&frame, time, ColorRole::TextPrimary).is_some();
+        assert!(shows("1100") && shows("1200") && !shows("1000"));
+        let saved = next_frame(&[ENTER]);
+        assert_hint_readable(&saved, Locale::EnUs, "calendar.detail_hint", "saved");
+        // The same for an event that is there already.
+        frame = next_frame(&[E]);
+        for key in retype(2, &[ONE, ZERO, ZERO, ZERO]) {
+            frame = next_frame(&[key]);
+        }
+        let shows = |time| find(&frame, time, ColorRole::TextPrimary).is_some();
+        assert!(shows("1000") && shows("1100") && !shows("1200"));
+        let saved = next_frame(&[ENTER]);
+        assert_hint_readable(&saved, Locale::EnUs, "calendar.detail_hint", "saved");
+        next_frame(&[ESCAPE]);
+    });
+    assert_eq!(owner.writes, 2);
 }
 
 #[test]
@@ -147,16 +180,13 @@ fn an_event_whose_times_are_not_editable_still_names_a_missing_title() {
         next_frame(&[]);
         next_frame(&[ENTER]);
         next_frame(&[E]);
-        // Deleting the space draws nothing, so do it with the "1" after it.
-        assert_eq!(events[0].draft.title, "Synthetic 1");
-        next_frame(&[BACKSPACE, BACKSPACE]);
-        for _ in 0.."Synthetic".len() {
+        for _ in 0..events[0].draft.title.len() {
             next_frame(&[BACKSPACE]);
         }
         let frame = next_frame(&[ENTER]);
         let message = text(Locale::EnUs, "calendar.title_required");
         assert!(find(&frame, message, ColorRole::TextSecondary).is_some());
-        next_frame(&[ESCAPE]);
+        discard(next_frame);
         next_frame(&[ESCAPE]);
     });
     assert_eq!(owner.writes, 0);

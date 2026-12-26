@@ -13,7 +13,9 @@ on:
       - user/libnagi/**
       - user/nagi-history/**
       - user/nagi-home-search/**
+      - user/nagi-init/manifests/org.nagi.notes.manifest
       - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-isolated-app/manifests/org.nagi.files.manifest
       - user/nagi-notes/**
       - user/nagi-package/**
       - user/nagi-ui/**
@@ -29,7 +31,9 @@ on:
       - user/libnagi/**
       - user/nagi-history/**
       - user/nagi-home-search/**
+      - user/nagi-init/manifests/org.nagi.notes.manifest
       - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-isolated-app/manifests/org.nagi.files.manifest
       - user/nagi-notes/**
       - user/nagi-package/**
       - user/nagi-ui/**

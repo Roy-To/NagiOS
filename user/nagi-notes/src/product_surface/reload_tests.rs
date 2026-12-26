@@ -1,6 +1,6 @@
 //! Notes that change in the storage while the product screen shows them.
 
-use super::layout_tests::{find, note, press, show, LOCALES};
+use super::layout_tests::{discard, find, note, press, show, LOCALES};
 use super::{
     ColorRole, NotesProductView, ProductInputOutcome, ProductStorageState, INPUT_KEY_BACKSPACE,
     INPUT_KEY_DELETE,
@@ -88,10 +88,7 @@ fn leaving_a_refused_edit_shows_the_newer_note_which_can_then_be_saved() {
         }
         assert_eq!(store.load(ObjectId(2)).unwrap().unwrap().title, "Newer");
 
-        assert_eq!(
-            step(&mut view, INPUT_KEY_ESCAPE),
-            ProductInputOutcome::Refresh
-        );
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
         assert!(view.refusal.is_none());
         assert_eq!(selected(&view), Some((2, 2)));
         assert_list_matches(&view, &store);
@@ -132,7 +129,7 @@ fn a_note_deleted_elsewhere_leaves_the_list_after_a_refused_edit() {
             step(&mut view, KEY_A);
             change_elsewhere(&store, id, |note| note.deleted = true);
             step(&mut view, INPUT_KEY_ENTER);
-            step(&mut view, INPUT_KEY_ESCAPE);
+            discard(&mut view);
 
             assert!(store.load(ObjectId(id)).unwrap().unwrap().deleted);
             assert_eq!(selected(&view), left, "{count}");
@@ -270,7 +267,7 @@ fn a_write_refused_for_another_reason_does_not_read_the_list_again() {
         step(&mut view, field);
         step(&mut view, KEY_A);
         step(&mut view, INPUT_KEY_ENTER);
-        step(&mut view, INPUT_KEY_ESCAPE);
+        discard(&mut view);
         assert_eq!(view.storage_state, ProductStorageState::Ready);
         assert_eq!(selected(&view), Some((2, 1)));
         step(&mut view, INPUT_KEY_DELETE);
@@ -296,7 +293,13 @@ fn a_list_that_cannot_be_read_again_is_reported_and_offers_no_old_note() {
         let keys: &[u16] = if delete {
             &[INPUT_KEY_DELETE, INPUT_KEY_DELETE]
         } else {
-            &[INPUT_KEY_TAB, KEY_A, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE]
+            &[
+                INPUT_KEY_TAB,
+                KEY_A,
+                INPUT_KEY_ENTER,
+                INPUT_KEY_ESCAPE,
+                INPUT_KEY_ESCAPE,
+            ]
         };
         for key in keys {
             step(&mut view, *key);
@@ -324,7 +327,7 @@ fn the_newer_note_is_read_through_the_owner_channel() {
     step(&mut view, KEY_A);
     change_elsewhere(&store, 2, rewrite);
     step(&mut view, INPUT_KEY_ENTER);
-    step(&mut view, INPUT_KEY_ESCAPE);
+    discard(&mut view);
     assert_eq!(selected(&view), Some((2, 2)));
     step(&mut view, INPUT_KEY_TAB);
     step(&mut view, KEY_A);

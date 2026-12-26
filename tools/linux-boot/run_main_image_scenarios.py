@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""Harder user flows on a main-branch Minagi bundle in QEMU.
+
+Each scenario boots a fresh copy of the Data template, drives the guest with
+key presses, keeps a PNG of every stage and then reads the Data image itself
+(main_image_data.py) to check the saved text. A scenario passes only when the
+on-disk text is what the user typed.
+
+Scenarios:
+  edits      wrong password then the right one; edit, delete and restore in
+             Notes, Calendar and Files; reboot with the same Data.
+  power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
+             once a saved note is on screen; the next boot must unlock and
+             keep what was saved before. Whether the first cut came before
+             or after the item reached Data is recorded in the steps.
+  data-full  Data is filled from outside to just above ext4's reserved
+             blocks, then the user's own saves take it below that line and
+             the last blocks are used up from outside; each start must reach
+             the Desktop, nothing saved before may be lost, and saving must
+             work again once space is freed. (The start at 0 free blocks and
+             after it fail today: #1119.)
+  data-full-start
+             Data is filled from outside right after the first session; the
+             next start must work, must work again once space is freed, and
+             the earlier note and item must stay on Data. Whether an error is
+             shown on screen is judged from the PNG. (Fails today: #1119.)
+  fast-typing
+             with 11 notes saved, a note title and body, an event title and a
+             Files name are typed at about 14 keys a second, then, after a
+             reboot, at about 32 (each part must reach 90% of its rate, and
+             QEMU must play each key within the gap so none pile up); one
+             new note, event and item must be saved each time, and the text
+             must be exactly what was typed (cut at each limit). At 32 the
+             text checks fail today (#1128).
+
+To add a scenario, write a function that takes a Scenario and returns a dict
+of named checks (True passes), and add it to SCENARIOS.
+This is a scheduled check of main, not 0.2 release acceptance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable
+
+from main_image_data import DataError, DataView, read_data, repairs
+from run_main_image_flow import (
+    DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
+)
+import run_main_image_flow as flow
+from run_qemu_child import qmp_command
+
+LOGIN_DENIED = "nagi-init: release Login authentication denied"
+
+
+class Scenario:
+    def __init__(self, bundle: Path, output: Path, locale: str) -> None:
+        self.bundle, self.output, self.locale = bundle, output, locale
+        self.password = flow.Flow(bundle, output, locale).password
+        self.run = output / "run"
+        self.data = self.run / "data.raw"
+        self.steps: list[dict] = []
+        self.evidence: dict[str, bool] = {}  # intermediate steps seen on Data
+        self.info: dict[str, object] = {}  # recorded, not judged
+        self.boots = 0
+
+    def boot(self) -> Guest:
+        self.boots += 1
+        return Guest(self.bundle, self.run, self.boots)
+
+    def shot(self, guest: Guest, name: str, step: str) -> bytes:
+        number = len(self.steps) + 1
+        image = guest.settle(self.output / f"{number:02d}-{name}.png")
+        self.steps.append({"step": step, "screen": f"{number:02d}-{name}.png"})
+        return image
+
+    def register(self, guest: Guest) -> None:
+        guest.wait_for(REGISTRATION_READY, 120)
+        self.shot(guest, "language", "language selection")
+        if self.locale == "ja":
+            guest.keys("down")
+        guest.keys("ret")
+        guest.pause()
+        guest.type("demo")
+        guest.keys("tab")
+        guest.type(self.password)
+        guest.keys("tab")
+        guest.type(self.password)
+        guest.keys("ret")
+        guest.pause()
+
+    def unlock(self, guest: Guest, name: str) -> None:
+        self.shot(guest, name, "Unlock")
+        guest.type(self.password)
+        guest.keys("ret")
+        guest.wait_for(DESKTOP_READY, 120)
+        self.shot(guest, f"{name}-desktop", "Desktop")
+
+    def try_start(self, guest: Guest, name: str, what: str) -> bool:
+        """True when this boot reaches the Desktop after Unlock.
+
+        Otherwise the reason and the screen are recorded and False is
+        returned, so the scenario can still check what is on Data.
+        """
+        try:
+            guest.wait_for(DISPLAY_READY, 120)
+            shown = [line for line in guest.lines() if DISPLAY_READY in line]
+            if not shown[-1].rstrip().endswith("result=ok"):
+                raise FlowError(f"the display did not start: {shown[-1].strip()}")
+            self.unlock(guest, name)
+            return True
+        except FlowError as error:
+            self.info[f"start {what}"] = str(error)
+            time.sleep(5)
+            try:
+                self.shot(guest, f"{name}-not-started", f"start {what}: no Desktop")
+            except (OSError, RuntimeError, TimeoutError):
+                pass  # QEMU itself has stopped; the serial log tells why
+            return False
+
+    def cut(self, guest: Guest, step: str) -> None:
+        """Switch the guest off like a pulled plug: no flush, no shutdown.
+
+        Writes the guest had already handed to the virtual disk reach the
+        image (QEMU uses the host page cache); writes still in the guest's
+        own cache are lost, as on a real power cut.
+        """
+        guest.process.kill()
+        guest.process.wait()
+        self.steps.append({"step": f"power cut: {step}", "screen": None})
+
+    def note(self, guest: Guest, title: str, body: str, first: bool = False) -> None:
+        guest.keys("ret" if first else "n")
+        guest.pause()
+        guest.type(title)
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        guest.type(body)
+        guest.keys("ret")
+
+    def peek(self, what: str, holds: Callable[[DataView], bool], timeout: float = 20.0) -> bool:
+        """Read Data while the guest runs, until holds() is true or timeout.
+
+        This is the evidence that an intermediate step (a move to the trash,
+        an event that is later deleted) really reached Data. A copy taken while
+        the guest writes can be caught half-way; e2fsck then complains and the
+        copy is read again.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                view = read_data(self.data)
+                if holds(view):
+                    self.evidence[what] = True
+                    return True
+            except DataError:
+                pass
+            if time.monotonic() >= deadline:
+                self.evidence[what] = False
+                return False
+            time.sleep(1.0)
+
+    def replace(self, guest: Guest, old: str, new: str) -> None:
+        """Erase a prefilled field and type a new value."""
+        guest.keys(*["backspace"] * len(old))
+        guest.type(new)
+
+
+def edits(s: Scenario) -> dict[str, bool]:
+    checks: dict[str, bool] = {}
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.shot(guest, "unlock", "Unlock after registration")
+        guest.type("wrong" + s.password[:5])
+        guest.keys("ret")
+        guest.wait_for(LOGIN_DENIED, 60)
+        s.shot(guest, "unlock-wrong-password", "wrong password refused")
+        guest.type(s.password)
+        guest.keys("ret")
+        guest.wait_for(DESKTOP_READY, 120)
+        checks["right password after a wrong one"] = True
+        s.shot(guest, "desktop", "Desktop")
+
+        guest.keys("ret")  # Notes
+        s.shot(guest, "notes", "Notes opened")
+        guest.keys("ret")
+        guest.type("draft title")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        guest.type("first body")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("ret")  # edit the title
+        guest.pause()
+        s.replace(guest, "draft title", "Edited title")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")  # edit the body
+        guest.pause()
+        s.replace(guest, "first body", "edited body")
+        guest.keys("ret")
+        s.shot(guest, "notes-edited", "note title and body edited")
+        guest.keys("n")
+        guest.pause()
+        guest.type("restore note")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("delete")
+        guest.pause()
+        guest.keys("delete")
+        guest.pause()
+        s.peek("note moved to the trash before the restore",
+               lambda view: (note := view.note("restore note")) is not None and note.deleted)
+        guest.keys("t")
+        s.shot(guest, "notes-trash", "note in the trash")
+        guest.keys("ret")  # restore the only note in the trash
+        guest.pause()
+        guest.keys("t")
+        guest.pause()
+        guest.keys("n")
+        guest.pause()
+        guest.type("gone note")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("delete")
+        guest.pause()
+        guest.keys("delete")
+        s.shot(guest, "notes-deleted", "second note moved to the trash")
+        guest.keys("esc")
+        guest.pause()
+
+        next_app(guest)  # Calendar
+        s.shot(guest, "calendar", "Calendar opened")
+        guest.keys("n")
+        guest.pause()
+        guest.type("first event")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("e")
+        guest.pause()
+        s.replace(guest, "first event", "Moved event!")
+        guest.keys("tab", "tab")
+        s.replace(guest, "0900", "1400")
+        guest.keys("tab", "tab")
+        s.replace(guest, "1000", "1500")
+        guest.keys("ret")
+        s.shot(guest, "calendar-edited", "event title and time edited")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("n")
+        guest.pause()
+        guest.type("cancel event")
+        guest.keys("ret")
+        guest.pause()
+        s.peek("event saved before it was deleted", lambda view: view.event("cancel event"))
+        guest.keys("d")
+        guest.pause()
+        guest.keys("y")
+        s.shot(guest, "calendar-deleted", "second event deleted")
+        guest.keys("esc")
+        guest.pause()
+
+        next_app(guest)  # Files
+        s.shot(guest, "files", "Files opened")
+        guest.keys("t")
+        s.shot(guest, "files-trash-unused", "Files trash before first use")
+        guest.keys("t")
+        guest.pause()
+        guest.keys("n")
+        guest.pause()
+        guest.type("c-rename-me")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")  # into the resource list
+        guest.pause()
+        guest.keys("down")
+        guest.pause()
+        guest.keys("r")
+        guest.pause()
+        s.replace(guest, "c-rename-me", "z-renamed")
+        guest.keys("ret")
+        s.shot(guest, "files-renamed", "item renamed")
+        for name in ("a-restore", "0-trash"):  # each sorts first, so down selects it
+            guest.keys("n")
+            guest.pause()
+            guest.type(name)
+            guest.keys("ret")
+            guest.pause()
+            s.peek(f"{name} created before it was moved to the trash",
+                   lambda view, name=name: name in view.files)
+            guest.keys("down")
+            guest.pause()
+            guest.keys("delete")
+            guest.pause()
+            s.peek(f"{name} moved to the trash",
+                   lambda view, name=name: name not in view.files and len(view.trash) == 1)
+            if name == "a-restore":
+                guest.keys("t")
+                s.shot(guest, "files-trash", "item in the trash")
+                guest.keys("ret")  # restore the only item in the trash
+                guest.pause()
+                guest.keys("t")
+                guest.pause()
+        s.shot(guest, "files-deleted", "second item moved to the trash")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab", "tab")  # Settings, then Sign out
+        guest.pause()
+        guest.keys("ret")
+        s.shot(guest, "signed-out", "signed out")
+    finally:
+        guest.stop()
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-reboot")
+        guest.keys("ret")
+        s.shot(guest, "notes-after-reboot", "Notes after reboot")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar-after-reboot", "Calendar after reboot")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files-after-reboot", "Files after reboot")
+        guest.keys("t")
+        s.shot(guest, "files-trash-after-reboot", "Files trash after reboot")
+    finally:
+        guest.stop()
+
+    view = read_data(s.data)
+    edited = view.note("Edited title")
+    restored = view.note("restore note")
+    gone = view.note("gone note")
+    checks.update({
+        "note title and body edited": edited is not None and edited.body == "edited body"
+        and not edited.deleted and view.note("draft title") is None,
+        # A restore counts only if Data showed the move to the trash first.
+        "restored note kept": restored is not None and not restored.deleted
+        and any(note.deleted for note in view.revisions("restore note"))
+        and s.evidence["note moved to the trash before the restore"],
+        "deleted note stays in the trash": gone is not None and gone.deleted,
+        "event edited": view.event("Moved event!") and not view.event("first event"),
+        "deleted event gone": not view.event("cancel event")
+        and s.evidence["event saved before it was deleted"],
+        "item renamed": "z-renamed" in view.files and "c-rename-me" not in view.files,
+        "restored item kept": "a-restore" in view.files
+        and s.evidence["a-restore moved to the trash"],
+        "deleted item in the trash": "0-trash" not in view.files and len(view.trash) == 1
+        and s.evidence["0-trash created before it was moved to the trash"]
+        and s.evidence["0-trash moved to the trash"],
+    })
+    s.info["Files trash entries at the end"] = sorted(view.trash)
+    return checks
+
+
+def power_cut(s: Scenario) -> dict[str, bool]:
+    checks: dict[str, bool] = {}
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved before any power cut")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)  # Calendar
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept event")
+        guest.keys("ret")
+        s.shot(guest, "calendar-saved", "event saved before any power cut")
+        guest.keys("esc")  # event view -> day view
+        guest.pause()
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)  # Files
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept-item")
+        guest.keys("ret")
+        s.shot(guest, "files-saved", "item saved before any power cut")
+        guest.keys("n")
+        guest.pause()
+        guest.type("cut-item")
+        # Enter, then the plug at once: no wait for the key to be handled.
+        qmp_command(guest.socket, "send-key", 5,
+                    arguments={"keys": [{"type": "qcode", "data": "ret"}], "hold-time": 60})
+        time.sleep(0.05)
+        s.cut(guest, "0.05 s after Enter saves a new Files item")
+    finally:
+        guest.stop()
+    view = read_data(s.data)
+    s.info["after cut right after Enter: fsck exit"] = view.fsck
+    landed = "cut-item" in view.files
+    s.info["after cut right after Enter: cut-item on disk"] = landed
+    # Whether the cut came before or after the guest wrote the item varies
+    # from run to run; both must leave earlier work intact.
+    s.steps.append({"step": "after the first cut, cut-item was " +
+                    ("on Data (the save finished)" if landed else
+                     "not on Data (the cut came first)"), "screen": None})
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-cut-1")
+        checks["unlocks after a cut right after Enter"] = True
+        guest.keys("ret")  # Notes
+        s.shot(guest, "notes-after-cut-1", "Notes after the first power cut")
+        s.note(guest, "cut note", "cut body")
+        s.shot(guest, "notes-saved-2", "second note saved on screen")
+        s.cut(guest, "once a saved note is on screen")
+    finally:
+        guest.stop()
+    first = view
+    view = read_data(s.data)
+    s.info["after cut after save: fsck exit"] = view.fsck
+    cut_note = view.note("cut note")
+    s.info["after cut after save: cut note on disk"] = cut_note is not None
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-cut-2")
+        checks["unlocks after a cut just after a save"] = True
+        guest.keys("ret")
+        s.shot(guest, "notes-after-cut-2", "Notes after the second power cut")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar-after-cut-2", "Calendar after the second power cut")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files-after-cut-2", "Files after the second power cut")
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    for when, data in (("after a cut right after Enter", first),
+                       ("after a cut just after a save", view), ("at the end", last)):
+        s.info[f"e2fsck repairs {when}"] = data.repairs
+        checks[f"no file system damage {when}"] = not data.repairs
+        kept = data.note("kept note")
+        checks[f"earlier note intact {when}"] = (
+            kept is not None and kept.body == "kept body" and not kept.deleted)
+        checks[f"earlier event intact {when}"] = data.event("kept event")
+        checks[f"earlier item intact {when}"] = "kept-item" in data.files
+    checks["note cut after saving is whole or absent"] = (
+        cut_note is None or (cut_note.body == "cut body" and not cut_note.deleted))
+    return checks
+
+
+def debugfs(image: Path, *commands: str, write: bool = False) -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".cmd") as script:
+        script.write("\n".join(commands) + "\n")
+        script.flush()
+        done = subprocess.run(["debugfs", *(["-w"] if write else []), "-f", script.name,
+                               str(image)], capture_output=True, text=True, check=True)
+    return done.stdout + done.stderr
+
+
+def free_blocks(image: Path) -> int:
+    """Free blocks of a cleanly closed Data image (fill_data runs e2fsck first)."""
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True,
+                            check=True).stdout
+    return int(re.search(r"^Free blocks:\s+(\d+)", header, re.M).group(1))
+
+
+def free_blocks_after_run(image: Path) -> int:
+    """Free blocks after the guest was switched off, counted on a repaired copy.
+
+    The superblock count is only brought up to date by e2fsck; the image the
+    next boot uses is left as the guest left it.
+    """
+    with tempfile.TemporaryDirectory(prefix="minagi-count-") as scratch:
+        copy = Path(scratch) / "data.raw"
+        shutil.copyfile(image, copy)
+        subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True)
+        return free_blocks(copy)
+
+
+def files_root(image: Path) -> tuple[str, str, str]:
+    """Path, owner and group of the Files root of the only profile on Data."""
+    listing = debugfs(image, "ls -p /profile-files-v1")
+    # ls -p prints /inode/mode/uid/gid/name/size/ for each entry.
+    entries = [line.split("/") for line in listing.splitlines() if line.startswith("/")]
+    profiles = [entry[3:6] for entry in entries if len(entry) > 6 and entry[5] not in (".", "..")]
+    if len(profiles) != 1:
+        raise DataError(f"expected one Files profile, found {len(profiles)}")
+    uid, gid, name = profiles[0]
+    return f"/profile-files-v1/{name}/root", uid, gid
+
+
+def offline_fsck(image: Path, when: str) -> list[str]:
+    """e2fsck the image itself while the guest is off; return its repairs.
+
+    It replays the journal, as the kernel would at the next mount, so that
+    debugfs can change the image safely. Anything it repairs beyond that is
+    returned, so a scenario can fail on damage instead of having it fixed
+    silently before the next boot.
+    """
+    done = subprocess.run(["e2fsck", "-fy", str(image)], capture_output=True, text=True)
+    if done.returncode > 1:
+        raise DataError(f"Data was damaged {when} (e2fsck exit {done.returncode})")
+    return repairs(done.stdout)
+
+
+def fill_data(image: Path, keep_free: int = 0) -> tuple[list[str], list[str]]:
+    """Use up the free blocks of Data with large Files items, from outside the guest.
+
+    The guest is off. The items belong to the profile, as if the user had
+    copied big files in, so the guest can also delete them. Fails unless at
+    most keep_free blocks are left. Returns the items' paths and what e2fsck
+    repaired first.
+    """
+    fixed = offline_fsck(image, "before it was filled")
+    root, uid, gid = files_root(image)
+    taken = set(debugfs(image, f"ls {root}").split())
+    added: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="minagi-fill-") as scratch:
+        last = None
+        while (free := free_blocks(image)) > keep_free and free != last:
+            last = free
+            blocks = max(1, free - keep_free - 64) if not added else 1
+            source = Path(scratch) / "chunk"
+            source.write_bytes(b"Z" * blocks * 4096)
+            number = 1
+            while f"large-archive-{number:02d}" in taken:
+                number += 1
+            taken.add(f"large-archive-{number:02d}")
+            target = f"{root}/large-archive-{number:02d}"
+            log = debugfs(image, f"write {source} {target}", f"sif {target} uid {uid}",
+                          f"sif {target} gid {gid}", f"sif {target} mode 0100600", write=True)
+            if "already exists" in log:
+                raise DataError(f"could not add {target}: {log.strip()}")
+            added.append(target)
+            if "Could not allocate" in log or "No free space" in log:
+                break
+    free = free_blocks(image)
+    if free > keep_free:
+        raise DataError(f"Data still has {free} free blocks after filling; "
+                        f"the scenario needs at most {keep_free}")
+    return added, fixed
+
+
+def free_space(image: Path, fillers: list[str]) -> list[str]:
+    """Remove the items fill_data added; return what e2fsck repaired first."""
+    fixed = offline_fsck(image, "while it was full")
+    debugfs(image, *(f"rm {path}" for path in fillers), write=True)
+    return fixed
+
+
+def reserved_blocks(image: Path) -> int:
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True,
+                            check=True).stdout
+    return int(re.search(r"^Reserved block count:\s+(\d+)", header, re.M).group(1))
+
+
+def sign_out(s: Scenario, guest: Guest, tabs: int, name: str) -> None:
+    guest.keys(*["tab"] * tabs)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, name, "signed out")
+
+
+def data_full(s: Scenario) -> dict[str, bool]:
+    """Data is filled from outside to just above ext4's reserved blocks, then the
+    user saves a note and a few Files items, which takes it below that line."""
+    checks: dict[str, bool] = {}
+    repaired: list[str] = []
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved while Data has space")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept-item")
+        guest.keys("ret")
+        s.shot(guest, "files-saved", "item saved while Data has space")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out")
+    finally:
+        guest.stop()
+    reserved = reserved_blocks(s.data)
+    fillers, fixed = fill_data(s.data, keep_free=reserved + 2)
+    repaired += fixed
+    s.info["Data blocks reserved by ext4"] = reserved
+    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.steps.append({"step": f"Data filled from outside with {len(fillers)} large Files items",
+                    "screen": None})
+
+    guest = s.boot()
+    try:
+        started = s.try_start(guest, "unlock-almost-full", "with Data almost full")
+        checks["starts with Data almost full"] = started
+        if started:
+            guest.keys("ret")
+            s.note(guest, "full note", "written when data was almost full")
+            s.shot(guest, "notes-save-almost-full", "note saved with Data almost full")
+            guest.keys("esc")
+            guest.pause()
+            guest.keys("tab")
+            guest.pause()
+            next_app(guest)  # Files
+            for number in range(1, 5):
+                guest.keys("n")
+                guest.pause()
+                guest.type(f"full-item-{number}")
+                guest.keys("ret")
+                s.shot(guest, f"files-save-full-{number}", f"Files item {number} with Data full")
+            guest.keys("esc")
+            guest.pause()
+            sign_out(s, guest, 2, "signed-out-full")
+    finally:
+        guest.stop()
+    full = read_data(s.data)
+    repaired += full.repairs
+    used_up = free_blocks_after_run(s.data)
+    s.info["Data free blocks after saving while full"] = used_up
+    s.info["Files items saved while full"] = sorted(name for name in full.files
+                                                    if name.startswith("full-item-"))
+    # The next start is only a test of a full Data if the saves crossed the line.
+    checks["the user's saves went below the reserved blocks"] = used_up < reserved
+
+    guest = s.boot()
+    try:
+        checks["starts again after Data filled up in use"] = s.try_start(
+            guest, "unlock-after-full", "after Data filled up in use")
+    finally:
+        guest.stop()
+
+    # Use up the last free blocks too, which the guest's own writes rarely reach.
+    more, fixed = fill_data(s.data)
+    fillers += more
+    repaired += fixed
+    s.info["Data free blocks after using up the rest"] = free_blocks(s.data)
+    s.steps.append({"step": "last free blocks of Data used up from outside", "screen": None})
+    guest = s.boot()
+    try:
+        checks["starts with Data completely full"] = s.try_start(
+            guest, "unlock-completely-full", "with Data completely full")
+    finally:
+        guest.stop()
+
+    # Free the space from outside (the guest may not start) and check recovery.
+    repaired += free_space(s.data, fillers)
+    s.steps.append({"step": "space freed from outside", "screen": None})
+    guest = s.boot()
+    try:
+        started = s.try_start(guest, "unlock-space-freed", "after space was freed")
+        checks["starts again after space is freed"] = started
+        if started:
+            guest.keys("ret")
+            s.shot(guest, "notes-space-freed", "Notes after space was freed")
+            s.note(guest, "after cleanup", "saved again")
+            s.shot(guest, "notes-saved-again", "note saved after space was freed")
+            guest.keys("esc")
+            guest.pause()
+            sign_out(s, guest, 4, "signed-out-again")
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    repaired += last.repairs
+    for when, data in (("with Data full", full), ("after space was freed", last)):
+        kept = data.note("kept note")
+        checks[f"earlier note intact {when}"] = (
+            kept is not None and kept.body == "kept body" and not kept.deleted)
+        checks[f"earlier item intact {when}"] = "kept-item" in data.files
+    full_note = full.note("full note")
+    s.info["note saved with Data almost full"] = full_note is not None
+    checks["note saved with Data full is whole or absent"] = (
+        full_note is None or full_note.body == "written when data was almost full")
+    again = last.note("after cleanup")
+    checks["saving works again after space is freed"] = (
+        again is not None and again.body == "saved again")
+    s.info["e2fsck repairs"] = repaired
+    checks["no file system damage"] = not repaired
+    return checks
+
+
+def data_full_start(s: Scenario) -> dict[str, bool]:
+    """Data runs out of space between the first session and the next start."""
+    checks: dict[str, bool] = {}
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved in the first session")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files
+        guest.keys("n")
+        guest.pause()
+        guest.type("kept-item")
+        guest.keys("ret")
+        s.shot(guest, "files-saved", "item saved in the first session")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out")
+    finally:
+        guest.stop()
+    fillers, repaired = fill_data(s.data)
+    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.steps.append({"step": "Data filled from outside", "screen": None})
+    for attempt, name, check in ((1, "with Data full", "starts with Data full"),
+                                 (2, "after space was freed", "starts again after space is freed")):
+        if attempt == 2:
+            repaired += free_space(s.data, fillers)
+            s.steps.append({"step": "space freed from outside", "screen": None})
+        guest = s.boot()
+        try:
+            started = s.try_start(guest, f"unlock-{attempt}", name)
+            if started:
+                guest.keys("ret")
+                s.shot(guest, f"notes-{attempt}", f"Notes after the start {name}")
+        finally:
+            guest.stop()
+        checks[check] = started
+    view = read_data(s.data)
+    repaired += view.repairs
+    kept = view.note("kept note")
+    checks["earlier note still on Data"] = (
+        kept is not None and kept.body == "kept body" and not kept.deleted)
+    checks["earlier item still on Data"] = "kept-item" in view.files
+    s.info["e2fsck repairs"] = repaired
+    checks["no file system damage"] = not repaired
+    return checks
+
+
+def type_at(guest: Guest, text: str, hold_ms: int, rate: float) -> dict[str, object]:
+    """Send text one key at a time on a fixed clock without letting keys pile up in QEMU.
+
+    Key i is due at start + i / rate, so the time each QMP connection takes is
+    absorbed rather than added. It is never sent before QEMU has finished
+    playing the key before it (that call's end plus qemu_key_ms), so a stalled
+    call makes the keys after it late instead of sending them back to back.
+    Returns the rate reached, the send times and how late the latest key was.
+    """
+    started = time.monotonic()
+    sends: list[tuple[float, float]] = []
+    late = 0.0
+    for index, char in enumerate(text):
+        due = started + index / rate
+        if sends:
+            due = max(due, sends[-1][1] + qemu_key_ms(text[index - 1], hold_ms) / 1000)
+        while (delay := due - time.monotonic()) > 0:
+            time.sleep(delay)
+        begin = time.monotonic()
+        late = max(late, begin - (started + index / rate))
+        keys = [{"type": "qcode", "data": part} for part in flow.qcode(char).split("+")]
+        qmp_command(guest.socket, "send-key", 5, arguments={"keys": keys, "hold-time": hold_ms})
+        sends.append((begin, time.monotonic()))
+    span = sends[-1][0] - started
+    return {
+        "rate": round((len(text) - 1) / span, 1) if span > 0 else rate,
+        "keep up": sends_keep_up(sends, text, hold_ms),
+        "latest key (ms)": round(late * 1000, 1),
+    }
+
+
+# (label, key hold in ms, keys a second, text prefix). 14 keys a second is
+# about as fast as a quick typist; 32 is faster than people type. A part typed
+# below 90% of its rate does not count as tested at that rate.
+TYPING_SPEEDS = (("14 keys/s", 15, 14.0, "Steady"), ("32 keys/s", 7, 32.0, "Quick"))
+LOWEST_RATE_SHARE = 0.9
+
+
+def qemu_key_ms(char: str, hold_ms: int) -> int:
+    """How long QEMU itself takes to play one send-key for char.
+
+    send-key waits hold-time after each press and after each release
+    (qmp_send_key in QEMU's ui/input.c), so a plain key takes 2 x hold and a
+    key with Shift 4 x hold. If that is longer than the gap between keys, the
+    keys pile up in QEMU's input queue (which drops what is over its limit)
+    and reach the guest slower than they were sent.
+    """
+    return 2 * hold_ms * len(flow.qcode(char).split("+"))
+
+
+def keys_keep_up(text: str, hold_ms: int, rate: float) -> bool:
+    """True when no key of text takes QEMU longer than the gap between keys."""
+    return all(qemu_key_ms(char, hold_ms) <= 1000 / rate for char in text)
+
+
+def sends_keep_up(sends: list[tuple[float, float]], text: str, hold_ms: int) -> bool:
+    """True when each key was sent only after QEMU had played the one before it.
+
+    sends holds (start, end) of each send-key call; QEMU takes the key some
+    time inside that call, so the next call must start no earlier than the
+    previous call's end plus the time QEMU spends playing that key.
+    """
+    return all(begin >= previous_end + qemu_key_ms(char, hold_ms) / 1000
+               for (begin, _), (_, previous_end), char in zip(sends[1:], sends, text))
+
+
+def type_everywhere(s: Scenario, guest: Guest, label: str, hold_ms: int, rate: float,
+                    prefix: str) -> dict[str, str]:
+    """Type into a new note, event and Files item from the Desktop; return the texts."""
+    texts = {
+        "title": (f"{prefix} title " * 20)[:128] + "X" * 10,
+        "body": "".join(f"{prefix}{number:04d} " for number in range(200))[:1499].rstrip() + ".",
+        "event": (f"{prefix} event " * 10)[:64] + "X" * 10,
+        "name": "".join(f"{prefix[0].lower()}{number:03d}-" for number in range(60))[:200],
+    }
+    sent: dict[str, dict[str, object]] = {}
+    tag = label.split()[0]
+    guest.keys("ret")  # Notes
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    sent["title"] = type_at(guest, texts["title"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    guest.pause()
+    guest.keys("tab")
+    guest.pause()
+    sent["body"] = type_at(guest, texts["body"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"notes-typed-{tag}", f"note typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    next_app(guest)  # Calendar
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    sent["event"] = type_at(guest, texts["event"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"calendar-typed-{tag}", f"event typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    guest.keys("esc")
+    guest.pause()
+    next_app(guest)  # Files
+    guest.pause()
+    guest.keys("n")
+    guest.pause()
+    sent["name"] = type_at(guest, texts["name"], hold_ms, rate)
+    guest.pause()
+    guest.keys("ret")
+    s.shot(guest, f"files-typed-{tag}", f"Files item typed at {label}")
+    guest.keys("esc")
+    guest.pause()
+    sign_out(s, guest, 2, f"signed-out-{tag}")
+    s.info[f"{label}: keys sent"] = sent
+    s.info[f"{label}: rate check"] = all(part["rate"] >= LOWEST_RATE_SHARE * rate
+                                         for part in sent.values())
+    s.info[f"{label}: longest QEMU time for one key (ms)"] = max(
+        qemu_key_ms(char, hold_ms) for text in texts.values() for char in text)
+    # The planned hold must fit the gap, and the measured send times must show
+    # that no key was sent before QEMU had played the one before it.
+    s.info[f"{label}: queue check"] = all(keys_keep_up(text, hold_ms, rate)
+                                          for text in texts.values()) and all(
+        part["keep up"] for part in sent.values())
+    return texts
+
+
+def new_items(view: DataView, before: DataView) -> tuple[list[str], int, set[str]]:
+    """Ids of notes, the event count change and Files names added since before.
+
+    Notes titled "Earlier NN" are the scenario's own setup and are left out.
+    """
+    notes = [key for key, note in view.notes.items()
+             if key not in before.notes and not note.title.startswith("Earlier ")]
+    return notes, view.event_count() - before.event_count(), view.files - before.files
+
+
+def typed_checks(s: Scenario, view: DataView, before: DataView, label: str,
+                 texts: dict[str, str]) -> dict[str, bool]:
+    """Checks for one typing pass, found by what is new on Data, not by the text."""
+    notes, events, names = new_items(view, before)
+    note = view.notes[notes[0]] if len(notes) == 1 else None
+    s.info[f"{label}: saved"] = {
+        "new notes": len(notes), "new events": events, "new Files items": len(names),
+        "note title length": len(note.title) if note else None,
+        "note body length": len(note.body) if note else None,
+        "Files name lengths": sorted(len(name) for name in names),
+    }
+    saved = {"title": (note.title if note else None, texts["title"][:128]),
+             "body": (note.body if note else None, texts["body"]),
+             "name": (next(iter(names)) if len(names) == 1 else None, texts["name"])}
+    for part, (got, want) in saved.items():
+        if got is not None and got != want:
+            at = next((index for index, (a, b) in enumerate(zip(got, want)) if a != b),
+                      min(len(got), len(want)))
+            # The scenario's own made-up text, kept to show where keys went wrong.
+            s.info[f"{label}: {part} first differs at"] = {
+                "at": at, "saved": got[max(0, at - 10):at + 10],
+                "typed": want[max(0, at - 10):at + 10]}
+    title = texts["event"][:64]
+    return {
+        f"at {label}: typed fast enough": bool(s.info.get(f"{label}: rate check")),
+        f"at {label}: keys did not pile up in QEMU": bool(s.info.get(f"{label}: queue check")),
+        f"at {label}: one new note saved": len(notes) == 1,
+        f"at {label}: one new event saved": events == 1,
+        f"at {label}: one new Files item saved": len(names) == 1,
+        f"at {label}: note title cut at its limit": note is not None
+        and note.title == texts["title"][:128],
+        f"at {label}: note body whole": note is not None and note.body == texts["body"],
+        f"at {label}: event title cut at its limit": view.event(title)
+        and not before.event(title),
+        f"at {label}: Files name whole": names == {texts["name"]},
+    }
+
+
+def fast_typing(s: Scenario) -> dict[str, bool]:
+    """Keys typed quickly must all arrive, also with notes already saved (#1128)."""
+    checks: dict[str, bool] = {}
+    (slow, slow_hold, slow_rate, slow_prefix), (fast, fast_hold, fast_rate, fast_prefix) = (
+        TYPING_SPEEDS)
+    empty = read_data(s.data)
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        for number in range(11):
+            s.note(guest, f"Earlier {number:02d}", f"body {number}", first=number == 0)
+            guest.pause()
+        s.shot(guest, "notes-earlier", "11 notes saved")
+        guest.keys("esc")
+        guest.pause()
+        steady = type_everywhere(s, guest, slow, slow_hold, slow_rate, slow_prefix)
+    finally:
+        guest.stop()
+    first = read_data(s.data)
+    checks.update(typed_checks(s, first, empty, slow, steady))
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-again")
+        quick = type_everywhere(s, guest, fast, fast_hold, fast_rate, fast_prefix)
+    finally:
+        guest.stop()
+    last = read_data(s.data)
+    checks.update(typed_checks(s, last, first, fast, quick))
+    checks["earlier notes kept"] = all(
+        (note := last.note(f"Earlier {number:02d}")) is not None
+        and note.body == f"body {number}" for number in range(11))
+    steady_notes, _, steady_names = new_items(first, empty)
+    checks[f"text typed at {slow} still there"] = (
+        len(steady_notes) == 1 and last.notes.get(steady_notes[0]) == first.notes[steady_notes[0]]
+        and last.event(steady["event"][:64]) and steady_names <= last.files)
+    s.info["e2fsck repairs"] = first.repairs + last.repairs
+    checks["no file system damage"] = not (first.repairs or last.repairs)
+    return checks
+
+
+# Checks that fail today because of a known product bug. The run still
+# reports them as failed; it exits 0 only if nothing else failed, so the
+# daily job notices any new failure. When they start to pass, it says so.
+KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
+    "data-full-start": ("#1119", {"starts with Data full", "starts again after space is freed"}),
+    "data-full": ("#1119", {"starts with Data completely full", "starts again after space is freed",
+                            "saving works again after space is freed"}),
+    # Only whether the text matches is known to fail; that each item is saved
+    # at all, and that the keys went at the speed without piling up in QEMU,
+    # must still pass.
+    "fast-typing": ("#1128", {f"at 32 keys/s: {check}" for check in (
+        "note title cut at its limit", "note body whole", "event title cut at its limit",
+        "Files name whole")}),
+}
+
+# Known failures that show in some runs and not others: a run that passes
+# says so without suggesting the bug is gone.
+INTERMITTENT = {"fast-typing"}
+
+SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
+    "edits": edits, "power-cut": power_cut, "data-full": data_full,
+    "data-full-start": data_full_start, "fast-typing": fast_typing,
+}
+
+
+def run_scenario(name: str, bundle: Path, output: Path, locale: str) -> dict:
+    s = Scenario(bundle, output, locale)
+    s.run.mkdir(mode=0o700, parents=True)
+    shutil.copyfile(bundle / "data-template.raw", s.data)
+    result: dict = {"scenario": name, "locale": locale, "steps": s.steps,
+                    "note": "Scheduled check of main. Not 0.2 release acceptance."}
+    try:
+        result["checks"] = SCENARIOS[name](s)
+        result["passed"] = all(result["checks"].values())
+    except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
+        result["passed"] = False
+        result["error"] = str(error)
+    finally:
+        # Kept on failure too, to show how far the run got on Data.
+        result["seen on Data during the run"] = s.evidence
+        result["recorded"] = s.info
+        for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
+            (s.run / leftover).unlink(missing_ok=True)
+        for log in s.run.glob("serial-boot*.log"):
+            shutil.move(log, output / log.name)
+        leaked = scrub_secret(output, s.password)
+        if leaked:
+            result["passed"] = False
+            result["error"] = "the test password appeared in: " + ", ".join(leaked)
+        (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("output", type=Path, help="new directory")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
+    parser.add_argument("--locale", choices=("en", "ja"), required=True)
+    args = parser.parse_args()
+    args.output.mkdir(mode=0o700)
+    result = run_scenario(args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale)
+    print(json.dumps({key: result.get(key)
+                      for key in ("scenario", "locale", "passed", "checks", "error")}))
+    sys.exit(exit_code(args.scenario, result))
+
+
+def exit_code(name: str, result: dict) -> int:
+    """0 when everything passed or only the known failures failed; else 1.
+
+    Prints a GitHub Actions warning for a known failure, and a notice when a
+    known failure no longer fails.
+    """
+    if result["passed"]:
+        if name in INTERMITTENT:
+            issue = KNOWN_FAILURES[name][0]
+            print(f"::notice::{name} ({result['locale']}) kept every key this run; "
+                  f"{issue} shows in some runs only, so it is not fixed by this")
+        elif name in KNOWN_FAILURES:
+            issue = KNOWN_FAILURES[name][0]
+            print(f"::notice::{name} passed; the failure from {issue} no longer shows")
+        return 0
+    issue, known = KNOWN_FAILURES.get(name, ("", set()))
+    failed = {check for check, ok in (result.get("checks") or {}).items() if not ok}
+    if failed and failed <= known and not result.get("error"):
+        print(f"::warning::{name} ({result['locale']}) fails as known in {issue}: "
+              + ", ".join(sorted(failed)))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    main()

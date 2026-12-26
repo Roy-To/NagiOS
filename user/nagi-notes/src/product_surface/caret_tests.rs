@@ -1,7 +1,7 @@
 //! Changing the title or body anywhere, not only at its end, with the keys the
 //! product receives, and what the screen shows of it.
 
-use super::layout_tests::{draw, find, note, open, press, show, LOCALES};
+use super::layout_tests::{discard, draw, find, note, open, press, show, LOCALES};
 use super::{
     color, rgba, text_advance, wrap_lines, ColorRole, NotesProductCanvas, NotesProductView,
     ProductInputOutcome, LIGHT_THEME, LINE_HEIGHT, MAX_BODY_INPUT_BYTES, MAX_TITLE_INPUT_BYTES,
@@ -29,14 +29,14 @@ fn titled(title: &str, body: &str) -> NoteDocument {
     note
 }
 
-fn draft(view: &NotesProductView) -> &str {
+pub(super) fn draft(view: &NotesProductView) -> &str {
     view.title_draft
         .as_deref()
         .or(view.body_draft.as_ref().map(|(_, text)| text.as_str()))
         .expect("a field is being edited")
 }
 
-fn press_all(view: &mut NotesProductView, codes: &[u16]) {
+pub(super) fn press_all(view: &mut NotesProductView, codes: &[u16]) {
     for &code in codes {
         press(view, code);
     }
@@ -44,7 +44,7 @@ fn press_all(view: &mut NotesProductView, codes: &[u16]) {
 
 /// Where the caret is drawn: the only line of its height and width in the
 /// focus colour. The position is that of the text beside it.
-fn caret(canvas: &NotesProductCanvas) -> (i32, i32) {
+pub(super) fn caret(canvas: &NotesProductCanvas) -> (i32, i32) {
     let focus = rgba(color(LIGHT_THEME, ColorRole::Focus));
     let (width, height) = (i32::from(canvas.width), i32::from(canvas.height));
     let is_focus = |x: i32, y: i32| {
@@ -129,9 +129,11 @@ fn every_edit_starts_at_the_end_of_its_own_text() {
     press_all(&mut view, &[INPUT_KEY_TAB, HOME, INPUT_KEY_ESCAPE]);
     press_all(&mut view, &[INPUT_KEY_ENTER, KEY_A]);
     assert_eq!(draft(&view), "Long titlea");
-    press_all(&mut view, &[INPUT_KEY_ESCAPE, INPUT_KEY_TAB, KEY_S]);
+    discard(&mut view);
+    press_all(&mut view, &[INPUT_KEY_TAB, KEY_S]);
     assert_eq!(draft(&view), "abs");
-    press_all(&mut view, &[INPUT_KEY_ESCAPE, KEY_N, KEY_S, HOME, KEY_A]);
+    discard(&mut view);
+    press_all(&mut view, &[KEY_N, KEY_S, HOME, KEY_A]);
     assert_eq!(draft(&view), "as");
     press_all(&mut view, &[INPUT_KEY_ENTER, INPUT_KEY_TAB, KEY_N]);
     assert_eq!(draft(&view), "n");
@@ -363,7 +365,7 @@ fn delete_and_arrows_keep_their_meaning_while_reading() {
     let canvas = draw(&view, 640, 480);
     let question = view.localizer.text("product.delete_confirm");
     assert!(find(&canvas, question, ColorRole::Danger).is_none());
-    press(&mut view, INPUT_KEY_ESCAPE);
+    discard(&mut view);
     assert_eq!(view.notes.len(), 2);
     show(&mut view, (640, 480));
     press(&mut view, DELETE);

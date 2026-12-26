@@ -20,17 +20,23 @@ use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot};
 use nagi_ui::interaction::KeyCode;
 use nagi_ui::{AccessibleField, AccessibleRole, ColorRole, KeyboardOperation};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 mod agenda_keys;
 mod agenda_layout;
 mod dates;
+mod delete_time;
 mod detail;
+mod discard;
+mod editor_caret;
 mod editor_focus;
 mod field_errors;
+mod queued_input;
 mod save_failure;
 mod stale_key;
+mod typing;
 
 const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const LABELS: [&str; 5] = [
@@ -199,7 +205,7 @@ fn editor_fields_error_and_hint_never_cover_each_other() {
                         invalid,
                         "error: {context}"
                     );
-                    assert_hint_readable(&frame, locale, "calendar.edit_hint", &context);
+                    assert_hint_readable(&frame, locale, "calendar.edit_text_hint", &context);
                 }
             }
         }
@@ -235,7 +241,7 @@ fn focused_editor_field_stays_visible_when_not_all_fields_fit() {
                 .is_some(),
                 "{context}"
             );
-            assert_hint_readable(&frame, locale, "calendar.edit_hint", &context);
+            assert_hint_readable(&frame, locale, "calendar.edit_text_hint", &context);
         }
     }
 }
@@ -281,7 +287,7 @@ fn a_very_low_editor_drops_whole_lines_instead_of_overlapping_them() {
                         invalid && height >= 34,
                         "error: {context}"
                     );
-                    let hint = text(locale, "calendar.edit_hint");
+                    let hint = text(locale, "calendar.edit_text_hint");
                     let parts = hint.split("  ").count();
                     let readable = hint
                         .split("  ")
@@ -400,6 +406,9 @@ fn title_only_editor_exposes_and_draws_one_field() {
 struct MemoryOwner {
     snapshot: Snapshot,
     writes: usize,
+    reads: usize,
+    /// Set by a test to refuse every read from then on.
+    session_over: Arc<AtomicBool>,
     /// How the next writes go wrong. Later ones are applied.
     failures: std::collections::VecDeque<WriteFailure>,
     elsewhere: Arc<Elsewhere>,
@@ -424,6 +433,8 @@ impl MemoryOwner {
         Self {
             snapshot,
             writes: 0,
+            reads: 0,
+            session_over: Default::default(),
             failures: Default::default(),
             elsewhere: Arc::new(Elsewhere {
                 next: Mutex::new(None),
@@ -442,6 +453,10 @@ impl MemoryOwner {
 
 impl CalendarSnapshotProvider for MemoryOwner {
     fn read_snapshot(&mut self) -> Result<Option<Snapshot>, SnapshotProviderError> {
+        self.reads += 1;
+        if self.session_over.load(Ordering::SeqCst) {
+            return Err(SnapshotProviderError::Unavailable);
+        }
         let next = self.elsewhere.next.lock().unwrap().take();
         if let Some(next) = next {
             // This read still answers with the old snapshot, once the test has
@@ -573,6 +588,18 @@ fn run_product(
 ) -> MemoryOwner {
     const ESCAPE: u16 = 1;
     run_product_until(size, owner, drive, &[ESCAPE])
+}
+
+/// Leaves an editor whose input was changed: Escape asks first, then discards.
+/// Returns the screen after that.
+fn discard(next_frame: &mut dyn FnMut(&[u16]) -> InitialFrame) -> InitialFrame {
+    const ESCAPE: u16 = 1;
+    let question = text(Locale::EnUs, "calendar.discard_confirm");
+    let asked = next_frame(&[ESCAPE]);
+    assert!(find(&asked, question, ColorRole::TextSecondary).is_some());
+    let left = next_frame(&[ESCAPE]);
+    assert!(find(&left, question, ColorRole::TextSecondary).is_none());
+    left
 }
 
 /// The `last` keys must close the product without another frame.

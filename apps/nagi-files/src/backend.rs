@@ -268,6 +268,21 @@ pub trait FilesystemProvider {
         name: &FileName,
         cancellation: &CancellationToken,
     ) -> Result<FileEntry, FilesError>;
+    /// Copies an entry while polling its owner for cancellation throughout
+    /// the provider work. The default checks only before delegating; providers
+    /// that can run long copies override this hook and remove a partial
+    /// destination before returning after cancellation or activity failure.
+    fn copy_cancellable(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        check_active()?;
+        self.copy(source, destination, name, cancellation)
+    }
     fn move_item(
         &mut self,
         source: &Location,

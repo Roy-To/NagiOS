@@ -6,10 +6,11 @@
 //! arrives through the existing trusted Desktop launch arguments; it is not
 //! part of the SurfaceReady wire contract.
 
-use nagi_calendar_canvas_adapter::{render_agenda, AgendaCanvas, AgendaCanvasRect};
-use nagi_calendar_core::agenda::AgendaViewModel;
+use nagi_calendar_canvas_adapter::{AgendaCanvas, AgendaCanvasRect};
 use nagi_calendar_core::day_view::DisplayPolicy;
-use nagi_calendar_core::model::{Event, EventId, Schedule};
+#[cfg(test)]
+use nagi_calendar_core::model::EventId;
+use nagi_calendar_core::model::{Event, Schedule};
 use nagi_calendar_core::time::{Date, LocalDateTime, DAY, SECOND};
 use nagi_calendar_input_adapter::{CalendarEditor, EditorProblem};
 use nagi_desktop_surface_contract::SurfaceReady;
@@ -17,8 +18,8 @@ use nagi_localization::{text, Locale};
 use nagi_ui::interaction::ComponentKind;
 use nagi_ui::text::MessageKey;
 use nagi_ui::{
-    color, role_for_component, AccessibleField, AccessibleNode, AccessibleState, Color, ColorRole,
-    KeyboardOperation, ThemeMode, TypeRole,
+    color, role_for_component, spacing, typography, AccessibleField, AccessibleNode,
+    AccessibleState, Color, ColorRole, KeyboardOperation, SpacingRole, ThemeMode, TypeRole,
 };
 
 #[path = "../../nagi-init/src/font_japanese_generated.rs"]
@@ -35,6 +36,8 @@ const EDITOR_LABELS: [&str; 5] = [
     "calendar.field.end_date",
     "calendar.field.end_time",
 ];
+/// How many characters after the caret of a long value stay in view.
+const CARET_LOOKAHEAD: usize = 3;
 const EDITOR_VALUE_X: i32 = 142;
 const EDITOR_BOX_HEIGHT: i32 = 18;
 const EDITOR_ROW_PITCH: i32 = 23;
@@ -163,6 +166,7 @@ enum AgendaLines {
     None,
 }
 
+#[cfg(test)]
 pub(super) fn agenda(
     ready: SurfaceReady,
     locale: Locale,
@@ -172,12 +176,33 @@ pub(super) fn agenda(
     selected_event: Option<&EventId>,
     policy: &DisplayPolicy,
 ) -> AgendaView {
+    let selected_index =
+        selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
+    agenda_with_selected_index(
+        ready,
+        locale,
+        day,
+        clock_missing,
+        rows,
+        selected_index,
+        policy,
+    )
+}
+
+pub(super) fn agenda_with_selected_index(
+    ready: SurfaceReady,
+    locale: Locale,
+    day: Date,
+    clock_missing: bool,
+    rows: &[Event],
+    selected_index: Option<usize>,
+    policy: &DisplayPolicy,
+) -> AgendaView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let screen = agenda_screen(rows.is_empty());
     let heading = format!("{} {}", text(locale, screen.name.as_str()), full_date(day));
-    let selected_index =
-        selected_event.and_then(|event_id| rows.iter().position(|event| &event.id == event_id));
+    let selected_index = selected_index.filter(|&index| index < rows.len());
     let names_selection = selected_index.is_some_and(|index| {
         let room = i32::from(width) - 2 * (8 + ROW_PADDING);
         !shown_start(&rows[index].draft.title, room)
@@ -274,23 +299,37 @@ pub(super) fn agenda(
             visible
         } else {
             let bounds = AgendaCanvasRect::new(8, top, i32::from(width) - 16, bottom - top);
-            let mut draw_from = |first: usize| {
-                let mut agenda = AgendaViewModel::new(&rows[first..]);
-                if let Some(event_id) = selected_event {
-                    agenda.select_event(event_id);
-                }
-                render_agenda(&mut canvas, bounds, &agenda, ThemeMode::Light, |schedule| {
-                    schedule_label(schedule, day, policy, locale)
-                })
+            canvas.fill_rect(bounds, color(ThemeMode::Light, ColorRole::Canvas));
+            canvas.frame_rect(bounds, color(ThemeMode::Light, ColorRole::Border));
+            let row_height = agenda_row_height();
+            let visible = if row_height > 0 {
+                (bounds.height / row_height).max(0) as usize
+            } else {
+                0
             };
-            // The renderer reports how many rows fit. When the selection is
-            // below them, redraw with the selected row last.
-            let visible = draw_from(0);
-            if let Some(selected) = selected_index.filter(|&index| visible > 0 && index >= visible)
-            {
-                draw_from(selected + 1 - visible);
+            let first = selected_index.map_or(0, |index| (index + 1).saturating_sub(visible));
+            let count = rows.len().saturating_sub(first).min(visible);
+            for (offset, event) in rows[first..].iter().take(count).enumerate() {
+                let index = first + offset;
+                let row_bounds = AgendaCanvasRect::new(
+                    bounds.x,
+                    bounds
+                        .y
+                        .saturating_add((offset as i32).saturating_mul(row_height)),
+                    bounds.width,
+                    row_height,
+                );
+                render_agenda_row(
+                    &mut canvas,
+                    row_bounds,
+                    event,
+                    selected_index == Some(index),
+                    day,
+                    policy,
+                    locale,
+                );
             }
-            visible
+            count
         };
         (canvas, shown)
     };
@@ -320,6 +359,64 @@ pub(super) fn agenda(
     }
 }
 
+fn agenda_row_height() -> i32 {
+    let horizontal_padding = i32::from(spacing(SpacingRole::Small));
+    let line_gap = i32::from(spacing(SpacingRole::XSmall));
+    let title_line_height = i32::from(typography(TypeRole::BodyStrong).line_height_px);
+    let schedule_line_height = i32::from(typography(TypeRole::SecondaryBody).line_height_px);
+    horizontal_padding * 2 + title_line_height + line_gap + schedule_line_height
+}
+
+fn render_agenda_row(
+    canvas: &mut Canvas,
+    bounds: AgendaCanvasRect,
+    event: &Event,
+    selected: bool,
+    day: Date,
+    policy: &DisplayPolicy,
+    locale: Locale,
+) {
+    let horizontal_padding = i32::from(spacing(SpacingRole::Small));
+    let vertical_padding = horizontal_padding;
+    let line_gap = i32::from(spacing(SpacingRole::XSmall));
+    let title_line_height = i32::from(typography(TypeRole::BodyStrong).line_height_px);
+    let schedule_line_height = i32::from(typography(TypeRole::SecondaryBody).line_height_px);
+    let text_width = bounds.width.saturating_sub(horizontal_padding * 2).max(0);
+    let (surface, border, title_role) = if selected {
+        (ColorRole::Selection, ColorRole::Focus, TypeRole::BodyStrong)
+    } else {
+        (ColorRole::Surface, ColorRole::Border, TypeRole::Body)
+    };
+    canvas.fill_rect(bounds, color(ThemeMode::Light, surface));
+    canvas.frame_rect(bounds, color(ThemeMode::Light, border));
+    AgendaCanvas::text(
+        canvas,
+        AgendaCanvasRect::new(
+            bounds.x.saturating_add(horizontal_padding),
+            bounds.y.saturating_add(vertical_padding),
+            text_width,
+            title_line_height,
+        ),
+        &event.draft.title,
+        color(ThemeMode::Light, ColorRole::TextPrimary),
+        title_role,
+    );
+    AgendaCanvas::text(
+        canvas,
+        AgendaCanvasRect::new(
+            bounds.x.saturating_add(horizontal_padding),
+            bounds
+                .y
+                .saturating_add(vertical_padding + title_line_height + line_gap),
+            text_width,
+            schedule_line_height,
+        ),
+        &schedule_label(&event.draft.schedule, day, policy, locale),
+        color(ThemeMode::Light, ColorRole::TextSecondary),
+        TypeRole::SecondaryBody,
+    );
+}
+
 /// Why the editor cannot save the event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EditorError {
@@ -338,6 +435,8 @@ pub(super) enum EditorError {
     EventChanged,
     /// Another writer deleted the event since the editor opened.
     EventDeleted,
+    /// Escape would discard changed input. Pressed again it does.
+    DiscardAsked,
 }
 
 impl From<EditorProblem> for EditorError {
@@ -361,6 +460,7 @@ impl EditorError {
             Self::NotSaved => "calendar.save_failed",
             Self::EventChanged => "calendar.event_changed",
             Self::EventDeleted => "calendar.event_deleted",
+            Self::DiscardAsked => "calendar.discard_confirm",
         })
     }
 
@@ -422,6 +522,24 @@ fn editor_form(editor: &CalendarEditor, error: Option<EditorError>) -> EditorFor
     EditorForm { fields, error }
 }
 
+/// The question whether to discard the input, wrapped for a screen of its own.
+/// `None` where the surface is too small to show all of it.
+fn discard_question(ready: SurfaceReady, locale: Locale) -> Option<Vec<String>> {
+    let width = i32::from(ready.max_width.min(DEFAULT_WIDTH)) - 16;
+    let height = i32::from(ready.max_height.min(DEFAULT_HEIGHT));
+    let question = text(locale, EditorError::DiscardAsked.message().as_str());
+    let lines = wrap_text(question, width);
+    let fits = lines.len() as i32 * (GLYPH_HEIGHT + 2) - 2 <= height
+        && lines.iter().all(|line| text_width(line) <= width);
+    fits.then_some(lines)
+}
+
+/// Whether the editor can ask before it discards the input. Where it cannot,
+/// Escape must not discard it.
+pub(super) fn can_ask_to_discard(ready: SurfaceReady, locale: Locale) -> bool {
+    discard_question(ready, locale).is_some()
+}
+
 pub(super) fn event_editor(
     ready: SurfaceReady,
     locale: Locale,
@@ -447,7 +565,10 @@ pub(super) fn event_editor(
 
     // Lay out from the bottom: hint, then a line kept free for the error, then
     // the fields in what remains, so none of them can cover another.
-    let hint_lines = wrap_hint(text(locale, "calendar.edit_hint"), i32::from(width) - 16);
+    let hint_lines = wrap_hint(
+        text(locale, "calendar.edit_text_hint"),
+        i32::from(width) - 16,
+    );
     let line_pitch = GLYPH_HEIGHT + 2;
     let bottom = i32::from(height);
     let hint_y = bottom - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
@@ -470,6 +591,25 @@ pub(super) fn event_editor(
     } else {
         (false, false, None, bottom)
     };
+    if error == Some(EditorError::DiscardAsked) {
+        let question = text(locale, EditorError::DiscardAsked.message().as_str());
+        let beside_field = error_y.is_some() && 12 + text_width(question) <= i32::from(width);
+        if let Some(lines) = discard_question(ready, locale).filter(|_| !beside_field) {
+            // The next Escape answers it, so it goes before the edited field.
+            let line_pitch = GLYPH_HEIGHT + 2;
+            let used = lines.len() as i32 * line_pitch - 2;
+            let top = ((bottom - used) / 2).min(8);
+            for (row, line) in lines.iter().enumerate() {
+                let y = top + row as i32 * line_pitch;
+                canvas.text(8, y, line, rgba(ColorRole::TextSecondary));
+            }
+            return InitialFrame {
+                width,
+                height,
+                rgba8: canvas.rgba8,
+            };
+        }
+    }
     if show_title {
         canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
     }
@@ -523,9 +663,26 @@ pub(super) fn event_editor(
             text(locale, field.control.name.as_str()),
             rgba(ColorRole::TextSecondary),
         );
-        // Typing appends to the value, so keep its end in view while focused.
+        // Keep the place where typing goes in view while focused, with some of
+        // the text after it.
         let shown = if focused {
-            fitting_end(value, value_width)
+            let caret = editor.caret().unwrap_or(value.len());
+            let (before, after) = value.split_at(caret);
+            let next = after.char_indices().nth(CARET_LOOKAHEAD);
+            let next = &after[..next.map_or(after.len(), |(index, _)| index)];
+            let before = fitting_end(before, value_width - text_width(next));
+            if editor.caret().is_some() && value_width > 0 {
+                // Between two characters only the last column of the first is free.
+                let inside = i32::from(!after.is_empty());
+                canvas.fill(
+                    EDITOR_VALUE_X + text_width(before) - inside,
+                    box_y + 5,
+                    1,
+                    GLYPH_HEIGHT + 2,
+                    rgba(ColorRole::Focus),
+                );
+            }
+            fitting_start(&value[caret - before.len()..], value_width)
         } else {
             fitting_start(value, value_width)
         };
@@ -574,7 +731,14 @@ pub(super) enum DetailMode {
 /// readable wherever the question was.
 /// `scrolls` is set when the text runs past the screen.
 fn detail_screen(mode: DetailMode, scrolls: bool) -> AccessibleNode {
+    detail_screen_for_event(mode, scrolls, false)
+}
+
+fn detail_screen_for_event(mode: DetailMode, scrolls: bool, repeated: bool) -> AccessibleNode {
     let (component, hint) = match (mode, scrolls) {
+        (DetailMode::ConfirmDelete, _) if repeated => {
+            (ComponentKind::Dialog, "calendar.repeat_delete_hint")
+        }
         (DetailMode::ConfirmDelete, _) => (ComponentKind::Dialog, "calendar.delete_hint"),
         (DetailMode::DeleteFailed, _) => (ComponentKind::ErrorState, "calendar.save_failed"),
         (DetailMode::Read, false) => (ComponentKind::Panel, "calendar.detail_hint"),
@@ -634,7 +798,7 @@ pub(super) fn event_detail(
         rgba(ColorRole::Canvas),
     );
 
-    let screen = detail_screen(mode, false);
+    let screen = detail_screen_for_event(mode, false, event.draft.recurrence.is_some());
     let about_delete = mode != DetailMode::Read;
     let hint_width = i32::from(width) - 16;
     let hint_lines = detail_hint_lines(&screen, locale, hint_width);
@@ -669,10 +833,19 @@ pub(super) fn event_detail(
             bottom = low - 2;
         }
     }
-    let count = blocks.len() as i32;
     let line_room = |top: i32, gap: i32, count: i32| {
         (bottom - top + 2 - gap * (count - 1)).div_euclid(line_pitch)
     };
+    // A delete should show when the event is. Where the time is not whole below
+    // one line of the title, the description goes first, then the place.
+    while about_delete && blocks.len() > 2 {
+        let count = blocks.len() as i32;
+        if line_room(8, DETAIL_TIGHT_GAP, count) >= count - 1 + blocks[1].len() as i32 {
+            break;
+        }
+        blocks.pop();
+    }
+    let count = blocks.len() as i32;
     let line_count = |blocks: &[Vec<String>]| blocks.iter().map(Vec::len).sum::<usize>() as i32;
     // Neither scrolls. Where it cannot show everything, a
     // field name that takes a line of its own gives way to the field's text.
@@ -688,10 +861,15 @@ pub(super) fn event_detail(
     let wanted = line_count(&blocks);
     // The heading also gives way where the event's title and time are whole
     // only without it: a delete should not hide when the event ends.
+    // Where the title is too long for that, one line of it is enough.
     let named = line_count(&blocks[..2]) + count - 2;
-    let heading_cuts_time = about_delete
-        && line_room(22, DETAIL_TIGHT_GAP, count) < named
-        && line_room(8, DETAIL_TIGHT_GAP, count) >= named;
+    let time_named = count - 1 + blocks[1].len() as i32;
+    let only_without_heading = |lines: i32| {
+        line_room(22, DETAIL_TIGHT_GAP, count) < lines
+            && line_room(8, DETAIL_TIGHT_GAP, count) >= lines
+    };
+    let heading_cuts_time =
+        about_delete && (only_without_heading(named) || only_without_heading(time_named));
     let (show_name, top, gap) = if line_room(34, 13, count) >= wanted {
         (true, 34, 13)
     } else if !heading_cuts_time && line_room(22, DETAIL_TIGHT_GAP, count) >= count {
@@ -730,13 +908,19 @@ pub(super) fn event_detail(
             rgba(ColorRole::TextPrimary),
         );
     }
-    // Every shown block has one line; the first ones get the rest.
+    // Every shown block has one line. The time gets the rest first, then the
+    // others from the first one down.
     let mut spare = (line_room(top, gap, shown) - shown).max(0) as usize;
+    let mut extras = vec![0; shown as usize];
+    for index in [1, 0].into_iter().chain(2..extras.len()) {
+        if let Some(extra) = extras.get_mut(index) {
+            *extra = (blocks[index].len() - 1).min(spare);
+            spare -= *extra;
+        }
+    }
     let mut y = top;
     let mut names_event = false;
-    for (index, lines) in blocks.iter().take(shown as usize).enumerate() {
-        let extra = (lines.len() - 1).min(spare);
-        spare -= extra;
+    for (index, (lines, extra)) in blocks.iter().zip(extras).enumerate() {
         let role = if index == 0 {
             ColorRole::TextPrimary
         } else {

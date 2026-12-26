@@ -1353,6 +1353,9 @@ where
             || snapshot.records().iter().any(|record| {
                 record.estimated_bytes() > self.quota.max_notification_bytes
                     || !ids.insert(record.id)
+                    // Restored and migrated data must already satisfy the
+                    // persistence-boundary redaction rule.
+                    || !record.respects_storage_redaction()
             })
         {
             self.read_only_profiles.push(profile.clone());

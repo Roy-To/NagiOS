@@ -22,13 +22,15 @@ use nagi_calendar_core::{
 #[cfg(unix)]
 use crate::initial_screen::{DetailMode, EditorError};
 #[cfg(unix)]
-use nagi_calendar_core::agenda::AgendaViewModel;
+use nagi_calendar_core::model::{OccurrenceKey, Schedule, ZoneContext};
 #[cfg(unix)]
-use nagi_calendar_core::time::Date;
+use nagi_calendar_core::recurrence::{self, ExpansionLimits};
 #[cfg(unix)]
-use nagi_calendar_input_adapter::{
-    AgendaKeyboardAction, AgendaKeyboardAdapter, CalendarEditor, CalendarKey, EditorAction,
+use nagi_calendar_core::time::{
+    Date, FixedOffsetResolver, ResolveChoice, TimeZoneResolver, ZoneId,
 };
+#[cfg(unix)]
+use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey, EditorAction};
 #[cfg(unix)]
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputKind,
@@ -46,6 +48,125 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PRODUCT_CALENDAR_IDENTIFIER: &[u8] = b"org.nagi.calendar";
+
+#[cfg(unix)]
+const AGENDA_LIMIT: usize = 1_000;
+#[cfg(unix)]
+const RECURRENCE_SCAN_LIMIT: usize = 65_536;
+/// Received inputs that wait for the loop. When it is full the stream itself
+/// holds the next ones back, so that none is dropped here.
+#[cfg(unix)]
+const INPUT_QUEUE_CAPACITY: usize = 32;
+/// The most waiting inputs, presses and releases, taken into one frame, so that
+/// text shows and the Session is checked while typing goes on.
+#[cfg(unix)]
+const MAX_WAITING_INPUTS_PER_FRAME: usize = 64;
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AgendaSelection {
+    event_id: EventId,
+    occurrence: OccurrenceKey,
+}
+
+#[cfg(unix)]
+struct AgendaProjection {
+    day: Option<Date>,
+    source: Vec<Event>,
+    events: Vec<Event>,
+    occurrences: Vec<OccurrenceKey>,
+}
+
+#[cfg(unix)]
+impl AgendaProjection {
+    fn new() -> Self {
+        Self {
+            day: None,
+            source: Vec::new(),
+            events: Vec::new(),
+            occurrences: Vec::new(),
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        source: &[Event],
+        day: Date,
+        policy: &DisplayPolicy,
+        resolver: &dyn TimeZoneResolver,
+    ) -> Result<()> {
+        if self.day == Some(day) && self.source == source {
+            return Ok(());
+        }
+        let (events, occurrences) = project_agenda_rows(source, day, policy, resolver)?;
+        self.day = Some(day);
+        self.source = source.to_vec();
+        self.events = events;
+        self.occurrences = occurrences;
+        Ok(())
+    }
+
+    fn reconcile(&self, selected: &mut Option<AgendaSelection>) -> Option<usize> {
+        if let Some(index) = selected
+            .as_ref()
+            .and_then(|selection| selection_index(&self.events, &self.occurrences, selection))
+        {
+            return Some(index);
+        }
+        *selected =
+            (!self.events.is_empty()).then(|| selection_at(&self.events, &self.occurrences, 0));
+        selected.as_ref().map(|_| 0)
+    }
+}
+
+#[cfg(unix)]
+fn selection_at(events: &[Event], occurrences: &[OccurrenceKey], index: usize) -> AgendaSelection {
+    AgendaSelection {
+        event_id: events[index].id.clone(),
+        occurrence: occurrences[index],
+    }
+}
+
+#[cfg(unix)]
+fn selection_index(
+    events: &[Event],
+    occurrences: &[OccurrenceKey],
+    selection: &AgendaSelection,
+) -> Option<usize> {
+    events
+        .iter()
+        .zip(occurrences)
+        .position(|(event, occurrence)| {
+            event.id == selection.event_id && *occurrence == selection.occurrence
+        })
+}
+
+#[cfg(unix)]
+fn move_agenda_selection(
+    events: &[Event],
+    occurrences: &[OccurrenceKey],
+    selected: &mut Option<AgendaSelection>,
+    forward: bool,
+) -> Option<EventId> {
+    let row_count = events.len().min(occurrences.len());
+    if row_count == 0 {
+        *selected = None;
+        return None;
+    }
+    let current = selected
+        .as_ref()
+        .and_then(|selection| selection_index(events, occurrences, selection))
+        .unwrap_or(0);
+    let next = if forward {
+        (current + 1) % row_count
+    } else if current == 0 {
+        row_count - 1
+    } else {
+        current - 1
+    };
+    *selected = Some(selection_at(events, occurrences, next));
+    Some(events[next].id.clone())
+}
 
 /// C1 rejects an operation because the exact Session-bound Calendar provider
 /// is no longer live or could not be resolved.
@@ -426,6 +547,11 @@ impl CalendarProductRuntime {
             return self.wait_until_closed();
         };
         let policy = DisplayPolicy::tokyo().map_err(calendar_ui_error)?;
+        let recurrence_resolver = FixedOffsetResolver::new(
+            ZoneId::new("Asia/Tokyo").map_err(calendar_ui_error)?,
+            9 * 3_600,
+        )
+        .map_err(calendar_ui_error)?;
         self.refresh_session()
             .map_err(|_| unavailable_store_error())?;
         let events = self
@@ -435,7 +561,8 @@ impl CalendarProductRuntime {
         let (mut day, clock_missing) = policy
             .initial_date(&ProductRealtimeClock, None, &events)
             .map_err(calendar_ui_error)?;
-        let mut selected_event: Option<EventId> = None;
+        let mut selected: Option<AgendaSelection> = None;
+        let mut projection = AgendaProjection::new();
         let mut detail_event_id: Option<EventId> = None;
         let mut detail: Option<Event> = None;
         let mut editor: Option<ProductEditor> = None;
@@ -450,7 +577,7 @@ impl CalendarProductRuntime {
         );
         let store = &mut self.store;
         let ready = self.ready;
-        let (input_sender, input_events) = std::sync::mpsc::sync_channel(32);
+        let (input_sender, input_events) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
 
         std::thread::scope(|scope| {
             scope.spawn(move || loop {
@@ -464,6 +591,8 @@ impl CalendarProductRuntime {
             let result = (|| {
                 let mut events = events;
                 let mut last_frame: Option<crate::initial_screen::InitialFrame> = None;
+                // Received while typing was taken together, but not a part of it.
+                let mut held_back = None;
                 loop {
                     if detail_event_id.is_none() {
                         detail_mode = DetailMode::Read;
@@ -476,7 +605,11 @@ impl CalendarProductRuntime {
                             locale,
                             current_editor.editor(),
                             current_editor.is_create(),
-                            current_editor.outdated(detail.as_ref()).or(editor_error),
+                            // The question comes first, as the next key answers it.
+                            editor_error
+                                .filter(|error| *error == EditorError::DiscardAsked)
+                                .or(current_editor.outdated(detail.as_ref()))
+                                .or(editor_error),
                         )
                     } else if let Some(event) = detail.as_ref() {
                         let view = crate::initial_screen::event_detail(
@@ -494,21 +627,17 @@ impl CalendarProductRuntime {
                         }
                         view.frame
                     } else {
-                        let rows = day_view::list_day(&events, day, &policy, 1_000)
+                        projection
+                            .refresh(&events, day, &policy, &recurrence_resolver)
                             .map_err(calendar_ui_error)?;
-                        if !selected_event
-                            .as_ref()
-                            .is_some_and(|id| rows.iter().any(|event| &event.id == id))
-                        {
-                            selected_event = rows.first().map(|event| event.id.clone());
-                        }
-                        let view = crate::initial_screen::agenda(
+                        let selected_index = projection.reconcile(&mut selected);
+                        let view = crate::initial_screen::agenda_with_selected_index(
                             ready,
                             locale,
                             day,
                             clock_missing,
-                            &rows,
-                            selected_event.as_ref(),
+                            &projection.events,
+                            selected_index,
                             &policy,
                         );
                         shows_selection = view.shows_selection;
@@ -526,7 +655,11 @@ impl CalendarProductRuntime {
                         last_frame = Some(frame);
                     }
 
-                    let input = match input_events.recv_timeout(Duration::from_millis(100)) {
+                    let received = match held_back.take() {
+                        Some(message) => Ok(message),
+                        None => input_events.recv_timeout(Duration::from_millis(100)),
+                    };
+                    let input = match received {
                         Ok(Ok(Some(input))) => input,
                         Ok(Ok(None)) => return Ok(()),
                         Ok(Err(error)) => return Err(surface_bootstrap_error(error)),
@@ -581,6 +714,34 @@ impl CalendarProductRuntime {
                         continue;
                     }
 
+                    // Typing changes nothing but the open editor. What is waiting
+                    // already is therefore taken with the check above and drawn
+                    // once. Any other input waits for that frame and its own check.
+                    if let Some(current_editor) = editor
+                        .as_mut()
+                        .filter(|_| only_types_text(input.kind, &shift))
+                    {
+                        let mut typed = current_editor.type_text(input.kind, &shift);
+                        for _ in 0..MAX_WAITING_INPUTS_PER_FRAME {
+                            match input_events.try_recv() {
+                                Ok(Ok(Some(next))) if only_types_text(next.kind, &shift) => {
+                                    shift.follow(next.kind);
+                                    typed |= current_editor.type_text(next.kind, &shift);
+                                }
+                                Ok(other) => {
+                                    held_back = Some(other);
+                                    break;
+                                }
+                                // The next frame's wait tells apart why.
+                                Err(_) => break,
+                            }
+                        }
+                        if typed {
+                            editor_error = None;
+                        }
+                        continue;
+                    }
+
                     let SurfaceInputKind::Key {
                         code,
                         pressed: true,
@@ -590,20 +751,26 @@ impl CalendarProductRuntime {
                     };
 
                     if let Some(mut current_editor) = editor.take() {
-                        let Some(key) = calendar_key(code) else {
+                        let Some(key) = editor_key(code, shift.is_held()) else {
                             editor = Some(current_editor);
                             continue;
-                        };
-                        let key = match key {
-                            CalendarKey::Navigation(KeyCode::Tab) if shift.is_held() => {
-                                CalendarKey::Navigation(KeyCode::ArrowUp)
-                            }
-                            key => key,
                         };
                         match current_editor.editor_mut().handle(key) {
                             EditorAction::Continue => {
                                 editor = Some(current_editor);
                                 editor_error = None;
+                            }
+                            EditorAction::Cancel
+                                if current_editor.has_unsaved_input()
+                                    && editor_error != Some(EditorError::DiscardAsked) =>
+                            {
+                                editor = Some(current_editor);
+                                // Escape must not answer a question that is not
+                                // on the screen, so without room for it the
+                                // input stays until it is saved or removed.
+                                if crate::initial_screen::can_ask_to_discard(ready, locale) {
+                                    editor_error = Some(EditorError::DiscardAsked);
+                                }
                             }
                             EditorAction::Cancel => editor_error = None,
                             EditorAction::Submit => match current_editor.editor_mut().submit() {
@@ -614,7 +781,10 @@ impl CalendarProductRuntime {
                                 Ok(draft) => match current_editor.save(store, draft) {
                                     Ok(saved) => {
                                         day = agenda_day(&saved, day, &policy);
-                                        selected_event = Some(saved.id.clone());
+                                        selected = Some(AgendaSelection {
+                                            event_id: saved.id.clone(),
+                                            occurrence: saved.draft.schedule.key(),
+                                        });
                                         detail_event_id = Some(saved.id.clone());
                                         detail = Some(saved);
                                         detail_scroll = 0;
@@ -647,10 +817,10 @@ impl CalendarProductRuntime {
                         let confirm_delete = detail_mode == DetailMode::ConfirmDelete;
                         if !confirm_delete && calendar_key(code) == Some(CalendarKey::Text('e')) {
                             let event = detail.as_ref().ok_or_else(unavailable_store_error)?;
-                            editor = Some(ProductEditor::Edit {
-                                editor: CalendarEditor::edit(event.draft.clone()),
-                                original: event.clone(),
-                            });
+                            editor = Some(ProductEditor::new(
+                                CalendarEditor::edit(event.draft.clone()),
+                                Some(event.clone()),
+                            ));
                             editor_error = None;
                             continue;
                         }
@@ -666,7 +836,7 @@ impl CalendarProductRuntime {
                                         detail_event_id = None;
                                         detail = None;
                                         detail_mode = DetailMode::Read;
-                                        selected_event = None;
+                                        selected = None;
                                         events = store
                                             .list(&calendar_id, 1_000)
                                             .map_err(|_| unavailable_store_error())?;
@@ -694,10 +864,9 @@ impl CalendarProductRuntime {
                         return Ok(());
                     }
                     if calendar_key(code) == Some(CalendarKey::Text('n')) {
-                        editor = Some(ProductEditor::Create(
-                            CalendarEditor::new(calendar_id.clone(), day)
-                                .map_err(calendar_ui_error)?,
-                        ));
+                        let new_event = CalendarEditor::new(calendar_id.clone(), day)
+                            .map_err(calendar_ui_error)?;
+                        editor = Some(ProductEditor::new(new_event, None));
                         editor_error = None;
                         continue;
                     }
@@ -705,35 +874,32 @@ impl CalendarProductRuntime {
                         28 | 96 if !shows_selection => {}
                         105 => day = day.add_days(-1).map_err(calendar_ui_error)?,
                         106 => day = day.add_days(1).map_err(calendar_ui_error)?,
-                        103 | 108 | 28 | 96 => {
-                            let rows = day_view::list_day(&events, day, &policy, 1_000)
+                        103 | 108 => {
+                            projection
+                                .refresh(&events, day, &policy, &recurrence_resolver)
                                 .map_err(calendar_ui_error)?;
-                            let mut agenda = AgendaViewModel::new(&rows);
-                            if let Some(event_id) = selected_event.as_ref() {
-                                agenda.select_event(event_id);
-                            }
-                            let keyboard = AgendaKeyboardAdapter::new(&mut agenda);
-                            let key = match code {
-                                103 => KeyCode::ArrowUp,
-                                108 => KeyCode::ArrowDown,
-                                _ => KeyCode::Enter,
+                            move_agenda_selection(
+                                &projection.events,
+                                &projection.occurrences,
+                                &mut selected,
+                                code == 108,
+                            );
+                        }
+                        28 | 96 => {
+                            projection
+                                .refresh(&events, day, &policy, &recurrence_resolver)
+                                .map_err(calendar_ui_error)?;
+                            let Some(index) = projection.reconcile(&mut selected) else {
+                                continue;
                             };
-                            match keyboard.handle_key(key, &mut agenda) {
-                                Some(AgendaKeyboardAction::SelectionChanged(event_id)) => {
-                                    selected_event = Some(event_id);
-                                }
-                                Some(AgendaKeyboardAction::Open(event_id)) => {
-                                    detail = Some(
-                                        store
-                                            .get(&event_id)
-                                            .map_err(|_| unavailable_store_error())?,
-                                    );
-                                    detail_event_id = Some(event_id.clone());
-                                    detail_scroll = 0;
-                                    selected_event = Some(event_id);
-                                }
-                                None => {}
-                            }
+                            let event_id = projection.events[index].id.clone();
+                            detail = Some(
+                                store
+                                    .get(&event_id)
+                                    .map_err(|_| unavailable_store_error())?,
+                            );
+                            detail_event_id = Some(event_id);
+                            detail_scroll = 0;
                         }
                         _ => {}
                     }
@@ -753,48 +919,154 @@ impl CalendarProductRuntime {
     }
 }
 
+/// Project the original stored events onto one display day without changing
+/// the stored drafts. Recurrence expansion supplies each occurrence's shifted
+/// schedule; the row keeps the series EventId so opening it still resolves the
+/// canonical event through the owner store.
 #[cfg(unix)]
-enum ProductEditor {
-    Create(CalendarEditor),
-    Edit {
-        editor: CalendarEditor,
-        original: Event,
-    },
+fn project_agenda_rows(
+    events: &[Event],
+    day: Date,
+    policy: &DisplayPolicy,
+    resolver: &dyn TimeZoneResolver,
+) -> nagi_calendar_core::Result<(Vec<Event>, Vec<OccurrenceKey>)> {
+    if events.len() > AGENDA_LIMIT {
+        return Err(Error::OutputLimitExceeded);
+    }
+    let window = policy.day_bounds(day)?;
+    let context = ZoneContext {
+        zone: ZoneId::new("Asia/Tokyo")?,
+        choice: ResolveChoice::Reject,
+    };
+    let mut rows = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        let remaining_rows = AGENDA_LIMIT - rows.len();
+        let future_events = events.len() - index - 1;
+        let event_limit = remaining_rows.saturating_sub(future_events);
+        let occurrences = match recurrence::expand(
+            &event.draft,
+            window,
+            resolver,
+            Some(&context),
+            ExpansionLimits {
+                max_scan: RECURRENCE_SCAN_LIMIT,
+                max_output: event_limit,
+            },
+        ) {
+            Ok(occurrences) if occurrences.len() <= event_limit => occurrences,
+            Ok(_) | Err(Error::ScanLimitExceeded | Error::OutputLimitExceeded) => {
+                if day_view::occurs_on(event, day, policy)? {
+                    let interval = policy.display_interval(&event.draft.schedule)?;
+                    let all_day = matches!(&event.draft.schedule, Schedule::AllDay { .. });
+                    rows.push((all_day, interval, event.clone(), event.draft.schedule.key()));
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for occurrence in occurrences {
+            let mut row = event.clone();
+            row.draft.schedule = occurrence.schedule;
+            let all_day = matches!(&row.draft.schedule, Schedule::AllDay { .. });
+            rows.push((all_day, occurrence.interval, row, occurrence.original_key));
+        }
+    }
+    rows.sort_unstable_by(|left, right| {
+        (!left.0, left.1.start(), left.1.end(), &left.2.id).cmp(&(
+            !right.0,
+            right.1.start(),
+            right.1.end(),
+            &right.2.id,
+        ))
+    });
+    Ok(rows
+        .into_iter()
+        .map(|(_, _, event, occurrence)| (event, occurrence))
+        .unzip())
+}
+
+#[cfg(all(test, unix))]
+fn agenda_rows(
+    events: &[Event],
+    day: Date,
+    policy: &DisplayPolicy,
+    resolver: &dyn TimeZoneResolver,
+) -> nagi_calendar_core::Result<Vec<Event>> {
+    project_agenda_rows(events, day, policy, resolver).map(|(events, _)| events)
+}
+
+#[cfg(unix)]
+struct ProductEditor {
+    editor: CalendarEditor,
+    /// The event being edited, or `None` for a new one.
+    original: Option<Event>,
+    /// The fields before the user changed any.
+    opened_with: [String; 5],
 }
 
 #[cfg(unix)]
 impl ProductEditor {
-    fn editor(&self) -> &CalendarEditor {
-        match self {
-            Self::Create(editor) | Self::Edit { editor, .. } => editor,
+    fn new(editor: CalendarEditor, original: Option<Event>) -> Self {
+        Self {
+            opened_with: editor.fields().clone(),
+            editor: editor
+                .with_end_following_start()
+                .with_moving_caret()
+                .with_signs_in_title(),
+            original,
         }
+    }
+
+    fn editor(&self) -> &CalendarEditor {
+        &self.editor
     }
 
     fn editor_mut(&mut self) -> &mut CalendarEditor {
-        match self {
-            Self::Create(editor) | Self::Edit { editor, .. } => editor,
-        }
+        &mut self.editor
+    }
+
+    /// Applies an input that [`only_types_text`]. Returns whether it was a key
+    /// of the editor, and not Shift or a key let go.
+    fn type_text(&mut self, input: SurfaceInputKind, shift: &HeldShift) -> bool {
+        let SurfaceInputKind::Key {
+            code,
+            pressed: true,
+        } = input
+        else {
+            return false;
+        };
+        let Some(key) = editor_key(code, shift.is_held()) else {
+            return false;
+        };
+        let action = self.editor.handle(key);
+        debug_assert_eq!(action, EditorAction::Continue);
+        true
     }
 
     fn is_create(&self) -> bool {
-        matches!(self, Self::Create(_))
+        self.original.is_none()
+    }
+
+    /// Whether leaving the editor would lose something typed.
+    fn has_unsaved_input(&self) -> bool {
+        *self.editor.fields() != self.opened_with
     }
 
     /// Why an edit can no longer be saved, given the event as `stored` now.
     fn outdated(&self, stored: Option<&Event>) -> Option<EditorError> {
-        match (self, stored) {
-            (Self::Create(_), _) => None,
-            (Self::Edit { .. }, None) => Some(EditorError::EventDeleted),
-            (Self::Edit { original, .. }, Some(stored)) => {
+        let original = self.original.as_ref()?;
+        match stored {
+            None => Some(EditorError::EventDeleted),
+            Some(stored) => {
                 (stored.revision != original.revision).then_some(EditorError::EventChanged)
             }
         }
     }
 
     fn save(&self, store: &mut dyn EventStore, draft: EventDraft) -> Result<Event> {
-        match self {
-            Self::Create(_) => store.create(draft),
-            Self::Edit { original, .. } => store.update(&original.id, original.revision, draft),
+        match &self.original {
+            None => store.create(draft),
+            Some(original) => store.update(&original.id, original.revision, draft),
         }
     }
 }
@@ -812,8 +1084,8 @@ fn agenda_day(event: &Event, shown: Date, policy: &DisplayPolicy) -> Date {
         .unwrap_or(shown)
 }
 
-/// Which Shift keys are down. With one of them, Tab goes back a field, which
-/// the editor knows as the Up key.
+/// Which Shift keys are down. With one of them, keys type their other character
+/// and Tab goes back a field, which the editor knows as the Up key.
 #[cfg(unix)]
 #[derive(Default)]
 struct HeldShift {
@@ -836,6 +1108,73 @@ impl HeldShift {
     }
 }
 
+/// What a key means in the editor. The signs lie as on the US layout, like the
+/// letters and digits of the shared map.
+#[cfg(unix)]
+fn editor_key(code: u16, shift: bool) -> Option<CalendarKey> {
+    let (plain, shifted) = match code {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        // Num Lock is not followed: the digit keys of the keypad type digits.
+        71 => ('7', '7'),
+        72 => ('8', '8'),
+        73 => ('9', '9'),
+        75 => ('4', '4'),
+        76 => ('5', '5'),
+        77 => ('6', '6'),
+        79 => ('1', '1'),
+        80 => ('2', '2'),
+        81 => ('3', '3'),
+        82 => ('0', '0'),
+        _ => match calendar_key(code)? {
+            CalendarKey::Text(letter) => (letter, letter.to_ascii_uppercase()),
+            CalendarKey::Navigation(KeyCode::Tab) if shift => {
+                return Some(CalendarKey::Navigation(KeyCode::ArrowUp));
+            }
+            key => return Some(key),
+        },
+    };
+    Some(CalendarKey::Text(if shift { shifted } else { plain }))
+}
+
+/// Whether the input at most changes the text at the caret of an open editor.
+#[cfg(unix)]
+fn only_types_text(input: SurfaceInputKind, shift: &HeldShift) -> bool {
+    let SurfaceInputKind::Key { code, pressed } = input else {
+        return false;
+    };
+    !pressed
+        || matches!(code, 42 | 54)
+        || matches!(
+            editor_key(code, shift.is_held()),
+            Some(
+                CalendarKey::Text(_)
+                    | CalendarKey::Space
+                    | CalendarKey::Backspace
+                    | CalendarKey::Delete
+            )
+        )
+}
+
 #[cfg(unix)]
 fn calendar_key(code: u16) -> Option<CalendarKey> {
     use CalendarKey::Navigation;
@@ -845,9 +1184,11 @@ fn calendar_key(code: u16) -> Option<CalendarKey> {
         15 => Navigation(KeyCode::Tab),
         28 | 96 => Navigation(KeyCode::Enter),
         57 => CalendarKey::Space,
+        102 => Navigation(KeyCode::Home),
         103 => Navigation(KeyCode::ArrowUp),
         105 => Navigation(KeyCode::ArrowLeft),
         106 => Navigation(KeyCode::ArrowRight),
+        107 => Navigation(KeyCode::End),
         108 => Navigation(KeyCode::ArrowDown),
         111 => CalendarKey::Delete,
         _ => return calendar_login_character(code),
@@ -1016,8 +1357,9 @@ mod editor_flow_tests {
         let ns = super::product_clock_ns(std::time::Duration::from_nanos(1_000_789)).unwrap();
         let mut store = InMemoryStore::new(FixedClock(ns), SequentialIds::new(), 8).unwrap();
         let calendar = store.create_calendar("Calendar editor test", None).unwrap();
-        let mut create = ProductEditor::Create(
+        let mut create = ProductEditor::new(
             CalendarEditor::new(calendar.id.clone(), Date::new(2026, 12, 8).unwrap()).unwrap(),
+            None,
         );
         create.editor_mut().handle(CalendarKey::Text('A'));
         assert_eq!(calendar_key(57), Some(CalendarKey::Space));
@@ -1029,10 +1371,10 @@ mod editor_flow_tests {
         assert_eq!(created.draft.title, "A 1");
         assert_eq!(created.revision.get(), 1);
 
-        let mut edit = ProductEditor::Edit {
-            editor: CalendarEditor::edit(created.draft.clone()),
-            original: created.clone(),
-        };
+        let mut edit = ProductEditor::new(
+            CalendarEditor::edit(created.draft.clone()),
+            Some(created.clone()),
+        );
         edit.editor_mut().handle(CalendarKey::Text('B'));
         let edit_draft = edit.editor().draft().unwrap();
         let updated = edit.save(&mut store, edit_draft).unwrap();
@@ -1049,10 +1391,10 @@ mod editor_flow_tests {
         let original = store
             .create(EventDraft::new(calendar.id, "Before", schedule))
             .unwrap();
-        let mut stale_edit = ProductEditor::Edit {
-            editor: CalendarEditor::edit(original.draft.clone()),
-            original: original.clone(),
-        };
+        let mut stale_edit = ProductEditor::new(
+            CalendarEditor::edit(original.draft.clone()),
+            Some(original.clone()),
+        );
         stale_edit.editor_mut().handle(CalendarKey::Text('S'));
 
         let mut concurrent_draft = original.draft.clone();
@@ -1247,4 +1589,493 @@ fn surface_bootstrap_error(error: SurfaceClientError) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("Calendar surface: {error:?}"),
     )
+}
+
+#[cfg(all(test, unix))]
+mod recurrence_display_tests {
+    use super::{agenda_rows, move_agenda_selection, project_agenda_rows, selection_at};
+    use nagi_calendar_core::day_view::DisplayPolicy;
+    use nagi_calendar_core::model::{
+        CalendarId, Event, EventDraft, EventId, EventRevision, Interval, OccurrenceKey, Schedule,
+    };
+    use nagi_calendar_core::recurrence::{Frequency, Recurrence, RecurrenceBound};
+    use nagi_calendar_core::time::{
+        Date, FixedOffsetResolver, Instant, LocalDateTime, ZoneId, DAY, SECOND,
+    };
+    use std::collections::BTreeSet;
+
+    fn date(day: u8) -> Date {
+        Date::new(2026, 12, day).unwrap()
+    }
+
+    fn local(day: Date, hour: u8) -> LocalDateTime {
+        LocalDateTime::new(day, hour, 0, 0, 0).unwrap()
+    }
+
+    fn projection() -> (DisplayPolicy, FixedOffsetResolver) {
+        let policy = DisplayPolicy::tokyo().unwrap();
+        let resolver =
+            FixedOffsetResolver::new(ZoneId::new("Asia/Tokyo").unwrap(), 9 * 3600).unwrap();
+        (policy, resolver)
+    }
+
+    fn event(day: Date, recurrence: Recurrence) -> Event {
+        let mut draft = EventDraft::new(
+            CalendarId::new("cal_1").unwrap(),
+            "Repeated plan",
+            Schedule::Floating {
+                start: local(day, 9),
+                end: local(day, 10),
+            },
+        );
+        draft.recurrence = Some(recurrence);
+        Event {
+            id: EventId::new("event_repeated").unwrap(),
+            revision: EventRevision::new(7).unwrap(),
+            created_at: Instant(1),
+            modified_at: Instant(2),
+            draft,
+        }
+    }
+
+    fn local_hour(row: &Event, policy: &DisplayPolicy) -> u8 {
+        let start = policy
+            .display_interval(&row.draft.schedule)
+            .unwrap()
+            .start();
+        let local = policy.local_time(start).unwrap();
+        u8::try_from((local.naive_micros() - local.date().epoch_days() * DAY) / (3_600 * SECOND))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_daily_series_is_projected_onto_each_day_until_its_count() {
+        let (policy, resolver) = projection();
+        let first = date(21);
+        let event = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+
+        for day in [date(21), date(22), date(23)] {
+            let rows = agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, event.id);
+            assert_eq!(rows[0].revision, event.revision);
+            assert_eq!(local_hour(&rows[0], &policy), 9);
+            assert_eq!(
+                policy
+                    .display_interval(&rows[0].draft.schedule)
+                    .unwrap()
+                    .start()
+                    .0,
+                policy.day_bounds(day).unwrap().start().0 + 9 * 3600 * SECOND
+            );
+        }
+        assert!(
+            agenda_rows(std::slice::from_ref(&event), date(24), &policy, &resolver)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_weekly_series_uses_the_declared_weekdays() {
+        let (policy, resolver) = projection();
+        let event = event(
+            date(21),
+            Recurrence {
+                frequency: Frequency::Weekly {
+                    weekdays: BTreeSet::from([0, 2]),
+                },
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(21), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            agenda_rows(std::slice::from_ref(&event), date(22), &policy, &resolver)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(23), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(28), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(agenda_rows(&[event], date(30), &policy, &resolver)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn an_exdate_hides_only_that_occurrence_from_the_agenda() {
+        let (policy, resolver) = projection();
+        let first = date(21);
+        let mut event = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+        event
+            .draft
+            .exdates
+            .insert(OccurrenceKey::Local(local(date(22), 9)));
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(21), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            agenda_rows(std::slice::from_ref(&event), date(22), &policy, &resolver)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            agenda_rows(&[event], date(23), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_override_replaces_only_the_selected_occurrence_schedule() {
+        let (policy, resolver) = projection();
+        let first = date(21);
+        let mut event = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+        event.draft.overrides.insert(
+            OccurrenceKey::Local(local(date(22), 9)),
+            Schedule::Floating {
+                start: local(date(22), 14),
+                end: local(date(22), 15),
+            },
+        );
+
+        let rows = agenda_rows(std::slice::from_ref(&event), date(22), &policy, &resolver).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(local_hour(&rows[0], &policy), 14);
+        let before =
+            agenda_rows(std::slice::from_ref(&event), date(21), &policy, &resolver).unwrap();
+        assert_eq!(local_hour(&before[0], &policy), 9);
+        let after = agenda_rows(&[event], date(23), &policy, &resolver).unwrap();
+        assert_eq!(local_hour(&after[0], &policy), 9);
+    }
+
+    #[test]
+    fn an_inclusive_until_keeps_its_matching_occurrence_and_stops_after_it() {
+        let (policy, resolver) = projection();
+        let event = event(
+            date(21),
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Until(OccurrenceKey::Local(local(date(23), 9))),
+            },
+        );
+
+        assert_eq!(
+            agenda_rows(std::slice::from_ref(&event), date(23), &policy, &resolver)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(agenda_rows(&[event], date(24), &policy, &resolver)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn an_over_limit_rule_falls_back_to_its_original_day_row() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let mut event = event(
+            day,
+            Recurrence {
+                frequency: Frequency::InstantEvery { micros: SECOND },
+                interval: 1,
+                bound: RecurrenceBound::Count(1_001),
+            },
+        );
+        event.draft.schedule =
+            Schedule::Instant(Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap());
+
+        let rows = agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, event.id);
+        assert_eq!(rows[0].draft.schedule, event.draft.schedule);
+    }
+
+    #[test]
+    fn combined_row_cap_falls_back_for_a_later_event() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let make_event = |id: &str| {
+            let mut event = event(
+                day,
+                Recurrence {
+                    frequency: Frequency::InstantEvery {
+                        micros: 2 * 60 * SECOND,
+                    },
+                    interval: 1,
+                    bound: RecurrenceBound::Count(20_000),
+                },
+            );
+            event.id = EventId::new(id).unwrap();
+            event.draft.schedule = Schedule::Instant(
+                Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap(),
+            );
+            event
+        };
+
+        let rows = agenda_rows(
+            &[make_event("event_first"), make_event("event_second")],
+            day,
+            &policy,
+            &resolver,
+        )
+        .unwrap();
+
+        assert!(rows.len() <= super::AGENDA_LIMIT);
+        assert!(rows.iter().any(|row| row.id.as_str() == "event_first"));
+        assert!(rows.iter().any(|row| row.id.as_str() == "event_second"));
+    }
+
+    #[test]
+    fn full_row_cap_leaves_space_for_a_later_event() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let mut repeated = event(
+            day,
+            Recurrence {
+                frequency: Frequency::InstantEvery { micros: SECOND },
+                interval: 1,
+                bound: RecurrenceBound::Count(1_000),
+            },
+        );
+        repeated.id = EventId::new("event_repeated").unwrap();
+        repeated.draft.schedule =
+            Schedule::Instant(Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap());
+        let mut ordinary = event(
+            day,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(1),
+            },
+        );
+        ordinary.id = EventId::new("event_ordinary").unwrap();
+        ordinary.draft.recurrence = None;
+
+        let rows = agenda_rows(&[repeated, ordinary], day, &policy, &resolver).unwrap();
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.id.as_str() == "event_ordinary")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.id.as_str() == "event_repeated")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unexpandable_rule_does_not_hide_the_other_events_on_the_day() {
+        let (policy, resolver) = projection();
+        let first = date(1);
+        let day = first.add_days(70_000).unwrap();
+        let unexpandable = event(
+            first,
+            Recurrence {
+                frequency: Frequency::Weekly {
+                    weekdays: BTreeSet::from([0]),
+                },
+                interval: 1,
+                bound: RecurrenceBound::Count(10_000),
+            },
+        );
+        let mut ordinary = event(
+            day,
+            Recurrence {
+                frequency: Frequency::Daily,
+                interval: 1,
+                bound: RecurrenceBound::Count(1),
+            },
+        );
+        ordinary.draft.recurrence = None;
+        ordinary.id = EventId::new("event_ordinary").unwrap();
+
+        let rows = agenda_rows(&[unexpandable, ordinary.clone()], day, &policy, &resolver).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ordinary.id);
+    }
+
+    #[test]
+    fn repeated_occurrences_on_one_day_have_distinct_selection_rows() {
+        let (policy, resolver) = projection();
+        let day = date(21);
+        let start = policy.day_bounds(day).unwrap().start();
+        let mut event = event(
+            day,
+            Recurrence {
+                frequency: Frequency::InstantEvery { micros: SECOND },
+                interval: 1,
+                bound: RecurrenceBound::Count(3),
+            },
+        );
+        event.draft.schedule =
+            Schedule::Instant(Interval::new(start, start.checked_add(SECOND).unwrap()).unwrap());
+
+        let (rows, occurrences) =
+            project_agenda_rows(std::slice::from_ref(&event), day, &policy, &resolver).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.id == event.id));
+        assert_ne!(occurrences[0], occurrences[1]);
+        assert_ne!(occurrences[1], occurrences[2]);
+
+        let mut selected = Some(selection_at(&rows, &occurrences, 0));
+        assert_eq!(
+            move_agenda_selection(&rows, &occurrences, &mut selected, true),
+            Some(event.id.clone())
+        );
+        assert_eq!(selected, Some(selection_at(&rows, &occurrences, 1)));
+        assert_eq!(
+            move_agenda_selection(&rows, &occurrences, &mut selected, true),
+            Some(event.id.clone())
+        );
+        assert_eq!(selected, Some(selection_at(&rows, &occurrences, 2)));
+    }
+
+    #[test]
+    fn a_long_count_rule_is_projected_without_walking_every_prior_occurrence() {
+        let (policy, resolver) = projection();
+        let first = date(1);
+        let day = first.add_days(65_535).unwrap();
+        let events = (0..100)
+            .map(|index| {
+                let mut event = event(
+                    first,
+                    Recurrence {
+                        frequency: Frequency::Daily,
+                        interval: 1,
+                        bound: RecurrenceBound::Count(65_536),
+                    },
+                );
+                event.id = EventId::new(format!("event_repeated_{index}")).unwrap();
+                event
+            })
+            .collect::<Vec<_>>();
+
+        let started = std::time::Instant::now();
+        let rows = agenda_rows(&events, day, &policy, &resolver).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), 100);
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "agenda projection took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_weekly_count_rule_is_projected_without_walking_every_prior_week_day() {
+        let (policy, resolver) = projection();
+        let first = date(1);
+        let day = first.add_days(65_535).unwrap();
+        let events = (0..100)
+            .map(|index| {
+                let mut event = event(
+                    first,
+                    Recurrence {
+                        frequency: Frequency::Weekly {
+                            weekdays: BTreeSet::from([0, 1, 2, 3, 4, 5, 6]),
+                        },
+                        interval: 1,
+                        bound: RecurrenceBound::Count(65_536),
+                    },
+                );
+                event.id = EventId::new(format!("event_weekly_{index}")).unwrap();
+                event
+            })
+            .collect::<Vec<_>>();
+
+        let started = std::time::Instant::now();
+        let rows = agenda_rows(&events, day, &policy, &resolver).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), 100);
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "weekly agenda projection took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_monthly_count_rule_is_projected_without_walking_every_prior_month() {
+        let (policy, resolver) = projection();
+        let first = Date::new(2026, 1, 31).unwrap();
+        let day = Date::new(7484, 1, 31).unwrap();
+        let events = (0..100)
+            .map(|index| {
+                let mut event = event(
+                    first,
+                    Recurrence {
+                        frequency: Frequency::Monthly,
+                        interval: 1,
+                        bound: RecurrenceBound::Count(65_536),
+                    },
+                );
+                event.id = EventId::new(format!("event_monthly_{index}")).unwrap();
+                event
+            })
+            .collect::<Vec<_>>();
+
+        let started = std::time::Instant::now();
+        let rows = agenda_rows(&events, day, &policy, &resolver).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), 100);
+        assert!(
+            elapsed.as_secs_f64() < 0.5,
+            "monthly agenda projection took {elapsed:?}"
+        );
+    }
 }

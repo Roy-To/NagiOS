@@ -42,6 +42,14 @@ pub enum Request {
         destination: String,
         name: String,
     },
+    Copy {
+        resource: Reference,
+        destination: String,
+        name: String,
+    },
+    Duplicate {
+        resource: Reference,
+    },
     Trash {
         resource: Reference,
     },
@@ -78,6 +86,7 @@ pub enum Reply {
     Changed {
         entry: Entry,
     },
+    Conflict,
     RestoreConflict {
         destination: Option<String>,
     },

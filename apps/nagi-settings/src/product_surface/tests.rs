@@ -58,6 +58,7 @@ fn presentation(
     ProductSettingsPresentation {
         preferences: preferences(locale, theme),
         status,
+        notice: None,
         focus,
     }
 }
@@ -108,6 +109,78 @@ fn japanese_selected_state_and_focus_are_drawn_with_localized_text() {
         DrawCommand::Frame(bounds, ColorRole::Focus)
             if bounds.y == ROWS_TOP + 3 * ROW_STEP
     )));
+}
+
+#[test]
+fn password_change_unavailable_keeps_settings_open_and_renders_reason() {
+    for (locale, expected_reason) in [
+        (
+            Locale::EnUs,
+            "Password cannot be changed from here in this version.",
+        ),
+        (Locale::JaJp, "ここからはまだパスワードを変えられません。"),
+    ] {
+        let mut open = || Ok(UnavailableStore);
+        let mut mirror = |_locale| Ok(());
+        let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+        let runtime = SettingsRuntime {
+            pre_login_locale: locale,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change_password,
+        };
+        let mut settings = ProductSettings::open(runtime);
+
+        for _ in 0..4 {
+            assert!(matches!(
+                settings.handle_input(ProductSettingsInput::FocusNext),
+                ProductSettingsAction::Redraw(_)
+            ));
+        }
+        assert_eq!(settings.presentation().focus(), 4);
+        assert_eq!(
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::PasswordChangeRequested
+        );
+
+        settings.show_password_change_unavailable();
+        assert_eq!(
+            settings.presentation().notice,
+            Some(ProductSettingsNotice::PasswordChangeUnavailable)
+        );
+        let canvas = draw(settings.presentation());
+        let notice_lines: Vec<_> = text_commands(&canvas)
+            .into_iter()
+            .filter(|(_, _, color)| *color == ColorRole::Danger)
+            .collect();
+        assert!(!notice_lines.is_empty());
+        assert_eq!(
+            notice_lines
+                .iter()
+                .map(|(_, value, _)| *value)
+                .collect::<String>(),
+            expected_reason
+        );
+        assert_eq!(
+            notice_lines
+                .iter()
+                .map(|(_, value, _)| *value)
+                .collect::<String>(),
+            text(locale, "settings.password.unavailable")
+        );
+        for (bounds, value, _) in notice_lines {
+            assert!(bounds.y >= STATUS_TOP);
+            assert!(bounds.y + bounds.height <= PRODUCT_SETTINGS_HEIGHT);
+            assert!(display_width(value) <= bounds.width);
+        }
+
+        assert_eq!(
+            settings.handle_input(ProductSettingsInput::FocusNext),
+            ProductSettingsAction::Redraw(settings.preferences())
+        );
+        assert_eq!(settings.presentation().focus(), 5);
+        assert_eq!(settings.presentation().notice, None);
+    }
 }
 
 #[test]
@@ -188,6 +261,21 @@ struct RejectedStore;
 impl PreferencesPersistence for RejectedStore {
     fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
         Ok(ReadPreferences::Missing)
+    }
+
+    fn save(
+        &mut self,
+        _preferences: Preferences,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        Err(PreferencesError::Unavailable)
+    }
+}
+
+struct UnavailableStore;
+
+impl PreferencesPersistence for UnavailableStore {
+    fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        Err(PreferencesError::Unavailable)
     }
 
     fn save(

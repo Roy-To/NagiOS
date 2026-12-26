@@ -1,14 +1,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use nagi_files::{
     Actor as FilesActor, CapabilitySet, FileName, FilesService, InMemoryProvider, Location,
     ResourceId,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, Actor, ActorId, ActorKind, CheckpointId,
-    EventId, EventResult, RevisionId, Timestamp,
+    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityQuery, Actor, ActorId,
+    ActorKind, CheckpointId, EventId, EventResult, RevisionId, Timestamp,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointReason,
@@ -18,6 +19,7 @@ use nagi_history::{ActivityContext, AppSessionId, NodeId, SurfaceId};
 use nagi_home_search::actions::ActionAvailability;
 use nagi_home_search::search::{
     SearchContext, SearchIdentity, SearchProvider, SearchQuery, SearchRequestId, SearchResponse,
+    SearchResult,
 };
 use nagi_home_search::{Locale, TypedAction};
 use nagi_model::ObjectId;
@@ -176,6 +178,34 @@ impl NotesActionPolicy for BusyOnAuthorizePolicy {
     }
 }
 
+struct DeleteOnAuthorizePolicy {
+    app: Arc<NotesApp>,
+    target: ObjectId,
+    triggered: AtomicBool,
+}
+
+impl NotesActionPolicy for DeleteOnAuthorizePolicy {
+    fn authorize(
+        &self,
+        principal: ActionPrincipal,
+        action: NotesActionKind,
+        object_id: Option<ObjectId>,
+    ) -> Result<(), ActionPolicyError> {
+        if principal != ActionPrincipal::User {
+            return Err(ActionPolicyError::Denied);
+        }
+        if action == NotesActionKind::Get
+            && object_id == Some(self.target)
+            && !self.triggered.swap(true, Ordering::SeqCst)
+        {
+            self.app
+                .delete_note(self.target)
+                .expect("delete note after search authorization");
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn notes_search_uses_the_query_canonical_form_before_provider_filtering() {
     let host = IntegratedHost::new().unwrap();
@@ -220,6 +250,118 @@ fn notes_search_retains_separated_terms_after_shared_ranking() {
         "notes",
         &SearchIdentity::Object(note.id)
     ));
+}
+
+#[test]
+fn notes_search_finds_terms_matching_different_fields_and_blocks() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("会議メモ").unwrap();
+    for text in ["予算 ガイド", "来週まで"] {
+        session
+            .append_block(Block::new(
+                host.notes.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    let note = session.flush().unwrap();
+
+    for query in ["会議 予算", "予算 来週"] {
+        let response = host.search(query, Locale::EnUs).unwrap();
+        assert!(
+            has_provider_identity(&response, "notes", &SearchIdentity::Object(note.id)),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn notes_search_retains_a_punctuation_term_matching_another_field() {
+    let host = IntegratedHost::new().unwrap();
+    let note = create_note(&host, "#", "alpha");
+
+    let response = host.search("# alpha", Locale::EnUs).unwrap();
+
+    assert!(has_provider_identity(
+        &response,
+        "notes",
+        &SearchIdentity::Object(note.id)
+    ));
+}
+
+#[test]
+fn notes_search_skips_a_note_deleted_after_authorization() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = Arc::new(NotesApp::new(store));
+    let session = app.create_note("deleted note").unwrap();
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    let note = session.flush().unwrap();
+    let policy = Arc::new(DeleteOnAuthorizePolicy {
+        app: Arc::clone(&app),
+        target: note.id,
+        triggered: AtomicBool::new(false),
+    });
+    let adapter = NotesSearchAdapter::new(app, policy);
+    let query = SearchQuery::new(
+        "needle",
+        SearchRequestId(8),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+
+    let results = adapter.search(&query).unwrap();
+
+    assert!(
+        results.is_empty(),
+        "a note deleted before re-read must not be returned"
+    );
+}
+
+#[test]
+fn notes_search_uses_the_matching_block_text_for_ranking() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("ranking").unwrap();
+    for text in ["alpha x beta", "alpha beta"] {
+        session
+            .append_block(Block::new(
+                host.notes.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    let note = session.flush().unwrap();
+    let adapter = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(HostUserNotesPolicy));
+    let query = SearchQuery::new(
+        "alpha beta",
+        SearchRequestId(9),
+        SearchContext::default(),
+        host_preview_capabilities(),
+        Locale::EnUs,
+    );
+
+    let candidates = adapter.search(&query).unwrap();
+    let exact = candidates
+        .iter()
+        .find(|candidate| candidate.preview.as_deref() == Some("alpha beta"))
+        .expect("the exact phrase block must be one of the provider candidates");
+    assert_eq!(exact.text.content.as_deref(), Some("alpha beta"));
+
+    let response = host.search("alpha beta", Locale::EnUs).unwrap();
+    let result = response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == "notes"
+                && result.identity == SearchIdentity::Object(note.id)
+        })
+        .expect("the matching note must remain visible after shared ranking");
+    assert_eq!(result.preview.as_deref(), Some("alpha beta"));
 }
 
 #[test]
@@ -492,7 +634,7 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     assert!(matches!(
         note_result.action,
         Some(TypedAction::OpenObject { object_id, app_id })
-            if object_id == note.id && app_id == nagi_notes::APP_ID
+            if object_id == note.id && app_id == nagi_notes::surface::PRODUCT_NOTES_APP_ID
     ));
     assert_eq!(
         note_result.action_availability,
@@ -536,6 +678,89 @@ fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     assert_eq!(checkpoints, 1);
     assert_eq!(revisions, 1);
     assert_eq!(host.notes.activity_failures(), 0);
+}
+
+#[test]
+fn one_notes_edit_batch_is_grouped_in_one_shared_activity_transaction() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("Grouped edit").unwrap();
+    let first = session.flush().unwrap();
+    let note_id = first.id;
+    let note_events = || {
+        let state = host.history.state.lock().unwrap();
+        state
+            .activity
+            .query_visible(
+                ActivityQuery::default().target(note_id),
+                crate::PREVIEW_USER,
+                &PreviewActivityPolicy,
+            )
+            .filter(|event| event.action() != ActionKind::CheckpointCreated)
+            .cloned()
+            .collect::<Vec<ActivityEvent>>()
+    };
+    let wait_for_note_events = |minimum| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = note_events();
+            if events.len() >= minimum {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Notes Activity count stalled at {}; expected at least {minimum}",
+                events.len()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let first_batch = wait_for_note_events(2);
+    assert_eq!(first_batch.len(), 2);
+    let first_transaction = first_batch[0].transaction_id().unwrap();
+    assert!(first_batch
+        .iter()
+        .all(|event| event.transaction_id() == Some(first_transaction)));
+    let previous_ids = first_batch
+        .iter()
+        .map(ActivityEvent::id)
+        .collect::<Vec<_>>();
+
+    session.set_title("Grouped edit renamed").unwrap();
+    session
+        .append_block(Block::new(
+            host.notes.new_block_id(),
+            BlockKind::Paragraph("one committed body edit".into()),
+        ))
+        .unwrap();
+    let saved = session.flush().unwrap();
+    assert!(saved.revision > first.revision);
+
+    let later_batch = wait_for_note_events(5)
+        .into_iter()
+        .filter(|event| !previous_ids.contains(&event.id()))
+        .collect::<Vec<_>>();
+    assert_eq!(later_batch.len(), 3);
+    let edit_transaction = later_batch[0].transaction_id().unwrap();
+    assert_ne!(edit_transaction, first_transaction);
+    assert!(later_batch
+        .iter()
+        .all(|event| event.transaction_id() == Some(edit_transaction)));
+    let grouped_count = host
+        .history
+        .state
+        .lock()
+        .unwrap()
+        .activity
+        .query_visible(
+            ActivityQuery::default()
+                .target(note_id)
+                .transaction(edit_transaction),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .count();
+    assert_eq!(grouped_count, 3);
 }
 
 #[test]
@@ -594,6 +819,46 @@ fn files_search_and_operations_use_real_service_and_share_activity() {
         result.provider_id.as_str() == "activity"
             && matches!(result.action, Some(TypedAction::OpenActivityEvent { .. }))
     }));
+}
+
+#[test]
+fn files_history_keeps_the_service_identity_while_search_uses_the_manifest_identity() {
+    let host = IntegratedHost::new().unwrap();
+    let original = Location::parse("Identity check.txt").unwrap();
+    {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(files.provider_mut(), original.as_str(), b"identity check").unwrap();
+    }
+    let (_, operation) = {
+        let mut files = host.files.lock().unwrap();
+        let entry = files.metadata(&original).unwrap();
+        files
+            .rename(
+                &entry,
+                &FileName::parse("Identity check renamed.txt").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap()
+    };
+    assert!(crate::operation_completed(&operation));
+
+    let state = host.history.state.lock().unwrap();
+    let identities = state
+        .activity
+        .query_visible(
+            nagi_history::activity::ActivityQuery::default(),
+            crate::PREVIEW_USER,
+            &crate::PreviewActivityPolicy,
+        )
+        .map(|event| event.context().app_id)
+        .collect::<Vec<_>>();
+    assert!(!identities.is_empty());
+    assert!(
+        identities
+            .iter()
+            .all(|identity| *identity == nagi_model::AppId::from_identifier(b"com.nagi.files")),
+        "Files history must retain the service identity, got {identities:?}"
+    );
 }
 
 #[test]
@@ -733,6 +998,154 @@ fn home_registry_and_primary_search_paths_are_bilingual() {
         .results
         .iter()
         .any(|result| result.identity == nagi_home_search::SearchIdentity::Object(note.id)));
+}
+
+#[test]
+fn cross_app_internal_ids_remain_locale_neutral() {
+    let host = IntegratedHost::new().unwrap();
+    let capabilities = host_preview_capabilities();
+    let english_home = host
+        .home
+        .snapshot(Locale::EnUs, capabilities.clone())
+        .unwrap();
+    let japanese_home = host
+        .home
+        .snapshot(Locale::JaJp, capabilities.clone())
+        .unwrap();
+
+    assert_ne!(
+        host.home_apps(Locale::EnUs).unwrap(),
+        host.home_apps(Locale::JaJp).unwrap()
+    );
+    assert_eq!(english_home.apps, japanese_home.apps);
+    assert_eq!(english_home.quick_actions, japanese_home.quick_actions);
+    assert_eq!(english_home.search_action, japanese_home.search_action);
+    assert_eq!(english_home.intent_action, japanese_home.intent_action);
+
+    let note = create_note(
+        &host,
+        "locale-neutral-search note",
+        "shared Notes and Files boundary",
+    );
+    let file_resource = {
+        let mut files = host.files.lock().unwrap();
+        insert_preview_file(
+            files.provider_mut(),
+            "locale-neutral-search.txt",
+            b"shared boundary contents",
+        )
+        .unwrap()
+    };
+    let file_object = host.files_objects.resolve(file_resource).unwrap();
+
+    let english_search = host.search("locale-neutral-search", Locale::EnUs).unwrap();
+    let japanese_search = host.search("locale-neutral-search", Locale::JaJp).unwrap();
+    let english_note = boundary_result(&english_search, "notes", &note.id);
+    let japanese_note = boundary_result(&japanese_search, "notes", &note.id);
+    let english_file = boundary_result(&english_search, "files", &file_object);
+    let japanese_file = boundary_result(&japanese_search, "files", &file_object);
+    assert_same_result_identity(english_note, japanese_note);
+    assert_same_result_identity(english_file, japanese_file);
+
+    match host.open(
+        english_note.action.as_ref().expect("Notes open action"),
+        &capabilities,
+    ) {
+        Ok(crate::OpenedObject::Note(opened)) => assert_eq!(opened.note().id, note.id),
+        _ => panic!("English Home search must open the Notes object"),
+    }
+    match host.open(
+        japanese_note.action.as_ref().expect("Notes open action"),
+        &capabilities,
+    ) {
+        Ok(crate::OpenedObject::Note(opened)) => assert_eq!(opened.note().id, note.id),
+        _ => panic!("Japanese Home search must open the same Notes object"),
+    }
+    for result in [english_file, japanese_file] {
+        match host.open(
+            result.action.as_ref().expect("Files open action"),
+            &capabilities,
+        ) {
+            Ok(crate::OpenedObject::File { entry, contents }) => {
+                assert_eq!(entry.id, file_resource);
+                assert_eq!(contents, b"shared boundary contents");
+            }
+            _ => panic!("Home search must open the Files object"),
+        }
+    }
+
+    {
+        let mut files = host.files.lock().unwrap();
+        files
+            .create_folder(
+                &Location::root(),
+                &FileName::parse("Locale-neutral Files activity").unwrap(),
+                FilesActor::User,
+            )
+            .unwrap();
+    }
+
+    let activity_event_ids = |query: &str, locale: Locale| {
+        let response = host.search(query, locale).unwrap();
+        let mut ids = response
+            .results
+            .iter()
+            .filter_map(|result| {
+                (result.provider_id.as_str() == "activity")
+                    .then_some(result.action.as_ref())
+                    .flatten()
+            })
+            .filter_map(|action| match action {
+                TypedAction::OpenActivityEvent { event_id } => Some(event_id.get()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let english_created = activity_event_ids("Created an item", Locale::EnUs);
+    let japanese_created = activity_event_ids("項目を作成", Locale::JaJp);
+    assert_eq!(english_created.len(), 2);
+    assert_eq!(english_created, japanese_created);
+
+    let state = host.history.state.lock().unwrap();
+    let app_ids = state
+        .activity
+        .query_visible(
+            ActivityQuery::default(),
+            crate::PREVIEW_USER,
+            &crate::PreviewActivityPolicy,
+        )
+        .filter(|event| english_created.contains(&event.id().get()))
+        .map(|event| event.context().app_id)
+        .collect::<Vec<_>>();
+    assert!(app_ids.contains(&nagi_notes::APP_ID));
+    assert!(app_ids.contains(&crate::FILES_SERVICE_APP_ID));
+}
+
+fn boundary_result<'a>(
+    response: &'a SearchResponse,
+    provider: &str,
+    object_id: &ObjectId,
+) -> &'a SearchResult {
+    response
+        .results
+        .iter()
+        .find(|result| {
+            result.provider_id.as_str() == provider
+                && result.identity == SearchIdentity::Object(*object_id)
+        })
+        .unwrap_or_else(|| panic!("missing {provider} result for object {object_id:?}"))
+}
+
+fn assert_same_result_identity(left: &SearchResult, right: &SearchResult) {
+    assert_eq!(left.provider_id, right.provider_id);
+    assert_eq!(left.identity, right.identity);
+    assert_eq!(left.category, right.category);
+    assert_eq!(left.action, right.action);
+    assert_eq!(left.action_availability, right.action_availability);
+    assert_eq!(left.is_fixture, right.is_fixture);
 }
 
 struct DenyNotes;
@@ -883,4 +1296,33 @@ fn agent_files_mutation_fails_closed_without_delegation_provenance() {
         .unwrap()
         .is_empty());
     assert_eq!(host.history.counts().unwrap().0, before.0);
+}
+
+#[test]
+fn files_preview_adapter_uses_the_package_manifest_identity() {
+    let manifest =
+        include_str!("../../../user/nagi-isolated-app/manifests/org.nagi.files.manifest");
+    let manifest_id = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("Files manifest identity");
+
+    assert_eq!(
+        crate::FILES_APP_ID,
+        nagi_model::AppId::from_identifier(manifest_id.as_bytes())
+    );
+}
+
+#[test]
+fn notes_preview_adapter_uses_the_package_manifest_identity() {
+    let manifest = include_str!("../../../user/nagi-init/manifests/org.nagi.notes.manifest");
+    let manifest_id = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("id="))
+        .expect("Notes manifest identity");
+
+    assert_eq!(
+        nagi_notes::surface::PRODUCT_NOTES_APP_ID,
+        nagi_model::AppId::from_identifier(manifest_id.as_bytes())
+    );
 }
