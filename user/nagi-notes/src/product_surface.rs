@@ -971,8 +971,9 @@ impl NotesProductView {
         }
         let place = |note: &NoteDocument| note.blocks.iter().position(|block| block.id == block_id);
         let place_before = self.selected_document.as_ref().and_then(place);
+        self.retryable_write_failure = false;
         if let Err(refusal) = self.save_body_draft() {
-            return self.refuse(refusal);
+            return self.refuse_draft_save(Instant::now(), refusal);
         }
         if self.outdated {
             // The paragraphs on the screen are not those the storage has.
@@ -1052,9 +1053,10 @@ impl NotesProductView {
         if self.title_draft.is_none() {
             return ProductInputOutcome::Unchanged;
         }
+        self.retryable_write_failure = false;
         match self.save_title_draft() {
             Ok(()) => self.end_edit(),
-            Err(refusal) => self.refuse(refusal),
+            Err(refusal) => self.refuse_draft_save(Instant::now(), refusal),
         }
     }
 
@@ -1098,6 +1100,16 @@ impl NotesProductView {
         }
     }
 
+    fn refuse_draft_save(&mut self, now: Instant, refusal: Refusal) -> ProductInputOutcome {
+        let retryable = self.retryable_write_failure && !self.outdated;
+        if refusal == Refusal::Unconfirmed {
+            self.autosave.failed(now, refusal, retryable);
+        } else {
+            self.autosave = Autosave::default();
+        }
+        self.refuse(refusal)
+    }
+
     // Keep the field being edited usable even if a saved paragraph was inserted
     // or erased. A later edit to an erased paragraph inserts it at the same place.
     fn save_body_draft_in_place(&mut self) -> Result<(), Refusal> {
@@ -1132,9 +1144,10 @@ impl NotesProductView {
     }
 
     fn commit_body_draft(&mut self) -> ProductInputOutcome {
+        self.retryable_write_failure = false;
         match self.save_body_draft() {
             Ok(()) => self.end_edit(),
-            Err(refusal) => self.refuse(refusal),
+            Err(refusal) => self.refuse_draft_save(Instant::now(), refusal),
         }
     }
 
