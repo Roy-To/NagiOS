@@ -293,6 +293,8 @@ def main():
     parser.add_argument("--avx2-server", type=Path, help="include verified AVX2 executable in the matrix")
     parser.add_argument("--model", type=Path, help="use a local model that matches the lock")
     args = parser.parse_args()
+    if args.avx2_server and not args.matrix:
+        parser.error("--avx2-server requires --matrix")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("measurements require an x86_64 Linux host")
     lock_path = Path(__file__).resolve().parents[2] / "third_party/models.lock"
@@ -307,8 +309,6 @@ def main():
         "server_bytes": server.stat().st_size, "server_sha256": digest(server),
         "model_revision": model["revision"], "model_sha256": model["sha256"],
     }
-    if args.avx2_server and not args.matrix:
-        parser.error("--avx2-server requires --matrix")
     if args.compare_repack:
         if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
             parser.error("runner lacks required AVX2 profile flags")

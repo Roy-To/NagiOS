@@ -1,9 +1,11 @@
 """Tests for parsing the pinned llama.cpp loader output."""
 
+import contextlib
 import hashlib
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 from unittest.mock import patch
 from pathlib import Path
@@ -73,6 +75,29 @@ class ModelDownloadTest(unittest.TestCase):
                 self.assertEqual(target.stat().st_ino, published[0])
                 self.assertEqual(target.read_bytes(), concurrent)
                 self.assertEqual(list(cache.iterdir()), [target])
+
+
+class MeasurementPreflightTest(unittest.TestCase):
+    def test_avx2_server_without_matrix_is_rejected_before_creating_the_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / "cache"
+            args = [
+                "measure-granite", str(cache), "--server", "baseline",
+                "--avx2-server", "optimized",
+            ]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(module.platform, "system", return_value="Linux"),
+                patch.object(module.platform, "machine", return_value="x86_64"),
+                patch.object(module, "fetch_model") as fetch,
+                contextlib.redirect_stderr(io.StringIO()) as diagnostic,
+            ):
+                with self.assertRaises(SystemExit) as exit_status:
+                    module.main()
+            self.assertEqual(exit_status.exception.code, 2)
+            self.assertIn("--avx2-server requires --matrix", diagnostic.getvalue())
+            self.assertFalse(cache.exists())
+            fetch.assert_not_called()
 
 
 class CompletionMeasurementTest(unittest.TestCase):
