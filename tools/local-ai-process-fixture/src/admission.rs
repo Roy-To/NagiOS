@@ -23,7 +23,11 @@ fn parse_available(status: &str) -> Option<u64> {
         return None;
     }
     let mut fields = line.split_whitespace();
-    let kib = fields.next()?.parse::<u64>().ok()?;
+    let count = fields.next()?;
+    if !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let kib = count.parse::<u64>().ok()?;
     if fields.next()? != "kB" || fields.next().is_some() {
         return None;
     }
@@ -143,6 +147,17 @@ mod tests {
             parse_available("MemAvailable: 1536 kB\nMemAvailable: 4096 kB\n"),
             None
         );
+    }
+
+    #[test]
+    fn memory_samples_use_the_kernel_unsigned_decimal_representation() {
+        for value in ["+4096", "-1", "4_096", "４０９６"] {
+            assert_eq!(
+                parse_available(&format!("MemAvailable: {value} kB\n")),
+                None
+            );
+        }
+        assert_eq!(parse_available("MemAvailable: 0 kB\n"), Some(0));
     }
 
     #[test]
