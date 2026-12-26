@@ -347,3 +347,22 @@ fn pointer_page_link_does_not_replace_an_address_request_in_progress() {
     let english = render_preview("address https://example.test/en\n");
     assert!(next[page.clone()] == english[page]);
 }
+
+#[test]
+fn bookmark_after_a_failed_address_load_reopens_the_committed_page() {
+    let visits = "\
+language ja-JP\n\
+address https://example.test/ja\n\
+request https://example.test/en\nfinish failed\n\
+bookmark\n\
+key ctrl 20\naddress https://example.test/en\n";
+    let opened = render_preview(&format!("{visits}click 108 177\nclick 42 93\n"));
+    let japanese = render_preview("language ja-JP\naddress https://example.test/ja\n");
+    let english = render_preview("language ja-JP\naddress https://example.test/en\n");
+
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert!(render_preview(visits)[page.clone()] == english[page.clone()]);
+    assert!(opened[page.clone()] == japanese[page]);
+    let status = 187 * RGB_STRIDE..196 * RGB_STRIDE;
+    assert!(opened[status.clone()] == japanese[status]);
+}
