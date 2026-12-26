@@ -109,6 +109,11 @@
     return query ? `#/search?q=${encodeURIComponent(query)}` : "#/search";
   }
 
+  function focusSearchField() {
+    const id = state.page === "search" ? "search-input" : "home-search-input";
+    document.getElementById(id)?.focus();
+  }
+
   function navigate(page, query = state.query) {
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
@@ -119,12 +124,7 @@
     const hash = page === "search" ? searchHash(query) : "#/";
     if (location.hash !== hash) location.hash = hash;
     render();
-    if (page === "search") {
-      const input = document.getElementById("search-input");
-      input?.focus();
-    } else {
-      document.getElementById("home-search-input")?.focus();
-    }
+    focusSearchField();
   }
 
   function updateNavigation() {
@@ -684,7 +684,8 @@
     const search = searchQueryFromHash();
     const page = search === null ? "home" : "search";
     const query = search ?? state.query;
-    if (page === state.page && query === state.query) return;
+    const pageChanged = page !== state.page;
+    if (!pageChanged && query === state.query) return;
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
     state.page = page;
@@ -692,6 +693,7 @@
     state.category = "everything";
     resetSearchResults();
     render();
+    if (pageChanged) focusSearchField();
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && dialog.open) closeDialog();
