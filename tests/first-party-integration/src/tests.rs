@@ -1088,6 +1088,20 @@ fn notes_restore_activity_is_searchable_only_in_its_time_window() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].occurred_at(), Timestamp::new(3, 0).unwrap());
     assert_eq!(records[0].result(), EventResult::Succeeded);
+
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert_ne!(other_user, crate::PREVIEW_USER);
+    assert_eq!(
+        state
+            .activity
+            .search(
+                restore_query.time_range(window(3, 4)),
+                other_user,
+                &PreviewActivityPolicy,
+            )
+            .count(),
+        0
+    );
 }
 
 #[test]
