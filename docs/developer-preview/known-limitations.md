@@ -1,10 +1,12 @@
 # Linux 版 0.1 Developer Preview の既知の制限（案）
 
 **日本語を表示できる画面でも、Notes、Calendar、Files の通常の文字入力に日本語 IME は使えません。**
-たとえば `memo1` は Notes のタイトルに入力できますが、`会議` や空白入りの `memo 1` は入力できません。
+たとえば空白入りの `memo 1` は Notes のタイトルに入力できます。日本語 IME を使う `会議` の入力には対応していません。
 
 2026-12-12 時点の [main（b40b391f）](https://github.com/Roy-To/NagiOS/tree/b40b391f6364a228cc636f525345deff0e642a2b)
-の仕様と Linux 製品用コードからまとめた案です。配布イメージでの実測、公開可否の判定は含みません。
+の仕様と Linux 製品用コードからまとめた案です。Notes と Calendar の入力・段落操作は
+2026-12-26 の [main（750bace5）](https://github.com/Roy-To/NagiOS/tree/750bace555d8a408fdd1d6732005d757f50783c5)
+で再確認しました。配布イメージでの実測、公開可否の判定は含みません。
 開発用 Desktop や Host 版のコマンドでできる操作は、下記の製品用画面と異なる場合があります。
 
 ## キーボードから入力できる文字
@@ -15,8 +17,8 @@
 
 | 画面・欄 | 入力できる文字と上限 | 実装 |
 |---|---|---|
-| Notes のタイトル・本文 | ASCII の小文字 `a–z` と数字 `0–9` のみ。空白・記号・改行は入力できません。タイトルは 128 バイト、本文の編集欄は 4,096 バイトまでです。Enter は確定です。 | [タイトルと本文の入力処理](../../user/nagi-notes/src/product_surface.rs) |
-| Calendar の件名 | 小文字英数字と半角スペースを 64 文字まで入力できます。スペースは文字キーとは別に処理します。空白だけの件名は保存できません。 | [キー変換](../../user/nagi-calendar/src/product.rs)・[編集フォーム](../../crates/nagi-calendar-input-adapter/src/editor.rs) |
+| Notes のタイトル・本文 | US 配列に対応する印字可能な ASCII 文字（大文字・小文字、数字、空白、記号）を入力できます。タイトルは 128 バイト、本文の編集欄は 4,096 バイトまでです。Enter は確定に使います。 | [タイトルと本文の入力処理](../../user/nagi-notes/src/product_surface.rs) |
+| Calendar の件名 | 英大文字・小文字、数字、半角スペース、US 配列に対応する ASCII 記号を 64 文字まで入力できます。空白だけの件名は保存できません。 | [キー変換](../../user/nagi-calendar/src/product.rs)・[編集フォーム](../../crates/nagi-calendar-input-adapter/src/editor.rs) |
 | Calendar の日付・時刻 | 日付は `YYYYMMDD`、時刻は `HHMM` の数字のみです。区切り記号は入力しません。 | [日時の解析](../../crates/nagi-calendar-input-adapter/src/editor.rs) |
 | Files のファイル名・フォルダー名 | 英大文字・小文字、数字、空白、一部の記号（`-`、`_`、`.` など）を 255 バイトまで入力できます。`/` や末尾の空白・ピリオドなどは名前として確定できません。 | [キー変換](../../apps/nagi-files/src/key_input.rs)・[名前の検証](../../apps/nagi-files/src/model.rs) |
 
@@ -25,7 +27,7 @@
 | 対象 | 利用時の制限 | 根拠 |
 |---|---|---|
 | Desktop | ランチャーでは Tab または上下キーで選び、Enter またはスペースで決定します。アプリを閉じてから次のアプリを開く流れです。選べるアプリはビルド構成に依存します。 | [選択操作](../../user/nagi-init/src/desktop_shell_model.rs)・[起動ループ](../../user/nagi-init/src/linux_release_desktop.rs) |
-| Notes | Enter で新規作成を始められるのは、削除済みを除いた一覧が空のときです。既存ノートを選んで Enter を押すとタイトル編集になります。Tab で本文を編集できるのは最初の段落だけです。 | [一覧・編集処理](../../user/nagi-notes/src/product_surface.rs) |
+| Notes | Enter で新規作成を始められるのは、削除済みを除いた一覧が空のときです。既存ノートを選んで Enter を押すとタイトル編集になります。本文編集は最初の段落から始まります。編集中の Tab は現在の段落を保存し、次の段落へ移動します。末尾の段落に内容があれば新しい段落を追加できます。 | [一覧・編集処理](../../user/nagi-notes/src/product_surface.rs) |
 | Notes と Files | 保存したノートは Notes 専用領域にあり、Files の一覧には現れません。 | [Files の既知の制限](../../apps/nagi-files/README.md#known-limitations-for-the-linux-01-files-ui) |
 | Calendar | 日時を編集できるのは、東京時間（`Asia/Tokyo`）で繰り返しがなく、開始と終了が分単位の予定です。それ以外の予定は編集欄が件名だけになります。 | [CalendarEditor の編集条件](../../crates/nagi-calendar-input-adapter/src/editor.rs) |
 | Settings | 単独プロセス版では設定の読み込み・保存、表示言語の反映、パスワード変更の接続が未完了です。読み込みに失敗したときの英語表示は保存済みの選択を示しません。PID 1 内で動く版とは接続先が異なります。 | [製品用の起動処理](../../apps/nagi-settings/src/lib.rs)・[実装範囲](../../apps/nagi-settings/README.md) |
