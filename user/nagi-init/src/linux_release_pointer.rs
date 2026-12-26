@@ -323,15 +323,17 @@ mod linux {
             }
         }
 
-        #[cfg(feature = "linux-home-app")]
         #[test]
         fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
             use super::super::super::{
-                home_owner::launching::open_in_turn, prepare_pointer_for_displayed_frame,
-                with_application_pointer_route,
+                prepare_pointer_for_displayed_frame, with_application_pointer_route,
             };
             use super::super::{SurfaceInputKind, EV_KEY, EV_SYN, SYN_REPORT};
-            use crate::desktop_shell_model::AppId;
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum Surface {
+                Home,
+                Selected,
+            }
 
             let (mut input, reader) = UnixStream::pair().unwrap();
             reader.set_nonblocking(true).unwrap();
@@ -345,7 +347,7 @@ mod linux {
             };
             let mut opened = Vec::new();
             edge(true); // Queued on the Desktop before Home launches.
-            open_in_turn(AppId::Home, |app| {
+            let open = |app| {
                 let next = with_application_pointer_route(&mut pointer, |pointer| {
                     assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
                     opened.push(app);
@@ -370,16 +372,51 @@ mod linux {
 
                     // Release queued before the old surface returns.
                     edge(false);
-                    Ok::<_, ()>((app == AppId::Home).then_some(AppId::Notes))
+                    Ok::<_, ()>((app == Surface::Home).then_some(Surface::Selected))
                 })?;
                 assert!(pointer.as_mut().unwrap().read_report().unwrap().is_none());
                 if next.is_some() {
                     edge(true); // Queued between Home and the selected launch.
                 }
                 Ok::<_, ()>(next)
-            })
-            .unwrap();
-            assert_eq!(opened, [AppId::Home, AppId::Notes]);
+            };
+            #[cfg(feature = "linux-home-app")]
+            super::super::super::home_owner::launching::open_in_turn(Surface::Home, open).unwrap();
+            #[cfg(not(feature = "linux-home-app"))]
+            {
+                // This also exercises both input boundaries in the default
+                // Desktop pointer Host job, which does not build Home.
+                let mut open = open;
+                let selected = open(Surface::Home).unwrap().unwrap();
+                assert_eq!(open(selected), Ok(None));
+            }
+            assert_eq!(opened, [Surface::Home, Surface::Selected]);
+        }
+
+        #[test]
+        fn pointer_route_disables_input_when_its_pending_report_budget_is_exhausted() {
+            use super::super::super::with_application_pointer_route;
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            // Write the SYN_REPORT records together so the Unix stream cannot
+            // fill its send buffer with one allocation per record.
+            let queued_reports = [0; 24 * (4 * MAX_RECORDS + 1)];
+            input.write_all(&queued_reports).unwrap();
+
+            let opened = with_application_pointer_route(&mut pointer, |route| {
+                assert!(
+                    route.is_none(),
+                    "a launch inherited a device whose old input could not drain"
+                );
+                Ok::<_, ()>(true)
+            });
+            assert_eq!(opened, Ok(true));
+            assert!(pointer.is_none());
         }
 
         #[test]
