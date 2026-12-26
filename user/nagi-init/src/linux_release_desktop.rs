@@ -229,41 +229,45 @@ pub(super) fn run(
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
                 let mut open = |app| {
-                    reset_pointer_route(&mut pointer);
-                    placement_id = placement_id
-                        .checked_add(1)
-                        .ok_or(BackendError::Unavailable)?;
-                    let chosen = match launch(
-                        app,
-                        placement_id,
-                        &desktop,
-                        authority,
-                        login_lease,
-                        packages,
-                        blobs,
-                        storage,
-                        model.locale(),
-                        &mut children,
-                        console,
-                        &mut pointer,
-                        || {
-                            login_live()
-                                && matches!(boot.poll_task24_required_identity_exit(), Ok(false))
-                        },
-                    ) {
-                        Ok(chosen) if children.active_len() == 0 => chosen,
-                        Err(AppLaunchError::DisplayUnavailable) => {
-                            return Err(BackendError::Unavailable);
-                        }
-                        Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
-                            super::log_pid1_stderr(format_args!(
-                                "nagi-init: release application rejected ({error:?})"
-                            ));
-                            None
-                        }
-                        _ => fence_app_cleanup(console, false, (&mut children, ())),
-                    };
-                    reset_pointer_route(&mut pointer);
+                    let chosen = with_application_pointer_route(&mut pointer, |pointer| {
+                        placement_id = placement_id
+                            .checked_add(1)
+                            .ok_or(BackendError::Unavailable)?;
+                        let chosen = match launch(
+                            app,
+                            placement_id,
+                            &desktop,
+                            authority,
+                            login_lease,
+                            packages,
+                            blobs,
+                            storage,
+                            model.locale(),
+                            &mut children,
+                            console,
+                            pointer,
+                            || {
+                                login_live()
+                                    && matches!(
+                                        boot.poll_task24_required_identity_exit(),
+                                        Ok(false)
+                                    )
+                            },
+                        ) {
+                            Ok(chosen) if children.active_len() == 0 => chosen,
+                            Err(AppLaunchError::DisplayUnavailable) => {
+                                return Err(BackendError::Unavailable);
+                            }
+                            Err(AppLaunchError::Backend(error)) if children.active_len() == 0 => {
+                                super::log_pid1_stderr(format_args!(
+                                    "nagi-init: release application rejected ({error:?})"
+                                ));
+                                None
+                            }
+                            _ => fence_app_cleanup(console, false, (&mut children, ())),
+                        };
+                        Ok(chosen)
+                    })?;
                     check_desktop_liveness(boot, &mut login_live, "after_app")?;
                     // Its worker has finished, so this reads the last save.
                     #[cfg(feature = "linux-settings-surface")]
@@ -319,6 +323,27 @@ fn reset_pointer_route(pointer: &mut Option<pointer::PointerDevice>) {
         .is_some_and(|device| device.reset_route().is_err())
     {
         *pointer = None;
+    }
+}
+
+fn with_application_pointer_route<T, E>(
+    pointer: &mut Option<pointer::PointerDevice>,
+    launch: impl FnOnce(&mut Option<pointer::PointerDevice>) -> Result<T, E>,
+) -> Result<T, E> {
+    reset_pointer_route(pointer);
+    let chosen = launch(pointer)?;
+    reset_pointer_route(pointer);
+    Ok(chosen)
+}
+
+/// Close the launch input boundary after painting, before the first report
+/// can be delivered to the new surface.
+fn prepare_pointer_for_displayed_frame(
+    pointer: &mut Option<pointer::PointerDevice>,
+    has_displayed_frame: bool,
+) {
+    if !has_displayed_frame {
+        reset_pointer_route(pointer);
     }
 }
 
@@ -1074,11 +1099,7 @@ fn launch(
                 frames.mark_terminal();
                 return false;
             }
-            if displayed_frame.is_none() {
-                // Close the launch input boundary after painting, while no
-                // pointer report has been delivered to the new surface.
-                reset_pointer_route(pointer);
-            }
+            prepare_pointer_for_displayed_frame(pointer, displayed_frame.is_some());
             displayed_frame = Some(frame);
             true
         };

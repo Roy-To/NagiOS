@@ -1,0 +1,123 @@
+"""Host tests for long-run criteria, without launching QEMU."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from build_main_image import newc
+from run_main_image_flow import FlowError
+from run_main_image_longrun import LongRun
+
+
+class TrendEvidenceTests(unittest.TestCase):
+    def test_missing_or_invalid_app_latency_cannot_pass_the_trend_check(self):
+        for missing in (None, float("nan"), float("inf"), -1):
+            with self.subTest(missing=missing):
+                run = LongRun(Path("unused"), Path("unused"), "en", 11)
+                for cycle in range(1, 12):
+                    timing = {"cycle": cycle, "open notes": 0.2, "open files": 0.2}
+                    if cycle == 7:
+                        if missing is None:
+                            del timing["open notes"]
+                        else:
+                            timing["open notes"] = missing
+                    run.timings.append(timing)
+
+                report = run.trends()
+                self.assertTrue(run.checks["open files does not grow with use"])
+                self.assertFalse(run.checks["open notes does not grow with use"])
+                self.assertEqual(report["open notes"], {"not judged": "incomplete samples"})
+
+
+    def test_a_duplicate_cycle_cannot_supply_two_observations(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        for cycle in range(1, 12):
+            run.timings.append({"cycle": min(cycle, 10), "open notes": 0.2})
+
+        self.assertEqual(run.trends(), {"not judged": "cycle identities are incomplete or unordered"})
+        self.assertFalse(run.checks["trend cycles are complete and ordered"])
+
+
+class LongRunBootTests(unittest.TestCase):
+    def test_registration_failure_reaps_guest_and_keeps_original_error(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        guest = Mock()
+        guest.stop.side_effect = OSError("no serial available")
+        run.s.boot = Mock(return_value=guest)
+        run.s.register = Mock(side_effect=FlowError("registration failed"))
+
+        with self.assertRaisesRegex(FlowError, "registration failed"):
+            run.start(1)
+        guest.stop.assert_called_once()
+
+    def test_unverified_bundle_cannot_reach_the_first_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "build.json").write_text('{"source": "unverified"}')
+            (bundle / "data-template.raw").write_bytes(b"fixture")
+            output = root / "report"
+            output.mkdir()
+            run = LongRun(bundle, output, "en", 11)
+            run.cycle = Mock(side_effect=AssertionError("must not boot an unverified bundle"))
+            result = run.run("1" * 40)
+            run.cycle.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["scope"], "development_guest")
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_data_copy_must_equal_the_verified_template_before_first_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            source = "1" * 40
+            contents = {"kernel.bzImage": b"kernel", "system.raw": b"system",
+                        "data-template.raw": b"data",
+                        "initramfs.cpio": newc([("init", 0o100755, b"init")], {})}
+            for name, data in contents.items():
+                (bundle / name).write_bytes(data)
+            digests = {name: hashlib.sha256(data).hexdigest()
+                       for name, data in dict(contents, init=b"init").items()}
+            (bundle / "build.json").write_text(json.dumps(dict(digests, source=source)))
+
+            output = root / "report"
+            output.mkdir()
+            run = LongRun(bundle, output, "en", 11)
+            run.cycle = Mock(side_effect=AssertionError("wrong Data reached a boot"))
+            with patch("run_main_image_longrun.shutil.copyfile",
+                       side_effect=lambda _template, data: data.write_bytes(b"wrong")):
+                result = run.run(source)
+
+            run.cycle.assert_not_called()
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["artifacts"], digests)
+            self.assertIn("Data copy", result["error"])
+            self.assertFalse((output / "run/data.raw").exists())
+
+    def test_regressions_in_rss_and_latency_use_their_respective_limits(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        for cycle in range(1, 12):
+            late = cycle >= 7
+            run.timings.append({
+                "cycle": cycle,
+                "to display taken": 1.0,
+                "unlock to desktop": 1.0,
+                "qemu rss mib at desktop": 126.0 if late else 100.0,
+                "open notes": 2.01 if late else 1.0,
+                "open calendar": 2.0 if late else 1.0,
+                "open files": 1.0,
+                "qemu rss mib after apps": 125.0 if late else 100.0,
+            })
+
+        report = run.trends()
+        self.assertEqual(report["qemu rss mib at desktop"]["limit"], 125.0)
+        self.assertEqual(report["open notes"]["limit"], 2.0)
+        self.assertFalse(run.checks["qemu rss mib at desktop does not grow with use"])
+        self.assertFalse(run.checks["open notes does not grow with use"])
+        self.assertTrue(run.checks["qemu rss mib after apps does not grow with use"])
+        self.assertTrue(run.checks["open calendar does not grow with use"])
