@@ -1783,6 +1783,57 @@ fn copying_a_revision_keeps_the_albert_source_without_reusing_the_note_or_block_
 }
 
 #[test]
+fn notes_revision_restore_replays_the_saved_albert_quote_and_keeps_its_successor() {
+    let sandbox = TempDirectory::new();
+    let (original, updated) = {
+        let app = make_app(
+            Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("revised reference").unwrap();
+        let reference = restart_fixture_reference();
+        let block_id = app
+            .add_albert_reference(&session, reference.clone())
+            .unwrap();
+        let original = session.flush().unwrap();
+        session
+            .update_block(
+                block_id,
+                BlockKind::AlbertReference(AlbertReference {
+                    selection: Some("後から選択した引用".to_owned()),
+                    ..reference
+                }),
+            )
+            .unwrap();
+        let updated = session.flush().unwrap();
+        app.close_note(original.id).unwrap();
+        (original, updated)
+    };
+
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let earlier = app
+        .restore_revision(original.id, original.revision)
+        .unwrap();
+    assert_eq!(earlier.revision, updated.revision + 1);
+    assert_eq!(earlier.blocks, original.blocks);
+    let later = app.restore_revision(updated.id, updated.revision).unwrap();
+    assert_eq!(later.revision, earlier.revision + 1);
+    assert_eq!(later.blocks, updated.blocks);
+    for revision in [original, updated, earlier, later] {
+        assert_eq!(
+            store.load_revision(revision.id, revision.revision).unwrap(),
+            Some(revision)
+        );
+    }
+}
+
+#[test]
 fn a_trashed_note_keeps_its_albert_reference_when_restored_after_reopen() {
     let sandbox = TempDirectory::new();
     let original = {
