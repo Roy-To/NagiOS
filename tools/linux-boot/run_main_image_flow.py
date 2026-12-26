@@ -87,10 +87,13 @@ class Guest:
         self.socket = run / "qmp.sock"
         self.socket.unlink(missing_ok=True)
         log = (run / f"qemu-boot{boot}.log").open("wb")
-        self.process = subprocess.Popen(qemu_argv(bundle), cwd=run, stdin=subprocess.DEVNULL,
+        self.process = subprocess.Popen(self.launch_argv(bundle), cwd=run, stdin=subprocess.DEVNULL,
                                         stdout=log, stderr=subprocess.STDOUT)
         log.close()
         self.last = b""
+
+    def launch_argv(self, bundle: Path) -> list[str]:
+        return qemu_argv(bundle)
 
     def lines(self) -> list[str]:
         if not self.serial.exists():
