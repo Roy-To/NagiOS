@@ -61,6 +61,17 @@ class RealAiEvidenceTest(unittest.TestCase):
         self.assertFalse(assess(self.lines, self.apps, self.stored, False)["passed"])
         self.assertFalse(assess(self.lines, self.apps, {}, True)["passed"])
 
+    def test_rejects_malformed_or_out_of_window_memory_samples(self):
+        sample = self.lines[2]
+        for lines in (
+            self.lines[:-2] + [sample.split(" output_bytes=")[0]] + self.lines[-2:],
+            self.lines[:-2] + [sample.replace("kib=800", "kib=0")] + self.lines[-2:],
+            self.lines + [sample],
+            self.lines + ["nagi-m28-ai: memory phase=after-reap mem_available_kib=invalid"],
+        ):
+            with self.subTest(extra=lines[-3:]), self.assertRaises(ValueError):
+                assess(lines, self.apps, self.stored, True)
+
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"),
                          "requires e2fsprogs")
     def test_stages_pinned_model_without_replacing_existing_disk(self):
