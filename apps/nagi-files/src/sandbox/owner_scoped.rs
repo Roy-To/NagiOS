@@ -1878,7 +1878,7 @@ mod tests {
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity() {
         use crate::owner_channel::{Reference, Reply, Request};
-        use crate::CapabilityRight;
+        use crate::{CapabilityRight, FilesSearchProvider};
 
         let original = Location::parse("report.txt").unwrap();
         let archive = Location::parse("archive").unwrap();
@@ -1953,8 +1953,16 @@ mod tests {
                         )
                     },
                 );
-                with_files_service(root, owner_grants(&[CapabilityRight::Read]), |reopened| {
+                let read_grants =
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
+                with_files_service(root, read_grants, |reopened| {
                     assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
+                    let matches = FilesSearchProvider::default()
+                        .search(reopened, &archive, moved_path.file_name().unwrap(), 10)
+                        .unwrap();
+                    assert_eq!(matches.len(), 1);
+                    assert_eq!(matches[0].location, moved_path);
+                    assert_eq!(matches[0].resource_id.to_string(), copy_id);
                     assert!(matches!(
                         owner_channel_round_trip(
                             reopened,
