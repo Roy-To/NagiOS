@@ -108,8 +108,12 @@ class BaselineTest(unittest.TestCase):
 
     def test_preflight_refuses_changed_worker_or_product_init_in_derived_bundle(self):
         source = "1" * 40
-        for product, worker in [(b"changed", b"synthetic"), (b"product", b"changed")]:
-            with self.subTest(product=product, worker=worker), tempfile.TemporaryDirectory() as tmp:
+        for product, worker, mode in [
+            (b"changed", b"synthetic", 0o100755),
+            (b"product", b"changed", 0o100755),
+            (b"product", b"synthetic", 0o100775),
+        ]:
+            with self.subTest(product=product, worker=worker, mode=mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 bundle = root / "source"
                 bundle.mkdir()
@@ -127,12 +131,13 @@ class BaselineTest(unittest.TestCase):
                 workload = root / "worker"
                 workload.write_bytes(b"synthetic")
 
-                def change_wrapped_archive(bundle, worker_path, output):
-                    with_workload(bundle, worker_path, output)
+                def change_wrapped_archive(bundle, worker_path, output, **kwargs):
+                    digest = with_workload(bundle, worker_path, output, **kwargs)
                     (output / "initramfs.cpio").write_bytes(newc([
                         ("init", 0o100755, worker),
-                        ("nagi-m28-product-init", 0o100755, product),
+                        ("nagi-m28-product-init", mode, product),
                     ], {}))
+                    return digest
 
                 with patch("run_main_image_baseline.with_workload", change_wrapped_archive), \
                      patch("run_main_image_baseline.TimedGuest") as guest:
@@ -141,6 +146,37 @@ class BaselineTest(unittest.TestCase):
                 guest.assert_not_called()
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["error_type"], "ValueError")
+
+    def test_source_archive_change_after_manifest_check_stops_before_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "source"
+            bundle.mkdir()
+            entries = [("init", 0o100755, b"product"), ("release", 0o100644, b"old")]
+            contents = dict.fromkeys(("kernel.bzImage", "system.raw", "data-template.raw"), b"fixed")
+            contents["initramfs.cpio"] = newc(entries, {})
+            for name, value in contents.items():
+                (bundle / name).write_bytes(value)
+            digests = {name: hashlib.sha256(value).hexdigest() for name, value in contents.items()}
+            source = "1" * 40
+            (bundle / "build.json").write_text(json.dumps(dict(
+                digests, init=hashlib.sha256(b"product").hexdigest(), source=source,
+            )))
+            worker = root / "worker"
+            worker.write_bytes(b"synthetic")
+
+            def rebuild_source_after_manifest_check(path, expected_source):
+                result = verify_bundle(path, expected_source)
+                entries[1] = ("release", 0o100644, b"new")
+                (path / "initramfs.cpio").write_bytes(newc(entries, {}))
+                return result
+
+            with patch("run_main_image_baseline.verify_bundle", rebuild_source_after_manifest_check), \
+                 patch("run_main_image_baseline.TimedGuest") as guest:
+                result = run(bundle, worker, root / "result", "en", source)
+            guest.assert_not_called()
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["error_type"], "ValueError")
 
     def test_success_receipt_records_the_exact_bundle_and_initial_data_used(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,7 +247,8 @@ class BaselineTest(unittest.TestCase):
             (root / "initramfs.cpio").write_bytes(newc([("init", 0o100755, b"product")], {}))
             worker = root / "worker"
             worker.write_bytes(b"synthetic")
-            for path in ("init", "nagi-m28-product-init", "tmp/m28-workload", "TRAILER!!!"):
+            for path in ("init", "nagi-m28-product-init", "nagi-m28-product-init/child",
+                         "tmp/m28-workload", "TRAILER!!!"):
                 with self.subTest(path=path), self.assertRaisesRegex(ValueError, "workload paths"):
                     with_workload(root, worker, Path(tempfile.mkdtemp(dir=root)) / "derived",
                                   ((path, 0o100755, b"extra"),))
