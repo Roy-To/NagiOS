@@ -365,7 +365,7 @@ impl Preview {
             _ if self.state.address_bar().is_focused() => {
                 address_key_action(code, control, shifted)
             }
-            (false, 28 | 96) => return self.open_link(),
+            (false, 28 | 96) if !shifted => return self.open_link(),
             _ => None,
         };
         action.map_or(Ok(()), |action| self.dispatch(action))
@@ -662,6 +662,20 @@ mod tests {
             assert!(preview.panel.is_none());
             preview.command("address https://example.test/ja").unwrap();
         }
+    }
+
+    #[test]
+    fn modified_enter_does_not_follow_the_preview_page_link() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        let page = preview.frame().unwrap();
+        for command in ["key shift 28", "key shift 96", "key ctrl 28", "key ctrl shift 96"] {
+            preview.command(command).unwrap();
+            assert_eq!(preview.url(), FIRST_PAGE, "{command}");
+            assert_eq!(preview.frame().unwrap(), page);
+        }
+        preview.command("key 96").unwrap();
+        assert_eq!(preview.url(), SECOND_PAGE);
     }
 
     #[test]
