@@ -322,6 +322,8 @@ fn main() -> Result<(), FrameError> {
             Some(llama::Llama::verify(executable.into(), model.into()).map_err(FrameError::Io)?),
         ),
         [flag, baseline, optimized, model] if flag == "--llama-profiles" => {
+            llama::validate_completion_pair(baseline.as_ref(), optimized.as_ref())
+                .map_err(FrameError::Io)?;
             let profile = admission::CpuProfile::detected();
             let chosen = profile.executable(baseline, optimized);
             let engine =

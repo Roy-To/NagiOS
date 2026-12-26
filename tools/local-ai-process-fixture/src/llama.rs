@@ -4,7 +4,8 @@
 use nagi_local_ai_channel::{Failure, Terminal, MAX_ANSWER_BYTES};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -13,6 +14,26 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 
 const MODEL_LOCK: &str = include_str!("../../../third_party/models.lock");
+
+pub fn validate_completion_pair(baseline: &Path, optimized: &Path) -> io::Result<()> {
+    let identity = |path: &Path| {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the fixture needs a regular executable for each CPU profile",
+            ));
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    };
+    if identity(baseline)? == identity(optimized)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the two fixture CPU profiles must refer to distinct executables",
+        ));
+    }
+    Ok(())
+}
 
 pub struct Llama {
     executable: PathBuf,
@@ -222,6 +243,31 @@ impl Drop for Inference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_profiles_require_two_distinct_regular_executables() {
+        let baseline = Path::new("/usr/bin/true");
+        let optimized = Path::new("/usr/bin/env");
+        assert!(validate_completion_pair(baseline, optimized).is_ok());
+        assert_eq!(
+            validate_completion_pair(baseline, Path::new("/usr/bin/./true"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_completion_pair(Path::new("/usr/bin"), optimized)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_completion_pair(baseline, Path::new("/dev/null/fixture-completion"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+    }
 
     #[test]
     fn stop_confirms_a_reaped_child_even_if_the_output_pipe_failed() {
