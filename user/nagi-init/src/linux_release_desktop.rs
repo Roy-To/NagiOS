@@ -31,6 +31,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
+compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
+
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -109,6 +112,9 @@ pub(super) fn run(
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
     eprintln!("nagi-init: release Desktop entered");
+    // A mistyped test entry must not pass for a run without one.
+    #[cfg(linux_dev_terminal_session_end)]
+    crate::terminal_session_end_entry::selected().map_err(|_| BackendError::ProtocolViolation)?;
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
@@ -828,6 +834,11 @@ fn launch(
     let mut key_input = worker::AppKeyInput::default();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
+    #[cfg(linux_dev_terminal_session_end)]
+    let mut test_revocation = crate::terminal_session_end_entry::RevokeWhileOpen::new(
+        crate::terminal_session_end_entry::selected().ok().flatten(),
+        app == AppId::Terminal,
+    );
     let mut surface_live = || {
         application_surface_is_live(
             frames.is_terminal(),
@@ -915,6 +926,12 @@ fn launch(
                 Ok(match console.next_desktop_input(wait)? {
                     DesktopInput::Idle => worker::KeyRecord::Quiet,
                     DesktopInput::Other => worker::KeyRecord::Other,
+                    #[cfg(linux_dev_terminal_session_end)]
+                    DesktopInput::Key(event)
+                        if test_revocation.takes_key(event.code, event.value == 1) =>
+                    {
+                        worker::KeyRecord::Quiet
+                    }
                     DesktopInput::Key(event) => worker::KeyRecord::Key(worker::AppKey {
                         code: event.code,
                         pressed: event.value == 1,
@@ -952,6 +969,18 @@ fn launch(
                 }
             }
             worker::KeyBatchEnd::Quiet | worker::KeyBatchEnd::Limit => {}
+        }
+        // Nothing else here reacts to it: the loop condition must notice.
+        #[cfg(linux_dev_terminal_session_end)]
+        if test_revocation.run(|| {
+            authority
+                .finish_release_session(
+                    login_lease,
+                    super::linux_initial_login_c2::ReleaseSessionEnd::Revoked,
+                )
+                .is_ok()
+        }) {
+            super::log_pid1_stderr(format_args!("NAGI_DEV_TERMINAL_SESSION_REVOKED"));
         }
     }
 
