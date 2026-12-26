@@ -1061,6 +1061,9 @@ impl NotesProductView {
         let Some(title) = self.title_draft.clone() else {
             return Ok(());
         };
+        if self.write_outcome_unknown {
+            return Err(Refusal::Unconfirmed);
+        }
         let current = self.selected_document.clone().ok_or(Refusal::Unconfirmed)?;
         let store = self.store.clone().ok_or(Refusal::Unconfirmed)?;
         if title.trim().is_empty() {
@@ -1075,6 +1078,11 @@ impl NotesProductView {
     }
 
     fn save_pending_draft(&mut self, now: Instant) {
+        // The last displayed revision may be stale after an unknown write.
+        if self.write_outcome_unknown {
+            self.autosave.failed(now, Refusal::Unconfirmed, false);
+            return;
+        }
         if !self.has_unsaved_text() {
             self.autosave = Autosave::default();
             return;
@@ -1154,6 +1162,9 @@ impl NotesProductView {
         let Some((block_id, mut body)) = self.body_draft.clone() else {
             return Ok(());
         };
+        if self.write_outcome_unknown {
+            return Err(Refusal::Unconfirmed);
+        }
         if body.trim().is_empty() {
             // The stored form keeps an empty paragraph, but not a blank one.
             body.clear();
@@ -3229,6 +3240,72 @@ mod tests {
             store.load(initial.id).unwrap().unwrap().search_text(),
             "beforea"
         );
+    }
+
+    #[test]
+    fn product_enter_keeps_unknown_save_warning_after_reverting_the_draft() {
+        check_reverted_draft_after_unknown_write(false);
+    }
+
+    #[test]
+    fn product_pending_save_keeps_unknown_save_warning_after_reverting_the_draft() {
+        check_reverted_draft_after_unknown_write(true);
+    }
+
+    fn check_reverted_draft_after_unknown_write(pending: bool) {
+        for edit_key in [INPUT_KEY_ENTER, INPUT_KEY_TAB] {
+            let seed = InMemoryNoteStore::new();
+            let mut initial = NoteDocument::new(ObjectId(0x27), "Saved title", Timestamp(1));
+            initial.blocks.push(Block::new(
+                ObjectId(0x127),
+                BlockKind::Paragraph("before".to_owned()),
+            ));
+            let initial = seed.commit(&initial, 0).unwrap();
+            let store = Arc::new(BodyReadbackUnknownStore {
+                inner: seed,
+                commits: AtomicUsize::new(0),
+            });
+            let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+            assert_eq!(
+                view.apply_input(key(edit_key, true)),
+                ProductInputOutcome::Refresh
+            );
+            assert_eq!(
+                view.apply_input(key(30, true)),
+                ProductInputOutcome::Refresh
+            );
+            let now = std::time::Instant::now();
+            view.save_pending_draft(now);
+            assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+
+            view.apply_input(key(INPUT_KEY_BACKSPACE, true));
+            assert!(
+                !view.has_unsaved_text(),
+                "editor now matches the stale view"
+            );
+            if pending {
+                view.save_pending_draft(now + std::time::Duration::from_secs(60));
+            } else {
+                assert_eq!(
+                    view.apply_input(key(INPUT_KEY_ENTER, true)),
+                    ProductInputOutcome::SaveRejected
+                );
+            }
+
+            assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+            assert_eq!(view.autosave.deadline(), None);
+            assert_eq!(view.selected_document.as_ref(), Some(&initial));
+            let saved = store.load(initial.id).unwrap().unwrap();
+            assert_eq!(saved.revision, initial.revision + 1);
+            if edit_key == INPUT_KEY_ENTER {
+                assert_eq!(view.title_draft.as_deref(), Some("Saved title"));
+                assert_eq!(saved.title, "Saved titlea");
+            } else {
+                assert_eq!(view.body_draft.as_ref().unwrap().1, "before");
+                assert_eq!(saved.search_text(), "beforea");
+            }
+            assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
