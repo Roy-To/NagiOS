@@ -121,6 +121,37 @@ fn product_session_attempts_pending_save_when_surface_input_ends() {
     assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
 }
 
+#[test]
+fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
+    use super::refusal_tests::FullStore;
+    use std::{sync::atomic::AtomicBool, time::Duration};
+
+    let inner = InMemoryNoteStore::new();
+    let initial = inner.commit(&note(1, Some("body")), 0).unwrap();
+    let store = Arc::new(FullStore {
+        inner,
+        full: AtomicBool::new(true),
+    });
+    let (app, stream) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], store.clone());
+    frame(&mut server).unwrap();
+    send(&mut server, INPUT_KEY_TAB, true);
+    frame(&mut server).unwrap();
+    send(&mut server, KEY_A, true);
+    frame(&mut server).unwrap();
+
+    server.revoke().unwrap();
+    let result = session.join().unwrap();
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Notes closed with an unconfirmed save"
+    );
+    assert_eq!(store.load(initial.id).unwrap(), Some(initial));
+}
+
 type Session = thread::JoinHandle<std::io::Result<()>>;
 
 fn desktop_after_start(
