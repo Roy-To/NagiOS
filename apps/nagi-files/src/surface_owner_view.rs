@@ -85,6 +85,7 @@ impl OwnerView {
         before: Option<crate::owner_channel::PageCursor>,
         focus_last: Option<bool>,
     ) -> io::Result<()> {
+        let used_cursor = after.is_some() || before.is_some();
         let Reply::Listed {
             entries,
             has_previous,
@@ -98,6 +99,9 @@ impl OwnerView {
         else {
             return Err(unexpected());
         };
+        if used_cursor && entries.is_empty() {
+            return self.load_page(app, directory, None, None, Some(false));
+        }
         let entries = entries
             .into_iter()
             .map(|entry| entry.into_file())
@@ -1230,6 +1234,62 @@ mod tests {
             view.on_input(&mut app, key_input(1)).unwrap(),
             InputDisposition::Close
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn owner_view_reloads_the_first_page_if_the_next_page_has_disappeared() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        for index in 0..=crate::DIRECTORY_PAGE_SIZE {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        owner.set_read_timeout(timeout).unwrap();
+        client.set_read_timeout(timeout).unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for index in 0..3 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let Request::List { after, before, .. } = &request else {
+                    panic!("expected a directory listing");
+                };
+                assert_eq!(after.is_some(), index == 1);
+                assert!(before.is_none());
+                if index == 1 {
+                    let tail = Location::parse(&format!("item-{:03}", crate::DIRECTORY_PAGE_SIZE))
+                        .unwrap();
+                    service.provider_mut().trash(&tail).unwrap();
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        assert!(view.has_next_page);
+        let edge = app.state.entries.last().unwrap().id;
+        app.state.select(edge, false).unwrap();
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert_eq!(app.state.focused, Some(app.state.entries[0].id));
+        assert!(!view.has_previous_page);
+        assert!(!view.has_next_page);
         server.join().unwrap();
     }
 
