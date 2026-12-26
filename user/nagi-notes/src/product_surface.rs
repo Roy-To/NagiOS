@@ -1433,8 +1433,16 @@ impl NotesProductView {
         ]
     }
 
+    fn save_warning(&self) -> Option<Refusal> {
+        if self.write_outcome_unknown {
+            Some(Refusal::Unconfirmed)
+        } else {
+            self.autosave.failure().or(self.refusal)
+        }
+    }
+
     fn field(&self, name: &'static str, enabled: bool, focused: bool) -> AccessibleField {
-        let refusal = self.autosave.failure().or(self.refusal).filter(|_| focused);
+        let refusal = self.save_warning().filter(|_| focused);
         AccessibleField {
             control: AccessibleNode {
                 role: role_for_component(ComponentKind::TextField),
@@ -1780,7 +1788,11 @@ impl<'a> ScreenContent<'a> {
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
                 _ if view.discard_asked => {
                     let mut warning = wrap_text(text("product.discard_confirm"), text_width);
-                    if let Some(failure) = view.autosave.failure() {
+                    if let Some(failure) = view
+                        .autosave
+                        .failure()
+                        .or(view.write_outcome_unknown.then_some(Refusal::Unconfirmed))
+                    {
                         warning.extend(wrap_text(text(failure.message()), text_width));
                     }
                     warning
@@ -1792,13 +1804,9 @@ impl<'a> ScreenContent<'a> {
                 _ if !editing && view.write_outcome_unknown => {
                     wrap_text(text("product.save_unconfirmed_reopen"), text_width)
                 }
-                _ => view
-                    .autosave
-                    .failure()
-                    .or(view.refusal)
-                    .map_or_else(Vec::new, |refusal| {
-                        wrap_text(text(refusal.message()), text_width)
-                    }),
+                _ => view.save_warning().map_or_else(Vec::new, |refusal| {
+                    wrap_text(text(refusal.message()), text_width)
+                }),
             },
             lead_hint: wrap_entries(&lead_hint, text_width),
             key_hints: wrap_entries(&key_hints, text_width),
@@ -3701,6 +3709,33 @@ mod tests {
         assert!(view.body_draft.is_none());
         let reading = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
         assert_eq!(reading.error, expected_warning);
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+
+        // Starting to type again does not confirm the previous write.
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_TAB, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(31, true)),
+            ProductInputOutcome::Refresh
+        );
+        let editing = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
+        assert_eq!(
+            editing.error,
+            super::wrap_text(view.localizer.text("product.save_rejected"), 300)
+        );
+        assert_eq!(
+            view.fields()[1]
+                .error_message
+                .as_ref()
+                .map(|key| key.as_str()),
+            Some("product.save_rejected")
+        );
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+
+        view.save_pending_draft(std::time::Instant::now());
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
 
         let reopened = NotesProductView::with_store(Locale::EnUs, store);
