@@ -535,7 +535,7 @@ mod tests {
             },
         };
         use nagi_package::{
-            build_xapp, InstallPolicy, PackageError, PackageService, SIGNATURE_BYTES,
+            build_xapp, InstallPolicy, PackageError, PackageService, PackageView, SIGNATURE_BYTES,
         };
         use std::os::unix::fs::MetadataExt;
 
@@ -715,10 +715,34 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let installed = owner
-            .capture_for_system_service(package, b"com.nagi.sdk-fixture.notes")
+        drop(owner);
+        drop(blobs);
+        drop(index);
+
+        let reopened_store = open_store();
+        let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            policy,
+            &reopened_store,
+            &reopened_store,
+        )
+        .unwrap();
+        let id = b"com.nagi.sdk-fixture.notes";
+        let installed_bytes = reopened
+            .read_installed_system_service_package(id, &reopened_store)
             .unwrap();
-        assert_eq!(installed.manifest_id(), b"com.nagi.sdk-fixture.notes");
+        assert_eq!(installed_bytes, package);
+        let installed = reopened
+            .capture_for_system_service(&installed_bytes, id)
+            .unwrap();
+        assert_eq!(installed.manifest_id(), id);
+        let manifest = PackageView::parse(&installed_bytes).unwrap().manifest();
+        assert_eq!(manifest.name(), b"Signed Notes");
+        assert_eq!(manifest.version(), b"0.1.0");
+        assert_eq!(manifest.entry(), b"notes.napp");
+        assert!(manifest
+            .grants()
+            .eq([&b"storage.read"[..], &b"storage.write"[..]]));
     }
 
     fn fixture(name: &str) -> Value {
