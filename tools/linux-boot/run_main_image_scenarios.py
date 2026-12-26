@@ -503,7 +503,7 @@ def free_blocks_after_run(image: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="minagi-count-") as scratch:
         copy = Path(scratch) / "data.raw"
         shutil.copyfile(image, copy)
-        subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True)
+        offline_fsck(copy, "during free block measurement")
         return free_blocks(copy)
 
 

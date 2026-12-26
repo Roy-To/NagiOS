@@ -204,3 +204,14 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       patch.object(scenarios.time, "sleep")):
                     checks = scenarios.power_cut(scenario)
                 self.assertIs(checks["note cut after saving is whole or absent"], correct)
+
+    def test_failed_fsck_cannot_supply_a_free_block_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "data.raw"
+            image.write_bytes(FIXTURE)
+            with (patch.object(scenarios.subprocess, "run", return_value=Mock(returncode=4)),
+                  patch.object(scenarios, "free_blocks", return_value=1) as count):
+                with self.assertRaisesRegex(scenarios.DataError, "e2fsck exit 4"):
+                    scenarios.free_blocks_after_run(image)
+            count.assert_not_called()
+            self.assertEqual(image.read_bytes(), FIXTURE)
