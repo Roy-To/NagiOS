@@ -4722,6 +4722,161 @@ fn sandbox_copy_cancellation_creates_no_destination() {
     assert_file_bytes(temp.path().join("source/file.txt"), b"contents");
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn copy_in_progress_has_bytes(temp: &TempSandbox, nested: Option<&str>) -> bool {
+    let Ok(work) = fs::read_dir(temp.path().join(".nagi-files")) else {
+        return false;
+    };
+    work.filter_map(Result::ok).any(|entry| {
+        if !entry.file_name().to_string_lossy().starts_with("copy-work-") {
+            return false;
+        }
+        let mut path = entry.path().join("payload");
+        if let Some(nested) = nested {
+            path.push(nested);
+        }
+        fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
+    })
+}
+
+#[test]
+fn sandbox_cancelled_recursive_copy_cleans_up_its_created_tree() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("source").unwrap();
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let replay = Location::parse("copy/sub/body.txt").unwrap();
+    let data = b"source data was written before the callback";
+    fs::create_dir_all(temp.path().join("source/sub")).unwrap();
+    fs::write(temp.path().join("source/sub/body.txt"), data).unwrap();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let original = files.metadata(&source_path).unwrap();
+    let stop = CancellationToken::new();
+    let mut interrupted = false;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let destination_path = temp.path().join("copy");
+    let error = files
+        .copy_cancellable(
+            &original,
+            &Location::root(),
+            &FileName::parse("copy").unwrap(),
+            Actor::User,
+            &stop,
+            || {
+                #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                let copied = {
+                    assert!(!destination_path.exists());
+                    copy_in_progress_has_bytes(&temp, Some("sub/body.txt"))
+                };
+                #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+                let copied = fs::metadata(temp.path().join(replay.as_str())).is_ok_and(|m| m.len() > 0);
+                if copied {
+                    interrupted = true;
+                    return Err(crate::FilesError::new(FilesErrorKind::Cancelled));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(interrupted, "the copy should have written the nested file");
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&source_path).unwrap().id, original.id);
+    assert_eq!(
+        reopened
+            .metadata(&Location::parse("copy").unwrap())
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::NotFound
+    );
+    assert_file_bytes(temp.path().join("source/sub/body.txt"), data);
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    assert_eq!(
+        fs::read_dir(temp.path().join(".nagi-files")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn sandbox_partial_file_copy_can_retry_with_separate_activity_outcomes() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("report.txt").unwrap();
+    let target = FileName::parse("copy.txt").unwrap();
+    let target_path = Location::root().join(&target);
+    let bytes = vec![b'x'; 128 * 1024];
+    fs::write(temp.path().join(source.as_str()), &bytes).unwrap();
+    let activity = ActivityRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone());
+    let original = files.metadata(&source).unwrap();
+    let cancelled = files
+        .copy_cancellable(
+            &original,
+            &Location::root(),
+            &target,
+            Actor::Agent,
+            &CancellationToken::new(),
+            || {
+                #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                let copied = copy_in_progress_has_bytes(&temp, None);
+                #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+                let copied = fs::metadata(temp.path().join(target_path.as_str())).is_ok_and(|m| m.len() > 0);
+                if copied {
+                    return Err(crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(cancelled.kind, FilesErrorKind::ProviderUnavailable);
+    assert_eq!(
+        files.metadata(&target_path).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+
+    let (copied, second) = files
+        .copy(
+            &original,
+            &Location::root(),
+            &target,
+            Actor::Agent,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_ne!(original.id, copied.id);
+    drop(files);
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for entry in [original, copied] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, bytes.len()).unwrap(), bytes);
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    assert_eq!(
+        fs::read_dir(temp.path().join(".nagi-files")).unwrap().count(),
+        0
+    );
+
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Failed(cancelled.kind));
+    assert_eq!(events[0].transaction_id, events[1].transaction_id);
+    assert_eq!(events[2].result, ActivityOutcome::Started);
+    assert_eq!(events[3].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[2].transaction_id, second.transaction_id);
+    assert_eq!(events[3].transaction_id, second.transaction_id);
+    assert_ne!(events[1].transaction_id, second.transaction_id);
+}
+
 #[test]
 fn sandbox_trash_persists_and_restore_preserves_resource_identity() {
     let temp = TempSandbox::new();
@@ -4973,6 +5128,139 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
         .unwrap()
         .next()
         .is_none());
+}
+
+#[test]
+fn sandbox_permanent_delete_reports_index_failure_and_consumes_confirmation() {
+    let temp = TempSandbox::new();
+    let location = Location::parse("erase.txt").unwrap();
+    fs::write(temp.path().join(location.as_str()), b"erase").unwrap();
+    let activity = ActivityRecorder::default();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone());
+    let source = service.metadata(&location).unwrap();
+    let (trash, _) = service.trash(&source, Actor::User).unwrap();
+    let challenge = service.request_permanent_delete(trash.id).unwrap();
+    let replay = challenge.clone();
+    let internal = temp.path().join(".nagi-files");
+    let committed_index = fs::read(internal.join("trash-index-v1")).unwrap();
+    fs::create_dir(internal.join("trash-index-v1.tmp")).unwrap();
+
+    let error = service
+        .confirm_permanent_delete(challenge, Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+    assert_eq!(
+        service
+            .confirm_permanent_delete(replay, Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidConfirmation
+    );
+    assert!(service.list_trash().unwrap().is_empty());
+    assert_eq!(
+        fs::read(internal.join("trash-index-v1")).unwrap(),
+        committed_index
+    );
+    assert_eq!(fs::read_dir(internal.join("trash")).unwrap().count(), 0);
+    let events = activity.0.lock().unwrap();
+    let deletes: Vec<_> = events
+        .iter()
+        .filter(|event| event.action_id == OperationKind::PermanentDelete.action_id())
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].target_resources, [trash.id]);
+    assert_eq!(
+        deletes[0].result,
+        ActivityOutcome::Failed(FilesErrorKind::PartialFailure)
+    );
+}
+
+#[test]
+fn sandbox_permanent_delete_of_tree_preserves_recreated_path_and_other_trash() {
+    let temp = TempSandbox::new();
+    fs::create_dir_all(temp.path().join("project/nested")).unwrap();
+    fs::write(temp.path().join("project/nested/report.txt"), b"old tree").unwrap();
+    fs::write(temp.path().join("keep.txt"), b"other trash").unwrap();
+    let project = Location::parse("project").unwrap();
+    let keep = Location::parse("keep.txt").unwrap();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let directory = service.metadata(&project).unwrap();
+    let retained = service.metadata(&keep).unwrap();
+    let (erased, _) = service.trash(&directory, Actor::User).unwrap();
+    let (retained, _) = service.trash(&retained, Actor::User).unwrap();
+    fs::create_dir_all(temp.path().join("project/nested")).unwrap();
+    fs::write(temp.path().join("project/nested/report.txt"), b"new tree").unwrap();
+
+    let confirmation = service.request_permanent_delete(erased.id).unwrap();
+    let result = service
+        .confirm_permanent_delete(confirmation, Actor::User)
+        .unwrap();
+    assert_eq!(result.affected, [erased.id]);
+    drop(service);
+
+    let mut reopened = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let current = reopened.metadata(&project).unwrap();
+    assert_ne!(current.id, erased.id);
+    assert_file_bytes(temp.path().join("project/nested/report.txt"), b"new tree");
+    let trash = reopened.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, retained.id);
+    let (restored, _) = reopened.restore(retained.id, Actor::User).unwrap();
+    assert_eq!(restored.id, retained.id);
+    assert_file_bytes(temp.path().join("keep.txt"), b"other trash");
+}
+
+#[test]
+fn sandbox_search_reopens_moved_subtree_with_stable_child_identity() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("drafts").unwrap();
+    let original = Location::parse("drafts/nested/report.txt").unwrap();
+    let destination = Location::parse("archive").unwrap();
+    let moved = Location::parse("archive/drafts/nested/report.txt").unwrap();
+    fs::create_dir_all(temp.path().join("drafts/nested")).unwrap();
+    fs::create_dir(temp.path().join(destination.as_str())).unwrap();
+    fs::write(temp.path().join(original.as_str()), b"original report").unwrap();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let folder = service.metadata(&source).unwrap();
+    let child = service.metadata(&original).unwrap();
+    service
+        .move_item(&folder, &destination, &folder.name, Actor::User)
+        .unwrap();
+    fs::create_dir_all(temp.path().join("drafts/nested")).unwrap();
+    fs::write(temp.path().join(original.as_str()), b"replacement report").unwrap();
+    drop(service);
+
+    let mut reopened = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let search = FilesSearchProvider::default();
+    let archived = search
+        .search(&mut reopened, &destination, "report", 2)
+        .unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].location, moved);
+    assert_eq!(archived[0].resource_id, child.id);
+    assert_eq!(reopened.read_file(&moved).unwrap(), b"original report");
+
+    let current = search.search(&mut reopened, &source, "report", 2).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].location, original);
+    assert_ne!(current[0].resource_id, child.id);
+    assert_eq!(reopened.read_file(&original).unwrap(), b"replacement report");
 }
 
 #[test]
