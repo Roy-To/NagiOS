@@ -320,7 +320,7 @@ class Flow:
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
         shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
-        result = {**identity, "scope": "development_guest",
+        result = {**identity, "scope": "development_guest", "passed": False,
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
@@ -336,10 +336,9 @@ class Flow:
                 **{f"reopened_{name}": value for name, value in outcome.items()},
                 **{f"stored_{name}": value for name, value in result["saved_text"].items()},
             }
-            result["passed"] = all(result["criteria"].values())
-            if result["passed"]:
-                require_guest_check(result, identity)
-        except (FlowError, DataError, OSError, RuntimeError, TimeoutError) as error:
+            require_guest_check({**result, "passed": True}, identity)
+            result["passed"] = True
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
