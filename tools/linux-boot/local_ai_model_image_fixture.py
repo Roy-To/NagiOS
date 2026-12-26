@@ -9,9 +9,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import stat
 import subprocess
 import tempfile
+import time
 from typing import BinaryIO
 
 import release_system_image as system
@@ -20,6 +22,7 @@ DESCRIPTOR = "model-image.fixture.json"
 SCHEMA = "nagi-local-ai-image-fixture-v1"
 MAX_DESCRIPTOR = 16 * 1024
 READBACK_CHUNK_BYTES = 256 * 1024
+DEBUGFS_READBACK_SECONDS = 10
 PAYLOADS = {
     "model.gguf": b"Nagi synthetic model fixture, not a real GGUF\n",
     "engine-x86_64": b"Nagi synthetic baseline engine, not executable code\n",
@@ -141,6 +144,32 @@ def stage_image(source: BinaryIO, destination: Path, size: int) -> None:
         os.fchmod(staged.fileno(), 0o400)
 
 
+def readback_payload(command: list[str], expected: bytes, name: str) -> None:
+    deadline = time.monotonic() + DEBUGFS_READBACK_SECONDS
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as readback:
+        assert readback.stdout is not None
+        try:
+            observed = bytearray()
+            limit = len(expected) + 1
+            while len(observed) < limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([readback.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(command, DEBUGFS_READBACK_SECONDS)
+                chunk = os.read(readback.stdout.fileno(), limit - len(observed))
+                if not chunk:
+                    break
+                observed.extend(chunk)
+            if observed != expected:
+                raise ValueError(f"synthetic payload mismatch: {name}")
+            if readback.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                raise subprocess.CalledProcessError(readback.returncode, command)
+        finally:
+            if readback.poll() is None:
+                readback.kill()
+
+
 def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFixture:
     require_generation(generation)
     raw = read_descriptor(output / DESCRIPTOR)
@@ -177,15 +206,7 @@ def verify(output: Path, pin: str, generation: int, debugfs: str) -> VerifiedFix
             system.verify_image(image, system.encode_metadata(storage))
             for name, expected in PAYLOADS.items():
                 command = [debugfs, "-R", f"cat /{name}", str(image)]
-                with subprocess.Popen(
-                    command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-                ) as readback:
-                    assert readback.stdout is not None
-                    if readback.stdout.read(len(expected) + 1) != expected:
-                        readback.kill()
-                        raise ValueError(f"synthetic payload mismatch: {name}")
-                    if readback.wait() != 0:
-                        raise subprocess.CalledProcessError(readback.returncode, command)
+                readback_payload(command, expected, name)
     return VerifiedFixture(generation, pin)
 
 

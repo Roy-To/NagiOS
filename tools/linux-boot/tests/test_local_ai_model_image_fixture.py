@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,24 @@ class DescriptorAdmissionTests(unittest.TestCase):
 
 
 class ReadbackStagingTests(unittest.TestCase):
+    def test_payload_reader_is_reaped_when_it_exceeds_the_deadline(self):
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        children = []
+        popen = subprocess.Popen
+
+        def record_child(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with (
+            patch.object(fixture, "DEBUGFS_READBACK_SECONDS", 0.2),
+            patch.object(subprocess, "Popen", side_effect=record_child),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                fixture.readback_payload(command, b"model", "model.gguf")
+        self.assertEqual([child.poll() for child in children], [-signal.SIGKILL])
+
     def test_image_staging_is_chunked_and_requires_exactly_the_expected_bytes(self):
         class RecordingSource(io.BytesIO):
             def __init__(self, data):
