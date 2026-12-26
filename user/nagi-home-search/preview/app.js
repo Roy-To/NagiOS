@@ -221,7 +221,8 @@
       if (!fake.ask(field.value, scenarios.value)) status.textContent = catalog("ask.invalid");
     });
     form.addEventListener("keydown", (event) => {
-      if (event.isComposing) return;
+      // The key that ends IME composition can already have isComposing=false.
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape" && fake.cancel()) event.preventDefault();
       if (event.target === field && event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
