@@ -1049,6 +1049,8 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
                 BlockKind::Paragraph("written before restart".to_owned()),
             ))
             .unwrap();
+        app.add_albert_reference(&session, restart_fixture_reference())
+            .unwrap();
         session.set_tags(vec!["persisted".to_owned()]).unwrap();
         let saved = session.flush().unwrap();
         assert_eq!(saved.revision, 1);
@@ -1084,6 +1086,7 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
             actual: 2,
         })
     );
+    let reference_block = saved.blocks[1].clone();
     assert_eq!(
         store.load_revision(note_id, saved.revision).unwrap(),
         Some(saved)
@@ -1097,6 +1100,7 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
     assert_eq!(reopened.note().revision, 2);
     assert_eq!(reopened.note().title, "resumed after restart");
     assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+    assert_eq!(reopened.note().blocks[1], reference_block);
     assert_eq!(
         paragraph_text(&reopened.note()),
         vec![
@@ -1104,6 +1108,15 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
             "written after restart".to_owned()
         ]
     );
+}
+
+fn restart_fixture_reference() -> AlbertReference {
+    AlbertReference {
+        page_id: ObjectId(0xabc),
+        title: "参照ページ 🌊".to_owned(),
+        url: "https://example.invalid/design#notes".to_owned(),
+        selection: Some("第一行\nsecond line".to_owned()),
+    }
 }
 
 fn reopen_and_edit_saved_host_note(path: &std::path::Path, note_id: ObjectId) {
@@ -1119,6 +1132,10 @@ fn reopen_and_edit_saved_host_note(path: &std::path::Path, note_id: ObjectId) {
     assert_eq!(reopened.note().revision, 1);
     assert_eq!(reopened.note().title, "restart boundary");
     assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+    assert_eq!(
+        reopened.note().blocks[1].kind,
+        BlockKind::AlbertReference(restart_fixture_reference())
+    );
     assert_eq!(
         paragraph_text(&reopened.note()),
         vec!["written before restart".to_owned()]
