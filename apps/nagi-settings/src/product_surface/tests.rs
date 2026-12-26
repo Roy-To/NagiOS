@@ -425,6 +425,60 @@ fn settings_pointer_saves_the_visible_language_and_theme_choices() {
 }
 
 #[test]
+fn settings_pointer_displays_a_save_failure_and_retries_the_same_choice() {
+    let store = Rc::new(PointerSettingsStore::default());
+    let initial = preferences(Locale::JaJp, ThemeMode::Light);
+    store.saved.set(Some(initial));
+    store
+        .next_save_error
+        .set(Some(PreferencesError::Unavailable));
+    let mirrored = Cell::new(None);
+    let mut open = || Ok(Rc::clone(&store));
+    let mut mirror = |locale| {
+        mirrored.set(Some(locale));
+        Ok(())
+    };
+    let mut change_password = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::JaJp,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    mirrored.set(None);
+
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(3)),
+        ProductSettingsAction::Redraw(initial)
+    );
+    assert_eq!(settings.presentation().status, SettingsStatus::SaveFailed);
+    let frame = draw(settings.presentation());
+    let failure = text_commands(&frame)
+        .into_iter()
+        .filter(|(_, _, color)| *color == ColorRole::Danger)
+        .map(|(_, label, _)| label)
+        .collect::<String>();
+    assert_eq!(
+        failure,
+        text(Locale::JaJp, "settings.preferences.save-failed")
+    );
+    assert_eq!(store.saved.get(), Some(initial));
+    assert_eq!(store.writes.get(), 1);
+    assert_eq!(mirrored.get(), None);
+
+    let updated = preferences(Locale::JaJp, ThemeMode::Dark);
+    assert_eq!(
+        settings.handle_surface_input(&mut keyboard, pointer_press(3)),
+        ProductSettingsAction::Redraw(updated)
+    );
+    assert_eq!(settings.presentation().status, SettingsStatus::Idle);
+    assert_eq!(store.saved.get(), Some(updated));
+    assert_eq!(store.writes.get(), 2);
+    assert_eq!(mirrored.get(), Some(Locale::JaJp));
+}
+
+#[test]
 fn settings_pointer_reads_the_current_snapshot_before_retrying_a_conflicting_save() {
     let store = Rc::new(PointerSettingsStore::default());
     store.next_save_error.set(Some(PreferencesError::Conflict));
