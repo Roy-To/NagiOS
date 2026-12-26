@@ -6,20 +6,20 @@
 
 [Linux 0.2 受入対応表](../Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md)の M00〜M30 の受入項目（`Mxx.nn`）を、1項目ずつ今の `main` と照合しました。
 
-- 照合した `main`: `1c31c59a32b98e365114119d5f58a8b5dcb9afdb`（2026-12-26 12:43 JST）。最初は 12/23 に `81913fcb398cb49edbba2b96d6e4e9ad1324e52d`、12/24 に `7ba7d76ba237c1bbb790e38521fef9753277b993` で照合しました。12/26 には、12/24 以降に `main` へ入った実装・契約・試験（#1181〜#1189、#1193〜#1195、#1206 など）のうち、点検表の項目に当たる差分を見直しました。
-- 照合の方法: 実装とテストのファイルを読み、テスト名と中身から各項目に当たる試験を探しました。対応表が挙げる根拠リンクは、すべて `main` に存在しました。「ある」の項目すべてについて、根拠の試験が固定した `main` で実行されて通ったことを、2章の実行記録（CI のログか、この点検での実行）で1件ずつ確かめました。
-- `docs/implementation_status.md` はリポジトリの現在地を確認するために参照しましたが、受入判定の根拠には使っていません。各判定は対応する実装・試験と2章の実行記録で確かめます。
+- 照合した `main`: `8062f7aaa8790d42491d3fea7590b54c87d2162d`（2026-12-26）。最初は 12/23 に `81913fcb398cb49edbba2b96d6e4e9ad1324e52d`、12/24 に `7ba7d76ba237c1bbb790e38521fef9753277b993`、12/26 に `1c31c59a32b98e365114119d5f58a8b5dcb9afdb` で照合しました。12/26 には #1219 の点検表を起点に、`1c31c59` 以降に `main` へ入った PR（#1201〜#1266）のうち、点検表の項目に当たる差分を見直しました。
+- 照合の方法: 実装とテストのファイルを読み、テスト名と中身から各項目に当たる試験を探しました。対応表が挙げる根拠リンクは、すべて `main` に存在しました。「ある」の根拠は、項目ごとに試験を実行した時点の版と結果（2章）、または承認の文書（M00.04）までたどりました。
+- `docs/implementation_status.md` はリポジトリの現在地を確認するために参照しましたが、受入判定の根拠には使っていません。各判定の根拠は4章の各行に示します。
 
 ### 判定の意味
 
 | 判定 | 意味 |
 | --- | --- |
-| ある | その項目が求める範囲の実装と試験が `main` にあり、その試験を `main` で実行して通ったことを2章の実行記録で確かめた。 |
+| ある | その項目が求める範囲を満たす根拠がある。試験が必要な項目は、対象の実装と実行記録を照合した。M00.04 は承認の文書で確かめた。 |
 | 一部 | 実装か試験の一部だけがある。多くは「Host の試験はあるが、項目が求める Linux 実機（target）での確認がない」。 |
 | ない | 実装も試験も見つからない。 |
 | 推測 | 判定に自信がない。読んだ範囲での見立てで、確認が要る。 |
 
-「試験ファイルがある」と「試験を実行して通った」は分けて書きます。「ある」の行には、根拠の試験と、それを実行した記録（2章の記号、例: [CI]）を書きます。「一部」「ない」の行の「根拠」は試験ファイルの場所を示すもので、実行の記号がない限り、実行して通ったことを意味しません。
+「試験ファイルがある」と「試験を実行して通った」は分けて書きます。「ある」の行には、根拠の試験と実行記録（2章の記号、例: [CI]）か、承認の文書（M00.04）を書きます。「一部」「ない」の行の「根拠」は試験ファイルの場所を示すもので、実行の記号がない限り、実行して通ったことを意味しません。
 
 ### 前提として押さえておくこと
 
@@ -30,7 +30,7 @@
 
 ## 2. 根拠にした実行（2026-12-24・12-26 に見直し）
 
-4章の「ある」の行は、次のどれかの実行で根拠の試験が通ったことを確かめています。行の中では左の記号で示します。CI の実行は `main` への push で自動で走ったもので、リンク先のログで試験名ごとの `ok` を確かめました。
+4章で引用する実行記録を、実行時の版と対象範囲とともに示します。各行の記号は下の表を参照します。M00.04 の根拠は承認の文書です。M03.01 のリポジトリ全体の `tools/legal check --root .` は、12/24 に `7ba7d76` で手元実行しました。CI の `tools/legal` 試験は fixture が対象です。
 
 | 記号 | 実行 | コミット | 結果 | 主な中身 |
 | --- | --- | --- | --- | --- |
@@ -40,13 +40,15 @@
 | HS | [Home Search host contracts](https://github.com/Roy-To/NagiOS/actions/runs/51514099667) | 7ba7d76 | 成功 | `user/nagi-home-search`（133 件）、`tests/first-party-integration`（35 件） |
 | TM | [Terminal host tests](https://github.com/Roy-To/NagiOS/actions/runs/51494416601) | dfccb44 | 成功 | `user/nagi-terminal` の 80 件（`tests/self_restrict.rs` の seccomp の試験を含む）。この後 `main` まで変わっていない |
 | 手元 | この点検で実行（Linux x86_64、`nightly-2025-08-01`） | 7ba7d76 | 成功 | 下の注1。この実行当時は CI では走っていなかったクレートで、実行のリンクはない |
-| L | 2026-12-26 の焦点試験（aarch64 macOS Host、`nightly-2025-08-01`） | 1c31c59 | 成功 | 下の注2。各項目に当たる試験を固定 `main` で再実行し、JST 当日の Host 結果だけで判定を上げた |
+| L | 2026-12-26 の焦点試験（aarch64 macOS Host、`nightly-2025-08-01`） | 1c31c59 | 成功 | 下の注2。注2に挙げる焦点試験を実行し、対応する項目で Host の結果を根拠にした |
+| H | 2026-12-26 の焦点試験（Linux x86_64 Host、`nightly-2025-08-01`） | 8062f7aa | 成功（2件 skip） | 下の注3。注3に挙げる焦点試験を実行し、対応する項目で Host の結果を根拠にした |
 | B1 | [起動試験 audit checks](https://github.com/Roy-To/NagiOS/actions/runs/51514918140) | 7ba7d76 | 成功（英語・日本語） | `tools/linux-boot/run_main_audit_checks.py`（英語・日本語）。5章 |
 | B2 | [起動試験 boot check](https://github.com/Roy-To/NagiOS/actions/runs/51515142474) | 7ba7d76 | 成功（既知の失敗だけ。5章） | `run_main_image_flow.py`（英語・日本語）と `run_main_image_scenarios.py` の edits・power-cut・data-full・data-full-start・fast-typing。5章 |
 | B3 | [長時間の試験](https://github.com/Roy-To/NagiOS/actions/runs/51453325655) | 794190c | 成功 | `run_main_image_longrun.py`。保存と再起動を各言語 30 回と、入力の上限。5章 |
 
 - 注1（手元、12/24）: `crates/nagi-capability`（37 件）、`crates/nagi-init-service-call`（41 件）、`crates/nagi-wayback`（30 件）、`tools/provenance-sbom-contract`（15 件）、`crates/nagi-nipc-v1-stream`（6 件）、`crates/nagi-peer-authenticated-connection`（12 件）を `cargo test` で、`tools/linux-boot/test_boot_acceptance.py`（36 件）を `unittest` で実行し、すべて通りました。`tools/legal` の `check --root .` もリポジトリ全体で構造の誤り 0 件でした。このうち6クレートは、12/26 に追加された `.github/workflows/standalone-crates-host.yml` が PR と main への push で実行します。12/26 時点で、その経路に当たる最新の成功実行は [#1190 の 51886021733](https://github.com/Roy-To/NagiOS/actions/runs/51886021733)（`b333b5e2`、6ジョブすべて成功）で、その後の `main` まで6クレートと workflow の内容は変わっていません。`test_boot_acceptance.py` とリポジトリ全体への `tools/legal check` は、まだ CI の実行対象ではありません。
 - 注2（L）: 固定 `main` で、workspace の `nagi-action-ipc` 4/4、`nagi-history` 89/89、`nagi-search` 70/70（既存の性能参考試験1件 ignored）、`nagi-home-search` 135/135、`nagi-settings-watch-contract` 2/2、`nagi-pkg` の公開契約試験1/1、`nagi-package` の配布 manifest 試験1/1、`nagi-files` の保存障害4/4と危険度不明1/1、`nagi-notification-core` の M14.05 5/5、`nagi-capability` の別 Host process 1/1、`nagi-first-party-integration` 37/37・M17 共有モデル1/1・M25/M26 3/3を実行し、すべて通りました。最初の共有 target 試行は古い x86_64 成果物を拾ってリンカー停止したため、判定には点検専用 target で固定 toolchain を明示した再実行だけを使っています。
+- 注3（H）: 固定 `main` 8062f7aa の Linux x86_64 Host で、`test_main_image_evidence.py` 4/4、`test_pinned_candidate_receipt.py` 3/3、`test_kernel_policy_boundary.py` 2/2、`test_public_contract.py` 6/6、`test_security_authority_dispositions.py` 1/1、`test_service_lifecycle_log.py` 2/2、`test_main_image_baseline.py` 6/6、`test_m28_real_ai_evidence.py` 9件（8成功、1 skip）、`test_run_m28_real_ai.py` 22件（21成功、1 skip）、`tools/llama` の `test_measure_granite.py` 4/4、`nagi-pkg` の `manifest_diagnostics` 7/7、`nagi-installer` の `metadata_contract` 14/14、`nagi-notification-core` 64/64、`nagi-files` の `context_handoff` 1/1、`first-party-integration` の `m07_focus_outline` 7/7、`nagi-init-package-provider` の `installed_package_receipt` 3/3、`nagi-app-context-contract` 2/2、`nagi-package` の XAPP 対照 3/3を実行し、失敗はありませんでした。skip は2件です。`test_m28_real_ai_evidence.py` の1件は `e2fsprogs` が無かったためです。`test_run_m28_real_ai.py` の1件は実行要約に理由の記載がありません。
 - CI の workspace の試験は、PID 1 の 34 件を Host では飛ばし、同じジョブの別の手順（ディスクを付けない QEMU）で実行しています。
 - 起動試験（B1〜B3）は、QEMU（TCG、4 vCPU、8 GiB）で、試験用の使い捨ての鍵で作った起動イメージを使います。PID 1 は開発用の設定付きです（5章）。0.2 の正式な受入の合格ではありません。
 - 12/23 の点検で手元で実行した結果（各クレートの件数と、並列実行で不安定だった `fifo_bootstrap_markers_are_rejected_without_blocking`）は、#1084 と #1123 の版のこの章にあります。
@@ -55,16 +57,16 @@
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 59 |
-| 一部 | 118 |
+| ある | 68 |
+| 一部 | 109 |
 | ない | 26 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 16 件で、上の数に含まれます。「ある」のうち 26 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 10 件で、上の数に含まれます。「ある」のうち 35 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
 
-12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった8項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06です。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」にしました。M17.04は、未宣言の intent と capability が迂回できないこと、および配布 manifest が明示権限だけを宣言することを Host で確かめましたが、公開 IDL や C/Rust binding を含む公開契約全体は点検していないため「一部」のままです。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
+12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった8項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06です。`1c31c59` 以降の PR では、M05.03、M05.04、M09.04、M12.02、M15.08、M17.04、M20.01、M20.04、M23.04の9項目を追加で「ある」にしました。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」、M12.05は0.1.1の XAPP v1 互換対照はあるが0.1形式からの移行がないため「ない」のままです。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
 
-「ある」の 59 件のうち、M00.04 は承認の文書で確かめる項目で、試験はありません。残りの 58 件は、根拠の試験を実行して通った記録があります。そのうち 49 件はリンクのある実行（CI と起動試験）で、9 件（M03.01と今回の8項目）は固定 main の点検実行 L または 12/24 の手元実行だけです。
+「ある」の 68 件のうち、M00.04 は承認の文書で確かめる項目で、試験はありません。残りの 67 件は、根拠の試験を実行して通った記録があります。そのうち 49 件はリンクのある実行（CI と起動試験）で、18 件（M03.01、12/26 の Host 点検17項目）は固定 `main` の点検実行 L/H または 12/24 の手元実行だけです。
 
 大きく足りないところ:
 
@@ -140,8 +142,8 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M05.01 | ある | `tools/linux-boot/test_boot_acceptance.py`（36 件）。CI では Task24 の試験の土台（`test_task24_*.py`、74 件）と `tools/linux-boot` の補助の試験（実行: 手元、CI） | なし |
 | M05.02 | 一部 | `tools/linux-boot/task24_recovery_serials.py` などの失敗注入。起動試験の power-cut と data-full の場面（#1125、B2）は、電源断と Data の空きなしを QEMU の外から同じ手順で起こす | 電源を切る瞬間が書き込みの前か後かは毎回同じにならない（結果には記録される）。サービス単位の失敗注入を共通の基盤にする |
-| M05.03 | 一部 | `tools/nagi-cli/src/run_receipt.rs`、`tools/nagi-cli/tests/run_receipt_cli.rs` | Linux ゲストの実行結果にソースと成果物の識別を必ず付ける |
-| M05.04 | 一部（推測） | `doctor` の試験（`wrong_program_output_is_not_a_pass` など） | Host の fixture の結果を target の PASS と書けない仕組み |
+| M05.03 | ある（Host のみ） | `tools/linux-boot/main_image_evidence.py` が source と bundle の kernel・initramfs・system・data-template・init の SHA-256 を検証し、`pinned_candidate_receipt.py` が source・workflow source・run_id・attempt・artifact hash を記録して照合する。`test_main_image_evidence.py` 4/4、`test_pinned_candidate_receipt.py` 3/3（実行: H） | なし（Host のみ） |
+| M05.04 | ある（Host のみ） | `test_main_image_evidence.py` の `require_guest_check()` が `host_fixture`、`product_acceptance`、不明 scope を拒否し、`development_guest`・source/artifact 一致・6条件すべて true を要求する。host/不明 scope 拒否、条件欠落拒否、不完全観測で exit 1・`passed: false` の負の対照も 4/4（実行: H） | なし（Host のみ） |
 | M05.05 | 一部 | `tools/linux-boot/run_qemu_child.py` などの QEMU 経路。`test-plat-01/state.json` は IN_PROGRESS | 製品の契約を変えずに QEMU アダプタを足せることを示す |
 | M05.06 | 一部 | `ci.yml` は `cancel-in-progress: true`（main でも取り消される） | リリース用の実行を取り消されない形で固定のソースに結びつける |
 
@@ -184,7 +186,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M09.01 | 一部 | v0.1.1 の `acceptance.json`、`qemu-release-smoke.yml`（12/21 の main で成功） | 凍結した 0.1 の回帰一式を 0.2 の main で通す |
 | M09.02 | 一部 | `crates/nagi-abi` の `bootstrap_channel_syscall_numbers_and_layout_are_stable`（独自カーネル時代の ABI） | Linux 版の公開 ABI / IDL の版と差分を公開する |
 | M09.03 | 一部 | `crates/nagi-capability` の権限の試験（Host） | Linux 上で権限の弱化をリリースを止める試験として走らせる |
-| M09.04 | 一部（推測） | 方針は AGENTS.md と DEC-042。機械的な確認はない | 製品の方針がカーネル側に入っていないことの点検手段 |
+| M09.04 | ある（Host のみ） | `tests/test_kernel_policy_boundary.py` が downstream patch 空、patch ファイル・patch コマンドなし、`CONFIG_NAGI_*` なし、fragment/full config 一致、required symbol 一致を検証し、検出器の負の対照と実ピン木 `tools/linux-boot/kernel-pins/linux-6.18.65` の清潔さを2/2で確かめる（実行: H） | なし（Host のみ） |
 | M09.05 | 一部 | `qemu-release-smoke.yml`（x86-64、v0.1.1 の資産）。`qemu-main-boot.yml`（#1099）が毎日 `main` のイメージを x86-64 の QEMU で起動している（B2） | 製品版の構成の PID 1 のイメージで同じ確認を続ける（今の起動試験の PID 1 は開発用の設定付き、5章） |
 
 ### M10 システムサービスの IPC 契約
@@ -214,17 +216,17 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M12.01 | ある | `user/nagi-package`、`user/nagi-init-package-provider` の `parses_real_package_bytes_and_rejects_duplicate_or_missing_manifest_fields`（実行: CI） | なし |
-| M12.02 | 一部 | `rejects_traversal_and_unsigned_install_without_developer_mode`、`apps/nagi-settings` の `rejects_wrong_identity_name_version_entry_grants_surfaces_and_non_elf` | 一つの公開マニフェストで ID・版・権限の不正を拒否する |
+| M12.02 | ある（Host のみ） | `tools/nagi-pkg/tests/manifest_diagnostics.rs` の `one_public_manifest_entry_rejects_invalid_id_version_and_capability` が同じ公開 manifest の不正 ID・版・capability を拒否し、`tools/nagi-installer/tests/metadata_contract.rs` の `sdk_adapter_preserves_the_manifest_rejection_reason` が SDK 投影でも拒否理由を保つ。7/7、14/14（実行: H） | なし（Host のみ） |
 | M12.03 | ある | `rejects_duplicate_single_fields_duplicate_surfaces_and_missing_fields`、`tools/nagi-installer` の `duplicate_capabilities_in_prior_and_target_are_rejected_before_recovery_writes`（実行: CI） | なし |
 | M12.04 | 一部 | `user/nagi-package` は `tools/nagi-pkg` と `nagi-init-package-provider` が共有。`tools/nagi-installer` は SDK の別の型 | インストーラ・SDK・Home・Supervisor が同じ型を使う |
-| M12.05 | ない | 0.1.1 の XAPP v1 を現行 verifier に通し、未知形式を拒否する Host 対照 | 案：0.2 でも XAPP v1 を維持し、形式移行は設けない。製品のパッケージ受入は別途確認する |
+| M12.05 | ない | `user/nagi-package/src/lib.rs` の `accepts_v01_xapp_without_rewriting_the_signed_bytes` と `rejects_an_unknown_xapp_format_even_when_signed_by_the_fixture_key` が、0.1.1 の XAPP v1 を書き換えずに受け入れ、未知形式を拒否する Host 対照（3/3、実行: H）。ただし 0.1 形式から 0.2 への移行そのものではない | 案: 0.2 でも XAPP v1 を維持し、形式移行は設けない。製品のパッケージ受入は別途確認する |
 
 ### M13 App Supervisor と背景ジョブ
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M13.01 | 一部 | `user/nagi-init/src/supervisor.rs`（起動と終了の記録）、`crates/nagi-system-service-launch` | 起動・準備完了・停止・クラッシュを一貫して観測できるようにする |
-| M13.02 | 一部（推測） | `user/libnagi/src/service.rs` の `RestartPolicy` と `CrashLoop`。`user/nagi-init/src/main.rs` の登録は `RestartPolicy::Never` | Linux の監督でクラッシュの繰り返しを止める試験 |
+| M13.02 | 一部 | `user/libnagi/src/service.rs` の `RestartPolicy` と `CrashLoop`。`user/nagi-init/src/linux_service_restart_budget.rs` の単体試験は `test_service_lifecycle_log.py` 2/2（実行: H）で通るが、`linux_init.rs` は restart budget を実サービス監督へ接続しておらず、`main.rs` の登録も `RestartPolicy::Never` のまま | Linux の監督でクラッシュの繰り返しを止める target 試験 |
 | M13.03 | 一部 | `cancelling_prerequisite_observes_dependent_failure_policies`、`c3_launch_failure_stops_before_c1_recovery` | サービスの依存失敗をアプリ監督でも明示する |
 | M13.04 | ある | `crates/nagi-job-scheduler` の `retries_use_bounded_virtual_backoff_and_stop_at_attempt_limit`、`cancellation_propagates_to_child_work_and_timeout_uses_virtual_time` ほか（実行: CI） | なし（Host のみ） |
 | M13.05 | ある | 取り消しの試験多数（`cancelling_paused_job_is_terminal_idempotent_and_blocks_resume` など）（実行: CI） | なし（Host のみ） |
@@ -257,7 +259,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M15.05 | ある | `directory_source_rejects_symlinks`、`corrupt_inventory_and_symlinked_package_sources_fail_closed`、`rejects_traversal_and_unsigned_install_without_developer_mode`（実行: CI） | なし（Host のみ） |
 | M15.06 | 一部 | `inventory_round_trip_keeps_apps_isolated_and_uninstall_preserves_user_data` | アプリとシステムの更新でデータが残ることを target で確かめる |
 | M15.07 | 一部 | `install_plan_is_read_only_and_fresh_install_commits_inventory_atomically`、`inventory_lists_real_slots_and_empty_store_as_empty` | target の一覧が永続状態と一致することを確かめる |
-| M15.08 | 一部（推測） | 署名と来歴の確認（`rejects_missing_invalid_or_cross_domain_signatures`） | パッケージの来歴を報告として出す |
+| M15.08 | ある（Host のみ） | `user/nagi-init-package-provider/examples/installed_package_receipt.rs` の `receipt_reports_the_reopened_generation_and_rejects_missing_authority` が、再オープンした generation・version・signed package SHA-256・executable SHA-256・trusted key SHA-256 を報告し、別鍵・権限欠損を拒否する。3/3（実行: H） | なし（Host のみ） |
 
 ### M16 モデル実行 / モデル置き場
 
@@ -278,7 +280,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M17.01 | 一部 | `apps/nagi-files` の `memory_copy_move_and_rename_preserve_expected_identity`、`user/nagi-search` の `existing_stable_object_id_survives_rename_and_file_store_restart` | 共通モデルの版付き安定 ID を Files と Notes で揃える |
 | M17.02 | ある（Host のみ） | `crates/nagi-action-ipc` の `intent_round_trips_and_rejects_malformed_payloads`、`intent_rejects_every_invalid_length_and_encoding_shape`、`result_rejects_unknown_status_invalid_counts_and_trailing_bytes` が、長さ・UTF-8・状態・件数・末尾バイトの不正を拒む（#1183。実行: L） | なし（Host のみ） |
 | M17.03 | ある（Host のみ） | `apps/nagi-files/src/action_api.rs` の `unknown_action_risk_requires_confirmation_before_dispatch` は `ActionRisk::Unknown` を配送せず確認を要求する。Files の呼出しは配送前に catalog の危険度を引き直す（#1186。実行: L） | なし（Host のみ） |
-| M17.04 | 一部 | `tools/nagi-pkg/src/contract_tests.rs` の `first_party_identity_has_no_undeclared_intent_or_capability_path` が、宣言にない intent と capability の迂回を拒み、`user/nagi-package` の `shipped_first_party_manifests_declare_only_explicit_authority` が配布 manifest の明示権限を固定した（#1186。実行: L） | 公開 IDL と C/Rust binding を点検し、公開契約に純正アプリ専用 API がないことを確認する |
+| M17.04 | ある（Host のみ） | `tests/test_public_contract.py` の `test_public_contracts_have_no_first_party_only_apis` が `idl/application.nidl`、`sdk/rust/src/generated.rs`、`sdk/rust/src/lib.rs`、C header、`app_contract` 配下を走査し、純正アプリ専用 API を拒否する。検出器の負の対照を含む 6/6（実行: H） | なし（Host のみ） |
 | M17.05 | ある（Host のみ） | `tests/first-party-integration/tests/m17_common_model.rs` の `notes_and_files_mutations_share_activity_and_checkpoint_actions` が、Notes 作成と Files 改名を同じ Activity/Checkpoint の型付き Action で辿る（#1186。実行: L） | なし（Host のみ） |
 
 ### M18 Activity / Transaction / Revision / Checkpoint / Wayback
@@ -310,10 +312,10 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M20.01 | 一部 | `apps/nagi-files` の `selected_context_snapshot_is_published_through_a_typed_boundary`、`user/nagi-albert/src/assistant_context.rs` | 共通の Context 契約を作る |
+| M20.01 | ある（Host のみ） | `crates/nagi-app-context-contract` の共通 `ContextSession` が明示的な publish・checkpoint・論理 session の再開を持ち、`context.rs` 2/2 が固定する。`apps/nagi-files/tests/context_handoff.rs` は Files の選択状態を `ContextPublisher` 経由で publish する（1/1、実行: H） | なし（Host のみ） |
 | M20.02 | 一部（推測） | `services/nagi-ai/src/browser_context.rs` の `summarize_uses_public_api_and_keeps_logical_context_and_page_untrusted`（Albert の公開 API だけを通してページを受け取る） | 中核がほかのアプリのメモリも読まないことの確認 |
 | M20.03 | ない | 論理 Session を再起動で保つ契約が見つからない | 論理 Session の契約と試験 |
-| M20.04 | 一部（推測） | Albert の `only_the_assistant_receives_the_page_as_untrusted_context`、`a_refused_request_reads_nothing_from_the_page`（#1033） | Context の取得に権限の絞り込みをかける |
+| M20.04 | ある（Host のみ） | `crates/nagi-app-context-contract/tests/context.rs` の `acquisition_rechecks_permissions_and_discloses_only_requested_fields` が取得ごとの権限再確認、要求 field だけの開示、拒否、detach 後の拒否を確かめ（2/2）、Files handoff が owner mapping と新しい Read grant を要求する（1/1）。実行: H | なし（Host のみ） |
 | M20.05 | 一部 | `crates/nagi-desktop-surface-contract`（24 件、CI で通過） | 将来の機器の種類を契約に埋め込まないことの確認 |
 
 ### M21 SDK / アプリの生態系
@@ -346,7 +348,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M23.01 | 一部 | `apps/nagi-files`（Host）。起動試験では、作成（フォルダ、B1）と、edits の場面の名前の変更・ごみ箱へ移す・復元（B2）を、Data から読み戻して target で確かめた | 複製・移動・完全削除を target で確かめる（複製は #1109 で製品の画面に出たが、起動試験にはない） |
 | M23.02 | ある | `permanent_delete_requires_a_bound_one_use_confirmation`、`sandbox_permanent_delete_requires_confirmation_and_removes_trash_data`（実行: CI） | なし（Host のみ） |
 | M23.03 | 一部 | `memory_copy_move_and_rename_preserve_expected_identity` | target での確認 |
-| M23.04 | 一部 | `selected_context_snapshot_is_published_through_a_typed_boundary` | 共通 Context への接続（M20） |
+| M23.04 | ある（Host のみ） | `apps/nagi-files/tests/context_handoff.rs` の `files_selection_requires_owner_mapping_and_a_fresh_context_read_grant` が、mapped resource だけを publish し、unmapped を拒否し、再起動後の stale execution を拒否し、新しい grant で再取得できることを1/1で確かめる（実行: H） | なし（Host のみ） |
 | M23.05 | ある | `workspace_action_adds_a_reference_without_moving_the_file`（実行: CI） | なし（Host のみ） |
 | M23.06 | 一部 | `search_filters_inaccessible_resources_and_keeps_metadata_only_results` | target での確認 |
 | M23.07 | 一部 | `activity_and_wayback_hooks_receive_transaction_and_truthful_reversibility`、`agent_mutation_fails_closed_when_activity_is_unavailable` | target での確認 |
@@ -426,7 +428,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M29.02 | 一部 | `sdk/README.md`、`docs/0.2` の各文書 | 公開契約ごとの版の文書 |
 | M29.03 | 一部 | `docs/releases/linux-0.1-preview.en.md` の Known limitations（0.1 のもの） | 0.2 の既知の制限 |
 | M29.04 | 一部 | `tools/legal`（M03） | リリース用の SBOM / NOTICE 候補を作る |
-| M29.05 | ない（推測） | 安全上の未解決事項の一覧が見つからない | 安全と権限の欠陥の処置を記録する |
+| M29.05 | ない | `docs/0.2/SECURITY_AUTHORITY_DISPOSITIONS.md` が未解決事項を `OPEN; release-blocking` として列挙し、AUTH・APP・NOTIFY・CONTRACT・KERNEL・RELEASE などの未解決項目が残る。`test_security_authority_dispositions.py` 1/1（実行: H）は文書と項目の整合を確かめるが、未解決のリリース阻害欠陥は解消していない | 安全と権限の欠陥を解消し、未解決がないことを記録する |
 | M29.06 | 一部（推測） | 方針は対応表と M00 の承認文書 | 幅広い機器対応を前提にしていないことの確認 |
 | M29.07 | 一部（推測） | `docs/architecture/unified-device-application-model.md`（機器の種類を上位の契約から分ける設計、0.1 の QEMU x86-64 参照機） | 0.2 の x86-64 参照機器計画と、機器固有の振る舞いが上位サービスに漏れないことの確認 |
 
