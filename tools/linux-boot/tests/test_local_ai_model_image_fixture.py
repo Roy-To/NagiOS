@@ -229,6 +229,25 @@ class LocalAiImageTests(unittest.TestCase):
             self.assertEqual(synced_directories, [output, parent])
             self.assertFalse(output.exists())
 
+    def test_duplicate_create_preserves_existing_image_and_pin(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "active"
+            pin = fixture.create(output, 7, MKE2FS)
+            recorded = {
+                child.name: fixture.digest(child.read_bytes()) for child in output.iterdir()
+            }
+
+            duplicate = self.run_tool("create", str(output), "--generation", "8",
+                                      "--mke2fs", MKE2FS)
+
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertEqual(duplicate.stdout, "")
+            self.assertEqual(
+                {child.name: fixture.digest(child.read_bytes()) for child in output.iterdir()},
+                recorded,
+            )
+            self.assertEqual(fixture.verify(output, pin, 7, DEBUGFS).generation, 7)
+
     def test_missing_image_rejects_fixture_without_creating_output(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "missing"
