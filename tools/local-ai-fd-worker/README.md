@@ -3,10 +3,11 @@
 This isolated worker uses the existing provisional Local AI channel. The
 trusted launcher first verifies the model bytes and image, chooses an engine
 profile, reserves the resources, and passes the same read-only model handle.
-The worker accepts the preopened model as standard input, then receives
-`SOCKET_FD EXPECTED_MODEL_BYTES` as bootstrap arguments. A product launcher
-must allocate descriptors through its process policy. The bootstrap numbers
-here are for an isolated worker run.
+The isolated bootstrap takes `SOCKET_FD MODEL_FD EXPECTED_MODEL_BYTES`. The
+socket and model use distinct inherited descriptors above the standard
+descriptors. The worker leaves standard input, output and error alone.
+The worker does not assign product descriptor numbers. A product launcher
+must allocate the descriptors through its process policy.
 
 The worker uses the pinned llama.cpp `FILE *` loader with mmap, CPU-only
 execution and weight repacking disabled. The C++ bridge owns its temporary
