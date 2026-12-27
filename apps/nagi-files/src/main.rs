@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -5,7 +6,7 @@ use nagi_files::localization::{self, Locale};
 use nagi_files::{
     preview_cli, render_three_pane, Actor, CancellationToken, CapabilityGrant, CapabilityRight,
     CapabilitySet, FileName, FilesApp, FilesError, FilesErrorKind, FilesSearchProvider,
-    FilesService, Location, LocationItem, SandboxProvider,
+    FilesService, Location, LocationItem, ResourceId, SandboxProvider,
 };
 
 fn main() {
@@ -59,6 +60,7 @@ fn run() -> Result<(), String> {
     app.refresh(&mut service)
         .map_err(|error| localized_error(locale, &error))?;
     let search = FilesSearchProvider::default();
+    let mut uncertain_saves = BTreeSet::new();
 
     println!(
         "{} - sandbox: {} (host preview; Nagi target integration: not run)",
@@ -90,7 +92,14 @@ fn run() -> Result<(), String> {
             line,
             &mut service,
             &mut app,
-            report_operation,
+            |result| {
+                if result.action_id == "files.open" {
+                    for resource in &result.affected {
+                        uncertain_saves.remove(resource);
+                    }
+                }
+                report_operation(result);
+            },
             |contents| println!("{contents}"),
         );
         if let Some(result) = common_result {
@@ -120,7 +129,7 @@ fn run() -> Result<(), String> {
                 app.state.toggle_inspector();
                 Ok(())
             }
-            "save" => save_selected(&mut service, &mut app, rest),
+            "save" => save_selected(&mut service, &mut app, rest, &mut uncertain_saves),
             "rename" => rename_item(&mut service, &mut app, rest),
             "copy" => copy_item(&mut service, &mut app, rest),
             "move" => move_item(&mut service, &mut app, rest),
@@ -135,10 +144,19 @@ fn run() -> Result<(), String> {
             _ => Err(FilesError::new(FilesErrorKind::InvalidLocation)),
         };
         if let Err(error) = result {
-            println!("{}", localized_error(locale, &error));
+            if command == "save" && error.kind == FilesErrorKind::PartialFailure {
+                println!("{}", save_requires_reopen_message(locale));
+            } else {
+                println!("{}", localized_error(locale, &error));
+            }
         }
     }
     Ok(())
+}
+
+fn save_requires_reopen_message(locale: Locale) -> &'static str {
+    localization::text(locale, "files.preview.save_requires_reopen")
+        .expect("save recovery message exists in the English catalog")
 }
 
 fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
@@ -210,6 +228,7 @@ fn save_selected<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAut
     service: &mut FilesService<P, A>,
     app: &mut FilesApp,
     contents: &str,
+    uncertain_saves: &mut BTreeSet<ResourceId>,
 ) -> Result<(), FilesError> {
     if contents.is_empty() {
         return Err(FilesError::new(FilesErrorKind::InvalidName));
@@ -226,7 +245,17 @@ fn save_selected<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAut
         .find(|entry| entry.id == selected_id)
         .cloned()
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
-    let (saved, result) = service.write_file(&source, contents.as_bytes(), Actor::User)?;
+    if uncertain_saves.contains(&source.id) {
+        return Err(FilesError::new(FilesErrorKind::PartialFailure).at(source.child_location()));
+    }
+    let (saved, result) = service
+        .write_file(&source, contents.as_bytes(), Actor::User)
+        .map_err(|error| {
+            if error.kind == FilesErrorKind::PartialFailure {
+                uncertain_saves.insert(source.id);
+            }
+            error
+        })?;
     report_operation(&result);
     if let Some(entry) = app
         .state
