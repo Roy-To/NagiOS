@@ -373,6 +373,70 @@ where
         })
     }
 
+    /// Run one operation with a store borrowed from the live Profile owner.
+    /// The service keeps its ID source, recovery state and diagnostic budget
+    /// when the owner's storage borrow ends.
+    pub fn with_persistence<BorrowedStore, R>(
+        self,
+        persistence: BorrowedStore,
+        operation: impl FnOnce(&mut NotificationService<A, BorrowedStore, Clock, Ids, Diagnostics>) -> R,
+    ) -> (Self, R)
+    where
+        BorrowedStore: NotificationPersistence<A::Profile, A::Source>,
+    {
+        let (mut scoped, original) = self.bind_persistence(persistence);
+        let result = operation(&mut scoped);
+        let (restored, _) = scoped.bind_persistence(original);
+        (restored, result)
+    }
+
+    fn bind_persistence<NextStore>(
+        self,
+        persistence: NextStore,
+    ) -> (
+        NotificationService<A, NextStore, Clock, Ids, Diagnostics>,
+        Store,
+    )
+    where
+        NextStore: NotificationPersistence<A::Profile, A::Source>,
+    {
+        let Self {
+            adapters,
+            persistence: previous,
+            clock,
+            ids,
+            diagnostics,
+            quota,
+            policy_failure_mode,
+            read_only_profiles,
+            diagnostics_failures,
+            diagnostics_dropped,
+            diagnostics_dropped_reported,
+            diagnostics_window_start,
+            diagnostics_events_in_window,
+            pending_sink_failure,
+        } = self;
+        (
+            NotificationService {
+                adapters,
+                persistence,
+                clock,
+                ids,
+                diagnostics,
+                quota,
+                policy_failure_mode,
+                read_only_profiles,
+                diagnostics_failures,
+                diagnostics_dropped,
+                diagnostics_dropped_reported,
+                diagnostics_window_start,
+                diagnostics_events_in_window,
+                pending_sink_failure,
+            },
+            previous,
+        )
+    }
+
     pub fn diagnostics_failures(&self) -> u64 {
         self.diagnostics_failures
     }

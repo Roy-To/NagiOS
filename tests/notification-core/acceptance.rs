@@ -4489,3 +4489,29 @@ fn json_body_preserves_notification_operations_on_reopen() {
         Err(CorruptionCode::MalformedSnapshot)
     );
 }
+
+#[test]
+fn sequential_owner_scopes_keep_the_notification_id_source() {
+    let quota = StoreQuota::default();
+    let (service, _, _, _, _) = make_service(quota);
+    let notice = || {
+        request(
+            "app.notes",
+            public_text("Saved"),
+            public_text("Body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let (service, first) = service.with_persistence(TestStore::new(quota), |scoped| {
+        scoped.publish(&caller("A"), notice()).unwrap().id
+    });
+    let (_, second) = service.with_persistence(TestStore::new(quota), |scoped| {
+        scoped.publish(&caller("A"), notice()).unwrap().id
+    });
+
+    assert_eq!(first.as_bytes(), &1u128.to_be_bytes());
+    assert_eq!(second.as_bytes(), &2u128.to_be_bytes());
+}
