@@ -657,6 +657,7 @@
   );
 
   function render(questionDraft) {
+    window.clearTimeout(state.debounce);
     cancelQuestion();
     cancelQuestion = () => {};
     if (!questionDraft) questionPhase = null;
