@@ -1362,6 +1362,7 @@ impl<S: Read + Write> SurfaceClient<S> {
         };
         if !self.route_matches(&envelope, self.config.desktop_id, self.config.app_id)
             || envelope.payload_type != SURFACE_READY_PAYLOAD_TYPE
+            || envelope.ordering.sequence != Some(1)
         {
             return self.poison_contract(SurfaceError::InvalidEnvelope);
         }
@@ -1561,6 +1562,7 @@ impl<S: Read + Write> SurfaceClient<S> {
             && envelope.kind == MessageKind::Event
             && envelope.source == source
             && envelope.destination == Some(destination)
+            && envelope.correlation_id == self.config.correlation_id
             && envelope.request_id.is_none()
             && envelope.payload.len() <= MAX_IPC_PAYLOAD_BYTES
     }
@@ -1736,6 +1738,7 @@ impl SurfaceInputReceiver {
         };
         if !route_matches(&envelope, self.config.desktop_id, self.config.app_id)
             || envelope.payload_type != INPUT_EVENT_PAYLOAD_TYPE
+            || envelope.correlation_id != self.config.correlation_id
         {
             return self.poison_contract(SurfaceError::InvalidEnvelope);
         }
@@ -3042,7 +3045,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         assert_eq!(client.initialize().unwrap(), ready);
@@ -3113,7 +3116,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
@@ -3162,7 +3165,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
@@ -3209,7 +3212,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
