@@ -90,6 +90,7 @@ impl OwnerView {
         before: Option<crate::owner_channel::PageCursor>,
         focus_last: Option<bool>,
     ) -> io::Result<()> {
+        let used_cursor = after.is_some() || before.is_some();
         let Reply::Listed {
             entries,
             has_previous,
@@ -103,6 +104,9 @@ impl OwnerView {
         else {
             return Err(unexpected());
         };
+        if used_cursor && entries.is_empty() {
+            return self.load_page(app, directory, None, None, Some(false));
+        }
         let entries = entries
             .into_iter()
             .map(|entry| entry.into_file())
@@ -482,6 +486,14 @@ impl OwnerView {
         app: &mut FilesApp,
         forward: bool,
     ) -> io::Result<InputDisposition> {
+        let page_available = if forward {
+            self.has_next_page
+        } else {
+            self.has_previous_page
+        };
+        if !page_available {
+            return Ok(InputDisposition::Unchanged);
+        }
         let entries = &app.state.entries;
         let edge = if forward {
             entries.last()
@@ -500,13 +512,25 @@ impl OwnerView {
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
-        self.load_page(
+        let result = self.load_page(
             app,
             app.state.location.clone(),
             after,
             before,
             Some(!forward),
-        )?;
+        );
+        if let Err(error) = result {
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+            app.state.navigate_to(app.state.location.clone());
+            app.state.load_state = ViewLoadState::Error(crate::FilesErrorKind::PermissionDenied);
+            self.has_previous_page = false;
+            self.has_next_page = false;
+            self.resource_scroll = None;
+            self.wheel = VerticalWheel::default();
+            self.rejected = true;
+        }
         Ok(InputDisposition::StateChanged)
     }
 
@@ -646,11 +670,7 @@ impl OwnerView {
                         destination: None,
                         name: None,
                     })? {
-                        Reply::Changed { .. } => {
-                            let directory = app.state.location.clone();
-                            self.refresh(app, directory)?;
-                            return self.refresh_trash();
-                        }
+                        Reply::Changed { .. } => return self.refresh_after_restore(app),
                         Reply::RestoreConflict { destination } => {
                             let item = self
                                 .trash
@@ -680,11 +700,7 @@ impl OwnerView {
                         name: Some(name.as_str().to_owned()),
                     })?;
                     match reply {
-                        Reply::Changed { .. } => {
-                            let directory = app.state.location.clone();
-                            self.refresh(app, directory)?;
-                            return self.refresh_trash();
-                        }
+                        Reply::Changed { .. } => return self.refresh_after_restore(app),
                         Reply::RestoreConflict { .. } => {
                             self.keys.begin_restore_as(id, destination, &name);
                             self.restore_conflict = true;
@@ -715,7 +731,15 @@ impl OwnerView {
         Ok(())
     }
 
+    fn refresh_after_restore(&mut self, app: &mut FilesApp) -> io::Result<()> {
+        // The restore was acknowledged. Drop old choices before either readback.
+        self.trash.clear();
+        self.refresh(app, app.state.location.clone())?;
+        self.refresh_trash()
+    }
+
     fn refresh_trash(&mut self) -> io::Result<()> {
+        self.trash.clear();
         let Reply::TrashListed { entries } = self.request(Request::List {
             directory: String::new(),
             trash: true,
@@ -1435,10 +1459,7 @@ mod tests {
         let mut view = OwnerView::new(client);
         let mut app = FilesApp::new(Location::root());
         view.refresh(&mut app, Location::root()).unwrap();
-        let select_page = |view: &mut OwnerView, app: &mut FilesApp, label: &str, code| {
-            let mut canvas = OverlayCanvas::default();
-            view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::EnUs);
-            assert!(canvas.texts.contains(&label.to_string()));
+        let select_page = |view: &mut OwnerView, app: &mut FilesApp, code| {
             let target = view
                 .pointer_controls
                 .iter()
@@ -1459,8 +1480,11 @@ mod tests {
             )
             .unwrap()
         };
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|text| text == "Next"));
         assert_eq!(
-            select_page(&mut view, &mut app, "Next", 109),
+            select_page(&mut view, &mut app, POINTER_NEXT_PAGE),
             InputDisposition::StateChanged
         );
         assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-064");
@@ -1469,7 +1493,14 @@ mod tests {
             app.state.entries.first().map(|entry| entry.id)
         );
         assert_eq!(
-            select_page(&mut view, &mut app, "Prev", 104),
+            select_page(&mut view, &mut app, POINTER_NEXT_PAGE),
+            InputDisposition::Unchanged
+        );
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|text| text == "Prev"));
+        assert_eq!(
+            select_page(&mut view, &mut app, POINTER_PREVIOUS_PAGE),
             InputDisposition::StateChanged
         );
         assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-000");
@@ -1540,6 +1571,157 @@ mod tests {
             view.on_input(&mut app, key_input(1)).unwrap(),
             InputDisposition::Close
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_page_clears_the_cached_listing_and_shows_permission_feedback() {
+        let mut provider = InMemoryProvider::new();
+        for index in 0..=crate::DIRECTORY_PAGE_SIZE {
+            let item = Location::parse(&format!("item-{index:03}")).unwrap();
+            provider.insert_file(&item, b"x").unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let initial = read_message(&mut owner, MAX_REQUEST).unwrap();
+            let first = dispatch(&mut service, initial);
+            owner
+                .write_all(&encode_message(&first, MAX_REPLY).unwrap())
+                .unwrap();
+            let next = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(next, Request::List { after: Some(_), .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        app.state
+            .select(app.state.entries.last().unwrap().id, false)
+            .unwrap();
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(app.state.entries.is_empty());
+        assert_eq!(app.state.focused, None);
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 160, Locale::EnUs);
+        let message = crate::localization::text(Locale::EnUs, "files.error.permission").unwrap();
+        assert!(canvas.texts.iter().any(|line| line == message));
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn owner_view_reloads_the_first_page_if_the_next_page_has_disappeared() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        for index in 0..=crate::DIRECTORY_PAGE_SIZE {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        owner.set_read_timeout(timeout).unwrap();
+        client.set_read_timeout(timeout).unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for index in 0..3 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let Request::List { after, before, .. } = &request else {
+                    panic!("expected a directory listing");
+                };
+                assert_eq!(after.is_some(), index == 1);
+                assert!(before.is_none());
+                if index == 1 {
+                    let tail = Location::parse(&format!("item-{:03}", crate::DIRECTORY_PAGE_SIZE))
+                        .unwrap();
+                    service.provider_mut().trash(&tail).unwrap();
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        assert!(view.has_next_page);
+        let edge = app.state.entries.last().unwrap().id;
+        app.state.select(edge, false).unwrap();
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert_eq!(app.state.focused, Some(app.state.entries[0].id));
+        assert!(!view.has_previous_page);
+        assert!(!view.has_next_page);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn owner_view_stops_after_a_single_refetch_of_a_now_empty_directory() {
+        use crate::owner_channel::PageCursor;
+
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        owner.set_read_timeout(timeout).unwrap();
+        client.set_read_timeout(timeout).unwrap();
+        let server = thread::spawn(move || {
+            for paginated in [true, false] {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let Request::List { directory, after, before, .. } = request else {
+                    panic!("expected a directory listing");
+                };
+                assert_eq!(directory, "archive");
+                assert!(after.is_none());
+                assert_eq!(before.is_some(), paginated);
+                let reply = Reply::Listed {
+                    entries: Vec::new(),
+                    has_previous: false,
+                    has_next: false,
+                };
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        let archive = Location::parse("archive").unwrap();
+        view.load_page(
+            &mut app,
+            archive.clone(),
+            None,
+            Some(PageCursor { folder: false, name: "old.txt".into() }),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(app.state.location, archive);
+        assert_eq!(app.state.load_state, ViewLoadState::Empty);
+        assert_eq!(app.state.focused, None);
+        assert!(!view.has_previous_page);
+        assert!(!view.has_next_page);
         server.join().unwrap();
     }
 
@@ -1725,6 +1907,94 @@ mod tests {
     }
 
     #[test]
+    fn rejected_trash_refresh_discards_the_previous_rows() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let path = Location::parse("report.txt").unwrap();
+        provider.insert_file(&path, b"trash fixture").unwrap();
+        let trashed = provider.trash(&path).unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let first = read_message(&mut owner, MAX_REQUEST).unwrap();
+            let listed = dispatch(&mut service, first);
+            owner
+                .write_all(&encode_message(&listed, MAX_REPLY).unwrap())
+                .unwrap();
+            let next = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(next, Request::List { trash: true, .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.on_input(&mut app, key_input(20)).unwrap(); // T
+        assert_eq!(view.trash[0].id, trashed.id);
+        view.on_input(&mut app, key_input(1)).unwrap(); // Escape
+        view.on_input(&mut app, key_input(20)).unwrap();
+        assert!(view.rejected);
+        assert!(view.trash.is_empty());
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn completed_restore_is_not_left_selectable_when_folder_readback_is_rejected() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let path = Location::parse("report.txt").unwrap();
+        provider.insert_file(&path, b"restore fixture").unwrap();
+        let trashed = provider.trash(&path).unwrap();
+        let rights = CapabilitySet::from_grants(
+            [CapabilityRight::Enumerate, CapabilityRight::Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..2 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+            let readback = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(readback, Request::List { trash: false, .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+            let provider = service.provider_mut();
+            assert_eq!(provider.metadata(&path).unwrap().id, trashed.id);
+            assert_eq!(provider.read_file(&path, 64).unwrap(), b"restore fixture");
+            assert!(provider.list_trash().unwrap().is_empty());
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.on_input(&mut app, key_input(20)).unwrap(); // T
+        assert_eq!(view.trash[0].id, trashed.id);
+        view.on_input(&mut app, key_input(28)).unwrap(); // Enter
+        assert!(view.rejected);
+        assert!(view.trash.is_empty());
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn files_pointer_restores_the_drawn_trash_selection_through_the_owner() {
         use crate::FilesystemProvider;
 
@@ -1869,7 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_restore_conflict_opens_the_existing_alternate_name_editor() {
+    fn typed_restore_conflict_resolves_with_an_alternate_name_and_the_original_id() {
         assert_restore_conflict(|view, app, code| view.on_input(app, key_input(code)).unwrap());
     }
 
@@ -1879,7 +2149,7 @@ mod tests {
     }
 
     fn assert_restore_conflict(
-        input: impl Fn(&mut OwnerView, &mut FilesApp, u16) -> InputDisposition,
+        press: impl Fn(&mut OwnerView, &mut FilesApp, u16) -> InputDisposition,
     ) {
         use crate::FilesystemProvider;
         use std::fs;
@@ -1918,7 +2188,7 @@ mod tests {
         let server = thread::spawn(move || {
             let mut service =
                 FilesService::new(crate::SandboxProvider::new(server_root).unwrap(), rights);
-            for index in 0..4 {
+            for index in 0..7 {
                 let request = read_message(&mut owner, MAX_REQUEST).unwrap();
                 if index == 3 {
                     assert!(matches!(
@@ -1928,6 +2198,16 @@ mod tests {
                             name: Some(name),
                             ..
                         } if destination.is_empty() && name == "report.txt"
+                    ));
+                }
+                if index == 4 {
+                    assert!(matches!(
+                        &request,
+                        Request::Restore {
+                            destination: Some(destination),
+                            name: Some(name),
+                            ..
+                        } if destination.is_empty() && name == "new.txt"
                     ));
                 }
                 let reply = dispatch(&mut service, request);
@@ -1941,11 +2221,11 @@ mod tests {
         let mut app = FilesApp::new(Location::root());
         view.refresh(&mut app, Location::root()).unwrap();
         assert_eq!(
-            input(&mut view, &mut app, 20),
+            press(&mut view, &mut app, 20),
             InputDisposition::StateChanged
         );
         assert_eq!(
-            input(&mut view, &mut app, 28),
+            press(&mut view, &mut app, 28),
             InputDisposition::StateChanged
         );
         assert!(view.keys.in_trash());
@@ -1953,13 +2233,29 @@ mod tests {
         assert!(view.restore_conflict);
         assert_eq!(view.trash[0].id, trashed.id);
         assert_eq!(
-            input(&mut view, &mut app, 28),
+            press(&mut view, &mut app, 28),
             InputDisposition::StateChanged
         );
         assert!(view.restore_conflict);
         assert_eq!(view.keys.name_input(), Some(("report.txt", false)));
         assert_eq!(view.trash[0].id, trashed.id);
-        server.join().unwrap();
+        for _ in 0.."report.txt".len() {
+            view.on_input(&mut app, key_input(14)).unwrap(); // Backspace
+        }
+        for code in [49, 18, 17, 52, 20, 45, 20] {
+            view.on_input(&mut app, key_input(code)).unwrap(); // new.txt
+        }
+        assert_eq!(view.name_input(), Some(("new.txt", false)));
+        press(&mut view, &mut app, 28);
+        assert!(!view.restore_conflict);
+        assert!(view.trash.is_empty());
+        assert!(app
+            .state
+            .entries
+            .iter()
+            .any(|entry| entry.id == trashed.id && entry.name.as_str() == "new.txt"));
         assert_eq!(fs::read(root.0.join("report.txt")).unwrap(), b"current");
+        assert_eq!(fs::read(root.0.join("new.txt")).unwrap(), b"old");
+        server.join().unwrap();
     }
 }
