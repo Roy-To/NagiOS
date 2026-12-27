@@ -402,6 +402,45 @@ def read_data(image: Path) -> DataView:
             raise DataError(f"could not read the saved data: {error}") from error
 
 
+def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
+    """Read ext4 directory inodes from a repaired copy of a single-profile fixture."""
+    with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
+        scratch = Path(directory) / "data.raw"
+        shutil.copyfile(image, scratch)
+        fsck = subprocess.run(["e2fsck", "-fy", str(scratch)], capture_output=True, text=True)
+        if fsck.returncode > 1 or repairs(fsck.stdout):
+            raise DataError("Files inode readback requires an undamaged ext4 image")
+
+        def directories(path: str) -> dict[str, int]:
+            listing = subprocess.run(
+                ["debugfs", "-R", f"ls -p {path}", str(scratch)],
+                check=True, capture_output=True, text=True,
+            )
+            if not listing.stdout.startswith("/"):
+                raise DataError("could not list Files fixture directory")
+            result = {}
+            for line in listing.stdout.splitlines():
+                entry = re.fullmatch(r"/([1-9][0-9]*)/04[0-7]{4}/[0-9]+/[0-9]+/([^/]+)//", line)
+                if entry and entry[2] not in (".", "..", ".nagi-files"):
+                    result[entry[2]] = int(entry[1])
+            return result
+
+        profiles = directories("/profile-files-v1")
+        if len(profiles) != 1:
+            raise DataError("Files inode readback requires exactly one development profile")
+        profile = next(iter(profiles))
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
+            raise DataError("unexpected Files fixture profile name")
+        root = f"/profile-files-v1/{profile}/root"
+        result = directories(root)
+        for parent in parents:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
+                raise DataError("missing Files fixture parent")
+            result.update({f"{parent}/{name}": inode
+                           for name, inode in directories(f"{root}/{parent}").items()})
+        return result
+
+
 def repairs(report: str) -> list[str]:
     """What e2fsck fixed beyond replaying the journal and tidying up.
 
