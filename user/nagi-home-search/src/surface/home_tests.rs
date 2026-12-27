@@ -457,6 +457,17 @@ fn tab_opens_search_whatever_became_of_the_app_list() {
 }
 
 #[test]
+fn the_drawn_search_hint_has_a_button_outline() {
+    for locale in LOCALES {
+        let frame = ready(locale, apps(3)).frame();
+        let image = draw_home(&frame, 320, 200);
+        let (x, y) = find(&image, &frame.search_key, ColorRole::TextSecondary)
+            .expect("the Search entry is readable");
+        assert_eq!(pixel(&image, x - 2, y - 2), Some(rgba(ColorRole::Border)));
+    }
+}
+
+#[test]
 fn the_search_hint_never_displaces_anything_else() {
     for locale in LOCALES {
         let mut screen = ready(locale, apps(3));
@@ -653,7 +664,7 @@ fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
     let mut screen = ready(Locale::EnUs, apps(9));
     screen.handle_key(KeyCode::End);
     let frame = screen.frame();
-    let (image, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+    let (image, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
     assert_eq!(
         targets.last().map(|hit| hit.id),
         frame.rows.last().map(|row| row.app_id)
@@ -669,6 +680,31 @@ fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
         assert!(target.contains(x as u16, y as u16), "{}", row.name);
         assert!(!target.contains(0, y as u16));
     }
-    let (_, tiny_targets) = super::home::draw_home_with_targets(&frame, 24, 200);
+    let (_, tiny_targets, _) = super::home::draw_home_with_targets(&frame, 24, 200);
     assert!(tiny_targets.is_empty());
+}
+
+#[test]
+fn home_focus_and_click_target_return_when_the_selected_app_title_fits() {
+    let mut installed = apps(1);
+    installed[0].descriptor.manifest_name_fallback = Some("カレンダー".to_owned());
+    let app_id = installed[0].descriptor.app_id;
+    let mut frame = ready(Locale::JaJp, installed).frame();
+    frame.rows[0].selected = false;
+    let (plain, _) = super::home::draw_home_with_targets(&frame, 50, 200);
+    frame.rows[0].selected = true;
+    let (narrow, targets) = super::home::draw_home_with_targets(&frame, 50, 200);
+    assert!(targets.is_empty());
+    assert!(!narrow.shows_selection);
+    assert!(narrow.rgba8 == plain.rgba8);
+
+    let (wide, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+    assert!(wide.shows_selection);
+    let (x, y) = find(&wide, "カレンダー", ColorRole::TextPrimary).expect("visible app title");
+    let [target] = targets.as_slice() else {
+        panic!("expected only one app target");
+    };
+    assert_eq!(target.id, app_id);
+    assert!(target.contains(x as u16, y as u16));
+    assert_eq!(pixel(&wide, 8, y), Some(rgba(ColorRole::Focus)));
 }

@@ -60,7 +60,7 @@ fn draws_selected_layout_and_inspector_through_canvas() {
     let mut canvas = RecordingCanvas::default();
     draw_three_pane(
         &mut canvas,
-        FilesCanvasRect::new(0, 0, 320, 200),
+        FilesCanvasRect::new(0, 0, 380, 200),
         &layout,
         localization::text(Locale::EnUs, "files.empty").unwrap(),
         Locale::EnUs,
@@ -374,6 +374,39 @@ fn long_breadcrumbs_fit_the_drawn_width_while_keeping_the_current_name() {
 }
 
 #[test]
+fn long_resource_rows_keep_distinct_name_endings_and_hit_targets() {
+    let bounds = FilesCanvasRect::new(0, 0, 320, 200);
+    let mut state = FilesViewState::new(Location::root());
+    for (id, ending) in [(41, "原本.txt"), (42, "控え.txt")] {
+        state.entries.push(text_file(
+            id,
+            &format!("共有フォルダーに置いた長い名前の年度末報告書{ending}"),
+        ));
+    }
+    let canvas = draw(&state, bounds, Locale::JaJp);
+    let layout = state.layout();
+    for (id, ending) in [(41, "原本.txt"), (42, "控え.txt")] {
+        let (row, label) = canvas
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Text(row, label, _, _)
+                    if label.starts_with("F: ") && label.ends_with(ending) =>
+                {
+                    Some((*row, label))
+                }
+                _ => None,
+            })
+            .expect("the row retains its kind marker and distinct name ending");
+        assert!(caption_width_without_renderer(label) <= row.width);
+        assert_eq!(
+            hit_test_resource(bounds, &layout, row.x, row.y),
+            Some(ResourceId(id))
+        );
+    }
+}
+
+#[test]
 fn hidden_resource_rows_do_not_accept_pointer_hits_at_the_pane_cutoff() {
     let id = ResourceId(44);
     let mut state = FilesViewState::new(Location::root());
@@ -381,12 +414,12 @@ fn hidden_resource_rows_do_not_accept_pointer_hits_at_the_pane_cutoff() {
     state.select(id, false).unwrap();
     let layout = state.layout();
 
-    for width in [44, 47] {
+    for width in [44, 47, 48, 142] {
         let bounds = FilesCanvasRect::new(0, 0, width, 200);
         let canvas = draw(&state, bounds, Locale::EnUs);
         assert!(!canvas.commands.iter().any(|command| matches!(
             command,
-            DrawCommand::Text(_, value, _, _) if value.contains("report.txt")
+            DrawCommand::Text(_, value, _, _) if value.starts_with("F: ")
         )));
         let resources = pane_bounds(bounds)[1];
         assert_eq!(
@@ -400,9 +433,9 @@ fn hidden_resource_rows_do_not_accept_pointer_hits_at_the_pane_cutoff() {
         );
     }
 
-    let bounds = FilesCanvasRect::new(0, 0, 48, 200);
+    let bounds = FilesCanvasRect::new(0, 0, 143, 200);
     let canvas = draw(&state, bounds, Locale::EnUs);
-    let row = row_bounds(&canvas, "F: report.txt").expect("the row is visible at width 48");
+    let row = row_bounds(&canvas, "F: …t").expect("the kind marker and name tail fit at width 143");
     assert_eq!(hit_test_resource(bounds, &layout, row.x, row.y), Some(id));
 }
 
@@ -471,5 +504,27 @@ fn long_inspector_locations_fit_the_value_width_and_keep_their_terminal_text() {
                 bounds.width
             );
         }
+    }
+}
+
+#[test]
+fn unknown_size_uses_a_supported_placeholder_in_every_locale() {
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let mut state = FilesViewState::new(Location::root());
+        let mut entry = text_file(45, "unknown-size.bin");
+        entry.size_bytes = None;
+        state.entries.push(entry);
+        state.select(ResourceId(45), false).unwrap();
+
+        let canvas = draw(&state, FilesCanvasRect::new(0, 0, 320, 200), locale);
+        assert!(canvas.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text(_, value, TypeRole::Caption, ColorRole::TextPrimary)
+                if value == "-"
+        )));
+        assert!(!canvas.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text(_, value, _, _) if value.contains('—')
+        )));
     }
 }

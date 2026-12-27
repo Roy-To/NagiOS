@@ -56,10 +56,14 @@ class DraftGateTests(unittest.TestCase):
                 "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
             })
         self.tag_commit = self.reviewed
+        self.tag_reads = 0
+        self.new_tag_commit = None
         self.attested_commit = self.reviewed
         self.verified = []
         self.replacement = None
         self.asset_reads = 0
+        self.release_reads = 0
+        self.release_after_attestation = None
         self.download_override = None
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         fake = patch.object(gate, "gh", side_effect=self.fake_gh)
@@ -85,13 +89,29 @@ class DraftGateTests(unittest.TestCase):
         if endpoint.endswith(f"/git/ref/tags/{self.tag}"):
             return json.dumps({"object": {"type": "tag", "sha": "3" * 40}}).encode()
         if "/git/tags/" in endpoint:
-            return json.dumps({"object": {"type": "commit", "sha": self.tag_commit}}).encode()
+            self.tag_reads += 1
+            commit = (
+                self.new_tag_commit
+                if self.tag_reads > 1 and self.new_tag_commit is not None
+                else self.tag_commit
+            )
+            return json.dumps({"object": {"type": "commit", "sha": commit}}).encode()
         if endpoint.endswith("/releases/17/assets"):
             self.asset_reads += 1
-            assets = self.replacement if self.asset_reads > 1 and self.replacement else self.assets
+            assets = (
+                self.replacement
+                if self.asset_reads > 1 and self.replacement is not None
+                else self.assets
+            )
             return json.dumps([assets]).encode()
         if endpoint.endswith("/releases/17"):
-            return json.dumps(self.release).encode()
+            self.release_reads += 1
+            release = (
+                self.release_after_attestation
+                if self.release_reads > 1 and self.release_after_attestation is not None
+                else self.release
+            )
+            return json.dumps(release).encode()
         if "/releases/assets/" in endpoint:
             number = int(endpoint.rsplit("/", 1)[1])
             name = self.assets[number - 1]["name"]
@@ -124,6 +144,14 @@ class DraftGateTests(unittest.TestCase):
             self.run_gate()
         self.assertFalse(self.verified)
 
+    def test_tag_changed_during_verification_invalidates_the_receipt(self):
+        self.new_tag_commit = self.other
+        with self.assertRaisesRegex(ValueError, "does not resolve to the reviewed commit"):
+            self.run_gate()
+        self.assertEqual(self.verified, list(gate.ATTESTED))
+        self.assertEqual(self.tag_reads, 2)
+        self.assertEqual(self.asset_reads, 1)
+
     def test_release_notes_must_record_the_reviewed_pin(self):
         self.release["body"] = f"Release source commit: `{self.other}`"
         with self.assertRaisesRegex(ValueError, "source commit"):
@@ -153,10 +181,35 @@ class DraftGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed during verification"):
             self.run_gate()
 
+    def test_assets_removed_after_attestation_invalidate_the_receipt(self):
+        self.replacement = []
+        with self.assertRaisesRegex(ValueError, "changed during verification"):
+            self.run_gate()
+        self.assertEqual(self.verified, list(gate.ATTESTED))
+        self.assertEqual(self.asset_reads, 2)
+
+    def test_asset_listing_order_does_not_change_the_receipt(self):
+        self.replacement = list(reversed(self.assets))
+        verified = self.run_gate()
+        self.assertEqual(list(verified), sorted(self.files))
+        self.assertEqual(verified, {asset["name"]: asset["digest"] for asset in self.assets})
+        self.assertEqual(self.verified, list(gate.ATTESTED))
+
     def test_mismatched_release_id_is_rejected(self):
         self.release["id"] = 18
         with self.assertRaisesRegex(ValueError, "draft Release"):
             self.run_gate()
+
+    def test_draft_status_changed_during_verification_has_no_success_output(self):
+        self.release_after_attestation = dict(self.release, draft=False)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = gate.main(["17", self.tag, self.reviewed, str(self.staged)])
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(self.verified, list(gate.ATTESTED))
+        self.assertEqual(self.release_reads, 2)
+        self.assertEqual(self.asset_reads, 1)
 
     def test_published_release_is_rejected(self):
         self.release["draft"] = False

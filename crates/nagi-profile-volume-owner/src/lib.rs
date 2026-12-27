@@ -1427,6 +1427,30 @@ mod tests {
         assert_eq!(first.revision.get(), 1);
         assert_eq!(first.bytes, legacy_bytes);
 
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+        drop(storage);
+        let mut storage = ProfileSnapshotStorage::open_notes(
+            issue_fixture(&owner, "profile_notes_owner_test").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            storage.with_active_snapshot(|key, provider| provider.read(key)),
+            Ok(Ok(Some(first.clone())))
+        );
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
+        let other_key = ObjectId(object_id.0 + 1);
+        assert_eq!(
+            storage.with_active_snapshot(|_, provider| {
+                provider.compare_and_replace(other_key, Some(first.revision), b"wrong key")
+            }),
+            Ok(ConditionalWriteOutcome::NotApplied {
+                error: SingleObjectSnapshotStorageError::ObjectIdMismatch
+            })
+        );
+        assert!(!path.join(format!("{:016x}", other_key.0)).exists());
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
         let stale = storage
             .with_active_snapshot(|key, provider| {
                 assert_eq!(
@@ -1450,6 +1474,8 @@ mod tests {
                 current_revision: Some(Revision::new(2).unwrap())
             }
         );
+        let migrated_bytes = fs::read(&object_path).unwrap();
+        assert!(migrated_bytes.starts_with(b"NAGSNP01"));
         drop(storage);
 
         let mut reopened = ProfileSnapshotStorage::open_notes(
@@ -1463,6 +1489,7 @@ mod tests {
                 b"updated-index".to_vec()
             ))))
         );
+        assert_eq!(fs::read(&object_path).unwrap(), migrated_bytes);
         owner.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked Notes snapshot used") }),
