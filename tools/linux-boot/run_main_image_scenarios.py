@@ -251,9 +251,11 @@ def files_move(s: Scenario) -> dict[str, bool]:
 
     after_view = read_files_inodes(s.data, (parent,))
     after = after_view.entries
-    same_root = after_view.profile_root == before_view.profile_root
+    same_volume = after_view.filesystem_uuid == before_view.filesystem_uuid
+    same_root = same_volume and after_view.profile_root == before_view.profile_root
     return {
         "M23.01 duplicate materialized as a separate directory": True,
+        "M23.03 reboot reopens the same Files filesystem": same_volume,
         "M23.03 reboot reopens the same Files owner root": same_root,
         "M23.01 move changes the directory location": (
             same_root and copy not in after and moved in after and after.get(source) == before[source]

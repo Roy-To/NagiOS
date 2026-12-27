@@ -413,6 +413,7 @@ def read_data_tree(image: Path, *, validate_image=None):
 class FilesInodeView:
     profile_root: tuple[str, int, int]
     entries: dict[str, int]
+    filesystem_uuid: bytes
 
 
 def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
@@ -423,6 +424,14 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
         fsck = subprocess.run(["e2fsck", "-fy", str(scratch)], capture_output=True, text=True)
         if fsck.returncode > 1 or repairs(fsck.stdout):
             raise DataError("Files inode readback requires an undamaged ext4 image")
+
+        with scratch.open("rb") as stream:
+            stream.seek(1024)
+            superblock = stream.read(0x78)
+        filesystem_uuid = superblock[0x68:0x78]
+        if (superblock[0x38:0x3a] != b"\x53\xef"
+                or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
+            raise DataError("Files inode readback requires a valid ext4 identity")
 
         def directories(path: str) -> dict[str, int]:
             listing = subprocess.run(
@@ -455,7 +464,7 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
                 raise DataError("missing Files fixture parent")
             result.update({f"{parent}/{name}": inode
                            for name, inode in directories(f"{root}/{parent}").items()})
-        return FilesInodeView((profile, profiles[profile], root_inode), result)
+        return FilesInodeView((profile, profiles[profile], root_inode), result, filesystem_uuid)
 
 
 def read_data(image: Path) -> DataView:

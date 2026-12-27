@@ -18,6 +18,7 @@ import run_main_image_scenarios as scenarios
 
 SOURCE = "1" * 40
 FIXTURE = b"fixture"
+FILESYSTEM_UUID = bytes([1]) * 16
 IDENTITY = {"source": SOURCE, "artifacts": {
     "data-template.raw": hashlib.sha256(FIXTURE).hexdigest(),
 }}
@@ -39,7 +40,10 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 first, second = Mock(), Mock()
                 scenario.boot.side_effect = [first, second]
                 root = ("fixture-owner", 4, 5)
-                views = [FilesInodeView(root, before), FilesInodeView(root, after)]
+                views = [
+                    FilesInodeView(root, before, FILESYSTEM_UUID),
+                    FilesInodeView(root, after, FILESYSTEM_UUID),
+                ]
                 with patch.object(scenarios, "read_files_inodes", side_effect=views):
                     result = scenarios.files_move(scenario)
                 self.assertIs(all(result.values()), expected)
@@ -56,17 +60,31 @@ class ScenarioEvidenceTests(unittest.TestCase):
         for changed in [("second-fixture-owner", 4, 5), ("first-fixture-owner", 4, 6)]:
             with self.subTest(changed=changed):
                 scenario = Mock()
-                before_view = FilesInodeView(root, before)
-                after_view = FilesInodeView(changed, {source: 10, moved: 11})
+                before_view = FilesInodeView(root, before, FILESYSTEM_UUID)
+                after_view = FilesInodeView(changed, {source: 10, moved: 11}, FILESYSTEM_UUID)
                 with patch.object(scenarios, "read_files_inodes", side_effect=[before_view, after_view]):
                     result = scenarios.files_move(scenario)
                 self.assertFalse(result["M23.03 reboot reopens the same Files owner root"])
                 self.assertFalse(result["M23.03 same-volume move retains the owner inode"])
                 self.assertNotIn(changed[0], json.dumps(result))
 
+    def test_files_move_rejects_a_different_filesystem_with_the_same_root_and_inodes(self):
+        source = "z-m23-source"
+        copy = f"{source} copy"
+        moved = f"a-m23-destination/{copy}"
+        root = ("fixture-owner", 4, 5)
+        views = [
+            FilesInodeView(root, {source: 10, copy: 11}, bytes([1]) * 16),
+            FilesInodeView(root, {source: 10, moved: 11}, bytes([2]) * 16),
+        ]
+        with patch.object(scenarios, "read_files_inodes", side_effect=views):
+            result = scenarios.files_move(Mock())
+        self.assertFalse(result["M23.03 same-volume move retains the owner inode"])
+        self.assertTrue(all(type(value) is bool for value in result.values()))
+
     def test_missing_duplicate_fails_before_move(self):
         scenario = Mock()
-        view = FilesInodeView(("fixture-owner", 4, 5), {"z-m23-source": 10})
+        view = FilesInodeView(("fixture-owner", 4, 5), {"z-m23-source": 10}, FILESYSTEM_UUID)
         with patch.object(scenarios, "read_files_inodes", return_value=view):
             checks = scenarios.files_move(scenario)
         self.assertFalse(all(checks.values()))
