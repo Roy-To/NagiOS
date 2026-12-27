@@ -1,11 +1,12 @@
 //! Settings input and presentation for the Linux desktop.
 
-use super::preferences::Preferences;
+use super::{codec::ProfileChoiceUpdate, preferences::Preferences};
 use libnagi::{
     InputEvent, INPUT_EVENT_KEY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE,
     INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
 use nagi_localization::Locale;
+use nagi_settings_watch_contract::{ModelPreference, Settings};
 use nagi_ui::ThemeMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub(crate) enum SettingsAction {
     Ignored,
     Redraw,
     Save(Preferences),
+    SaveProfileChoice(ProfileChoiceUpdate),
     ChangePassword,
     Reload,
     Close,
@@ -35,9 +37,13 @@ enum Row {
     Password,
     Reload,
     Close,
+    Profile,
+    Notifications,
+    Model,
+    Back,
 }
 
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 8] = [
     Row::English,
     Row::Japanese,
     Row::Light,
@@ -45,12 +51,16 @@ const ROWS: [Row; 7] = [
     Row::Password,
     Row::Reload,
     Row::Close,
+    Row::Profile,
 ];
+const PROFILE_ROWS: [Row; 3] = [Row::Notifications, Row::Model, Row::Back];
 
 pub(crate) struct SettingsPanel {
     focus: usize,
     preferences: Preferences,
     status: SettingsStatus,
+    profile_choices: Option<Settings>,
+    profile_page: bool,
 }
 
 impl SettingsPanel {
@@ -59,6 +69,8 @@ impl SettingsPanel {
             focus: 0,
             preferences,
             status: SettingsStatus::Idle,
+            profile_choices: None,
+            profile_page: false,
         }
     }
 
@@ -66,6 +78,24 @@ impl SettingsPanel {
     pub(crate) fn show_preferences(&mut self, preferences: Preferences) {
         self.preferences = preferences;
         self.status = SettingsStatus::Idle;
+    }
+
+    pub(crate) fn show_profile_choices(&mut self, choices: Option<Settings>) {
+        self.profile_choices = choices;
+        if choices.is_none() {
+            self.profile_page = false;
+            self.focus = self.focus.min(ROWS.len() - 2);
+        }
+    }
+
+    fn rows(&self) -> &'static [Row] {
+        if self.profile_page {
+            &PROFILE_ROWS
+        } else if self.profile_choices.is_some() {
+            &ROWS
+        } else {
+            &ROWS[..ROWS.len() - 1]
+        }
     }
 
     pub(crate) fn show_save_error(&mut self, status: SettingsStatus) {
@@ -76,23 +106,24 @@ impl SettingsPanel {
         if event.event_type != INPUT_EVENT_KEY || event.value != 1 {
             return SettingsAction::Ignored;
         }
+        let rows = self.rows();
         match event.code {
             INPUT_KEY_TAB | INPUT_KEY_DOWN => {
-                self.focus = (self.focus + 1) % ROWS.len();
+                self.focus = (self.focus + 1) % rows.len();
                 SettingsAction::Redraw
             }
             INPUT_KEY_UP => {
-                self.focus = (self.focus + ROWS.len() - 1) % ROWS.len();
+                self.focus = (self.focus + rows.len() - 1) % rows.len();
                 SettingsAction::Redraw
             }
-            INPUT_KEY_ENTER | INPUT_KEY_SPACE => self.activate(ROWS[self.focus]),
+            INPUT_KEY_ENTER | INPUT_KEY_SPACE => self.activate(rows[self.focus]),
             INPUT_KEY_ESCAPE => SettingsAction::Close,
             _ => SettingsAction::Ignored,
         }
     }
 
     pub(crate) fn on_pointer_motion(&mut self, x: u16, y: u16) -> SettingsAction {
-        let Some(index) = row_at(x, y) else {
+        let Some(index) = row_at(x, y, self.rows().len()) else {
             return SettingsAction::Ignored;
         };
         if self.focus == index {
@@ -103,14 +134,19 @@ impl SettingsPanel {
     }
 
     pub(crate) fn on_primary_pointer_button(&mut self, x: u16, y: u16) -> SettingsAction {
-        let Some(index) = row_at(x, y) else {
+        let Some(index) = row_at(x, y, self.rows().len()) else {
             return SettingsAction::Ignored;
         };
         self.focus = index;
-        self.activate(ROWS[index])
+        self.activate(self.rows()[index])
     }
 
-    fn activate(&self, row: Row) -> SettingsAction {
+    fn activate(&mut self, row: Row) -> SettingsAction {
+        if self.status == SettingsStatus::ReloadRequired
+            && matches!(row, Row::Notifications | Row::Model)
+        {
+            return SettingsAction::Ignored;
+        }
         let mut preferences = self.preferences;
         match row {
             Row::English => preferences.locale = Locale::EnUs,
@@ -120,6 +156,37 @@ impl SettingsPanel {
             Row::Password => return SettingsAction::ChangePassword,
             Row::Reload => return SettingsAction::Reload,
             Row::Close => return SettingsAction::Close,
+            Row::Profile => {
+                self.profile_page = true;
+                self.focus = 0;
+                return SettingsAction::Redraw;
+            }
+            Row::Back => {
+                self.profile_page = false;
+                self.focus = ROWS.len() - 1;
+                return SettingsAction::Redraw;
+            }
+            Row::Notifications => {
+                return match self.profile_choices {
+                    Some(settings) => SettingsAction::SaveProfileChoice(
+                        ProfileChoiceUpdate::Notifications(!settings.notifications),
+                    ),
+                    None => SettingsAction::Ignored,
+                };
+            }
+            Row::Model => {
+                return match self.profile_choices {
+                    Some(settings) => {
+                        let next = match settings.model {
+                            ModelPreference::Automatic => ModelPreference::Standard,
+                            ModelPreference::Standard => ModelPreference::Lite,
+                            ModelPreference::Lite => ModelPreference::Automatic,
+                        };
+                        SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::Model(next))
+                    }
+                    None => SettingsAction::Ignored,
+                };
+            }
         }
         if self.status == SettingsStatus::ReloadRequired {
             SettingsAction::Ignored
@@ -146,7 +213,7 @@ impl SettingsPanel {
             pixel(ColorRole::TextPrimary),
         );
 
-        for (index, row) in ROWS.into_iter().enumerate() {
+        for (index, row) in self.rows().iter().enumerate() {
             let y = 24 + index as i32 * 20;
             let bounds = Rect::new(8, y, 304, 18);
             let (key, selected) = match row {
@@ -157,6 +224,24 @@ impl SettingsPanel {
                 Row::Password => ("settings.password.title", false),
                 Row::Reload => ("settings.preferences.reload", false),
                 Row::Close => ("settings.preferences.close", false),
+                Row::Profile => ("settings.profile.title", false),
+                Row::Back => ("settings.profile.back", false),
+                Row::Notifications
+                    if self
+                        .profile_choices
+                        .is_some_and(|value| value.notifications) =>
+                {
+                    ("settings.profile.notifications-on", false)
+                }
+                Row::Notifications => ("settings.profile.notifications-off", false),
+                Row::Model => (
+                    match self.profile_choices.map(|value| value.model) {
+                        Some(ModelPreference::Standard) => "settings.profile.model-standard",
+                        Some(ModelPreference::Lite) => "settings.profile.model-lite",
+                        _ => "settings.profile.model-automatic",
+                    },
+                    false,
+                ),
             };
             painter.fill(bounds, pixel(ColorRole::Surface));
             if index == self.focus {
@@ -174,11 +259,16 @@ impl SettingsPanel {
             SettingsStatus::ReloadRequired => "settings.preferences.reload-required",
             SettingsStatus::LocaleSyncFailed => "settings.preferences.locale-sync-failed",
         };
-        painter.text(8, 173, label(error), pixel(ColorRole::Danger));
+        let status_top = if self.profile_choices.is_some() {
+            187
+        } else {
+            173
+        };
+        painter.text(8, status_top, label(error), pixel(ColorRole::Danger));
     }
 }
 
-fn row_at(x: u16, y: u16) -> Option<usize> {
+fn row_at(x: u16, y: u16, rows: usize) -> Option<usize> {
     const LEFT: u16 = 8;
     const RIGHT: u16 = 312;
     const TOP: u16 = 24;
@@ -190,7 +280,7 @@ fn row_at(x: u16, y: u16) -> Option<usize> {
     }
     let offset = y - TOP;
     let index = usize::from(offset / ROW_STEP);
-    if index >= ROWS.len() || offset % ROW_STEP >= ROW_HEIGHT {
+    if index >= rows || offset % ROW_STEP >= ROW_HEIGHT {
         None
     } else {
         Some(index)

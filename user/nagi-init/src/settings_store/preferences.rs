@@ -283,7 +283,7 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
         self.observed_profile_settings(missing_locale)
     }
 
-    fn observed_profile_settings(
+    pub(crate) fn observed_profile_settings(
         &self,
         fallback_locale: Locale,
     ) -> Result<Settings, PreferencesError> {

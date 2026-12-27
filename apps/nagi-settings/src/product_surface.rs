@@ -326,7 +326,9 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
             SettingsAction::Redraw => ProductSettingsAction::Redraw(self.preferences()),
             SettingsAction::Close => ProductSettingsAction::Close,
             SettingsAction::ChangePassword => ProductSettingsAction::PasswordChangeRequested,
-            action @ (SettingsAction::Save(_) | SettingsAction::Reload) => {
+            action @ (SettingsAction::Save(_)
+            | SettingsAction::SaveProfileChoice(_)
+            | SettingsAction::Reload) => {
                 self.session.update(action, &mut self.panel);
                 ProductSettingsAction::Redraw(self.preferences())
             }

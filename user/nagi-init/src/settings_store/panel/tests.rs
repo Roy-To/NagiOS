@@ -66,7 +66,7 @@ fn unavailable_password(_current: &[u8], _next: &[u8]) -> PasswordResult {
 #[test]
 fn keyboard_cycles_and_only_requests_a_change() {
     let mut panel = SettingsPanel::new(INITIAL);
-    for _ in ROWS {
+    for _ in panel.rows() {
         assert_eq!(panel.on_key(press(INPUT_KEY_TAB)), SettingsAction::Redraw);
     }
     assert_eq!(
@@ -95,6 +95,48 @@ fn keyboard_cycles_and_only_requests_a_change() {
             theme: ThemeMode::Dark,
             ..japanese
         })
+    );
+    assert_eq!(panel.on_key(press(INPUT_KEY_ESCAPE)), SettingsAction::Close);
+}
+
+#[test]
+fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
+    use nagi_settings_watch_contract::Language;
+
+    let mut panel = SettingsPanel::new(INITIAL);
+    panel.show_profile_choices(Some(Settings {
+        language: Language::EnUs,
+        notifications: false,
+        model: ModelPreference::Automatic,
+    }));
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 145),
+        SettingsAction::Close
+    );
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 165),
+        SettingsAction::Redraw
+    );
+    assert_eq!(
+        panel.on_key(press(INPUT_KEY_ENTER)),
+        SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::Notifications(true))
+    );
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 45),
+        SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::Model(ModelPreference::Standard))
+    );
+    panel.show_save_error(SettingsStatus::ReloadRequired);
+    assert_eq!(
+        panel.on_key(press(INPUT_KEY_ENTER)),
+        SettingsAction::Ignored
+    );
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 65),
+        SettingsAction::Redraw
+    );
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 145),
+        SettingsAction::Close
     );
     assert_eq!(panel.on_key(press(INPUT_KEY_ESCAPE)), SettingsAction::Close);
 }

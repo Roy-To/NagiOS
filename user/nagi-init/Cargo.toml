@@ -112,7 +112,6 @@ nagi-slot-manifest = { path = "../../crates/nagi-slot-manifest", optional = true
 nagi-clipboard = { path = "../nagi-clipboard", optional = true }
 nagi-model-manager = { path = "../nagi-model-manager", optional = true }
 nagi-localization = { path = "../nagi-localization" }
-nagi-settings-watch-contract = { path = "../../crates/nagi-settings-watch-contract" }
 nagi-package = { path = "../nagi-package" }
 nagi-init-package-provider = { path = "../nagi-init-package-provider" }
 nagi-sdk = { path = "../../sdk/rust" }
@@ -125,6 +124,7 @@ nagi-search-ipc = { path = "../../crates/nagi-search-ipc", optional = true }
 nagi-action-ipc = { path = "../../crates/nagi-action-ipc", optional = true }
 nagi-init-service-call = { path = "../../crates/nagi-init-service-call", optional = true }
 nagi-service-contract = { path = "../../crates/nagi-service-contract", optional = true }
+nagi-settings-watch-contract = { path = "../../crates/nagi-settings-watch-contract" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nagi-files = { path = "../../apps/nagi-files", optional = true }
