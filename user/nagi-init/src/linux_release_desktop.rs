@@ -154,18 +154,9 @@ pub(super) fn run(
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
     #[cfg(feature = "linux-settings-surface")]
-    let mut preferences = crate::settings_store::preferences::Preferences {
-        locale,
-        theme: nagi_ui::ThemeMode::Light,
-    };
+    let mut settings = saved_settings::SessionSettings::new(locale);
     #[cfg(feature = "linux-settings-surface")]
-    apply_saved_settings(
-        &mut model,
-        &mut preferences,
-        authority,
-        login_lease,
-        storage,
-    );
+    apply_saved_settings(&mut model, &mut settings, authority, login_lease, storage);
     let mut pointer = pointer::PointerDevice::open(
         libnagi::SURFACE_WIDTH as u16,
         libnagi::SURFACE_HEIGHT as u16,
@@ -282,7 +273,7 @@ pub(super) fn run(
                     if app == AppId::Settings {
                         apply_saved_settings(
                             &mut model,
-                            &mut preferences,
+                            &mut settings,
                             authority,
                             login_lease,
                             storage,
@@ -304,25 +295,25 @@ pub(super) fn run(
 #[cfg(feature = "linux-settings-surface")]
 fn apply_saved_settings(
     model: &mut ShellModel,
-    preferences: &mut crate::settings_store::preferences::Preferences,
+    settings: &mut saved_settings::SessionSettings,
     authority: &BootLoginIssuer<'_>,
     login_lease: super::pid1_live_peer_supplier::SessionLease,
     storage: &mut AppStorageOwners,
 ) {
-    let snapshot = authority
-        .request_profile_snapshot(
-            login_lease,
-            storage,
-            crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
-        )
-        .ok();
-    *preferences = saved_settings::refresh(
-        *preferences,
-        snapshot,
+    let preferences = settings.refresh(
+        || {
+            authority
+                .request_profile_snapshot(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileSnapshotKind::Settings,
+                )
+                .ok()
+        },
         || authority.system_locale(),
         |locale| authority.mirror_settings_locale(login_lease, locale),
     );
-    model.apply_preferences(*preferences);
+    model.apply_preferences(preferences);
 }
 
 fn reset_pointer_route(pointer: &mut Option<pointer::PointerDevice>) {
