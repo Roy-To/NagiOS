@@ -260,20 +260,8 @@ impl NoteSession {
         origin: ActivityOrigin,
         blocks: Vec<Block>,
     ) -> Result<(), SessionError> {
-        let blocks = blocks
-            .into_iter()
-            .map(|mut block| {
-                sanitize_reference_kind(&mut block.kind);
-                block
-            })
-            .collect::<Vec<_>>();
         self.mutate(origin, |note| {
-            let mut seen = HashSet::with_capacity(blocks.len());
-            for block in &blocks {
-                if !seen.insert(block.id.0) {
-                    return Err(SessionError::DuplicateBlockId(block.id));
-                }
-            }
+            let blocks = prepare_blocks(blocks)?;
             if note.blocks == blocks {
                 Ok(false)
             } else {
@@ -421,26 +409,7 @@ impl NoteSession {
         origin: ActivityOrigin,
         workspaces: Vec<crate::domain::WorkspaceId>,
     ) -> Result<(), SessionError> {
-        self.mutate(origin, |note| {
-            let mut unique = Vec::with_capacity(workspaces.len());
-            for workspace in workspaces {
-                if !unique.contains(&workspace) {
-                    unique.push(workspace);
-                }
-            }
-            if note.workspace_ids == unique {
-                Ok(false)
-            } else {
-                note.workspace_ids = unique;
-                if note
-                    .workspace_id
-                    .is_some_and(|current| !note.workspace_ids.contains(&current))
-                {
-                    note.workspace_id = note.workspace_ids.first().copied();
-                }
-                Ok(true)
-            }
-        })
+        self.mutate(origin, |note| Ok(replace_workspace_list(note, workspaces)))
     }
 
     pub fn set_tags(&self, tags: Vec<String>) -> Result<(), SessionError> {
@@ -452,13 +421,7 @@ impl NoteSession {
         origin: ActivityOrigin,
         tags: Vec<String>,
     ) -> Result<(), SessionError> {
-        let mut normalized = Vec::new();
-        for tag in tags {
-            let tag = tag.trim().to_lowercase();
-            if !tag.is_empty() && !normalized.contains(&tag) {
-                normalized.push(tag);
-            }
-        }
+        let normalized = normalize_tags(tags);
         self.mutate(origin, |note| {
             if note.tags == normalized {
                 Ok(false)
@@ -566,6 +529,51 @@ impl NoteSession {
             Ok(note)
         }
     }
+}
+
+pub(crate) fn prepare_blocks(mut blocks: Vec<Block>) -> Result<Vec<Block>, SessionError> {
+    let mut seen = HashSet::with_capacity(blocks.len());
+    for block in &mut blocks {
+        if !seen.insert(block.id.0) {
+            return Err(SessionError::DuplicateBlockId(block.id));
+        }
+        sanitize_reference_kind(&mut block.kind);
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn replace_workspace_list(
+    note: &mut NoteDocument,
+    workspaces: Vec<crate::domain::WorkspaceId>,
+) -> bool {
+    let mut unique = Vec::with_capacity(workspaces.len());
+    for workspace in workspaces {
+        if !unique.contains(&workspace) {
+            unique.push(workspace);
+        }
+    }
+    if note.workspace_ids == unique {
+        return false;
+    }
+    note.workspace_ids = unique;
+    if note
+        .workspace_id
+        .is_some_and(|current| !note.workspace_ids.contains(&current))
+    {
+        note.workspace_id = note.workspace_ids.first().copied();
+    }
+    true
+}
+
+pub(crate) fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_lowercase();
+        if !tag.is_empty() && !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    normalized
 }
 
 type Edited = Result<bool, SessionError>;
