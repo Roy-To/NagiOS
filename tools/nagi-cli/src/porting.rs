@@ -392,39 +392,66 @@ fn parse_cargo_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(S
     for raw_line in contents.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') && line.ends_with(']') {
-            let section = &line[1..line.len() - 1];
-            in_dependency_section = section == "dependencies"
-                || section == "dev-dependencies"
-                || section == "build-dependencies"
-                || (section.starts_with("target.") && section.ends_with(".dependencies"));
-            if in_dependency_section {
-                continue;
-            }
-            if section.starts_with("dependencies.")
-                || section.starts_with("dev-dependencies.")
-                || section.starts_with("build-dependencies.")
-            {
-                let name = section.rsplit('.').next().unwrap_or("").trim_matches('"');
-                if !name.is_empty() {
-                    output.insert((name.to_owned(), path.to_owned()));
+            let keys = split_toml_key(&line[1..line.len() - 1]);
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            // `[target.<cfg or triple>.X]` accepts the same tables as `[X]`.
+            let table = match keys.as_slice() {
+                ["target", _, rest @ ..] => rest,
+                other => other,
+            };
+            in_dependency_section = false;
+            match table {
+                ["dependencies" | "dev-dependencies" | "build-dependencies"] => {
+                    in_dependency_section = true;
                 }
+                ["dependencies" | "dev-dependencies" | "build-dependencies", name, ..] => {
+                    insert_cargo_dependency(name, path, output);
+                }
+                _ => {}
             }
             continue;
         }
         if !in_dependency_section {
             continue;
         }
-        if let Some((name, _)) = line.split_once('=') {
-            let name = name.trim().trim_matches('"');
-            if !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            {
-                output.insert((name.to_owned(), path.to_owned()));
+        if let Some((key, _)) = line.split_once('=') {
+            // `serde.workspace = true` declares `serde`.
+            if let Some(name) = split_toml_key(key).first() {
+                insert_cargo_dependency(name, path, output);
             }
         }
     }
+}
+
+fn insert_cargo_dependency(name: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        output.insert((name.to_owned(), path.to_owned()));
+    }
+}
+
+/// Split a dotted TOML key, keeping dots inside quoted segments such as
+/// `target.'cfg(target_env = "a.b")'.dependencies`.
+fn split_toml_key(key: &str) -> Vec<String> {
+    let mut segments = vec![String::new()];
+    let mut quote = None;
+    for character in key.chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            None if matches!(character, '"' | '\'') => quote = Some(character),
+            None if character == '.' => segments.push(String::new()),
+            None if character.is_whitespace() => {}
+            _ => {
+                if let Some(segment) = segments.last_mut() {
+                    segment.push(character);
+                }
+            }
+        }
+    }
+    segments
 }
 
 fn parse_json_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
@@ -444,8 +471,12 @@ fn parse_json_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(St
         }
     }
     if let Some(dependencies) = document.get("dependencies").and_then(Value::as_array) {
-        for dependency in dependencies.iter().filter_map(Value::as_str) {
-            output.insert((dependency.to_owned(), path.to_owned()));
+        // vcpkg entries are either a name or an object carrying `name`.
+        for name in dependencies
+            .iter()
+            .filter_map(|entry| entry.as_str().or_else(|| entry.get("name")?.as_str()))
+        {
+            output.insert((name.to_owned(), path.to_owned()));
         }
     }
 }

@@ -996,6 +996,91 @@ fn port_readiness_shows_dependencies_and_scan_limits_in_text_output() {
 }
 
 #[test]
+fn port_readiness_lists_every_direct_cargo_dependency_table_form() {
+    let fixture = PortingFixture::new("cargo-dependency-forms");
+    fixture.write(
+        "Cargo.toml",
+        r#"[package]
+name = "forms"
+version = "0.1.0"
+[dependencies]
+plain = "1"
+inherited.workspace = true
+[dependencies.table]
+version = "1"
+[target.'cfg(unix)'.dependencies]
+target-plain = "1"
+[target.'cfg(unix)'.dev-dependencies]
+target-dev = "1"
+[target.'cfg(target_env = "a.b")'.build-dependencies]
+target-build = "1"
+[target.'cfg(unix)'.dependencies.target-table]
+version = "1"
+[features]
+not-a-dependency = []
+"#,
+    );
+    fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+
+    let output = fixture.readiness();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(
+        dependency_names(&report),
+        [
+            "inherited",
+            "plain",
+            "table",
+            "target-build",
+            "target-dev",
+            "target-plain",
+            "target-table"
+        ]
+    );
+}
+
+#[test]
+fn port_readiness_reviews_a_project_whose_only_boundary_is_a_target_dependency() {
+    let fixture = PortingFixture::new("target-only-dependency");
+    fixture.write(
+        "Cargo.toml",
+        "[package]\nname = \"only\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.dependencies.libc]\nversion = \"0.2\"\n",
+    );
+    fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+
+    let output = fixture.readiness();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(dependency_names(&report), ["libc"]);
+    assert_eq!(report["analysis"]["conclusion"], "requires-review");
+}
+
+#[test]
+fn port_readiness_lists_string_and_object_vcpkg_dependencies() {
+    let fixture = PortingFixture::new("vcpkg-dependency-forms");
+    fixture.write(
+        "vcpkg.json",
+        r#"{"dependencies":["zlib",{"name":"openssl","features":["tools"]},{"features":[]},7]}"#,
+    );
+    fixture.write("main.c", "int main(void) { return 0; }\n");
+
+    let output = fixture.readiness();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(dependency_names(&report), ["openssl", "zlib"]);
+    assert_eq!(report["analysis"]["conclusion"], "requires-review");
+}
+
+fn dependency_names(report: &serde_json::Value) -> Vec<&str> {
+    report["dependencies"]
+        .as_array()
+        .expect("dependency list")
+        .iter()
+        .map(|dependency| dependency["name"].as_str().expect("dependency name"))
+        .collect()
+}
+
+#[test]
 fn port_readiness_can_run_from_an_external_project_directory() {
     let fixture = PortingFixture::new("external-cwd");
     fixture.write("src/lib.rs", "pub fn portable() -> bool { true }\n");
