@@ -43,7 +43,7 @@ const MAX_QUERY_BYTES: usize = 256;
 /// Inputs that wait for the loop. When it is full the stream holds back the
 /// next ones, so none is dropped.
 const INPUT_QUEUE_CAPACITY: usize = 32;
-/// The most waiting inputs, presses and releases, taken into one frame.
+/// The most waiting inputs, presses and releases, retained before or taken into one frame.
 const MAX_WAITING_INPUTS_PER_FRAME: usize = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -269,7 +269,7 @@ fn drive(
             present(&image)?;
         }
         // Keys act on what the user sees, so they wait for the first picture.
-        // The limit on the first list bounds how many can gather.
+        // Keep a bounded queue while the first list is pending.
         let message = if session.drawn {
             inbox.next()
         } else {
@@ -291,6 +291,12 @@ fn drive(
             }
             // Pointer coordinates cannot refer to a Home row before it is drawn.
             if matches!(event.kind, SurfaceInputKind::Key { .. }) {
+                if inbox.held.len() == MAX_WAITING_INPUTS_PER_FRAME {
+                    if let Some(Incoming::Input(Ok(Some(earlier)))) = inbox.held.pop_front() {
+                        // Preserve focus and Shift state when discarding an old action.
+                        session.keys.press(&earlier);
+                    }
+                }
                 inbox.held.push_back(Incoming::Input(Ok(Some(event))));
             }
             continue;
@@ -824,6 +830,67 @@ mod tests {
             session.search.unwrap().selected_result().unwrap().result_id,
             last_id
         );
+    }
+
+    #[test]
+    fn keys_waiting_for_the_first_picture_keep_recent_order_and_shift_state() {
+        let (home, pid_one) = UnixStream::pair().unwrap();
+        let last_held_sequence = MAX_WAITING_INPUTS_PER_FRAME as u64 + 3;
+        let (sender, received) = mpsc::sync_channel(MAX_WAITING_INPUTS_PER_FRAME + 5);
+        let owner = OwnerLink::start(home, Instant::now(), sender.clone()).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut inbox = Inbox {
+            received,
+            held: VecDeque::new(),
+        };
+        let send_key = |sequence, code, pressed| {
+            sender
+                .send(Incoming::Input(Ok(Some(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence,
+                    kind: SurfaceInputKind::Key { code, pressed },
+                }))))
+                .unwrap()
+        };
+        for sequence in 1..=last_held_sequence {
+            match sequence {
+                1 => send_key(sequence, 42, true),
+                5 => send_key(sequence, 42, false),
+                _ => send_key(sequence, 30, true),
+            }
+        }
+        send_key(last_held_sequence + 1, 1, true);
+        assert_eq!(
+            drive(&mut session, &mut inbox, |_| panic!("no first frame")).unwrap(),
+            SessionEnd::Closed
+        );
+
+        drop(pid_one);
+        assert!(!session.owner.take().unwrap().finish());
+        let held: Vec<_> = inbox
+            .held
+            .into_iter()
+            .map(|message| match message {
+                Incoming::Input(Ok(Some(event))) => event,
+                _ => panic!("expected a waiting key"),
+            })
+            .collect();
+        assert_eq!(held.len(), MAX_WAITING_INPUTS_PER_FRAME);
+        assert!(held
+            .iter()
+            .map(|event| event.sequence)
+            .eq(4..=last_held_sequence));
+        assert_eq!(session.keys.press(&held[0]), Some(Press::Text('A')));
+        assert_eq!(session.keys.press(&held[1]), None);
+        assert_eq!(session.keys.press(&held[2]), Some(Press::Text('a')));
     }
 
     #[test]
