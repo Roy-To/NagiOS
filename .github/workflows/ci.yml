@@ -702,6 +702,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo check --manifest-path user/nagi-notes/Cargo.toml --locked --offline --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test Files save readback on Windows
+        shell: pwsh
+        run: |
+          $selectors = @(
+            'sandbox::save_crash_tests::save_readback_does_not_return_a_new_file_that_reuses_the_saved_path',
+            'sandbox::save_crash_tests::save_readback_succeeds_when_the_written_file_is_still_at_its_path',
+            'sandbox::save_crash_tests::save_with_no_readback_does_not_record_a_successful_activity'
+          )
+          foreach ($selector in $selectors) {
+            $output = cargo test --manifest-path apps/nagi-files/Cargo.toml --locked --lib -- --exact $selector
+            if ($LASTEXITCODE -ne 0) {
+              $output | Write-Output
+              exit $LASTEXITCODE
+            }
+            $output | Write-Output
+            if (@($output | Where-Object { $_ -ceq "test $selector ... ok" }).Count -ne 1) {
+              throw "Expected exactly one successful Files test for $selector"
+            }
+          }
       - name: Prepare and verify standalone Legal before offline CLI delegation
         shell: pwsh
         run: |
