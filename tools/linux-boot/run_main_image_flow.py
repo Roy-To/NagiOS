@@ -505,18 +505,56 @@ class Flow:
         return result
 
 
+def run_both_inputs(bundle: Path, output: Path, locale: str) -> dict:
+    """Run each input route on a fresh copy of the same bundle's Data."""
+    routes = {}
+    identity = {}
+    for route in ("keyboard", "pointer"):
+        route_dir = output / route
+        route_dir.mkdir(mode=0o700)
+        observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer")).run()
+        if route == "keyboard":
+            identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
+        report = {"receipt": f"{route}/result.json", "passed": False}
+        try:
+            if observed.get("launch_input") != route or observed.get("locale") != locale:
+                raise ValueError("guest input route or locale does not match")
+            require_guest_check(observed, identity)
+            report["passed"] = True
+        except ValueError as error:
+            report["error"] = observed.get("error") or str(error)
+        routes[route] = report
+    paired = {
+        **identity,
+        "scope": "development_guest_input_pair",
+        "locale": locale,
+        "passed": all(report["passed"] for report in routes.values()),
+        "routes": routes,
+        "note": "Four-app development check. Home and release acceptance are separate.",
+    }
+    (output / "result.json").write_text(json.dumps(paired, indent=2) + "\n")
+    return paired
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
-    parser.add_argument("--pointer-launch", action="store_true",
-                        help="use the pointer for Desktop tiles and supported app controls")
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument("--pointer-launch", action="store_true",
+                            help="use the pointer for Desktop tiles and supported app controls")
+    input_mode.add_argument("--both-inputs", action="store_true",
+                            help="run keyboard and pointer flows on separate copies of Data")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
-    result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale,
-                  pointer_launch=args.pointer_launch).run()
-    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
+    bundle, output = args.bundle.resolve(), args.output.resolve()
+    if args.both_inputs:
+        result = run_both_inputs(bundle, output, args.locale)
+        print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
+    else:
+        result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch).run()
+        print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
 

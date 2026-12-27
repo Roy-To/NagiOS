@@ -1,10 +1,13 @@
 """Host checks for development image input sequences without booting a guest."""
 
+import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
+from main_image_evidence import BUNDLE_FILES, REQUIRED_CRITERIA
 
 
 class PointerLaunchTests(unittest.TestCase):
@@ -156,3 +159,37 @@ class PointerLaunchTests(unittest.TestCase):
                     call.move_pointer(close_x, 55), baseline, call.click_pointer(),
                     call.settle(Path("report/07-notes-closed.png"), require_stable=True),
                 ])
+
+
+class BothInputsTests(unittest.TestCase):
+    def run_pair(self, pointer_result):
+        source = "a" * 40
+        artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
+        criteria = {name: True for name in REQUIRED_CRITERIA}
+        keyboard = {"scope": "development_guest", "locale": "ja", "passed": True,
+                    "launch_input": "keyboard", "source": source,
+                    "artifacts": artifacts, "criteria": criteria}
+        pointer = {**keyboard, "launch_input": "pointer", **pointer_result}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            with patch.object(flow.Flow, "run", autospec=True, side_effect=[keyboard, pointer]) as run:
+                result = flow.run_both_inputs(Path("bundle"), output, "ja")
+                self.assertEqual([(c.args[0].output.name, c.args[0].pointer_launch)
+                                  for c in run.call_args_list],
+                                 [("keyboard", False), ("pointer", True)])
+            self.assertTrue((output / "keyboard").is_dir())
+            self.assertTrue((output / "pointer").is_dir())
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+        return result
+
+    def test_pair_passes_only_with_two_successful_routes_on_one_bundle(self):
+        result = self.run_pair({})
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["scope"], "development_guest_input_pair")
+        self.assertEqual(set(result["routes"]), {"keyboard", "pointer"})
+
+    def test_pair_rejects_different_artifacts_missing_checks_and_wrong_route(self):
+        for bad in ({"artifacts": {}}, {"criteria": {}}, {"launch_input": "keyboard"},
+                    {"locale": "en"}, {"scope": "input_acceptance_preflight"}, {"passed": False}):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.run_pair(bad)["passed"])
