@@ -4,6 +4,7 @@ use nagi_local_ai_channel::Failure;
 use nagi_model::{
     MemoryAdmissionAccount, MemoryAdmissionError, MemoryMeasurement, MemoryReservation,
 };
+use std::ffi::OsStr;
 
 pub struct HostMemory;
 
@@ -14,11 +15,19 @@ impl MemoryMeasurement for HostMemory {
 }
 
 fn parse_available(status: &str) -> Option<u64> {
-    let line = status
+    let mut available = status
         .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+        .filter_map(|line| line.strip_prefix("MemAvailable:"));
+    let line = available.next()?;
+    if available.next().is_some() {
+        return None;
+    }
     let mut fields = line.split_whitespace();
-    let kib = fields.next()?.parse::<u64>().ok()?;
+    let count = fields.next()?;
+    if !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let kib = count.parse::<u64>().ok()?;
     if fields.next()? != "kB" || fields.next().is_some() {
         return None;
     }
@@ -39,7 +48,7 @@ fn supports_optimized(flags: [bool; 6]) -> bool {
     flags.into_iter().all(|present| present)
 }
 
-pub fn avx2_available() -> bool {
+fn avx2_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         // The standard runtime detector accounts for OS support for AVX state.
@@ -56,6 +65,36 @@ pub fn avx2_available() -> bool {
     supports_optimized([false; 6])
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CpuProfile {
+    Baseline,
+    Avx2,
+}
+
+impl CpuProfile {
+    pub fn detected() -> Self {
+        if avx2_available() {
+            Self::Avx2
+        } else {
+            Self::Baseline
+        }
+    }
+
+    pub fn executable<'a>(self, baseline: &'a OsStr, avx2: &'a OsStr) -> &'a OsStr {
+        match self {
+            Self::Baseline => baseline,
+            Self::Avx2 => avx2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Avx2 => "avx2",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +107,18 @@ mod tests {
             features[missing] = false;
             assert!(!supports_optimized(features));
         }
+    }
+
+    #[test]
+    fn profile_selects_only_its_corresponding_completion_executable() {
+        let baseline = OsStr::new("baseline-completion");
+        let avx2 = OsStr::new("avx2-completion");
+        assert_eq!(CpuProfile::Baseline.executable(baseline, avx2), baseline);
+        assert_eq!(CpuProfile::Avx2.executable(baseline, avx2), avx2);
+        assert_eq!(CpuProfile::Baseline.label(), "baseline");
+        assert_eq!(CpuProfile::Avx2.label(), "avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(CpuProfile::detected(), CpuProfile::Baseline);
     }
 
     #[test]
@@ -88,6 +139,25 @@ mod tests {
         );
         drop(held);
         assert!(reserve(&available, 8).is_ok());
+    }
+
+    #[test]
+    fn conflicting_available_memory_samples_are_unavailable() {
+        assert_eq!(
+            parse_available("MemAvailable: 1536 kB\nMemAvailable: 4096 kB\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn memory_samples_use_the_kernel_unsigned_decimal_representation() {
+        for value in ["+4096", "-1", "4_096", "４０９６"] {
+            assert_eq!(
+                parse_available(&format!("MemAvailable: {value} kB\n")),
+                None
+            );
+        }
+        assert_eq!(parse_available("MemAvailable: 0 kB\n"), Some(0));
     }
 
     #[test]
