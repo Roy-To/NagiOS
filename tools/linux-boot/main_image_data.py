@@ -19,13 +19,183 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
+MAX_CALENDAR_BYTES = 16 * 1024 * 1024
+MAX_CALENDAR_ITEMS = 65_536
 BLOCK_ID = re.compile(r"<!--nagi:block-id=[0-9a-f]+-->\n?")
 
 
 class DataError(RuntimeError):
     pass
+
+
+def calendar_titles(stored: bytes) -> list[str]:
+    """Read event titles from the saved Calendar snapshot, in store order."""
+    if not stored:
+        return []
+    if stored.startswith(b"NAGSNP01"):
+        if len(stored) < 24:
+            raise DataError("truncated Calendar snapshot envelope")
+        revision, length = struct.unpack_from("<QQ", stored, 8)
+        if revision == 0 or length != len(stored) - 24:
+            raise DataError("invalid Calendar snapshot envelope")
+        stored = stored[24:]
+    return _read_calendar_snapshot(stored)
+
+
+class _CalendarReader:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.at = 0
+
+    def take(self, length: int) -> bytes:
+        end = self.at + length
+        if length < 0 or end > len(self.data):
+            raise DataError("truncated snapshot record")
+        value = self.data[self.at:end]
+        self.at = end
+        return value
+
+    def byte(self) -> int:
+        return self.take(1)[0]
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.take(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack("<Q", self.take(8))[0]
+
+    def i64(self) -> int:
+        return struct.unpack("<q", self.take(8))[0]
+
+    def count(self, maximum: int) -> int:
+        value = self.u32()
+        if value > maximum:
+            raise DataError("snapshot count exceeds its limit")
+        return value
+
+    def string(self, maximum: int) -> str:
+        raw = self.take(self.count(maximum))
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise DataError("snapshot text is not UTF-8") from error
+
+    def finish(self) -> None:
+        if self.at != len(self.data):
+            raise DataError("snapshot has trailing bytes")
+
+
+def _skip_option(reader: _CalendarReader, read: Callable[[_CalendarReader], object]) -> None:
+    present = reader.byte()
+    if present == 1:
+        read(reader)
+    elif present != 0:
+        raise DataError("invalid snapshot option")
+
+
+def _skip_owner(reader: _CalendarReader) -> None:
+    reader.u64()
+    _skip_option(reader, lambda item: item.u64())
+
+
+def _skip_key(reader: _CalendarReader) -> None:
+    kind = reader.byte()
+    if kind not in (0, 1, 2):
+        raise DataError("invalid occurrence key")
+    reader.i64()
+
+
+def _skip_schedule(reader: _CalendarReader) -> None:
+    kind = reader.byte()
+    if kind in (0, 2, 3):
+        reader.take(16)
+        return
+    if kind != 1:
+        raise DataError("invalid schedule")
+    reader.take(16)
+    reader.string(128)
+    if reader.byte() > 2 or reader.byte() > 2 or reader.byte() > 1:
+        raise DataError("invalid schedule choice")
+
+
+def _skip_recurrence(reader: _CalendarReader) -> None:
+    frequency = reader.byte()
+    if frequency == 1:
+        reader.take(reader.count(7))
+    elif frequency == 3:
+        reader.i64()
+    elif frequency not in (0, 2):
+        raise DataError("invalid recurrence frequency")
+    reader.u32()
+    bound = reader.byte()
+    if bound == 0:
+        reader.u32()
+    elif bound == 1:
+        _skip_key(reader)
+    else:
+        raise DataError("invalid recurrence bound")
+
+
+def _read_calendar_snapshot(snapshot: bytes) -> list[str]:
+    if len(snapshot) > MAX_CALENDAR_BYTES:
+        raise DataError("Calendar snapshot exceeds its size limit")
+    if len(snapshot) < 20 or snapshot[:4] != b"NCS1":
+        raise DataError("invalid Calendar snapshot header")
+    version, declared = struct.unpack("<II", snapshot[4:12])
+    if version != 1 or declared != len(snapshot) - 20:
+        raise DataError("invalid Calendar snapshot header")
+    payload = snapshot[20:]
+    checksum = 0xcbf29ce484222325
+    for byte in payload:
+        checksum = ((checksum ^ byte) * 0x100000001b3) & ((1 << 64) - 1)
+    if checksum != struct.unpack_from("<Q", snapshot, 12)[0]:
+        raise DataError("invalid Calendar snapshot checksum")
+    reader = _CalendarReader(payload)
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+        reader.string(4096)
+        _skip_option(reader, _skip_owner)
+    titles = []
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+        if reader.u64() == 0:
+            raise DataError("invalid Calendar event revision")
+        reader.take(16)
+        reader.string(128)
+        titles.append(reader.string(4096))
+        reader.string(65_536)
+        reader.string(4096)
+        _skip_option(reader, lambda item: item.string(4096))
+        for _ in range(reader.count(256)):
+            reader.string(4096)
+        _skip_schedule(reader)
+        _skip_option(reader, _skip_recurrence)
+        for _ in range(reader.count(4096)):
+            _skip_key(reader)
+        for _ in range(reader.count(4096)):
+            _skip_key(reader)
+            _skip_schedule(reader)
+        for _ in range(reader.count(256)):
+            if reader.byte() not in (0, 1):
+                raise DataError("invalid reminder")
+            reader.i64()
+        for _ in range(reader.count(256)):
+            reader.u64()
+        for _ in range(reader.count(256)):
+            reader.u64()
+        _skip_option(reader, _skip_owner)
+        if reader.byte() not in (0, 1, 2) or reader.byte() not in (0, 1):
+            raise DataError("invalid event state")
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+    reader.finish()
+    return titles
+
 
 
 @dataclass
@@ -57,51 +227,15 @@ class DataView:
 
     def event_titles(self, start: str) -> list[str]:
         """Titles in the newest Calendar snapshot that begin with start."""
-        found, prefix = [], start.encode()
-        at = self.calendar.find(prefix)
-        while at >= 0:
-            if at >= 4:
-                length = struct.unpack("<I", self.calendar[at - 4:at])[0]
-                if len(prefix) <= length <= 4096 and at + length <= len(self.calendar):
-                    found.append(self.calendar[at:at + length].decode(errors="replace"))
-            at = self.calendar.find(prefix, at + 1)
-        return found
+        return [title for title in calendar_titles(self.calendar) if title.startswith(start)]
 
     def event_count(self) -> int:
-        """How many events the newest Calendar snapshot holds (0 when there is none).
-
-        The stored object wraps the Calendar snapshot (magic NCS1, then a
-        20-byte header). Reads only the start of its payload: the calendars
-        (id, name, optional owner of an app id and an optional user id), then
-        the event count; see write_snapshot in
-        crates/nagi-calendar-core/src/snapshot_codec.rs.
-        """
-        start = self.calendar.find(b"NCS1")
-        if start < 0 or len(self.calendar) < start + 24:
-            return 0
-        at = start + 20
-
-        def u32() -> int:
-            nonlocal at
-            value = struct.unpack("<I", self.calendar[at:at + 4])[0]
-            at += 4
-            return value
-
-        for _ in range(u32()):
-            for _text in ("id", "name"):
-                length = u32()
-                at += length
-            if self.calendar[at]:  # owner
-                at += 1 + 8
-                at += 1 + (8 if self.calendar[at] else 0)
-            else:
-                at += 1
-        return u32()
+        """How many events the newest Calendar snapshot holds."""
+        return len(calendar_titles(self.calendar))
 
     def event(self, title: str) -> bool:
-        """True when the newest Calendar snapshot holds an event with this title."""
-        encoded = title.encode()
-        return struct.pack("<I", len(encoded)) + encoded in self.calendar
+        """True when the newest Calendar snapshot has this event title."""
+        return title in calendar_titles(self.calendar)
 
 
 def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
