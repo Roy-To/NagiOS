@@ -16,6 +16,8 @@ use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
 use crate::profile_volume_notes_owner::AppStorageOwners;
 #[cfg(feature = "linux-home-app")]
 use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
+#[cfg(feature = "linux-settings-surface")]
+use crate::settings_store::preferences::ConfirmedSettingsCommit;
 use libnagi::launch::{LaunchPlacement, LaunchRecord};
 use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceFrame, SurfaceInputKind, SurfaceServer, SurfaceServerError,
@@ -245,6 +247,8 @@ pub(super) fn run(
                             &mut children,
                             console,
                             pointer,
+                            #[cfg(feature = "linux-settings-surface")]
+                            settings.publisher(),
                             || {
                                 login_live()
                                     && matches!(
@@ -413,6 +417,9 @@ fn launch(
     children: &mut AppLifecycle,
     console: &mut BootOwnerConsole,
     pointer: &mut Option<pointer::PointerDevice>,
+    #[cfg(feature = "linux-settings-surface")] settings_publisher: mpsc::SyncSender<
+        ConfirmedSettingsCommit,
+    >,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<Option<AppId>, AppLaunchError> {
     let id = STARTABLE
@@ -837,6 +844,7 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
+                settings_publisher,
             ) {
                 Ok((broker, mirrors)) => (Some(broker), Some(mirrors), None),
                 Err(owner) => {

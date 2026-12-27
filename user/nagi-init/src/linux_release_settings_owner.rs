@@ -22,7 +22,10 @@ use nagi_settings_owner_channel::{
 };
 
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
-use crate::settings_store::{codec, preferences::SettingsSnapshotScope};
+use crate::settings_store::{
+    codec,
+    preferences::{ConfirmedSettingsCommit, SettingsSnapshotScope},
+};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
@@ -36,6 +39,7 @@ pub(super) struct SettingsOwner<Scope, Session> {
     scope: Mutex<Scope>,
     session: Session,
     mirrors: SyncSender<LocaleMirrorRequest>,
+    publisher: SyncSender<ConfirmedSettingsCommit>,
 }
 
 const MIRROR_QUEUED: u8 = 0;
@@ -69,6 +73,7 @@ pub(super) fn start(
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    publisher: SyncSender<ConfirmedSettingsCommit>,
 ) -> Result<(SettingsBroker, Receiver<LocaleMirrorRequest>), Arc<ReleaseSettingsOwner>> {
     let (mirrors, requests) = sync_channel(1);
     SettingsBroker::start(
@@ -76,6 +81,7 @@ pub(super) fn start(
             scope: Mutex::new(snapshot),
             session,
             mirrors,
+            publisher,
         },
         channel,
         move |owner, socket, stopped| {
@@ -120,9 +126,17 @@ fn serve<Scope: SettingsSnapshotScope, Session: LiveSession>(
             SettingsOwnerRequest::Replace {
                 expected_revision,
                 bytes,
-            } => SettingsOwnerReply::WriteOutcome {
-                outcome: replace_snapshot(&mut *scope, expected_revision, &bytes),
-            },
+            } => {
+                let outcome = replace_snapshot(&mut *scope, expected_revision, &bytes);
+                if let SettingsOwnerWriteOutcome::Applied { revision } = outcome {
+                    if let Some(commit) = ConfirmedSettingsCommit::from_applied(revision, &bytes) {
+                        // A full queue cannot delay the Settings reply. A
+                        // missed revision forces the owner to resnapshot.
+                        let _ = owner.publisher.try_send(commit);
+                    }
+                }
+                SettingsOwnerReply::WriteOutcome { outcome }
+            }
             SettingsOwnerRequest::MirrorStoredLocale => match stored_locale(&mut *scope) {
                 Some(locale) if mirror_locale(&io, &owner.mirrors, locale)? => {
                     SettingsOwnerReply::Mirrored {
