@@ -84,16 +84,19 @@ fn search_text(app: &AppDescriptor, locale: Locale) -> SearchText {
     // description all such apps share, which would find every one of them.
     let named_by_manifest = app.manifest_name_fallback.is_some();
     let shared_description = named_by_manifest && app.manifest_description_fallback.is_none();
-    let tags = [Locale::EnUs, Locale::JaJp]
+    let mut tags: Vec<_> = [Locale::EnUs, Locale::JaJp]
         .into_iter()
         .map(|other| app.display_name(&catalog, other))
         .filter(|name| *name != title)
         .collect();
+    if !named_by_manifest && app.localization_name_key == "app.terminal" {
+        // Keep the Japanese search term after both display names became Terminal.
+        tags.push("ターミナル".to_owned());
+    }
     SearchText {
         subtitle: (!shared_description).then(|| app.description(&catalog, locale)),
         title,
         content: None,
-        // The names in the other languages, for someone who knows only those.
         tags,
     }
 }
