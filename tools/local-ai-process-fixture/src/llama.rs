@@ -2,9 +2,11 @@
 //! pinned executable and verified model must stay immutable during the run.
 
 use nagi_local_ai_channel::{Failure, Terminal, MAX_ANSWER_BYTES};
+use rustix::fs::{accessat, Access, AtFlags, CWD};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -13,6 +15,37 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 
 const MODEL_LOCK: &str = include_str!("../../../third_party/models.lock");
+
+fn executable_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the fixture needs a regular executable for each CPU profile",
+        ));
+    }
+    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).map_err(|error| {
+        if error == rustix::io::Errno::ACCESS {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the fixture user needs execute access to the completion executable",
+            )
+        } else {
+            error.into()
+        }
+    })?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+pub fn validate_completion_pair(baseline: &Path, optimized: &Path) -> io::Result<()> {
+    if executable_identity(baseline)? == executable_identity(optimized)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the two fixture CPU profiles must refer to distinct executables",
+        ));
+    }
+    Ok(())
+}
 
 pub struct Llama {
     executable: PathBuf,
@@ -41,6 +74,7 @@ impl Llama {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let executable = fs::canonicalize(executable)?;
+        executable_identity(&executable)?;
         let model = fs::canonicalize(model)?;
         let entry = MODEL_LOCK
             .split_once("[models.granite_4_2_3b]\n")
@@ -107,16 +141,19 @@ impl Llama {
             .spawn()?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
-        let output_too_large = Arc::new(AtomicBool::new(false));
-        let reported_limit = output_too_large.clone();
-        let output = thread::spawn(move || capture_output(stdout, &reported_limit));
-        Ok(Inference {
+        let mut inference = Inference {
             child,
-            input: Some(input),
-            output: Some(output),
-            output_too_large,
-        })
+            input: None,
+            output: None,
+            output_too_large: Arc::new(AtomicBool::new(false)),
+        };
+        // Install the child guard before either fallible worker creation.
+        inference.input =
+            Some(thread::Builder::new().spawn(move || stdin.write_all(prompt.as_bytes()))?);
+        let reported_limit = inference.output_too_large.clone();
+        inference.output =
+            Some(thread::Builder::new().spawn(move || capture_output(stdout, &reported_limit))?);
+        Ok(inference)
     }
 }
 
@@ -224,6 +261,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fixture_profiles_require_two_distinct_regular_executables() {
+        let baseline = Path::new("/usr/bin/true");
+        let optimized = Path::new("/usr/bin/env");
+        assert!(validate_completion_pair(baseline, optimized).is_ok());
+        assert_eq!(
+            validate_completion_pair(baseline, Path::new("/usr/bin/./true"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_completion_pair(Path::new("/usr/bin"), optimized)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_completion_pair(baseline, Path::new("/dev/null/fixture-completion"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+    }
+
+    #[test]
     fn stop_confirms_a_reaped_child_even_if_the_output_pipe_failed() {
         let child = Command::new("/usr/bin/true").spawn().unwrap();
         let mut work = Inference {
@@ -236,6 +298,35 @@ mod tests {
         assert!(work.child.try_wait().unwrap().is_some());
         assert!(work.input.is_none());
         assert!(work.output.is_none());
+    }
+
+    #[test]
+    fn stopping_reaps_a_live_child_with_both_pipes_open() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let output_too_large = Arc::new(AtomicBool::new(false));
+        let limit = output_too_large.clone();
+        let mut work = Inference {
+            child,
+            input: Some(thread::spawn(move || {
+                stdin.write_all(&vec![b'x'; 1024 * 1024])
+            })),
+            output: Some(thread::spawn(move || capture_output(stdout, &limit))),
+            output_too_large,
+        };
+        let started = std::time::Instant::now();
+        assert!(work.child.try_wait().unwrap().is_none());
+        work.stop().unwrap();
+        assert!(work.child.try_wait().unwrap().is_some());
+        assert!(work.input.is_none());
+        assert!(work.output.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -256,6 +347,28 @@ mod tests {
             Some(Terminal::Failed(Failure::OutputTooLarge))
         );
         assert!(work.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn engine_output_limit_counts_utf8_bytes_and_stops_after_one_extra_byte() {
+        let limit_reached = AtomicBool::new(false);
+        let answer = format!("{}日", "x".repeat(MAX_ANSWER_BYTES - "日".len()));
+        let captured = capture_output(answer.as_bytes(), &limit_reached).unwrap();
+        assert_eq!(captured.len(), MAX_ANSWER_BYTES);
+        assert!(!limit_reached.load(Ordering::Relaxed));
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(captured)),
+            Terminal::Answer(answer.clone())
+        );
+
+        let mut over_limit = io::Cursor::new(format!("{answer}日本語"));
+        let captured = capture_output(&mut over_limit, &limit_reached).unwrap();
+        assert!(limit_reached.load(Ordering::Relaxed));
+        assert_eq!(over_limit.position(), (MAX_ANSWER_BYTES + 1) as u64);
+        assert_eq!(
+            completed_reply(true, Ok(()), Ok(captured)),
+            Terminal::Failed(Failure::OutputTooLarge)
+        );
     }
 
     #[test]
