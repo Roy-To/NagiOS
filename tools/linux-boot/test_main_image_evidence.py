@@ -1,15 +1,79 @@
 """Host-only tests for fixed test-bundle evidence."""
 import hashlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from build_main_image import newc
-from main_image_evidence import BUNDLE_FILES, evidence, require_guest_check
+from main_image_evidence import (
+    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+)
 
 
 class EvidenceTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
+    def test_input_preflight_requires_all_five_regular_nonempty_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            apps = root / "apps"
+            bundle.mkdir()
+            apps.mkdir()
+            for name in ("calendar", "files", "notes", "settings"):
+                (apps / f"{name}.xapp").write_bytes(name.encode())
+            build = {"source": "a" * 40, "init": hashlib.sha256(b"init").hexdigest()}
+            for name in BUNDLE_FILES:
+                if name != "system.raw":
+                    contents = (newc([("init", 0o100755, b"init")], {})
+                                if name == "initramfs.cpio" else name.encode())
+                    (bundle / name).write_bytes(contents)
+                    build[name] = hashlib.sha256(contents).hexdigest()
+
+            def rebuild_system():
+                system = bundle / "system.raw"
+                system.unlink(missing_ok=True)
+                subprocess.run(
+                    ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", str(apps),
+                     str(system), "1024"], check=True, capture_output=True,
+                )
+                build["system.raw"] = hashlib.sha256(system.read_bytes()).hexdigest()
+                (bundle / "build.json").write_text(json.dumps(build))
+
+            home = apps / "home.xapp"
+            rebuild_system()
+            with self.assertRaisesRegex(ValueError, "home.xapp"):
+                input_acceptance_preflight(bundle, build["source"])
+            home.mkdir()
+            rebuild_system()
+            with self.assertRaisesRegex(ValueError, "home.xapp"):
+                input_acceptance_preflight(bundle, build["source"])
+            home.rmdir()
+            home.touch()
+            rebuild_system()
+            with self.assertRaisesRegex(ValueError, "home.xapp"):
+                input_acceptance_preflight(bundle, build["source"])
+
+            home.write_bytes(b"synthetic Home")
+            rebuild_system()
+            result = input_acceptance_preflight(bundle, build["source"])
+            self.assertEqual(result["scope"], "input_acceptance_preflight")
+            self.assertEqual(
+                result["packages"],
+                ["calendar.xapp", "files.xapp", "home.xapp", "notes.xapp", "settings.xapp"],
+            )
+            self.assertEqual(result["artifacts"]["system.raw"], build["system.raw"])
+            with self.assertRaisesRegex(ValueError, "successful development guest check"):
+                require_guest_check(result, result)
+            with self.assertRaisesRegex(ValueError, "source"):
+                input_acceptance_preflight(bundle, "c" * 40)
+            with (bundle / "system.raw").open("ab") as stream:
+                stream.write(b"modified")
+            with self.assertRaisesRegex(ValueError, "bundle digest mismatch: system.raw"):
+                input_acceptance_preflight(bundle, build["source"])
+
     def test_hash_must_match_the_bytes_and_the_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)
