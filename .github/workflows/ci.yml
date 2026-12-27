@@ -281,6 +281,7 @@ jobs:
             owner_scoped_restore_conflict_preserves_the_replacement_and_trash_until_restore_as
             owner_scoped_confirmed_recursive_delete_preserves_a_sibling_trash_entry
             owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete
+            owner_scoped_listing_keeps_kind_and_name_order_across_page_boundaries
           )
           for test_name in "${test_names[@]}"; do
             selector="sandbox::owner_scoped::tests::$test_name"

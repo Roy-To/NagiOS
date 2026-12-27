@@ -1870,6 +1870,57 @@ fn files_component_displays_extensionless_file_and_folder_by_entry_kind() {
 }
 
 #[test]
+fn in_memory_listing_keeps_folders_first_and_preserves_equal_folded_names() {
+    let mut provider = InMemoryProvider::new();
+    for folder in ["Zulu", "alpha-folder"] {
+        provider
+            .insert_folder(&Location::parse(folder).unwrap())
+            .unwrap();
+    }
+    for file in ["alpha.txt", "Été.txt", "Beta.txt", "Alpha.txt"] {
+        provider
+            .insert_file(&Location::parse(file).unwrap(), b"")
+            .unwrap();
+    }
+
+    let entries = provider.list(&Location::root()).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "alpha-folder",
+            "Zulu",
+            "Alpha.txt",
+            "alpha.txt",
+            "Beta.txt",
+            "Été.txt"
+        ]
+    );
+}
+
+#[test]
+fn sandbox_listing_orders_real_entries_by_kind_and_folded_name() {
+    let temp = TempSandbox::new();
+    for folder in ["Zulu", "alpha-folder"] {
+        fs::create_dir(temp.path().join(folder)).unwrap();
+    }
+    for file in ["Été.txt", "beta.txt", "Alpha.txt"] {
+        fs::write(temp.path().join(file), b"").unwrap();
+    }
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    let entries = provider.list(&Location::root()).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha-folder", "Zulu", "Alpha.txt", "beta.txt", "Été.txt"]
+    );
+}
+
+#[test]
 fn files_component_orders_same_stem_extensions_in_listing() {
     let temp = TempSandbox::new();
     fs::write(temp.path().join("report.txt"), b"text document").unwrap();
