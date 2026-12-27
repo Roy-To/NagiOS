@@ -479,7 +479,7 @@ mod tests {
 
     #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
     #[test]
-    fn terminal_tile_accepts_the_same_route_from_pointer_and_keyboard() {
+    fn terminal_tile_accepts_primary_pointer_press() {
         let mut model = ShellModel::new(Locale::EnUs);
         let x = TERMINAL_TILE.x as u16;
         let y = TERMINAL_TILE.y as u16;
@@ -489,10 +489,26 @@ mod tests {
             model.pointer_button(1, true, x, y),
             ShellAction::Launch(AppId::Terminal)
         );
-        assert_eq!(
-            model.on_key(key(INPUT_KEY_ENTER, 1)),
-            ShellAction::Launch(AppId::Terminal)
-        );
+    }
+
+    #[cfg(all(nagi_release_build, feature = "linux-terminal-app"))]
+    #[test]
+    fn keyboard_can_focus_and_launch_terminal_without_a_pointer() {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut model = ShellModel::new(locale);
+            let tabs = visible_routes()
+                .iter()
+                .position(|(app, _)| *app == AppId::Terminal)
+                .expect("the release has a Terminal route");
+            assert!(tabs > 0);
+            for _ in 0..tabs {
+                assert_eq!(model.on_key(key(INPUT_KEY_TAB, 1)), ShellAction::Redraw);
+            }
+            assert_eq!(
+                model.on_key(key(INPUT_KEY_ENTER, 1)),
+                ShellAction::Launch(AppId::Terminal)
+            );
+        }
     }
 
     #[test]
