@@ -270,9 +270,11 @@ class TrendTests(unittest.TestCase):
 
 
 class CalendarTitleTests(unittest.TestCase):
-    def test_reads_the_length_prefixed_title(self):
-        snapshot = b"\x01Long event" + (11).to_bytes(4, "little") + b"Long event!" + b"tail"
+    def test_reads_titles_from_the_snapshot_without_matching_descriptions(self):
+        snapshot = DataTests.calendar_snapshot(title=b"Long event!",
+                                               description=b"Long event in the description")
         self.assertEqual(longrun.calendar_title(snapshot, b"Long event"), "Long event!")
+        self.assertIsNone(longrun.calendar_title(snapshot, b"Long event in the"))
 
 
 class ItemKeptTests(unittest.TestCase):

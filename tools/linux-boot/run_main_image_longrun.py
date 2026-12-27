@@ -41,13 +41,12 @@ import math
 import os
 import shutil
 import statistics
-import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from main_image_data import DataError, read_data
+from main_image_data import DataError, calendar_titles, read_data
 from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, FlowError, Guest, qcode, scrub_secret,
@@ -81,15 +80,9 @@ def type_long(guest: Guest, text: str) -> None:
 
 
 def calendar_title(snapshot: bytes, start: bytes) -> str | None:
-    """The first length-prefixed title in a Calendar snapshot that begins with start."""
-    at = snapshot.find(start)
-    while at >= 0:
-        if at >= 4:
-            length = struct.unpack("<I", snapshot[at - 4:at])[0]
-            if len(start) <= length <= 4096 and at + length <= len(snapshot):
-                return snapshot[at:at + length].decode(errors="replace")
-        at = snapshot.find(start, at + 1)
-    return None
+    """The first stored Calendar title that begins with the requested bytes."""
+    return next((title for title in calendar_titles(snapshot)
+                 if title.encode().startswith(start)), None)
 
 
 def rss_kib(guest: Guest) -> int:
