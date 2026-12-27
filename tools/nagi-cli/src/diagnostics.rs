@@ -554,8 +554,30 @@ impl DiagnosticEvent {
         if let Some(operation_id) = safe.operation_id {
             line.push_str(&format!(" operation={operation_id}"));
         }
+        if let Some(source) = safe.source {
+            let path = &source.file;
+            let relative = !path.is_empty()
+                && !path.contains([':', '\\'])
+                && std::path::Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            let file = if relative {
+                escape_terminal_controls(path)
+            } else {
+                REDACTED.to_owned()
+            };
+            line.push_str(&format!(" source={file}:{}", source.line));
+        }
         for field in safe.fields {
             line.push_str(&format!(" {}={}", field.key, field.value));
+        }
+        for cause in safe.error_chain {
+            line.push_str(&format!(
+                " cause={}/{}: {}",
+                cause.class.as_str(),
+                escape_terminal_controls(&cause.code),
+                escape_terminal_controls(&cause.safe_message),
+            ));
         }
         if let Some(hint) = safe.recovery_hint {
             line.push_str(&format!(" recovery={hint}"));
@@ -2794,6 +2816,13 @@ mod tests {
         assert!(json.contains("\"HOST_ENV\""));
         assert!(json.contains(REDACTED));
         assert!(!json.contains("secret-value"));
+
+        let human = event.render_human();
+        assert!(human.contains("source=tools/nagi-cli/src/main.rs:17"));
+        assert!(human.contains("cause=HOST_ENV/TOOL.NOT_FOUND: required host tool is missing"));
+        assert!(!human.contains("secret-value"));
+        let external_source = event.clone().with_source("/private/example/main.rs", 9);
+        assert!(!external_source.render_human().contains("/private/example"));
 
         let parsed = DiagnosticEvent::from_json(&json).unwrap();
         assert_eq!(parsed.timestamp_unix_ms, 123);
