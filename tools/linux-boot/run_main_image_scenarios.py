@@ -254,6 +254,21 @@ def files_move(s: Scenario) -> dict[str, bool]:
 
 def edits(s: Scenario) -> dict[str, bool]:
     checks: dict[str, bool] = {}
+    original_record: tuple[str, int, tuple[str | None, ...]] | None = None
+
+    def observe_original_note(view: DataView) -> bool:
+        nonlocal original_record
+        original = view.note("draft title")
+        if original is None or original.deleted or original.body != "first body":
+            return False
+        object_id = next(key for key, note in view.notes.items() if note is original)
+        revisions = tuple(view.history.get(object_id, ()))
+        digests = tuple(note.stored_record_sha256 for note in revisions)
+        if not digests or None in digests or digests[-1] != original.stored_record_sha256:
+            return False
+        original_record = (object_id, original.revision, digests)
+        return True
+
     guest = s.boot()
     try:
         s.register(guest)
@@ -279,6 +294,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.type("first body")
         guest.keys("ret")
         guest.pause()
+        s.peek("original note saved before the edit", observe_original_note)
         guest.keys("ret")  # edit the title
         guest.pause()
         s.replace(guest, "draft title", "Edited title")
@@ -422,11 +438,24 @@ def edits(s: Scenario) -> dict[str, bool]:
 
     view = read_data(s.data)
     edited = view.note("Edited title")
+    revisions_unchanged = False
+    if original_record is not None and edited is not None:
+        object_id, original_revision, old_digests = original_record
+        saved_revisions = view.history.get(object_id, [])
+        revisions_unchanged = (
+            view.notes.get(object_id) is edited and not edited.deleted
+            and edited.revision > original_revision
+            and edited.stored_record_sha256 is not None and bool(saved_revisions)
+            and saved_revisions[-1].stored_record_sha256 == edited.stored_record_sha256
+            and tuple(note.stored_record_sha256 for note in saved_revisions[:len(old_digests)])
+            == old_digests
+        )
     restored = view.note("restore note")
     gone = view.note("gone note")
     checks.update({
         "note title and body edited": edited is not None and edited.body == "edited body"
         and not edited.deleted and view.note("draft title") is None,
+        "original note revisions unchanged after edit and reboot": revisions_unchanged,
         # A restore counts only if Data showed the move to the trash first.
         "restored note kept": restored is not None and not restored.deleted
         and any(note.deleted for note in view.revisions("restore note"))
