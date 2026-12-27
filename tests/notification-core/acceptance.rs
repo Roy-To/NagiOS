@@ -725,10 +725,12 @@ fn home_selects_one_visible_notification_in_the_callers_profile() {
         ),
     );
     let viewer = caller("A");
+    let before = store.load_attempts.get();
     let view = service
         .read_home_notification(&viewer, &locale())
         .unwrap()
         .unwrap();
+    assert_eq!(store.load_attempts.get(), before + 1);
     assert_eq!(view.id, urgent);
     assert!(view.title.starts_with("notify.test.title@ja-JP"));
     assert_eq!(
@@ -755,10 +757,12 @@ fn home_selects_one_visible_notification_in_the_callers_profile() {
         .borrow_mut()
         .denied
         .push(NotificationOperation::List);
+    let before_denied = store.load_attempts.get();
     assert_eq!(
         service.read_home_notification(&viewer, &locale()),
         Err(NotificationError::PermissionDenied)
     );
+    assert_eq!(store.load_attempts.get(), before_denied);
     shared.0.borrow_mut().denied.clear();
     service.dismiss(&viewer, first).unwrap();
     assert_eq!(service.read_home_notification(&viewer, &locale()), Ok(None));

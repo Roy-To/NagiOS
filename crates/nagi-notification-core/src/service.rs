@@ -764,6 +764,22 @@ where
         if query.limit == 0 || query.limit > self.quota.max_query_results {
             return Err(ValidationError::InvalidQueryLimit.into());
         }
+        let (profile, snapshot) = self.load_list_snapshot(caller)?;
+        Ok(self.list_visible(
+            caller,
+            &profile,
+            &snapshot,
+            &query,
+            |service, record, may_view| {
+                service.summary_for(caller, &profile, record, RedactionBoundary::Query, may_view)
+            },
+        ))
+    }
+
+    fn load_list_snapshot(
+        &mut self,
+        caller: &A::Caller,
+    ) -> Result<(A::Profile, NotificationSnapshot<A::Source>), NotificationError> {
         let profile = self.resolve_profile(caller)?;
         let decision = self
             .adapters
@@ -780,6 +796,17 @@ where
             return Err(NotificationError::PermissionDenied);
         }
         let snapshot = self.load_snapshot(&profile)?;
+        Ok((profile, snapshot))
+    }
+
+    fn list_visible<'snapshot, R>(
+        &mut self,
+        caller: &A::Caller,
+        profile: &A::Profile,
+        snapshot: &'snapshot NotificationSnapshot<A::Source>,
+        query: &NotificationQuery<A::Source>,
+        mut project: impl FnMut(&mut Self, &'snapshot NotificationRecord<A::Source>, bool) -> R,
+    ) -> Vec<R> {
         let now = self.clock.now();
         let mut records: Vec<_> = snapshot
             .records()
@@ -821,7 +848,7 @@ where
             }
             let read = self.adapters.authorize(
                 caller,
-                &profile,
+                profile,
                 Some(&record.source),
                 NotificationOperation::Read,
             );
@@ -829,17 +856,11 @@ where
                 denied_reads = denied_reads.saturating_add(1);
                 continue;
             }
-            result.push(self.summary_for(
-                caller,
-                &profile,
-                record,
-                RedactionBoundary::Query,
-                read.may_view_sensitive,
-            ));
+            result.push(project(self, record, read.may_view_sensitive));
         }
         if denied_reads > 0 {
             self.emit(
-                &profile,
+                profile,
                 None,
                 None,
                 NotificationEventCode::CapabilityDenied,
@@ -847,7 +868,7 @@ where
                 denied_reads,
             );
         }
-        Ok(result)
+        result
     }
 
     pub fn mark_read(
@@ -991,26 +1012,27 @@ where
         ))
     }
 
-    /// Select one active notification under the caller's existing List and
-    /// Read decisions. The presentation owner supplies the resolved locale.
+    /// Select one visible notification from one authorized Profile snapshot.
+    /// The presentation owner supplies the resolved locale. The Read decision
+    /// and expiry are checked again before rendering the selected record.
     pub fn read_home_notification(
         &mut self,
         caller: &A::Caller,
         locale: &LocaleContext,
     ) -> Result<Option<NotificationUiView>, NotificationError> {
-        let candidates = self.query(
-            caller,
-            NotificationQuery {
-                limit: 1,
-                ..NotificationQuery::default()
-            },
-        )?;
-        let Some(candidate) = candidates.first() else {
+        let (profile, snapshot) = self.load_list_snapshot(caller)?;
+        let query = NotificationQuery {
+            limit: 1,
+            ..NotificationQuery::default()
+        };
+        let candidates =
+            self.list_visible(caller, &profile, &snapshot, &query, |_, record, _| record);
+        let Some(record) = candidates.into_iter().next() else {
             return Ok(None);
         };
-        match self.ui_view(caller, candidate.id, locale) {
+        match self.project_ui_view(caller, &profile, record, locale) {
             Ok(view) => Ok(Some(view)),
-            Err(NotificationError::NotFound | NotificationError::Expired) => Ok(None),
+            Err(NotificationError::Expired) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1028,15 +1050,26 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
+        self.project_ui_view(caller, &profile, record, locale)
+    }
+
+    fn project_ui_view(
+        &mut self,
+        caller: &A::Caller,
+        profile: &A::Profile,
+        record: &NotificationRecord<A::Source>,
+        locale: &LocaleContext,
+    ) -> Result<NotificationUiView, NotificationError> {
+        let id = record.id;
         let capability = self.adapters.authorize(
             caller,
-            &profile,
+            profile,
             Some(&record.source),
             NotificationOperation::Read,
         );
         if !capability.allowed {
             self.emit(
-                &profile,
+                profile,
                 Some(id),
                 Some(&record.source),
                 NotificationEventCode::CapabilityDenied,
@@ -1054,7 +1087,7 @@ where
         }
         let source_attribution = self.redact_content(
             caller,
-            &profile,
+            profile,
             &record.source,
             RedactionBoundary::Ui,
             &record.source.attribution,
@@ -1062,7 +1095,7 @@ where
         );
         let title = self.redact_content(
             caller,
-            &profile,
+            profile,
             &record.source,
             RedactionBoundary::Ui,
             &record.title,
@@ -1070,7 +1103,7 @@ where
         );
         let body = self.redact_content(
             caller,
-            &profile,
+            profile,
             &record.source,
             RedactionBoundary::Ui,
             &record.body,
@@ -1080,7 +1113,7 @@ where
         for action in &record.actions {
             let action = self.redact_action(
                 caller,
-                &profile,
+                profile,
                 &record.source,
                 RedactionBoundary::Ui,
                 action,
