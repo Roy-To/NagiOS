@@ -1,4 +1,3 @@
-use nagi_files::FilesystemProvider;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -717,4 +716,21 @@ fn host_preview_duplicate_preserves_an_occupied_sibling_and_requires_create() {
     assert_file_bytes(sandbox.path().join(source.as_str()), b"source text");
     assert_file_bytes(sandbox.path().join(occupied.as_str()), b"occupied");
     assert_file_bytes(sandbox.path().join(copy.as_str()), b"source text");
+}
+
+#[test]
+fn host_preview_displays_empty_only_after_a_successful_directory_read() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("available")).unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate",
+        b"cd missing\nup\ncd available\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let (_, after_missing) = stdout.split_once("Home / missing").unwrap();
+    let (failed, after_available) = after_missing.split_once("Home / available").unwrap();
+    assert!(!failed.contains("This folder is empty."), "{failed}");
+    assert!(after_available.contains("This folder is empty."), "{after_available}");
 }
