@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'tools/local-ai-process-fixture/**'
+      - 'tools/local-ai-fd-worker/**'
       - 'crates/nagi-local-ai-channel/**'
       - '.github/workflows/files-llama-process-linux-host.yml'
 
@@ -121,3 +122,36 @@ jobs:
           fi
           run_exact_real_engine_case real_engine_cancels_then_completes_and_exits
           run_exact_real_engine_case real_engine_uses_the_expected_cpu_profile
+      - name: Exercise the worker with separate inherited descriptors
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          target=x86_64-unknown-linux-musl
+          rustup target add "$target"
+          for profile in baseline avx2; do
+            roots=("$RUNNER_TEMP/files-llama-process/$profile"/build.*/cmake)
+            test "${#roots[@]}" -eq 1
+            output="$RUNNER_TEMP/files-fd-worker-$profile"
+            tools/local-ai-fd-worker/build-linux-musl.sh "$(dirname "${roots[0]}")" "$output"
+            binary="$output/nagi-local-ai-fd-worker"
+            program_headers=$(readelf -l "$binary")
+            dynamic_entries=$(readelf -d "$binary")
+            if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then
+              echo "Expected a static worker executable for $profile" >&2
+              exit 1
+            fi
+            sha256sum "$binary"
+            if [[ "$profile" == baseline || "$NAGI_FIXTURE_EXPECTED_CPU_PROFILE" == avx2 ]]; then
+              printf 'Testing inherited descriptors: %s\n' "$profile"
+              python3 -B tools/local-ai-fd-worker/tests/check_inherited_fds.py \
+                "$binary" "$NAGI_FIXTURE_GRANITE"
+            else
+              echo "AVX2 worker built; runner uses the baseline profile"
+            fi
+          done
+          if cmp -s "$RUNNER_TEMP/files-fd-worker-baseline/nagi-local-ai-fd-worker" \
+            "$RUNNER_TEMP/files-fd-worker-avx2/nagi-local-ai-fd-worker"; then
+            echo "The two worker profiles produced identical executables" >&2
+            exit 1
+          fi
