@@ -1,8 +1,8 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cmp::Ordering};
 
 use crate::{
-    CapabilityAuthorizer, EntryKind, FilesError, FilesErrorKind, FilesService, FilesystemProvider,
-    Location, ResourceId,
+    CapabilityAuthorizer, EntryKind, FileEntry, FilesError, FilesErrorKind, FilesService,
+    FilesystemProvider, Location, ResourceId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +38,38 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        self.search_inner(service, start, query, limit, None)
+    }
+
+    /// Uses the owner's streaming list path and returns no partial results if
+    /// the caller's deadline, session, or authorization stops the search.
+    pub(crate) fn search_cancellable<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<SearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        self.search_inner(service, start, query, limit, Some(check_active))
+    }
+
+    fn search_inner<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
+    ) -> Result<Vec<SearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
         let query = normalize_search_text(query);
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
@@ -46,84 +78,113 @@ impl FilesSearchProvider {
         let mut pending = vec![(start.clone(), 0usize)];
         let mut records = Vec::new();
         while let Some((location, depth)) = pending.pop() {
-            let entries = match service.list(&location) {
-                Ok(entries) => entries,
-                Err(error)
-                    if matches!(
-                        error.kind,
-                        FilesErrorKind::PermissionDenied
-                            | FilesErrorKind::PermissionRequired
-                            | FilesErrorKind::CapabilityUnavailable
-                    ) =>
-                {
-                    // Omit inaccessible subtrees completely. Search does not
-                    // reveal that their names or children exist.
-                    continue;
+            if let Some(check) = check_active.as_deref_mut() {
+                check()?;
+            }
+            let mut matches = Vec::new();
+            let parent_count = pending.len();
+            let mut halted = None;
+            let scan = service.visit_search_entries(&location, |entry, metadata| {
+                if let Some(check) = check_active.as_deref_mut() {
+                    if let Err(error) = check() {
+                        halted = Some(error.clone());
+                        return Err(error);
+                    }
                 }
-                Err(error)
-                    if depth > 0
-                        && matches!(
-                            error.kind,
-                            FilesErrorKind::NotFound
-                                | FilesErrorKind::NotDirectory
-                                | FilesErrorKind::SymlinkNotAllowed
-                        ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
+
                 let child = entry.child_location();
-                if (normalize_search_text(entry.name.as_str()).contains(query.as_ref())
-                    || normalize_search_text(child.as_str()).contains(query.as_ref())
-                    || entry
-                        .tags
-                        .iter()
-                        .any(|tag| normalize_search_text(tag).contains(query.as_ref())))
-                    && entry.kind != EntryKind::Symlink
-                {
-                    match service.metadata(&child) {
-                        Ok(authorized_entry) => records.push(SearchRecord {
-                            resource_id: authorized_entry.id,
-                            title: authorized_entry.name.to_string(),
-                            location: child.clone(),
-                            kind: authorized_entry.kind,
-                            size_bytes: authorized_entry.size_bytes,
-                            modified_at: authorized_entry.modified_at,
-                            tags: authorized_entry.tags,
-                        }),
-                        Err(error)
-                            if matches!(
-                                error.kind,
-                                FilesErrorKind::PermissionDenied
-                                    | FilesErrorKind::PermissionRequired
-                                    | FilesErrorKind::CapabilityUnavailable
-                                    | FilesErrorKind::NotFound
-                                    | FilesErrorKind::NotDirectory
-                                    | FilesErrorKind::SymlinkNotAllowed
-                            ) => {}
+                if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
+                    match metadata(&child) {
+                        Ok(authorized_entry)
+                            if authorized_entry.id == entry.id
+                                && authorized_entry.child_location() == child
+                                && authorized_entry.kind != EntryKind::Symlink
+                                && matches_query(&authorized_entry, &child, &query) =>
+                        {
+                            matches.push(SearchRecord {
+                                resource_id: authorized_entry.id,
+                                title: authorized_entry.name.to_string(),
+                                location: child.clone(),
+                                kind: authorized_entry.kind,
+                                size_bytes: authorized_entry.size_bytes,
+                                modified_at: authorized_entry.modified_at,
+                                tags: authorized_entry.tags,
+                            });
+                            if matches.len() > limit.saturating_mul(2) {
+                                retain_highest_ranked(&mut matches, &query, limit);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) if inaccessible(error.kind) || vanished(error.kind) => {}
                         Err(error) => return Err(error),
                     }
                 }
                 if entry.kind == EntryKind::Folder && depth < self.max_depth {
                     pending.push((child, depth + 1));
                 }
+                Ok(())
+            });
+            if let Some(error) = halted {
+                return Err(error);
+            }
+            match scan {
+                Ok(()) => {
+                    records.append(&mut matches);
+                    if records.len() > limit.saturating_mul(2) {
+                        retain_highest_ranked(&mut records, &query, limit);
+                    }
+                }
+                Err(error) if inaccessible(error.kind) || (depth > 0 && vanished(error.kind)) => {
+                    pending.truncate(parent_count);
+                }
+                Err(error) => return Err(error),
             }
         }
-        records.sort_by(|left, right| {
-            let left_exact = normalize_search_text(&left.title) == query;
-            let right_exact = normalize_search_text(&right.title) == query;
-            right_exact
-                .cmp(&left_exact)
-                .then_with(|| {
-                    normalize_search_text(&left.title).cmp(&normalize_search_text(&right.title))
-                })
-                .then_with(|| left.location.cmp(&right.location))
-        });
-        records.truncate(limit);
+        retain_highest_ranked(&mut records, &query, limit);
+        if let Some(check) = check_active {
+            check()?;
+        }
         Ok(records)
     }
+}
+
+fn inaccessible(kind: FilesErrorKind) -> bool {
+    matches!(
+        kind,
+        FilesErrorKind::PermissionDenied
+            | FilesErrorKind::PermissionRequired
+            | FilesErrorKind::CapabilityUnavailable
+    )
+}
+
+fn vanished(kind: FilesErrorKind) -> bool {
+    matches!(
+        kind,
+        FilesErrorKind::NotFound | FilesErrorKind::NotDirectory | FilesErrorKind::SymlinkNotAllowed
+    )
+}
+
+fn retain_highest_ranked(records: &mut Vec<SearchRecord>, query: &str, limit: usize) {
+    records.sort_by(|left, right| compare_rank(left, right, query));
+    records.truncate(limit);
+}
+
+fn compare_rank(left: &SearchRecord, right: &SearchRecord, query: &str) -> Ordering {
+    let left_title = normalize_search_text(&left.title);
+    let right_title = normalize_search_text(&right.title);
+    (right_title == query)
+        .cmp(&(left_title == query))
+        .then_with(|| left_title.cmp(&right_title))
+        .then_with(|| left.location.cmp(&right.location))
+}
+
+fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
+    normalize_search_text(entry.name.as_str()).contains(query)
+        || normalize_search_text(location.as_str()).contains(query)
+        || entry
+            .tags
+            .iter()
+            .any(|tag| normalize_search_text(tag).contains(query))
 }
 
 /// Match the shared Search query canonical form without retaining normalized

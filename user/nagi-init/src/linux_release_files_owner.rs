@@ -9,6 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use libnagi::launch::LaunchRecord;
 use nagi_files::{
     owner_channel::{self as wire, Reply, Request},
     FilesService, OwnerScopedSandboxProvider,
@@ -17,6 +18,7 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
+use crate::supervisor::FILES_SEARCH_GRANTS;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
@@ -27,9 +29,10 @@ pub(super) fn start(
     root: AuthorizedFilesRoot,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    record: LaunchRecord,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        let _ = serve(root, channel, &child, stopped);
+        let _ = serve(root, channel, &child, stopped, &record);
     })
 }
 
@@ -38,6 +41,7 @@ fn serve(
     channel: &UnixStream,
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
+    record: &LaunchRecord,
 ) -> io::Result<()> {
     let session = root.broker_session_guard();
     let mut service = FilesService::new(
@@ -83,9 +87,25 @@ fn serve(
             }
             Ok(())
         };
-        let reply = wire::complete_request(request, check_child, |request| {
-            wire::dispatch_with_check(&mut service, request, &mut check_listing)
+        let reply = wire::complete_request(request, check_child, |request| match request {
+            Request::Search { query } => {
+                let deadline = Instant::now() + TRANSFER_BUDGET;
+                wire::dispatch_search(&mut service, &query, &mut || {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::from(io::ErrorKind::TimedOut));
+                    }
+                    check_listing()?;
+                    crate::supervisor::authorize_launch_and_commit(
+                        record,
+                        FILES_SEARCH_GRANTS,
+                        || Ok::<_, io::Error>(()),
+                    )
+                    .map_err(|_| revoked())
+                })
+            }
+            operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
         })?;
+        let search_results = matches!(&reply, Reply::SearchResults { .. });
         let frame = wire::encode_message(&reply, wire::MAX_REPLY)
             .or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
         let deadline = Instant::now() + TRANSFER_BUDGET;
@@ -99,7 +119,21 @@ fn serve(
                 .as_app_session()
                 .with_live_session_effect(|| {
                     check_child()?;
-                    (&*channel).write(&frame[sent..end])
+                    let write = || (&*channel).write(&frame[sent..end]);
+                    if search_results {
+                        // OwnerWorker sets this socket nonblocking. Linearize
+                        // each chunk with revoke under the existing registry gate.
+                        crate::supervisor::authorize_launch_set_and_commit(
+                            &[(record, FILES_SEARCH_GRANTS)],
+                            write,
+                        )
+                        .map_err(|error| match error {
+                            crate::supervisor::LaunchCommitError::Commit(error) => error,
+                            _ => revoked(),
+                        })
+                    } else {
+                        write()
+                    }
                 })
                 .map_err(|_| revoked())?;
             match written {

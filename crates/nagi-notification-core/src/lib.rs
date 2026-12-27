@@ -12,6 +12,8 @@ mod storage_redaction_tests;
 mod store;
 
 pub use model::*;
-pub use owner_snapshot::OwnerNotificationSnapshot;
+pub use owner_snapshot::{
+    NotificationSnapshotCodec, OwnerNotificationSnapshot, OwnerProfileNotificationStore,
+};
 pub use service::*;
 pub use store::*;
