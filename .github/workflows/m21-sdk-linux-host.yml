@@ -31,7 +31,8 @@ jobs:
         run: |
           project="$(mktemp -d "$RUNNER_TEMP/m21-sdk.XXXXXXXX")"
           cargo init --name hello-nagi-host --edition 2021 --vcs none "$project"
-          cp tests/m21-sdk-host/sample.rs "$project/src/main.rs"
+          cp tests/m21-sdk-host/fixtures/sample.rs "$project/src/main.rs"
+          cp tests/m21-sdk-host/fixtures/intent.rs "$project/src/intent.rs"
           cargo add --offline --manifest-path "$project/Cargo.toml" --path "$GITHUB_WORKSPACE/sdk/rust"
           cargo build --locked --offline --manifest-path "$project/Cargo.toml" --target-dir "$project/target"
           echo "M21_SAMPLE=$project/target/debug/hello-nagi-host" >> "$GITHUB_ENV"
