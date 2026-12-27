@@ -602,6 +602,7 @@ pub enum NotificationReasonCode {
     PolicyUnavailable,
     CapacityExceeded,
     PersistenceUnavailable,
+    PersistenceOutcomeUnknown,
     PersistenceConflict,
     CorruptState,
     UnsupportedSchema,

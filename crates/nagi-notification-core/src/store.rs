@@ -215,6 +215,7 @@ pub enum StoreLoad<S> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PersistenceError {
     Unavailable,
+    OutcomeUnknown,
     Conflict,
     Corrupt,
     QuotaExceeded,
@@ -276,7 +277,8 @@ pub trait NotificationPersistence<P, S> {
     fn load(&mut self, profile: &P) -> Result<StoreLoad<S>, PersistenceError>;
 
     /// Must be atomic: either the full next snapshot is visible or the prior
-    /// generation remains intact.
+    /// generation remains intact. An uncertain write returns `OutcomeUnknown`
+    /// until durability can be established by the storage owner.
     fn commit_atomic(
         &mut self,
         profile: &P,
