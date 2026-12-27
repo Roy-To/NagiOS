@@ -3,10 +3,11 @@
 This isolated worker uses the existing provisional Local AI channel. The
 trusted launcher first verifies the model bytes and image, chooses an engine
 profile, reserves the resources, and passes the same read-only model handle.
-The worker accepts the preopened model as standard input, then receives
-`SOCKET_FD EXPECTED_MODEL_BYTES` as bootstrap arguments. A product launcher
-must allocate descriptors through its process policy. The bootstrap numbers
-here are for an isolated worker run.
+The isolated bootstrap takes `SOCKET_FD MODEL_FD EXPECTED_MODEL_BYTES`. The
+socket and model use distinct inherited descriptors above the standard
+descriptors. The worker leaves standard input, output and error alone.
+The worker does not assign product descriptor numbers. A product launcher
+must allocate the descriptors through its process policy.
 
 The worker uses the pinned llama.cpp `FILE *` loader with mmap, CPU-only
 execution and weight repacking disabled. The C++ bridge owns its temporary
@@ -24,11 +25,18 @@ process authority remain integration inputs.
 
 ## Build
 
-Use `tools/llama/build-linux-musl.sh` to build the pinned baseline or AVX2
-archives in a private output directory. Compile `native/bridge.cpp` with
-the same toolchain, C++17 and the pinned `include` and `ggml/include`
-directories. Archive it as `libnagi_llama_bridge.a` beside `libllama.a`,
-`libggml.a`, `libggml-cpu.a` and `libggml-base.a`. Set
-`NAGI_LOCAL_AI_NATIVE_DIR` to that archive directory for Cargo. The Linux
-static link uses the same musl C++ linker and libc++/libc++abi as the pinned
-native build. Both CPU profiles use the same Rust source and lockfile.
+Build the pinned baseline or AVX2 archives with `tools/llama/build-linux-musl.sh`.
+Pass its generated `build.*` directory and a new output directory to
+`tools/local-ai-fd-worker/build-linux-musl.sh`. The helper reuses those archives
+and the matching Zig toolchain, then builds one static worker executable.
+Use the same command and Rust lockfile for both CPU profiles. Honor the
+launcher’s existing CPU feature checks when choosing which executable to run.
+
+## Verify the inherited descriptors on a host
+
+Run `python3 -B tools/local-ai-fd-worker/tests/check_inherited_fds.py WORKER MODEL`
+with a native worker executable and the pinned local Granite GGUF. The check
+hashes the open model handle, sends that same handle and a separate socket to
+the worker, and puts standard input, output, and error on the null device.
+It checks five invalid bootstrap inputs, one nonempty reply, and child exit.
+Its summary does not include either the prompt or the answer.

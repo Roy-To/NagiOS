@@ -7,7 +7,7 @@ use std::{
     fs::File,
     io::{self, Write},
     net::Shutdown,
-    os::fd::{AsFd, FromRawFd, OwnedFd},
+    os::fd::{FromRawFd, OwnedFd},
     os::unix::net::UnixStream,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -32,36 +32,42 @@ extern "C" {
     fn dup(fd: c_int) -> c_int;
 }
 
-fn set_up() -> io::Result<(File, u64, UnixStream)> {
-    let mut arguments = std::env::args().skip(1);
-    let socket: c_int = arguments
-        .next()
+fn inherited_fd(argument: Option<String>) -> io::Result<c_int> {
+    argument
         .and_then(|value| value.parse().ok())
         .filter(|number| *number >= 3)
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+fn duplicate_inherited(fd: c_int) -> io::Result<OwnedFd> {
+    // dup validates the descriptor and creates a distinct owned handle.
+    let duplicate = unsafe { dup(fd) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
+fn set_up() -> io::Result<(File, u64, UnixStream)> {
+    let mut arguments = std::env::args().skip(1);
+    let socket = inherited_fd(arguments.next())?;
+    let model = inherited_fd(arguments.next())?;
     let expected_size: u64 = arguments
         .next()
         .and_then(|value| value.parse().ok())
         .filter(|size| *size != 0)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    if arguments.next().is_some() {
+    if socket == model || arguments.next().is_some() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
 
-    let model = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let model = File::from(duplicate_inherited(model)?);
     let metadata = model.metadata()?;
     if !metadata.is_file() || metadata.len() != expected_size {
         return Err(io::ErrorKind::InvalidData.into());
     }
 
-    // dup validates the descriptor number and gives this process ownership of
-    // a new descriptor. The trusted launcher supplies a connected Unix socket.
-    let duplicate = unsafe { dup(socket) };
-    if duplicate < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
-    let stream = UnixStream::from(owned);
+    let stream = UnixStream::from(duplicate_inherited(socket)?);
     stream.peer_addr()?;
     Ok((model, expected_size, stream))
 }
