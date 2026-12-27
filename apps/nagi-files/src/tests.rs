@@ -110,6 +110,7 @@ fn memory_service() -> FilesService<InMemoryProvider, CapabilitySet> {
 struct ScopedProbeProvider {
     inner: InMemoryProvider,
     list_error: Option<(Location, FilesErrorKind)>,
+    metadata_error: Option<(Location, FilesErrorKind)>,
     scopes: Arc<AtomicU64>,
     primitive_calls: Arc<AtomicU64>,
 }
@@ -141,6 +142,11 @@ impl FilesystemProvider for ScopedProbeProvider {
 
     fn metadata(&self, location: &Location) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some((path, kind)) = &self.metadata_error {
+            if path == location {
+                return Err(crate::FilesError::new(*kind).at(location.clone()));
+            }
+        }
         self.inner.metadata(location)
     }
 
@@ -233,6 +239,7 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
     let primitive_calls = Arc::new(AtomicU64::new(0));
     let provider = ScopedProbeProvider {
         list_error: None,
+        metadata_error: None,
         inner,
         scopes: Arc::clone(&scopes),
         primitive_calls: Arc::clone(&primitive_calls),
@@ -5488,6 +5495,27 @@ fn search_omits_a_listed_folder_when_the_provider_refuses_to_follow_it() {
 }
 
 #[test]
+fn search_omits_a_candidate_whose_metadata_path_is_no_longer_a_directory() {
+    let mut inner = InMemoryProvider::new();
+    let unavailable = Location::parse("old plan.txt").unwrap();
+    inner.insert_file(&unavailable, b"").unwrap();
+    let unchanged = inner
+        .insert_file(&Location::parse("current plan.txt").unwrap(), b"")
+        .unwrap();
+    let provider = ScopedProbeProvider {
+        inner,
+        metadata_error: Some((unavailable, FilesErrorKind::NotDirectory)),
+        ..ScopedProbeProvider::default()
+    };
+    let mut service = FilesService::new(provider, full_capabilities());
+    let hits = FilesSearchProvider::default()
+        .search(&mut service, &Location::root(), "plan", 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].resource_id, unchanged.id);
+}
+
+#[test]
 fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_readback() {
     struct MoveBeforeFirstRead {
         grants: CapabilitySet,
@@ -5518,6 +5546,7 @@ fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_re
     fs::write(temp.path().join("current plan.txt"), b"stable contents").unwrap();
     let provider = SandboxProvider::new(temp.path()).unwrap();
     let location = Location::parse("plan.txt").unwrap();
+    #[cfg(unix)]
     let moving = provider.metadata(&location).unwrap();
     let stable = provider
         .metadata(&Location::parse("current plan.txt").unwrap())
@@ -5539,6 +5568,7 @@ fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_re
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].resource_id, stable.id);
     let moved = Location::parse("renamed.txt").unwrap();
+    #[cfg(unix)]
     assert_eq!(service.metadata(&moved).unwrap().id, moving.id);
     assert_eq!(service.read_file(&moved).unwrap(), b"moved contents");
 }
