@@ -33,3 +33,12 @@ directories. Archive it as `libnagi_llama_bridge.a` beside `libllama.a`,
 `NAGI_LOCAL_AI_NATIVE_DIR` to that archive directory for Cargo. The Linux
 static link uses the same musl C++ linker and libc++/libc++abi as the pinned
 native build. Both CPU profiles use the same Rust source and lockfile.
+
+## Verify the inherited descriptors on a host
+
+Run `python3 -B tools/local-ai-fd-worker/tests/check_inherited_fds.py WORKER MODEL`
+with a native worker executable and the pinned local Granite GGUF. The check
+hashes the open model handle, sends that same handle and a separate socket to
+the worker, and puts standard input, output, and error on the null device.
+It checks five invalid bootstrap inputs, one nonempty reply, and child exit.
+Its summary does not include either the prompt or the answer.
