@@ -3052,6 +3052,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn opening_a_note_does_not_use_a_revision_from_a_stale_listing() {
+        struct StaleListing {
+            store: InMemoryNoteStore,
+            listed: Vec<crate::NoteSummary>,
+        }
+
+        impl NoteStore for StaleListing {
+            fn list(&self, _: bool) -> Result<Vec<crate::NoteSummary>, StoreError> {
+                Ok(self.listed.clone())
+            }
+
+            fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+                self.store.load(id)
+            }
+
+            fn load_revision(
+                &self,
+                _: ObjectId,
+                _: u64,
+            ) -> Result<Option<NoteDocument>, StoreError> {
+                panic!("opening a selected target must not read historical revisions")
+            }
+
+            fn commit(&self, _: &NoteDocument, _: u64) -> Result<NoteDocument, StoreError> {
+                panic!("opening a selected target must not write")
+            }
+        }
+
+        let store = InMemoryNoteStore::new();
+        let original = NoteDocument::new(ObjectId(1), "Selected", Timestamp(1));
+        let mut saved = store.commit(&original, 0).unwrap();
+        let listed = store.list(false).unwrap();
+        saved.deleted = true;
+        store.commit(&saved, saved.revision).unwrap();
+
+        let result = NotesProductView::opening_note(
+            Locale::EnUs,
+            Arc::new(StaleListing { store, listed }),
+            original.id,
+        );
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
     struct CountingNoteStore {
         inner: InMemoryNoteStore,
         commits: AtomicUsize,
