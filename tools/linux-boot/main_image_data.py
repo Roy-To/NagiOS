@@ -12,6 +12,7 @@ changes, these checks fail loudly instead of passing silently.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import struct
@@ -22,6 +23,21 @@ from pathlib import Path
 from typing import Callable
 
 NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
+PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
+SNAPSHOT_MAGIC = b"NAGSNP01"
+MAX_PROFILE_NOTES_BYTES = 64 * 1024 * 1024
+MAX_NOTE_BYTES = 16 * 1024 * 1024
+MAX_NOTE_REVISIONS = 16_384
+SNAPSHOT_HEADER = struct.Struct("<8sQQ")
+INDEX_RECORD_HEADER = struct.Struct(">QQI")
+NOTES_METADATA_FIELDS = {
+    b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
+    b"updated-at-ms", b"revision", b"workspace-id", b"workspace-ids", b"tags",
+    b"deleted", b"body-byte-length", b"body-sha256", b"document-sha256",
+}
+NOTES_QUOTED_STRING = rb'"(?:[^"\\\x00]|\\["\\nrt])*"'
+NOTES_TAG_LIST = rb"\[(?:" + NOTES_QUOTED_STRING + rb"(?:, " + NOTES_QUOTED_STRING + rb")*)?\]"
+NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-f]{16}"(?:, "[0-9a-f]{16}")*)?\]'
 MAX_CALENDAR_BYTES = 16 * 1024 * 1024
 MAX_CALENDAR_ITEMS = 65_536
 BLOCK_ID = re.compile(r"<!--nagi:block-id=[0-9a-f]+-->\n?")
@@ -241,8 +257,114 @@ class DataView:
         return title in calendar_titles(self.calendar)
 
 
+def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, bytes], bytes]] | None:
+    """Read the length-framed revision history from the profile index."""
+    payload = memoryview(store)
+    if store.startswith(SNAPSHOT_MAGIC):
+        if len(store) < SNAPSHOT_HEADER.size:
+            raise DataError("truncated Notes snapshot envelope")
+        _, revision, length = SNAPSHOT_HEADER.unpack_from(store)
+        payload = payload[SNAPSHOT_HEADER.size:]
+        if revision == 0 or length != len(payload):
+            raise DataError("invalid Notes snapshot envelope")
+        if bytes(payload[:len(PROFILE_NOTES_MAGIC)]) != PROFILE_NOTES_MAGIC:
+            raise DataError("invalid profile Notes index header")
+    elif not store.startswith(PROFILE_NOTES_MAGIC):
+        return None
+    offset = len(PROFILE_NOTES_MAGIC)
+    if len(payload) < offset + 4 or len(payload) > MAX_PROFILE_NOTES_BYTES:
+        raise DataError("invalid profile Notes index size")
+    count = struct.unpack_from(">I", payload, offset)[0]
+    if count > MAX_NOTE_REVISIONS:
+        raise DataError("invalid profile Notes record count")
+    offset += 4
+    history = []
+    previous_id, previous_revision = -1, 0
+    for _ in range(count):
+        if len(payload) - offset < INDEX_RECORD_HEADER.size:
+            raise DataError("truncated profile Notes record")
+        object_id, revision, size = INDEX_RECORD_HEADER.unpack_from(payload, offset)
+        offset += INDEX_RECORD_HEADER.size
+        if object_id < previous_id or revision != (previous_revision + 1 if object_id == previous_id else 1):
+            raise DataError("invalid profile Notes record order")
+        if size > MAX_NOTE_BYTES or size > len(payload) - offset:
+            raise DataError("invalid profile Notes record size")
+        record = bytes(payload[offset:offset + size])
+        offset += size
+        try:
+            record.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise DataError("invalid UTF-8 in profile Notes record") from error
+        header, separator, body = record.partition(b"\n---\n")
+        if not separator or not header.startswith(b"---\n"):
+            raise DataError("invalid profile Notes record header")
+        lines = header.removeprefix(b"---\n").split(b"\n")
+        fields = {}
+        for line in lines:
+            key, colon, value = line.partition(b":")
+            key = key.strip()
+            if not colon or not key or key in fields:
+                raise DataError("invalid or duplicate profile Notes metadata")
+            fields[key] = value.strip()
+        # ProfileNotesIndex only accepts documents that round-trip through its
+        # current writer. The raw legacy index may still hold current v3 records.
+        if fields.get(b"nagi-notes-version") != b"3" or b"\r" in header:
+            raise DataError("unsupported profile Notes record version")
+        if fields.keys() != NOTES_METADATA_FIELDS:
+            raise DataError("missing or unknown profile Notes metadata")
+        timestamps = (fields[b"created-at-ms"], fields[b"updated-at-ms"])
+        if any(not re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})", value)
+               or int(value) >= 1 << 64 for value in timestamps):
+            raise DataError("invalid profile Notes timestamp")
+        if (not re.fullmatch(NOTES_QUOTED_STRING, fields[b"title"])
+                or not re.fullmatch(rb"-|[0-9a-f]{16}", fields[b"workspace-id"])
+                or not re.fullmatch(NOTES_WORKSPACE_LIST, fields[b"workspace-ids"])
+                or not re.fullmatch(NOTES_TAG_LIST, fields[b"tags"])):
+            raise DataError("invalid profile Notes title, workspace, or tags")
+        body_digest = hashlib.sha256(body).hexdigest().encode()
+        metadata = b"\n".join(line for line in lines
+                              if not line.startswith(b"document-sha256:"))
+        document = b"---\n" + metadata + b"\n---\n" + body
+        document_digest = hashlib.sha256(document).hexdigest().encode()
+        if fields.get(b"body-sha256") != body_digest or fields.get(b"document-sha256") != document_digest:
+            raise DataError("invalid profile Notes record digest")
+        expected = (f"{object_id:016x}".encode(), str(revision).encode(), str(len(body)).encode())
+        actual = tuple(fields.get(field) for field in (b"object-id", b"revision", b"body-byte-length"))
+        if actual != expected or b"title" not in fields or fields.get(b"deleted") not in (b"true", b"false"):
+            raise DataError("profile Notes record metadata disagrees with its payload")
+        history.append((object_id, revision, fields, body))
+        previous_id, previous_revision = object_id, revision
+    if offset != len(payload):
+        raise DataError("profile Notes index has trailing bytes")
+    return history
+
+
+def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
+    """Return the newest title and body for each live note."""
+    history = _profile_note_history(store)
+    if history is None:
+        return None
+    latest = {object_id: (fields, body) for object_id, _, fields, body in history}
+    return [(fields[b"title"], body) for fields, body in latest.values()
+            if fields[b"deleted"] == b"false"]
+
+
+def _decode_note_title(title: bytes) -> str:
+    escapes = {b'\\': b'\\', b'"': b'"', b'n': b'\n', b'r': b'\r', b't': b'\t'}
+    return re.sub(rb'\\(["\\nrt])', lambda match: escapes[match[1]], title[1:-1]).decode()
+
+
 def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
     """Every revision record in a Notes object file, oldest first."""
+    history = _profile_note_history(payload)
+    if history is not None:
+        return [(f"{object_id:016x}", Note(
+            title=_decode_note_title(fields[b"title"]),
+            body=BLOCK_ID.sub("", body.decode()).strip("\n"),
+            deleted=fields[b"deleted"] == b"true",
+            revision=revision,
+        )) for object_id, revision, fields, body in history]
+
     records = []
     for match in NOTES_HEADER.finditer(payload):
         fields = dict(line.split(": ", 1) for line in match.group(1).decode().splitlines()

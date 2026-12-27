@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -65,10 +66,10 @@ LOGIN_DENIED = "nagi-init: release Login authentication denied"
 
 
 class Scenario:
-    def __init__(self, bundle: Path, output: Path, locale: str) -> None:
+    def __init__(self, bundle: Path, output: Path, locale: str, *, run: Path | None = None) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
         self.password = flow.Flow(bundle, output, locale).password
-        self.run = output / "run"
+        self.run = output / "run" if run is None else run
         self.data = self.run / "data.raw"
         self.steps: list[dict] = []
         self.evidence: dict[str, bool] = {}  # intermediate steps seen on Data
@@ -184,7 +185,7 @@ def edits(s: Scenario) -> dict[str, bool]:
     guest = s.boot()
     try:
         s.register(guest)
-        s.shot(guest, "unlock", "Unlock after registration")
+        unlock_frame = s.shot(guest, "unlock", "Unlock after registration")
         guest.type("wrong" + s.password[:5])
         guest.keys("ret")
         guest.wait_for(LOGIN_DENIED, 60)
@@ -323,7 +324,8 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.keys("tab", "tab")  # Settings, then Sign out
         guest.pause()
         guest.keys("ret")
-        s.shot(guest, "signed-out", "signed out")
+        frame = s.shot(guest, "signed-out", "screen after sign-out request")
+        checks["signed out before reboot"] = bool(unlock_frame) and frame == unlock_frame
     finally:
         guest.stop()
 
@@ -356,19 +358,21 @@ def edits(s: Scenario) -> dict[str, bool]:
         # A restore counts only if Data showed the move to the trash first.
         "restored note kept": restored is not None and not restored.deleted
         and any(note.deleted for note in view.revisions("restore note"))
-        and s.evidence["note moved to the trash before the restore"],
+        and s.evidence.get("note moved to the trash before the restore") is True,
         "deleted note stays in the trash": gone is not None and gone.deleted,
         "event edited": view.event("Moved event!") and not view.event("first event"),
         "deleted event gone": not view.event("cancel event")
-        and s.evidence["event saved before it was deleted"],
+        and s.evidence.get("event saved before it was deleted") is True,
         "item renamed": "z-renamed" in view.files and "c-rename-me" not in view.files,
         "restored item kept": "a-restore" in view.files
-        and s.evidence["a-restore moved to the trash"],
+        and s.evidence.get("a-restore moved to the trash") is True,
         "deleted item in the trash": "0-trash" not in view.files and len(view.trash) == 1
-        and s.evidence["0-trash created before it was moved to the trash"]
-        and s.evidence["0-trash moved to the trash"],
+        and s.evidence.get("0-trash created before it was moved to the trash") is True
+        and s.evidence.get("0-trash moved to the trash") is True,
     })
     s.info["Files trash entries at the end"] = sorted(view.trash)
+    s.info["e2fsck repairs"] = view.repairs
+    checks["no file system damage after edits"] = not view.repairs
     return checks
 
 
@@ -464,8 +468,17 @@ def power_cut(s: Scenario) -> dict[str, bool]:
             kept is not None and kept.body == "kept body" and not kept.deleted)
         checks[f"earlier event intact {when}"] = data.event("kept event")
         checks[f"earlier item intact {when}"] = "kept-item" in data.files
-    checks["note cut after saving is whole or absent"] = (
-        cut_note is None or (cut_note.body == "cut body" and not cut_note.deleted))
+    checks["Files item on Data after first cut stays saved"] = (
+        not landed or ("cut-item" in view.files and "cut-item" in last.files)
+    )
+    last_cut_note = last.note("cut note")
+    checks["note cut after saving is whole or absent"] = all(
+        note is None or (note.body == "cut body" and not note.deleted)
+        for note in (cut_note, last_cut_note)
+    )
+    checks["note on Data after second cut stays saved"] = (
+        cut_note is None or last_cut_note == cut_note
+    )
     return checks
 
 
@@ -494,7 +507,7 @@ def free_blocks_after_run(image: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="minagi-count-") as scratch:
         copy = Path(scratch) / "data.raw"
         shutil.copyfile(image, copy)
-        subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True)
+        offline_fsck(copy, "during free block measurement")
         return free_blocks(copy)
 
 
@@ -645,8 +658,8 @@ def data_full(s: Scenario) -> dict[str, bool]:
     repaired += full.repairs
     used_up = free_blocks_after_run(s.data)
     s.info["Data free blocks after saving while full"] = used_up
-    s.info["Files items saved while full"] = sorted(name for name in full.files
-                                                    if name.startswith("full-item-"))
+    saved_files = {name for name in full.files if name.startswith("full-item-")}
+    s.info["Files items saved while full"] = sorted(saved_files)
     # The next start is only a test of a full Data if the saves crossed the line.
     checks["the user's saves went below the reserved blocks"] = used_up < reserved
 
@@ -696,8 +709,15 @@ def data_full(s: Scenario) -> dict[str, bool]:
         checks[f"earlier item intact {when}"] = "kept-item" in data.files
     full_note = full.note("full note")
     s.info["note saved with Data almost full"] = full_note is not None
-    checks["note saved with Data full is whole or absent"] = (
-        full_note is None or full_note.body == "written when data was almost full")
+    checks["Files items on Data before freeing space stay saved"] = saved_files <= last.files
+    recovered_note = last.note("full note")
+    checks["note saved with Data full is whole or absent"] = all(
+        note is None or (note.body == "written when data was almost full" and not note.deleted)
+        for note in (full_note, recovered_note)
+    )
+    checks["note on Data before freeing space stays saved"] = (
+        full_note is None or recovered_note == full_note
+    )
     again = last.note("after cleanup")
     checks["saving works again after space is freed"] = (
         again is not None and again.body == "saved again")
@@ -821,6 +841,11 @@ def sends_keep_up(sends: list[tuple[float, float]], text: str, hold_ms: int) -> 
     time inside that call, so the next call must start no earlier than the
     previous call's end plus the time QEMU spends playing that key.
     """
+    if len(sends) != len(text) or any(
+        not (math.isfinite(begin) and math.isfinite(end) and begin <= end)
+        for begin, end in sends
+    ):
+        return False
     return all(begin >= previous_end + qemu_key_ms(char, hold_ms) / 1000
                for (begin, _), (_, previous_end), char in zip(sends[1:], sends, text))
 
@@ -894,7 +919,8 @@ def new_items(view: DataView, before: DataView) -> tuple[list[str], int, set[str
     Notes titled "Earlier NN" are the scenario's own setup and are left out.
     """
     notes = [key for key, note in view.notes.items()
-             if key not in before.notes and not note.title.startswith("Earlier ")]
+             if key not in before.notes and not note.deleted
+             and not note.title.startswith("Earlier ")]
     return notes, view.event_count() - before.event_count(), view.files - before.files
 
 
@@ -970,7 +996,7 @@ def fast_typing(s: Scenario) -> dict[str, bool]:
     checks.update(typed_checks(s, last, first, fast, quick))
     checks["earlier notes kept"] = all(
         (note := last.note(f"Earlier {number:02d}")) is not None
-        and note.body == f"body {number}" for number in range(11))
+        and note.body == f"body {number}" and not note.deleted for number in range(11))
     steady_notes, _, steady_names = new_items(first, empty)
     checks[f"text typed at {slow} still there"] = (
         len(steady_notes) == 1 and last.notes.get(steady_notes[0]) == first.notes[steady_notes[0]]
@@ -1006,8 +1032,10 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
 
 
 def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_source: str) -> dict:
-    s = Scenario(bundle, output, locale)
-    s.run.mkdir(mode=0o700, parents=True)
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The workflow uploads the whole output directory, even when cleanup fails.
+    private_run = Path(tempfile.mkdtemp(prefix="minagi-scenario-", dir=output.resolve().parent))
+    s = Scenario(bundle, output, locale, run=private_run)
     result: dict = {"scope": "development_guest", "scenario": name,
                     "locale": locale, "steps": s.steps,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
@@ -1030,10 +1058,25 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
         # Kept on failure too, to show how far the run got on Data.
         result["seen on Data during the run"] = s.evidence
         result["recorded"] = s.info
+        cleanup_failures = []
         for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
-            (s.run / leftover).unlink(missing_ok=True)
+            try:
+                (s.run / leftover).unlink(missing_ok=True)
+            except OSError:
+                cleanup_failures.append(f"remove {leftover}")
         for log in s.run.glob("serial-boot*.log"):
-            shutil.move(log, output / log.name)
+            try:
+                shutil.move(log, output / log.name)
+            except OSError:
+                cleanup_failures.append(f"archive {log.name}")
+        try:
+            s.run.rmdir()
+        except OSError:
+            cleanup_failures.append("remove private work directory")
+        if cleanup_failures:
+            result["passed"] = False
+            result["cleanup failures"] = cleanup_failures
+            result.setdefault("error", "could not finalize scenario artifacts")
         leaked = scrub_secret(output, s.password)
         if leaked:
             result["passed"] = False
@@ -1067,7 +1110,16 @@ def exit_code(name: str, result: dict) -> int:
     Prints a GitHub Actions warning for a known failure, and a notice when a
     known failure no longer fails.
     """
-    if result["passed"] is True:
+    passed = result.get("passed")
+    if type(passed) is not bool or result.get("error") or result.get("cleanup failures"):
+        return 1
+    checks = result.get("checks")
+    if (not isinstance(checks, dict) or not checks
+            or any(type(observed) is not bool for observed in checks.values())):
+        return 1
+    if passed:
+        if not all(checks.values()):
+            return 1
         if name in INTERMITTENT:
             issue = KNOWN_FAILURES[name][0]
             print(f"::notice::{name} ({result['locale']}) kept every key this run; "
@@ -1077,11 +1129,8 @@ def exit_code(name: str, result: dict) -> int:
             print(f"::notice::{name} passed; the failure from {issue} no longer shows")
         return 0
     issue, known = KNOWN_FAILURES.get(name, ("", set()))
-    checks = result.get("checks") or {}
-    if any(type(observed) is not bool for observed in checks.values()):
-        return 1
     failed = {check for check, ok in checks.items() if not ok}
-    if failed and failed <= known and not result.get("error"):
+    if failed and failed <= known:
         print(f"::warning::{name} ({result['locale']}) fails as known in {issue}: "
               + ", ".join(sorted(failed)))
         return 0
