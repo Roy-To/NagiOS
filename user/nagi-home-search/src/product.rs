@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,8 +44,8 @@ const MAX_QUERY_BYTES: usize = 256;
 /// Inputs that wait for the loop. When it is full the stream holds back the
 /// next ones, so none is dropped.
 const INPUT_QUEUE_CAPACITY: usize = 32;
-/// The most waiting inputs, presses and releases, taken into one frame.
-const MAX_WAITING_INPUTS_PER_FRAME: usize = 64;
+/// The most waiting inputs, presses and releases, retained before or taken into one frame.
+const MAX_TEXT_INPUTS_PER_FRAME: usize = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionEnd {
@@ -193,13 +194,20 @@ fn run_surface_with(
     let (mut client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
     client.negotiate_launched_pointer_wheel()?;
     let (mut frames, mut input, cancel) = client.into_split()?;
+    // Desktop filters input until it displays the first frame. Home also
+    // discards non-close input while it is still preparing that frame.
+    let first_frame_started = Arc::new(AtomicBool::new(false));
+    let reader_first_frame_started = Arc::clone(&first_frame_started);
     let reader = std::thread::Builder::new()
         .name("nagi-home-input".to_owned())
         .spawn(move || loop {
             let message = input.receive_input_event();
             let last = !matches!(message, Ok(Some(_)));
-            if sender.send(Incoming::Input(message)).is_err() || last {
-                return;
+            let before_first_frame = !reader_first_frame_started.load(Ordering::Acquire);
+            if let Some(incoming) = Incoming::from_surface(message, before_first_frame) {
+                if sender.send(incoming).is_err() || last {
+                    return;
+                }
             }
         })
         .map_err(SurfaceClientError::StreamClone)?;
@@ -211,9 +219,11 @@ fn run_surface_with(
         held: VecDeque::new(),
     };
     let end = drive(&mut session, &mut inbox, |image| {
-        frames
-            .present_frame(image.width, image.height, &image.rgba8)
-            .map(drop)
+        // Desktop may display the frame and send a key before the write
+        // returns here. Open the reader before making the frame visible.
+        first_frame_started.store(true, Ordering::Release);
+        frames.present_frame(image.width, image.height, &image.rgba8)?;
+        Ok(())
     });
     // Both threads may wait for room in the queue or for their stream.
     drop(inbox);
@@ -234,6 +244,15 @@ type Received = Result<Option<SurfaceInputEvent>, SurfaceClientError>;
 enum Incoming {
     Input(Received),
     Owner(Answer),
+}
+
+impl Incoming {
+    fn from_surface(received: Received, before_first_frame: bool) -> Option<Self> {
+        match received {
+            Ok(Some(event)) if before_first_frame && !Keys::closes(&event) => None,
+            other => Some(Self::Input(other)),
+        }
+    }
 }
 
 /// Everything that arrived, in order.
@@ -268,14 +287,7 @@ fn drive(
         if let Some(image) = session.settle() {
             present(&image)?;
         }
-        // Keys act on what the user sees, so they wait for the first picture.
-        // The limit on the first list bounds how many can gather.
-        let message = if session.drawn {
-            inbox.next()
-        } else {
-            inbox.wait()
-        };
-        let mut event = match message {
+        let mut event = match inbox.next() {
             Incoming::Owner(answer) => match session.receive_answer(answer) {
                 Some(end) => return Ok(end),
                 None => continue,
@@ -285,13 +297,10 @@ fn drive(
                 None => return Ok(SessionEnd::SurfaceClosed),
             },
         };
+        // Before the first picture, only an explicit close can take effect.
         if !session.drawn {
             if Keys::closes(&event) {
                 return Ok(SessionEnd::Closed);
-            }
-            // Pointer coordinates cannot refer to a Home row before it is drawn.
-            if matches!(event.kind, SurfaceInputKind::Key { .. }) {
-                inbox.held.push_back(Incoming::Input(Ok(Some(event))));
             }
             continue;
         }
@@ -302,7 +311,7 @@ fn drive(
             if let Some(end) = session.apply(event) {
                 return Ok(end);
             }
-            if !only_text || taken == MAX_WAITING_INPUTS_PER_FRAME {
+            if !only_text || taken == MAX_TEXT_INPUTS_PER_FRAME {
                 break;
             }
             match inbox.try_next() {
@@ -824,6 +833,139 @@ mod tests {
             session.search.unwrap().selected_result().unwrap().result_id,
             last_id
         );
+    }
+
+    #[test]
+    fn keys_waiting_for_the_first_picture_are_discarded_except_escape() {
+        let (home, pid_one) = UnixStream::pair().unwrap();
+        let last_held_sequence = MAX_TEXT_INPUTS_PER_FRAME as u64 + 3;
+        let (sender, received) = mpsc::sync_channel(MAX_TEXT_INPUTS_PER_FRAME + 5);
+        let owner = OwnerLink::start(home, Instant::now(), sender.clone()).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut inbox = Inbox {
+            received,
+            held: VecDeque::new(),
+        };
+        let send_key = |sequence, code, pressed| {
+            sender
+                .send(Incoming::Input(Ok(Some(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence,
+                    kind: SurfaceInputKind::Key { code, pressed },
+                }))))
+                .unwrap()
+        };
+        for sequence in 1..=last_held_sequence {
+            match sequence {
+                1 => send_key(sequence, 42, true),
+                5 => send_key(sequence, 42, false),
+                _ => send_key(sequence, 30, true),
+            }
+        }
+        send_key(last_held_sequence + 1, 1, true);
+        assert_eq!(
+            drive(&mut session, &mut inbox, |_| panic!("no first frame")).unwrap(),
+            SessionEnd::Closed
+        );
+
+        drop(pid_one);
+        assert!(!session.owner.take().unwrap().finish());
+        assert!(inbox.held.is_empty());
+        let event = SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence: last_held_sequence + 2,
+            kind: SurfaceInputKind::Key {
+                code: 30,
+                pressed: true,
+            },
+        };
+        assert_eq!(session.keys.press(&event), Some(Press::Text('a')));
+    }
+
+    #[test]
+    fn keys_received_before_the_first_picture_cannot_select_or_open_an_app() {
+        use nagi_home_owner_channel::HomeResult;
+
+        for fresh_enter in [false, true] {
+            let (home, pid_one) = UnixStream::pair().unwrap();
+            let (sender, received) = mpsc::sync_channel(MAX_TEXT_INPUTS_PER_FRAME + 5);
+            let owner = OwnerLink::start(home, Instant::now(), sender.clone()).unwrap();
+            let mut session = Session::new(
+                (640, 480),
+                Locale::EnUs,
+                owner.registry(),
+                Some(owner),
+                CapabilityContext::default(),
+            );
+            let mut inbox = Inbox {
+                received,
+                held: VecDeque::new(),
+            };
+            let send_key = |sequence, code, pressed, before_first_frame| {
+                let event = SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence,
+                    kind: SurfaceInputKind::Key { code, pressed },
+                };
+                if let Some(incoming) = Incoming::from_surface(Ok(Some(event)), before_first_frame)
+                {
+                    sender.send(incoming).unwrap();
+                }
+            };
+            send_key(1, 107, true, true); // End would select the last app.
+            send_key(2, 28, true, true);
+            sender
+                .send(Incoming::Owner(Ok(HomeResult::Apps {
+                    apps: vec![
+                        OwnerApp {
+                            id: "org.nagi.files".to_owned(),
+                            name: "Files".to_owned(),
+                        },
+                        OwnerApp {
+                            id: "org.nagi.notes".to_owned(),
+                            name: "Notes".to_owned(),
+                        },
+                    ],
+                })))
+                .unwrap();
+
+            send_key(3, 96, true, true); // Received after the list but before presentation.
+            let mut first_picture = true;
+            let end = drive(&mut session, &mut inbox, |_| {
+                if first_picture {
+                    first_picture = false;
+                    if fresh_enter {
+                        send_key(4, 108, true, false);
+                        send_key(5, 96, true, false);
+                    }
+                    send_key(6, 1, true, false);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(end, SessionEnd::Closed);
+            assert_eq!(session.home.frame().rows.len(), 2);
+
+            drop(inbox);
+            drop(pid_one);
+            assert_eq!(
+                session.owner.take().unwrap().finish(),
+                fresh_enter,
+                "only a fresh Enter after the first frame may request a launch"
+            );
+        }
     }
 
     #[test]

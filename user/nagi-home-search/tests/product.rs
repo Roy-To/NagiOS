@@ -867,17 +867,21 @@ fn a_list_that_never_comes_leaves_time_for_the_first_picture() {
 }
 
 #[test]
-fn keys_pressed_before_the_first_picture_act_on_it() {
+fn keys_pressed_before_the_first_picture_do_not_select_or_launch() {
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
     let mut desktop = start_owner(home_owner);
-    desktop.send(DOWN, true);
+    desktop.send(107, true); // End would select Notes.
     desktop.send(ENTER, true);
     let mut end = OwnerEnd::new();
     assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
-    let apps = vec![owner_app("org.nagi.files", "Files")];
+    let apps = vec![
+        owner_app("org.nagi.files", "Files"),
+        owner_app("org.nagi.notes", "Notes"),
+    ];
     end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
     desktop.frame();
-    desktop.frame();
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
     let id = "org.nagi.files".to_owned();
     assert_eq!(
         end.receive(&mut pid_one).unwrap(),
@@ -1167,11 +1171,12 @@ fn picture_after_typing(shift: bool) -> Vec<u8> {
     desktop.press(DOWN)
 }
 
-/// The Desktop queues keys while Home draws. All of them count, in order.
+/// Input queued after the first picture still applies in order.
 #[test]
-fn keys_that_waited_for_a_frame_are_all_applied_in_order() {
+fn keys_that_waited_for_a_later_frame_are_all_applied_in_order() {
     let mut desktop = Desktop::start((640, 480), Locale::EnUs, apps());
-    // Frames are read later, so sending never waits for one.
+    desktop.frame();
+    // Later frames are read after sending the whole batch.
     desktop.send(TAB, true);
     desktop.send(LEFT_SHIFT, true);
     desktop.send(NOTES[0], true);
@@ -1195,9 +1200,8 @@ fn keys_that_waited_for_a_frame_are_all_applied_in_order() {
     let end = app.recv_timeout(TIMEOUT).unwrap().unwrap();
     assert_eq!(end, launch("org.nagi.notes"));
     let pictures = reader.join().unwrap();
-    // One picture each for Home, Search and the chosen row, and at least one
-    // for the text.
-    assert!(pictures.len() >= 4);
+    // Search, the chosen row, and at least one picture for the text.
+    assert!(pictures.len() >= 3);
     let typed_slowly = picture_after_typing(true);
     assert!(pictures.last() == Some(&typed_slowly));
     assert!(typed_slowly != picture_after_typing(false));
