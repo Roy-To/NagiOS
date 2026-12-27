@@ -668,6 +668,17 @@
     else renderHome(questionDraft);
   }
 
+  async function loadInitialHome() {
+    try {
+      if (!await loadHome()) return;
+      applyStaticLocalization();
+      render();
+    } catch {
+      app.replaceChildren(emptyState(catalog("home.load_error"), catalog("home.load_error_help")));
+      banner.textContent = catalog("home.local_preview_only");
+    }
+  }
+
   async function refreshLocale() {
     try {
       if (!await loadHome(localeSelect.value)) return;
@@ -679,6 +690,8 @@
     } catch {
       localeSelect.value = state.locale;
       notify(catalog("ui.language_load_error"));
+      // A failed language request can supersede the initial Home load.
+      if (!state.home) await loadInitialHome();
     }
   }
 
@@ -708,14 +721,5 @@
     if (event.key === "Escape" && dialog.open) closeDialog();
   });
 
-  loadHome()
-    .then((loaded) => {
-      if (!loaded) return;
-      applyStaticLocalization();
-      render();
-    })
-    .catch(() => {
-      app.replaceChildren(emptyState(catalog("home.load_error"), catalog("home.load_error_help")));
-      banner.textContent = catalog("home.local_preview_only");
-    });
+  loadInitialHome();
 })();
