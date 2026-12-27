@@ -42,7 +42,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
             real_unlink = Path.unlink
 
             def unlink(path, *args, **kwargs):
-                if path == output / "run/pending.png":
+                if path.name == "pending.png":
                     raise PermissionError("scratch image could not be removed")
                 return real_unlink(path, *args, **kwargs)
 
@@ -54,6 +54,43 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertEqual(result["error"], "readback did not finish")
             self.assertEqual(result["cleanup failures"], ["remove pending.png"])
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_data_cleanup_failure_keeps_private_disk_outside_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            real_unlink, real_read = Path.unlink, Path.read_bytes
+            private_disks = []
+
+            def observed(scenario):
+                private_disks.append(scenario.data)
+                (output / "screen.png").write_bytes(scenario.password.encode())
+                return {"saved": True}
+
+            def unlink(path, *args, **kwargs):
+                if path in private_disks:
+                    raise PermissionError("scratch disk could not be removed")
+                return real_unlink(path, *args, **kwargs)
+
+            def read(path):
+                if path in private_disks:
+                    self.fail("evidence scan read the private disk")
+                return real_read(path)
+
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(Path, "unlink", unlink),
+                  patch.object(Path, "read_bytes", read)):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+            self.assertFalse(private_disks[0].is_relative_to(output))
+            private_disks[0].unlink()
+            private_disks[0].parent.rmdir()
+            self.assertFalse((output / "screen.png").exists())
+            self.assertIs(result["passed"], False)
+            self.assertIn("remove data.raw", result["cleanup failures"])
+            self.assertEqual(scenarios.exit_code("fixture", result), 1)
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
     def test_serial_move_failure_marks_receipt_failed_and_preserves_serial(self):
@@ -72,8 +109,13 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
             self.assertIs(result["passed"], False)
             self.assertEqual(result["checks"], {"saved": True})
-            self.assertEqual(result["cleanup failures"], ["archive serial-boot1.log"])
-            self.assertEqual((output / "run/serial-boot1.log").read_text(), "fixture serial")
+            self.assertEqual(result["cleanup failures"], [
+                "archive serial-boot1.log", "remove private work directory",
+            ])
+            private_logs = list(root.glob("minagi-scenario-*/serial-boot1.log"))
+            self.assertEqual(len(private_logs), 1)
+            self.assertEqual(private_logs[0].read_text(), "fixture serial")
+            self.assertFalse((output / "serial-boot1.log").exists())
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
     def test_empty_or_non_boolean_observations_never_pass(self):

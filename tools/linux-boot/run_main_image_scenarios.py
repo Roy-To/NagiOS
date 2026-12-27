@@ -66,10 +66,10 @@ LOGIN_DENIED = "nagi-init: release Login authentication denied"
 
 
 class Scenario:
-    def __init__(self, bundle: Path, output: Path, locale: str) -> None:
+    def __init__(self, bundle: Path, output: Path, locale: str, *, run: Path | None = None) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
         self.password = flow.Flow(bundle, output, locale).password
-        self.run = output / "run"
+        self.run = output / "run" if run is None else run
         self.data = self.run / "data.raw"
         self.steps: list[dict] = []
         self.evidence: dict[str, bool] = {}  # intermediate steps seen on Data
@@ -1032,8 +1032,10 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
 
 
 def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_source: str) -> dict:
-    s = Scenario(bundle, output, locale)
-    s.run.mkdir(mode=0o700, parents=True)
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The workflow uploads the whole output directory, even when cleanup fails.
+    private_run = Path(tempfile.mkdtemp(prefix="minagi-scenario-", dir=output.resolve().parent))
+    s = Scenario(bundle, output, locale, run=private_run)
     result: dict = {"scope": "development_guest", "scenario": name,
                     "locale": locale, "steps": s.steps,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
@@ -1067,6 +1069,10 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
                 shutil.move(log, output / log.name)
             except OSError:
                 cleanup_failures.append(f"archive {log.name}")
+        try:
+            s.run.rmdir()
+        except OSError:
+            cleanup_failures.append("remove private work directory")
         if cleanup_failures:
             result["passed"] = False
             result["cleanup failures"] = cleanup_failures
