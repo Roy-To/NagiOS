@@ -11,6 +11,10 @@ on:
         description: Include Home and check keyboard and pointer input
         default: false
         type: boolean
+      package_inventory:
+        description: Read back the fixed built-in package store after both boots
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -30,6 +34,7 @@ jobs:
     env:
       CANDIDATE: ${{ inputs.candidate }}
       FIVE_APP_INPUT: ${{ inputs.five_app_input }}
+      PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -90,6 +95,11 @@ jobs:
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
           python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
+          if [[ "$PACKAGE_INVENTORY" == true ]]; then
+            cargo +nightly-2025-08-01 build --locked \
+              --manifest-path "$RUNNER_TEMP/candidate/user/nagi-init-package-provider/Cargo.toml" \
+              --example installed_package_receipt --target-dir "$RUNNER_TEMP/inventory-tool"
+          fi
       - name: Run the English development guest flow
         id: en
         run: |
@@ -97,6 +107,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/flows"
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--both-inputs --include-home); fi
+          if [[ "$PACKAGE_INVENTORY" == true ]]; then
+            args+=(--package-inventory "$RUNNER_TEMP/work/test-public.raw"
+              "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
+          fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
@@ -107,6 +121,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/flows"
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--both-inputs --include-home); fi
+          if [[ "$PACKAGE_INVENTORY" == true ]]; then
+            args+=(--package-inventory "$RUNNER_TEMP/work/test-public.raw"
+              "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
+          fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Record the completed outcome
@@ -120,6 +138,7 @@ jobs:
           fi
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
+          if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

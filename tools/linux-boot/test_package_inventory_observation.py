@@ -1,3 +1,4 @@
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import shutil
@@ -8,7 +9,9 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from package_inventory_observation import BASE_APPS, package_receipt, read_installed_inventory
+from package_inventory_observation import (
+    BASE_APPS, package_receipt, read_installed_inventory, require_inventory_readback,
+)
 
 
 def receipt(identifier, package, key_digest):
@@ -114,3 +117,15 @@ class PackageInventoryObservationTests(unittest.TestCase):
 
             self.assertEqual(set(entries), {f"org.nagi.{app}" for app in packages})
             self.assertEqual(hashlib.sha256(data.read_bytes()).digest(), before)
+
+    def test_same_data_reboot_requires_the_full_unchanged_inventory(self):
+        entry = {"version": "0.1.0", "generation": 2,
+                 "signed_package_sha256": "a" * 64, "executable_sha256": "b" * 64}
+        initial = {f"org.nagi.{app}": dict(entry) for app in BASE_APPS}
+        result = {"initial_boot": initial, "same_data_reboot": deepcopy(initial)}
+        require_inventory_readback(result, include_home=False)
+        with self.assertRaisesRegex(ValueError, "both boots"):
+            require_inventory_readback({"initial_boot": initial}, include_home=False)
+        result["same_data_reboot"]["org.nagi.notes"]["generation"] += 1
+        with self.assertRaisesRegex(ValueError, "changed after"):
+            require_inventory_readback(result, include_home=False)

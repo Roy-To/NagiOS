@@ -40,6 +40,35 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(result["release_accepted"])
 
+    def test_opted_in_inventory_rejects_missing_reboot_evidence(self):
+        from copy import deepcopy
+        from main_image_evidence import BUNDLE_FILES
+        from package_inventory_observation import BASE_APPS
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, **pins}
+            begin(path, source, "2" * 40, 111, 1)
+            entry = {"version": "0.1.0", "generation": 1,
+                     "signed_package_sha256": "a" * 64, "executable_sha256": "b" * 64}
+            inventory = {f"org.nagi.{app}": dict(entry) for app in BASE_APPS}
+            flows = {
+                locale: {"source": source, "artifacts": pins, "locale": locale,
+                         "scope": "development_guest", "passed": True,
+                         "criteria": dict.fromkeys(REQUIRED_CRITERIA, True),
+                         "package_inventory": {"initial_boot": deepcopy(inventory),
+                                               "same_data_reboot": deepcopy(inventory)}}
+                for locale in ("en", "ja")
+            }
+            missing = deepcopy(flows)
+            del missing["ja"]["package_inventory"]["same_data_reboot"]
+            with self.assertRaisesRegex(ValueError, "both boots"):
+                complete(path, 111, 1, "success", build, missing, pins, package_inventory=True)
+            result = complete(path, 111, 1, "success", build, flows, pins, package_inventory=True)
+            self.assertEqual(result["package_inventory"]["ja"]["same_data_reboot"], inventory)
+            self.assertFalse(result["release_accepted"])
+
     def test_incomplete_or_other_attempt_does_not_finish(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

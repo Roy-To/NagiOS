@@ -30,6 +30,7 @@ from main_image_evidence import (
     require_guest_check,
 )
 from main_image_data import DataError, read_data
+from package_inventory_observation import BOOT_PHASES, read_installed_inventory, require_inventory_readback
 from run_qemu_child import qmp_command
 from task24_rfb_automatic import l9_surface_pixels
 
@@ -322,9 +323,11 @@ def scrub_secret(directory: Path, secret: str) -> list[str]:
 class Flow:
     def __init__(self, bundle: Path, output: Path, locale: str, *,
                  pointer_launch: bool = False, include_home: bool = False,
-                 source: str | None = None) -> None:
+                 source: str | None = None,
+                 inventory_inputs: tuple[Path, Path] | None = None) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
         self.source = source
+        self.inventory_inputs = inventory_inputs
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
@@ -593,6 +596,7 @@ class Flow:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
+            inventory = {}
             for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
                 guest = Guest(self.bundle, run, boot)
                 try:
@@ -605,6 +609,15 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+                    if self.inventory_inputs is not None:
+                        public_key, tool = self.inventory_inputs
+                        inventory[BOOT_PHASES[boot - 1]] = read_installed_inventory(
+                            data, self.bundle / "system.raw", public_key, tool,
+                            include_home=self.include_home,
+                        )
+            if self.inventory_inputs is not None:
+                require_inventory_readback(inventory, include_home=self.include_home)
+                result["package_inventory"] = inventory
             if self.include_home:
                 result["home_search_observed"] = self.home_search_observed
                 result["home_close_input"] = self.home_close_input
@@ -641,17 +654,19 @@ class Flow:
 
 
 def run_both_inputs(bundle: Path, output: Path, locale: str, *,
-                    include_home: bool = False, source: str | None = None) -> dict:
+                    include_home: bool = False, source: str | None = None,
+                    inventory_inputs: tuple[Path, Path] | None = None) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     identity = {}
     criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
     home_close_inputs = {}
+    inventories = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
         observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
-                        include_home=include_home, source=source).run()
+                        include_home=include_home, source=source, inventory_inputs=inventory_inputs).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -671,6 +686,10 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     require_app_input_steps(app, route, steps)
                     criteria[app][route] = steps
                 home_close_inputs[route] = observed["home_close_input"]
+            if inventory_inputs is not None:
+                inventory = observed.get("package_inventory")
+                require_inventory_readback(inventory, include_home=include_home)
+                inventories[route] = inventory
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -684,6 +703,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
         "home_included": include_home,
         "note": "Development input check. Home exits with Escape in both routes when included.",
     }
+    if inventory_inputs is not None and paired["passed"]:
+        paired["package_inventory"] = inventories
     if include_home:
         paired["criteria"] = criteria
         paired["home_close_inputs"] = home_close_inputs
@@ -704,16 +725,21 @@ def main() -> None:
                             help="run keyboard and pointer flows on separate copies of Data")
     parser.add_argument("--include-home", action="store_true",
                         help="require the Home package and exercise Home and Search")
+    parser.add_argument("--package-inventory", nargs=2, type=Path,
+                        metavar=("PUBLIC_KEY", "RECEIPT_TOOL"),
+                        help="verify the fixed built-in store after both guest boots")
     args = parser.parse_args()
+    inventory_inputs = tuple(path.resolve() for path in args.package_inventory) if args.package_inventory else None
     args.output.mkdir(mode=0o700)
     bundle, output = args.bundle.resolve(), args.output.resolve()
     if args.both_inputs:
         result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home,
-                                 source=args.source)
+                                 source=args.source, inventory_inputs=inventory_inputs)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
         result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
-                      include_home=args.include_home, source=args.source).run()
+                      include_home=args.include_home, source=args.source,
+                      inventory_inputs=inventory_inputs).run()
         print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
