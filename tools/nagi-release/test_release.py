@@ -49,7 +49,12 @@ class ReleaseToolTests(unittest.TestCase):
             image.write_bytes(b"synthetic image fixture only")
             upstream = root / "third_party/example/LICENSE"
             upstream.parent.mkdir(parents=True)
-            upstream.write_bytes(b"Synthetic upstream license fixture\n")
+            upstream_content = b"Synthetic upstream license fixture\n"
+            upstream.write_bytes(upstream_content)
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            subprocess.run(
+                ["git", "add", "--", "third_party/example/LICENSE"], cwd=root, check=True
+            )
             revision = "a" * 40
             metadata = {
                 "nagi_version": "test",
@@ -66,9 +71,6 @@ class ReleaseToolTests(unittest.TestCase):
             # Only build/tool provenance is mocked; copying and both indexes and
             # the complete bundle verifier exercise their production paths.
             with (
-                patch.object(release, "tracked_license_inputs", return_value=[
-                    (upstream, "licenses/source-tree/third_party/example/LICENSE"),
-                ]),
                 patch.object(release, "git_source_revision", return_value=revision),
                 patch.object(release, "repository_metadata", return_value=metadata),
                 patch.object(release, "validate_qcow2"),
@@ -84,6 +86,16 @@ class ReleaseToolTests(unittest.TestCase):
             records = {record["path"]: record for record in manifest["artifacts"]}
             sums = (bundle / release.SUMS_NAME).read_text(encoding="ascii")
             self.assertEqual(manifest["m30_acceptance"], "NOT_EVALUATED")
+            package_path = "licenses/source-tree/third_party/example/LICENSE"
+            build_manifest = json.loads((bundle / release.BUILD_MANIFEST_NAME).read_bytes())
+            license_digest = hashlib.sha256(upstream_content).hexdigest()
+            self.assertEqual(build_manifest["tracked_license_texts"], [{
+                "source_path": "third_party/example/LICENSE",
+                "package_path": package_path,
+                "sha256": license_digest,
+            }])
+            self.assertEqual((bundle / package_path).read_bytes(), upstream_content)
+            self.assertIn(f"{license_digest}  {package_path}\n", sums)
             for name, content in documents.items():
                 with self.subTest(name=name):
                     packaged = bundle / name
@@ -109,6 +121,7 @@ class ReleaseToolTests(unittest.TestCase):
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
             tracked_paths = (
                 "third_party/zeta/NOTICE.md",
+                "third_party/zeta/LICENSE-MIT",
                 "third_party/alpha/LICENSE-MIT",
                 "third_party/alpha/COPYING",
                 "third_party/alpha/README.md",
@@ -119,6 +132,9 @@ class ReleaseToolTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture text\n", encoding="utf-8")
             subprocess.run(["git", "add", "--all"], cwd=root, check=True)
+            (root / "third_party/zeta/COPYING").write_text(
+                "untracked local input\n", encoding="utf-8"
+            )
 
             inputs = release.tracked_license_inputs(root)
 
@@ -135,6 +151,10 @@ class ReleaseToolTests(unittest.TestCase):
                     (
                         "third_party/alpha/LICENSE-MIT",
                         "licenses/source-tree/third_party/alpha/LICENSE-MIT",
+                    ),
+                    (
+                        "third_party/zeta/LICENSE-MIT",
+                        "licenses/source-tree/third_party/zeta/LICENSE-MIT",
                     ),
                     (
                         "third_party/zeta/NOTICE.md",
@@ -165,6 +185,39 @@ class ReleaseToolTests(unittest.TestCase):
             license_file.write_bytes(b"tampered license fixture\n")
             with self.assertRaisesRegex(release.ReleaseError, "SHA-256 mismatch"):
                 release.verify_tracked_license_inventory(directory, build_manifest)
+
+    def test_tracked_license_inventory_requires_the_exact_source_tree_file_set(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            source = "third_party/example/NOTICE"
+            relative = release.TRACKED_LICENSE_ROOT / source
+            packaged = bundle / relative
+            packaged.parent.mkdir(parents=True)
+            original = b"synthetic notice fixture\n"
+            packaged.write_bytes(original)
+            manifest = {
+                "tracked_license_texts": [
+                    {
+                        "source_path": source,
+                        "package_path": relative.as_posix(),
+                        "sha256": hashlib.sha256(original).hexdigest(),
+                    }
+                ]
+            }
+            release.verify_tracked_license_inventory(bundle, manifest)
+
+            extra = packaged.with_name("LICENSE")
+            extra.write_bytes(b"not in the inventory\n")
+            with self.assertRaisesRegex(release.ReleaseError, "file set mismatch"):
+                release.verify_tracked_license_inventory(bundle, manifest)
+            extra.unlink()
+            release.verify_tracked_license_inventory(bundle, manifest)
+
+            packaged.unlink()
+            with self.assertRaisesRegex(release.ReleaseError, "license text is missing"):
+                release.verify_tracked_license_inventory(bundle, manifest)
+            packaged.write_bytes(original)
+            release.verify_tracked_license_inventory(bundle, manifest)
 
     def test_legacy_tracked_license_inventory_is_optional_without_payloads(self):
         with tempfile.TemporaryDirectory() as temporary:
