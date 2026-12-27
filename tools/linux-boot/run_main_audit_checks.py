@@ -32,6 +32,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from main_image_data import DataError, calendar_titles
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -181,12 +182,19 @@ def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
             newest = newest_note_revision(store)
             note_title |= b"title: " + title in newest
             note_body_edited |= EDITED_BODY.encode() in newest
+    event_title = False
+    for path in sorted(root.glob("profile-calendar-v1/*/objects/snapshot-*")):
+        if not path.is_file():
+            continue
+        try:
+            event_title |= EVENT_TITLE in calendar_titles(path.read_bytes())
+        except DataError as error:
+            raise FlowError(str(error)) from error
     locale_file = root / "accounts/system-locale.v1"
     return {
         "note_title": note_title,
         "note_body_edited": note_body_edited,
-        "event_title": any(EVENT_TITLE.encode() in path.read_bytes()
-                           for path in files("profile-calendar-v1")),
+        "event_title": event_title,
         "folder": any(path.name == FOLDER for path in (root / "profile-files-v1").rglob("*")),
         "locale": locale_file.is_file()
         and LOCALE_TAGS[locale] in locale_file.read_bytes().splitlines(),

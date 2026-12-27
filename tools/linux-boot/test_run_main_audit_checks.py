@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_build_main_image as image_tests  # noqa: E402
 from run_main_audit_checks import (  # noqa: E402
     EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision, profile_note_records,
 )
@@ -54,7 +55,8 @@ class AuditChecksTest(unittest.TestCase):
         (notes / ".notes-index-initialized-v1").write_bytes(b"\0" * 16)
         calendar = self.root / "profile-calendar-v1/profile_x/objects"
         calendar.mkdir(parents=True)
-        (calendar / "snapshot-1").write_bytes(b"NCS1\x0e\0\0\0" + event.encode())
+        (calendar / "snapshot-1").write_bytes(image_tests.DataTests.calendar_snapshot(
+            title=event.encode(), description=EVENT_TITLE.encode()))
         (self.root / "profile-files-v1/profile_x/root" / folder).mkdir(parents=True)
         (self.root / "accounts").mkdir()
         (self.root / "accounts/system-locale.v1").write_bytes(locale)
@@ -160,6 +162,13 @@ integrity body
     def test_store_without_revision_records_fails(self) -> None:
         with self.assertRaises(FlowError):
             newest_note_revision(b"NAGSNP01 nothing here")
+
+    def test_corrupt_calendar_snapshot_does_not_count_as_saved(self) -> None:
+        root = self.data(revision(1, EDITED_BODY))
+        snapshot = root / "profile-calendar-v1/profile_x/objects/snapshot-1"
+        snapshot.write_bytes(snapshot.read_bytes()[:-1])
+        with self.assertRaisesRegex(FlowError, "invalid Calendar snapshot"):
+            check_stored_text(root, "en")
 
     def test_desktops_must_differ_between_languages(self) -> None:
         def result(name: str, digest: str) -> Path:
