@@ -244,6 +244,7 @@ where
         })
     }
 
+    #[cfg(feature = "linux-notification-owner")]
     #[allow(dead_code)]
     pub(super) fn request_notification_snapshot(
         &mut self,

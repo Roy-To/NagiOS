@@ -613,11 +613,17 @@ impl AuthorizedProfileSnapshot {
 }
 
 /// A notification-only snapshot issued for the PID 1 owner's live Session.
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
 #[allow(dead_code)]
 pub(crate) struct AuthorizedNotificationSnapshot(AuthorizedProfileSnapshot);
 
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
 #[allow(dead_code)]
 impl AuthorizedNotificationSnapshot {
     /// The service owner holds the aggregate accounting scope for the whole
@@ -661,7 +667,10 @@ impl AuthorizedNotificationSnapshot {
     }
 }
 
-#[cfg(linux_task24_initial_login_runtime)]
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
 fn notification_envelope_corruption(
     error: SingleObjectSnapshotStorageError<SnapshotStorageError>,
 ) -> Option<nagi_notification_core::CorruptionCode> {
@@ -1048,7 +1057,10 @@ impl AppStorageOwners {
         })
     }
 
-    #[cfg(linux_task24_initial_login_runtime)]
+    #[cfg(all(
+        linux_task24_initial_login_runtime,
+        feature = "linux-notification-owner"
+    ))]
     #[allow(dead_code)]
     pub(crate) fn issue_notification_snapshot_for_attached_session(
         &mut self,
