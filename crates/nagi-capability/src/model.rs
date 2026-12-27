@@ -115,7 +115,10 @@ fn valid_canonical_origin(origin: &str) -> bool {
         };
         let address = &authority[1..end];
         let suffix = &authority[end + 1..];
-        if address.parse::<std::net::Ipv6Addr>().is_err() {
+        let Ok(parsed) = address.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        if parsed.to_string() != address {
             return false;
         }
         return suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port);
@@ -489,6 +492,21 @@ mod tests {
         }
         .validate()
         .is_ok());
+        for origin in [
+            "https://[2001:DB8::1]",
+            "https://[2001:0db8::1]",
+            "https://[2001:db8:0:0:0:0:0:1]",
+            "https://[::FFFF:192.0.2.1]",
+        ] {
+            assert!(
+                CapabilityScope::NetworkOrigin {
+                    origin: origin.into()
+                }
+                .validate()
+                .is_err(),
+                "accepted non-canonical origin {origin}"
+            );
+        }
     }
 
     #[test]

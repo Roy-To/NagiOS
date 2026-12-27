@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::fmt;
 
 use crate::ids::{CapabilityId, PrincipalId, SessionId};
@@ -401,7 +402,7 @@ fn evaluate(
         .collect();
     allows.sort_by_key(|grant| {
         (
-            grant.scope.specificity(),
+            Reverse(grant.scope.specificity()),
             lifetime_preference(&grant.lifetime),
             grant.id,
         )
@@ -593,6 +594,41 @@ mod tests {
         let decision = evaluator.check(&access, &context(3));
         assert_eq!(decision.reason(), DecisionReason::ExplicitlyDenied);
         assert!(!decision.is_allowed());
+    }
+
+    #[test]
+    fn narrower_allow_is_preferred_without_consuming_a_broader_one_shot() {
+        let mut evaluator = evaluator();
+        let broad = request("app:example.notes", "/");
+        evaluator
+            .grant(
+                &broad,
+                GrantLifetime::OneShot,
+                GrantSource::User,
+                None,
+                UnixTimestamp::from_unix_seconds(1),
+                None,
+            )
+            .expect("broad allow");
+        let narrow_id = evaluator
+            .grant(
+                &request("app:example.notes", "/data/docs"),
+                GrantLifetime::Persistent,
+                GrantSource::User,
+                None,
+                UnixTimestamp::from_unix_seconds(2),
+                None,
+            )
+            .expect("narrow allow");
+
+        let decision = evaluator.check(
+            &request("app:example.notes", "/data/docs/today.txt"),
+            &context(3),
+        );
+        assert_eq!(decision.grant_id(), Some(narrow_id));
+        assert!(evaluator
+            .check(&request("app:example.notes", "/outside"), &context(4))
+            .is_allowed());
     }
 
     #[test]

@@ -3,7 +3,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Grant, GrantId, GrantValidationError, UnixTimestamp};
+use crate::model::{
+    Grant, GrantEffect, GrantId, GrantLifetime, GrantValidationError, UnixTimestamp,
+};
 
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
 
@@ -70,6 +72,11 @@ impl PolicyDocument {
         let mut ids = BTreeSet::new();
         let mut maximum_id = 0_u64;
         for grant in &self.grants {
+            if grant.effect == GrantEffect::Deny && grant.lifetime == GrantLifetime::OneShot {
+                return Err(PolicyStoreError::Malformed(
+                    "one-shot lifetime is reserved for allow grants".into(),
+                ));
+            }
             grant.validate().map_err(PolicyStoreError::InvalidGrant)?;
             if !ids.insert(grant.id) {
                 return Err(PolicyStoreError::Malformed(

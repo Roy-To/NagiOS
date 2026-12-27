@@ -157,6 +157,25 @@ fn persisted_policy_rejects_unknown_fields_and_duplicate_grant_ids() {
 }
 
 #[test]
+fn persisted_one_shot_deny_is_rejected() {
+    let input = br#"{
+      "schema_version": 1,
+      "next_grant_id": 2,
+      "grants": [{
+        "id": 1,
+        "principal": "app:example.notes",
+        "capability": "filesystem.read",
+        "effect": "deny",
+        "scope": {"kind": "unscoped"},
+        "lifetime": {"kind": "one_shot"},
+        "source": "policy",
+        "granted_at": 1
+      }]
+    }"#;
+    assert!(PolicyDocument::from_json(input).is_err());
+}
+
+#[test]
 fn optional_declaration_fields_are_omitted_from_serialized_output() {
     let declaration = CapabilityDeclaration {
         schema_version: 1,
