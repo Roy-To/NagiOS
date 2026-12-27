@@ -9,7 +9,8 @@ use crate::key_input::{BrokeredFilesKeyAction, FilesKeyAction, FilesKeys};
 use crate::localization::Locale;
 use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
 use crate::{
-    FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, TrashEntry, ViewLoadState,
+    FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, ResourceId, TrashEntry,
+    ViewLoadState,
 };
 
 use super::InputDisposition;
@@ -20,6 +21,8 @@ const OVERLAY_CAPTION_HEIGHT: i32 = 16;
 const OVERLAY_LINE_HEIGHT: i32 = 12;
 const MAX_TRASH_VISIBLE_LINES: usize = 7;
 const POINTER_ROW_HEIGHT: i32 = 20;
+const POINTER_FULL_WIDTH: i32 = 300;
+const POINTER_COMPACT_WIDTH: i32 = 72;
 const POINTER_PREVIOUS_PAGE: u16 = 104;
 const POINTER_NEXT_PAGE: u16 = 109;
 
@@ -37,6 +40,7 @@ pub(super) struct OwnerView {
     resource_scroll: Option<usize>,
     wheel: VerticalWheel,
     pointer_controls: Vec<(u16, FilesCanvasRect)>,
+    trash_pointer_rows: Vec<(ResourceId, FilesCanvasRect)>,
 }
 
 impl OwnerView {
@@ -55,6 +59,7 @@ impl OwnerView {
             resource_scroll: None,
             wheel: VerticalWheel::default(),
             pointer_controls: Vec::new(),
+            trash_pointer_rows: Vec::new(),
         }
     }
 
@@ -151,13 +156,16 @@ impl OwnerView {
     }
 
     pub(super) fn pointer_strip_height(&self, width: i32, height: i32) -> i32 {
-        let rows = if self.keys.name_input().is_some() || self.keys.in_trash() {
+        let rows = if width < POINTER_FULL_WIDTH
+            || self.keys.name_input().is_some()
+            || self.keys.in_trash()
+        {
             1
         } else {
             2
         };
         let strip = rows * POINTER_ROW_HEIGHT;
-        if width >= 300 && height - strip >= 110 {
+        if width >= POINTER_COMPACT_WIDTH && height - strip >= 110 {
             strip
         } else {
             0
@@ -177,13 +185,25 @@ impl OwnerView {
         if strip == 0 {
             return;
         }
+        let y = height - strip;
+        canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
+        if width < POINTER_FULL_WIDTH {
+            let label = if self.keys.name_input().is_some() {
+                "files.pointer.cancel"
+            } else if self.keys.in_trash() {
+                "files.pointer.back"
+            } else {
+                "files.pointer.close"
+            };
+            self.draw_pointer_row(canvas, width, y, locale, &[(1, label, true)]);
+            return;
+        }
+
         let focus_on_screen = self.panes_bounds.is_some_and(|bounds| {
             crate::canvas::drawn_resources(bounds, &app.state.layout(), self.resource_scroll)
                 .iter()
                 .any(|entry| Some(entry.id) == app.state.focused)
         });
-        let y = height - strip;
-        canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
         if self.keys.name_input().is_some() {
             self.draw_pointer_row(
                 canvas,
@@ -279,6 +299,20 @@ impl OwnerView {
         }
     }
 
+    fn resource_wheel_target(
+        &self,
+        app: &FilesApp,
+        x: u16,
+        y: u16,
+    ) -> Option<(FilesCanvasRect, usize)> {
+        let bounds = self
+            .panes_bounds
+            .filter(|_| self.keys.name_input().is_none())?;
+        let max_scroll =
+            crate::canvas::resource_wheel_scroll(bounds, x, y, app.state.entries.len())?;
+        Some((bounds, max_scroll))
+    }
+
     fn scroll_resources(
         &mut self,
         app: &FilesApp,
@@ -287,13 +321,7 @@ impl OwnerView {
         y: u16,
         vertical: i16,
     ) -> InputDisposition {
-        let bounds = self
-            .panes_bounds
-            .filter(|_| self.keys.name_input().is_none() && !self.keys.in_trash());
-        let Some((bounds, max_scroll)) = bounds.and_then(|bounds| {
-            crate::canvas::resource_wheel_scroll(bounds, x, y, app.state.entries.len())
-                .map(|max_scroll| (bounds, max_scroll))
-        }) else {
+        let Some((bounds, max_scroll)) = self.resource_wheel_target(app, x, y) else {
             self.wheel = VerticalWheel::default();
             return InputDisposition::Unchanged;
         };
@@ -311,13 +339,58 @@ impl OwnerView {
         InputDisposition::StateChanged
     }
 
+    fn trash_wheel_target(&self, x: u16, y: u16) -> bool {
+        self.keys.name_input().is_none() && self.trash_row_at(i32::from(x), i32::from(y)).is_some()
+    }
+
+    fn scroll_trash(
+        &mut self,
+        event: SurfaceInputEvent,
+        x: u16,
+        y: u16,
+        vertical: i16,
+    ) -> InputDisposition {
+        if !self.trash_wheel_target(x, y) {
+            self.wheel = VerticalWheel::default();
+            return InputDisposition::Unchanged;
+        }
+        let Some(id) = self.keys.trash_selection(&self.trash) else {
+            return InputDisposition::Unchanged;
+        };
+        let Some(current) = self.trash.iter().position(|entry| entry.id == id) else {
+            return InputDisposition::Unchanged;
+        };
+        let next = self.wheel.scroll_position(
+            event.focus_generation,
+            vertical,
+            current,
+            self.trash.len() - 1,
+        );
+        self.select_trash_row(self.trash[next].id)
+    }
+
     pub(super) fn on_input(
         &mut self,
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
+        if let SurfaceInputKind::PointerMotion { x, y } = input.kind {
+            let over_rows = if self.keys.in_trash() {
+                self.trash_wheel_target(x, y)
+            } else {
+                self.resource_wheel_target(app, x, y).is_some()
+            };
+            if !over_rows {
+                self.wheel = VerticalWheel::default();
+            }
+            return Ok(InputDisposition::Unchanged);
+        }
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
-            return Ok(self.scroll_resources(app, input, x, y, vertical));
+            return Ok(if self.keys.in_trash() {
+                self.scroll_trash(input, x, y, vertical)
+            } else {
+                self.scroll_resources(app, input, x, y, vertical)
+            });
         }
         let kind = match input.kind {
             SurfaceInputKind::PointerButton {
@@ -339,6 +412,12 @@ impl OwnerView {
                             pressed: true,
                         },
                     }
+                } else if let Some(id) = self.trash_row_at(x, y) {
+                    let result = self.select_trash_row(id);
+                    if result == InputDisposition::StateChanged {
+                        self.wheel = VerticalWheel::default();
+                    }
+                    return Ok(result);
                 } else {
                     return self.select_pointer_row(app, x, y);
                 }
@@ -453,6 +532,23 @@ impl OwnerView {
             self.rejected = true;
         }
         Ok(InputDisposition::StateChanged)
+    }
+
+    fn trash_row_at(&self, x: i32, y: i32) -> Option<ResourceId> {
+        self.trash_pointer_rows.iter().find_map(|&(id, rect)| {
+            ((rect.x..rect.x + rect.width).contains(&x)
+                && (rect.y..rect.y + rect.height).contains(&y))
+            .then_some(id)
+        })
+    }
+
+    fn select_trash_row(&mut self, id: ResourceId) -> InputDisposition {
+        if self.keys.select_trash(&self.trash, id) {
+            self.rejected = false;
+            InputDisposition::StateChanged
+        } else {
+            InputDisposition::Unchanged
+        }
     }
 
     fn select_pointer_row(
@@ -665,12 +761,14 @@ impl OwnerView {
     /// rows before they cover that focused row; an active name editor and the
     /// selected trash row retain their own visible focus line.
     pub(super) fn draw_overlay(
-        &self,
+        &mut self,
         canvas: &mut impl FilesCanvas,
         width: i32,
         height: i32,
         locale: Locale,
     ) -> i32 {
+        self.trash_pointer_rows.clear();
+        let mut drawn_trash = Vec::new();
         let active_overlay = self.keys.name_input().is_some() || self.keys.in_trash();
         let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
@@ -685,10 +783,6 @@ impl OwnerView {
                 "files.owner.name"
             };
             (caption, vec![name.to_owned()])
-        } else if self.copy_conflict {
-            ("files.error.conflict", Vec::new())
-        } else if self.rejected {
-            ("files.error.permission", Vec::new())
         } else if self.keys.in_trash() {
             let selected = self.keys.trash_selection(&self.trash);
             let focus = self
@@ -706,11 +800,21 @@ impl OwnerView {
                 .skip(start)
                 .take(visible)
                 .map(|entry| {
+                    drawn_trash.push(entry.id);
                     let mark = if Some(entry.id) == selected { ">" } else { " " };
                     format!("{mark} {}", entry.original_location.as_str())
                 })
                 .collect();
-            ("files.owner.trash", lines)
+            let caption = if self.rejected {
+                "files.error.permission"
+            } else {
+                "files.owner.trash"
+            };
+            (caption, lines)
+        } else if self.copy_conflict {
+            ("files.error.conflict", Vec::new())
+        } else if self.rejected {
+            ("files.error.permission", Vec::new())
         } else if !self.preview.is_empty() {
             (
                 "files.owner.preview",
@@ -744,12 +848,18 @@ impl OwnerView {
             ColorRole::TextSecondary,
         );
         for (index, line) in lines.iter().enumerate() {
-            canvas.text(
-                FilesCanvasRect::new(6, top + 14 + 12 * index as i32, width - 12, 12),
-                line,
-                TypeRole::Caption,
-                ColorRole::TextSecondary,
+            let row = FilesCanvasRect::new(
+                6,
+                top + 14 + OVERLAY_LINE_HEIGHT * index as i32,
+                width - 12,
+                OVERLAY_LINE_HEIGHT,
             );
+            canvas.text(row, line, TypeRole::Caption, ColorRole::TextSecondary);
+            if let Some(&id) = drawn_trash.get(index) {
+                if row.width > 0 && row.y + row.height <= height {
+                    self.trash_pointer_rows.push((id, row));
+                }
+            }
         }
         top
     }
@@ -805,6 +915,97 @@ mod tests {
                 pressed: true,
             },
         }
+    }
+
+    fn pointer_input(bounds: FilesCanvasRect) -> SurfaceInputEvent {
+        SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (bounds.x + bounds.width / 2) as u16,
+                y: (bounds.y + bounds.height / 2) as u16,
+            },
+            ..key_input(0)
+        }
+    }
+
+    fn draw_and_press(view: &mut OwnerView, app: &mut FilesApp, code: u16) -> InputDisposition {
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::JaJp);
+        let rect = view
+            .pointer_controls
+            .iter()
+            .find(|(control, _)| *control == code)
+            .expect("requested Files pointer control is not drawn")
+            .1;
+        view.on_input(app, pointer_input(rect)).unwrap()
+    }
+
+    #[test]
+    fn narrow_files_view_keeps_a_pointer_exit_from_each_mode() {
+        let (stream, mut owner) = UnixStream::pair().unwrap();
+        let owner = thread::spawn(move || {
+            let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::List { trash: true, .. }));
+            let reply = Reply::TrashListed {
+                entries: Vec::new(),
+            };
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+        let mut view = OwnerView::new(stream);
+        let mut app = FilesApp::new(Location::root());
+        let press_visible_button = |view: &mut OwnerView, app: &mut FilesApp, label| {
+            let mut canvas = OverlayCanvas::default();
+            assert_eq!(view.pointer_strip_height(260, 200), POINTER_ROW_HEIGHT);
+            view.draw_pointer_controls(&mut canvas, app, 260, 200, Locale::JaJp);
+            assert_eq!(
+                canvas.texts,
+                [crate::localization::text(Locale::JaJp, label).unwrap()]
+            );
+            let [(code, bounds)] = view.pointer_controls.as_slice() else {
+                panic!("expected a single visible pointer control");
+            };
+            assert_eq!(*code, 1);
+            let input = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: bounds.x as u16,
+                    y: bounds.y as u16,
+                },
+                ..key_input(0)
+            };
+            view.on_input(app, input).unwrap()
+        };
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(49)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.name_input().is_some());
+        assert_eq!(
+            press_visible_button(&mut view, &mut app, "files.pointer.cancel"),
+            InputDisposition::StateChanged
+        );
+        assert!(view.name_input().is_none());
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(20)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        owner.join().unwrap();
+        assert!(view.keys.in_trash());
+        assert_eq!(
+            press_visible_button(&mut view, &mut app, "files.pointer.back"),
+            InputDisposition::StateChanged
+        );
+        assert!(!view.keys.in_trash());
+        assert_eq!(
+            press_visible_button(&mut view, &mut app, "files.pointer.close"),
+            InputDisposition::Close
+        );
     }
 
     #[test]
@@ -963,6 +1164,20 @@ mod tests {
             view.on_input(&mut app, wheel(110, -60)).unwrap(),
             InputDisposition::Unchanged
         );
+        for x in [10, 110] {
+            let motion = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerMotion { x, y: 60 },
+                ..key_input(0)
+            };
+            assert_eq!(
+                view.on_input(&mut app, motion).unwrap(),
+                InputDisposition::Unchanged
+            );
+        }
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
         assert_eq!(
             view.on_input(&mut app, wheel(110, -60)).unwrap(),
             InputDisposition::StateChanged
@@ -1102,6 +1317,101 @@ mod tests {
                 .filter(|line| line.contains("deleted-"))
                 .count(),
             1
+        );
+        assert_eq!(view.trash_pointer_rows.len(), 1);
+        let (id, bounds) = view.trash_pointer_rows[0];
+        assert_eq!(id, crate::ResourceId(5));
+        assert_eq!((bounds.x, bounds.y, bounds.height), (6, top + 14, 12));
+
+        // A denied restore may leave the user in the trash. The warning
+        // must not take away the rows needed to choose another item.
+        view.rejected = true;
+        canvas.texts.clear();
+        view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|line| {
+            line == crate::localization::text(Locale::EnUs, "files.error.permission").unwrap()
+        }));
+        assert!(view.trash_pointer_rows.len() > 1);
+        let (first_id, first_row) = view.trash_pointer_rows[0];
+        assert_ne!(first_id, id);
+        let click = |button, pressed| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x: first_row.x as u16,
+                y: first_row.y as u16,
+            },
+            ..key_input(0)
+        };
+        for event in [click(2, true), click(1, false)] {
+            assert_eq!(
+                view.on_input(&mut app, event).unwrap(),
+                InputDisposition::Unchanged
+            );
+            assert_eq!(view.keys.trash_selection(&view.trash), Some(id));
+        }
+        assert_eq!(
+            view.on_input(&mut app, click(1, true)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
+        assert!(!view.rejected);
+        view.rejected = true;
+
+        view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
+        let (_, row) = view.trash_pointer_rows[0];
+        let wheel = |x, vertical| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y: row.y as u16,
+                horizontal: 0,
+                vertical,
+            },
+            ..key_input(0)
+        };
+        assert_eq!(
+            view.on_input(&mut app, wheel(0, -120)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
+        assert_eq!(
+            view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        for x in [0, row.x as u16] {
+            let motion = SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerMotion { x, y: row.y as u16 },
+                ..key_input(0)
+            };
+            assert_eq!(
+                view.on_input(&mut app, motion).unwrap(),
+                InputDisposition::Unchanged
+            );
+        }
+        assert_eq!(
+            view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(first_id));
+        assert_eq!(
+            view.on_input(&mut app, wheel(row.x as u16, -60)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(
+            view.keys.trash_selection(&view.trash),
+            Some(crate::ResourceId(4))
+        );
+        assert!(!view.rejected);
+
+        view.keys.begin_restore_as(
+            id,
+            Location::root(),
+            &FileName::parse("restore.txt").unwrap(),
+        );
+        view.draw_overlay(&mut canvas, 320, 104, Locale::EnUs);
+        assert!(
+            view.trash_pointer_rows.is_empty(),
+            "the name editor covered the old trash row"
         );
     }
 
@@ -1417,6 +1727,36 @@ mod tests {
 
     #[test]
     fn duplicate_key_creates_and_focuses_a_copy_through_the_owner_channel() {
+        assert_duplicate_through_owner(|_, _| key_input(32));
+    }
+
+    #[test]
+    fn duplicate_button_creates_and_focuses_a_copy_through_the_owner_channel() {
+        assert_duplicate_through_owner(|view, app| {
+            view.set_panes_bounds(FilesCanvasRect::new(0, 0, 320, 110));
+            let mut canvas = OverlayCanvas::default();
+            view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::JaJp);
+            assert!(canvas.texts.iter().any(|text| text == "複製"));
+            let (_, target) = view
+                .pointer_controls
+                .iter()
+                .find(|(code, _)| *code == 32)
+                .unwrap();
+            SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: target.x as u16,
+                    y: target.y as u16,
+                },
+                ..key_input(0)
+            }
+        });
+    }
+
+    fn assert_duplicate_through_owner(
+        input: impl FnOnce(&mut OwnerView, &FilesApp) -> SurfaceInputEvent,
+    ) {
         let mut provider = InMemoryProvider::new();
         provider
             .insert_file(&Location::parse("document.txt").unwrap(), b"body")
@@ -1441,7 +1781,9 @@ mod tests {
                 .unwrap();
 
             let duplicate = read_message(&mut owner, MAX_REQUEST).unwrap();
-            assert!(matches!(duplicate, Request::Duplicate { .. }));
+            assert!(
+                matches!(&duplicate, Request::Duplicate { resource } if resource.location == "document.txt")
+            );
             let reply = dispatch(&mut service, duplicate);
             owner
                 .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
@@ -1453,6 +1795,7 @@ mod tests {
             owner
                 .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
                 .unwrap();
+            service
         });
 
         let mut view = OwnerView::new(client);
@@ -1461,8 +1804,9 @@ mod tests {
         let source = app.state.entries[0].id;
         app.state.select(source, false).unwrap();
 
+        let event = input(&mut view, &app);
         assert_eq!(
-            view.on_input(&mut app, key_input(32)).unwrap(),
+            view.on_input(&mut app, event).unwrap(),
             InputDisposition::StateChanged
         );
         let copy = app
@@ -1473,6 +1817,72 @@ mod tests {
             .expect("duplicate was not returned to the product view");
         assert_ne!(copy.id, source);
         assert_eq!(app.state.focused, Some(copy.id));
+        let mut service = server.join().unwrap();
+        let original = app
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.id == source)
+            .unwrap();
+        for entry in [original, copy] {
+            assert_eq!(
+                service.open_file(entry, crate::Actor::User).unwrap().0,
+                b"body"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_by_keyboard_reopens_the_same_resource_through_the_owner() {
+        let archive = Location::parse("archive").unwrap();
+        let document = Location::parse("document.txt").unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider.insert_folder(&archive).unwrap();
+        provider.insert_file(&document, b"move fixture").unwrap();
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(document.clone(), CapabilityRight::Read),
+            CapabilityGrant::allow(document, CapabilityRight::Move),
+            CapabilityGrant::allow(archive.clone(), CapabilityRight::Create),
+            CapabilityGrant::allow(
+                Location::parse("archive/document.txt").unwrap(),
+                CapabilityRight::Read,
+            ),
+        ]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..5 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let folder = app.state.entries[0].id;
+        let source = app.state.entries[1].id;
+        app.state.select(source, false).unwrap();
+        view.on_input(&mut app, key_input(50)).unwrap(); // M
+        for code in [30, 19, 46, 35, 23, 47, 18] {
+            view.on_input(&mut app, key_input(code)).unwrap(); // archive
+        }
+        assert_eq!(view.name_input(), Some(("archive", false)));
+        view.on_input(&mut app, key_input(28)).unwrap(); // Enter
+        assert_eq!(app.state.entries.len(), 1);
+        assert!(app.state.selected.is_empty());
+
+        app.state.select(folder, false).unwrap();
+        view.on_input(&mut app, key_input(28)).unwrap();
+        assert_eq!(app.state.location, archive);
+        assert_eq!(app.state.entries[0].id, source);
+        app.state.select(source, false).unwrap();
+        view.on_input(&mut app, key_input(28)).unwrap();
+        assert_eq!(view.preview, ["move fixture"]);
         server.join().unwrap();
     }
 
@@ -1639,7 +2049,162 @@ mod tests {
     }
 
     #[test]
+    fn files_pointer_restores_the_drawn_trash_selection_through_the_owner() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let first = Location::parse("first.txt").unwrap();
+        let second = Location::parse("second.txt").unwrap();
+        provider.insert_file(&first, b"stay in trash").unwrap();
+        provider.insert_file(&second, b"restore this").unwrap();
+        let first = provider.trash(&first).unwrap();
+        let second = provider.trash(&second).unwrap();
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Restore,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for index in 0..5 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                match index {
+                    0 | 3 => assert!(matches!(request, Request::List { trash: false, .. })),
+                    1 | 4 => assert!(matches!(request, Request::List { trash: true, .. })),
+                    2 => assert!(matches!(
+                        &request,
+                        Request::Restore { trash_id, destination: None, name: None }
+                            if trash_id == &second.id.to_string()
+                    )),
+                    _ => unreachable!(),
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+            service
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 20),
+            InputDisposition::StateChanged
+        );
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 180, Locale::JaJp);
+        let target = view
+            .trash_pointer_rows
+            .iter()
+            .find(|(id, _)| *id == second.id)
+            .unwrap()
+            .1;
+        view.on_input(&mut app, pointer_input(target)).unwrap();
+        assert_eq!(view.keys.trash_selection(&view.trash), Some(second.id));
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 28),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(
+            view.trash.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [first.id]
+        );
+        let [restored] = app.state.entries.as_slice() else {
+            panic!("expected only the selected file to be restored");
+        };
+        assert_eq!(restored.id, second.id);
+        assert_eq!(
+            server
+                .join()
+                .unwrap()
+                .open_file(restored, crate::Actor::User)
+                .unwrap()
+                .0,
+            b"restore this"
+        );
+    }
+
+    #[test]
+    fn files_pointer_keeps_back_but_removes_restore_when_trash_becomes_empty() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::List { trash: true, .. }));
+            let reply = Reply::TrashListed { entries: vec![] };
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 20),
+            InputDisposition::StateChanged
+        );
+        server.join().unwrap();
+        view.trash.push(TrashEntry {
+            id: crate::ResourceId(1),
+            original_location: Location::parse("restored.txt").unwrap(),
+            kind: crate::EntryKind::File,
+            size_bytes: Some(1),
+            deleted_at: 0,
+        });
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::JaJp);
+        let former_restore = view
+            .pointer_controls
+            .iter()
+            .find(|(code, _)| *code == 28)
+            .unwrap()
+            .1;
+
+        view.trash.clear();
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::JaJp);
+        assert_eq!(
+            view.pointer_controls
+                .iter()
+                .map(|(code, _)| *code)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            canvas.texts,
+            [crate::localization::text(Locale::JaJp, "files.pointer.back").unwrap()]
+        );
+        assert_eq!(
+            view.on_input(&mut app, pointer_input(former_restore))
+                .unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert!(view.keys.in_trash());
+        assert_eq!(
+            draw_and_press(&mut view, &mut app, 1),
+            InputDisposition::StateChanged
+        );
+        assert!(!view.keys.in_trash());
+    }
+
+    #[test]
     fn typed_restore_conflict_resolves_with_an_alternate_name_and_the_original_id() {
+        assert_restore_conflict(|view, app, code| view.on_input(app, key_input(code)).unwrap());
+    }
+
+    #[test]
+    fn pointer_restore_conflict_keeps_the_alternate_name_editor_available() {
+        assert_restore_conflict(draw_and_press);
+    }
+
+    fn assert_restore_conflict(
+        press: impl Fn(&mut OwnerView, &mut FilesApp, u16) -> InputDisposition,
+    ) {
         use crate::FilesystemProvider;
         use std::fs;
 
@@ -1710,11 +2275,11 @@ mod tests {
         let mut app = FilesApp::new(Location::root());
         view.refresh(&mut app, Location::root()).unwrap();
         assert_eq!(
-            view.on_input(&mut app, key_input(20)).unwrap(),
+            press(&mut view, &mut app, 20),
             InputDisposition::StateChanged
         );
         assert_eq!(
-            view.on_input(&mut app, key_input(28)).unwrap(),
+            press(&mut view, &mut app, 28),
             InputDisposition::StateChanged
         );
         assert!(view.keys.in_trash());
@@ -1722,10 +2287,12 @@ mod tests {
         assert!(view.restore_conflict);
         assert_eq!(view.trash[0].id, trashed.id);
         assert_eq!(
-            view.on_input(&mut app, key_input(28)).unwrap(),
+            press(&mut view, &mut app, 28),
             InputDisposition::StateChanged
         );
         assert!(view.restore_conflict);
+        assert_eq!(view.keys.name_input(), Some(("report.txt", false)));
+        assert_eq!(view.trash[0].id, trashed.id);
         for _ in 0.."report.txt".len() {
             view.on_input(&mut app, key_input(14)).unwrap(); // Backspace
         }
@@ -1733,7 +2300,7 @@ mod tests {
             view.on_input(&mut app, key_input(code)).unwrap(); // new.txt
         }
         assert_eq!(view.name_input(), Some(("new.txt", false)));
-        view.on_input(&mut app, key_input(28)).unwrap();
+        press(&mut view, &mut app, 28);
         assert!(!view.restore_conflict);
         assert!(view.trash.is_empty());
         assert!(app

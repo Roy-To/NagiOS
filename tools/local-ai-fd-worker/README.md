@@ -1,0 +1,34 @@
+# Local AI FD worker
+
+This isolated worker uses the existing provisional Local AI channel. The
+trusted launcher first verifies the model bytes and image, chooses an engine
+profile, reserves the resources, and passes the same read-only model handle.
+The worker accepts the preopened model as standard input, then receives
+`SOCKET_FD EXPECTED_MODEL_BYTES` as bootstrap arguments. A product launcher
+must allocate descriptors through its process policy. The bootstrap numbers
+here are for an isolated worker run.
+
+The worker uses the pinned llama.cpp `FILE *` loader with mmap, CPU-only
+execution and weight repacking disabled. The C++ bridge owns its temporary
+duplicates and Rust retains the caller's model handle. Model load and decode
+observe cancellation. A cancelled request receives one terminal reply after
+work has stopped within the channel's budget. After a stop timeout or
+disconnect, the dedicated process closes the channel and exits. The owner
+must retain the model and memory leases until exact child reap. Prompts and
+answers travel only on the inherited socket.
+
+The current smoke bounds are 64 input tokens, context 256 and at most eight
+output tokens. Every request loads a model independently. Product context
+limits, resident reuse, Session admission, signed image verification and
+process authority remain integration inputs.
+
+## Build
+
+Use `tools/llama/build-linux-musl.sh` to build the pinned baseline or AVX2
+archives in a private output directory. Compile `native/bridge.cpp` with
+the same toolchain, C++17 and the pinned `include` and `ggml/include`
+directories. Archive it as `libnagi_llama_bridge.a` beside `libllama.a`,
+`libggml.a`, `libggml-cpu.a` and `libggml-base.a`. Set
+`NAGI_LOCAL_AI_NATIVE_DIR` to that archive directory for Cargo. The Linux
+static link uses the same musl C++ linker and libc++/libc++abi as the pinned
+native build. Both CPU profiles use the same Rust source and lockfile.
