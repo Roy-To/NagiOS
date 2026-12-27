@@ -1140,13 +1140,12 @@ fn launch(
             #[cfg(feature = "linux-home-app")]
             let repaint_notice =
                 home_notifications.is_some_and(|source| notice.poll(source, Instant::now()));
-            let Some(frame) = next_frame.as_ref().or_else(|| {
-                if repaint_notice {
-                    displayed_frame.as_ref()
-                } else {
-                    None
-                }
-            }) else {
+            let cached_frame = if repaint_notice {
+                displayed_frame.as_ref()
+            } else {
+                None
+            };
+            let Some(frame) = next_frame.as_ref().or(cached_frame) else {
                 return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
             };
             {
