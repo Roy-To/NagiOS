@@ -5,11 +5,13 @@
 //! supplied by owner adapters and remain opaque here.
 
 mod model;
+mod owner_snapshot;
 mod service;
 #[cfg(test)]
 mod storage_redaction_tests;
 mod store;
 
 pub use model::*;
+pub use owner_snapshot::OwnerNotificationSnapshot;
 pub use service::*;
 pub use store::*;
