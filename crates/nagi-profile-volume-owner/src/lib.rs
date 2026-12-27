@@ -1286,24 +1286,28 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let object = ObjectId(42);
-        let attach = |kind| {
+        let attach = |kind, profile, root: &std::path::Path| {
             ProfileVolumeAppOwner::verified_fixture_for(
                 kind,
                 "principal",
-                "profile",
-                File::open(&path).unwrap().into(),
+                profile,
+                File::open(root).unwrap().into(),
                 object,
             )
         };
-        let notes = attach(AppStorageKind::Notes);
+        let notes = attach(AppStorageKind::Notes, "profile", &path);
         assert!(matches!(
             ProfileSnapshotStorage::open_settings(notes.issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
         ));
-        let mut settings = attach(AppStorageKind::Settings);
+        let mut settings = attach(AppStorageKind::Settings, "profile", &path);
         let open = |owner: &ProfileVolumeAppOwner| {
             ProfileSnapshotStorage::open_settings(owner.issue_bundle().unwrap()).unwrap()
         };
+        let other_path = path.join("other-profile");
+        fs::create_dir(&other_path).unwrap();
+        fs::set_permissions(&other_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let other_settings = attach(AppStorageKind::Settings, "other_profile", &other_path);
         let mut first = open(&settings);
         let saved = first
             .with_active_snapshot(|key, storage| {
@@ -1321,6 +1325,17 @@ mod tests {
         };
         drop(first);
 
+        let mut other = open(&other_settings);
+        let saved_other = other
+            .with_active_snapshot(|key, storage| {
+                assert_eq!(key, object);
+                assert_eq!(storage.read(key), Ok(None));
+                storage.compare_and_replace(key, None, b"other profile payload")
+            })
+            .unwrap();
+        assert_eq!(saved_other, ConditionalWriteOutcome::Applied { revision });
+        drop(other);
+
         let mut reopened = open(&settings);
         assert_eq!(
             reopened.with_active_snapshot(|key, storage| storage.read(key)),
@@ -1329,14 +1344,46 @@ mod tests {
                 b"settings payload".to_vec()
             ))))
         );
+        let mut other_reopened = open(&other_settings);
+        assert_eq!(
+            other_reopened.with_active_snapshot(|key, storage| storage.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                revision,
+                b"other profile payload".to_vec()
+            ))))
+        );
         settings.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked provider invoked") }),
             Err(ProfileVolumeNotesOwnerError::Revoked)
         );
+        let saved_other = other_reopened
+            .with_active_snapshot(|key, storage| {
+                storage.compare_and_replace(key, Some(revision), b"other profile updated")
+            })
+            .unwrap();
+        let ConditionalWriteOutcome::Applied {
+            revision: other_revision,
+        } = saved_other
+        else {
+            panic!("the other profile's snapshot was not saved");
+        };
+        assert!(other_revision.get() > revision.get());
+        drop(other_reopened);
+        let mut other_reopened = open(&other_settings);
+        assert_eq!(
+            other_reopened.with_active_snapshot(|key, storage| storage.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                other_revision,
+                b"other profile updated".to_vec()
+            ))))
+        );
+
         drop(reopened);
         drop(settings);
         drop(notes);
+        drop(other_reopened);
+        drop(other_settings);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1380,6 +1427,30 @@ mod tests {
         assert_eq!(first.revision.get(), 1);
         assert_eq!(first.bytes, legacy_bytes);
 
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+        drop(storage);
+        let mut storage = ProfileSnapshotStorage::open_notes(
+            issue_fixture(&owner, "profile_notes_owner_test").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            storage.with_active_snapshot(|key, provider| provider.read(key)),
+            Ok(Ok(Some(first.clone())))
+        );
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
+        let other_key = ObjectId(object_id.0 + 1);
+        assert_eq!(
+            storage.with_active_snapshot(|_, provider| {
+                provider.compare_and_replace(other_key, Some(first.revision), b"wrong key")
+            }),
+            Ok(ConditionalWriteOutcome::NotApplied {
+                error: SingleObjectSnapshotStorageError::ObjectIdMismatch
+            })
+        );
+        assert!(!path.join(format!("{:016x}", other_key.0)).exists());
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
         let stale = storage
             .with_active_snapshot(|key, provider| {
                 assert_eq!(
@@ -1403,6 +1474,8 @@ mod tests {
                 current_revision: Some(Revision::new(2).unwrap())
             }
         );
+        let migrated_bytes = fs::read(&object_path).unwrap();
+        assert!(migrated_bytes.starts_with(b"NAGSNP01"));
         drop(storage);
 
         let mut reopened = ProfileSnapshotStorage::open_notes(
@@ -1416,6 +1489,7 @@ mod tests {
                 b"updated-index".to_vec()
             ))))
         );
+        assert_eq!(fs::read(&object_path).unwrap(), migrated_bytes);
         owner.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked Notes snapshot used") }),
