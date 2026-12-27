@@ -231,6 +231,25 @@ where
         self.with_operation(|service| service.list(location))
     }
 
+    /// Visits a directory under Enumerate authority. The callback can repeat
+    /// the ordinary Read check for an entry without acquiring another scope.
+    pub(crate) fn visit_search_entries(
+        &mut self,
+        location: &Location,
+        mut visit: impl FnMut(
+            FileEntry,
+            &dyn Fn(&Location) -> Result<FileEntry, FilesError>,
+        ) -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Enumerate, location)?;
+            service.provider.visit_entries(location, &mut |entry| {
+                visit(entry, &|child| service.metadata(child))
+            })
+        })
+    }
+
     /// Lists one bounded page. Every page repeats the ordinary Enumerate
     /// authorization and remains inside the provider's operation scope.
     pub fn list_page(
