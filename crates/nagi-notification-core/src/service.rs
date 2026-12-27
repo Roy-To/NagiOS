@@ -925,6 +925,30 @@ where
         ))
     }
 
+    /// Select one active notification under the caller's existing List and
+    /// Read decisions. The presentation owner supplies the resolved locale.
+    pub fn read_home_notification(
+        &mut self,
+        caller: &A::Caller,
+        locale: &LocaleContext,
+    ) -> Result<Option<NotificationUiView>, NotificationError> {
+        let candidates = self.query(
+            caller,
+            NotificationQuery {
+                limit: 1,
+                ..NotificationQuery::default()
+            },
+        )?;
+        let Some(candidate) = candidates.first() else {
+            return Ok(None);
+        };
+        match self.ui_view(caller, candidate.id, locale) {
+            Ok(view) => Ok(Some(view)),
+            Err(NotificationError::NotFound | NotificationError::Expired) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn ui_view(
         &mut self,
         caller: &A::Caller,
