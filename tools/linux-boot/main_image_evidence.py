@@ -16,7 +16,7 @@ REQUIRED_CRITERIA = frozenset(
 SOURCE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 IDENTITY_LIFECYCLE = re.compile(
-    r"nagi-init: service-lifecycle service=org\.nagi\.identity "
+    r"nagi-init: service-lifecycle service=nagi\.identity "
     r"catalog_generation=([1-9][0-9]{0,19}) launch_generation=([1-9][0-9]{0,19}) "
     r"event=(starting|ready|stopped|crashed|exit_unknown)"
 )

@@ -10,7 +10,7 @@ from main_image_evidence import identity_lifecycle
 
 
 class IdentityReceiptTests(unittest.TestCase):
-    def line(self, event, *, service="org.nagi.identity", catalog=2, launch=4):
+    def line(self, event, *, service="nagi.identity", catalog=2, launch=4):
         return (f"nagi-init: service-lifecycle service={service} catalog_generation={catalog} "
                 f"launch_generation={launch} event={event}\n")
 
@@ -26,10 +26,14 @@ class IdentityReceiptTests(unittest.TestCase):
             identity_lifecycle(start + self.line("crashed")),
             {"ready": False, "terminal": "crashed"},
         )
-        self.assertEqual(
-            identity_lifecycle(self.line("starting", service="other") + start + ready),
-            {"ready": True, "terminal": None},
-        )
+        for other in ("org.nagi.identity", "other"):
+            self.assertIsNone(identity_lifecycle(
+                self.line("starting", service=other) + self.line("ready", service=other)
+            ))
+            self.assertEqual(
+                identity_lifecycle(self.line("starting", service=other) + start + ready),
+                {"ready": True, "terminal": None},
+            )
 
     def test_other_generation_and_incomplete_or_repeated_events_never_count_as_ready(self):
         start = self.line("starting")
