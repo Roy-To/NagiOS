@@ -326,6 +326,7 @@ class Flow:
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
+        self.home_close_input = None
         self.password = "".join(secrets.choice(string.ascii_lowercase + string.digits)
                                 for _ in range(20))
         self.steps: list[dict] = []
@@ -426,6 +427,7 @@ class Flow:
         # Home currently closes with Escape even when Search was used by pointer.
         guest.keys("esc")
         self.shot(guest, "home-closed", "Home closed with Escape", require_stable=True)
+        self.home_close_input = "escape"
         self.home_search_observed = True
 
     def exercise_notes(self, guest: Guest) -> None:
@@ -603,6 +605,7 @@ class Flow:
                     guest.stop()
             if self.include_home:
                 result["home_search_observed"] = self.home_search_observed
+                result["home_close_input"] = self.home_close_input
                 if not self.home_search_observed:
                     raise FlowError("Home and Search round trip was not observed")
                 result["app_inputs"] = app_input_observations(self.steps)
@@ -640,6 +643,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bo
     routes = {}
     identity = {}
     criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
+    home_close_inputs = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
@@ -655,12 +659,15 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bo
             if include_home:
                 if observed.get("home_search_observed") is not True:
                     raise ValueError("missing Home and Search round trip")
+                if observed.get("home_close_input") != "escape":
+                    raise ValueError("missing Home close via Escape")
                 app_inputs = observed.get("app_inputs")
                 if not isinstance(app_inputs, dict) or set(app_inputs) != set(criteria):
                     raise ValueError("expected input evidence for all five applications")
                 for app, steps in app_inputs.items():
                     require_app_input_steps(app, route, steps)
                     criteria[app][route] = steps
+                home_close_inputs[route] = observed["home_close_input"]
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -676,6 +683,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bo
     }
     if include_home:
         paired["criteria"] = criteria
+        paired["home_close_inputs"] = home_close_inputs
     (output / "result.json").write_text(json.dumps(paired, indent=2) + "\n")
     return paired
 

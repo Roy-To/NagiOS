@@ -171,6 +171,7 @@ class BothInputsTests(unittest.TestCase):
                     "artifacts": artifacts, "criteria": criteria}
         if include_home:
             keyboard["home_search_observed"] = True
+            keyboard["home_close_input"] = "escape"
             keyboard["app_inputs"] = {
                 app: {"opened": True, "acted": True, "returned": True}
                 for app in INPUT_ACCEPTANCE_APPS
@@ -193,6 +194,7 @@ class BothInputsTests(unittest.TestCase):
         identity = {"source": "a" * 40, "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
         require_input_acceptance(result, identity)
         self.assertEqual(set(result["criteria"]), set(INPUT_ACCEPTANCE_APPS))
+        self.assertEqual(result["home_close_inputs"], {"keyboard": "escape", "pointer": "escape"})
 
     def test_five_app_runner_rejects_a_missing_pointer_action(self):
         app_inputs = {app: {"opened": True, "acted": True, "returned": True}
@@ -201,6 +203,11 @@ class BothInputsTests(unittest.TestCase):
         result = self.run_pair({"app_inputs": app_inputs}, include_home=True)
         self.assertFalse(result["passed"])
         self.assertIn("settings", result["routes"]["pointer"]["error"])
+
+    def test_five_app_runner_rejects_an_unobserved_home_close(self):
+        result = self.run_pair({"home_close_input": None}, include_home=True)
+        self.assertFalse(result["passed"])
+        self.assertIn("Home close", result["routes"]["pointer"]["error"])
 
     def test_five_app_capture_rejects_a_repeated_frame_and_an_early_return(self):
         captures = [
@@ -264,6 +271,7 @@ class HomeInputTests(unittest.TestCase):
         self.assertEqual(guest.click_pointer.call_count, 2)
         self.assertEqual(guest.keys.call_args_list, [call("esc")])
         self.assertTrue(runner.home_search_observed)
+        self.assertEqual(runner.home_close_input, "escape")
 
     def test_home_keyboard_returns_from_search_before_closing_home(self):
         guest = Mock(run=Path("fixture"))
@@ -275,6 +283,7 @@ class HomeInputTests(unittest.TestCase):
         self.assertEqual(guest.keys.call_args_list, [call("tab"), call("esc"), call("esc")])
         guest.click_pointer.assert_not_called()
         self.assertTrue(runner.home_search_observed)
+        self.assertEqual(runner.home_close_input, "escape")
 
     def test_home_mode_preflights_before_starting_a_guest(self):
         with tempfile.TemporaryDirectory() as output:

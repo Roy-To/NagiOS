@@ -21,12 +21,17 @@ class EvidenceTests(unittest.TestCase):
         identity = {"source": "a" * 40,
                     "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
         receipt = {**identity, "scope": "development_guest_input", "passed": True,
+                   "home_close_inputs": {"keyboard": "escape", "pointer": "escape"},
                    "criteria": {
                        app: {device: {"opened": True, "acted": True, "returned": True}
                              for device in ("keyboard", "pointer")}
                        for app in ("calendar", "files", "home", "notes", "settings")
                    }}
         require_input_acceptance(receipt, identity)
+
+        false_pointer_close = dict(receipt, home_close_inputs={"keyboard": "escape", "pointer": "pointer"})
+        with self.assertRaisesRegex(ValueError, "Home close"):
+            require_input_acceptance(false_pointer_close, identity)
 
         keyboard_only = deepcopy(receipt)
         del keyboard_only["criteria"]["home"]["pointer"]

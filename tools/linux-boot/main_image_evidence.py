@@ -84,6 +84,8 @@ def require_input_acceptance(result, identity):
             or result.get("passed") is not True):
         raise ValueError("expected a successful development guest input check")
     require_fixed_guest_identity(result, identity)
+    if result.get("home_close_inputs") != {"keyboard": "escape", "pointer": "escape"}:
+        raise ValueError("expected Home close via Escape in both input routes")
     criteria = result.get("criteria")
     if not isinstance(criteria, dict) or set(criteria) != set(INPUT_ACCEPTANCE_APPS):
         raise ValueError("expected input evidence for all five applications")

@@ -76,6 +76,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *, include_ho
                "release_accepted": False}
     if include_home and success:
         receipt["input_observations"] = {locale: result["criteria"] for locale, result in flows.items()}
+        receipt["home_close_inputs"] = {locale: result["home_close_inputs"] for locale, result in flows.items()}
     write(directory / "completed.json", receipt)
     return receipt
 

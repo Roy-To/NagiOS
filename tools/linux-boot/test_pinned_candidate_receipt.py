@@ -20,6 +20,7 @@ class PinnedReceiptTests(unittest.TestCase):
             flows = {
                 locale: {"source": source, "artifacts": pins, "locale": locale,
                          "scope": "development_guest_input", "passed": True,
+                         "home_close_inputs": {"keyboard": "escape", "pointer": "escape"},
                          "criteria": {app: {
                              route: {"opened": True, "acted": True, "returned": True}
                              for route in ("keyboard", "pointer")} for app in INPUT_ACCEPTANCE_APPS}}
@@ -34,6 +35,9 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["scope"], "development_guest_input")
             self.assertEqual(result["guest_flows"], {"en": True, "ja": True})
             self.assertEqual(result["input_observations"]["ja"]["home"], flows["ja"]["criteria"]["home"])
+            self.assertEqual(result["home_close_inputs"], {
+                locale: {"keyboard": "escape", "pointer": "escape"} for locale in ("en", "ja")
+            })
             self.assertFalse(result["release_accepted"])
 
     def test_incomplete_or_other_attempt_does_not_finish(self):
