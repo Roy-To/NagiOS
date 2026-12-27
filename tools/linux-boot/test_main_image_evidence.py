@@ -1,8 +1,10 @@
 """Host-only tests for fixed test-bundle evidence."""
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,26 @@ from main_image_evidence import (
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_pinned_source_overrides_workflow_sha_for_both_input_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            source = "a" * 40
+            (bundle / "build.json").write_text(json.dumps({"source": source}))
+            report = root / "report"
+            runner = Path(__file__).with_name("run_main_image_flow.py")
+            result = subprocess.run(
+                [sys.executable, "-B", str(runner), str(bundle), str(report),
+                 "--locale", "en", "--both-inputs", "--include-home", "--source", source],
+                env={**os.environ, "GITHUB_SHA": "b" * 40},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            routes = json.loads(result.stdout)["routes"]
+            for device in ("keyboard", "pointer"):
+                self.assertIn("kernel.bzImage", routes[device]["error"])
+
     def test_input_acceptance_requires_both_paths_for_each_app_and_fixed_bundle(self):
         from copy import deepcopy
 

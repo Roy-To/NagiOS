@@ -716,6 +716,37 @@ fn payload_source_claim_is_not_identity() {
 }
 
 #[test]
+fn retrying_provider_registration_persists_the_pending_ledger() {
+    let mut fx = Fixture::new();
+    fx.ledger.set_fail_writes(true);
+    assert_eq!(
+        fx.core.register_provider(ALBERT),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+    assert!(!fx
+        .reopen()
+        .unwrap()
+        .registered_providers()
+        .any(|id| id == ALBERT));
+    assert_eq!(
+        fx.core.register_provider(ALBERT),
+        Err(SearchCoreError::LedgerPersist(BackendError::Io))
+    );
+
+    fx.ledger.set_fail_writes(false);
+    assert_eq!(
+        fx.core.register_provider(ALBERT),
+        Err(SearchCoreError::ProviderAlreadyRegistered)
+    );
+    assert!(!fx.core.ledger_dirty());
+    assert!(fx
+        .reopen()
+        .unwrap()
+        .registered_providers()
+        .any(|id| id == ALBERT));
+}
+
+#[test]
 fn provider_authority_fails_closed_and_revocation_applies_immediately() {
     let mut fx = Fixture::new();
     let outsider = AppId(0x6666);

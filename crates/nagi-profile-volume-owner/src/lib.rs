@@ -37,6 +37,7 @@ pub enum AppStorageKind {
     Notes,
     Settings,
     Calendar,
+    Terminal,
     UserFiles,
 }
 
@@ -60,6 +61,11 @@ pub const SETTINGS_APP_GID: u32 = 65_530;
 pub const CALENDAR_APP_ID: &str = "org.nagi.calendar";
 pub const CALENDAR_APP_UID: u32 = 65_529;
 pub const CALENDAR_APP_GID: u32 = 65_529;
+
+/// Linux identity of the isolated Terminal application.
+pub const TERMINAL_APP_ID: &str = "org.nagi.terminal";
+pub const TERMINAL_APP_UID: u32 = 65_528;
+pub const TERMINAL_APP_GID: u32 = 65_528;
 
 /// Current terminal or live state of the startup attachment owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -304,7 +310,7 @@ impl ProfileVolumeAppOwner {
         )))
     }
 
-    /// Issue the Settings or Calendar process root from this exact verified
+    /// Issue the Settings, Calendar or Terminal process root from this exact verified
     /// profile attachment. Notes retains its dedicated root type and format.
     #[cfg(target_os = "linux")]
     pub fn issue_profile_app_process_root(
@@ -312,7 +318,7 @@ impl ProfileVolumeAppOwner {
     ) -> Result<ProfileVolumeAppProcessRoot, ProfileVolumeNotesOwnerError> {
         if !matches!(
             self.kind,
-            AppStorageKind::Settings | AppStorageKind::Calendar
+            AppStorageKind::Settings | AppStorageKind::Calendar | AppStorageKind::Terminal
         ) {
             return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
         }
@@ -452,6 +458,7 @@ pub struct AppStorageOwners {
     notes: ProfileVolumeAppOwner,
     settings: ProfileVolumeAppOwner,
     calendar: ProfileVolumeAppOwner,
+    terminal: ProfileVolumeAppOwner,
     user_files: ProfileVolumeAppOwner,
 }
 
@@ -461,6 +468,7 @@ impl AppStorageOwners {
             notes: ProfileVolumeAppOwner::pending_for(AppStorageKind::Notes),
             settings: ProfileVolumeAppOwner::pending_for(AppStorageKind::Settings),
             calendar: ProfileVolumeAppOwner::pending_for(AppStorageKind::Calendar),
+            terminal: ProfileVolumeAppOwner::pending_for(AppStorageKind::Terminal),
             user_files: ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles),
         }
     }
@@ -477,12 +485,21 @@ impl AppStorageOwners {
         &self.calendar
     }
 
+    pub fn terminal(&self) -> &ProfileVolumeAppOwner {
+        &self.terminal
+    }
+
     pub fn user_files(&mut self) -> &mut ProfileVolumeAppOwner {
         &mut self.user_files
     }
 
-    pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 3] {
-        [&mut self.notes, &mut self.settings, &mut self.calendar]
+    pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 4] {
+        [
+            &mut self.notes,
+            &mut self.settings,
+            &mut self.calendar,
+            &mut self.terminal,
+        ]
     }
 
     pub fn revoke(&mut self) -> Result<(), ProfileVolumeNotesOwnerError> {
@@ -491,6 +508,26 @@ impl AppStorageOwners {
 
     pub fn end(&mut self) -> Result<(), ProfileVolumeNotesOwnerError> {
         self.apply_to_all(ProfileVolumeAppOwner::end)
+    }
+
+    /// End every owner and start pending ones for the next Session.
+    ///
+    /// Terminal storage that could not be ended does not stop the other apps.
+    /// Its owner stays ended instead, so Terminal storage is refused for as
+    /// long as these owners live. Any other failure is returned as before.
+    pub fn end_for_next_session(&mut self) -> Result<(), ProfileVolumeNotesOwnerError> {
+        let terminal_refused = self.terminal_is_refused() || self.terminal.end().is_err();
+        self.end()?;
+        let ended = std::mem::replace(self, Self::pending());
+        if terminal_refused {
+            self.terminal = ended.terminal;
+        }
+        Ok(())
+    }
+
+    /// Whether an earlier Session's Terminal storage could not be ended.
+    pub fn terminal_is_refused(&self) -> bool {
+        self.terminal.status() == ProfileVolumeNotesOwnerStatus::Ended
     }
 
     fn apply_to_all(
@@ -748,7 +785,7 @@ impl ProfileVolumeNotesAppProcessRoot {
     }
 }
 
-/// Owner-issued process root for the canonical Settings or Calendar app.
+/// Owner-issued process root for the canonical Settings, Calendar or Terminal app.
 /// The attached AppStorageKind selects both the root namespace and AppId.
 #[cfg(target_os = "linux")]
 pub struct ProfileVolumeAppProcessRoot(Arc<VerifiedProfileVolumeAttachment>);
@@ -774,7 +811,7 @@ impl ProfileVolumeAppProcessRoot {
         }
         if !matches!(
             self.0.kind,
-            AppStorageKind::Settings | AppStorageKind::Calendar
+            AppStorageKind::Settings | AppStorageKind::Calendar | AppStorageKind::Terminal
         ) {
             return Err(ProfileVolumeNotesOwnerError::ForeignAttachment);
         }
@@ -809,6 +846,11 @@ impl ProfileVolumeAppProcessRoot {
                 nagi_model::AppId::from_identifier(CALENDAR_APP_ID.as_bytes()),
                 CALENDAR_APP_UID,
                 CALENDAR_APP_GID,
+            ),
+            AppStorageKind::Terminal => (
+                nagi_model::AppId::from_identifier(TERMINAL_APP_ID.as_bytes()),
+                TERMINAL_APP_UID,
+                TERMINAL_APP_GID,
             ),
             _ => return Err(ProfileVolumeNotesOwnerError::ForeignAttachment),
         };
@@ -1084,6 +1126,8 @@ mod tests {
         assert_eq!((CALENDAR_APP_UID, CALENDAR_APP_GID), (65_529, 65_529));
         assert_ne!(SETTINGS_APP_UID, CALENDAR_APP_UID);
         assert_ne!(SETTINGS_APP_GID, CALENDAR_APP_GID);
+        assert_eq!(TERMINAL_APP_ID, "org.nagi.terminal");
+        assert_eq!((TERMINAL_APP_UID, TERMINAL_APP_GID), (65_528, 65_528));
     }
 
     #[cfg(target_os = "linux")]
@@ -1927,7 +1971,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    fn app_storage_fixture() -> (AppStorageOwners, [ProfileVolumeNotesBundle; 3]) {
+    fn app_storage_fixture() -> (AppStorageOwners, [ProfileVolumeNotesBundle; 4]) {
         let mut owners = AppStorageOwners::pending();
         let bundles = owners.owners_mut().map(|owner| {
             let (directory, _peer) = UnixStream::pair().unwrap();
@@ -1953,9 +1997,9 @@ mod tests {
             (true, ProfileVolumeNotesOwnerError::Ended),
             (false, ProfileVolumeNotesOwnerError::Revoked),
         ] {
-            let (mut owners, [notes, settings, calendar]) = app_storage_fixture();
+            let (mut owners, [notes, settings, calendar, terminal_app]) = app_storage_fixture();
             assert_eq!(notes.with_notes_object(budget, |_| 1), Ok(1));
-            for other in [settings, calendar] {
+            for other in [settings, calendar, terminal_app] {
                 assert_eq!(
                     other.with_notes_object(budget, |_| panic!("foreign Notes operation")),
                     Err::<(), _>(ProfileVolumeNotesOwnerError::ForeignAttachment),
@@ -1975,7 +2019,7 @@ mod tests {
 
     #[test]
     fn failed_logout_still_ends_other_storage_bundles() {
-        let (mut owners, [notes, settings, calendar]) = app_storage_fixture();
+        let (mut owners, [notes, settings, calendar, terminal]) = app_storage_fixture();
         let poison = std::panic::catch_unwind(|| {
             notes.with_active(|| panic!("fixture storage effect panicked"))
         });
@@ -1986,11 +2030,276 @@ mod tests {
             notes.with_active(|| ()),
             Err(ProfileVolumeNotesOwnerError::Unavailable)
         );
-        for bundle in [settings, calendar] {
+        for bundle in [settings, calendar, terminal] {
             assert_eq!(
                 bundle.with_active(|| ()),
                 Err(ProfileVolumeNotesOwnerError::Ended)
             );
+        }
+    }
+
+    fn attach_fixture(owner: &mut ProfileVolumeAppOwner) -> ProfileVolumeNotesBundle {
+        let (directory, _peer) = UnixStream::pair().unwrap();
+        *owner = ProfileVolumeAppOwner::verified_fixture_for(
+            owner.kind(),
+            "principal",
+            "profile",
+            directory.into(),
+            ObjectId(42),
+        );
+        owner.issue_bundle().unwrap()
+    }
+
+    fn poison(bundle: &ProfileVolumeNotesBundle) {
+        let effect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bundle.with_active(|| panic!("fixture storage effect panicked"))
+        }));
+        assert!(effect.is_err());
+    }
+
+    #[test]
+    fn logout_ends_every_bundle_and_lets_every_app_attach_again() {
+        let (mut owners, bundles) = app_storage_fixture();
+        owners.end_for_next_session().unwrap();
+        for bundle in bundles {
+            assert_eq!(
+                bundle.with_active(|| ()),
+                Err(ProfileVolumeNotesOwnerError::Ended)
+            );
+        }
+        assert!(!owners.terminal_is_refused());
+        for owner in owners.owners_mut() {
+            assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Pending);
+            assert_eq!(attach_fixture(owner).with_active(|| 1), Ok(1));
+        }
+        assert_eq!(
+            owners.user_files().status(),
+            ProfileVolumeNotesOwnerStatus::Pending
+        );
+    }
+
+    #[test]
+    fn a_failed_terminal_logout_refuses_only_terminal_until_restart() {
+        let (mut owners, [notes, settings, calendar, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+        for bundle in [notes, settings, calendar] {
+            assert_eq!(
+                bundle.with_active(|| ()),
+                Err(ProfileVolumeNotesOwnerError::Ended)
+            );
+        }
+
+        // The refusal outlives later Sessions, whose own logouts succeed.
+        for _ in 0..3 {
+            assert!(owners.terminal_is_refused());
+            assert!(matches!(
+                owners.terminal().issue_bundle(),
+                Err(ProfileVolumeNotesOwnerError::Ended)
+            ));
+            for owner in owners.owners_mut() {
+                if owner.kind() != AppStorageKind::Terminal {
+                    assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Pending);
+                    attach_fixture(owner);
+                }
+            }
+            owners.end_for_next_session().unwrap();
+        }
+    }
+
+    #[test]
+    fn refused_terminal_bundle_stays_unavailable_after_other_apps_reattach() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let notes = attach_fixture(&mut owners.notes);
+        assert_eq!(notes.with_active(|| 1), Ok(1));
+        assert_eq!(
+            terminal.with_active(|| panic!("old Terminal storage effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_files_root_fixture(owners: &mut AppStorageOwners) -> ProfileFilesRoot {
+        let (directory, _peer) = UnixStream::pair().unwrap();
+        *owners.user_files() = ProfileVolumeAppOwner::verified_fixture_for(
+            AppStorageKind::UserFiles,
+            "principal",
+            "profile",
+            directory.into(),
+            ObjectId(42),
+        );
+        owners.user_files().issue_files_root().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_terminal_does_not_keep_the_old_user_files_root_active() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let files = attach_files_root_fixture(&mut owners);
+        assert_eq!(files.with_active_root(|_| 1), Ok(1));
+
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+        assert_eq!(
+            files.with_active_root(|_| panic!("old Files root effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert_eq!(
+            owners.user_files().status(),
+            ProfileVolumeNotesOwnerStatus::Pending
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_root_can_reattach_without_reactivating_the_ended_root() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let old_root = attach_files_root_fixture(&mut owners);
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let new_root = attach_files_root_fixture(&mut owners);
+        assert_eq!(new_root.with_active_root(|_| 1), Ok(1));
+        assert_eq!(
+            old_root.with_active_root(|_| panic!("old Files root reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[test]
+    fn a_later_calendar_failure_still_stops_when_terminal_is_already_refused() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let notes = attach_fixture(&mut owners.notes);
+        let calendar = attach_fixture(&mut owners.calendar);
+        poison(&calendar);
+        assert_eq!(
+            owners.end_for_next_session(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(
+            notes.with_active(|| ()),
+            Err(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert!(owners.terminal_is_refused());
+        assert_eq!(
+            owners.calendar().status(),
+            ProfileVolumeNotesOwnerStatus::Ended
+        );
+    }
+
+    #[test]
+    fn terminal_and_settings_logout_failures_still_end_notes_and_calendar() {
+        let (mut owners, [notes, settings, calendar, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        poison(&settings);
+
+        assert_eq!(
+            owners.end_for_next_session(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        for bundle in [notes, calendar] {
+            assert_eq!(
+                bundle.with_active(|| panic!("bundle from failed logout")),
+                Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+            );
+        }
+        assert!(owners.terminal_is_refused());
+        assert_eq!(
+            owners.settings().status(),
+            ProfileVolumeNotesOwnerStatus::Ended
+        );
+    }
+
+    #[test]
+    fn terminal_refusal_does_not_skip_revocation_of_the_next_session() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let settings = attach_fixture(&mut owners.settings);
+        let calendar = attach_fixture(&mut owners.calendar);
+        owners.revoke().unwrap();
+        owners.end().unwrap();
+        for bundle in [settings, calendar] {
+            assert_eq!(
+                bundle.with_active(|| panic!("revoked storage effect")),
+                Err::<(), _>(ProfileVolumeNotesOwnerError::Revoked)
+            );
+        }
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[test]
+    fn ordinary_session_with_no_terminal_attachment_does_not_refuse_later_terminal() {
+        let mut owners = AppStorageOwners::pending();
+        let notes = attach_fixture(&mut owners.notes);
+        owners.end_for_next_session().unwrap();
+
+        assert!(!owners.terminal_is_refused());
+        assert_eq!(
+            notes.with_active(|| panic!("old Notes storage effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert_eq!(
+            attach_fixture(&mut owners.terminal).with_active(|| 1),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn ordinary_terminal_storage_reattaches_without_reviving_the_old_bundle() {
+        let (mut owners, [_, _, _, old]) = app_storage_fixture();
+        owners.end_for_next_session().unwrap();
+        let new = attach_fixture(&mut owners.terminal);
+
+        assert!(!owners.terminal_is_refused());
+        assert_eq!(new.with_active(|| 1), Ok(1));
+        assert_eq!(
+            old.with_active(|| panic!("old Terminal bundle reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+    }
+
+    #[test]
+    fn previously_refused_terminal_does_not_close_a_new_owners_terminal() {
+        let (mut original, [_, _, _, old]) = app_storage_fixture();
+        poison(&old);
+        original.end_for_next_session().unwrap();
+        let (replacement, [_, _, _, fresh]) = app_storage_fixture();
+
+        assert!(original.terminal_is_refused());
+        assert!(!replacement.terminal_is_refused());
+        assert_eq!(
+            old.with_active(|| panic!("refused Terminal bundle reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(fresh.with_active(|| 1), Ok(1));
+    }
+
+    #[test]
+    fn any_other_failed_logout_still_stops() {
+        for failed in 0..3 {
+            let (mut owners, bundles) = app_storage_fixture();
+            poison(&bundles[failed]);
+            assert_eq!(
+                owners.end_for_next_session(),
+                Err(ProfileVolumeNotesOwnerError::Unavailable)
+            );
+            for owner in owners.owners_mut() {
+                assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Ended);
+            }
+            for (index, bundle) in bundles.iter().enumerate() {
+                assert!(index == failed || bundle.with_active(|| ()).is_err());
+            }
         }
     }
 
@@ -2006,7 +2315,8 @@ mod tests {
                 [
                     AppStorageKind::Notes,
                     AppStorageKind::Settings,
-                    AppStorageKind::Calendar
+                    AppStorageKind::Calendar,
+                    AppStorageKind::Terminal
                 ]
             );
             if terminal == ProfileVolumeNotesOwnerError::Ended {

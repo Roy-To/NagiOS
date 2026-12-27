@@ -9,8 +9,10 @@ use super::*;
 struct TestAuthority {
     denied_actions: Mutex<HashSet<(String, JobAction)>>,
     deny_handler: AtomicBool,
+    unavailable_handler: AtomicBool,
     allow_urgent: AtomicBool,
     unavailable_priority: AtomicBool,
+    unavailable_list: AtomicBool,
 }
 
 impl TestAuthority {
@@ -44,6 +46,9 @@ impl JobAuthorization for TestAuthority {
         action: JobAction,
         _job_id: Option<&JobId>,
     ) -> Result<(), AuthorizationError> {
+        if action == JobAction::List && self.unavailable_list.load(Ordering::SeqCst) {
+            return Err(AuthorizationError::unavailable());
+        }
         let denied = self
             .denied_actions
             .lock()
@@ -77,7 +82,9 @@ impl JobAuthorization for TestAuthority {
         _owner: &JobOwner,
         _handler: &HandlerRef,
     ) -> Result<(), AuthorizationError> {
-        if self.deny_handler.load(Ordering::SeqCst) {
+        if self.unavailable_handler.load(Ordering::SeqCst) {
+            Err(AuthorizationError::unavailable())
+        } else if self.deny_handler.load(Ordering::SeqCst) {
             Err(AuthorizationError::denied())
         } else {
             Ok(())
@@ -1883,6 +1890,27 @@ fn owner_inspect_cancel_and_list_authorization_are_separate() {
 }
 
 #[test]
+fn list_visible_propagates_unavailable_authorization() {
+    let harness = harness(SchedulerConfig::default());
+    let alice = caller("user.alice");
+    let handler = handler_ref("list-unavailable");
+    register(&harness, TestHandler::scripted(handler.clone(), []));
+    enqueue(&harness, &alice, &handler);
+    harness
+        .authority
+        .unavailable_list
+        .store(true, Ordering::SeqCst);
+
+    let result = harness.scheduler.list_visible(&alice);
+
+    assert!(matches!(
+        result,
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+}
+
+#[test]
 fn unavailable_priority_authorization_does_not_insert_job_or_emit_acceptance() {
     let harness = harness(SchedulerConfig::default());
     let alice = caller("user.alice");
@@ -2089,6 +2117,76 @@ fn restart_rechecks_permissions_and_rejects_unverified_checkpoints() {
         &JobState::RecoveryRequired(JobFailureCode::InvalidCheckpoint)
     );
     assert_eq!(provider.call_count(), 0);
+}
+
+#[test]
+fn startup_recovery_propagates_unavailable_handler_authorization() {
+    let harness = harness(SchedulerConfig::default());
+    let caller = caller("user.alice");
+    let handler = handler_ref("unavailable-recovery");
+    register(
+        &harness,
+        TestHandler::scripted(handler.clone(), []).with_recovery(RecoveryPolicy::Idempotent),
+    );
+    let queued = enqueue(&harness, &caller, &handler);
+    harness
+        .store
+        .seed_state_for_test(queued.record.id(), JobState::Running);
+    harness
+        .authority
+        .unavailable_handler
+        .store(true, Ordering::SeqCst);
+
+    assert!(matches!(
+        harness.scheduler.recover_startup(),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    assert_eq!(
+        harness
+            .store
+            .get(queued.record.id())
+            .unwrap()
+            .unwrap()
+            .state(),
+        &JobState::Running
+    );
+}
+
+#[test]
+fn pause_recovery_propagates_unavailable_handler_authorization() {
+    let harness = harness(SchedulerConfig::default());
+    let caller = caller("user.alice");
+    let handler = handler_ref("unavailable-pause-recovery");
+    register(
+        &harness,
+        TestHandler::scripted(handler.clone(), [])
+            .with_recovery(RecoveryPolicy::Idempotent)
+            .with_pause(true),
+    );
+    let queued = enqueue(&harness, &caller, &handler);
+    harness
+        .store
+        .seed_state_for_test(queued.record.id(), JobState::PauseRequested);
+    harness
+        .authority
+        .unavailable_handler
+        .store(true, Ordering::SeqCst);
+
+    assert!(matches!(
+        harness.scheduler.recover_startup(),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    assert_eq!(
+        harness
+            .store
+            .get(queued.record.id())
+            .unwrap()
+            .unwrap()
+            .state(),
+        &JobState::PauseRequested
+    );
 }
 
 #[test]
@@ -2789,6 +2887,55 @@ fn progress_diagnostic_waits_behind_started_in_the_shared_fifo() {
             JobEventCode::Progress,
             JobEventCode::StateTransition,
         ]
+    );
+}
+
+#[test]
+fn diagnostic_dispatch_queue_is_bounded_while_sink_blocks() {
+    let events = Arc::new(BoundedJobEventRecorder::new(32));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let diagnostics: Arc<dyn JobDiagnosticSink> = Arc::new(BlockingDiagnostics {
+        events: events.clone(),
+        order: order.clone(),
+        block_on: JobEventCode::EnqueueAccepted,
+        entered: entered.clone(),
+        release: release.clone(),
+        blocked: AtomicBool::new(false),
+    });
+    let harness =
+        harness_with_diagnostics(SchedulerConfig::new(1, 1, 1).unwrap(), events, diagnostics);
+    let owner = caller("user.alice");
+    let handler = handler_ref("bounded-diagnostic-dispatch");
+    let scheduler = harness.scheduler.clone();
+    let blocker_owner = owner.clone();
+    let blocker_handler = handler.clone();
+    let (sender, receiver) = mpsc::channel();
+    let blocker = thread::spawn(move || {
+        sender
+            .send(scheduler.enqueue(&blocker_owner, JobRequest::new(blocker_handler)))
+            .unwrap();
+    });
+    entered.wait();
+
+    for _ in 0..=crate::diagnostics::MAX_RECORDED_JOB_EVENTS {
+        assert!(matches!(
+            harness
+                .scheduler
+                .enqueue(&owner, JobRequest::new(handler.clone())),
+            Err(SchedulerError::QueueFull)
+        ));
+    }
+
+    release.wait();
+    assert!(receiver.recv().unwrap().is_ok());
+    blocker.join().unwrap();
+    let recorded = order.lock().unwrap().len();
+    assert_eq!(
+        recorded,
+        1 + crate::diagnostics::MAX_RECORDED_JOB_EVENTS,
+        "the in-flight event and all queued events within the bound must be delivered"
     );
 }
 

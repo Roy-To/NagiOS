@@ -1362,6 +1362,7 @@ impl<S: Read + Write> SurfaceClient<S> {
         };
         if !self.route_matches(&envelope, self.config.desktop_id, self.config.app_id)
             || envelope.payload_type != SURFACE_READY_PAYLOAD_TYPE
+            || envelope.ordering.sequence != Some(1)
         {
             return self.poison_contract(SurfaceError::InvalidEnvelope);
         }
@@ -1540,7 +1541,10 @@ impl<S: Read + Write> SurfaceClient<S> {
         };
         write_frame(&mut self.stream, &envelope)
             .map(|_| ())
-            .map_err(SurfaceClientError::Transport)
+            .map_err(|error| {
+                self.poisoned = true;
+                SurfaceClientError::Transport(error)
+            })
     }
 
     fn read_wire(&mut self) -> Result<Option<Vec<u8>>, SurfaceClientError> {
@@ -1558,6 +1562,7 @@ impl<S: Read + Write> SurfaceClient<S> {
             && envelope.kind == MessageKind::Event
             && envelope.source == source
             && envelope.destination == Some(destination)
+            && envelope.correlation_id == self.config.correlation_id
             && envelope.request_id.is_none()
             && envelope.payload.len() <= MAX_IPC_PAYLOAD_BYTES
     }
@@ -1733,6 +1738,7 @@ impl SurfaceInputReceiver {
         };
         if !route_matches(&envelope, self.config.desktop_id, self.config.app_id)
             || envelope.payload_type != INPUT_EVENT_PAYLOAD_TYPE
+            || envelope.correlation_id != self.config.correlation_id
         {
             return self.poison_contract(SurfaceError::InvalidEnvelope);
         }
@@ -2261,6 +2267,26 @@ mod tests {
             .dispatch_input(InputSecurityMode::Ordinary, wheel)
             .unwrap());
         assert_eq!(client.receive_input_event().unwrap().unwrap().kind, wheel);
+    }
+
+    #[test]
+    fn wheel_advertisement_transport_failure_makes_the_channel_unusable() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, assignment()).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        drop(server);
+
+        assert!(matches!(
+            client.advertise_pointer_wheel_support(),
+            Err(SurfaceClientError::Transport(_))
+        ));
+        assert!(matches!(
+            client.present_frame(1, 1, &[0; 4]),
+            Err(SurfaceClientError::ChannelPoisoned)
+        ));
     }
 
     #[test]
@@ -3019,7 +3045,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         assert_eq!(client.initialize().unwrap(), ready);
@@ -3090,7 +3116,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
@@ -3120,6 +3146,73 @@ mod tests {
     }
 
     #[test]
+    fn initialized_clients_reject_input_from_a_different_correlation() {
+        let config = route_config();
+        let ready = assignment();
+        let event = SurfaceInputEvent {
+            surface_id: ready.surface_id,
+            surface_generation: ready.surface_generation,
+            focus_generation: 1,
+            sequence: 1,
+            kind: SurfaceInputKind::PointerMotion { x: 1, y: 2 },
+        };
+        let payload = event.encode_payload().unwrap();
+
+        for split in [false, true] {
+            let (mut desktop, app) = UnixStream::pair().unwrap();
+            let ready_payload = ready.encode_payload().unwrap();
+            write_frame(
+                &mut desktop,
+                &routed_event(
+                    config.desktop_id,
+                    config.app_id,
+                    SURFACE_READY_PAYLOAD_TYPE,
+                    &ready_payload,
+                    1,
+                ),
+            )
+            .unwrap();
+            let mut client = SurfaceClient::new(app, config);
+            assert_eq!(client.initialize().unwrap(), ready);
+
+            let mut routed = routed_event(
+                config.desktop_id,
+                config.app_id,
+                INPUT_EVENT_PAYLOAD_TYPE,
+                &payload,
+                2,
+            );
+            routed.correlation_id = CorrelationId([5; 16]);
+            write_frame(&mut desktop, &routed).unwrap();
+
+            if split {
+                let (mut writer, mut reader, _cancel) = client.into_split().unwrap();
+                assert!(matches!(
+                    reader.receive_input_event(),
+                    Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))
+                ));
+                assert!(matches!(
+                    reader.receive_input_event(),
+                    Err(SurfaceClientError::ChannelPoisoned)
+                ));
+                assert!(matches!(
+                    writer.present_frame(1, 1, &[0; 4]),
+                    Err(SurfaceClientError::ChannelPoisoned)
+                ));
+            } else {
+                assert!(matches!(
+                    client.receive_input_event(),
+                    Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))
+                ));
+                assert!(matches!(
+                    client.receive_input_event(),
+                    Err(SurfaceClientError::ChannelPoisoned)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn split_input_protocol_error_poisons_frame_writer() {
         let app = AppId::from_identifier(b"org.nagi.calendar");
         let desktop = AppId::from_identifier(b"org.nagi.desktop");
@@ -3139,7 +3232,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
@@ -3186,7 +3279,7 @@ mod tests {
         let config = SurfaceClientConfig {
             app_id: app,
             desktop_id: desktop,
-            correlation_id: CorrelationId([0; 16]),
+            correlation_id: route_config().correlation_id,
         };
         let mut client = SurfaceClient::new(app_stream, config);
         client.initialize().unwrap();
