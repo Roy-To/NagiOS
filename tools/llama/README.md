@@ -35,6 +35,8 @@ engine pin, and model pin. The server binds only to loopback and is stopped
 afterward. Generated text, binaries, model data, and diagnostic logs are kept
 off GitHub artifacts. Measurements apply to the reported Linux host. Product
 startup, isolation, and reference-machine behavior require separate acceptance.
+Each trial creates its server log exclusively. For a repeat, use a fresh
+output directory and point `--model` at the existing verified model.
 
 ## Matched comparison
 

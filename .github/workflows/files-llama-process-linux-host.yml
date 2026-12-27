@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'tools/local-ai-process-fixture/**'
+      - 'tools/local-ai-fd-worker/**'
       - 'crates/nagi-local-ai-channel/**'
       - '.github/workflows/files-llama-process-linux-host.yml'
 
@@ -28,26 +29,60 @@ jobs:
           ref: b819dc7c0f5ca7b48ef88576e5cfb3753ff00164
           path: files-llama-build-input
           persist-credentials: false
-      - name: Build the pinned CPU-only musl completion executable
+      - name: Build the pinned baseline and AVX2 musl completion executables
         run: |
           set -euo pipefail
-          output="$RUNNER_TEMP/files-llama-process"
-          df -h "$RUNNER_TEMP"
-          files-llama-build-input/tools/llama/build-linux-musl.sh "$output"
-          roots=("$output"/build.*/cmake)
-          test "${#roots[@]}" -eq 1
-          cmake --build "${roots[0]}" --target llama-completion --parallel 2
-          binary="${roots[0]}/bin/llama-completion"
-          readelf -h "$binary"
-          program_headers=$(readelf -l "$binary")
-          dynamic_entries=$(readelf -d "$binary")
-          if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then
-            echo "Expected a static completion executable" >&2
+          for profile in baseline avx2; do
+            output="$RUNNER_TEMP/files-llama-process/$profile"
+            files-llama-build-input/tools/llama/build-linux-musl.sh "$output" "$profile"
+            roots=("$output"/build.*/cmake)
+            test "${#roots[@]}" -eq 1
+            cmake --build "${roots[0]}" --target llama-completion --parallel 2
+            binary="${roots[0]}/bin/llama-completion"
+            readelf -h "$binary"
+            program_headers=$(readelf -l "$binary")
+            dynamic_entries=$(readelf -d "$binary")
+            if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then
+              echo "Expected a static completion executable for $profile" >&2
+              exit 1
+            fi
+            sha256sum "$binary"
+            wc -c "$binary"
+            if [[ "$profile" == baseline ]]; then
+              printf 'NAGI_FIXTURE_LLAMA_COMPLETION=%s\n' "$binary" >> "$GITHUB_ENV"
+            else
+              printf 'NAGI_FIXTURE_LLAMA_AVX2_COMPLETION=%s\n' "$binary" >> "$GITHUB_ENV"
+            fi
+          done
+          bins=("$RUNNER_TEMP"/files-llama-process/*/build.*/cmake/bin/llama-completion)
+          test "${#bins[@]}" -eq 2
+          if cmp -s "${bins[0]}" "${bins[1]}"; then
+            echo "The two completion profiles produced identical executables" >&2
             exit 1
           fi
-          sha256sum "$binary"
-          wc -c "$binary"
-          printf 'NAGI_FIXTURE_LLAMA_COMPLETION=%s\n' "$binary" >> "$GITHUB_ENV"
+      - name: Determine the expected runner CPU profile
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+
+          required = {"avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"}
+          cpu_flags = [
+              set(flags.split())
+              for line in Path("/proc/cpuinfo").read_text().splitlines()
+              for key, separator, flags in [line.partition(":")]
+              if separator and key.strip() == "flags"
+          ]
+          if not cpu_flags:
+              raise ValueError("runner CPU flags are missing")
+          profiles = {required <= flags for flags in cpu_flags}
+          if len(profiles) != 1:
+              raise ValueError("runner reports mixed CPU profiles")
+          profile = "avx2" if profiles == {True} else "baseline"
+          with Path(os.environ["GITHUB_ENV"]).open("a") as output:
+              output.write(f"NAGI_FIXTURE_EXPECTED_CPU_PROFILE={profile}\n")
+          print(f"Runner CPU profile: {profile}")
+          PY
       - name: Download and verify the pinned model
         run: |
           set -euo pipefail
@@ -86,3 +121,37 @@ jobs:
             exit 1
           fi
           run_exact_real_engine_case real_engine_cancels_then_completes_and_exits
+          run_exact_real_engine_case real_engine_uses_the_expected_cpu_profile
+      - name: Exercise the worker with separate inherited descriptors
+        env:
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          target=x86_64-unknown-linux-musl
+          rustup target add "$target"
+          for profile in baseline avx2; do
+            roots=("$RUNNER_TEMP/files-llama-process/$profile"/build.*/cmake)
+            test "${#roots[@]}" -eq 1
+            output="$RUNNER_TEMP/files-fd-worker-$profile"
+            tools/local-ai-fd-worker/build-linux-musl.sh "$(dirname "${roots[0]}")" "$output"
+            binary="$output/nagi-local-ai-fd-worker"
+            program_headers=$(readelf -l "$binary")
+            dynamic_entries=$(readelf -d "$binary")
+            if grep -q INTERP <<< "$program_headers" || grep -q NEEDED <<< "$dynamic_entries"; then
+              echo "Expected a static worker executable for $profile" >&2
+              exit 1
+            fi
+            sha256sum "$binary"
+            if [[ "$profile" == baseline || "$NAGI_FIXTURE_EXPECTED_CPU_PROFILE" == avx2 ]]; then
+              printf 'Testing inherited descriptors: %s\n' "$profile"
+              python3 -B tools/local-ai-fd-worker/tests/check_inherited_fds.py \
+                "$binary" "$NAGI_FIXTURE_GRANITE"
+            else
+              echo "AVX2 worker built; runner uses the baseline profile"
+            fi
+          done
+          if cmp -s "$RUNNER_TEMP/files-fd-worker-baseline/nagi-local-ai-fd-worker" \
+            "$RUNNER_TEMP/files-fd-worker-avx2/nagi-local-ai-fd-worker"; then
+            echo "The two worker profiles produced identical executables" >&2
+            exit 1
+          fi

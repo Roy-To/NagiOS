@@ -148,6 +148,41 @@ fn render_fills_the_frame_and_draws_errors_in_their_color() {
 }
 
 #[test]
+fn wrapped_japanese_command_errors_keep_their_text_and_error_pixels() {
+    let screen = Screen::new((CELL_WIDTH * 12 + 8) as u16, (CELL_HEIGHT * 8 + 8) as u16);
+    let mut terminal = Terminal::new(Locale::JaJp);
+    screen.fit(&mut terminal);
+    terminal.submit("foo");
+    let rows = screen.layout(&terminal);
+    let errors: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind == RowKind::Error)
+        .collect();
+    assert!(errors.len() > 1);
+    let text: String = errors
+        .iter()
+        .map(|(_, row)| {
+            assert!(screen.width_of(&row.text) <= screen.columns());
+            row.text.strip_prefix("! ").unwrap()
+        })
+        .collect();
+    assert_eq!(text, "知らないコマンドです: foo");
+    assert_eq!(rows.last().unwrap().text, "nsh> ");
+
+    let pixels = screen.render(&terminal);
+    let stride = usize::from(screen.width()) * 4;
+    for (index, row) in rows.iter().enumerate() {
+        let start = (4 + index * CELL_HEIGHT) * stride;
+        let end = start + CELL_HEIGHT * stride;
+        let draws_error = pixels[start..end]
+            .chunks_exact(4)
+            .any(|pixel| pixel == ERROR);
+        assert_eq!(draws_error, row.kind == RowKind::Error);
+    }
+}
+
+#[test]
 fn screen_size_is_clamped_to_the_surface_contract() {
     let screen = Screen::new(5000, 5000);
     assert_eq!((screen.width(), screen.height()), (1024, 768));
@@ -223,4 +258,47 @@ fn key_mapper_reset_releases_held_modifiers() {
     keys.handle(LEFT_CTRL, true);
     keys.reset();
     assert_eq!(press(&mut keys, 30), Some(Key::Char('a')));
+}
+
+#[test]
+fn a_wrapped_japanese_interrupt_uses_notice_markers_and_does_not_leave_draft_text() {
+    use nagi_terminal::screen::NOTICE;
+
+    let mut terminal = Terminal::new(Locale::JaJp);
+    let screen = Screen::new((CELL_WIDTH * 7 + 8) as u16, 200);
+    screen.fit(&mut terminal);
+    for value in "draft".chars() {
+        terminal.handle_key(Key::Char(value));
+    }
+    terminal.handle_key(Key::CtrlC);
+    let rows = screen.layout(&terminal);
+    let notices: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.kind == RowKind::Notice)
+        .map(|row| {
+            assert!(screen.width_of(&row.text) <= screen.columns());
+            row.text
+                .strip_prefix("* ")
+                .expect("notice prefix on each row")
+        })
+        .collect();
+    assert!(notices.len() > 1);
+    assert_eq!(
+        notices.concat(),
+        nagi_terminal::messages::text(Locale::JaJp, "terminal.notice.interrupted")
+    );
+    assert_eq!(rows.last().unwrap().text, "nsh> ");
+
+    let stride = usize::from(screen.width()) * 4;
+    let pixels = screen.render(&terminal);
+    for (index, row) in rows.iter().enumerate() {
+        let start = (4 + index * CELL_HEIGHT) * stride;
+        let end = start + CELL_HEIGHT * stride;
+        assert_eq!(
+            pixels[start..end]
+                .chunks_exact(4)
+                .any(|pixel| pixel == NOTICE),
+            row.kind == RowKind::Notice
+        );
+    }
 }
