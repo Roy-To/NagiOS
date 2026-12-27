@@ -19,11 +19,15 @@ impl Fixture {
     }
 
     fn start_with(args: &[&str], timeout: Duration) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
+        command.args(args);
+        Self::start_command(command, timeout)
+    }
+
+    fn start_command(mut command: Command, timeout: Duration) -> Self {
         let (connection, child_socket) = UnixStream::pair().unwrap();
         connection.set_read_timeout(Some(timeout)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
-        command.args(args);
         Self {
             connection,
             child: command.spawn().unwrap(),
@@ -117,6 +121,61 @@ fn busy_cancel_and_later_request_do_not_publish_the_first_answer() {
 }
 
 #[test]
+fn a_cancel_for_another_request_keeps_the_active_request_running() {
+    let mut fixture = Fixture::start(true);
+    fixture.start_work(1);
+    fixture.send(2, Client::Cancel);
+    fixture.send(3, Client::Start("next".into()));
+    assert_eq!(
+        fixture.next(),
+        (3, Message::Terminal(Terminal::Failed(Failure::Busy)))
+    );
+    fixture.send(1, Client::Cancel);
+    assert_eq!(
+        fixture.next(),
+        (1, Message::Terminal(Terminal::Failed(Failure::Cancelled)))
+    );
+    fixture.disconnect_and_wait(true);
+}
+
+#[test]
+fn repeating_a_cancel_does_not_repeat_the_terminal_reply() {
+    let mut fixture = Fixture::start(true);
+    fixture.start_work(1);
+    fixture.send(1, Client::Cancel);
+    assert_eq!(
+        fixture.next(),
+        (1, Message::Terminal(Terminal::Failed(Failure::Cancelled)))
+    );
+    fixture.send(1, Client::Cancel);
+    fixture.start_work(2);
+    assert_eq!(
+        fixture.next(),
+        (
+            2,
+            Message::Terminal(Terminal::Answer("synthetic answer".into()))
+        )
+    );
+    fixture.disconnect_and_wait(true);
+}
+
+#[test]
+fn starting_a_completed_request_id_ends_the_fixture_without_a_second_answer() {
+    let mut fixture = Fixture::start(false);
+    fixture.start_work(1);
+    assert_eq!(
+        fixture.next(),
+        (
+            1,
+            Message::Terminal(Terminal::Answer("synthetic answer".into()))
+        )
+    );
+    fixture.send(1, Client::Start("repeated request".into()));
+    assert!(read_frame(&mut fixture.connection).unwrap().is_none());
+    fixture.wait(false);
+}
+
+#[test]
 fn held_work_expires_and_next_question_can_finish() {
     let mut fixture = Fixture::start(true);
     fixture.start_work(1);
@@ -157,6 +216,93 @@ fn real_engine_cancels_then_completes_and_exits() {
     let engine = std::env::var("NAGI_FIXTURE_LLAMA_COMPLETION").unwrap();
     let model = std::env::var("NAGI_FIXTURE_GRANITE").unwrap();
     let mut fixture = Fixture::start_with(&["--llama", &engine, &model], Duration::from_secs(180));
+    exercise_real_engine(&mut fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_executable_single_profile_is_refused_before_model_readback() {
+    let output = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"))
+        .args(["--llama", "/dev/null", "/dev/null/unused-model"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("the fixture needs a regular executable"));
+}
+
+#[test]
+fn invalid_profile_pair_is_rejected_before_model_and_transport_initialization() {
+    for (optimized, expected) in [
+        (
+            "/usr/bin/./true",
+            "two fixture CPU profiles must refer to distinct executables",
+        ),
+        ("/usr/bin", "the fixture needs a regular executable"),
+        ("/dev/null", "the fixture needs a regular executable"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"))
+            .args([
+                "--llama-profiles",
+                "/usr/bin/true",
+                optimized,
+                "/dev/null/unused-model",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{optimized}");
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!diagnostic.contains("completion-profile="));
+        assert!(!diagnostic.contains("unused-model"));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires both pinned Linux completion profiles, the pinned model and a fixed CPU profile"]
+fn real_engine_uses_the_expected_cpu_profile() {
+    use std::io::Read;
+
+    let baseline = std::env::var("NAGI_FIXTURE_LLAMA_COMPLETION").unwrap();
+    let avx2 = std::env::var("NAGI_FIXTURE_LLAMA_AVX2_COMPLETION").unwrap();
+    let model = std::env::var("NAGI_FIXTURE_GRANITE").unwrap();
+    let expected = std::env::var("NAGI_FIXTURE_EXPECTED_CPU_PROFILE").unwrap();
+    assert!(matches!(expected.as_str(), "baseline" | "avx2"));
+    assert_ne!(
+        std::fs::canonicalize(&baseline).unwrap(),
+        std::fs::canonicalize(&avx2).unwrap()
+    );
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nagi-local-ai-process-fixture"));
+    command
+        .args(["--llama-profiles", &baseline, &avx2, &model])
+        .stderr(Stdio::piped());
+    let mut fixture = Fixture::start_command(command, Duration::from_secs(180));
+    exercise_real_engine(&mut fixture);
+
+    let mut diagnostics = String::new();
+    fixture
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostics)
+        .unwrap();
+    let profile = diagnostics
+        .lines()
+        .filter_map(|line| line.strip_prefix("nagi-ai-fixture: completion-profile="))
+        .collect::<Vec<_>>();
+    assert_eq!(profile, [expected]);
+    println!("verified completion profile: {}", profile[0]);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_real_engine(fixture: &mut Fixture) {
     fixture.send(
         1,
         Client::Start("Write a short explanation of rain.".into()),
