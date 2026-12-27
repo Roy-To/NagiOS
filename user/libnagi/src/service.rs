@@ -706,4 +706,45 @@ mod tests {
         assert_eq!(supervisor.record_failure(id), Ok(ServiceHealth::Restarting));
         assert_eq!(supervisor.record_failure(id), Ok(ServiceHealth::CrashLoop));
     }
+
+    #[test]
+    fn one_service_crash_loop_does_not_disturb_a_peers_restart_state() {
+        let crashing = ServiceId::new(b"crashing", 1).expect("crashing id");
+        let peer = ServiceId::new(b"peer", 1).expect("peer id");
+        let manifests = [
+            ServiceManifest::new(crashing, &[], RestartPolicy::OnFailure { max_restarts: 1 })
+                .expect("crashing manifest"),
+            ServiceManifest::new(peer, &[], RestartPolicy::OnFailure { max_restarts: 1 })
+                .expect("peer manifest"),
+        ];
+        let mut supervisor = Supervisor::new();
+        let mut order = [ServiceId::empty(); 2];
+        supervisor
+            .start_in_dependency_order(&manifests, &mut order)
+            .expect("start");
+        for id in [crashing, peer] {
+            supervisor.mark_ready(id).expect("ready");
+            supervisor.mark_healthy(id).expect("healthy");
+        }
+
+        assert_eq!(
+            supervisor.record_failure(peer),
+            Ok(ServiceHealth::Restarting)
+        );
+        assert_eq!(
+            supervisor.record_failure(crashing),
+            Ok(ServiceHealth::Restarting)
+        );
+        assert_eq!(
+            supervisor.record_failure(crashing),
+            Ok(ServiceHealth::CrashLoop)
+        );
+        assert_eq!(supervisor.health(crashing), Ok(ServiceHealth::CrashLoop));
+        assert_eq!(supervisor.health(peer), Ok(ServiceHealth::Restarting));
+
+        supervisor.mark_ready(peer).expect("peer ready again");
+        supervisor.mark_healthy(peer).expect("peer healthy again");
+        assert_eq!(supervisor.health(peer), Ok(ServiceHealth::Healthy));
+        assert_eq!(supervisor.health(crashing), Ok(ServiceHealth::CrashLoop));
+    }
 }

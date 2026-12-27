@@ -151,6 +151,24 @@ fn a_first_party_app_is_found_by_its_name_in_either_language() {
 }
 
 #[test]
+fn terminal_keeps_its_japanese_search_alias_with_the_shared_display_name() {
+    let host = Host::new();
+    let terminal = SearchIdentity::App(AppId::from_identifier(b"com.nagi.terminal"));
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        for name in ["Terminal", "ターミナル"] {
+            let response = host.search(name, locale);
+            assert!(response.provider_issues.is_empty());
+            let result = response
+                .results
+                .iter()
+                .find(|result| result.identity == terminal)
+                .unwrap_or_else(|| panic!("{locale:?} search for {name:?} did not find Terminal"));
+            assert_eq!(result.title, "Terminal");
+        }
+    }
+}
+
+#[test]
 fn text_about_every_package_does_not_find_a_package() {
     let host = Host::new();
     host.install("com.example.paint", "Paint Box");

@@ -189,16 +189,15 @@ fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
 
 fn render(app: &FilesApp, locale: Locale) {
     let layout = app.state.layout();
+    let message = match app.state.load_state {
+        nagi_files::ViewLoadState::Error(kind) => localized_error(locale, &FilesError::new(kind)),
+        _ => localization::text(locale, "files.empty")
+            .unwrap_or("This folder is empty.")
+            .to_owned(),
+    };
     let here = render_breadcrumbs(&app.state.breadcrumbs, locale);
     println!("\n{here}");
-    println!(
-        "{}",
-        render_three_pane(
-            &layout,
-            localization::text(locale, "files.empty").unwrap_or("This folder is empty."),
-            locale
-        )
-    );
+    println!("{}", render_three_pane(&layout, &message, locale));
 }
 
 fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
@@ -295,20 +294,17 @@ fn copy_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
 ) -> Result<(), FilesError> {
     let mut parts = value.splitn(3, ' ');
     let index = parts.next().unwrap_or("");
-    let destination =
-        preview_cli::resolve_location(&app.state.location, parts.next().unwrap_or(""))?;
-    let name = match parts.next() {
-        Some(name) => FileName::parse(name)?,
-        None => app.state.entries[preview_cli::parse_index(index, app.state.entries.len())?]
-            .name
-            .clone(),
-    };
+    let destination = transfer_destination(&app.state.location, parts.next())?;
     let entry = app
         .state
         .entries
         .get(preview_cli::parse_index(index, app.state.entries.len())?)
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
         .clone();
+    let name = match parts.next() {
+        Some(name) => FileName::parse(name)?,
+        None => entry.name.clone(),
+    };
     let (_, result) = service.copy(
         &entry,
         &destination,
@@ -327,8 +323,7 @@ fn move_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
 ) -> Result<(), FilesError> {
     let mut parts = value.splitn(3, ' ');
     let index = parts.next().unwrap_or("");
-    let destination =
-        preview_cli::resolve_location(&app.state.location, parts.next().unwrap_or(""))?;
+    let destination = transfer_destination(&app.state.location, parts.next())?;
     let entry = app
         .state
         .entries
@@ -342,6 +337,13 @@ fn move_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
     let (_, result) = service.move_item(&entry, &destination, &name, Actor::User)?;
     report_operation(&result);
     app.refresh(service)
+}
+
+fn transfer_destination(base: &Location, value: Option<&str>) -> Result<Location, FilesError> {
+    let value = value
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+    preview_cli::resolve_location(base, value)
 }
 
 fn duplicate_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
@@ -439,9 +441,10 @@ fn permanently_delete<P: nagi_files::FilesystemProvider, A: nagi_files::Capabili
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
     let challenge = service.request_permanent_delete(item.id)?;
     print!(
-        "{} [y/N] ",
+        "{} {:?} [y/N] ",
         localization::text(locale, "files.confirm.permanent_delete")
-            .unwrap_or("Delete permanently?")
+            .unwrap_or("Delete permanently?"),
+        item.original_location.as_str(),
     );
     io::stdout()
         .flush()

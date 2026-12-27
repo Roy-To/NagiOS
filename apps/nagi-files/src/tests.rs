@@ -766,6 +766,162 @@ fn checkpoint_failure_is_visible_and_does_not_fake_checkpoint_success() {
 }
 
 #[test]
+fn sandbox_rename_without_read_right_does_not_capture_a_wayback_snapshot() {
+    let temp = TempSandbox::new();
+    let old = Location::parse("old").unwrap();
+    fs::write(temp.path().join(old.as_str()), b"private fixture body").unwrap();
+    let mut grants = full_capabilities();
+    grants.grant(CapabilityGrant::deny(old, CapabilityRight::Read));
+
+    let reopened =
+        rename_without_checkpoint(&temp, grants, "checkpoint read permission unavailable");
+    assert_eq!(
+        reopened
+            .read_file(&Location::parse("new").unwrap(), 1024)
+            .unwrap(),
+        b"private fixture body"
+    );
+}
+
+#[test]
+fn sandbox_directory_rename_keeps_children_without_claiming_a_wayback_snapshot() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("old")).unwrap();
+    fs::write(temp.path().join("old/entry"), b"nested body").unwrap();
+
+    let reopened = rename_without_checkpoint(&temp, full_capabilities(), "regular files only");
+    assert_eq!(
+        reopened
+            .read_file(&Location::parse("new/entry").unwrap(), 1024)
+            .unwrap(),
+        b"nested body"
+    );
+}
+
+#[test]
+fn sandbox_checkpoint_accepts_a_regular_file_at_the_wayback_capture_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const FILE_SIZE: u64 = 16 * 1024 * 1024;
+    struct CheckpointAtLimit {
+        expected_id: crate::ResourceId,
+        expected_location: Location,
+    }
+
+    impl CheckpointHook for CheckpointAtLimit {
+        fn checkpoint_before(&mut self, _: &WaybackCheckpointRequest) -> Result<String, String> {
+            Err("expected a snapshot of the file".into())
+        }
+
+        fn checkpoint_before_with_snapshots(
+            &mut self,
+            request: &WaybackCheckpointRequest,
+            snapshots: &[crate::CheckpointSnapshot],
+        ) -> Result<String, String> {
+            assert_eq!(request.action_id, "files.rename");
+            assert_eq!(snapshots.len(), 1);
+            let snapshot = &snapshots[0];
+            assert_eq!(snapshot.resource_id, self.expected_id);
+            assert_eq!(snapshot.location, self.expected_location);
+            assert_eq!(snapshot.contents.len() as u64, FILE_SIZE);
+            assert!(snapshot.contents.starts_with(b"synthetic private prefix"));
+            assert!(snapshot.contents.ends_with(b"tail"));
+            Ok("checkpoint-at-limit".into())
+        }
+    }
+
+    let sandbox = TempSandbox::new();
+    let old = Location::parse("old").unwrap();
+    let mut file = File::create(sandbox.path().join(old.as_str())).unwrap();
+    file.write_all(b"synthetic private prefix").unwrap();
+    file.seek(SeekFrom::Start(FILE_SIZE - 4)).unwrap();
+    file.write_all(b"tail").unwrap();
+    drop(file);
+
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&old).unwrap();
+    let activity = ActivityRecorder::default();
+    let mut service = FilesService::new(provider, full_capabilities())
+        .with_checkpoint_hook(CheckpointAtLimit {
+            expected_id: original.id,
+            expected_location: old,
+        })
+        .with_activity_sink(activity.clone());
+
+    let (renamed, result) = service
+        .rename(&original, &FileName::parse("new").unwrap(), Actor::User)
+        .unwrap();
+    assert_eq!(renamed.id, original.id);
+    assert_eq!(renamed.size_bytes, Some(FILE_SIZE));
+    assert_eq!(result.checkpoint, HookStatus::Created("checkpoint-at-limit".into()));
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transaction_id, result.transaction_id);
+    assert!(!format!("{:?}", events[0]).contains("synthetic private prefix"));
+}
+
+#[test]
+fn sandbox_rename_preserves_a_file_beyond_the_wayback_capture_limit() {
+    use std::io::{Read, Write};
+
+    const FILE_SIZE: u64 = 16 * 1024 * 1024 + 1;
+    let temp = TempSandbox::new();
+    let mut fixture = File::create(temp.path().join("old")).unwrap();
+    fixture.write_all(b"large fixture").unwrap();
+    fixture.set_len(FILE_SIZE).unwrap();
+    drop(fixture);
+
+    let reopened = rename_without_checkpoint(&temp, full_capabilities(), "FileTooLarge");
+    let new = Location::parse("new").unwrap();
+    assert_eq!(reopened.metadata(&new).unwrap().size_bytes, Some(FILE_SIZE));
+    let mut prefix = [0; b"large fixture".len()];
+    File::open(temp.path().join(new.as_str()))
+        .unwrap()
+        .read_exact(&mut prefix)
+        .unwrap();
+    assert_eq!(&prefix, b"large fixture");
+}
+
+fn rename_without_checkpoint(
+    temp: &TempSandbox,
+    grants: CapabilitySet,
+    expected_refusal: &str,
+) -> SandboxProvider {
+    let old = Location::parse("old").unwrap();
+    let new = Location::parse("new").unwrap();
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    // A fixture supplies the current reference even when this caller has only
+    // permission to rename it. The product service still checks both rights.
+    let original = provider.metadata(&old).unwrap();
+    let activity = ActivityRecorder::default();
+    let checkpoints = CheckpointRecorder::default();
+    let mut files = FilesService::new(provider, grants)
+        .with_activity_sink(activity.clone())
+        .with_checkpoint_hook(checkpoints.clone());
+    let (moved, result) = files
+        .rename(&original, &FileName::parse("new").unwrap(), Actor::User)
+        .unwrap();
+    assert_eq!(moved.id, original.id);
+    assert!(matches!(
+        result.checkpoint, HookStatus::Failed(reason) if reason.contains(expected_refusal)
+    ));
+    assert!(checkpoints.0.lock().unwrap().is_empty());
+    let activity = activity.0.lock().unwrap();
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].transaction_id, result.transaction_id);
+    assert_eq!(activity[0].result, ActivityOutcome::Succeeded);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&new).unwrap().id, original.id);
+    assert_eq!(
+        reopened.metadata(&old).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+    reopened
+}
+
+#[test]
 fn agent_mutation_fails_closed_when_activity_is_unavailable() {
     let mut service = memory_service();
     let error = service
@@ -777,6 +933,104 @@ fn agent_mutation_fails_closed_when_activity_is_unavailable() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::ActivityUnavailable);
     assert!(service.list(&Location::root()).unwrap().is_empty());
+}
+
+#[test]
+fn sandbox_agent_move_stops_before_checkpoint_when_activity_rejects_start() {
+    struct RefusingActivity;
+    impl ActivitySink for RefusingActivity {
+        fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+            assert_eq!(event.result, ActivityOutcome::Started);
+            Err("fixture refused the start record".into())
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let archive = Location::parse("archive").unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
+    fs::create_dir(temp.path().join(archive.as_str())).unwrap();
+    let checkpoint = CheckpointRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(RefusingActivity)
+    .with_checkpoint_hook(checkpoint.clone());
+    let source = files.metadata(&source_path).unwrap();
+    let target = archive.join(&source.name);
+
+    let error = files
+        .move_item(&source, &archive, &source.name, Actor::Agent)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::ActivityFailure);
+    assert!(checkpoint.0.lock().unwrap().is_empty());
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&source_path).unwrap().id, source.id);
+    assert_eq!(
+        reopened.read_file(&source_path, 32).unwrap(),
+        b"source bytes"
+    );
+    assert_eq!(
+        reopened.metadata(&target).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+}
+
+#[test]
+fn sandbox_agent_move_collision_records_failure_without_replacing_either_resource() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let archive = Location::parse("archive").unwrap();
+    let occupied_path = Location::parse("archive/report.txt").unwrap();
+    fs::create_dir(temp.path().join(archive.as_str())).unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
+    fs::write(
+        temp.path().join(occupied_path.as_str()),
+        b"destination bytes",
+    )
+    .unwrap();
+    let activity = ActivityRecorder::default();
+    let checkpoint = CheckpointRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone())
+    .with_checkpoint_hook(checkpoint.clone());
+    let source = files.metadata(&source_path).unwrap();
+    let occupied = files.metadata(&occupied_path).unwrap();
+
+    let error = files
+        .move_item(&source, &archive, &source.name, Actor::Agent)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::Conflict);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for (entry, expected) in [
+        (&source, b"source bytes".as_slice()),
+        (&occupied, b"destination bytes".as_slice()),
+    ] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, 32).unwrap(), expected);
+    }
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Failed(error.kind));
+    assert_eq!(events[1].transaction_id, events[0].transaction_id);
+    assert_eq!(events[1].source.as_ref(), Some(&source_path));
+    assert_eq!(events[1].destination.as_ref(), Some(&occupied_path));
+    assert_eq!(events[1].target_resources, vec![source.id]);
+    let snapshots = checkpoint.0.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].transaction_id, events[1].transaction_id);
+    assert_eq!(snapshots[0].source.as_ref(), Some(&source_path));
+    assert_eq!(snapshots[0].affected, vec![source.id]);
 }
 
 #[test]
@@ -801,6 +1055,57 @@ fn duplicate_action_has_its_own_action_id_and_preserves_the_source() {
         service.read_file(&copy.child_location()).unwrap(),
         b"contents"
     );
+}
+
+#[test]
+fn sandbox_agent_duplicate_reports_completion_log_failure_after_a_confirmed_copy() {
+    struct RefuseCompletion(Arc<Mutex<Vec<ActivityEvent>>>);
+    impl ActivitySink for RefuseCompletion {
+        fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+            self.0.lock().unwrap().push(event.clone());
+            if event.result == ActivityOutcome::Started {
+                Ok(())
+            } else {
+                Err("fixture could not record completion".into())
+            }
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("source.txt").unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"original body").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(RefuseCompletion(events.clone()));
+    let source = files.metadata(&source_path).unwrap();
+    let (copy, operation) = files
+        .duplicate(&source, Actor::Agent, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert_eq!(
+        operation.activity,
+        HookStatus::Failed("fixture could not record completion".into())
+    );
+    assert_ne!(source.id, copy.id);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for entry in [&source, &copy] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, 32).unwrap(), b"original body");
+    }
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Succeeded);
+    assert!(events.iter().all(|event| {
+        event.transaction_id == operation.transaction_id && event.action_id == "files.duplicate"
+    }));
 }
 
 #[test]
@@ -879,6 +1184,130 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
     assert!(service
         .metadata(&Location::parse("project.txt").unwrap())
         .is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_actions_use_the_same_resource_across_sandbox_rename_and_reopen() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("project.txt").unwrap();
+    fs::write(temp.path().join(source.as_str()), b"kept body").unwrap();
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let open = || {
+        FilesService::new(SandboxProvider::new(temp.path()).unwrap(), full_capabilities())
+            .with_workspace_sink(workspace.clone())
+    };
+    let mut service = open();
+    let original = service.metadata(&source).unwrap();
+    let added = FilesActionApi::execute(
+        &mut service,
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        added,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    let (renamed, _) = service
+        .rename(&original, &FileName::parse("new name.txt").unwrap(), Actor::User)
+        .unwrap();
+    drop(service);
+
+    let mut reopened = open();
+    let current = reopened.metadata(&renamed.child_location()).unwrap();
+    assert_eq!(current.id, original.id);
+    let removed = FilesActionApi::execute(
+        &mut reopened,
+        FilesActionCall::RemoveFromWorkspace {
+            resource: current.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        removed,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert!(references.lock().unwrap().is_empty());
+    assert_eq!(reopened.read_file(&current.child_location()).unwrap(), b"kept body");
+}
+
+#[test]
+fn workspace_actions_reject_a_stale_selection_after_same_name_replacement() {
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let mut service = memory_service().with_workspace_sink(workspace);
+    let location = Location::parse("project.txt").unwrap();
+    let original = service.provider_mut().insert_file(&location, b"original").unwrap();
+    service.add_to_workspace(&original, "project", Actor::User).unwrap();
+    let (trashed, _) = service.trash(&original, Actor::User).unwrap();
+    let replacement = service.provider_mut().insert_file(&location, b"replacement").unwrap();
+
+    for call in [
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "another project".into(),
+        },
+        FilesActionCall::RemoveFromWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+    ] {
+        assert_eq!(
+            FilesActionApi::execute(&mut service, call, Actor::User).unwrap_err().kind,
+            FilesErrorKind::Conflict
+        );
+    }
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, replacement.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"replacement");
+    assert_eq!(service.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
+fn workspace_remove_refusal_is_recorded_and_preserves_the_existing_reference() {
+    struct AddOnly(WorkspaceRecorder);
+
+    impl WorkspaceReferenceSink for AddOnly {
+        fn add_reference(&mut self, workspace: &str, id: crate::ResourceId) -> Result<(), String> {
+            self.0.add_reference(workspace, id)
+        }
+    }
+
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let mut service = memory_service()
+        .with_workspace_sink(AddOnly(workspace))
+        .with_activity_sink(activity);
+    let location = Location::parse("project.txt").unwrap();
+    let entry = service.provider_mut().insert_file(&location, b"content").unwrap();
+    service.add_to_workspace(&entry, "project", Actor::User).unwrap();
+
+    let error = service
+        .remove_from_workspace(&entry, "project", Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::WorkspaceUnavailable);
+    assert_eq!(*references.lock().unwrap(), [("project".into(), entry.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, entry.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"content");
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[1].action_id, "files.remove_from_workspace");
+    assert_eq!(
+        events[1].result,
+        ActivityOutcome::Failed(FilesErrorKind::WorkspaceUnavailable)
+    );
 }
 
 #[test]
@@ -1274,17 +1703,19 @@ fn files_component_opens_selected_long_japanese_name_by_resource_id() {
     let mut canvas = FilesComponentCanvas::default();
     component.draw(
         &mut canvas,
-        FilesCanvasRect::new(0, 0, 120, 180),
+        FilesCanvasRect::new(0, 0, 160, 180),
         "This folder is empty.",
         Locale::JaJp,
     );
-    let row_label = format!("F: {LONG_NAME}");
     let row_index = canvas
         .texts
         .iter()
-        .position(|text| text == &row_label)
-        .expect("the canvas receives the original name for its clipped row bounds");
-    assert!(canvas.text_bounds[row_index].width < LONG_NAME.chars().count() as i32);
+        .position(|text| {
+            text.strip_prefix("F: …")
+                .is_some_and(|tail| !tail.is_empty() && LONG_NAME.ends_with(tail))
+        })
+        .expect("the canvas receives a shortened name with the original suffix");
+    assert!(canvas.text_bounds[row_index].width < 7 * LONG_NAME.chars().count() as i32);
     assert_eq!(canvas.selected_rows, 1);
     let inspector = component.state().layout().inspector.unwrap();
     assert_eq!(inspector.id, selected.id);
@@ -1687,6 +2118,74 @@ fn files_component_refresh_shows_external_entry_and_keeps_selection_inspector() 
         .iter()
         .any(|text| text.contains("c-current.txt")));
     assert!(canvas.texts.iter().any(|text| text == "a-first.txt"));
+}
+
+#[test]
+fn files_component_displays_failed_navigation_until_a_successful_read() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("available")).unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::root());
+    let missing = Location::parse("missing").unwrap();
+    let failure = component.navigate(missing).unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::NotFound);
+    let mut canvas = FilesComponentCanvas::default();
+    let bounds = FilesCanvasRect::new(0, 0, 640, 360);
+    let error = localization::error_message(Locale::EnUs, &failure);
+    component.draw(&mut canvas, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(canvas.texts.contains(&error));
+    assert!(!canvas.texts.iter().any(|text| text == "This folder is empty."));
+
+    component.clear_selection();
+    let mut after_clear = FilesComponentCanvas::default();
+    component.draw(&mut after_clear, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(after_clear.texts.contains(&error));
+    assert!(!after_clear.texts.iter().any(|text| text == "This folder is empty."));
+
+    assert!(component.navigate_parent().unwrap());
+    let mut recovered = FilesComponentCanvas::default();
+    component.draw(
+        &mut recovered,
+        bounds,
+        "This folder is empty.",
+        Locale::EnUs,
+    );
+    assert!(!recovered.texts.contains(&error));
+    assert_eq!(component.state().entries[0].name.as_str(), "available");
+    component
+        .navigate(Location::parse("available").unwrap())
+        .unwrap();
+    let mut empty = FilesComponentCanvas::default();
+    component.draw(&mut empty, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(empty.texts.iter().any(|text| text == "This folder is empty."));
+}
+
+#[test]
+fn files_component_displays_failure_returning_to_a_removed_parent() {
+    let temp = TempSandbox::new();
+    fs::create_dir_all(temp.path().join("parent/child")).unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::parse("parent/child").unwrap());
+    component.refresh().unwrap();
+    fs::remove_dir(temp.path().join("parent/child")).unwrap();
+    fs::remove_dir(temp.path().join("parent")).unwrap();
+    let failure = component.navigate_parent().unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::NotFound);
+    let mut canvas = FilesComponentCanvas::default();
+    component.draw(
+        &mut canvas,
+        FilesCanvasRect::new(0, 0, 640, 360),
+        "This folder is empty.",
+        Locale::JaJp,
+    );
+    let error = localization::error_message(Locale::JaJp, &failure);
+    assert!(canvas.texts.contains(&error));
 }
 
 #[test]
@@ -3327,6 +3826,66 @@ fn files_component_copies_selected_resource_within_visible_folder_and_selects_co
 }
 
 #[test]
+fn files_component_copy_to_another_folder_keeps_the_source_view_after_conflict() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("archive")).unwrap();
+    fs::write(temp.path().join("report.txt"), b"source").unwrap();
+    fs::write(temp.path().join("archive/report.txt"), b"occupied").unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::root());
+    component.refresh().unwrap();
+    let source = component
+        .state()
+        .entries
+        .iter()
+        .find(|entry| entry.name.as_str() == "report.txt")
+        .unwrap()
+        .id;
+    component.select(source, false).unwrap();
+    let archive = Location::parse("archive").unwrap();
+    let cancellation = CancellationToken::new();
+    let conflict = component
+        .copy_selected(
+            &archive,
+            &FileName::parse("report.txt").unwrap(),
+            Actor::User,
+            &cancellation,
+        )
+        .unwrap_err();
+    assert_eq!(conflict.kind, FilesErrorKind::Conflict);
+    assert_eq!(component.state().focused, Some(source));
+    assert_file_bytes(temp.path().join("archive/report.txt"), b"occupied");
+
+    let (copied, operation) = component
+        .copy_selected(
+            &archive,
+            &FileName::parse("report-copy.txt").unwrap(),
+            Actor::User,
+            &cancellation,
+        )
+        .unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert_ne!(copied.id, source);
+    assert_eq!(component.state().location, Location::root());
+    assert_eq!(component.state().focused, Some(source));
+    assert!(!component
+        .state()
+        .entries
+        .iter()
+        .any(|row| row.id == copied.id));
+    assert_file_bytes(temp.path().join("report.txt"), b"source");
+    assert_file_bytes(temp.path().join("archive/report.txt"), b"occupied");
+
+    component.navigate(archive).unwrap();
+    component.select(copied.id, false).unwrap();
+    let (contents, _) = component.open_selected(Actor::User).unwrap().unwrap();
+    assert_eq!(contents, b"source");
+}
+
+#[test]
 fn files_component_moves_selected_resource_within_visible_folder_and_updates_row() {
     const CONTENTS: &[u8] = b"same-folder move preserves the resource";
 
@@ -3503,6 +4062,48 @@ fn files_component_moves_selected_resource_to_another_folder_and_reads_it() {
     assert!(component.state().entries.is_empty());
     assert!(!temp.path().join("source/original.txt").exists());
     assert_file_bytes(temp.path().join("destination/moved.txt"), CONTENTS);
+}
+
+#[test]
+fn files_component_move_out_keeps_the_other_selected_resource_openable() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("archive")).unwrap();
+    fs::write(temp.path().join("keep.txt"), b"keep here").unwrap();
+    fs::write(temp.path().join("move.txt"), b"move away").unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::root());
+    component.refresh().unwrap();
+    let resource = |name| {
+        component
+            .state()
+            .entries
+            .iter()
+            .find(|entry| entry.name.as_str() == name)
+            .unwrap()
+            .id
+    };
+    let retained = resource("keep.txt");
+    let moved = resource("move.txt");
+    component.select(retained, false).unwrap();
+    component.select(moved, true).unwrap();
+    let (entry, _) = component
+        .move_selected(
+            &Location::parse("archive").unwrap(),
+            &FileName::parse("moved.txt").unwrap(),
+            Actor::User,
+        )
+        .unwrap();
+    assert_eq!(entry.id, moved);
+    assert_eq!(component.state().selected, [retained].into_iter().collect());
+    assert_eq!(component.state().focused, Some(retained));
+    component.refresh().unwrap();
+    assert_eq!(component.state().focused, Some(retained));
+    let (contents, _) = component.open_selected(Actor::User).unwrap().unwrap();
+    assert_eq!(contents, b"keep here");
+    assert_file_bytes(temp.path().join("archive/moved.txt"), b"move away");
 }
 
 #[test]
@@ -5102,6 +5703,45 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
 }
 
 #[test]
+fn sandbox_restore_records_applied_activity_without_claiming_a_trash_snapshot() {
+    let temp = TempSandbox::new();
+    let original = Location::parse("document.txt").unwrap();
+    fs::write(temp.path().join(original.as_str()), b"restored fixture contents").unwrap();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    let id = provider.metadata(&original).unwrap().id;
+    let trash = provider.trash(&original).unwrap();
+    assert_eq!(trash.id, id);
+    drop(provider);
+
+    let activity = ActivityRecorder::default();
+    let checkpoint = CheckpointRecorder::default();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone())
+    .with_checkpoint_hook(checkpoint.clone());
+    let (restored, result) = service.restore(id, Actor::User).unwrap();
+    assert_eq!(restored.id, id);
+    assert_eq!(result.outcome, OperationOutcome::Applied);
+    assert!(matches!(result.checkpoint, HookStatus::Failed(_)));
+    assert!(checkpoint.0.lock().unwrap().is_empty());
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transaction_id, result.transaction_id);
+    assert_eq!(events[0].action_id, "files.restore");
+    assert_eq!(events[0].target_resources.as_slice(), &[id]);
+    assert_eq!(events[0].destination.as_ref(), Some(&original));
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    drop(service);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&original).unwrap().id, id);
+    assert_eq!(reopened.read_file(&original, 100).unwrap(), b"restored fixture contents");
+    assert!(reopened.list_trash().unwrap().is_empty());
+}
+
+#[test]
 fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("report.txt").unwrap();
@@ -5240,6 +5880,85 @@ fn memory_trash_and_restore_keep_identity_and_conflict_state() {
             .unwrap(),
         b"data"
     );
+}
+
+#[test]
+fn memory_restore_as_preserves_nested_identity_and_refuses_overwrite() {
+    let mut service = memory_service();
+    let source = Location::parse("original").unwrap();
+    let nested = Location::parse("original/nested").unwrap();
+    let destination = Location::parse("destination").unwrap();
+    let name = FileName::parse("restored").unwrap();
+    let provider = service.provider_mut();
+    let original = provider.insert_folder(&source).unwrap();
+    provider.insert_folder(&nested).unwrap();
+    provider.insert_folder(&destination).unwrap();
+    let original_file = provider
+        .insert_file(
+            &nested.join(&FileName::parse("report.txt").unwrap()),
+            b"original",
+        )
+        .unwrap();
+    let occupied = destination.join(&name);
+    provider.insert_file(&occupied, b"keep").unwrap();
+    let item = provider.trash(&source).unwrap();
+
+    assert_eq!(
+        service
+            .restore_as(item.id, &destination, &name, Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::Conflict
+    );
+    assert_eq!(service.read_file(&occupied).unwrap(), b"keep");
+    assert_eq!(service.list_trash().unwrap(), vec![item.clone()]);
+
+    let alternate = FileName::parse("alternate").unwrap();
+    let (restored, operation) = service
+        .restore_as(item.id, &destination, &alternate, Actor::User)
+        .unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.location, destination);
+    let restored_nested = Location::parse("destination/alternate/nested").unwrap();
+    let children = service.list(&restored_nested).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, original_file.id);
+    assert_eq!(
+        service
+            .read_file(&restored_nested.join(&children[0].name))
+            .unwrap(),
+        b"original"
+    );
+    assert!(service.list_trash().unwrap().is_empty());
+}
+
+#[test]
+fn memory_restore_falls_back_only_when_the_original_parent_is_missing() {
+    let mut service = memory_service();
+    let parent = Location::parse("old").unwrap();
+    let source = Location::parse("old/item.txt").unwrap();
+    let provider = service.provider_mut();
+    provider.insert_folder(&parent).unwrap();
+    let original = provider.insert_file(&source, b"payload").unwrap();
+    let item = provider.trash(&source).unwrap();
+    let deleted_parent = provider.trash(&parent).unwrap();
+    provider.insert_file(&parent, b"replacement").unwrap();
+
+    let error = service.restore(item.id, Actor::User).unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::NotDirectory);
+    assert_eq!(service.read_file(&parent).unwrap(), b"replacement");
+    service.provider_mut().trash(&parent).unwrap();
+
+    let (restored, operation) = service.restore(item.id, Actor::User).unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert!(restored.location.is_root());
+    assert_eq!(restored.id, original.id);
+    let restored_path = restored.location.join(&restored.name);
+    assert_eq!(service.read_file(&restored_path).unwrap(), b"payload");
+    let trash = service.list_trash().unwrap();
+    assert!(trash.iter().all(|item| item.id != original.id));
+    assert!(trash.contains(&deleted_parent));
 }
 
 #[test]
@@ -5575,4 +6294,67 @@ fn sandbox_preview_reader_enforces_the_requested_byte_limit() {
         .read_file(&Location::parse("bounded.txt").unwrap(), 16)
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
+}
+
+#[test]
+fn in_memory_copy_cannot_put_a_folder_inside_itself() {
+    let mut provider = InMemoryProvider::new();
+    let source = Location::parse("source").unwrap();
+    let nested = Location::parse("source/nested").unwrap();
+    provider.insert_folder(&source).unwrap();
+    let nested_entry = provider.insert_folder(&nested).unwrap();
+    let name = FileName::parse("copy").unwrap();
+
+    let root_error = provider
+        .copy(&Location::root(), &nested, &name, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(root_error.kind, FilesErrorKind::InvalidLocation);
+
+    let error = provider
+        .copy(&source, &nested, &name, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
+    assert_eq!(provider.list(&source).unwrap(), vec![nested_entry]);
+    assert!(provider.list(&nested).unwrap().is_empty());
+}
+
+#[test]
+fn in_memory_move_cannot_relocate_the_root() {
+    let mut provider = InMemoryProvider::new();
+    let root = Location::root();
+    let source = Location::parse("source").unwrap();
+    let original = provider.insert_folder(&source).unwrap();
+    let error = provider
+        .move_item(&root, &source, &FileName::parse("root").unwrap())
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::InvalidLocation);
+    assert_eq!(provider.list(&root).unwrap(), vec![original]);
+    assert!(provider.list(&source).unwrap().is_empty());
+}
+
+#[test]
+fn in_memory_copy_checks_token_after_the_final_activity_poll() {
+    let mut provider = InMemoryProvider::new();
+    let root = Location::root();
+    let source = Location::parse("source").unwrap();
+    let original = provider.insert_file(&source, b"payload").unwrap();
+    let cancellation = CancellationToken::new();
+    let mut checks = 0;
+    let error = provider
+        .copy_cancellable(
+            &source,
+            &root,
+            &FileName::parse("copy").unwrap(),
+            &cancellation,
+            &mut || {
+                checks += 1;
+                if checks == 3 {
+                    cancellation.cancel();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    assert_eq!(provider.list(&root).unwrap(), vec![original]);
 }

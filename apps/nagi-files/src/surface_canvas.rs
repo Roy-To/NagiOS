@@ -156,7 +156,7 @@ const ELLIPSIS: char = '\u{2026}';
 
 /// Returns the part of `value` that fits `max_width` unscaled pixels, and the
 /// ellipsis to draw after it when the line had to be shortened. A box too
-/// narrow for an ellipsis keeps the clipped text.
+/// narrow for an ellipsis keeps only the complete glyphs that fit.
 fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
     let ellipsis_width = i32::from(glyph(ELLIPSIS).width);
     let mut used = 0;
@@ -170,7 +170,7 @@ fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
             return if ellipsis_width <= max_width {
                 (&value[..shortened], Some(ELLIPSIS))
             } else {
-                (value, None)
+                (&value[..index], None)
             };
         }
         used += i32::from(glyph.advance);
@@ -239,6 +239,27 @@ mod tests {
 
     mod focus_outline {
         include!("../../../tests/fixtures/focus_outline.rs");
+    }
+
+    #[test]
+    fn narrow_text_bounds_draw_only_whole_glyphs() {
+        for (width, value, expected) in [(6, "AB", ""), (8, "AB", "A"), (7, "A", "A")] {
+            assert_eq!(fit_line(value, width), (expected, None));
+            let render = |text| {
+                let mut canvas = FilesSurfaceCanvas::for_assignment(16, 12).unwrap();
+                canvas.text(
+                    FilesCanvasRect::new(1, 1, width, 9),
+                    text,
+                    TypeRole::Caption,
+                    ColorRole::TextPrimary,
+                );
+                canvas
+            };
+            assert_eq!(
+                render(value).rgba8_pixels(),
+                render(expected).rgba8_pixels()
+            );
+        }
     }
 
     #[test]
