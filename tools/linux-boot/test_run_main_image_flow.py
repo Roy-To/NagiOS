@@ -129,3 +129,30 @@ class PointerLaunchTests(unittest.TestCase):
             call.move_pointer(290, 190), baseline, call.click_pointer(),
             call.settle(Path("report/04-files-closed.png"), require_stable=True),
         ])
+
+    def test_notes_pointer_path_saves_title_and_body_and_closes_in_both_locales(self):
+        for locale, close_x in (("en", 225), ("ja", 195)):
+            with self.subTest(locale=locale):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"guest frame"
+                runner = flow.Flow(Path("bundle"), Path("report"), locale, pointer_launch=True)
+                runner.exercise_notes(guest)
+                runner.close_to_desktop(guest, "notes")
+                baseline = call.settle(Path("fixture/pending.png"),
+                                       require_stable=True, accept_unchanged=True)
+                self.assertEqual(guest.mock_calls, [
+                    call.move_pointer(40, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/01-notes-title-form.png"), require_stable=True),
+                    call.type(flow.NOTE_TITLE),
+                    call.settle(Path("report/02-notes-title.png"), require_stable=True),
+                    call.move_pointer(40, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/03-notes-title-saved.png"), require_stable=True),
+                    call.move_pointer(105, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/04-notes-body-form.png"), require_stable=True),
+                    call.type(flow.NOTE_BODY),
+                    call.settle(Path("report/05-notes-body.png"), require_stable=True),
+                    call.move_pointer(40, 6), baseline, call.click_pointer(),
+                    call.settle(Path("report/06-notes-saved.png"), require_stable=True),
+                    call.move_pointer(close_x, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/07-notes-closed.png"), require_stable=True),
+                ])

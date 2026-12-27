@@ -38,6 +38,7 @@ DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
                  "settings": (264, 59), "home": (56, 139)}
 # Close controls in the Calendar and Files bottom rows at 320 × 200.
 POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
+NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
 
 
 class FlowError(RuntimeError):
@@ -299,16 +300,7 @@ class Flow:
         self.shot(guest, "desktop", "desktop after first sign-in")
 
         self.opened["notes"] = self.opened_app(guest, "notes", "notes-empty", "Notes opened")
-        guest.keys("ret")
-        guest.type(NOTE_TITLE)
-        self.shot(guest, "notes-title", "Notes title typed")
-        guest.keys("ret")
-        guest.pause()
-        guest.keys("tab")
-        guest.pause()
-        guest.type(NOTE_BODY)
-        guest.keys("ret")
-        self.shot(guest, "notes-saved", "note saved")
+        self.exercise_notes(guest)
         self.reopen(guest, "notes")
 
         self.opened["calendar"] = self.opened_app(
@@ -327,6 +319,35 @@ class Flow:
         self.shot(guest, "sign-out-focused", "Sign out focused")
         guest.keys("ret")
         self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
+
+    def exercise_notes(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # New and both Save buttons occupy the first slot. The compact
+            # body editor draws its controls at the top of the surface.
+            self.click_after_stable_frame(guest, (40, 55))
+            self.shot(guest, "notes-title-form", "Notes title form opened", require_stable=True)
+            guest.type(NOTE_TITLE)
+            self.shot(guest, "notes-title", "Notes title typed", require_stable=True)
+            self.click_after_stable_frame(guest, (40, 55))
+            self.shot(guest, "notes-title-saved", "Notes title saved", require_stable=True)
+            self.click_after_stable_frame(guest, (105, 55))
+            self.shot(guest, "notes-body-form", "Notes body form opened", require_stable=True)
+            guest.type(NOTE_BODY)
+            self.shot(guest, "notes-body", "Notes body typed", require_stable=True)
+            self.click_after_stable_frame(guest, (40, 6))
+            self.shot(guest, "notes-saved", "note saved", require_stable=True)
+            return
+
+        guest.keys("ret")
+        guest.type(NOTE_TITLE)
+        self.shot(guest, "notes-title", "Notes title typed")
+        guest.keys("ret")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        guest.type(NOTE_BODY)
+        guest.keys("ret")
+        self.shot(guest, "notes-saved", "note saved")
 
     def exercise_calendar(self, guest: Guest) -> None:
         if self.pointer_launch:
@@ -384,7 +405,9 @@ class Flow:
         guest.pause()
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
-        close_point = POINTER_CLOSE.get(app) if self.pointer_launch else None
+        close_point = None
+        if self.pointer_launch:
+            close_point = NOTES_POINTER_CLOSE[self.locale] if app == "notes" else POINTER_CLOSE.get(app)
         if close_point is None:
             guest.keys("esc")
         else:
