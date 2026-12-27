@@ -123,7 +123,8 @@ impl<'owner> NotesObject<'owner> {
         if !FileType::from_raw_mode(metadata.st_mode).is_file() {
             return Err(NotesObjectError::Denied);
         }
-        if metadata.st_size < 0 || metadata.st_size as u64 > (MAX_PROFILE_OBJECT_BYTES as u64 + 24)
+        if metadata.st_size < 0
+            || metadata.st_size as u64 > super::snapshot::MAX_NOTES_SNAPSHOT_RECORD_BYTES as u64
         {
             return Err(NotesObjectError::Unavailable);
         }
@@ -144,7 +145,8 @@ impl<'owner> NotesObject<'owner> {
             if count == 0 {
                 break;
             }
-            if bytes.len().saturating_add(count) > MAX_PROFILE_OBJECT_BYTES {
+            if bytes.len().saturating_add(count) > super::snapshot::MAX_NOTES_SNAPSHOT_RECORD_BYTES
+            {
                 return Err(NotesObjectError::Unavailable);
             }
             bytes
@@ -517,6 +519,49 @@ mod tests {
         let reopened_fd = directory.open();
         let reopened = NotesObject::new(&reopened_fd, id, false, budget);
         assert_eq!(reopened.read().unwrap(), b"updated-index");
+    }
+
+    #[test]
+    fn notes_object_reopens_payloads_at_the_full_notes_limit() {
+        let directory = TestDirectory::new();
+        let id = ObjectId(0xbeef);
+        let budget = Duration::from_secs(60);
+        let writer_fd = directory.open();
+        let mut writer = NotesObject::new(&writer_fd, id, true, budget);
+
+        for (tag, size) in [
+            (
+                0x31,
+                MAX_PROFILE_OBJECT_BYTES - super::super::snapshot::HEADER_LEN as usize,
+            ),
+            (
+                0x52,
+                MAX_PROFILE_OBJECT_BYTES - super::super::snapshot::HEADER_LEN as usize + 1,
+            ),
+            (0x73, MAX_PROFILE_OBJECT_BYTES),
+        ] {
+            let payload = vec![tag; size];
+            writer.write(&payload).unwrap();
+
+            let reopened_fd = directory.open();
+            let mut reopened = NotesObject::new(&reopened_fd, id, false, budget);
+            reopened
+                .initialize(b"must not replace the saved index", |bytes| {
+                    assert_eq!(bytes, payload.as_slice());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(reopened.read().unwrap(), payload);
+        }
+
+        let previous = vec![0x94; MAX_PROFILE_OBJECT_BYTES];
+        writer.write(&previous).unwrap();
+        let oversized = vec![0xa5; MAX_PROFILE_OBJECT_BYTES + 1];
+        assert_eq!(writer.write(&oversized), Err(NotesObjectError::Unavailable));
+
+        let reopened_fd = directory.open();
+        let reopened = NotesObject::new(&reopened_fd, id, false, budget);
+        assert_eq!(reopened.read().unwrap(), previous);
     }
 
     #[test]

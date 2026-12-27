@@ -24,7 +24,9 @@ const TAINT_FILE: &str = ".nagi-data-snapshot-store.tainted";
 const PRIVATE_FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 const FILE_MAGIC: &[u8; 8] = b"NAGSNP01";
 const FILE_MAGIC_PREFIX: &[u8] = b"NAGSNP";
-const HEADER_LEN: u64 = 24;
+pub(crate) const HEADER_LEN: u64 = 24;
+pub(crate) const MAX_NOTES_SNAPSHOT_RECORD_BYTES: usize =
+    MAX_NOTES_SNAPSHOT_BYTES + HEADER_LEN as usize;
 const TEMP_OPEN_ATTEMPTS: usize = 16;
 
 /// Candidate limit follows the existing service request/response payload cap.
