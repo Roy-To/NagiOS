@@ -30,6 +30,11 @@ DEVELOPMENT_LOGIN_MARKERS = (
     "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATED",
     "NAGI_DEV_TASK24_C1_INITIAL_SESSION_DENIED",
 )
+DEVELOPMENT_TERMINAL_MARKERS = (
+    "nagi.dev_terminal_session_end",
+    "NAGI_DEV_TERMINAL_SESSION_REVOKED",
+    "NAGI_DEV_TERMINAL_STORAGE_END_FAILED",
+)
 VALID_PROFILES = frozenset({"debug", "release"})
 NON_LINKED_TARGET_KINDS = frozenset({"custom-build", "proc-macro"})
 ISOLATED_TARGET_PREFIX = "task24-release-pid1-"
@@ -340,6 +345,11 @@ def validate_login_markers(executable: bytes, profile: str) -> dict[str, int]:
     retained = [marker for marker, count in counts.items() if count]
     if selected_profile == "release" and retained:
         raise GateError("release ELF retained Task24 Login markers: " + ", ".join(retained))
+    if selected_profile == "release":
+        retained_terminal = [marker for marker in DEVELOPMENT_TERMINAL_MARKERS
+                             if marker.encode("ascii") in executable]
+        if retained_terminal:
+            raise GateError("release ELF retained Terminal test markers: " + ", ".join(retained_terminal))
     return counts
 
 

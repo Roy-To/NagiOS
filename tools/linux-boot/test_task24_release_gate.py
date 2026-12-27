@@ -307,5 +307,19 @@ class DevelopmentLoginMarkerTests(unittest.TestCase):
                 self.assertEqual(validate_login_markers(data, "debug")[marker], 1)
 
 
+    def test_each_development_terminal_marker_fails_the_release_gate(self):
+        for marker in (
+            "nagi.dev_terminal_session_end",
+            "NAGI_DEV_TERMINAL_SESSION_REVOKED",
+            "NAGI_DEV_TERMINAL_STORAGE_END_FAILED",
+        ):
+            with self.subTest(marker=marker):
+                data = b"\0" + marker.encode("ascii") + b"\0"
+                with self.assertRaisesRegex(GateError, marker):
+                    validate_login_markers(data, "release")
+                self.assertEqual(validate_login_markers(data, "debug"),
+                                 dict.fromkeys(DEVELOPMENT_LOGIN_MARKERS, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
