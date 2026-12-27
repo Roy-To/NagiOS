@@ -28,6 +28,15 @@ mod unix {
         fail_match: Option<&str>,
         fail_code: &str,
     ) -> (Output, Vec<String>, PathBuf) {
+        run_block_with_projects(block, fail_match, fail_code, None)
+    }
+
+    fn run_block_with_projects(
+        block: &str,
+        fail_match: Option<&str>,
+        fail_code: &str,
+        projects_override: Option<&Path>,
+    ) -> (Output, Vec<String>, PathBuf) {
         let unique = NEXT_FLOW.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("nagi-readme-flow-{}-{unique}", std::process::id()));
@@ -39,10 +48,10 @@ mod unix {
             &cargo,
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$NAGI_README_CARGO_LOG"
-if [ "$1" = init ]; then
-  last=
-  for arg in "$@"; do last="$arg"; done
-  mkdir -p "$last/src"
+if [ "$1" = add ] && [ -n "${NAGI_README_REQUIRE_MANIFEST:-}" ] \
+  && ! grep -Fxq '[workspace]' Cargo.toml; then
+  printf '%s\n' 'external sample is missing its own workspace' >&2
+  exit 96
 fi
 if [ "$1" = build ] && [ -n "${NAGI_README_REQUIRE_MANIFEST:-}" ] \
   && [ ! -f manifest.json ]; then
@@ -61,6 +70,15 @@ fi
         permissions.set_mode(0o755);
         fs::set_permissions(&cargo, permissions).unwrap();
 
+        if projects_override.is_some() {
+            let mktemp = root.join("mktemp");
+            fs::write(
+                &mktemp,
+                "#!/bin/sh\nprintf 'mktemp called\\n' >> \"$NAGI_README_CARGO_LOG\"\nexit 98\n",
+            )
+            .unwrap();
+            fs::set_permissions(&mktemp, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -78,7 +96,10 @@ fi
                     std::env::var("PATH").unwrap_or_default()
                 ),
             )
-            .env("NAGI_HOST_PROJECTS", &host_projects)
+            .env(
+                "NAGI_HOST_PROJECTS",
+                projects_override.unwrap_or(&host_projects),
+            )
             .env("NAGI_README_CARGO_LOG", &log);
         if block.contains("NAGI_HOST_PROJECTS") {
             command.env("NAGI_README_REQUIRE_MANIFEST", "1");
@@ -122,6 +143,14 @@ fi
         assert!(!calls.iter().any(|call| call.contains("hello-nagi-package")));
         assert!(!calls.iter().any(|call| call.contains("manifest validate")));
 
+        let (output, calls, root) = run_block(separate, Some("manifest validate"), "43");
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(output.status.code(), Some(43));
+        assert!(!calls.iter().any(|call| call.contains("build-hello")));
+        assert!(!calls
+            .iter()
+            .any(|call| call.contains("info hello-nagi.xapp")));
+
         let staged = block_containing("build-hello");
         let (output, calls, root) = run_block(staged, Some("--stage"), "42");
         fs::remove_dir_all(root).unwrap();
@@ -138,6 +167,67 @@ fi
     }
 
     #[test]
+    fn separate_project_reports_a_package_error_before_attempting_readback() {
+        let separate = block_containing("NAGI_HOST_PROJECTS");
+        let last_steps = |calls: &[String]| {
+            calls
+                .iter()
+                .filter_map(|call| {
+                    let (_, args) = call.split_once(" -- ")?;
+                    Some(args.to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        let validation = "manifest validate manifest-v1.json";
+        let pack = "build-hello bin/hello-nagi.napp hello-nagi.xapp";
+        let readback = "info hello-nagi.xapp";
+        for (failed, code, expected) in [
+            (pack, "44", vec![validation, pack]),
+            (readback, "45", vec![validation, pack, readback]),
+        ] {
+            let (output, calls, root) = run_block(separate, Some(failed), code);
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(output.status.code(), Some(code.parse().unwrap()));
+            let steps = last_steps(&calls);
+            assert_eq!(
+                steps.first().map(String::as_str),
+                Some("bin/hello-nagi.napp")
+            );
+            assert_eq!(&steps[1..], expected, "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn separate_project_rejects_a_checkout_directory_before_creating_any_files() {
+        let separate = block_containing("NAGI_HOST_PROJECTS");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        for directory in [Path::new("."), root, Path::new(env!("CARGO_MANIFEST_DIR"))] {
+            let (output, calls, scratch) =
+                run_block_with_projects(separate, None, "0", Some(directory));
+            fs::remove_dir_all(scratch).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{directory:?}: {calls:?}");
+            assert!(calls.is_empty());
+        }
+
+        let alias_root = std::env::temp_dir().join(format!(
+            "nagi-readme-alias-{}-{}",
+            std::process::id(),
+            NEXT_FLOW.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&alias_root).unwrap();
+        let alias = alias_root.join("checkout alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        let (output, calls, scratch) = run_block_with_projects(separate, None, "0", Some(&alias));
+        fs::remove_dir_all(scratch).unwrap();
+        fs::remove_dir_all(alias_root).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{calls:?}");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
     fn readme_success_flows_reach_validation_and_packaging() {
         let separate = block_containing("NAGI_HOST_PROJECTS");
         let (output, calls, root) = run_block(separate, None, "0");
@@ -147,6 +237,10 @@ fi
             .iter()
             .any(|call| call.contains("build --locked --offline")));
         assert!(calls.iter().any(|call| call.contains("manifest validate")));
+        assert!(calls.iter().any(|call| call.contains("build-hello")));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("info hello-nagi.xapp")));
 
         let staged = block_containing("build-hello");
         let (output, calls, root) = run_block(staged, None, "0");
