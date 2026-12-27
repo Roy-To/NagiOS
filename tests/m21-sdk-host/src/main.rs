@@ -10,7 +10,7 @@ use nagi_sdk::app_contract::{
 };
 use nagi_sdk::{AppSessionId, NodeId, HELLO_APP_ID};
 use std::error::Error;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -86,12 +86,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .expect("app registration");
     assert_eq!(app_id, sdk.identity.app_id());
     assert_eq!(app_id, HELLO_APP_ID);
+    // The Host fixture creates a fresh account for each run.
+    let mut random = [0_u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let fixture_account_input = format!("{:032x}", u128::from_le_bytes(random));
     let mut accounts = AccountStore::new();
     accounts
-        .add_account(b"fixture", Role::Standard, b"fixture-pass")
+        .add_account(b"fixture", Role::Standard, fixture_account_input.as_bytes())
         .expect("fixture account");
     let user = accounts
-        .authenticate(b"fixture", b"fixture-pass")
+        .authenticate(b"fixture", fixture_account_input.as_bytes())
         .expect("fixture session");
     registry
         .record_decision(&user, app_id, DECLARED.as_bytes(), GrantDecision::Allow)
