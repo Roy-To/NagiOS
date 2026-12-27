@@ -1,9 +1,10 @@
 //! The Settings consumer of the owner-issued profile snapshot.
 
-use super::codec::{decode, encode_replacement, DecodeError};
+use super::codec::{decode, encode_replacement, encode_update, DecodeError, ProfileChoiceUpdate};
 use nagi_localization::Locale;
 use nagi_model::ObjectId;
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
 use nagi_ui::ThemeMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,7 @@ impl ObservedPreferences {
         key: ObjectId,
         storage: &mut dyn SnapshotStorage<Error = E>,
         preferences: Preferences,
+        profile_choice: Option<ProfileChoiceUpdate>,
     ) -> Result<Revision, PreferencesError> {
         let (observed_key, snapshot) = self
             .current
@@ -81,11 +83,13 @@ impl ObservedPreferences {
         if *observed_key != key {
             return Err(PreferencesError::ReloadRequired);
         }
-        let (next, bytes) = encode_replacement(
-            snapshot.as_ref().map(|snapshot| snapshot.bytes.as_slice()),
-            preferences.locale,
-            preferences.theme,
-        )
+        let current = snapshot.as_ref().map(|snapshot| snapshot.bytes.as_slice());
+        let (next, bytes) = match profile_choice {
+            Some(update) => {
+                encode_update(current, preferences.locale, preferences.theme, Some(update))
+            }
+            None => encode_replacement(current, preferences.locale, preferences.theme),
+        }
         .map_err(PreferencesError::Invalid)?;
         let expected = snapshot.as_ref().map(|snapshot| snapshot.revision);
         match storage.compare_and_replace(key, expected, &bytes) {
@@ -157,8 +161,75 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
     pub(crate) fn save(&mut self, preferences: Preferences) -> Result<Revision, PreferencesError> {
         let observed = &mut self.observed;
         self.scope
-            .with_settings_storage(|key, storage| observed.save(key, storage, preferences))
+            .with_settings_storage(|key, storage| observed.save(key, storage, preferences, None))
             .map_err(|_| PreferencesError::Unavailable)?
+    }
+
+    pub(crate) fn save_profile_choice(
+        &mut self,
+        missing_locale: Locale,
+        update: ProfileChoiceUpdate,
+    ) -> Result<Revision, PreferencesError> {
+        let observed = &mut self.observed;
+        self.scope
+            .with_settings_storage(|key, storage| {
+                let (observed_key, snapshot) = observed
+                    .current
+                    .as_ref()
+                    .ok_or(PreferencesError::ReloadRequired)?;
+                if *observed_key != key {
+                    return Err(PreferencesError::ReloadRequired);
+                }
+                let preferences = match snapshot {
+                    Some(snapshot) => {
+                        let saved = decode(&snapshot.bytes).map_err(PreferencesError::Invalid)?;
+                        Preferences {
+                            locale: saved.preferences.locale,
+                            theme: saved.preferences.theme,
+                        }
+                    }
+                    None => Preferences {
+                        locale: missing_locale,
+                        theme: ThemeMode::Light,
+                    },
+                };
+                observed.save(key, storage, preferences, Some(update))
+            })
+            .map_err(|_| PreferencesError::Unavailable)?
+    }
+
+    /// Reauthorize the owner scope and read effective values from its object.
+    pub(crate) fn read_profile_settings(
+        &mut self,
+        missing_locale: Locale,
+    ) -> Result<Settings, PreferencesError> {
+        self.reload()?;
+        let (_, snapshot) = self
+            .observed
+            .current
+            .as_ref()
+            .ok_or(PreferencesError::ReloadRequired)?;
+        let saved = snapshot
+            .as_ref()
+            .map(|value| decode(&value.bytes))
+            .transpose()
+            .map_err(PreferencesError::Invalid)?;
+        let locale = saved
+            .as_ref()
+            .map_or(missing_locale, |value| value.preferences.locale);
+        Ok(Settings {
+            language: match locale {
+                Locale::EnUs => Language::EnUs,
+                Locale::JaJp => Language::JaJp,
+            },
+            notifications: saved
+                .as_ref()
+                .and_then(|value| value.preferences.notifications_enabled)
+                .unwrap_or(false),
+            model: saved
+                .and_then(|value| value.preferences.model_preference)
+                .unwrap_or(ModelPreference::Automatic),
+        })
     }
 }
 

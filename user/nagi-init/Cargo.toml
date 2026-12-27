@@ -112,6 +112,7 @@ nagi-slot-manifest = { path = "../../crates/nagi-slot-manifest", optional = true
 nagi-clipboard = { path = "../nagi-clipboard", optional = true }
 nagi-model-manager = { path = "../nagi-model-manager", optional = true }
 nagi-localization = { path = "../nagi-localization" }
+nagi-settings-watch-contract = { path = "../../crates/nagi-settings-watch-contract" }
 nagi-package = { path = "../nagi-package" }
 nagi-init-package-provider = { path = "../nagi-init-package-provider" }
 nagi-sdk = { path = "../../sdk/rust" }

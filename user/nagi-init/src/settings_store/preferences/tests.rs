@@ -73,7 +73,7 @@ fn saves_and_reopens_the_issued_settings_object() {
         Ok(ReadPreferences::Missing)
     );
     assert_eq!(
-        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Ok(Revision::new(1).unwrap())
     );
 
@@ -88,7 +88,7 @@ fn saves_and_reopens_the_issued_settings_object() {
     );
     assert_eq!(storage.writes, 1);
     assert_eq!(
-        reopened.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        reopened.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Ok(Revision::new(2).unwrap())
     );
 }
@@ -191,13 +191,15 @@ fn conflict_requires_reload_before_another_write() {
     let mut stale = ObservedPreferences::default();
     first.reload(OWNER_KEY, &storage).unwrap();
     stale.reload(OWNER_KEY, &storage).unwrap();
-    first.save(OWNER_KEY, &mut storage, DARK_JAPANESE).unwrap();
+    first
+        .save(OWNER_KEY, &mut storage, DARK_JAPANESE, None)
+        .unwrap();
     assert_eq!(
-        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::Conflict)
     );
     assert_eq!(
-        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::ReloadRequired)
     );
     assert_eq!(storage.writes, 2);
@@ -212,11 +214,11 @@ fn visible_bytes_do_not_turn_an_unknown_save_into_success() {
     let mut settings = ObservedPreferences::default();
     settings.reload(OWNER_KEY, &storage).unwrap();
     assert_eq!(
-        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::OutcomeUnknown)
     );
     assert_eq!(
-        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::ReloadRequired)
     );
     assert_eq!(
@@ -247,9 +249,74 @@ fn invalid_snapshot_cannot_be_replaced_as_if_missing() {
         let mut settings = ObservedPreferences::default();
         assert_eq!(settings.reload(OWNER_KEY, &storage), Err(error));
         assert_eq!(
-            settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+            settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
             Err(PreferencesError::ReloadRequired)
         );
         assert_eq!(storage.writes, 0);
     }
+}
+
+#[test]
+fn reads_and_writes_profile_choices_through_the_same_issued_snapshot() {
+    let mut store = SettingsStore::new(IssuedSettingsScope::default());
+    let defaults = Settings {
+        language: Language::JaJp,
+        notifications: false,
+        model: ModelPreference::Automatic,
+    };
+    assert_eq!(store.read_profile_settings(Locale::JaJp), Ok(defaults));
+    assert_eq!(store.save(DARK_JAPANESE), Ok(Revision::new(1).unwrap()));
+
+    let mut reopened = SettingsStore::new(store.scope);
+    assert_eq!(reopened.read_profile_settings(Locale::EnUs), Ok(defaults));
+    assert_eq!(
+        reopened.save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true)),
+        Ok(Revision::new(2).unwrap())
+    );
+    assert_eq!(
+        reopened.save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite)
+        ),
+        Ok(Revision::new(3).unwrap())
+    );
+
+    let mut restarted = SettingsStore::new(reopened.scope);
+    assert_eq!(
+        restarted.read_profile_settings(Locale::EnUs),
+        Ok(Settings {
+            language: Language::JaJp,
+            notifications: true,
+            model: ModelPreference::Lite,
+        })
+    );
+    assert_eq!(
+        restarted.reload(),
+        Ok(ReadPreferences::Restored {
+            preferences: DARK_JAPANESE,
+            invalid_locale: false,
+            invalid_theme: false,
+        })
+    );
+}
+
+#[test]
+fn unknown_profile_choice_write_needs_canonical_readback_before_saving() {
+    let mut store = SettingsStore::new(IssuedSettingsScope::default());
+    store.read_profile_settings(Locale::EnUs).unwrap();
+    store.scope.storage.publish_unknown = true;
+    let update = ProfileChoiceUpdate::Model(ModelPreference::Standard);
+    assert_eq!(
+        store.save_profile_choice(Locale::EnUs, update),
+        Err(PreferencesError::OutcomeUnknown)
+    );
+    assert_eq!(
+        store.save_profile_choice(Locale::EnUs, update),
+        Err(PreferencesError::ReloadRequired)
+    );
+    assert_eq!(store.scope.storage.writes, 1);
+    assert_eq!(
+        store.read_profile_settings(Locale::EnUs).unwrap().model,
+        ModelPreference::Standard
+    );
 }

@@ -107,3 +107,75 @@ fn rejects_zero_and_does_not_wrap_maximum_revision() {
     bytes[16..24].fill(0);
     assert_eq!(decode(&bytes).unwrap_err(), DecodeError::Corrupt);
 }
+
+#[test]
+fn rejects_unknown_profile_settings_without_replacing_the_snapshot() {
+    for payload in [
+        br#"{"schema":1,"locale":"en-US","theme":"light","notifications_enabled":"false"}"#
+            .as_slice(),
+        br#"{"schema":1,"locale":"en-US","theme":"light","model_preference":"other"}"#,
+        br#"{"schema":1,"locale":"en-US","theme":"light","model_preference":null}"#,
+    ] {
+        let bytes = container(1, payload);
+        assert!(decode(&bytes).is_err());
+        assert!(encode_replacement(Some(&bytes), Locale::JaJp, ThemeMode::Dark).is_err());
+    }
+}
+
+#[test]
+fn preserves_optional_profile_settings_during_legacy_updates() {
+    let old = container(2, br#"{"schema":1,"locale":"en-US","theme":"light"}"#);
+    let decoded = decode(&old).unwrap().preferences;
+    assert_eq!(decoded.notifications_enabled, None);
+    assert_eq!(decoded.model_preference, None);
+
+    for (token, expected) in [
+        ("automatic", ModelPreference::Automatic),
+        ("standard", ModelPreference::Standard),
+        ("lite", ModelPreference::Lite),
+    ] {
+        let payload = serde_json::json!({
+            "schema": 1,
+            "locale": "en-US",
+            "theme": "light",
+            "notifications_enabled": false,
+            "model_preference": token,
+            "future": {"keep": true}
+        });
+        let current = container(3, &serde_json::to_vec(&payload).unwrap());
+        let (revision, replacement) =
+            encode_replacement(Some(&current), Locale::JaJp, ThemeMode::Dark).unwrap();
+        let decoded = decode(&replacement).unwrap();
+        assert_eq!(revision.get(), 4);
+        assert_eq!(decoded.preferences.notifications_enabled, Some(false));
+        assert_eq!(decoded.preferences.model_preference, Some(expected));
+        assert_eq!(decoded.preferences.unknown["future"], payload["future"]);
+    }
+}
+
+#[test]
+fn updates_each_profile_choice_independently() {
+    let (_, enabled) = encode_update(
+        None,
+        Locale::JaJp,
+        ThemeMode::Dark,
+        Some(ProfileChoiceUpdate::Notifications(true)),
+    )
+    .unwrap();
+    let initial = decode(&enabled).unwrap().preferences;
+    assert_eq!(initial.notifications_enabled, Some(true));
+    assert_eq!(initial.model_preference, None);
+
+    let (_, updated) = encode_update(
+        Some(&enabled),
+        Locale::JaJp,
+        ThemeMode::Dark,
+        Some(ProfileChoiceUpdate::Model(ModelPreference::Lite)),
+    )
+    .unwrap();
+    let decoded = decode(&updated).unwrap().preferences;
+    assert_eq!(decoded.notifications_enabled, Some(true));
+    assert_eq!(decoded.model_preference, Some(ModelPreference::Lite));
+    assert_eq!(decoded.locale, Locale::JaJp);
+    assert_eq!(decoded.theme, ThemeMode::Dark);
+}
