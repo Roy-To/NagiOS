@@ -652,6 +652,7 @@ fn files_rename_trash_and_restore_replace_search_candidates() {
 fn notes_feed_search_activity_and_wayback_with_canonical_ids() {
     let host = IntegratedHost::new().unwrap();
     let note = create_note(&host, "統合ノート Integration", "横断検索 searchable body");
+    host.notes.close_note(note.id).unwrap();
 
     let japanese = host.search("横断検索", Locale::JaJp).unwrap();
     let note_result = japanese
@@ -1112,28 +1113,39 @@ fn notes_restore_as_copy_keeps_reference_targets_and_distinct_history() {
         .add_file_reference(&session, target, "synthetic link".to_owned())
         .unwrap();
     let original = session.flush().unwrap();
-    host.notes.close_note(original.id).unwrap();
+    assert_eq!(host.notes.close_note(original.id).unwrap(), original);
 
     let copy = host
         .notes
         .restore_as_copy(original.id, original.revision)
         .unwrap();
+    // The copy's flush waits for storage. Closing also joins its Activity worker.
+    let closed_copy = host.notes.close_note(copy.id).unwrap();
+    assert_eq!(closed_copy, copy);
     assert_ne!(copy.id, original.id);
     assert_ne!(copy.blocks[0].id, original.blocks[0].id);
     assert_eq!(copy.blocks[0].kind, original.blocks[0].kind);
     assert_eq!(host.notes.get_note(original.id).unwrap(), original);
 
+    let mut references = Vec::new();
     for note in [original, copy] {
         let reference = host
             .history
             .note_snapshot_ref(note.id, note.revision)
             .unwrap()
-            .expect("saved note has a distinct history reference");
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing history reference for note {:?} revision {}",
+                    note.id, note.revision
+                )
+            });
+        references.push(reference);
         assert_eq!(
             host.history.load_note_snapshot(reference).unwrap(),
             Some(note)
         );
     }
+    assert_ne!(references[0], references[1]);
 }
 
 #[test]
