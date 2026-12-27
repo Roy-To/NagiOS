@@ -104,7 +104,7 @@ fn run() -> Result<(), String> {
         );
         if let Some(result) = common_result {
             if let Err(error) = result {
-                println!("{}", localized_error(locale, &error));
+                report_preview_error(&mut app, locale, &error, false);
             }
             continue;
         }
@@ -144,11 +144,7 @@ fn run() -> Result<(), String> {
             _ => Err(FilesError::new(FilesErrorKind::InvalidLocation)),
         };
         if let Err(error) = result {
-            if command == "save" && error.kind == FilesErrorKind::PartialFailure {
-                println!("{}", save_requires_reopen_message(locale));
-            } else {
-                println!("{}", localized_error(locale, &error));
-            }
+            report_preview_error(&mut app, locale, &error, command == "save");
         }
     }
     Ok(())
@@ -188,6 +184,12 @@ fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
 }
 
 fn render(app: &FilesApp, locale: Locale) {
+    let here = render_breadcrumbs(&app.state.breadcrumbs, locale);
+    println!("\n{here}");
+    println!("{}", render_listing(app, locale));
+}
+
+fn render_listing(app: &FilesApp, locale: Locale) -> String {
     let layout = app.state.layout();
     let message = match app.state.load_state {
         nagi_files::ViewLoadState::Error(kind) => localized_error(locale, &FilesError::new(kind)),
@@ -195,9 +197,7 @@ fn render(app: &FilesApp, locale: Locale) {
             .unwrap_or("This folder is empty.")
             .to_owned(),
     };
-    let here = render_breadcrumbs(&app.state.breadcrumbs, locale);
-    println!("\n{here}");
-    println!("{}", render_three_pane(&layout, &message, locale));
+    render_three_pane(&layout, &message, locale)
 }
 
 fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
@@ -507,9 +507,69 @@ fn localized_error(locale: Locale, error: &FilesError) -> String {
     localization::error_message(locale, error)
 }
 
+fn report_preview_error(app: &mut FilesApp, locale: Locale, error: &FilesError, save_command: bool) {
+    if error.kind == FilesErrorKind::PartialFailure {
+        app.state.navigate_to(app.state.location.clone());
+        app.state.load_state = nagi_files::ViewLoadState::Error(error.kind);
+    }
+    if save_command && error.kind == FilesErrorKind::PartialFailure {
+        println!("{}", save_requires_reopen_message(locale));
+    } else {
+        println!("{}", localized_error(locale, error));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nagi_files::{InMemoryProvider, ViewLoadState};
+
+    #[test]
+    fn preview_requires_a_fresh_listing_after_partial_failure() {
+        let mut provider = InMemoryProvider::new();
+        let folder = Location::parse("archive").unwrap();
+        provider.insert_folder(&folder).unwrap();
+        let location = Location::parse("archive/report.txt").unwrap();
+        let entry = provider.insert_file(&location, b"before").unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            folder.clone(),
+            CapabilityRight::Enumerate,
+        )]);
+        let mut service = FilesService::new(provider, rights);
+        let mut app = FilesApp::new(folder.clone());
+        app.refresh(&mut service).unwrap();
+        app.state.select(entry.id, false).unwrap();
+
+        report_preview_error(
+            &mut app,
+            Locale::EnUs,
+            &FilesError::new(FilesErrorKind::Conflict),
+            false,
+        );
+        assert_eq!(app.state.focused, Some(entry.id));
+        report_preview_error(
+            &mut app,
+            Locale::EnUs,
+            &FilesError::new(FilesErrorKind::PartialFailure),
+            false,
+        );
+        assert_eq!(app.state.location, folder);
+        assert!(app.state.entries.is_empty());
+        assert!(app.state.selected.is_empty());
+        assert_eq!(
+            app.state.load_state,
+            ViewLoadState::Error(FilesErrorKind::PartialFailure)
+        );
+        let failed_listing = render_listing(&app, Locale::EnUs);
+        let error = FilesError::new(FilesErrorKind::PartialFailure);
+        assert!(failed_listing.contains(&localized_error(Locale::EnUs, &error)));
+        assert!(!failed_listing.contains("This folder is empty."));
+
+        app.refresh(&mut service).unwrap();
+        assert!(render_listing(&app, Locale::EnUs).contains("report.txt"));
+        assert_eq!(app.state.entries[0].id, entry.id);
+        assert_eq!(app.state.focused, None);
+    }
 
     #[test]
     fn render_breadcrumbs_localizes_japanese_root() {

@@ -126,7 +126,11 @@ fn host_preview_requires_reopening_the_same_file_after_an_uncertain_save() {
         "enumerate,read,write",
         "en-US",
         format!(
-            "select 1\nsave {}\nsave premature\nopen 2\nsave still premature\nopen 1\nsave recovered\nquit\n",
+            concat!(
+                "select 1\nsave {}\nopen 1\nrefresh\nselect 1\nsave premature\n",
+                "refresh\nopen 2\nselect 1\nsave still premature\n",
+                "refresh\nopen 1\nselect 1\nsave recovered\nquit\n",
+            ),
             "x".repeat(8192)
         )
         .as_bytes(),
@@ -151,7 +155,7 @@ fn host_preview_failed_reopen_cannot_clear_an_uncertain_save() {
     let sandbox = PreviewSandbox::new();
     fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
     let commands = format!(
-        "select 1\nsave {}\nrefresh\nopen 1\nsave premature\nquit\n",
+        "select 1\nsave {}\nrefresh\nopen 1\nselect 1\nsave premature\nquit\n",
         "x".repeat(8192)
     );
     let output = run_size_limited_preview(
@@ -187,8 +191,8 @@ fn host_preview_needs_a_fresh_read_of_the_same_file_after_renaming_an_uncertain_
 
     let commands = format!(
         concat!(
-            "select 1\nsave {}\nrename 1 renamed.txt\n",
-            "save premature\nopen 1\nsave recovered\nquit\n"
+            "select 1\nsave {}\nrefresh\nrename 1 renamed.txt\n",
+            "select 1\nsave premature\nrefresh\nopen 1\nselect 1\nsave recovered\nquit\n"
         ),
         "x".repeat(8192)
     );
