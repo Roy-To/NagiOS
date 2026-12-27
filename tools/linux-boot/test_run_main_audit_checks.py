@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_build_main_image as image_tests  # noqa: E402
+from main_image_data import DataError, parse_notes  # noqa: E402
 from run_main_audit_checks import (  # noqa: E402
     EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision, profile_note_records,
 )
@@ -54,7 +56,8 @@ class AuditChecksTest(unittest.TestCase):
         (notes / ".notes-index-initialized-v1").write_bytes(b"\0" * 16)
         calendar = self.root / "profile-calendar-v1/profile_x/objects"
         calendar.mkdir(parents=True)
-        (calendar / "snapshot-1").write_bytes(b"NCS1\x0e\0\0\0" + event.encode())
+        (calendar / "snapshot-1").write_bytes(image_tests.DataTests.calendar_snapshot(
+            title=event.encode(), description=EVENT_TITLE.encode()))
         (self.root / "profile-files-v1/profile_x/root" / folder).mkdir(parents=True)
         (self.root / "accounts").mkdir()
         (self.root / "accounts/system-locale.v1").write_bytes(locale)
@@ -136,6 +139,15 @@ integrity body
             [(b'"integrity title"', b"<!--nagi:block-id=0000000000001235-->\nintegrity body\n")],
         )
 
+    def test_shared_data_reader_respects_notes_record_lengths_and_title_escapes(self) -> None:
+        body = b"revision: 0\n---\nnagi-notes-version: 3\n"
+        stored = profile_record(1, 1, r'quote \"here\"', body)
+        index = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1) + stored
+        notes = parse_notes(b"NAGSNP01" + struct.pack("<QQ", 1, len(index)) + index)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0][1].title, 'quote "here"')
+        self.assertEqual(notes[0][1].body, body.decode().rstrip("\n"))
+
     def test_invalid_profile_metadata_or_encoding_cannot_count_as_saved(self) -> None:
         prefix = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1)
         body = EDITED_BODY.encode() + b"\n"
@@ -150,7 +162,7 @@ integrity body
                 b"created-at-ms", b"updated-at-ms", b"workspace-id", b"workspace-ids", b"tags",
             )),
         )):
-            with self.subTest(case=index), self.assertRaises(FlowError):
+            with self.subTest(case=index), self.assertRaises(DataError):
                 profile_note_records(prefix + bad)
 
     def test_revisions_out_of_order_fail(self) -> None:
@@ -160,6 +172,13 @@ integrity body
     def test_store_without_revision_records_fails(self) -> None:
         with self.assertRaises(FlowError):
             newest_note_revision(b"NAGSNP01 nothing here")
+
+    def test_corrupt_calendar_snapshot_does_not_count_as_saved(self) -> None:
+        root = self.data(revision(1, EDITED_BODY))
+        snapshot = root / "profile-calendar-v1/profile_x/objects/snapshot-1"
+        snapshot.write_bytes(snapshot.read_bytes()[:-1])
+        with self.assertRaisesRegex(FlowError, "invalid Calendar snapshot"):
+            check_stored_text(root, "en")
 
     def test_desktops_must_differ_between_languages(self) -> None:
         def result(name: str, digest: str) -> Path:
