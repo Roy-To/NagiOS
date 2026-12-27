@@ -4,7 +4,7 @@ use crate::model::{
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -177,7 +177,7 @@ pub fn scan_repository(root: &Path) -> Result<Inventory, String> {
         }
     };
 
-    let manifest_metadata = collect_manifest_metadata(&root, &paths);
+    let manifest_metadata = collect_manifest_metadata(&root, &paths, &mut findings);
     let metadata_by_manifest: HashMap<String, MetadataPackage> = metadata_packages
         .iter()
         .filter_map(|package| {
@@ -714,20 +714,51 @@ fn bounded_command_output(
     Ok((status, bytes))
 }
 
-fn collect_manifest_metadata(root: &Path, paths: &[String]) -> Vec<ManifestMetadata> {
+fn collect_manifest_metadata(
+    root: &Path,
+    paths: &[String],
+    findings: &mut Vec<Finding>,
+) -> Vec<ManifestMetadata> {
     let mut manifests = Vec::new();
     for relative in paths
         .iter()
         .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
     {
-        let Ok(Some(contents)) = read_optional_text(&root.join(relative)) else {
-            continue;
+        let contents = match read_optional_text(&root.join(relative)) {
+            Ok(Some(contents)) => contents,
+            Ok(None) => {
+                findings.push(Finding {
+                    code: "CARGO_MANIFEST_UNREADABLE".to_owned(),
+                    severity: "error".to_owned(),
+                    component_id: None,
+                    message: "a listed Cargo.toml disappeared while scanning".to_owned(),
+                    evidence: vec![relative.clone()],
+                });
+                continue;
+            }
+            Err(_) => {
+                findings.push(Finding {
+                    code: "CARGO_MANIFEST_UNREADABLE".to_owned(),
+                    severity: "error".to_owned(),
+                    component_id: None,
+                    message: "Cargo.toml could not be read as bounded UTF-8 metadata".to_owned(),
+                    evidence: vec![relative.clone()],
+                });
+                continue;
+            }
         };
-        if contents.len() > MAX_METADATA_BYTES {
-            continue;
-        }
-        let Ok(document) = toml::from_str::<toml::Value>(&contents) else {
-            continue;
+        let document = match toml::from_str::<toml::Value>(&contents) {
+            Ok(document) => document,
+            Err(_) => {
+                findings.push(Finding {
+                    code: "CARGO_MANIFEST_UNREADABLE".to_owned(),
+                    severity: "error".to_owned(),
+                    component_id: None,
+                    message: "Cargo.toml is not valid Cargo manifest TOML".to_owned(),
+                    evidence: vec![relative.clone()],
+                });
+                continue;
+            }
         };
         let Some(package) = document.get("package").and_then(toml::Value::as_table) else {
             continue;
@@ -1222,14 +1253,38 @@ fn merge_component(
 
 fn parse_source_pins(contents: &str) -> Result<Vec<SourcePin>, ()> {
     let document = toml::from_str::<toml::Value>(contents).map_err(|_| ())?;
-    let Some(sources) = document.get("sources").and_then(toml::Value::as_table) else {
-        return Ok(Vec::new());
-    };
+    if document
+        .get("format_version")
+        .and_then(toml::Value::as_integer)
+        != Some(1)
+    {
+        return Err(());
+    }
+    let sources = document
+        .get("sources")
+        .and_then(toml::Value::as_table)
+        .ok_or(())?;
     let mut pins = Vec::new();
     for (key, value) in sources {
-        let Some(table) = value.as_table() else {
-            continue;
-        };
+        let table = value.as_table().ok_or(())?;
+        for field in [
+            "component",
+            "version",
+            "toolchain",
+            "revision",
+            "repository",
+            "source",
+            "source_hash",
+            "license",
+            "vendored_path",
+        ] {
+            if table
+                .get(field)
+                .is_some_and(|value| value.as_str().is_none())
+            {
+                return Err(());
+            }
+        }
         let get = |name: &str| {
             table
                 .get(name)
@@ -1849,17 +1904,20 @@ fn repo_relative_path(root: &Path, path: &Path) -> Option<String> {
 
 fn read_optional_text(path: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.len() > MAX_METADATA_BYTES as u64 => {
-            return Err("metadata file exceeds its size bound".to_owned());
-        }
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err("metadata file must not be a symbolic link".to_owned());
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err("metadata file must be a regular file".to_owned());
+        }
+        Ok(metadata) if metadata.len() > MAX_METADATA_BYTES as u64 => {
+            return Err("metadata file exceeds its size bound".to_owned());
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot inspect repository metadata: {error}")),
     }
-    let file = File::open(path).map_err(|error| {
+    let file = crate::open_regular_input(path, true).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             "metadata file disappeared while scanning".to_owned()
         } else {

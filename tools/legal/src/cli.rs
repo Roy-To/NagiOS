@@ -4,7 +4,7 @@ use crate::report::{render_diff, render_notice_candidate, render_scan_report};
 use crate::sbom::build_spdx_now;
 use crate::scan::scan_repository;
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -297,10 +297,14 @@ fn run_diff(options: &Options) -> i32 {
 
 fn read_inventory(path: &Path) -> Result<Inventory, String> {
     let metadata = fs::metadata(path).map_err(|_| "input file could not be read".to_owned())?;
+    if !metadata.is_file() {
+        return Err("input inventory must be a regular file".to_owned());
+    }
     if metadata.len() > MAX_DIFF_INVENTORY_BYTES {
         return Err("input inventory exceeds the 64 MiB size bound".to_owned());
     }
-    let file = File::open(path).map_err(|_| "input file could not be read".to_owned())?;
+    let file = crate::open_regular_input(path, false)
+        .map_err(|_| "input file could not be read".to_owned())?;
     let mut contents = Vec::new();
     file.take(MAX_DIFF_INVENTORY_BYTES + 1)
         .read_to_end(&mut contents)

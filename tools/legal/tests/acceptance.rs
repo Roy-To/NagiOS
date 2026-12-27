@@ -1,6 +1,6 @@
 use nagi_legal::diff::compare_inventories;
 use nagi_legal::model::{EvidenceRecord, Finding, Inventory, ModelLicenseRecord};
-use nagi_legal::report::{render_notice_candidate, render_scan_report};
+use nagi_legal::report::{render_diff, render_notice_candidate, render_scan_report};
 use nagi_legal::sbom::{build_spdx_document, validate_spdx_document};
 use nagi_legal::scan::scan_repository;
 use std::fs;
@@ -278,6 +278,26 @@ source = "git+https://alice:topsecret@example.invalid/private.git#abcdef01234567
 }
 
 #[test]
+fn notice_and_diff_redact_and_flatten_component_metadata() {
+    let fixture = Fixture::new();
+    let before = fixture.scan();
+    let lock_path = fixture.root.join("Cargo.lock");
+    let lock = fs::read_to_string(&lock_path).expect("read lock fixture");
+    let lock = lock
+        .replace("version = \"1.2.3\"", "version = \"1.2.3\\n## INJECTED\"")
+        .replace("version = \"0.9.0\"", "version = \"/Users/alice/private\"");
+    fs::write(&lock_path, lock).expect("write injected lock fixture");
+
+    let after = fixture.scan();
+    let notice = render_notice_candidate(&after);
+    let diff = render_diff(&compare_inventories(&before, &after));
+    for output in [&notice, &diff] {
+        assert!(!output.contains("\n## INJECTED"));
+        assert!(!output.contains("/Users/alice"));
+    }
+}
+
+#[test]
 fn vendored_license_discovery_is_bounded_around_build_and_cache_trees() {
     let fixture = Fixture::new();
     fixture.write(
@@ -416,6 +436,137 @@ fn inventory_diff_reports_version_license_and_new_evidence_changes() {
         .new_missing_license_conditions
         .iter()
         .any(|component| component.component_id == old_id));
+}
+
+#[test]
+fn inventory_diff_does_not_report_preexisting_missing_license_after_version_change() {
+    let fixture = Fixture::new();
+    let before = fixture.scan();
+    let transitive = find_component(&before, "transitive-crate");
+    assert!(nagi_legal::diff::missing_license_evidence(transitive));
+
+    let mut after = before.clone();
+    let package = after
+        .components
+        .iter_mut()
+        .find(|component| component.name == "transitive-crate")
+        .expect("transitive package present");
+    package.component_id = "pkg:cargo/transitive-crate@1.0.0".to_owned();
+    package.purl = Some(package.component_id.clone());
+    package.version = Some("1.0.0".to_owned());
+
+    let diff = compare_inventories(&before, &after);
+    assert!(diff.version_changes.iter().any(|change| {
+        change.name == "transitive-crate" && change.from == "0.9.0" && change.to == "1.0.0"
+    }));
+    assert!(!diff
+        .new_missing_license_conditions
+        .iter()
+        .any(|component| component.name == "transitive-crate"));
+}
+
+#[test]
+fn malformed_source_locks_fail_structural_check() {
+    for contents in [
+        "format_version = 2\n[sources]\n",
+        "format_version = 1\n[sources]\nbroken = \"not a table\"\n",
+    ] {
+        let fixture = Fixture::new();
+        fixture.write("third_party/sources.lock", contents);
+        let inventory = fixture.scan();
+        assert!(
+            inventory.findings.iter().any(|finding| {
+                finding.code == "SOURCE_LOCK_UNREADABLE" && finding.severity == "error"
+            }),
+            "expected source-lock error for {contents:?}"
+        );
+        assert_eq!(
+            nagi_legal::cli::run_from(&["check".to_owned()], &fixture.root),
+            1
+        );
+    }
+}
+
+#[test]
+fn malformed_cargo_manifest_is_a_structural_error() {
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", "[package\nname = 'broken'\n");
+    let inventory = fixture.scan();
+    assert!(inventory.findings.iter().any(|finding| {
+        finding.code == "CARGO_MANIFEST_UNREADABLE" && finding.severity == "error"
+    }));
+    assert_eq!(
+        nagi_legal::cli::run_from(&["check".to_owned()], &fixture.root),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_regular_metadata_inputs_are_rejected_without_blocking() {
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn exits_within_two_seconds(args: Vec<String>) -> Option<ExitStatus> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nagi-legal"))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn nagi-legal");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll nagi-legal") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let diff_fixture = Fixture::new();
+    let fifo = diff_fixture.root.join("inventory.fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo")
+        .success());
+    let after = diff_fixture.root.join("after.json");
+    fs::write(&after, "{}").expect("write after fixture");
+    let diff_status = exits_within_two_seconds(vec![
+        "diff".to_owned(),
+        "--before".to_owned(),
+        fifo.to_string_lossy().into_owned(),
+        "--after".to_owned(),
+        after.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        matches!(diff_status, Some(status) if !status.success()),
+        "diff accepted or blocked on a FIFO input: {diff_status:?}"
+    );
+
+    let scan_fixture = Fixture::new();
+    let lock = scan_fixture.root.join("third_party/sources.lock");
+    fs::remove_file(&lock).expect("remove source lock fixture");
+    assert!(Command::new("mkfifo")
+        .arg(&lock)
+        .status()
+        .expect("run mkfifo")
+        .success());
+    let scan_status = exits_within_two_seconds(vec![
+        "scan".to_owned(),
+        "--root".to_owned(),
+        scan_fixture.root.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        matches!(scan_status, Some(status) if !status.success()),
+        "scan accepted or blocked on a FIFO metadata file: {scan_status:?}"
+    );
 }
 
 #[test]
