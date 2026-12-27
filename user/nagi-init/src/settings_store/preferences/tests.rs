@@ -49,6 +49,7 @@ impl SnapshotStorage for IssuedSnapshot {
 struct IssuedSettingsScope {
     storage: IssuedSnapshot,
     callbacks: usize,
+    denied: bool,
 }
 
 impl SettingsSnapshotScope for IssuedSettingsScope {
@@ -60,6 +61,9 @@ impl SettingsSnapshotScope for IssuedSettingsScope {
         F: FnOnce(ObjectId, &mut dyn SnapshotStorage<Error = Self::StorageError>) -> R,
     {
         self.callbacks += 1;
+        if self.denied {
+            return Err(());
+        }
         Ok(operation(OWNER_KEY, &mut self.storage))
     }
 }
@@ -318,5 +322,56 @@ fn unknown_profile_choice_write_needs_canonical_readback_before_saving() {
     assert_eq!(
         store.read_profile_settings(Locale::EnUs).unwrap().model,
         ModelPreference::Standard
+    );
+}
+
+#[test]
+fn the_profile_watch_publishes_only_authorized_committed_values() {
+    let mut watch = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(7).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    watch.store.save(DARK_JAPANESE).unwrap();
+    watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    watch.store.scope.storage.publish_unknown = true;
+    assert_eq!(
+        watch.store.save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite)
+        ),
+        Err(PreferencesError::OutcomeUnknown)
+    );
+    watch.store.scope.denied = true;
+    assert_eq!(
+        watch.changes_since(initial.cursor),
+        Err(PreferencesError::Unavailable)
+    );
+    watch.store.scope.denied = false;
+    let Changes::Events(events) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("expected one ordered stream of changes");
+    };
+    assert_eq!(
+        events.iter().map(|event| event.update).collect::<Vec<_>>(),
+        vec![
+            Update::Language(Language::JaJp),
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite)
+        ]
+    );
+    let current = watch.snapshot().unwrap().cursor;
+    assert_eq!(watch.changes_since(current), Ok(Changes::Events(vec![])));
+
+    let mut reopened =
+        ProfileSettingsWatch::open(watch.store.scope, NonZeroU64::new(8).unwrap(), Locale::EnUs)
+            .unwrap();
+    assert_eq!(
+        reopened.changes_since(current),
+        Ok(Changes::Resnapshot(reopened.snapshot().unwrap()))
     );
 }

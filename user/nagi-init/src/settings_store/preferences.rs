@@ -4,8 +4,11 @@ use super::codec::{decode, encode_replacement, encode_update, DecodeError, Profi
 use nagi_localization::Locale;
 use nagi_model::ObjectId;
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
-use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+use nagi_settings_watch_contract::{
+    Changes, Cursor, Language, ModelPreference, Settings, SettingsWatch, Update,
+};
 use nagi_ui::ThemeMode;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Preferences {
@@ -137,6 +140,63 @@ pub(crate) trait SettingsSnapshotScope {
 pub(crate) struct SettingsStore<S: SettingsSnapshotScope> {
     scope: S,
     observed: ObservedPreferences,
+}
+
+/// One ordered view of the committed values for an owner-issued scope. The
+/// owner must discard the observer when its Profile or incarnation changes.
+pub(crate) struct ProfileSettingsWatch<S: SettingsSnapshotScope> {
+    store: SettingsStore<S>,
+    missing_locale: Locale,
+    changes: SettingsWatch,
+    exhausted: bool,
+}
+
+impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
+    pub(crate) fn open(
+        scope: S,
+        stream: NonZeroU64,
+        missing_locale: Locale,
+    ) -> Result<Self, PreferencesError> {
+        let mut store = SettingsStore::new(scope);
+        let initial = store.read_profile_settings(missing_locale)?;
+        Ok(Self {
+            store,
+            missing_locale,
+            changes: SettingsWatch::new(stream, NonZeroUsize::new(32).unwrap(), initial),
+            exhausted: false,
+        })
+    }
+
+    pub(crate) fn snapshot(
+        &mut self,
+    ) -> Result<nagi_settings_watch_contract::Snapshot, PreferencesError> {
+        self.refresh()?;
+        Ok(self.changes.snapshot())
+    }
+
+    pub(crate) fn changes_since(&mut self, cursor: Cursor) -> Result<Changes, PreferencesError> {
+        self.refresh()?;
+        Ok(self.changes.changes_since(cursor))
+    }
+
+    fn refresh(&mut self) -> Result<(), PreferencesError> {
+        let exhausted = PreferencesError::Invalid(DecodeError::RevisionExhausted);
+        if self.exhausted {
+            return Err(exhausted);
+        }
+        let effective = self.store.read_profile_settings(self.missing_locale)?;
+        for update in [
+            Update::Language(effective.language),
+            Update::Notifications(effective.notifications),
+            Update::Model(effective.model),
+        ] {
+            if self.changes.apply(update).is_err() {
+                self.exhausted = true;
+                return Err(exhausted);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<S: SettingsSnapshotScope> SettingsStore<S> {
