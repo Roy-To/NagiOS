@@ -327,7 +327,7 @@ fn unknown_profile_choice_write_needs_canonical_readback_before_saving() {
 
 #[test]
 fn the_profile_watch_publishes_only_authorized_committed_values() {
-    let mut watch = ProfileSettingsWatch::open(
+    let (mut watch, _) = ProfileSettingsWatch::open(
         IssuedSettingsScope::default(),
         NonZeroU64::new(7).unwrap(),
         Locale::EnUs,
@@ -367,7 +367,7 @@ fn the_profile_watch_publishes_only_authorized_committed_values() {
     let current = watch.snapshot().unwrap().cursor;
     assert_eq!(watch.changes_since(current), Ok(Changes::Events(vec![])));
 
-    let mut reopened =
+    let (mut reopened, _) =
         ProfileSettingsWatch::open(watch.store.scope, NonZeroU64::new(8).unwrap(), Locale::EnUs)
             .unwrap();
     assert_eq!(

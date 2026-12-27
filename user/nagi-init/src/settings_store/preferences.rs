@@ -146,7 +146,7 @@ pub(crate) struct SettingsStore<S: SettingsSnapshotScope> {
 /// owner must discard the observer when its Profile or incarnation changes.
 pub(crate) struct ProfileSettingsWatch<S: SettingsSnapshotScope> {
     store: SettingsStore<S>,
-    missing_locale: Locale,
+    fallback_locale: Locale,
     changes: SettingsWatch,
     exhausted: bool,
 }
@@ -155,36 +155,40 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
     pub(crate) fn open(
         scope: S,
         stream: NonZeroU64,
-        missing_locale: Locale,
-    ) -> Result<Self, PreferencesError> {
+        fallback_locale: Locale,
+    ) -> Result<(Self, ReadPreferences), PreferencesError> {
         let mut store = SettingsStore::new(scope);
-        let initial = store.read_profile_settings(missing_locale)?;
-        Ok(Self {
+        let read = store.reload()?;
+        let initial = store.observed_profile_settings(fallback_locale)?;
+        let fallback_locale = stored_locale(read, fallback_locale);
+        let watch = Self {
             store,
-            missing_locale,
+            fallback_locale,
             changes: SettingsWatch::new(stream, NonZeroUsize::new(32).unwrap(), initial),
             exhausted: false,
-        })
+        };
+        Ok((watch, read))
     }
 
     pub(crate) fn snapshot(
         &mut self,
     ) -> Result<nagi_settings_watch_contract::Snapshot, PreferencesError> {
-        self.refresh()?;
+        self.refresh_preferences()?;
         Ok(self.changes.snapshot())
     }
 
     pub(crate) fn changes_since(&mut self, cursor: Cursor) -> Result<Changes, PreferencesError> {
-        self.refresh()?;
+        self.refresh_preferences()?;
         Ok(self.changes.changes_since(cursor))
     }
 
-    fn refresh(&mut self) -> Result<(), PreferencesError> {
+    pub(crate) fn refresh_preferences(&mut self) -> Result<ReadPreferences, PreferencesError> {
         let exhausted = PreferencesError::Invalid(DecodeError::RevisionExhausted);
         if self.exhausted {
             return Err(exhausted);
         }
-        let effective = self.store.read_profile_settings(self.missing_locale)?;
+        let read = self.store.reload()?;
+        let effective = self.store.observed_profile_settings(self.fallback_locale)?;
         for update in [
             Update::Language(effective.language),
             Update::Notifications(effective.notifications),
@@ -195,7 +199,19 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
                 return Err(exhausted);
             }
         }
-        Ok(())
+        self.fallback_locale = stored_locale(read, self.fallback_locale);
+        Ok(read)
+    }
+}
+
+fn stored_locale(read: ReadPreferences, fallback: Locale) -> Locale {
+    match read {
+        ReadPreferences::Restored {
+            preferences,
+            invalid_locale: false,
+            ..
+        } => preferences.locale,
+        _ => fallback,
     }
 }
 
@@ -264,6 +280,13 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
         missing_locale: Locale,
     ) -> Result<Settings, PreferencesError> {
         self.reload()?;
+        self.observed_profile_settings(missing_locale)
+    }
+
+    fn observed_profile_settings(
+        &self,
+        fallback_locale: Locale,
+    ) -> Result<Settings, PreferencesError> {
         let (_, snapshot) = self
             .observed
             .current
@@ -276,7 +299,8 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
             .map_err(PreferencesError::Invalid)?;
         let locale = saved
             .as_ref()
-            .map_or(missing_locale, |value| value.preferences.locale);
+            .filter(|value| !value.invalid_locale)
+            .map_or(fallback_locale, |value| value.preferences.locale);
         Ok(Settings {
             language: match locale {
                 Locale::EnUs => Language::EnUs,
