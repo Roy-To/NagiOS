@@ -1024,6 +1024,116 @@ fn notes_restore_keeps_its_activity_and_exact_saved_revision() {
 }
 
 #[test]
+fn notes_restore_activity_is_searchable_only_in_its_time_window() {
+    struct TestClock(std::sync::atomic::AtomicU64);
+
+    impl nagi_notes::Clock for TestClock {
+        fn now(&self) -> NotesTimestamp {
+            NotesTimestamp(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    let clock = Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000)));
+    let store = Arc::new(InMemoryNoteStore::new());
+    let history = crate::HostHistory::new(store.clone());
+    let app = NotesApp::with_providers(
+        store,
+        Arc::new(PreviewObjectIdAllocator::new()),
+        clock.clone(),
+        Arc::new(NotesActivityBridge(history.clone())),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("Earlier title").unwrap();
+    let first = session.flush().unwrap();
+    clock.0.store(2_000, Ordering::SeqCst);
+    session.set_title("Later title").unwrap();
+    let second = app.close_note(first.id).unwrap();
+    assert_eq!(second.revision, 2);
+
+    clock.0.store(3_000, Ordering::SeqCst);
+    let restored = app.restore_revision(first.id, first.revision).unwrap();
+    assert_eq!(restored.revision, 3);
+    assert_eq!(restored.title, first.title);
+
+    use nagi_history::activity::{ActivityTimeRange, TemporalActivitySearch};
+    let window = |start, end| {
+        ActivityTimeRange::new(
+            Timestamp::new(start, 0).unwrap(),
+            Timestamp::new(end, 0).unwrap(),
+        )
+        .unwrap()
+    };
+    let state = history.state.lock().unwrap();
+    let restore_query = ActivityQuery::default()
+        .target(restored.id)
+        .action(ActionKind::ObjectRestored);
+    assert_eq!(
+        state
+            .activity
+            .search(
+                restore_query.time_range(window(2, 3)),
+                crate::PREVIEW_USER,
+                &PreviewActivityPolicy,
+            )
+            .count(),
+        0
+    );
+    let records = state
+        .activity
+        .search(
+            restore_query.time_range(window(3, 4)),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].occurred_at(), Timestamp::new(3, 0).unwrap());
+    assert_eq!(records[0].result(), EventResult::Succeeded);
+
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert_ne!(other_user, crate::PREVIEW_USER);
+    assert_eq!(
+        state
+            .activity
+            .search(
+                restore_query.time_range(window(3, 4)),
+                other_user,
+                &PreviewActivityPolicy,
+            )
+            .count(),
+        0
+    );
+
+    use nagi_history::wayback::CheckpointQuery;
+    let checkpoint_query = CheckpointQuery::default()
+        .object(restored.id)
+        .time_range(window(3, 4));
+    let checkpoints = state
+        .checkpoints
+        .query_visible(
+            checkpoint_query,
+            crate::PREVIEW_USER,
+            &PreviewCheckpointPolicy,
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0].created_at(), records[0].occurred_at());
+    assert_eq!(
+        state
+            .checkpoints
+            .query_visible(checkpoint_query, other_user, &PreviewCheckpointPolicy)
+            .count(),
+        0
+    );
+    let reference = checkpoints[0].backend_ref();
+    drop(state);
+    assert_eq!(
+        history.load_note_snapshot(reference).unwrap(),
+        Some(restored)
+    );
+}
+
+#[test]
 fn notes_activity_open_resolves_the_saved_object_with_notes_authority() {
     use nagi_history::activity::{
         open_event_target, ActivityTargetOpenPolicy, ActivityTargetOpener, FailureCode,
