@@ -86,6 +86,17 @@ class LongRunBootTests(unittest.TestCase):
             run.start(1)
         guest.stop.assert_called_once()
 
+    def test_invalid_startup_rss_stops_guest_and_preserves_the_sample_error(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        guest = Mock()
+        guest.stop.side_effect = OSError("no serial available")
+        run.s.boot = Mock(return_value=guest)
+        run.s.register = Mock()
+        with patch("run_main_image_longrun.rss_kib", side_effect=ValueError("missing RSS")):
+            with self.assertRaisesRegex(ValueError, "missing RSS"):
+                run.start(1)
+        guest.stop.assert_called_once()
+
     def test_unverified_bundle_cannot_reach_the_first_boot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -28,10 +28,11 @@ last five is more than 1.5 times the first five plus half a second (a
 slowdown), or memory grows by more than 25%. With fewer, result.json says
 the trend was not judged.
 
-The optional same-boot phase opens and closes Notes repeatedly without
+The optional same-boot phase repeats the Desktop activation and return input without
 signing out, and samples host QEMU RSS and open file descriptors after
-each return to the same Desktop. This is a host process trend under the
-development workload. Guest processes and the full M28 load remain unmeasured.
+each return to the same Desktop. This measures a host process trend under the
+development workload. The intervening screen, guest process resources, and
+the full M28 load remain unverified.
 
 This takes long, so it runs only from a manually started workflow. It is a
 check of main, not 0.2 release acceptance.
@@ -159,7 +160,7 @@ class LongRun:
             timing["unlock to desktop"] = wait_timed(guest, DESKTOP_READY, unlock, 120)
             guest.settle(s.run / "pending.png")
             timing["qemu rss mib at desktop"] = round(rss_kib(guest) / 1024, 1)
-        except (FlowError, OSError, RuntimeError, TimeoutError) as startup_error:
+        except (FlowError, OSError, RuntimeError, TimeoutError, ValueError) as startup_error:
             try:
                 guest.stop()
             except (OSError, RuntimeError, TimeoutError) as cleanup_error:
@@ -345,10 +346,10 @@ class LongRun:
                 if cycle > 0:
                     guest.keys("ret")
                     if guest.settle(scratch, require_stable=True) == desktop:
-                        raise FlowError("Notes did not open")
+                        raise FlowError("activation did not change the Desktop frame")
                     guest.keys("esc")
                     if guest.settle(scratch, require_stable=True) != desktop:
-                        raise FlowError("Notes did not return to the opening Desktop")
+                        raise FlowError("the round trip did not return to the opening Desktop")
                 rss, descriptors = qemu_resources(guest)
                 self.same_boot_samples.append({
                     "cycle": cycle, "rss_kib": rss, "open_fds": descriptors,
@@ -403,6 +404,7 @@ class LongRun:
                           "not the guest's own memory use")
             if measure_same_boot:
                 result["same_boot_host_qemu_samples"] = self.same_boot_samples
+                result["same_boot_workload"] = "desktop_activation_and_return"
             for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
                 (s.run / leftover).unlink(missing_ok=True)
             for log in s.run.glob("serial-boot*.log"):
@@ -422,7 +424,7 @@ def main() -> None:
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--cycles", type=int, default=30)
     parser.add_argument("--measure-same-boot", action="store_true",
-                        help="measure host QEMU once per Notes round trip in one boot")
+                        help="measure host QEMU once per Desktop activation and return in one boot")
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error("--cycles must be at least 1")

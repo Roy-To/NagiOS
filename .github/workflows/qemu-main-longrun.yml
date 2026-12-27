@@ -82,6 +82,8 @@ jobs:
           CYCLES: ${{ inputs.cycles }}
           MEASURE_SAME_BOOT: ${{ inputs.measure_same_boot }}
         run: |
+          args=()
+          if [[ "$MEASURE_SAME_BOOT" == true ]]; then args+=(--measure-same-boot); fi
           python3 -B tools/linux-boot/run_main_image_longrun.py "$RUNNER_TEMP/bundle" \
             out/logs/longrun-ja --locale ja --cycles "$CYCLES" "${args[@]}"
       - name: Fail if either language failed
