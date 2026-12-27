@@ -587,6 +587,7 @@ class Flow:
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
+        data_identity = None
         try:
             if self.include_home:
                 preflight = input_acceptance_preflight(self.bundle, expected_source)
@@ -598,6 +599,8 @@ class Flow:
             shutil.copyfile(self.bundle / "data-template.raw", data)
             with data.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if self.inventory_inputs is not None:
+                    data_identity = os.fstat(stream.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
             if self.bootstrap_recovery:
@@ -609,6 +612,8 @@ class Flow:
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
+                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                    raise DataError("the original Data copy was replaced")
                 guest = Guest(self.bundle, run, boot)
                 try:
                     outcome = phase(guest)
@@ -621,6 +626,8 @@ class Flow:
                 else:
                     guest.stop()
                     if self.inventory_inputs is not None:
+                        if not os.path.samestat(data_identity, data.lstat()):
+                            raise DataError("the original Data copy was replaced")
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
                             data, self.bundle / "system.raw", public_key, tool,
