@@ -1841,7 +1841,10 @@ pub fn execute_restore<C: CheckpointWriteStore>(
             false,
         ),
         Ok(()) => match backend.capture_before_restore(&plan) {
-            Err(failure) => (RestoreBackendResult::failed(plan.item_count, failure), true),
+            Err(failure) => (
+                RestoreBackendResult::failed(plan.item_count, failure),
+                false,
+            ),
             Ok(backend_ref) => match create_recovery_checkpoint(
                 &plan,
                 occurred_at,
@@ -1849,13 +1852,16 @@ pub fn execute_restore<C: CheckpointWriteStore>(
                 checkpoints,
                 activity,
             ) {
-                Err(failure) => (RestoreBackendResult::failed(plan.item_count, failure), true),
+                Err(failure) => (
+                    RestoreBackendResult::failed(plan.item_count, failure),
+                    false,
+                ),
                 Ok(checkpoint) => {
                     recovery_checkpoint = Some(checkpoint);
                     if !activity.can_append() {
                         (
                             RestoreBackendResult::failed(plan.item_count, FailureCode::Capacity),
-                            true,
+                            false,
                         )
                     } else {
                         (backend.execute(&plan), true)
@@ -2928,7 +2934,7 @@ pub mod sandbox {
             let recovery = first.recovery_checkpoint().unwrap();
 
             let (blocked, recorded) = restore(recovery, RevisionId(1), 14);
-            assert!(blocked.backend_executed());
+            assert!(!blocked.backend_executed());
             assert_eq!(blocked.result(), EventResult::Failed(FailureCode::Capacity));
             assert_eq!(blocked.recovery_checkpoint(), None);
             assert_eq!(recorded, 1);
@@ -3615,7 +3621,16 @@ pub mod sandbox {
             )
             .unwrap();
             assert_eq!(sink.attempts, 2);
-            assert!(outcome.backend_executed());
+            assert!(!outcome.backend_executed());
+            for (locale, prefix) in [
+                (UserLocale::EnUs, "Restore was not applied: "),
+                (UserLocale::JaJp, "復元は適用されませんでした: "),
+            ] {
+                let mut rendered = [0; 192];
+                let len =
+                    crate::view::render_restore_outcome(outcome, locale, &mut rendered).unwrap();
+                assert!(rendered[..len].starts_with(prefix.as_bytes()));
+            }
             assert_eq!(sandbox.next_snapshot, next_snapshot + 1);
             assert_eq!(outcome.result(), EventResult::Failed(FailureCode::Capacity));
             assert_eq!(outcome.recovery_checkpoint(), None);

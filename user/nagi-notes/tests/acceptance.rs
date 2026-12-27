@@ -1267,6 +1267,34 @@ fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently(
 }
 
 #[test]
+fn rejected_oversized_host_save_creates_no_note_directory() {
+    let sandbox = TempDirectory::new();
+    let store = HostPreviewStore::open(sandbox.path()).unwrap();
+    let id = ObjectId(71);
+    let mut note = NoteDocument::new(id, "draft", Timestamp(1));
+    note.blocks.push(Block::new(
+        ObjectId(72),
+        BlockKind::Paragraph("x".repeat(16 * 1024 * 1024)),
+    ));
+
+    assert!(matches!(
+        store.commit(&note, 0),
+        Err(StoreError::InvalidDocument("note exceeds 16 MiB"))
+    ));
+    assert_eq!(fs::read_dir(store.root()).unwrap().count(), 0);
+    drop(store);
+
+    let reopened = HostPreviewStore::open(sandbox.path()).unwrap();
+    assert_eq!(reopened.load(id).unwrap(), None);
+    note.blocks[0].kind = BlockKind::Paragraph("saved body".to_owned());
+    let saved = reopened.commit(&note, 0).unwrap();
+    assert_eq!(saved.revision, 1);
+    drop(reopened);
+    let reopened = HostPreviewStore::open(sandbox.path()).unwrap();
+    assert_eq!(reopened.load_revision(id, 1).unwrap(), Some(saved));
+}
+
+#[test]
 fn host_backend_never_overwrites_a_revision_written_by_another_store_instance() {
     let sandbox = TempDirectory::new();
     let first = HostPreviewStore::open(sandbox.path()).unwrap();

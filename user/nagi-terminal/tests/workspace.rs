@@ -78,6 +78,22 @@ fn folders_and_files_stay_in_the_terminal_area() {
 }
 
 #[test]
+fn touch_keeps_an_existing_file_and_refuses_an_existing_folder() {
+    let root = TempRoot::new();
+    let file = root.area().join("existing.txt");
+    let folder = root.area().join("docs");
+    std::fs::write(&file, "keep").unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let mut t = terminal(&root.area());
+
+    assert_eq!(run(&mut t, "touch existing.txt"), Some(Outcome::Succeeded));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    assert_eq!(run(&mut t, "touch docs"), Some(Outcome::Failed));
+    assert_eq!(last(&t).0, LineKind::Error);
+    assert!(folder.is_dir());
+}
+
+#[test]
 fn links_are_refused_and_host_paths_are_never_shown() {
     let root = TempRoot::new();
     std::os::unix::fs::symlink(&root.0, root.area().join("escape")).unwrap();
