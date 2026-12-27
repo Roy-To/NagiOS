@@ -1,4 +1,4 @@
-use crate::{FilesError, FilesErrorKind};
+use crate::{EntryKind, FilesError, FilesErrorKind, InspectorTab};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Locale {
@@ -21,6 +21,27 @@ pub fn text(locale: Locale, key: &str) -> Option<&'static str> {
         Locale::JaJp => JA_JP,
     };
     resolve(selected, EN_US, key)
+}
+
+pub(crate) fn inspector_tab_text(locale: Locale, tab: InspectorTab) -> &'static str {
+    let key = match tab {
+        InspectorTab::Preview => "files.inspector.preview",
+        InspectorTab::Metadata => "files.inspector.metadata",
+        InspectorTab::Activity => "files.inspector.activity",
+        InspectorTab::Versions => "files.inspector.versions",
+        InspectorTab::Provenance => "files.inspector.provenance",
+    };
+    text(locale, key).unwrap_or(key)
+}
+
+pub(crate) fn entry_kind_text(locale: Locale, kind: EntryKind) -> &'static str {
+    let key = match kind {
+        EntryKind::Folder => "files.kind.folder",
+        EntryKind::File => "files.kind.file",
+        EntryKind::Symlink => "files.kind.symlink",
+        EntryKind::Unsupported => "files.kind.unsupported",
+    };
+    text(locale, key).unwrap_or(key)
 }
 
 /// A missing or blank translation uses the English text, never blank text.

@@ -396,7 +396,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "app.notes.description" => "ノートを記録し、他の作業と関連付けます。",
         "app.settings" => "設定",
         "app.calendar" => "カレンダー",
-        "app.terminal" => "ターミナル",
+        "app.terminal" => "Terminal",
         "app.terminal.description" => "Nagi のユーザー空間ターミナルでコマンドを実行します。",
         "app.activity" => "アクティビティ",
         "app.activity.description" => "意味のある操作と最近の変更を確認します。",

@@ -150,6 +150,45 @@ fn unavailable_frame_uses_the_selected_system_locale() {
 }
 
 #[test]
+fn unavailable_frame_draws_the_title_in_the_selected_locale() {
+    let english = unavailable(ready(800, 600), Locale::EnUs);
+    let japanese = unavailable(ready(800, 600), Locale::JaJp);
+
+    assert!(find(&english, "Calendar", ColorRole::TextPrimary).is_some());
+    assert!(find(
+        &japanese,
+        text(Locale::JaJp, "calendar.title"),
+        ColorRole::TextPrimary
+    )
+    .is_some());
+    assert!(find(&japanese, "Calendar", ColorRole::TextPrimary).is_none());
+}
+
+#[test]
+fn compact_unavailable_calendar_keeps_the_whole_message_inside_its_card() {
+    for locale in LOCALES {
+        let width = 152;
+        let height = 76;
+        let frame = unavailable(ready(width, height), locale);
+        let lines = super::wrap_text(text(locale, "calendar.load_failed"), i32::from(width) - 36);
+        assert!(lines.len() > 1);
+        let card_y = 8;
+        for line in lines {
+            let (x, y) = find(&frame, &line, ColorRole::TextPrimary)
+                .unwrap_or_else(|| panic!("{locale:?}: missing {line:?}"));
+            assert_eq!(x, 18);
+            assert!(y >= card_y && y + super::GLYPH_HEIGHT < i32::from(height) - card_y);
+        }
+        assert!(find(
+            &frame,
+            text(locale, "calendar.title"),
+            ColorRole::TextPrimary
+        )
+        .is_some());
+    }
+}
+
+#[test]
 fn editor_fields_error_and_hint_never_cover_each_other() {
     for locale in LOCALES {
         for height in [200, 164] {
@@ -770,5 +809,27 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
             }
         });
         assert_eq!(owner.writes, 0, "navigation must not write a snapshot");
+    }
+}
+
+#[test]
+fn short_unavailable_calendar_preserves_the_first_readable_line_and_card_border() {
+    let (width, height) = (152, 54);
+    for locale in LOCALES {
+        let frame = unavailable(ready(width, height), locale);
+        let lines = super::wrap_text(text(locale, "calendar.load_failed"), i32::from(width) - 36);
+        assert!(lines.len() > 1, "the fixture must need multiple lines");
+        assert!(
+            readable_at(&frame, &lines[0], rgba(ColorRole::TextPrimary), 18, 26),
+            "{locale:?}: the first line of the error is missing"
+        );
+        let ink = rgba(ColorRole::TextPrimary);
+        for (index, pixel) in frame.rgba8.chunks_exact(4).enumerate() {
+            if pixel == ink {
+                let (x, y) = (index % usize::from(width), index / usize::from(width));
+                assert!((18..usize::from(width) - 18).contains(&x));
+                assert!((9..usize::from(height) - 9).contains(&y));
+            }
+        }
     }
 }

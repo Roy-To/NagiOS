@@ -259,6 +259,17 @@ impl FilesKeys {
             .map(|entry| entry.id)
     }
 
+    pub(crate) fn select_trash(&mut self, entries: &[TrashEntry], id: ResourceId) -> bool {
+        if !self.in_trash || self.name.is_some() || self.trash_selection(entries) == Some(id) {
+            return false;
+        }
+        let Some(row) = entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        self.trash_row = row;
+        true
+    }
+
     fn edit_name(&mut self, purpose: Purpose, text: &str) {
         self.name = Some(NameEdit {
             purpose,
