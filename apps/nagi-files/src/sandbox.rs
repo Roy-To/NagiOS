@@ -909,16 +909,7 @@ impl FilesystemProvider for SandboxProvider {
                 Err(error) => return Err(error),
             }
         }
-        entries.sort_by(|left, right| {
-            (left.kind != EntryKind::Folder)
-                .cmp(&(right.kind != EntryKind::Folder))
-                .then_with(|| {
-                    left.name
-                        .as_str()
-                        .to_lowercase()
-                        .cmp(&right.name.as_str().to_lowercase())
-                })
-        });
+        crate::backend::sort_directory_entries(&mut entries);
         Ok(entries)
     }
 
@@ -1543,6 +1534,117 @@ mod save_crash_tests {
             provider.list(&Location::parse("missing").unwrap()).unwrap_err().kind,
             FilesErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn partially_applied_restore_retires_only_its_delete_confirmations() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("restore.txt"), b"restore").unwrap();
+        fs::write(temp.path().join("other.txt"), b"other").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = CapabilitySet::from_grants(
+            [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut service = FilesService::new(provider, grants);
+        let restore = Location::parse("restore.txt").unwrap();
+        let source = service.provider().metadata(&restore).unwrap();
+        let other = service
+            .provider()
+            .metadata(&Location::parse("other.txt").unwrap())
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let (other_trash, _) = service.trash(&other, Actor::User).unwrap();
+        let stale = [
+            service.request_permanent_delete(trash.id).unwrap(),
+            service.request_permanent_delete(trash.id).unwrap(),
+        ];
+        let other_confirmation = service.request_permanent_delete(other_trash.id).unwrap();
+
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(true));
+        let result = service.restore(trash.id, Actor::User);
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(false));
+
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(restore.clone()));
+        assert_eq!(service.provider().metadata(&restore).unwrap().id, source.id);
+        assert_eq!(service.provider().list_trash().unwrap(), vec![other_trash]);
+        for challenge in stale {
+            assert_eq!(
+                service
+                    .confirm_permanent_delete(challenge, Actor::User)
+                    .unwrap_err()
+                    .kind,
+                FilesErrorKind::InvalidConfirmation
+            );
+        }
+        service
+            .confirm_permanent_delete(other_confirmation, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(service.provider().read_file(&restore, 32).unwrap(), b"restore");
+    }
+
+    #[test]
+    fn partially_applied_permanent_delete_retires_only_its_confirmations() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("delete.txt"), b"delete").unwrap();
+        fs::write(temp.path().join("keep.txt"), b"keep").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = CapabilitySet::from_grants(
+            [CapabilityRight::Delete, CapabilityRight::PermanentDelete]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut service = FilesService::new(provider, grants);
+        let target = Location::parse("delete.txt").unwrap();
+        let keep = Location::parse("keep.txt").unwrap();
+        let target_entry = service.provider().metadata(&target).unwrap();
+        let keep_entry = service.provider().metadata(&keep).unwrap();
+        let (target_trash, _) = service.trash(&target_entry, Actor::User).unwrap();
+        let (keep_trash, _) = service.trash(&keep_entry, Actor::User).unwrap();
+        let used = service.request_permanent_delete(target_trash.id).unwrap();
+        let stale = service.request_permanent_delete(target_trash.id).unwrap();
+        let keep_confirmation = service.request_permanent_delete(keep_trash.id).unwrap();
+        let stored = service
+            .provider()
+            .trash
+            .iter()
+            .find(|item| item.entry.id == target_trash.id)
+            .unwrap();
+        let payload = temp
+            .path()
+            .join(INTERNAL_DIR)
+            .join(TRASH_DIR)
+            .join(&stored.trash_name);
+        assert!(payload.is_file());
+
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(true));
+        let result = service.confirm_permanent_delete(used, Actor::User);
+        let sync_attempted = FAIL_DIRECTORY_SYNC.with(|fault| !fault.replace(false));
+
+        assert!(sync_attempted);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(target));
+        assert!(!payload.exists());
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap(), vec![keep_trash]);
+        assert_eq!(
+            service
+                .confirm_permanent_delete(stale, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation,
+        );
+        service
+            .confirm_permanent_delete(keep_confirmation, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
     }
 
     #[test]
