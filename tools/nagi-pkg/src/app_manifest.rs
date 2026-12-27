@@ -826,10 +826,43 @@ mod tests {
                     .unwrap(),
                 installed_bytes
             );
-            assert!(reopened
+            let unchanged_lease = reopened
                 .lease_for_system_service_dispatch(&installed)
-                .is_ok());
+                .unwrap();
+            assert_eq!(
+                PackageRegistryAdapter::new(unchanged_lease.inventory())
+                    .list()
+                    .unwrap(),
+                apps
+            );
         }
+
+        let mut invalid_contract = valid.clone();
+        invalid_contract["version"] = json!("0.2.0");
+        invalid_contract["stateCompatibility"] = json!({
+            "currentVersion": 1,
+            "minimumReadableVersion": 2,
+        });
+        fs::write(&json_path, serde_json::to_vec(&invalid_contract).unwrap()).unwrap();
+        let cli_error = super::load_manifest(&json_path).unwrap_err();
+        assert_eq!(
+            cli_error,
+            "manifest.stateCompatibility.minimumReadableVersion must not exceed currentVersion"
+        );
+        let consumer_error = with_manifest_contract::<()>(&json_path, |_| {
+            panic!("a rejected SDK update reached the package installer")
+        })
+        .unwrap_err();
+        assert_eq!(consumer_error, cli_error);
+        let unchanged_lease = reopened
+            .lease_for_system_service_dispatch(&installed)
+            .unwrap();
+        assert_eq!(
+            PackageRegistryAdapter::new(unchanged_lease.inventory())
+                .list()
+                .unwrap(),
+            apps
+        );
 
         valid["version"] = json!("0.2.0");
         valid["requestedCapabilities"]
@@ -887,6 +920,12 @@ mod tests {
             .read_installed_system_service_package(id, &reopened_after_update)
             .unwrap();
         assert_eq!(persisted, newer_bytes);
+        assert_eq!(
+            owner_after_update
+                .lease_for_system_service_dispatch(&current)
+                .err(),
+            Some(PackageServiceSessionOwnerError::OwnerMismatch)
+        );
         let restored = owner_after_update
             .capture_for_system_service(&persisted, id)
             .unwrap();
@@ -913,11 +952,10 @@ mod tests {
                 generation: current.generation(),
             }
         );
-        assert!(updated
-            .verified_package
-            .manifest()
-            .grants()
-            .eq([&b"storage.read"[..]]));
+        let updated_manifest = updated.verified_package.manifest();
+        assert_eq!(updated_manifest.version(), b"0.2.0");
+        assert_eq!(updated_manifest.entry(), b"notes.napp");
+        assert!(updated_manifest.grants().eq([&b"storage.read"[..]]));
     }
 
     fn fixture(name: &str) -> Value {
