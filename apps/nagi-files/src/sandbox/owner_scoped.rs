@@ -856,16 +856,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             .filter(|entry| !(location.is_root() && is_internal_component(&entry.name)))
             .map(|entry| self.entry_from_root_entry(&state, location, &entry.name, entry.metadata))
             .collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by(|left, right| {
-            (left.kind != EntryKind::Folder)
-                .cmp(&(right.kind != EntryKind::Folder))
-                .then_with(|| {
-                    left.name
-                        .as_str()
-                        .to_lowercase()
-                        .cmp(&right.name.as_str().to_lowercase())
-                })
-        });
+        crate::backend::sort_directory_entries(&mut entries);
         Ok(entries)
     }
 
@@ -2446,6 +2437,54 @@ mod tests {
                         .unwrap();
                     assert!(reopened.list_trash().unwrap().is_empty());
                 });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_listing_keeps_kind_and_name_order_across_page_boundaries() {
+        with_owner_scoped_root(
+            |_, root| {
+                for folder in ["Zulu", "alpha-folder"] {
+                    root.create_directory(Path::new(folder))?;
+                }
+                for file in ["Été.txt", "beta.txt", "Alpha.txt"] {
+                    root.create_file_new(Path::new(file), b"")?;
+                }
+                Ok(())
+            },
+            |root| {
+                root.with_active_root(|view| {
+                    let recovery_reported = Cell::new(false);
+                    let provider = OwnerScopedView::new(view, &recovery_reported);
+                    let directory = Location::root();
+                    let full = provider.list(&directory).unwrap();
+                    assert_eq!(
+                        full.iter()
+                            .map(|entry| entry.name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["alpha-folder", "Zulu", "Alpha.txt", "beta.txt", "Été.txt"]
+                    );
+                    let first = provider
+                        .list_page(&directory, None, ListingDirection::First, 2)
+                        .unwrap();
+                    assert!(first.has_next);
+                    let cursor = ListingCursor::from_entry(first.entries.last().unwrap());
+                    let rest = provider
+                        .list_page(&directory, Some(&cursor), ListingDirection::After, 3)
+                        .unwrap();
+                    assert!(!rest.has_next);
+                    assert_eq!(
+                        first
+                            .entries
+                            .into_iter()
+                            .chain(rest.entries)
+                            .collect::<Vec<_>>(),
+                        full
+                    );
+                })
+                .unwrap();
             },
         );
     }

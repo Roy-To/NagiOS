@@ -6,6 +6,16 @@ use crate::{
 
 pub const DIRECTORY_PAGE_SIZE: usize = 64;
 
+/// Complete listings keep the provider's order for equal folded names.
+pub(crate) fn sort_directory_entries(entries: &mut [FileEntry]) {
+    entries.sort_by_cached_key(|entry| {
+        (
+            entry.kind != EntryKind::Folder,
+            entry.name.as_str().to_lowercase(),
+        )
+    });
+}
+
 /// A handle-free position in the stable Files directory ordering.
 ///
 /// This value only selects where a listing continues; it grants no access.

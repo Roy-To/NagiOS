@@ -60,6 +60,17 @@ impl FilesSearchProvider {
                     // reveal that their names or children exist.
                     continue;
                 }
+                Err(error)
+                    if depth > 0
+                        && matches!(
+                            error.kind,
+                            FilesErrorKind::NotFound
+                                | FilesErrorKind::NotDirectory
+                                | FilesErrorKind::SymlinkNotAllowed
+                        ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             for entry in entries {
@@ -89,6 +100,7 @@ impl FilesSearchProvider {
                                     | FilesErrorKind::PermissionRequired
                                     | FilesErrorKind::CapabilityUnavailable
                                     | FilesErrorKind::NotFound
+                                    | FilesErrorKind::NotDirectory
                                     | FilesErrorKind::SymlinkNotAllowed
                             ) => {}
                         Err(error) => return Err(error),
