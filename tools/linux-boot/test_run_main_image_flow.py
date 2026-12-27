@@ -161,6 +161,61 @@ class PointerLaunchTests(unittest.TestCase):
                 ])
 
 
+class GuestBootMediaTests(unittest.TestCase):
+    def test_query_reads_the_block_reply_after_capabilities_and_events(self):
+        connection = Mock()
+        connection.connect.side_effect = [FileNotFoundError, None]
+        connection.recv.side_effect = [
+            b'{"QMP":{}}\r\n{"return":{}}\r\n',
+            b'{"event":"RESET"}\r\n{"return":[{"device":"systemdisk"}]}\r\n',
+        ]
+        with patch.object(flow.socket, "socket") as make_socket:
+            make_socket.return_value.__enter__.return_value = connection
+            self.assertEqual(flow.query_block_devices(Path("fixture.qmp")), [{"device": "systemdisk"}])
+        self.assertEqual(connection.connect.call_count, 2)
+        self.assertEqual([json.loads(invocation.args[0]) for invocation in connection.sendall.call_args_list],
+                         [{"execute": "qmp_capabilities"}, {"execute": "query-block"}])
+        make_socket.return_value.__exit__.assert_called_once()
+
+    def test_query_refuses_a_failed_block_reply(self):
+        connection = Mock()
+        connection.recv.return_value = b'{"QMP":{}}\n{"return":{}}\n{"error":{"class":"GenericError"}}\n'
+        with patch.object(flow.socket, "socket") as make_socket:
+            make_socket.return_value.__enter__.return_value = connection
+            with self.assertRaisesRegex(flow.FlowError, "query-block"):
+                flow.query_block_devices(Path("fixture.qmp"))
+
+    def test_media_matches_the_system_and_copied_data_images(self):
+        system = {
+            "device": "systemdisk", "qdev": "/machine/system",
+            "inserted": {"file": "/bundle/system.raw", "ro": True, "drv": "raw", "backing_file_depth": 0},
+        }
+        data = {
+            "device": "datadisk", "qdev": "/machine/data",
+            "inserted": {"file": "data.raw", "ro": False, "drv": "raw", "backing_file_depth": 0},
+        }
+        media = [system, data, {"device": "empty-cdrom", "removable": True}]
+        guest = object.__new__(flow.Guest)
+        guest.run = Path("/run")
+        guest.socket = Path("/run/qmp.sock")
+        with patch.object(flow, "query_block_devices", return_value=media) as qmp:
+            self.assertEqual(guest.boot_media(Path("/bundle")), ["system", "data"])
+        qmp.assert_called_once_with(guest.socket)
+        bad = [
+            [*media, {"device": "modeldisk", "inserted": {"file": "model.raw"}}],
+            [system, dict(data, inserted=dict(data["inserted"], file="other.raw"))],
+            [dict(system, inserted=dict(system["inserted"], ro=False)), data],
+            [dict(system, inserted=dict(system["inserted"], backing_file_depth=1)), data],
+            [system, system, data],
+            [system, media[2]],
+            {"return": media},
+        ]
+        for observed in bad:
+            with self.subTest(observed=observed), patch.object(flow, "query_block_devices", return_value=observed):
+                with self.assertRaisesRegex(flow.FlowError, "boot media"):
+                    guest.boot_media(Path("/bundle"))
+
+
 class BothInputsTests(unittest.TestCase):
     def run_pair(self, pointer_result, *, include_home=False):
         source = "a" * 40
@@ -172,6 +227,10 @@ class BothInputsTests(unittest.TestCase):
         if include_home:
             keyboard["home_search_observed"] = True
             keyboard["home_close_input"] = "escape"
+            keyboard["boot_media"] = {
+                "initial_boot": ["system", "data"],
+                "same_data_reboot": ["system", "data"],
+            }
             keyboard["app_inputs"] = {
                 app: {"opened": True, "acted": True, "returned": True}
                 for app in INPUT_ACCEPTANCE_APPS
@@ -195,6 +254,15 @@ class BothInputsTests(unittest.TestCase):
         require_input_acceptance(result, identity)
         self.assertEqual(set(result["criteria"]), set(INPUT_ACCEPTANCE_APPS))
         self.assertEqual(result["home_close_inputs"], {"keyboard": "escape", "pointer": "escape"})
+
+    def test_five_app_runner_requires_media_on_both_boots_of_each_route(self):
+        valid = self.run_pair({}, include_home=True)
+        self.assertEqual(set(valid["boot_media"]), {"keyboard", "pointer"})
+        invalid = self.run_pair(
+            {"boot_media": {"initial_boot": ["system", "data"]}}, include_home=True,
+        )
+        self.assertFalse(invalid["passed"])
+        self.assertIn("boot media", invalid["routes"]["pointer"]["error"])
 
     def test_five_app_runner_rejects_a_missing_pointer_action(self):
         app_inputs = {app: {"opened": True, "acted": True, "returned": True}
