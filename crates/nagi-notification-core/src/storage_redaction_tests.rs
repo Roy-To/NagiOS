@@ -291,3 +291,42 @@ fn migrated_snapshot_with_plain_non_public_value_is_never_committed() {
         query_restored(0, leak);
     }
 }
+
+#[cfg(feature = "snapshot-json")]
+#[test]
+fn json_payload_rejects_plain_non_public_values_on_both_sides() {
+    use crate::snapshot_json;
+
+    let reference =
+        |source: &String| SafeSourceReference::new(source).map_err(|_| PersistenceError::Corrupt);
+    for leaking in leaking_records() {
+        let snapshot =
+            NotificationSnapshot::from_parts(NOTIFICATION_STORE_SCHEMA_VERSION, 1, vec![leaking]);
+        assert_eq!(
+            snapshot_json::encode(&snapshot, reference),
+            Err(PersistenceError::Corrupt)
+        );
+    }
+
+    let mut safe = record(1);
+    safe.title = NotificationContent::Localized(message(Sensitivity::Public));
+    let snapshot =
+        NotificationSnapshot::from_parts(NOTIFICATION_STORE_SCHEMA_VERSION, 1, vec![safe]);
+    let bytes = snapshot_json::encode(&snapshot, reference).unwrap();
+    fn decode(bytes: &[u8]) -> Result<NotificationSnapshot<String>, CorruptionCode> {
+        snapshot_json::decode(bytes, |_, source| Ok(source.as_str().into()))
+    }
+    assert_eq!(decode(&bytes), Ok(snapshot));
+    let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    body["records"][0]["title"]["message"]["arguments"][0]["sensitivity"] =
+        serde_json::json!("sensitive");
+    assert_eq!(
+        decode(&serde_json::to_vec(&body).unwrap()),
+        Err(CorruptionCode::MalformedSnapshot)
+    );
+    body["schema_version"] = serde_json::json!(NOTIFICATION_STORE_SCHEMA_VERSION + 1);
+    assert_eq!(
+        decode(&serde_json::to_vec(&body).unwrap()),
+        Err(CorruptionCode::UnsupportedEncoding)
+    );
+}

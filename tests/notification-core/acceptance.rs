@@ -4332,3 +4332,160 @@ fn notification_that_expires_while_stopped_stays_hidden_after_reopen() {
     assert_eq!(after_restart.snapshot("A"), Some(cleaned));
     assert_eq!(after_restart.commit_attempts.get(), 0);
 }
+
+#[cfg(feature = "snapshot-json")]
+#[test]
+fn json_body_preserves_notification_operations_on_reopen() {
+    use nagi_model::ObjectId;
+    use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+
+    #[derive(Default)]
+    struct OwnerSnapshot(Option<Snapshot>);
+
+    impl SnapshotStorage for OwnerSnapshot {
+        type Error = ();
+
+        fn read(&self, object: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+            assert_eq!(object, ObjectId(7));
+            Ok(self.0.clone())
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            object: ObjectId,
+            expected: Option<Revision>,
+            bytes: &[u8],
+        ) -> ConditionalWriteOutcome<Self::Error> {
+            assert_eq!(object, ObjectId(7));
+            let current = self.0.as_ref().map(|snapshot| snapshot.revision);
+            if expected != current {
+                return ConditionalWriteOutcome::Conflict {
+                    current_revision: current,
+                };
+            }
+            let revision = Revision::new(current.map_or(1, |previous| previous.get() + 1)).unwrap();
+            self.0 = Some(Snapshot::new(revision, bytes.to_vec()));
+            ConditionalWriteOutcome::Applied { revision }
+        }
+    }
+
+    fn resolve(kind: SourceKind, key: &SafeSourceReference) -> Result<String, CorruptionCode> {
+        if kind == SourceKind::Application && key.as_str() == "app.notes" {
+            Ok(key.as_str().into())
+        } else {
+            Err(CorruptionCode::IntegrityFailure)
+        }
+    }
+
+    type JsonFixtureService<'a> = NotificationService<
+        MockAdapters,
+        OwnerProfileNotificationStore<'a, OwnerSnapshot, String, String>,
+        FakeClock,
+        SequenceIds,
+        NullNotificationDiagnostics,
+    >;
+
+    fn service<'a>(media: &'a mut OwnerSnapshot, profile: &'a String) -> JsonFixtureService<'a> {
+        let quota = StoreQuota::default();
+        let codec = NotificationSnapshotCodec {
+            decode: |bytes| snapshot_json::decode(bytes, resolve),
+            encode: |snapshot| {
+                snapshot_json::encode(snapshot, |identity| {
+                    SafeSourceReference::new(identity).map_err(|_| PersistenceError::Corrupt)
+                })
+            },
+        };
+        let store = OwnerProfileNotificationStore::new(
+            OwnerNotificationSnapshot::new(media, ObjectId(7)),
+            profile,
+            quota,
+            StoreUsage::default(),
+            codec,
+        )
+        .unwrap();
+        NotificationService::new(
+            MockAdapters(Shared::new()),
+            store,
+            FakeClock::new(100),
+            SequenceIds::increasing(1),
+            NullNotificationDiagnostics,
+            quota,
+            PolicyFailureMode::Reject,
+        )
+        .unwrap()
+    }
+
+    let profile = String::from("A");
+    let mut media = OwnerSnapshot::default();
+    let id = {
+        let mut app = service(&mut media, &profile);
+        let id = app
+            .publish(
+                &caller("A"),
+                request(
+                    "app.notes",
+                    localized("notify.test.title"),
+                    sensitive_text("private fixture"),
+                    Priority::Normal,
+                    Some(Timestamp(150)),
+                    Some(GroupingKey::new("notes").unwrap()),
+                    vec![action("notes.open")],
+                ),
+            )
+            .unwrap()
+            .id;
+        assert_eq!(
+            app.query(&caller("A"), NotificationQuery::default())
+                .unwrap()[0]
+                .id,
+            id
+        );
+        assert_eq!(
+            app.mark_read(&caller("A"), id),
+            Ok(MutationOutcome::Changed)
+        );
+        id
+    };
+    let after_read = media.0.clone().unwrap();
+    let decoded = snapshot_json::decode(&after_read.bytes, resolve).unwrap();
+    assert_eq!(decoded.generation(), 2);
+    assert_eq!(decoded.records()[0].body(), &NotificationContent::Redacted);
+    assert_eq!(decoded.records()[0].expires_at(), Some(Timestamp(150)));
+    assert_eq!(
+        decoded.records()[0].actions()[0].id().as_str(),
+        "notes.open"
+    );
+    assert!(!String::from_utf8(after_read.bytes)
+        .unwrap()
+        .contains("private fixture"));
+
+    {
+        let mut reopened = service(&mut media, &profile);
+        let rows = reopened
+            .query(&caller("A"), NotificationQuery::default())
+            .unwrap();
+        assert_eq!((rows[0].id, rows[0].read_state), (id, ReadState::Read));
+        assert!(reopened
+            .query(&caller("B"), NotificationQuery::default())
+            .is_err());
+        assert_eq!(
+            reopened.dismiss(&caller("A"), id),
+            Ok(MutationOutcome::Changed)
+        );
+    }
+    let saved = media.0.unwrap();
+    let dismissed = snapshot_json::decode(&saved.bytes, resolve).unwrap();
+    assert_eq!(dismissed.generation(), 3);
+    assert_eq!(dismissed.records()[0].id(), id);
+    assert_eq!(
+        dismissed.records()[0].lifecycle(),
+        LifecycleState::Dismissed
+    );
+
+    let mut malformed: serde_json::Value = serde_json::from_slice(&saved.bytes).unwrap();
+    malformed["records"][0]["unknown"] = serde_json::Value::Bool(true);
+    assert_eq!(
+        snapshot_json::decode(&serde_json::to_vec(&malformed).unwrap(), resolve),
+        Err(CorruptionCode::MalformedSnapshot)
+    );
+}
