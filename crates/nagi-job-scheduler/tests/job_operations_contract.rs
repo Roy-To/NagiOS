@@ -5,7 +5,7 @@ use nagi_job_scheduler::*;
 use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ALLOW_RESUME: u8 = 0;
@@ -236,11 +236,19 @@ enum WorkerResult {
     WrongJob,
     WrongAttempt,
     UnconfirmedStart,
+    CancelledAndReaped,
+    UnconfirmedReap,
+}
+
+struct CancellationProbe {
+    waiting: mpsc::Sender<()>,
+    resume: Mutex<mpsc::Receiver<()>>,
 }
 
 struct RecordingSupervisor {
     starts: Arc<AtomicUsize>,
     result: WorkerResult,
+    cancellation_probe: Option<CancellationProbe>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -278,8 +286,18 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
     fn finish(
         &self,
         execution: &Self::Execution,
-        _: &CancellationToken,
+        cancellation: &CancellationToken,
     ) -> Result<WorkerCompletion<Self::Execution>, JobFailureCode> {
+        if let Some(probe) = &self.cancellation_probe {
+            probe.waiting.send(()).unwrap();
+            probe
+                .resume
+                .lock()
+                .unwrap()
+                .recv_timeout(SAMPLE_WORKER_TIMEOUT)
+                .unwrap();
+            assert_eq!(cancellation.reason(), Some(CancellationReason::Requested));
+        }
         let mut completion = WorkerCompletion {
             execution: execution.clone(),
             job: execution.job.clone(),
@@ -288,6 +306,8 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
         };
         match self.result {
             WorkerResult::Exact => {}
+            WorkerResult::CancelledAndReaped => completion.exit = WorkerExit::Cancelled,
+            WorkerResult::UnconfirmedReap => return Err(JobFailureCode::HandlerUnavailable),
             WorkerResult::WrongExecution => completion.execution.slot += 1,
             WorkerResult::WrongJob => completion.job = JobId::new("wrong-job").unwrap(),
             WorkerResult::WrongAttempt => completion.attempt += 1,
@@ -300,6 +320,7 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
 fn register_managed_worker(
     harness: &Harness,
     result: WorkerResult,
+    cancellation_probe: Option<CancellationProbe>,
 ) -> (HandlerRef, Arc<AtomicUsize>) {
     let handler = HandlerRef::new(
         OpaqueRef::new("operations").unwrap(),
@@ -311,6 +332,7 @@ fn register_managed_worker(
     let supervisor = RecordingSupervisor {
         starts: starts.clone(),
         result,
+        cancellation_probe,
     };
     harness
         .providers
@@ -334,7 +356,7 @@ fn registered_worker_only_accepts_the_reserved_execution_completion() {
         (WorkerResult::UnconfirmedStart, recovery_required.clone()),
     ] {
         let harness = Harness::new();
-        let (handler, starts) = register_managed_worker(&harness, result);
+        let (handler, starts) = register_managed_worker(&harness, result, None);
         let job = harness.enqueue(JobRequest::new(handler));
         harness.scheduler.dispatch_one().unwrap();
         assert_eq!(harness.inspect(&job).state(), &expected);
@@ -349,11 +371,49 @@ fn registered_worker_only_accepts_the_reserved_execution_completion() {
 #[test]
 fn current_denial_prevents_the_registered_worker_from_starting() {
     let harness = Harness::new();
-    let (handler, starts) = register_managed_worker(&harness, WorkerResult::Exact);
+    let (handler, starts) = register_managed_worker(&harness, WorkerResult::Exact, None);
     harness.enqueue(JobRequest::new(handler));
     harness.authority.deny_handler.store(true, Ordering::SeqCst);
     harness.scheduler.dispatch_one().unwrap();
     assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cancelled_registered_worker_is_settled_only_after_exact_reap() {
+    for (result, expected) in [
+        (WorkerResult::CancelledAndReaped, JobState::Cancelled),
+        (
+            WorkerResult::UnconfirmedReap,
+            JobState::RecoveryRequired(JobFailureCode::HandlerUnavailable),
+        ),
+    ] {
+        let harness = Harness::new();
+        let (waiting, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let probe = CancellationProbe {
+            waiting,
+            resume: Mutex::new(resume),
+        };
+        let (handler, starts) = register_managed_worker(&harness, result, Some(probe));
+        let job = harness.enqueue(JobRequest::new(handler));
+        std::thread::scope(|scope| {
+            let runner = scope.spawn(|| harness.scheduler.dispatch_one().unwrap());
+            entered.recv_timeout(SAMPLE_WORKER_TIMEOUT).unwrap();
+            let cancelled = harness.scheduler.cancel(&harness.caller, &job);
+            release.send(()).unwrap();
+            assert_eq!(cancelled.unwrap().state(), &JobState::CancelRequested);
+            assert!(matches!(
+                runner.join().unwrap(),
+                DispatchResult::Completed(_)
+            ));
+        });
+        assert_eq!(harness.inspect(&job).state(), &expected);
+        assert_eq!(
+            harness.scheduler.dispatch_one().unwrap(),
+            DispatchResult::Idle
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]
