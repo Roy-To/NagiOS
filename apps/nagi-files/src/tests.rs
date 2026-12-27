@@ -5230,6 +5230,32 @@ fn selection_model_handles_a_large_directory_without_losing_identity() {
 }
 
 #[test]
+fn cancellable_search_visits_a_wide_directory_once() {
+    let mut provider = ScopedProbeProvider::default();
+    for index in 0..200 {
+        let location = Location::parse(&format!("item-{index:03}.txt")).unwrap();
+        provider.inner.insert_file(&location, b"").unwrap();
+    }
+    let expected = provider
+        .inner
+        .insert_file(&Location::parse("weekly plan.txt").unwrap(), b"")
+        .unwrap();
+    let primitive_calls = Arc::clone(&provider.primitive_calls);
+    let scopes = Arc::clone(&provider.scopes);
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let records = FilesSearchProvider::default()
+        .search_cancellable(&mut service, &Location::root(), "plan", 1, &mut || Ok(()))
+        .unwrap();
+
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].resource_id, expected.id);
+    assert_eq!(scopes.load(Ordering::Relaxed), 1);
+    // One directory enumeration and one authorized metadata readback.
+    assert_eq!(primitive_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn search_omits_a_listed_folder_when_the_provider_refuses_to_follow_it() {
     let mut inner = InMemoryProvider::new();
     let folder = Location::parse("archive").unwrap();

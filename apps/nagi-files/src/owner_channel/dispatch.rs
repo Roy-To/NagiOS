@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn search_requires_a_live_grant_and_omits_denied_matches_after_the_first_page() {
+    fn search_requires_a_live_grant_and_omits_denied_matches_in_a_wide_directory() {
         let mut provider = InMemoryProvider::new();
         for index in 0..crate::backend::DIRECTORY_PAGE_SIZE {
             provider
