@@ -1540,7 +1540,10 @@ impl<S: Read + Write> SurfaceClient<S> {
         };
         write_frame(&mut self.stream, &envelope)
             .map(|_| ())
-            .map_err(SurfaceClientError::Transport)
+            .map_err(|error| {
+                self.poisoned = true;
+                SurfaceClientError::Transport(error)
+            })
     }
 
     fn read_wire(&mut self) -> Result<Option<Vec<u8>>, SurfaceClientError> {
@@ -2261,6 +2264,26 @@ mod tests {
             .dispatch_input(InputSecurityMode::Ordinary, wheel)
             .unwrap());
         assert_eq!(client.receive_input_event().unwrap().unwrap().kind, wheel);
+    }
+
+    #[test]
+    fn wheel_advertisement_transport_failure_makes_the_channel_unusable() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, assignment()).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        client.initialize().unwrap();
+        drop(server);
+
+        assert!(matches!(
+            client.advertise_pointer_wheel_support(),
+            Err(SurfaceClientError::Transport(_))
+        ));
+        assert!(matches!(
+            client.present_frame(1, 1, &[0; 4]),
+            Err(SurfaceClientError::ChannelPoisoned)
+        ));
     }
 
     #[test]
