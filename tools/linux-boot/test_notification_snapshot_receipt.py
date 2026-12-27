@@ -8,7 +8,9 @@ import uuid
 from pathlib import Path
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
-from notification_snapshot_receipt import NotificationScope, observe, verify_reboot
+from notification_snapshot_receipt import (
+    NotificationScope, observe, pin_notification_data, verify_reboot,
+)
 
 
 SCOPE = NotificationScope(1, "profile_fixture", "user:fixture", 10)
@@ -64,40 +66,54 @@ class NotificationReceiptTest(unittest.TestCase):
         image = self.work / "same.raw"
         self.write_image(image, SCOPE, 2, "active")
         source_digest = self.digest(image)
-        before = observe(image, SCOPE, NOTICE_ID)
-        original_uuid = self.uuids[image]
-        reopened = observe(image, SCOPE, NOTICE_ID)
-        self.assertEqual(self.digest(image), source_digest)
-        self.write_image(image, SCOPE, 3, "dismissed")
-        dismissed = observe(image, SCOPE, NOTICE_ID)
+        with pin_notification_data(image) as data:
+            before = observe(data, SCOPE, NOTICE_ID)
+            reopened = observe(data, SCOPE, NOTICE_ID)
+            self.assertEqual(self.digest(image), source_digest)
+            self.write_image(image, SCOPE, 3, "dismissed")
+            dismissed = observe(data, SCOPE, NOTICE_ID)
 
-        self.assertEqual(verify_reboot(before, reopened, dismissed), {
-            "same_owner": True,
-            "read_after_reboot": True,
-            "dismissal_saved": True,
-        })
+            self.assertEqual(verify_reboot(before, reopened, dismissed), {
+                "same_owner": True,
+                "read_after_reboot": True,
+                "dismissal_saved": True,
+            })
 
-        different_image = self.work / "different.raw"
-        self.write_image(different_image, SCOPE, 2, "active")
-        with self.assertRaisesRegex(DataError, "same Data"):
-            verify_reboot(before, observe(different_image, SCOPE, NOTICE_ID), dismissed)
+            different_image = self.work / "different.raw"
+            shutil.copyfile(image, different_image)
+            with pin_notification_data(different_image) as other:
+                with self.assertRaisesRegex(DataError, "same Data"):
+                    verify_reboot(before, reopened, observe(other, SCOPE, NOTICE_ID))
 
-        self.write_image(image, SCOPE, 2, "active", new_uuid=True)
-        with self.assertRaisesRegex(DataError, "same Data"):
-            verify_reboot(before, observe(image, SCOPE, NOTICE_ID), dismissed)
+            self.write_image(image, OTHER_SCOPE, 2, "active")
+            with self.assertRaisesRegex(DataError, "same Data"):
+                verify_reboot(before, observe(data, OTHER_SCOPE, NOTICE_ID), dismissed)
 
-        # Restore the original filesystem identity to isolate Profile and object checks.
-        self.uuids[image] = original_uuid
-        self.write_image(image, OTHER_SCOPE, 2, "active")
-        with self.assertRaisesRegex(DataError, "same Data"):
-            verify_reboot(before, observe(image, OTHER_SCOPE, NOTICE_ID), dismissed)
+            other_object = NotificationScope(1, SCOPE.profile, SCOPE.principal, 11)
+            self.write_image(image, other_object, 2, "active")
+            with self.assertRaisesRegex(DataError, "reservation differs"):
+                observe(data, SCOPE, NOTICE_ID)
+            with self.assertRaisesRegex(DataError, "same Data"):
+                verify_reboot(before, observe(data, other_object, NOTICE_ID), dismissed)
 
-        other_object = NotificationScope(1, SCOPE.profile, SCOPE.principal, 11)
-        self.write_image(image, other_object, 2, "active")
-        with self.assertRaisesRegex(DataError, "reservation differs"):
-            observe(image, SCOPE, NOTICE_ID)
-        with self.assertRaisesRegex(DataError, "same Data"):
-            verify_reboot(before, observe(image, other_object, NOTICE_ID), dismissed)
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_pin_rejects_path_replacement_and_in_place_filesystem_replacement(self):
+        for replace_path in (False, True):
+            with self.subTest(replace_path=replace_path):
+                image = self.work / "before.raw"
+                self.write_image(image, SCOPE, 2, "active", new_uuid=True)
+                with self.assertRaisesRegex(DataError, "Data image identity changed"):
+                    with pin_notification_data(image) as data:
+                        observe(data, SCOPE, NOTICE_ID)
+                        if replace_path:
+                            replacement = self.work / "clone.raw"
+                            shutil.copyfile(image, replacement)
+                            replacement.replace(image)
+                        else:
+                            self.write_image(image, SCOPE, 2, "active", new_uuid=True)
+                        observe(data, SCOPE, NOTICE_ID)
 
     @unittest.skipUnless(
         all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
@@ -105,10 +121,11 @@ class NotificationReceiptTest(unittest.TestCase):
     def test_duplicate_id_or_dismissal_without_a_new_revision_is_rejected(self):
         image = self.work / "same.raw"
         self.write_image(image, SCOPE, 2, "active", duplicate=True)
-        with self.assertRaisesRegex(DataError, "exactly one"):
-            observe(image, SCOPE, NOTICE_ID)
-        self.write_image(image, SCOPE, 2, "active")
-        before = observe(image, SCOPE, NOTICE_ID)
-        self.write_image(image, SCOPE, 2, "dismissed")
-        with self.assertRaisesRegex(DataError, "dismissal state"):
-            verify_reboot(before, before, observe(image, SCOPE, NOTICE_ID))
+        with pin_notification_data(image) as data:
+            with self.assertRaisesRegex(DataError, "exactly one"):
+                observe(data, SCOPE, NOTICE_ID)
+            self.write_image(image, SCOPE, 2, "active")
+            before = observe(data, SCOPE, NOTICE_ID)
+            self.write_image(image, SCOPE, 2, "dismissed")
+            with self.assertRaisesRegex(DataError, "dismissal state"):
+                verify_reboot(before, before, observe(data, SCOPE, NOTICE_ID))

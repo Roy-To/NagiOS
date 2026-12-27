@@ -1,8 +1,9 @@
 """Read back one expected notification from a stopped development Data image.
 
 The caller supplies the exact scope and notification ID observed through the
-authenticated owner. Only bool evidence leaves this module; paths, IDs and
-content stay private to the readback. This reads the opt-in v1 candidate body.
+authenticated owner. The comparison returns only booleans for publication.
+Its private observations retain the IDs and readback contents. This reads the
+opt-in v1 candidate body.
 """
 
 from __future__ import annotations
@@ -11,8 +12,10 @@ import json
 import os
 import re
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree
 
@@ -51,7 +54,7 @@ class NotificationScope:
 
 @dataclass(frozen=True, repr=False)
 class _Observation:
-    data_identity: tuple[int, int, bytes]
+    data_pin: PinnedNotificationData
     scope: NotificationScope
     notification_id: bytes
     revision: int
@@ -70,22 +73,50 @@ def _identity(path: Path, kind) -> tuple[int, int]:
     return info.st_dev, info.st_ino
 
 
-def _data_identity(image: Path) -> tuple[int, int, bytes]:
+def _open_image(image: Path) -> BinaryIO:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(image, flags), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise DataError("notification Data image has the wrong type")
-            stream.seek(EXT4_SUPERBLOCK_OFFSET)
-            superblock = stream.read(EXT4_UUID_OFFSET + 16)
+        return os.fdopen(os.open(image, flags), "rb")
     except OSError:
         raise DataError("notification Data image is unreadable") from None
+
+
+def _data_identity(stream: BinaryIO) -> tuple[int, int, bytes]:
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise DataError("notification Data image has the wrong type")
+    stream.seek(EXT4_SUPERBLOCK_OFFSET)
+    superblock = stream.read(EXT4_UUID_OFFSET + 16)
     filesystem_uuid = superblock[EXT4_UUID_OFFSET:]
     if (superblock[EXT4_MAGIC_OFFSET:EXT4_MAGIC_OFFSET + 2] != b"\x53\xef"
             or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
         raise DataError("notification Data image has no ext4 identity")
     return info.st_dev, info.st_ino, filesystem_uuid
+
+
+class PinnedNotificationData:
+    def __init__(self, image: Path, stream: BinaryIO):
+        self.image = image
+        self._stream = stream
+        self._identity = _data_identity(stream)
+
+    def verify(self) -> None:
+        """Check the original file before booting and around stopped readback."""
+        if self._stream.closed:
+            raise DataError("notification Data image is no longer pinned")
+        with _open_image(self.image) as current:
+            if _data_identity(current) != self._identity:
+                raise DataError("notification Data image identity changed")
+
+
+@contextmanager
+def pin_notification_data(image: Path):
+    """Hold the original image open across boot and reboot so its inode cannot be recycled."""
+    with _open_image(image) as stream:
+        pinned = PinnedNotificationData(image, stream)
+        pinned.verify()
+        yield pinned
+        pinned.verify()
 
 
 def _read_regular(path: Path, limit: int) -> bytes:
@@ -127,13 +158,13 @@ def _payload(path: Path) -> tuple[int, int, list[dict]]:
     return revision, decoded["generation"], decoded["records"]
 
 
-def observe(image: Path, scope: NotificationScope, notification_id: bytes) -> _Observation:
+def observe(data: PinnedNotificationData, scope: NotificationScope, notification_id: bytes) -> _Observation:
     """Capture private evidence from the reserved object on a repaired copy."""
     if type(notification_id) is not bytes or len(notification_id) != 16 or not any(notification_id):
         raise DataError("invalid notification fixture ID")
     reservation = scope.reservation()
-    identity = _data_identity(image)
-    with read_data_tree(image) as (tree, _, repairs):
+    data.verify()
+    with read_data_tree(data.image) as (tree, _, repairs):
         if repairs:
             raise DataError("notification Data readback requires an undamaged filesystem")
         namespace = tree / "profile-notifications-v1"
@@ -145,8 +176,7 @@ def observe(image: Path, scope: NotificationScope, notification_id: bytes) -> _O
             raise DataError("notification Profile or object reservation differs")
         revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
 
-    if identity != _data_identity(image):
-        raise DataError("notification Data image identity changed")
+    data.verify()
     if any(not isinstance(row, dict) or set(row) != RECORD_FIELDS for row in records):
         raise DataError("invalid notification record")
     matching = [
@@ -162,15 +192,17 @@ def observe(image: Path, scope: NotificationScope, notification_id: bytes) -> _O
     if state not in (("active", "read"), ("dismissed", "read")):
         raise DataError("unexpected recorded notification state")
     stable = {key: value for key, value in row.items() if key not in ("lifecycle", "read_state")}
-    return _Observation(identity, scope, notification_id, revision, generation, state,
+    return _Observation(data, scope, notification_id, revision, generation, state,
                         json.dumps(stable, sort_keys=True, separators=(",", ":")))
 
 
 def verify_reboot(before: _Observation, reopened: _Observation, dismissed: _Observation) -> dict:
     """Return publishable observations only after checking private identity and state."""
+    before.data_pin.verify()
+
     def same_owner(other: _Observation) -> bool:
         return (
-            other.data_identity == before.data_identity
+            other.data_pin is before.data_pin
             and other.scope == before.scope
             and other.notification_id == before.notification_id
             and other.stable_fields == before.stable_fields
