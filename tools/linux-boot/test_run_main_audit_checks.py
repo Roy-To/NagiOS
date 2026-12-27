@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_main_audit_checks import (  # noqa: E402
-    EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision,
+    EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision, profile_note_records,
 )
 from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, FlowError  # noqa: E402
 
@@ -21,6 +22,21 @@ def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
     return (b"\x01\x02---\nnagi-notes-version: 3\nobject-id: 019d\n"
             + f'title: "{title}"\nrevision: {number}\n---\n'.encode()
             + b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n")
+
+
+def profile_record(object_id: int, number: int, title: str, body: bytes,
+                   extra_metadata: bytes = b"") -> bytes:
+    # The v3 writer hashes the rendered body, then the document without its digest.
+    metadata = (
+        "---\nnagi-notes-version: 3\n"
+        f"object-id: {object_id:016x}\ntitle: \"{title}\"\n"
+        f"created-at-ms: 1\nupdated-at-ms: 1\nrevision: {number}\n"
+        "workspace-id: -\nworkspace-ids: []\ntags: []\ndeleted: false\n"
+        f"body-byte-length: {len(body)}\nbody-sha256: {hashlib.sha256(body).hexdigest()}\n"
+    ).encode() + extra_metadata
+    digest = hashlib.sha256(metadata + b"---\n" + body).hexdigest().encode()
+    text = metadata + b"document-sha256: " + digest + b"\n---\n" + body
+    return struct.pack(">QQI", object_id, number, len(text)) + text
 
 
 class AuditChecksTest(unittest.TestCase):
@@ -65,20 +81,11 @@ class AuditChecksTest(unittest.TestCase):
         self.assertTrue(check_stored_text(root, "ja")["locale"])
 
     def test_profile_index_uses_record_boundaries_and_note_identity(self) -> None:
-        def record(object_id: int, number: int, title: str, body: str) -> bytes:
-            content = body.encode()
-            text = (
-                "---\nnagi-notes-version: 3\n"
-                f"object-id: {object_id:016x}\ntitle: \"{title}\"\nrevision: {number}\n"
-                f"deleted: false\nbody-byte-length: {len(content)}\n---\n"
-            ).encode() + content
-            return struct.pack(">QQI", object_id, number, len(text)) + text
-
         body = EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
         index = (b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 3)
-                 + record(1, 1, NOTE_TITLE, NOTE_BODY)
-                 + record(1, 2, NOTE_TITLE, body)
-                 + record(2, 1, "another note", "different text"))
+                 + profile_record(1, 1, NOTE_TITLE, NOTE_BODY.encode())
+                 + profile_record(1, 2, NOTE_TITLE, body.encode())
+                 + profile_record(2, 1, "another note", b"different text"))
         snapshot = b"NAGSNP01" + struct.pack("<QQ", 4, len(index)) + index
         root = self.data(b"")
         (root / "profile-notes-v1/profile_x/objects/7b40").write_bytes(snapshot)
@@ -92,12 +99,26 @@ class AuditChecksTest(unittest.TestCase):
             check_stored_text(root, "en")
 
         index = (b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 2)
-                 + record(1, 1, NOTE_TITLE, NOTE_BODY)
-                 + record(2, 1, "another note", EDITED_BODY))
+                 + profile_record(1, 1, NOTE_TITLE, NOTE_BODY.encode())
+                 + profile_record(2, 1, "another note", EDITED_BODY.encode()))
         file.write_bytes(b"NAGSNP01" + struct.pack("<QQ", 2, len(index)) + index)
         stored = check_stored_text(root, "en")
         self.assertTrue(stored["note_title"])
         self.assertFalse(stored["note_body_edited"])
+
+    def test_invalid_profile_metadata_or_encoding_cannot_count_as_saved(self) -> None:
+        prefix = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1)
+        body = EDITED_BODY.encode() + b"\n"
+        good = profile_record(1, 1, NOTE_TITLE, body)
+        self.assertEqual(profile_note_records(prefix + good), [(f'"{NOTE_TITLE}"'.encode(), body)])
+        for bad in (
+            profile_record(1, 1, NOTE_TITLE, body + b"\xff"),
+            profile_record(1, 1, NOTE_TITLE, body, b"revision : 1\n"),
+            good[:-1] + b"!",
+            good.replace(b"updated-at-ms: 1", b"updated-at-ms: 2"),
+        ):
+            with self.subTest(record=bad), self.assertRaises(FlowError):
+                profile_note_records(prefix + bad)
 
     def test_revisions_out_of_order_fail(self) -> None:
         with self.assertRaises(FlowError):

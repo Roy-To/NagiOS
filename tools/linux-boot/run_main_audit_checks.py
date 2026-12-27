@@ -23,6 +23,7 @@ check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -102,11 +103,32 @@ def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
             raise FlowError("invalid profile Notes record size")
         record = bytes(payload[offset:offset + size])
         offset += size
+        try:
+            record.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise FlowError("invalid UTF-8 in profile Notes record") from error
         header, separator, body = record.partition(b"\n---\n")
-        lines = header.splitlines()
-        if not separator or not record.startswith(b"---\nnagi-notes-version: "):
+        if not separator or not header.startswith(b"---\n"):
             raise FlowError("invalid profile Notes record header")
-        fields = dict(line.split(b": ", 1) for line in lines if b": " in line)
+        lines = header.removeprefix(b"---\n").split(b"\n")
+        fields = {}
+        for line in lines:
+            key, colon, value = line.partition(b":")
+            key = key.strip()
+            if not colon or not key or key in fields:
+                raise FlowError("invalid or duplicate profile Notes metadata")
+            fields[key] = value.strip()
+        # ProfileNotesIndex only accepts documents that round-trip through its
+        # current writer. The raw legacy index may still hold current v3 records.
+        if fields.get(b"nagi-notes-version") != b"3" or b"\r" in header:
+            raise FlowError("unsupported profile Notes record version")
+        body_digest = hashlib.sha256(body).hexdigest().encode()
+        metadata = b"\n".join(line for line in lines
+                              if not line.startswith(b"document-sha256:"))
+        document = b"---\n" + metadata + b"\n---\n" + body
+        document_digest = hashlib.sha256(document).hexdigest().encode()
+        if fields.get(b"body-sha256") != body_digest or fields.get(b"document-sha256") != document_digest:
+            raise FlowError("invalid profile Notes record digest")
         expected = (f"{object_id:016x}".encode(), str(revision).encode(), str(len(body)).encode())
         actual = tuple(fields.get(field) for field in (b"object-id", b"revision", b"body-byte-length"))
         if actual != expected or b"title" not in fields or fields.get(b"deleted") not in (b"true", b"false"):
