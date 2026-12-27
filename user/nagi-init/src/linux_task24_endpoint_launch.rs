@@ -174,7 +174,7 @@ const LOGIN_PACKAGE_PIN: &str =
     include_str!(concat!(env!("OUT_DIR"), "/linux-dev-login-package-sha256"));
 
 #[cfg(nagi_release_build)]
-const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
+const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
     (
         "login.xapp",
         include_bytes!("../manifests/org.nagi.login.manifest"),
@@ -198,6 +198,11 @@ const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
     (
         "calendar.xapp",
         include_bytes!("../manifests/org.nagi.calendar.manifest"),
+    ),
+    #[cfg(all(nagi_dev_home_input_acceptance, feature = "linux-home-app"))]
+    (
+        "home.xapp",
+        include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
 ];
 
@@ -239,7 +244,7 @@ pub(super) fn restore_release_system_packages<'key>(
     // Verify the full release set before changing the installed inventory.
     // A previously installed package is reusable only if its bytes match.
     let mut pending = Vec::new();
-    for (filename, manifest) in RELEASE_SYSTEM_PACKAGES {
+    for &(filename, manifest) in RELEASE_SYSTEM_PACKAGES {
         let bytes = read_release_system_package(system, filename)?;
         let expected = verify_release_system_package(&bytes, product_key, manifest)?;
         match owner.read_installed_system_service_package(expected.id(), &persistence) {

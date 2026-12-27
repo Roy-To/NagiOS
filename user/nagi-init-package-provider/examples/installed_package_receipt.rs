@@ -9,7 +9,7 @@ mod host {
     use nagi_package::{InstallPolicy, PackageView};
     use sha2::{Digest, Sha256};
     use std::fs::File;
-    use std::io::Read;
+    use std::io::{self, Read, Write};
     use std::path::Path;
 
     pub struct Receipt {
@@ -119,9 +119,9 @@ mod host {
             }
         }
 
-        fn signed_fixture(key: &SigningKey, version: &str, executable: &[u8]) -> Vec<u8> {
+        fn signed_fixture(key: &SigningKey, id: &str, version: &str, executable: &[u8]) -> Vec<u8> {
             let manifest = format!(
-                "id=org.nagi.receipt-fixture\nname=Receipt fixture\nversion={version}\nentry=fixture.elf\nsurfaces=compact\n"
+                "id={id}\nname=Receipt fixture\nversion={version}\nentry=fixture.elf\nsurfaces=compact\n"
             );
             let mut out = vec![0; 4096];
             let len = build_xapp(
@@ -154,6 +154,60 @@ mod host {
         }
 
         #[test]
+        fn public_key_read_is_bounded_and_propagates_io_failure() {
+            let mut remaining = [0x41; 64].as_slice();
+            assert_eq!(
+                read_public_key(&mut remaining).unwrap_err(),
+                "public key file must contain exactly 32 bytes"
+            );
+            assert_eq!(remaining.len(), 31);
+
+            struct FailedRead;
+            impl Read for FailedRead {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("key fixture read failed"))
+                }
+            }
+            let input = [0x41; 32].as_slice().chain(FailedRead);
+            assert_eq!(
+                read_public_key(input).unwrap_err(),
+                "read public key: key fixture read failed"
+            );
+        }
+
+        #[test]
+        fn receipt_rejects_invalid_arguments_before_opening_the_store() {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            assert!(receipt_from_arguments(&[])
+                .err()
+                .unwrap()
+                .starts_with("usage: installed_package_receipt"));
+            let mut output = Vec::new();
+            assert!(write_receipt(&[], &mut output)
+                .unwrap_err()
+                .starts_with("usage: installed_package_receipt"));
+            assert!(output.is_empty());
+            let mut arguments = [
+                "unused store".into(),
+                "invalid uid".into(),
+                "unused public key".into(),
+                "org.nagi.receipt-fixture".into(),
+            ];
+            assert_eq!(
+                receipt_from_arguments(&arguments).err().as_deref(),
+                Some("invalid owner uid")
+            );
+            arguments[1] = "1000".into();
+            arguments[3] = OsString::from_vec(vec![0xff]);
+            assert_eq!(
+                receipt_from_arguments(&arguments).err().as_deref(),
+                Some("package identifier must be UTF-8")
+            );
+        }
+
+        #[test]
         fn creating_a_fixture_preserves_an_existing_directory_and_its_contents() {
             let root = TestRoot::create(std::env::temp_dir().join(format!(
                 "nagi-receipt-fixture-collision-{}",
@@ -170,6 +224,98 @@ mod host {
                 Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists),
             }
             assert_eq!(fs::read(retained).unwrap(), b"existing fixture data");
+        }
+
+        #[test]
+        fn receipt_selects_the_requested_app_in_a_multi_package_snapshot() {
+            let root = TestRoot::create(std::env::temp_dir().join(format!(
+                "nagi-receipt-fixture-multiple-{}",
+                std::process::id()
+            )))
+            .unwrap();
+            let uid = fs::metadata(&root.0).unwrap().uid();
+            let storage = || {
+                LinuxInstalledPackagePersistence::from_trusted_directory(
+                    File::open(&root.0).unwrap(),
+                    uid,
+                )
+                .unwrap()
+            };
+            let key = SigningKey::from_bytes(&[0x32; 32]);
+            let public = key.verifying_key().to_bytes();
+            let policy = InstallPolicy {
+                developer_mode: false,
+                require_signature: true,
+            };
+            let fixtures = [
+                ("org.nagi.receipt-first", "1.0.0", &b"first bytes"[..], 1),
+                (
+                    "org.nagi.receipt-second",
+                    "2.0.0",
+                    &b"another executable"[..],
+                    2,
+                ),
+            ];
+            let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
+            let packages = fixtures.map(|(id, version, payload, _)| {
+                let package = signed_fixture(&key, id, version, payload);
+                owner
+                    .install_with_persistent_storage(
+                        &package,
+                        policy,
+                        &mut storage(),
+                        &mut storage(),
+                    )
+                    .unwrap();
+                package
+            });
+            drop(owner);
+
+            for ((id, version, payload, generation), package) in fixtures.into_iter().zip(&packages)
+            {
+                let result = report(&root.0, uid, &public, id).unwrap();
+                assert_eq!(result.version, version);
+                assert_eq!(result.inventory.manifest_id(), id.as_bytes());
+                assert_eq!(result.inventory.generation(), generation);
+                assert_eq!(
+                    *result.inventory.signed_package_sha256(),
+                    <[u8; 32]>::from(Sha256::digest(package))
+                );
+                assert_eq!(
+                    *result.inventory.executable_sha256(),
+                    <[u8; 32]>::from(Sha256::digest(payload))
+                );
+            }
+            let first_id = fixtures[0].0;
+            let other_blob = fs::read_dir(&root.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.extension().is_some_and(|ext| ext == "xapp")
+                        && fs::read(path).unwrap() == packages[1]
+                })
+                .expect("other application's signed blob");
+            let key_path = root.0.join("fixture-public-key");
+            fs::write(&key_path, public).unwrap();
+            let arguments = [
+                root.0.as_os_str().to_owned(),
+                uid.to_string().into(),
+                key_path.as_os_str().to_owned(),
+                first_id.into(),
+            ];
+            let mut expected = Vec::new();
+            write_receipt(&arguments, &mut expected).unwrap();
+
+            let outside_inventory = root.0.join("pending-other-blob");
+            fs::rename(&other_blob, &outside_inventory).unwrap();
+            let mut output = Vec::new();
+            assert!(write_receipt(&arguments, &mut output)
+                .unwrap_err()
+                .starts_with("restore verified inventory:"));
+            assert!(output.is_empty());
+            fs::rename(outside_inventory, other_blob).unwrap();
+            write_receipt(&arguments, &mut output).unwrap();
+            assert_eq!(output, expected);
         }
 
         #[test]
@@ -193,9 +339,10 @@ mod host {
                 developer_mode: false,
                 require_signature: true,
             };
+            let id = "org.nagi.receipt-fixture";
             let executable = b"second fixture executable";
-            let old = signed_fixture(&key, "1.0.0", b"first fixture executable");
-            let new = signed_fixture(&key, "2.0.0", executable);
+            let old = signed_fixture(&key, id, "1.0.0", b"first fixture executable");
+            let new = signed_fixture(&key, id, "2.0.0", executable);
             let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
             owner
                 .install_with_persistent_storage(&old, policy, &mut storage(), &mut storage())
@@ -213,7 +360,6 @@ mod host {
                 .unwrap();
             drop(owner);
 
-            let id = "org.nagi.receipt-fixture";
             let archived = report(&archive, uid, &public, id).unwrap();
             assert_eq!(archived.inventory.generation(), 1);
             assert_eq!(archived.version, "1.0.0");
@@ -265,11 +411,67 @@ mod host {
                 Sha256::digest(public),
             );
             assert_eq!(receipt.to_string(), expected);
+            let public_key_path = root.0.join("fixture-public-key");
+            let mut arguments = [
+                root.0.as_os_str().to_owned(),
+                uid.to_string().into(),
+                public_key_path.as_os_str().to_owned(),
+                id.into(),
+            ];
+            fs::write(&public_key_path, &public[..31]).unwrap();
+            assert_eq!(
+                receipt_from_arguments(&arguments).err().as_deref(),
+                Some("public key file must contain exactly 32 bytes")
+            );
+            fs::write(&public_key_path, public).unwrap();
+            let unexpected_uid = uid ^ 1;
+            arguments[1] = unexpected_uid.to_string().into();
+            assert_eq!(
+                receipt_from_arguments(&arguments).err().as_deref(),
+                Some("open package store: Unavailable")
+            );
+            arguments[1] = uid.to_string().into();
+            assert_eq!(
+                receipt_from_arguments(&arguments).unwrap().to_string(),
+                expected
+            );
             let other_key = SigningKey::from_bytes(&[0x2a; 32])
                 .verifying_key()
                 .to_bytes();
-            assert!(report(&root.0, uid, &other_key, id).is_err());
-            assert!(report(&root.0, uid, &public, "org.nagi.missing-fixture").is_err());
+            fs::write(&public_key_path, other_key).unwrap();
+            assert!(receipt_from_arguments(&arguments)
+                .err()
+                .unwrap()
+                .starts_with("restore verified inventory:"));
+
+            fs::write(&public_key_path, public).unwrap();
+            arguments[3] = "org.nagi.missing-fixture".into();
+            let mut stdout = Vec::new();
+            assert!(write_receipt(&arguments, &mut stdout)
+                .unwrap_err()
+                .starts_with("read installed package:"));
+            assert!(stdout.is_empty());
+            arguments[3] = id.into();
+            write_receipt(&arguments, &mut stdout).unwrap();
+            assert_eq!(stdout, expected.as_bytes());
+
+            struct FailingFlush;
+            impl Write for FailingFlush {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "closed receipt sink",
+                    ))
+                }
+            }
+            assert_eq!(
+                write_receipt(&arguments, FailingFlush).unwrap_err(),
+                "write receipt: closed receipt sink"
+            );
 
             let current_blob = fs::read_dir(&root.0)
                 .unwrap()
@@ -316,9 +518,8 @@ mod host {
         }
     }
 
-    pub fn run() -> Result<(), String> {
-        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-        let [store, owner, key, identifier] = arguments.as_slice() else {
+    fn receipt_from_arguments(arguments: &[std::ffi::OsString]) -> Result<Receipt, String> {
+        let [store, owner, key, identifier] = arguments else {
             return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id>".into());
         };
         let owner_uid = owner
@@ -330,11 +531,22 @@ mod host {
             .ok_or("package identifier must be UTF-8")?;
         let key_file = File::open(key).map_err(|error| format!("open public key: {error}"))?;
         let public_key = read_public_key(key_file)?;
-        print!(
-            "{}",
-            report(Path::new(store), owner_uid, &public_key, identifier)?
-        );
-        Ok(())
+        report(Path::new(store), owner_uid, &public_key, identifier)
+    }
+
+    fn write_receipt(
+        arguments: &[std::ffi::OsString],
+        mut output: impl Write,
+    ) -> Result<(), String> {
+        let receipt = receipt_from_arguments(arguments)?;
+        write!(output, "{receipt}")
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("write receipt: {error}"))
+    }
+
+    pub fn run() -> Result<(), String> {
+        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+        write_receipt(&arguments, io::stdout().lock())
     }
 }
 

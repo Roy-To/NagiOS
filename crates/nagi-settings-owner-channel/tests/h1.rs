@@ -113,7 +113,6 @@ fn h1_rejects_unknown_operations_results_fields_and_selectors() {
         br#"{"operation":"delete"}"#.as_slice(),
         br#"{"operation":"read","path":"/secret"}"#.as_slice(),
         br#"{"operation":"mirror_stored_locale","locale":"ja-JP"}"#.as_slice(),
-        br#"{"operation":"replace","expected_revision":1,"bytes":[1],"object_id":2}"#.as_slice(),
     ];
     for json in bad_requests {
         assert_eq!(
@@ -142,6 +141,37 @@ fn h1_rejects_unknown_operations_results_fields_and_selectors() {
             io::ErrorKind::InvalidData,
             "{}",
             String::from_utf8_lossy(json)
+        );
+    }
+}
+
+#[test]
+fn h1_rejects_every_write_selector_on_an_otherwise_valid_replace() {
+    let valid = br#"{"operation":"replace","expected_revision":1,"bytes":[1]}"#;
+    assert_eq!(
+        read_request(&mut Cursor::new(frame(valid))).unwrap(),
+        SettingsOwnerRequest::Replace {
+            expected_revision: Some(1),
+            bytes: vec![1],
+        }
+    );
+
+    for selector in [
+        br#""profile":"other""#.as_slice(),
+        br#""session":"other""#.as_slice(),
+        br#""path":"/other/profile""#.as_slice(),
+        br#""object_id":9"#.as_slice(),
+    ] {
+        let mut json = br#"{"operation":"replace","expected_revision":1,"bytes":[1],"#.to_vec();
+        json.extend_from_slice(selector);
+        json.push(b'}');
+        assert_eq!(
+            read_request(&mut Cursor::new(frame(&json)))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+            "{}",
+            String::from_utf8_lossy(&json)
         );
     }
 }

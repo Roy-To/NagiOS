@@ -3,9 +3,11 @@
 
 use super::layout_tests::{note, open, press, show, LOCALES};
 use super::{
-    drive_surface, run_product_surface_session_with_store, NotesProductView, INPUT_KEY_BACKSPACE,
-    INPUT_KEY_HOME, INPUT_KEY_LEFT_SHIFT, MAX_BODY_INPUT_BYTES, MAX_KEYS_PER_FRAME,
+    drive_surface, run_product_surface_session_with_store, run_surface_session, NotesProductView,
+    INPUT_KEY_BACKSPACE, INPUT_KEY_HOME, INPUT_KEY_LEFT_SHIFT, MAX_BODY_INPUT_BYTES,
+    MAX_KEYS_PER_FRAME,
 };
+use crate::owner_channel::{dispatch, read_request, write_reply, OwnerChannelNoteStore, Request};
 use crate::{surface::PRODUCT_NOTES_APP_ID, InMemoryNoteStore, NoteStore, ObjectId};
 use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB, INPUT_KEY_UP};
 use nagi_desktop_surface_contract::{
@@ -16,6 +18,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{mpsc, Arc},
     thread,
+    time::Instant,
 };
 
 const KEY_A: u16 = 30;
@@ -97,11 +100,12 @@ fn product_session_attempts_pending_save_when_surface_input_ends() {
 
     let store = Arc::new(InMemoryNoteStore::new());
     let initial = store.commit(&note(1, Some("body")), 0).unwrap();
+    let (client, owner) = owner_channel(store.clone());
     let (app, stream) = UnixStream::pair().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], store.clone());
+    let (mut server, session) = desktop_with_paused_autosave(app, stream, client);
     frame(&mut server).unwrap();
     send(&mut server, INPUT_KEY_TAB, true);
     frame(&mut server).unwrap();
@@ -113,6 +117,7 @@ fn product_session_attempts_pending_save_when_surface_input_ends() {
     // Peer shutdown can race the client's cancellation of the same stream.
     // The persisted draft is the assertion, independent of that I/O result.
     let _surface_result = session.join().unwrap();
+    owner.join().unwrap();
     assert_eq!(
         store.load_revision(initial.id, 1).unwrap(),
         Some(initial.clone())
@@ -132,11 +137,12 @@ fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
         inner,
         full: AtomicBool::new(true),
     });
+    let (client, owner) = owner_channel(store.clone());
     let (app, stream) = UnixStream::pair().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let (mut server, session) = desktop_after_start(app, stream, LOCALES[0], store.clone());
+    let (mut server, session) = desktop_with_paused_autosave(app, stream, client);
     frame(&mut server).unwrap();
     send(&mut server, INPUT_KEY_TAB, true);
     frame(&mut server).unwrap();
@@ -145,11 +151,74 @@ fn product_session_reports_unconfirmed_save_when_surface_input_ends() {
 
     server.revoke().unwrap();
     let result = session.join().unwrap();
+    owner.join().unwrap();
     assert_eq!(
         result.unwrap_err().to_string(),
         "Notes closed with an unconfirmed save"
     );
+    assert_eq!(store.load_revision(initial.id, 2).unwrap(), None);
     assert_eq!(store.load(initial.id).unwrap(), Some(initial));
+}
+
+#[test]
+fn product_session_reports_an_unconfirmed_final_save_if_the_owner_reply_is_lost() {
+    use std::time::Duration;
+
+    let store = Arc::new(InMemoryNoteStore::new());
+    let initial = store.commit(&note(1, Some("body")), 0).unwrap();
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let owner_store = store.clone();
+    let owner = thread::spawn(move || {
+        while let Ok(request) = read_request(&mut peer) {
+            let save = matches!(request, Request::Commit { .. });
+            let reply = dispatch(&*owner_store, request);
+            if save {
+                return;
+            }
+            write_reply(&mut peer, &reply).unwrap();
+        }
+    });
+    let client = Arc::new(OwnerChannelNoteStore::new(client).unwrap());
+    let (app, stream) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut server, session) = desktop_with_paused_autosave(app, stream, client);
+    frame(&mut server).unwrap();
+    send(&mut server, INPUT_KEY_TAB, true);
+    frame(&mut server).unwrap();
+    send(&mut server, KEY_A, true);
+    frame(&mut server).unwrap();
+    assert_eq!(store.load(initial.id).unwrap(), Some(initial.clone()));
+
+    server.revoke().unwrap();
+    assert_eq!(
+        session.join().unwrap().unwrap_err().to_string(),
+        "Notes closed with an unconfirmed save"
+    );
+    owner.join().unwrap();
+    assert_eq!(
+        store.load_revision(initial.id, 1).unwrap(),
+        Some(initial.clone())
+    );
+    let saved = store.load(initial.id).unwrap().unwrap();
+    assert_eq!((saved.revision, saved.search_text().as_str()), (2, "bodya"));
+    assert_eq!(store.load_revision(initial.id, 3).unwrap(), None);
+}
+
+fn owner_channel(
+    store: Arc<impl NoteStore + 'static>,
+) -> (Arc<OwnerChannelNoteStore>, thread::JoinHandle<()>) {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let worker = thread::spawn(move || {
+        while let Ok(request) = read_request(&mut peer) {
+            write_reply(&mut peer, &dispatch(&*store, request)).unwrap();
+        }
+    });
+    (
+        Arc::new(OwnerChannelNoteStore::new(client).unwrap()),
+        worker,
+    )
 }
 
 type Session = thread::JoinHandle<std::io::Result<()>>;
@@ -164,6 +233,20 @@ fn desktop_after_start(
     let starting = thread::spawn(move || desktop(stream));
     let session =
         thread::spawn(move || run_product_surface_session_with_store(app, locale, Some(store)));
+    (starting.join().unwrap(), session)
+}
+
+// The test can stop between receiving the painted draft and revoking the
+// surface. Hold the scheduler before the edit's deadline during that pause.
+fn desktop_with_paused_autosave(
+    app: UnixStream,
+    stream: UnixStream,
+    store: Arc<dyn NoteStore>,
+) -> (SurfaceServer, Session) {
+    let before_edit = Instant::now();
+    let starting = thread::spawn(move || desktop(stream));
+    let session =
+        thread::spawn(move || run_surface_session(app, LOCALES[0], Some(store), || before_edit));
     (starting.join().unwrap(), session)
 }
 
@@ -212,7 +295,7 @@ fn queued(view: &mut NotesProductView, codes: &[u16]) -> Vec<Option<String>> {
     }
     sender.send(Ok(None)).unwrap();
     let mut frames = Vec::new();
-    drive_surface(view, &events, |view| {
+    drive_surface(view, &events, Instant::now, |view| {
         show(view, SIZE);
         let body = view.body_draft.as_ref().map(|(_, text)| text.clone());
         frames.push(view.title_draft.clone().or(body));

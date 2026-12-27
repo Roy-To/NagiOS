@@ -49,9 +49,11 @@ const DETAIL_LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const DETAIL_TIGHT_GAP: i32 = 4;
 
 const POINTER_BAR_HEIGHT: u16 = 20;
+const POINTER_FULL_WIDTH: u16 = 280;
+const POINTER_MIN_WIDTH: u16 = 128;
 
 pub(super) fn pointer_content(ready: SurfaceReady) -> Option<SurfaceReady> {
-    (ready.max_width >= 280 && ready.max_height >= 150).then(|| SurfaceReady {
+    (ready.max_width >= POINTER_MIN_WIDTH && ready.max_height >= 150).then(|| SurfaceReady {
         max_height: ready.max_height.min(DEFAULT_HEIGHT) - POINTER_BAR_HEIGHT,
         ..ready
     })
@@ -77,7 +79,19 @@ pub(super) fn pointer_bar(
         rgba(ColorRole::Canvas),
     );
     let mut targets = Vec::new();
-    let slot_width = (i32::from(frame.width) - 16) / labels.len() as i32;
+    // Narrow screens still let the user leave the current view. In the discard
+    // prompt, retain Keep instead of putting Discard in the sole control.
+    let compact;
+    let labels = if frame.width < POINTER_FULL_WIDTH {
+        compact = labels
+            .iter()
+            .copied()
+            .find(|&(code, key)| code == 1 || key == "calendar.pointer.keep");
+        compact.as_slice()
+    } else {
+        labels.as_slice()
+    };
+    let slot_width = (i32::from(frame.width) - 16) / labels.len().max(1) as i32;
     for (index, &(code, key)) in labels.iter().enumerate() {
         if key.is_empty() {
             continue;
@@ -139,18 +153,33 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
     );
 
     let text_x = card_x + 10;
-    canvas.text(
-        text_x,
-        card_y + 17,
-        "Calendar",
-        rgba(ColorRole::TextPrimary),
-    );
-    canvas.text(
-        text_x,
-        card_y + 48,
-        text(locale, "calendar.load_failed"),
-        rgba(ColorRole::TextPrimary),
-    );
+    let text_width = card_width - 20;
+    let (title_top, message_top) = if card_height >= 80 { (17, 48) } else { (4, 18) };
+    let card_text_bottom = card_height - 2;
+    let primary = rgba(ColorRole::TextPrimary);
+    if title_top + GLYPH_HEIGHT <= card_text_bottom {
+        canvas.text(
+            text_x,
+            card_y + title_top,
+            fitting_start(text(locale, "calendar.title"), text_width),
+            primary,
+        );
+    }
+    for (row, line) in wrap_text(text(locale, "calendar.load_failed"), text_width)
+        .iter()
+        .enumerate()
+    {
+        let top = message_top + row as i32 * DETAIL_LINE_PITCH;
+        if top + GLYPH_HEIGHT > card_text_bottom {
+            break;
+        }
+        canvas.text(
+            text_x,
+            card_y + top,
+            fitting_start(line, text_width),
+            primary,
+        );
+    }
 
     InitialFrame {
         width,
@@ -257,12 +286,13 @@ pub(super) fn agenda_with_selected_index(
     let screen = agenda_screen(rows.is_empty());
     let heading = format!("{} {}", text(locale, screen.name.as_str()), full_date(day));
     let selected_index = selected_index.filter(|&index| index < rows.len());
-    let names_selection = selected_index.is_some_and(|index| {
-        let room = i32::from(width) - 2 * (8 + ROW_PADDING);
-        !shown_start(&rows[index].draft.title, room)
+    let title_room = i32::from(width) - 2 * (8 + ROW_PADDING);
+    let names_row = |index: usize| {
+        !shown_start(&rows[index].draft.title, title_room)
             .trim()
             .is_empty()
-    });
+    };
+    let names_selection = selected_index.is_some_and(names_row);
     let hint_width = i32::from(width) - 16;
     // The hint is only drawn along with the selected row, never alone.
     let hint: Vec<String> = wrap_hint(
@@ -393,7 +423,7 @@ pub(super) fn agenda_with_selected_index(
     // Give up lines around the list until something of it fits, then the time
     // in each row. The key hint goes last: the detail also shows the time, but
     // nothing else names the keys.
-    let (canvas, shown, pointer_rows) = [
+    let (canvas, shown, mut pointer_rows) = [
         (AgendaLines::All, false),
         (AgendaLines::HeadingAndHint, false),
         (AgendaLines::Hint, false),
@@ -404,6 +434,7 @@ pub(super) fn agenda_with_selected_index(
     .map(draw)
     .find(|(_, shown, _)| *shown > 0)
     .unwrap_or_else(|| draw((AgendaLines::None, true)));
+    pointer_rows.retain(|&(index, _)| names_row(index));
 
     AgendaView {
         frame: InitialFrame {
@@ -598,6 +629,7 @@ pub(super) fn can_ask_to_discard(ready: SurfaceReady, locale: Locale) -> bool {
     discard_question(ready, locale).is_some()
 }
 
+#[cfg(test)]
 pub(super) fn event_editor(
     ready: SurfaceReady,
     locale: Locale,
@@ -605,6 +637,21 @@ pub(super) fn event_editor(
     creating: bool,
     error: Option<EditorError>,
 ) -> InitialFrame {
+    event_editor_view(ready, locale, editor, creating, error).frame
+}
+
+pub(super) struct EditorView {
+    pub(super) frame: InitialFrame,
+    pub(super) pointer_fields: Vec<(usize, AgendaCanvasRect)>,
+}
+
+pub(super) fn event_editor_view(
+    ready: SurfaceReady,
+    locale: Locale,
+    editor: &CalendarEditor,
+    creating: bool,
+    error: Option<EditorError>,
+) -> EditorView {
     let width = ready.max_width.min(DEFAULT_WIDTH);
     let height = ready.max_height.min(DEFAULT_HEIGHT);
     let mut canvas = Canvas::new(width, height);
@@ -661,10 +708,13 @@ pub(super) fn event_editor(
                 let y = top + row as i32 * line_pitch;
                 canvas.text(8, y, line, rgba(ColorRole::TextSecondary));
             }
-            return InitialFrame {
-                width,
-                height,
-                rgba8: canvas.rgba8,
+            return EditorView {
+                frame: InitialFrame {
+                    width,
+                    height,
+                    rgba8: canvas.rgba8,
+                },
+                pointer_fields: Vec::new(),
             };
         }
     }
@@ -689,6 +739,7 @@ pub(super) fn event_editor(
 
     let box_width = i32::from(width).saturating_sub(16);
     let value_width = 8 + box_width - 4 - EDITOR_VALUE_X;
+    let mut pointer_fields = Vec::new();
     for (row, (field, value)) in form
         .fields
         .iter()
@@ -715,12 +766,17 @@ pub(super) fn event_editor(
                 rgba(ColorRole::Border),
             );
         }
-        canvas.text(
-            12,
-            box_y + 6,
-            text(locale, field.control.name.as_str()),
-            rgba(ColorRole::TextSecondary),
-        );
+        let label = text(locale, field.control.name.as_str());
+        if error != Some(EditorError::DiscardAsked)
+            && box_y + EDITOR_BOX_HEIGHT <= fields_bottom
+            && text_width(label) + 4 <= box_width
+        {
+            pointer_fields.push((
+                first + row,
+                AgendaCanvasRect::new(8, box_y, box_width, EDITOR_BOX_HEIGHT),
+            ));
+        }
+        canvas.text(12, box_y + 6, label, rgba(ColorRole::TextSecondary));
         // Keep the place where typing goes in view while focused, with some of
         // the text after it.
         let shown = if focused {
@@ -767,10 +823,13 @@ pub(super) fn event_editor(
             rgba(ColorRole::TextSecondary),
         );
     }
-    InitialFrame {
-        width,
-        height,
-        rgba8: canvas.rgba8,
+    EditorView {
+        frame: InitialFrame {
+            width,
+            height,
+            rgba8: canvas.rgba8,
+        },
+        pointer_fields,
     }
 }
 
