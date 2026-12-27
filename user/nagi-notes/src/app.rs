@@ -410,8 +410,7 @@ impl NotesApp {
         copy.set_workspace(prior.workspace_id)?;
         copy.replace_workspaces(ActivityOrigin::User, prior.workspace_ids)?;
         copy.set_tags(prior.tags)?;
-        copy.flush()?;
-        Ok(copy.note())
+        self.close_note(copy.note().id)
     }
 
     pub fn import_markdown(&self, markdown: &str) -> Result<NoteDocument, AppError> {
@@ -420,8 +419,7 @@ impl NotesApp {
         let imported = import_markdown(current.id, markdown, self.ids.as_ref(), self.clock.now());
         session.set_title(imported.title)?;
         session.replace_blocks(imported.blocks)?;
-        session.flush()?;
-        Ok(session.note())
+        self.close_note(session.note().id)
     }
 
     pub fn export_note(&self, id: ObjectId) -> Result<String, AppError> {
@@ -517,4 +515,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::InMemoryNoteStore;
+
+    #[test]
+    fn one_shot_import_and_restore_copy_close_only_their_temp_sessions() {
+        let app = NotesApp::new(Arc::new(InMemoryNoteStore::new()));
+        let already_open = app.create_note("Already open").unwrap();
+        let existing_id = already_open.note().id;
+        let imported = app.import_markdown("# Imported\n\nbody").unwrap();
+        let copy = app.restore_as_copy(imported.id, imported.revision).unwrap();
+
+        let open = lock(&app.open_documents);
+        assert_eq!(open.sessions.len(), 1, "one-shot Notes sessions must close");
+        assert!(open.sessions.contains_key(&existing_id.0));
+        drop(open);
+        assert_eq!(app.get_note(imported.id).unwrap(), imported);
+        assert_eq!(app.get_note(copy.id).unwrap(), copy);
+        assert_eq!(copy.search_text(), "body");
+    }
 }
