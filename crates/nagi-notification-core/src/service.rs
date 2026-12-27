@@ -896,9 +896,6 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
-        if record.expired_at(self.clock.now()) {
-            return Err(NotificationError::Expired);
-        }
         let capability = self.adapters.authorize(
             caller,
             &profile,
@@ -915,6 +912,9 @@ where
                 1,
             );
             return Err(NotificationError::PermissionDenied);
+        }
+        if !record.visible_at(self.clock.now()) {
+            return Err(NotificationError::Expired);
         }
         Ok(self.summary_for(
             caller,
@@ -938,13 +938,6 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
-        let now = self.clock.now();
-        if record.expired_at(now)
-            || !record.visible_at(now)
-            || record.lifecycle == LifecycleState::Dismissed
-        {
-            return Err(NotificationError::Expired);
-        }
         let capability = self.adapters.authorize(
             caller,
             &profile,
@@ -961,6 +954,13 @@ where
                 1,
             );
             return Err(NotificationError::PermissionDenied);
+        }
+        let now = self.clock.now();
+        if record.expired_at(now)
+            || !record.visible_at(now)
+            || record.lifecycle == LifecycleState::Dismissed
+        {
+            return Err(NotificationError::Expired);
         }
         let source_attribution = self.redact_content(
             caller,
@@ -1155,10 +1155,6 @@ where
             .iter()
             .position(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
-        let now = self.clock.now();
-        if snapshot.records()[index].expired_at(now) {
-            return Err(NotificationError::Expired);
-        }
         let source = snapshot.records()[index].source.clone();
         if !self
             .adapters
@@ -1179,6 +1175,9 @@ where
                 1,
             );
             return Err(NotificationError::PermissionDenied);
+        }
+        if !snapshot.records()[index].visible_at(self.clock.now()) {
+            return Err(NotificationError::Expired);
         }
         let outcome = transition(&mut snapshot.records_mut()[index]);
         if outcome == MutationOutcome::Unchanged {

@@ -163,6 +163,8 @@ where
     pub fn register_provider(&mut self, provider: AppId) -> Result<(), SearchCoreError> {
         self.authorize(provider)?;
         if self.ledger.borrow().providers.contains(&provider) {
+            // A previous registration may have reached memory but not disk.
+            self.persist_ledger()?;
             return Err(SearchCoreError::ProviderAlreadyRegistered);
         }
         if self.ledger.borrow().providers.len() >= MAX_PROVIDERS {

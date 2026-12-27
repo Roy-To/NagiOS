@@ -55,7 +55,9 @@ fn lookup_resource<'a>(resource: &'a [u8], key: &str) -> Option<&'a str> {
             continue;
         };
         if &line[..separator] == key.as_bytes() {
-            return core::str::from_utf8(&line[separator + 1..]).ok();
+            return core::str::from_utf8(&line[separator + 1..])
+                .ok()
+                .filter(|value| !value.trim().is_empty());
         }
     }
     None
@@ -127,6 +129,23 @@ mod tests {
         assert_eq!(
             lookup_with_fallback(PARTIAL_JAPANESE, ENGLISH_FIXTURE, "common.cancel"),
             Some("Cancel")
+        );
+    }
+
+    #[test]
+    fn blank_selected_entry_falls_back_without_trimming_nonblank_text() {
+        let english = b"common.ok=OK\n";
+        for selected in [b"common.ok=\n".as_slice(), b"common.ok= \t\r\n"] {
+            assert_eq!(
+                lookup_with_fallback(selected, english, "common.ok"),
+                Some("OK")
+            );
+            assert_eq!(lookup_with_fallback(selected, selected, "common.ok"), None);
+        }
+        let localized = "common.ok= 確認 \n";
+        assert_eq!(
+            lookup_with_fallback(localized.as_bytes(), english, "common.ok"),
+            Some(" 確認 ")
         );
     }
 
