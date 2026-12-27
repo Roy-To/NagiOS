@@ -1572,22 +1572,22 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
-        let attach = |kind, directory| {
+        let attach = |kind, directory, profile| {
             let root = path.join(directory);
             fs::create_dir(&root).unwrap();
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             ProfileVolumeAppOwner::verified_fixture_for(
                 kind,
                 "principal",
-                "profile",
+                profile,
                 File::open(&root).unwrap().into(),
                 ObjectId(42),
             )
         };
         let mut owners = AppStorageOwners::pending();
-        owners.settings = attach(AppStorageKind::Settings, "settings");
-        owners.calendar = attach(AppStorageKind::Calendar, "calendar");
-        *owners.notifications() = attach(AppStorageKind::Notifications, "notifications");
+        owners.settings = attach(AppStorageKind::Settings, "settings", "profile");
+        owners.calendar = attach(AppStorageKind::Calendar, "calendar", "profile");
+        *owners.notifications() = attach(AppStorageKind::Notifications, "notifications", "profile");
         assert!(matches!(
             ProfileSnapshotStorage::open_notifications(owners.calendar().issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
@@ -1639,14 +1639,34 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot.bytes, expected);
         }
-        owners.end().unwrap();
+        owners.end_for_next_session().unwrap();
+        assert!(matches!(
+            owners.notifications().issue_bundle(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        ));
+        *owners.notifications() = attach(
+            AppStorageKind::Notifications,
+            "next-notifications",
+            "next-profile",
+        );
+        let next_bundle = owners.notifications().issue_bundle().unwrap();
+        assert_eq!(
+            next_bundle.validate_scope("principal", "profile"),
+            Err(ProfileVolumeNotesOwnerError::ProfileMismatch)
+        );
+        assert_eq!(
+            next_bundle.validate_scope("principal", "next-profile"),
+            Ok(())
+        );
+        let mut next = ProfileSnapshotStorage::open_notifications(next_bundle).unwrap();
+        first(&mut next, b"next notifications");
         for storage in [&mut settings, &mut calendar, &mut notifications] {
             assert_eq!(
                 storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
                 Err(ProfileVolumeNotesOwnerError::Ended),
             );
         }
-        drop((settings, calendar, notifications, owners));
+        drop((settings, calendar, notifications, next, owners));
         fs::remove_dir_all(path).unwrap();
     }
 
