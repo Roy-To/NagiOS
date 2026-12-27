@@ -896,7 +896,7 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
-        if record.expired_at(self.clock.now()) {
+        if !record.visible_at(self.clock.now()) {
             return Err(NotificationError::Expired);
         }
         let capability = self.adapters.authorize(
@@ -1155,8 +1155,7 @@ where
             .iter()
             .position(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
-        let now = self.clock.now();
-        if snapshot.records()[index].expired_at(now) {
+        if !snapshot.records()[index].visible_at(self.clock.now()) {
             return Err(NotificationError::Expired);
         }
         let source = snapshot.records()[index].source.clone();

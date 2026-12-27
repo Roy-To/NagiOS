@@ -4019,6 +4019,62 @@ fn acknowledge_retries_from_the_last_snapshot_after_reopen() {
 }
 
 #[test]
+fn m14_export_requires_notification_visibility() {
+    for decision in [
+        PolicyDecision::DeferUntil(Timestamp(200)),
+        PolicyDecision::SuppressWithRetention(Timestamp(200)),
+    ] {
+        let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+        shared.0.borrow_mut().policy = Ok(decision);
+        let viewer = caller("A");
+        let id = publish(&mut service, "A", plain_request("scheduled fixture"));
+        assert_eq!(service.export(&viewer, id), Err(NotificationError::Expired));
+
+        clock.set(200);
+        if decision == PolicyDecision::DeferUntil(Timestamp(200)) {
+            assert_eq!(service.export(&viewer, id).unwrap().id, id);
+        } else {
+            assert_eq!(service.export(&viewer, id), Err(NotificationError::Expired));
+        }
+    }
+}
+
+#[test]
+fn m14_state_changes_require_notification_visibility() {
+    for decision in [
+        PolicyDecision::DeferUntil(Timestamp(200)),
+        PolicyDecision::SuppressWithRetention(Timestamp(200)),
+    ] {
+        let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
+        shared.0.borrow_mut().policy = Ok(decision);
+        let viewer = caller("A");
+        let id = publish(&mut service, "A", plain_request("scheduled fixture"));
+        let before = store.snapshot("A").unwrap();
+
+        assert_eq!(
+            service.mark_read(&viewer, id),
+            Err(NotificationError::Expired)
+        );
+        assert_eq!(
+            service.acknowledge(&viewer, id),
+            Err(NotificationError::Expired)
+        );
+        assert_eq!(
+            service.dismiss(&viewer, id),
+            Err(NotificationError::Expired)
+        );
+        assert_eq!(store.snapshot("A"), Some(before));
+
+        if decision == PolicyDecision::DeferUntil(Timestamp(200)) {
+            clock.set(200);
+            assert!(service.mark_read(&viewer, id).is_ok());
+            assert!(service.acknowledge(&viewer, id).is_ok());
+            assert!(service.dismiss(&viewer, id).is_ok());
+        }
+    }
+}
+
+#[test]
 fn reopening_preserves_notification_order_at_the_same_timestamp() {
     let quota = StoreQuota::default();
     let (mut service, _, clock, store, _) = service_with_ids(
