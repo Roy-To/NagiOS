@@ -193,3 +193,63 @@ class BothInputsTests(unittest.TestCase):
                     {"locale": "en"}, {"scope": "input_acceptance_preflight"}, {"passed": False}):
             with self.subTest(bad=bad):
                 self.assertFalse(self.run_pair(bad)["passed"])
+
+
+class HomeInputTests(unittest.TestCase):
+    def test_footer_uses_the_centered_rendered_button_and_refuses_ambiguous_targets(self):
+        width, height = 640, 480
+        pixel = flow.HOME_FOOTER_BORDER
+        frame = bytearray(width * height * 3)
+
+        def rectangle(left, right):
+            for y in (184, 196):
+                start = ((140 + y) * width + 160 + left) * 3
+                frame[start:start + (right - left) * 3] = pixel * (right - left)
+
+        def ppm():
+            return b"P6\n640 480\n255\n" + frame
+
+        with self.assertRaisesRegex(flow.FlowError, "exactly one"):
+            flow.home_footer_point(ppm())
+        rectangle(110, 144)
+        self.assertEqual(flow.home_footer_point(ppm()), (127, 190))
+        rectangle(180, 216)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one"):
+            flow.home_footer_point(ppm())
+
+    def test_home_pointer_uses_the_drawn_controls_to_visit_and_leave_search(self):
+        guest = Mock(run=Path("fixture"))
+        guest.home_footer.side_effect = [(108, 190), (128, 190)]
+        guest.settle.side_effect = [b"home", b"search", b"search", b"home", b"desktop"]
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True, include_home=True)
+        with patch.object(runner, "opened_app", return_value=b"home") as opened:
+            runner.exercise_home(guest)
+        opened.assert_called_once_with(guest, "home", "home", "Home opened", advance=True,
+                                      require_stable=True)
+        self.assertEqual(guest.move_pointer.call_args_list, [call(108, 190), call(128, 190)])
+        self.assertEqual(guest.click_pointer.call_count, 2)
+        self.assertEqual(guest.keys.call_args_list, [call("esc")])
+        self.assertTrue(runner.home_search_observed)
+
+    def test_home_keyboard_returns_from_search_before_closing_home(self):
+        guest = Mock(run=Path("fixture"))
+        guest.home_footer.side_effect = [(108, 190), (128, 190)]
+        guest.settle.side_effect = [b"search", b"home", b"desktop"]
+        runner = flow.Flow(Path("bundle"), Path("report"), "en", include_home=True)
+        with patch.object(runner, "opened_app", return_value=b"home"):
+            runner.exercise_home(guest)
+        self.assertEqual(guest.keys.call_args_list, [call("tab"), call("esc"), call("esc")])
+        guest.click_pointer.assert_not_called()
+        self.assertTrue(runner.home_search_observed)
+
+    def test_home_mode_preflights_before_starting_a_guest(self):
+        with tempfile.TemporaryDirectory() as output:
+            runner = flow.Flow(Path("bundle"), Path(output), "ja", include_home=True)
+            with patch.object(flow, "input_acceptance_preflight",
+                              side_effect=ValueError("missing Home package")) as preflight, \
+                 patch.object(flow, "Guest") as guest:
+                result = runner.run()
+            preflight.assert_called_once()
+            guest.assert_not_called()
+            self.assertFalse(result["passed"])
+            self.assertIn("missing Home package", result["error"])

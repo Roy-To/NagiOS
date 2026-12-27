@@ -25,9 +25,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from main_image_evidence import evidence, require_guest_check
+from main_image_evidence import evidence, input_acceptance_preflight, require_guest_check
 from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
+from task24_rfb_automatic import l9_surface_pixels
 
 REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
 DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
@@ -39,6 +40,7 @@ DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
 # Close controls in the Calendar and Files bottom rows at 320 × 200.
 POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
 NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
+HOME_FOOTER_BORDER = bytes((207, 219, 220))  # Home uses the light UI palette.
 
 
 class FlowError(RuntimeError):
@@ -159,6 +161,15 @@ class Guest:
                     arguments={"filename": str(path), "format": "png"})
         return path.read_bytes()
 
+    def home_footer(self) -> tuple[int, int]:
+        path = self.run / "home-footer.ppm"
+        try:
+            qmp_command(self.socket, "screendump", 10,
+                        arguments={"filename": str(path), "format": "ppm"})
+            return home_footer_point(path.read_bytes())
+        finally:
+            path.unlink(missing_ok=True)
+
     def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False,
                accept_unchanged: bool = False) -> bytes:
         """Save the screen once it has changed from the last one and holds still.
@@ -197,6 +208,27 @@ class Guest:
                 self.process.kill()
                 self.process.wait()
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+
+
+def home_footer_point(frame: bytes) -> tuple[int, int]:
+    """Locate the complete Home or Search footer button on the guest surface."""
+    pixel = l9_surface_pixels(frame)
+    targets = []
+    if pixel is not None:
+        first = None
+        # The final footer button starts 16px from the bottom. Check both
+        # horizontal borders so a single stray border row cannot be clicked.
+        for x in range(320):
+            border = pixel(x, 184) == pixel(x, 196) == HOME_FOOTER_BORDER
+            if border and first is None:
+                first = x
+            elif not border and first is not None:
+                if x - first >= 12:
+                    targets.append(((first + x) // 2, 190))
+                first = None
+    if len(targets) != 1:
+        raise FlowError("expected exactly one complete Home or Search footer button")
+    return targets[0]
 
 
 def saved_text(data: Path) -> dict[str, bool]:
@@ -240,9 +272,12 @@ def scrub_secret(directory: Path, secret: str) -> list[str]:
 
 
 class Flow:
-    def __init__(self, bundle: Path, output: Path, locale: str, *, pointer_launch: bool = False) -> None:
+    def __init__(self, bundle: Path, output: Path, locale: str, *,
+                 pointer_launch: bool = False, include_home: bool = False) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
         self.pointer_launch = pointer_launch
+        self.include_home = include_home
+        self.home_search_observed = False
         self.password = "".join(secrets.choice(string.ascii_lowercase + string.digits)
                                 for _ in range(20))
         self.steps: list[dict] = []
@@ -277,9 +312,9 @@ class Flow:
         self.click_after_stable_frame(guest, DESKTOP_TILES[app])
 
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
-                   advance: bool = False) -> bytes:
+                   advance: bool = False, require_stable: bool = False) -> bytes:
         self.open_app(guest, app, advance=advance)
-        return self.shot(guest, name, step, require_stable=self.pointer_launch)
+        return self.shot(guest, name, step, require_stable=require_stable or self.pointer_launch)
 
     def first_boot(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
@@ -315,10 +350,34 @@ class Flow:
 
         self.opened_app(guest, "settings", "settings", "Settings opened", advance=True)
         self.exercise_settings(guest)
+        if self.include_home:
+            self.exercise_home(guest)
         guest.keys("tab")
         self.shot(guest, "sign-out-focused", "Sign out focused")
         guest.keys("ret")
         self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
+
+    def exercise_home(self, guest: Guest) -> None:
+        before = self.opened_app(guest, "home", "home", "Home opened", advance=True,
+                                 require_stable=True)
+        search_button = guest.home_footer()
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, search_button)
+        else:
+            guest.keys("tab")
+        self.shot(guest, "home-search", "Search opened from Home", require_stable=True)
+        close_button = guest.home_footer()
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, close_button)
+        else:
+            guest.keys("esc")
+        returned = self.shot(guest, "home-from-search", "Returned to Home", require_stable=True)
+        if returned != before:
+            raise FlowError("return from Search did not restore the opening Home frame")
+        # Home currently closes with Escape even when Search was used by pointer.
+        guest.keys("esc")
+        self.shot(guest, "home-closed", "Home closed with Escape", require_stable=True)
+        self.home_search_observed = True
 
     def exercise_notes(self, guest: Guest) -> None:
         if self.pointer_launch:
@@ -458,7 +517,11 @@ class Flow:
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
-            identity = evidence(self.bundle, expected_source)
+            if self.include_home:
+                preflight = input_acceptance_preflight(self.bundle, expected_source)
+                identity = {key: preflight[key] for key in ("source", "artifacts")}
+            else:
+                identity = evidence(self.bundle, expected_source)
             result.update(identity)
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
@@ -478,6 +541,10 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+            if self.include_home:
+                result["home_search_observed"] = self.home_search_observed
+                if not self.home_search_observed:
+                    raise FlowError("Home and Search round trip was not observed")
             result["persisted"] = outcome
             result["saved_text"] = saved_text(run / "data.raw")
             result["criteria"] = {
@@ -505,14 +572,15 @@ class Flow:
         return result
 
 
-def run_both_inputs(bundle: Path, output: Path, locale: str) -> dict:
+def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bool = False) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     identity = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
-        observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer")).run()
+        observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
+                        include_home=include_home).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -520,6 +588,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str) -> dict:
             if observed.get("launch_input") != route or observed.get("locale") != locale:
                 raise ValueError("guest input route or locale does not match")
             require_guest_check(observed, identity)
+            if include_home and observed.get("home_search_observed") is not True:
+                raise ValueError("missing Home and Search round trip")
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -530,7 +600,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str) -> dict:
         "locale": locale,
         "passed": all(report["passed"] for report in routes.values()),
         "routes": routes,
-        "note": "Four-app development check. Home and release acceptance are separate.",
+        "home_included": include_home,
+        "note": "Development input check. Home exits with Escape in both routes when included.",
     }
     (output / "result.json").write_text(json.dumps(paired, indent=2) + "\n")
     return paired
@@ -546,14 +617,17 @@ def main() -> None:
                             help="use the pointer for Desktop tiles and supported app controls")
     input_mode.add_argument("--both-inputs", action="store_true",
                             help="run keyboard and pointer flows on separate copies of Data")
+    parser.add_argument("--include-home", action="store_true",
+                        help="require the Home package and exercise Home and Search")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
     bundle, output = args.bundle.resolve(), args.output.resolve()
     if args.both_inputs:
-        result = run_both_inputs(bundle, output, args.locale)
+        result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
-        result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch).run()
+        result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
+                      include_home=args.include_home).run()
         print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
