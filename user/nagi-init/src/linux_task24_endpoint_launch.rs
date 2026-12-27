@@ -1056,6 +1056,8 @@ pub(super) fn run_release_login(
                         blobs,
                         storage,
                         locale,
+                        #[cfg(feature = "linux-home-app")]
+                        None,
                         || {
                             login_live.observe(|| {
                                 attached.child.is_current()

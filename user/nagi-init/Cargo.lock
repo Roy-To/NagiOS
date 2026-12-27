@@ -484,6 +484,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-identity-session"
 version = "0.1.0"
 dependencies = [
@@ -535,6 +543,7 @@ dependencies = [
  "nagi-net",
  "nagi-nipc-v1-stream",
  "nagi-notes",
+ "nagi-notification-core",
  "nagi-package",
  "nagi-pal",
  "nagi-peer-authenticated-connection",
@@ -643,6 +652,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "nagi-notification-core"
+version = "0.1.0"
+dependencies = [
+ "nagi-i18n",
+ "nagi-model",
+ "nagi-persistence-contract",
 ]
 
 [[package]]
