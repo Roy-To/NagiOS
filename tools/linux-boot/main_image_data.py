@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -384,7 +385,8 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
     return records
 
 
-def read_data(image: Path) -> DataView:
+@contextmanager
+def read_data_tree(image: Path, *, validate_image=None):
     with tempfile.TemporaryDirectory(prefix="minagi-data-") as scratch:
         scratch = Path(scratch)
         copy = scratch / "data.raw"
@@ -397,9 +399,11 @@ def read_data(image: Path) -> DataView:
         tree = scratch / "tree"
         tree.mkdir()
         try:
+            if validate_image is not None:
+                validate_image(copy)
             subprocess.run(["debugfs", "-R", f"rdump / {tree}", str(copy)],
                            check=True, capture_output=True)
-            return read_tree(tree, fsck.returncode, repairs(fsck.stdout))
+            yield tree, fsck.returncode, repairs(fsck.stdout)
         except (subprocess.CalledProcessError, UnicodeDecodeError, KeyError, ValueError) as error:
             # A copy taken while the guest writes can hold a half-written record.
             raise DataError(f"could not read the saved data: {error}") from error
@@ -442,6 +446,11 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
             result.update({f"{parent}/{name}": inode
                            for name, inode in directories(f"{root}/{parent}").items()})
         return result
+
+
+def read_data(image: Path) -> DataView:
+    with read_data_tree(image) as (tree, fsck_code, fixed):
+        return read_tree(tree, fsck_code, fixed)
 
 
 def repairs(report: str) -> list[str]:

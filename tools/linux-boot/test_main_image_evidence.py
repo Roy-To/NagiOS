@@ -281,6 +281,42 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(result["error"], "guest stopped before READY")
             self.assertEqual(result["cleanup_error"], "serial capture unavailable")
 
+    def test_inventory_readback_rejects_a_byte_identical_replacement_data_disk(self):
+        from unittest.mock import patch
+        import run_main_image_flow as flow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundle = base / "bundle"
+            bundle.mkdir()
+            initial = b"synthetic"
+            (bundle / "data-template.raw").write_bytes(initial)
+            identity = {"source": "a" * 40, "artifacts": {
+                "data-template.raw": hashlib.sha256(initial).hexdigest(),
+            }}
+            output = base / "report"
+
+            def replace_after_stop():
+                replacement = output / "replacement.raw"
+                replacement.write_bytes(initial)
+                replacement.replace(output / "run/data.raw")
+
+            with (
+                patch.object(flow, "evidence", return_value=identity),
+                patch.object(flow, "Guest") as guest,
+                patch.object(flow.Flow, "first_boot"),
+                patch.object(flow.Flow, "second_boot") as second_boot,
+                patch.object(flow, "read_installed_inventory") as readback,
+            ):
+                guest.return_value.stop.side_effect = replace_after_stop
+                result = flow.Flow(bundle, output, "en", source=identity["source"],
+                                   inventory_inputs=(base / "key.raw", base / "receipt")).run()
+            self.assertEqual(result["error"], "the original Data copy was replaced")
+            readback.assert_not_called()
+            second_boot.assert_not_called()
+            self.assertFalse(result["passed"])
+            self.assertNotIn("package_inventory", result)
+
     def test_a_nonobject_bundle_manifest_fails_with_a_receipt(self):
         from unittest.mock import patch
         import run_main_image_flow as flow

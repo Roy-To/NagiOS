@@ -31,6 +31,9 @@ from main_image_evidence import (
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
 )
 from main_image_data import DataError, read_data
+from package_inventory_observation import (
+    read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
+)
 from run_qemu_child import QmpConnection, qmp_command
 from task24_rfb_automatic import l9_surface_pixels
 
@@ -388,9 +391,13 @@ def scrub_secret(directory: Path, secret: str) -> list[str]:
 class Flow:
     def __init__(self, bundle: Path, output: Path, locale: str, *,
                  pointer_launch: bool = False, include_home: bool = False,
-                 source: str | None = None) -> None:
+                 source: str | None = None,
+                 inventory_inputs: tuple[Path, Path] | None = None,
+                 bootstrap_recovery: bool = False) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
         self.source = source
+        self.inventory_inputs = inventory_inputs
+        self.bootstrap_recovery = bootstrap_recovery
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
@@ -646,6 +653,7 @@ class Flow:
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
+        data_identity = None
         boot_media = {}
         try:
             if self.include_home:
@@ -658,12 +666,21 @@ class Flow:
             shutil.copyfile(self.bundle / "data-template.raw", data)
             with data.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if self.inventory_inputs is not None:
+                    data_identity = os.fstat(stream.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
+            if self.bootstrap_recovery:
+                if self.inventory_inputs is None:
+                    raise ValueError("bootstrap recovery requires package inventory readback")
+                seed_bootstrap_residue(data)
+            inventory = {}
             lifecycle = {}
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
+                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                    raise DataError("the original Data copy was replaced")
                 guest = Guest(self.bundle, run, boot)
                 try:
                     if self.include_home:
@@ -678,12 +695,26 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+                    if self.inventory_inputs is not None:
+                        if not os.path.samestat(data_identity, data.lstat()):
+                            raise DataError("the original Data copy was replaced")
+                        public_key, tool = self.inventory_inputs
+                        inventory[label] = read_installed_inventory(
+                            data, self.bundle / "system.raw", public_key, tool,
+                            include_home=self.include_home,
+                            require_bootstrap_recovery=self.bootstrap_recovery and boot == 1,
+                        )
                     serial = run / f"serial-boot{boot}.log"
                     lifecycle[label] = (
                         identity_lifecycle(serial.read_bytes().decode(errors="replace"))
                         if serial.is_file() else None
                     )
             result["identity_lifecycle"] = lifecycle
+            if self.inventory_inputs is not None:
+                require_inventory_readback(inventory, include_home=self.include_home)
+                result["package_inventory"] = inventory
+                if self.bootstrap_recovery:
+                    result["package_bootstrap_recovered"] = True
             if self.include_home:
                 result["boot_media"] = boot_media
                 result["home_search_observed"] = self.home_search_observed
@@ -701,7 +732,7 @@ class Flow:
             }
             require_guest_check({**result, "passed": True}, identity)
             result["passed"] = True
-        except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError) as error:
+        except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
@@ -721,19 +752,23 @@ class Flow:
 
 
 def run_both_inputs(bundle: Path, output: Path, locale: str, *,
-                    include_home: bool = False, source: str | None = None) -> dict:
+                    include_home: bool = False, source: str | None = None,
+                    inventory_inputs: tuple[Path, Path] | None = None,
+                    bootstrap_recovery: bool = False) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     media_by_route = {}
     identity = {}
     criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
     home_close_inputs = {}
+    inventories = {}
     lifecycle = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
         observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
-                        include_home=include_home, source=source).run()
+                        include_home=include_home, source=source, inventory_inputs=inventory_inputs,
+                        bootstrap_recovery=bootstrap_recovery).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -755,6 +790,12 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 require_boot_media(observed.get("boot_media"))
                 media_by_route[route] = observed["boot_media"]
                 home_close_inputs[route] = observed["home_close_input"]
+            if inventory_inputs is not None:
+                inventory = observed.get("package_inventory")
+                require_inventory_readback(inventory, include_home=include_home)
+                if bootstrap_recovery and observed.get("package_bootstrap_recovered") is not True:
+                    raise ValueError("expected package bootstrap recovery on both input routes")
+                inventories[route] = inventory
             if "identity_lifecycle" in observed:
                 lifecycle[route] = observed["identity_lifecycle"]
             report["passed"] = True
@@ -770,6 +811,10 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
         "home_included": include_home,
         "note": "Development input check. Home exits with Escape in both routes when included.",
     }
+    if inventory_inputs is not None and paired["passed"]:
+        paired["package_inventory"] = inventories
+        if bootstrap_recovery:
+            paired["package_bootstrap_recovered"] = True
     if set(lifecycle) == set(routes):
         paired["identity_lifecycle"] = lifecycle
     if include_home:
@@ -793,16 +838,27 @@ def main() -> None:
                             help="run keyboard and pointer flows on separate copies of Data")
     parser.add_argument("--include-home", action="store_true",
                         help="require the Home package and exercise Home and Search")
+    parser.add_argument("--package-inventory", nargs=2, type=Path,
+                        metavar=("PUBLIC_KEY", "RECEIPT_TOOL"),
+                        help="verify the fixed built-in store after both guest boots")
+    parser.add_argument("--package-bootstrap-recovery", action="store_true",
+                        help="seed the fresh Data clone with an interrupted bootstrap fixture")
     args = parser.parse_args()
+    if args.package_bootstrap_recovery and not args.package_inventory:
+        parser.error("--package-bootstrap-recovery needs --package-inventory")
+    inventory_inputs = tuple(path.resolve() for path in args.package_inventory) if args.package_inventory else None
     args.output.mkdir(mode=0o700)
     bundle, output = args.bundle.resolve(), args.output.resolve()
     if args.both_inputs:
         result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home,
-                                 source=args.source)
+                                 source=args.source, inventory_inputs=inventory_inputs,
+                                 bootstrap_recovery=args.package_bootstrap_recovery)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
         result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
-                      include_home=args.include_home, source=args.source).run()
+                      include_home=args.include_home, source=args.source,
+                      inventory_inputs=inventory_inputs,
+                      bootstrap_recovery=args.package_bootstrap_recovery).run()
         print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 

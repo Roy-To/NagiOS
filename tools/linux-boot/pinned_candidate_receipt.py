@@ -9,6 +9,8 @@ from main_image_evidence import (
     require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
 )
 
+from package_inventory_observation import require_inventory_readback
+
 ARTIFACTS = {*BUNDLE_FILES, "init"}
 OUTCOMES = ("success", "failed")
 COMMIT_ID = re.compile("[0-9a-f]{40}")
@@ -35,7 +37,10 @@ def begin(directory, candidate, workflow, run, attempt):
     return receipt
 
 
-def complete(directory, run, attempt, outcome, build, flows, pins, *, include_home=False):
+def complete(directory, run, attempt, outcome, build, flows, pins, *,
+             include_home=False, package_inventory=False, bootstrap_recovery=False):
+    if bootstrap_recovery and not package_inventory:
+        raise ValueError("bootstrap recovery requires package inventory readback")
     if outcome not in OUTCOMES:
         raise ValueError("expected a terminal run outcome")
     start = read(directory / "started.json")
@@ -82,6 +87,28 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *, include_ho
             require_paired_boot_media(report)
         receipt["boot_media"] = reports
         receipt["home_close_inputs"] = {locale: result["home_close_inputs"] for locale, result in flows.items()}
+    if success and package_inventory:
+        observations = {}
+        reference_inventory = None
+        for locale, result in flows.items():
+            report = result.get("package_inventory")
+            if include_home:
+                if not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}:
+                    raise ValueError("expected package inventory for both input routes")
+            readbacks = report.values() if include_home else (report,)
+            for readback in readbacks:
+                require_inventory_readback(readback, include_home=include_home)
+                initial = readback["initial_boot"]
+                if reference_inventory is None:
+                    reference_inventory = initial
+                elif initial != reference_inventory:
+                    raise ValueError("package inventory differs across input routes or locales")
+            observations[locale] = report
+        receipt["package_inventory"] = observations
+        if bootstrap_recovery:
+            if any(result.get("package_bootstrap_recovered") is not True for result in flows.values()):
+                raise ValueError("expected package bootstrap recovery in both locales")
+            receipt["package_bootstrap_recovered"] = True
     if success and any("identity_lifecycle" in result for result in flows.values()):
         observations = {}
         for locale, result in flows.items():
@@ -106,6 +133,8 @@ def main():
     finish.add_argument("--bundle", type=Path, required=True)
     finish.add_argument("--flows", type=Path, required=True)
     finish.add_argument("--include-home", action="store_true")
+    finish.add_argument("--package-inventory", action="store_true")
+    finish.add_argument("--package-bootstrap-recovery", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -139,7 +168,9 @@ def main():
                 flows[locale] = None
         print(json.dumps(
             complete(args.directory, args.run, args.attempt, args.outcome,
-                     build, flows, pins, include_home=args.include_home),
+                     build, flows, pins, include_home=args.include_home,
+                     package_inventory=args.package_inventory,
+                     bootstrap_recovery=args.package_bootstrap_recovery),
             sort_keys=True,
         ))
 
