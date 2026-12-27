@@ -91,9 +91,13 @@ def require_input_acceptance(result, identity):
         if not isinstance(routes, dict) or set(routes) != {"keyboard", "pointer"}:
             raise ValueError(f"{app}: expected keyboard and pointer evidence")
         for device, steps in routes.items():
-            if (not isinstance(steps, dict) or set(steps) != {"opened", "acted", "returned"}
-                    or any(value is not True for value in steps.values())):
-                raise ValueError(f"{app} {device}: opening, action and return must pass")
+            require_app_input_steps(app, device, steps)
+
+
+def require_app_input_steps(app, device, steps):
+    if (not isinstance(steps, dict) or set(steps) != {"opened", "acted", "returned"}
+            or any(value is not True for value in steps.values())):
+        raise ValueError(f"{app} {device}: opening, action and return must pass")
 
 
 if __name__ == "__main__":

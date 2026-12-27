@@ -25,7 +25,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from main_image_evidence import evidence, input_acceptance_preflight, require_guest_check
+from main_image_evidence import (
+    INPUT_ACCEPTANCE_APPS, evidence, input_acceptance_preflight, require_app_input_steps,
+    require_guest_check,
+)
 from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
 from task24_rfb_automatic import l9_surface_pixels
@@ -41,6 +44,13 @@ DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
 POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
 NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
 HOME_FOOTER_BORDER = bytes((207, 219, 220))  # Home uses the light UI palette.
+APP_INPUT_CAPTURES = {
+    "calendar": ("calendar-empty", "calendar-saved", "calendar-closed"),
+    "files": ("files", "files-created", "files-closed"),
+    "home": ("home", "home-search", "home-closed"),
+    "notes": ("notes-empty", "notes-saved", "notes-closed"),
+    "settings": ("settings", "settings-dark", "settings-closed"),
+}
 
 
 class FlowError(RuntimeError):
@@ -251,6 +261,22 @@ def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) 
     return after_reboot == before_sign_out and before_sign_out != before_input
 
 
+def app_input_observations(steps: list[dict]) -> dict:
+    frames = {step["screen"].split("-", 1)[1].removesuffix(".png"): (index, step["sha256"])
+              for index, step in enumerate(steps)}
+    observations = {}
+    for app, (opening, action, closing) in APP_INPUT_CAPTURES.items():
+        opened = frames.get(opening)
+        acted = frames.get(action)
+        returned = frames.get(closing)
+        action_seen = bool(opened and acted and opened[0] < acted[0] and opened[1] != acted[1])
+        return_seen = bool(action_seen and returned and acted[0] < returned[0]
+                           and returned[1] not in (opened[1], acted[1]))
+        observations[app] = {"opened": opened is not None, "acted": action_seen,
+                             "returned": return_seen}
+    return observations
+
+
 def next_app(guest: Guest) -> None:
     """Move the Desktop focus to the next app and open it.
 
@@ -314,7 +340,8 @@ class Flow:
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
         self.open_app(guest, app, advance=advance)
-        return self.shot(guest, name, step, require_stable=require_stable or self.pointer_launch)
+        stable = require_stable or self.pointer_launch or self.include_home
+        return self.shot(guest, name, step, require_stable=stable)
 
     def first_boot(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
@@ -406,7 +433,7 @@ class Flow:
         guest.pause()
         guest.type(NOTE_BODY)
         guest.keys("ret")
-        self.shot(guest, "notes-saved", "note saved")
+        self.shot(guest, "notes-saved", "note saved", require_stable=self.include_home)
 
     def exercise_calendar(self, guest: Guest) -> None:
         if self.pointer_launch:
@@ -423,7 +450,8 @@ class Flow:
             self.click_after_stable_frame(guest, (274, 190))
         else:
             guest.keys("ret")
-        self.shot(guest, "calendar-saved", "event saved", require_stable=self.pointer_launch)
+        self.shot(guest, "calendar-saved", "event saved",
+                  require_stable=self.pointer_launch or self.include_home)
         if self.pointer_launch:
             # Save shows the event detail. Back (first slot) returns to Agenda.
             self.click_after_stable_frame(guest, (46, 190))
@@ -447,7 +475,8 @@ class Flow:
             self.click_after_stable_frame(guest, (235, 190))
         else:
             guest.keys("ret")
-        self.shot(guest, "files-created", "Files item created", require_stable=self.pointer_launch)
+        self.shot(guest, "files-created", "Files item created",
+                  require_stable=self.pointer_launch or self.include_home)
 
     def exercise_settings(self, guest: Guest) -> None:
         if self.pointer_launch:
@@ -459,9 +488,13 @@ class Flow:
             return
 
         guest.keys("down", "down", "down", "ret")
-        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)")
+        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)",
+                  require_stable=self.include_home)
         guest.keys("esc")
-        guest.pause()
+        if self.include_home:
+            self.shot(guest, "settings-closed", "Settings closed by keyboard", require_stable=True)
+        else:
+            guest.pause()
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
         close_point = None
@@ -471,7 +504,8 @@ class Flow:
             guest.keys("esc")
         else:
             self.click_after_stable_frame(guest, close_point)
-        self.shot(guest, f"{app}-closed", f"{app} closed", require_stable=close_point is not None)
+        self.shot(guest, f"{app}-closed", f"{app} closed",
+                  require_stable=close_point is not None or self.include_home)
 
     def reopen(self, guest: Guest, app: str) -> None:
         self.close_to_desktop(guest, app)
@@ -545,6 +579,9 @@ class Flow:
                 result["home_search_observed"] = self.home_search_observed
                 if not self.home_search_observed:
                     raise FlowError("Home and Search round trip was not observed")
+                result["app_inputs"] = app_input_observations(self.steps)
+                for app, steps in result["app_inputs"].items():
+                    require_app_input_steps(app, result["launch_input"], steps)
             result["persisted"] = outcome
             result["saved_text"] = saved_text(run / "data.raw")
             result["criteria"] = {
@@ -576,6 +613,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bo
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     identity = {}
+    criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
@@ -588,21 +626,30 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bo
             if observed.get("launch_input") != route or observed.get("locale") != locale:
                 raise ValueError("guest input route or locale does not match")
             require_guest_check(observed, identity)
-            if include_home and observed.get("home_search_observed") is not True:
-                raise ValueError("missing Home and Search round trip")
+            if include_home:
+                if observed.get("home_search_observed") is not True:
+                    raise ValueError("missing Home and Search round trip")
+                app_inputs = observed.get("app_inputs")
+                if not isinstance(app_inputs, dict) or set(app_inputs) != set(criteria):
+                    raise ValueError("expected input evidence for all five applications")
+                for app, steps in app_inputs.items():
+                    require_app_input_steps(app, route, steps)
+                    criteria[app][route] = steps
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
         routes[route] = report
     paired = {
         **identity,
-        "scope": "development_guest_input_pair",
+        "scope": "development_guest_input" if include_home else "development_guest_input_pair",
         "locale": locale,
         "passed": all(report["passed"] for report in routes.values()),
         "routes": routes,
         "home_included": include_home,
         "note": "Development input check. Home exits with Escape in both routes when included.",
     }
+    if include_home:
+        paired["criteria"] = criteria
     (output / "result.json").write_text(json.dumps(paired, indent=2) + "\n")
     return paired
 

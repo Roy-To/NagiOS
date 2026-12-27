@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
-from main_image_evidence import BUNDLE_FILES, REQUIRED_CRITERIA
+from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
 
 
 class PointerLaunchTests(unittest.TestCase):
@@ -162,18 +162,24 @@ class PointerLaunchTests(unittest.TestCase):
 
 
 class BothInputsTests(unittest.TestCase):
-    def run_pair(self, pointer_result):
+    def run_pair(self, pointer_result, *, include_home=False):
         source = "a" * 40
         artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
         criteria = {name: True for name in REQUIRED_CRITERIA}
         keyboard = {"scope": "development_guest", "locale": "ja", "passed": True,
                     "launch_input": "keyboard", "source": source,
                     "artifacts": artifacts, "criteria": criteria}
+        if include_home:
+            keyboard["home_search_observed"] = True
+            keyboard["app_inputs"] = {
+                app: {"opened": True, "acted": True, "returned": True}
+                for app in INPUT_ACCEPTANCE_APPS
+            }
         pointer = {**keyboard, "launch_input": "pointer", **pointer_result}
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             with patch.object(flow.Flow, "run", autospec=True, side_effect=[keyboard, pointer]) as run:
-                result = flow.run_both_inputs(Path("bundle"), output, "ja")
+                result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home)
                 self.assertEqual([(c.args[0].output.name, c.args[0].pointer_launch)
                                   for c in run.call_args_list],
                                  [("keyboard", False), ("pointer", True)])
@@ -181,6 +187,34 @@ class BothInputsTests(unittest.TestCase):
             self.assertTrue((output / "pointer").is_dir())
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
         return result
+
+    def test_five_app_runner_writes_a_receipt_accepted_by_the_fixed_bundle_verifier(self):
+        result = self.run_pair({}, include_home=True)
+        identity = {"source": "a" * 40, "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
+        require_input_acceptance(result, identity)
+        self.assertEqual(set(result["criteria"]), set(INPUT_ACCEPTANCE_APPS))
+
+    def test_five_app_runner_rejects_a_missing_pointer_action(self):
+        app_inputs = {app: {"opened": True, "acted": True, "returned": True}
+                      for app in INPUT_ACCEPTANCE_APPS}
+        app_inputs["settings"]["acted"] = False
+        result = self.run_pair({"app_inputs": app_inputs}, include_home=True)
+        self.assertFalse(result["passed"])
+        self.assertIn("settings", result["routes"]["pointer"]["error"])
+
+    def test_five_app_capture_rejects_a_repeated_frame_and_an_early_return(self):
+        captures = [
+            {"screen": "01-settings.png", "sha256": "a" * 64},
+            {"screen": "02-settings-dark.png", "sha256": "a" * 64},
+            {"screen": "03-settings-closed.png", "sha256": "b" * 64},
+        ]
+        observed = flow.app_input_observations(captures)
+        self.assertEqual(observed["settings"], {"opened": True, "acted": False, "returned": False})
+        captures[1]["sha256"] = "c" * 64
+        self.assertEqual(flow.app_input_observations(captures)["settings"],
+                         {"opened": True, "acted": True, "returned": True})
+        captures[1], captures[2] = captures[2], captures[1]
+        self.assertFalse(flow.app_input_observations(captures)["settings"]["returned"])
 
     def test_pair_passes_only_with_two_successful_routes_on_one_bundle(self):
         result = self.run_pair({})
