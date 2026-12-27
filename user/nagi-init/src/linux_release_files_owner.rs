@@ -18,10 +18,10 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
+use crate::supervisor::FILES_SEARCH_GRANTS;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
-const SEARCH_GRANTS: &[&[u8]] = &[b"search.query", b"files.search"];
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
@@ -95,7 +95,7 @@ fn serve(
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
                     check_listing()?;
-                    crate::supervisor::authorize_launch_and_commit(record, SEARCH_GRANTS, || {
+                    crate::supervisor::authorize_launch_and_commit(record, FILES_SEARCH_GRANTS, || {
                         Ok::<_, io::Error>(())
                     })
                     .map_err(|_| revoked())
@@ -122,7 +122,7 @@ fn serve(
                         // OwnerWorker sets this socket nonblocking. Linearize
                         // each chunk with revoke under the existing registry gate.
                         crate::supervisor::authorize_launch_set_and_commit(
-                            &[(record, SEARCH_GRANTS)],
+                            &[(record, FILES_SEARCH_GRANTS)],
                             write,
                         )
                         .map_err(|error| match error {
