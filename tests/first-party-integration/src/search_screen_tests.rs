@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use nagi_files::{Actor as FilesActor, FileName, Location};
-use nagi_home_search::search::{SearchCandidate, SearchCoordinator};
+use nagi_home_search::search::{SearchCandidate, SearchCoordinator, SearchIdentity};
 use nagi_home_search::surface::draw;
 use nagi_home_search::{
     CapabilityContext, HomeController, Locale, ProviderDescriptor, ProviderError, SearchCategory,
@@ -84,7 +84,11 @@ fn denied_notes_never_return_title_tag_or_body_search_text() {
     session.flush().unwrap();
     host.notes.close_note(note_id).unwrap();
 
-    let provider = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(DenyAllNotes));
+    let allowed = NotesSearchAdapter::new(
+        Arc::clone(&host.notes),
+        Arc::new(crate::HostUserNotesPolicy),
+    );
+    let denied = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(DenyAllNotes));
     for query in ["Restricted", "classified-tag", "private body"] {
         let request = SearchQuery::new(
             query,
@@ -94,7 +98,15 @@ fn denied_notes_never_return_title_tag_or_body_search_text() {
             Locale::EnUs,
         );
         assert!(
-            provider.search(&request).unwrap().is_empty(),
+            allowed
+                .search(&request)
+                .unwrap()
+                .iter()
+                .any(|hit| hit.identity == SearchIdentity::Object(note_id)),
+            "allowed note did not match query {query:?}"
+        );
+        assert!(
+            denied.search(&request).unwrap().is_empty(),
             "denied note leaked through query {query:?}"
         );
     }
