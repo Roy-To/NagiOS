@@ -1070,6 +1070,7 @@ impl NotesProductView {
         if let Err(refusal) = self.save_body_draft() {
             return self.refuse_draft_save(Instant::now(), refusal);
         }
+        self.autosave = Autosave::default();
         if self.outdated {
             // The paragraphs on the screen are not those the storage has.
             return self.end_edit();
@@ -3608,6 +3609,37 @@ mod tests {
             }
             assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn unconfirmed_first_save_is_found_once_when_notes_reopens() {
+        let store = Arc::new(BodyReadbackUnknownStore {
+            inner: InMemoryNoteStore::new(),
+            commits: AtomicUsize::new(0),
+        });
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        let id = view.selected_document.as_ref().unwrap().id;
+        let now = std::time::Instant::now();
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        drop(view);
+
+        let reopened = NotesProductView::with_store(Locale::EnUs, store.clone());
+        let note = reopened.selected_document.unwrap();
+        assert_eq!((note.id, note.revision, note.title.as_str()), (id, 1, "a"));
+        assert_eq!(store.list(false).unwrap().len(), 1);
     }
 
     #[test]
