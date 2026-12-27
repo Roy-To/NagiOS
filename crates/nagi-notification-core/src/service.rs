@@ -163,6 +163,7 @@ pub enum NotificationError {
     PolicyRejected(PolicyReason),
     LocalizationRejected,
     PersistenceUnavailable,
+    PersistenceOutcomeUnknown,
     PersistenceConflict,
     CapacityRejected,
     RecoveryReadOnly,
@@ -187,6 +188,7 @@ impl NotificationError {
             Self::PolicyRejected(_) => "NOTIFICATION_POLICY_REJECTED",
             Self::LocalizationRejected => "NOTIFICATION_LOCALIZATION_REJECTED",
             Self::PersistenceUnavailable => "NOTIFICATION_STORE_UNAVAILABLE",
+            Self::PersistenceOutcomeUnknown => "NOTIFICATION_STORE_OUTCOME_UNKNOWN",
             Self::PersistenceConflict => "NOTIFICATION_STORE_CONFLICT",
             Self::CapacityRejected => "NOTIFICATION_CAPACITY_REJECTED",
             Self::RecoveryReadOnly => "NOTIFICATION_RECOVERY_READ_ONLY",
@@ -923,6 +925,30 @@ where
             RedactionBoundary::Export,
             capability.may_view_sensitive,
         ))
+    }
+
+    /// Select one active notification under the caller's existing List and
+    /// Read decisions. The presentation owner supplies the resolved locale.
+    pub fn read_home_notification(
+        &mut self,
+        caller: &A::Caller,
+        locale: &LocaleContext,
+    ) -> Result<Option<NotificationUiView>, NotificationError> {
+        let candidates = self.query(
+            caller,
+            NotificationQuery {
+                limit: 1,
+                ..NotificationQuery::default()
+            },
+        )?;
+        let Some(candidate) = candidates.first() else {
+            return Ok(None);
+        };
+        match self.ui_view(caller, candidate.id, locale) {
+            Ok(view) => Ok(Some(view)),
+            Err(NotificationError::NotFound | NotificationError::Expired) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn ui_view(
@@ -1826,6 +1852,7 @@ where
 fn map_persistence_error(error: PersistenceError) -> NotificationError {
     match error {
         PersistenceError::Unavailable => NotificationError::PersistenceUnavailable,
+        PersistenceError::OutcomeUnknown => NotificationError::PersistenceOutcomeUnknown,
         PersistenceError::Conflict => NotificationError::PersistenceConflict,
         PersistenceError::Corrupt => NotificationError::CorruptState,
         PersistenceError::QuotaExceeded => NotificationError::CapacityRejected,
@@ -1835,6 +1862,7 @@ fn map_persistence_error(error: PersistenceError) -> NotificationError {
 fn persistence_reason(error: PersistenceError) -> NotificationReasonCode {
     match error {
         PersistenceError::Unavailable => NotificationReasonCode::PersistenceUnavailable,
+        PersistenceError::OutcomeUnknown => NotificationReasonCode::PersistenceOutcomeUnknown,
         PersistenceError::Conflict => NotificationReasonCode::PersistenceConflict,
         PersistenceError::Corrupt => NotificationReasonCode::CorruptState,
         PersistenceError::QuotaExceeded => NotificationReasonCode::CapacityExceeded,
