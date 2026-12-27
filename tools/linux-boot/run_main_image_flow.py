@@ -26,8 +26,8 @@ import time
 from pathlib import Path
 
 from main_image_evidence import (
-    INPUT_ACCEPTANCE_APPS, evidence, input_acceptance_preflight, require_app_input_steps,
-    require_guest_check,
+    IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
+    input_acceptance_preflight, require_app_input_steps, require_guest_check,
 )
 from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
@@ -593,7 +593,10 @@ class Flow:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
-            for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
+            lifecycle = {}
+            for boot, (label, phase) in enumerate(
+                zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
+            ):
                 guest = Guest(self.bundle, run, boot)
                 try:
                     outcome = phase(guest)
@@ -605,6 +608,12 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+                    serial = run / f"serial-boot{boot}.log"
+                    lifecycle[label] = (
+                        identity_lifecycle(serial.read_bytes().decode(errors="replace"))
+                        if serial.is_file() else None
+                    )
+            result["identity_lifecycle"] = lifecycle
             if self.include_home:
                 result["home_search_observed"] = self.home_search_observed
                 result["home_close_input"] = self.home_close_input
@@ -647,6 +656,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     identity = {}
     criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
     home_close_inputs = {}
+    lifecycle = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
@@ -671,6 +681,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     require_app_input_steps(app, route, steps)
                     criteria[app][route] = steps
                 home_close_inputs[route] = observed["home_close_input"]
+            if "identity_lifecycle" in observed:
+                lifecycle[route] = observed["identity_lifecycle"]
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -684,6 +696,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
         "home_included": include_home,
         "note": "Development input check. Home exits with Escape in both routes when included.",
     }
+    if set(lifecycle) == set(routes):
+        paired["identity_lifecycle"] = lifecycle
     if include_home:
         paired["criteria"] = criteria
         paired["home_close_inputs"] = home_close_inputs
