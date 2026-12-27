@@ -23,6 +23,10 @@ on:
         description: Seed a fresh Data copy with an interrupted package index fixture
         default: false
         type: boolean
+      profile_settings:
+        description: Verify Profile Settings before and after the same-Data reboot
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -45,6 +49,7 @@ jobs:
       FILES_MOVE: ${{ inputs.files_move }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
       PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
+      PROFILE_SETTINGS: ${{ inputs.profile_settings }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -56,6 +61,7 @@ jobs:
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]]
           [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]]
+          [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]]
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
@@ -127,6 +133,7 @@ jobs:
               "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
           fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
+          if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
@@ -142,6 +149,7 @@ jobs:
               "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
           fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
+          if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Verify Files duplicate and move on Data
@@ -173,6 +181,7 @@ jobs:
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
+          if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"
