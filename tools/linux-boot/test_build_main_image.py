@@ -309,17 +309,20 @@ class DataTests(unittest.TestCase):
                          ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
 
     @staticmethod
-    def calendar_snapshot(title=b"Quick event!", description=b"project review"):
+    def calendar_snapshot(title=b"Quick event!", description=b"project review",
+                          interval=(0, 1), weekdays=()):
         def text(value):
             return struct.pack("<I", len(value)) + value
 
+        recurrence = (b"\1\1" + struct.pack("<I", len(weekdays)) + bytes(weekdays)
+                      + struct.pack("<IBI", 1, 0, 2)) if weekdays else b"\0"
         payload = (
             struct.pack("<I", 1) + text(b"c1") + text(b"Mine") + b"\x01"
             + struct.pack("<Q", 7) + b"\x01" + struct.pack("<Q", 9)
             + struct.pack("<I", 1) + text(b"e1") + struct.pack("<Qqq", 1, 0, 0)
             + text(b"c1") + text(title) + text(description) + text(b"")
-            + b"\0" + struct.pack("<I", 0) + b"\0" + struct.pack("<qq", 0, 1)
-            + b"\0" + bytes(20) + b"\0\x01\0"
+            + b"\0" + struct.pack("<I", 0) + b"\0" + struct.pack("<qq", *interval)
+            + recurrence + bytes(20) + b"\0\x01\0"
             + struct.pack("<I", 1) + text(b"c1") + struct.pack("<I", 1) + text(b"e1")
         )
         checksum = 0xcbf29ce484222325
@@ -336,6 +339,18 @@ class DataTests(unittest.TestCase):
         self.assertTrue(view.event("Quick event!"))
         self.assertFalse(view.event("project review"))
         self.assertEqual(view.event_titles("project"), [])
+
+    def test_event_evidence_rejects_invalid_schedule_with_valid_checksum(self):
+        weekly = data.DataView(calendar=self.calendar_snapshot(weekdays=(1, 4)))
+        self.assertTrue(weekly.event("Quick event!"))
+        for options in (
+            {"interval": (2, 1)},
+            {"interval": (1, 1)},
+            {"interval": (-(1 << 63), 1)},
+            {"weekdays": (1, 1)},
+        ):
+            with self.subTest(options=options), self.assertRaises(data.DataError):
+                data.DataView(calendar=self.calendar_snapshot(**options)).event("Quick event!")
 
     def test_event_evidence_rejects_a_damaged_snapshot(self):
         intact = self.calendar_snapshot()

@@ -110,12 +110,13 @@ def _skip_key(reader: _CalendarReader) -> None:
 
 def _skip_schedule(reader: _CalendarReader) -> None:
     kind = reader.byte()
-    if kind in (0, 2, 3):
-        reader.take(16)
-        return
+    if kind not in (0, 1, 2, 3):
+        raise DataError("invalid Calendar schedule")
+    start, end = reader.i64(), reader.i64()
+    if end <= start or (kind == 0 and end - start >= 1 << 63):
+        raise DataError("invalid Calendar time range")
     if kind != 1:
-        raise DataError("invalid schedule")
-    reader.take(16)
+        return
     reader.string(128)
     if reader.byte() > 2 or reader.byte() > 2 or reader.byte() > 1:
         raise DataError("invalid schedule choice")
@@ -124,7 +125,9 @@ def _skip_schedule(reader: _CalendarReader) -> None:
 def _skip_recurrence(reader: _CalendarReader) -> None:
     frequency = reader.byte()
     if frequency == 1:
-        reader.take(reader.count(7))
+        weekdays = reader.take(reader.count(7))
+        if len(weekdays) != len(set(weekdays)) or not weekdays or any(day > 6 for day in weekdays):
+            raise DataError("invalid Calendar recurrence weekdays")
     elif frequency == 3:
         reader.i64()
     elif frequency not in (0, 2):
