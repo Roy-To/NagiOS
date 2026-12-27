@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nagi_files::{
     Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesCanvas, FilesCanvasRect,
-    FilesComponent, FilesErrorKind, FilesService, Location, SandboxProvider,
+    FilesComponent, FilesErrorKind, FilesService, FilesystemProvider, Location, SandboxProvider,
 };
 use nagi_ui::{ColorRole, TypeRole};
 
@@ -129,6 +129,77 @@ fn host_preview_search_displays_unknown_size_with_a_supported_placeholder() {
     assert!(stdout.contains("Minagi Files - sandbox:"), "{stdout}");
     assert!(stdout.contains("report-folder  (Folder, -)"), "{stdout}");
     assert!(stdout.contains("report.txt  (File, 4 B)"), "{stdout}");
+}
+
+#[test]
+fn host_preview_identifies_the_permanent_delete_target_before_confirming() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("archive")).unwrap();
+    fs::write(sandbox.path().join("archive/report.txt"), b"archived").unwrap();
+    let target = Location::parse("archive/report.txt").unwrap();
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let trashed = provider.trash(&target).unwrap();
+    drop(provider);
+
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate,permanent-delete",
+        b"delete-permanently 1\nn\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("This cannot be undone. \"archive/report.txt\" [y/N]"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("files.delete_permanently applied"), "{stdout}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
+fn host_preview_deletes_only_the_confirmed_trash_identity_after_reopen() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("archive")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"first").unwrap();
+    fs::write(sandbox.path().join("archive/report.txt"), b"second").unwrap();
+    let first = Location::parse("report.txt").unwrap();
+    let second = Location::parse("archive/report.txt").unwrap();
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let target = provider.trash(&first).unwrap();
+    let remaining = provider.trash(&second).unwrap();
+    let listing = provider.list_trash().unwrap();
+    let index = listing.iter().position(|item| item.id == target.id).unwrap() + 1;
+    drop(provider);
+
+    let command = format!("delete-permanently {index}\n");
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate,permanent-delete",
+        command.as_bytes(),
+    );
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("files.delete_permanently applied"));
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.list_trash().unwrap(), listing);
+    drop(provider);
+
+    let command = format!("{command}yes\nquit\n");
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate,permanent-delete",
+        command.as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert_eq!(stdout.matches("files.delete_permanently applied").count(), 1, "{stdout}");
+    assert!(stdout.contains("checkpoint: NotApplicable; reversible: Irreversible"), "{stdout}");
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.list_trash().unwrap(), vec![remaining.clone()]);
+    let restored = provider.restore(remaining.id).unwrap();
+    assert_eq!(restored.id, remaining.id);
+    assert_file_bytes(sandbox.path().join(second.as_str()), b"second");
+    assert!(!sandbox.path().join(first.as_str()).exists());
 }
 
 #[test]

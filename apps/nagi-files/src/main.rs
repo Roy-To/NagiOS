@@ -413,9 +413,10 @@ fn permanently_delete<P: nagi_files::FilesystemProvider, A: nagi_files::Capabili
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
     let challenge = service.request_permanent_delete(item.id)?;
     print!(
-        "{} [y/N] ",
+        "{} {:?} [y/N] ",
         localization::text(locale, "files.confirm.permanent_delete")
-            .unwrap_or("Delete permanently?")
+            .unwrap_or("Delete permanently?"),
+        item.original_location.as_str(),
     );
     io::stdout()
         .flush()
