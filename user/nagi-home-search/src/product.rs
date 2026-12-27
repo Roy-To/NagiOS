@@ -194,15 +194,16 @@ fn run_surface_with(
     let (mut client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
     client.negotiate_launched_pointer_wheel()?;
     let (mut frames, mut input, cancel) = client.into_split()?;
-    // Discard input while Home is waiting for its first frame to be sent.
-    let first_frame_sent = Arc::new(AtomicBool::new(false));
-    let reader_first_frame_sent = Arc::clone(&first_frame_sent);
+    // Desktop filters input until it displays the first frame. Home also
+    // discards non-close input while it is still preparing that frame.
+    let first_frame_started = Arc::new(AtomicBool::new(false));
+    let reader_first_frame_started = Arc::clone(&first_frame_started);
     let reader = std::thread::Builder::new()
         .name("nagi-home-input".to_owned())
         .spawn(move || loop {
             let message = input.receive_input_event();
             let last = !matches!(message, Ok(Some(_)));
-            let before_first_frame = !reader_first_frame_sent.load(Ordering::Acquire);
+            let before_first_frame = !reader_first_frame_started.load(Ordering::Acquire);
             if let Some(incoming) = Incoming::from_surface(message, before_first_frame) {
                 if sender.send(incoming).is_err() || last {
                     return;
@@ -218,8 +219,10 @@ fn run_surface_with(
         held: VecDeque::new(),
     };
     let end = drive(&mut session, &mut inbox, |image| {
+        // Desktop may display the frame and send a key before the write
+        // returns here. Open the reader before making the frame visible.
+        first_frame_started.store(true, Ordering::Release);
         frames.present_frame(image.width, image.height, &image.rgba8)?;
-        first_frame_sent.store(true, Ordering::Release);
         Ok(())
     });
     // Both threads may wait for room in the queue or for their stream.
