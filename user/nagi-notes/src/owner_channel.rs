@@ -9,7 +9,7 @@ use crate::identity::HostObjectIdSource;
 use crate::markdown::{decode_stored, encode_stored, encode_stored_checked};
 use crate::{NoteStore, StoreError};
 use nagi_model::{ObjectId, WorkspaceId};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
