@@ -7,6 +7,11 @@ use crate::search::{ProviderIssueKind, SearchCategory, SearchResult};
 use nagi_ui::interaction::KeyCode;
 use nagi_ui::AccessibleRole;
 
+#[allow(dead_code)]
+mod focus_outline {
+    include!("../../../../tests/fixtures/focus_outline.rs");
+}
+
 const TAB: SearchKey = SearchKey::Navigation(KeyCode::Tab);
 const RIGHT: SearchKey = SearchKey::Navigation(KeyCode::ArrowRight);
 const END: SearchKey = SearchKey::Navigation(KeyCode::End);
@@ -66,19 +71,33 @@ fn keys_move_the_focus_to_the_strip_and_filter_the_rows() {
     for locale in LOCALES {
         let mut screen = mixed(locale);
         let image = draw(&screen.frame(), 320, 200);
-        let field_focused =
-            |image: &SearchImage| pixel(image, 8, 25) == Some(rgba(ColorRole::Focus));
-        assert!(field_focused(&image));
+        let field = (MARGIN, 20, 320 - 2 * MARGIN, FIELD_HEIGHT);
+        let assert_focus = |image: &SearchImage, bounds| {
+            let actual = image
+                .rgba8
+                .chunks_exact(4)
+                .map(|pixel| pixel == rgba(ColorRole::Focus));
+            let expected = focus_outline::mask(320, 200, bounds);
+            assert!(actual.eq(expected), "{locale:?}, focus bounds {bounds:?}");
+        };
+        assert_focus(&image, field);
 
         screen.handle_key(TAB);
         screen.handle_key(RIGHT);
         let frame = screen.frame();
         let image = draw(&frame, 320, 200);
-        assert!(!field_focused(&image));
         let files = format!("{} 1", text(locale, "search.category.files"));
         let (x, y) = find(&image, &files, ColorRole::TextPrimary).unwrap();
         // The selected category is framed; the row of another one is gone.
-        assert_eq!(pixel(&image, x - 4, y), Some(rgba(ColorRole::Focus)));
+        assert_focus(
+            &image,
+            (
+                x - TAB_PADDING,
+                y - 3,
+                width_of(&files) + 2 * TAB_PADDING,
+                STRIP_HEIGHT - 2,
+            ),
+        );
         assert!(find(&image, "Plan 11", ColorRole::TextPrimary).is_some());
         assert!(find(&image, "Plan 10", ColorRole::TextPrimary).is_none());
         let status = format!(
@@ -91,7 +110,7 @@ fn keys_move_the_focus_to_the_strip_and_filter_the_rows() {
 
         // Typing goes back to the field.
         screen.handle_key(SearchKey::Text('s'));
-        assert!(field_focused(&draw(&screen.frame(), 320, 200)));
+        assert_focus(&draw(&screen.frame(), 320, 200), field);
     }
 }
 
@@ -355,4 +374,25 @@ fn choosing_a_category_never_takes_the_strip_away() {
             }
         }
     }
+}
+
+#[test]
+fn a_search_result_without_a_readable_title_does_not_draw_a_focus_outline() {
+    let screen = answered(
+        Locale::JaJp,
+        vec![result(0, "カレンダー", ActionAvailability::Ready)],
+        Vec::new(),
+    );
+    let mut frame = screen.frame();
+    let (width, height) = (50, 200);
+    let (unselected, unselected_targets) = draw_with_targets(&frame, width, height);
+    assert!(unselected_targets.is_empty());
+    frame.rows[0].selected = true;
+    let (selected, selected_targets) = draw_with_targets(&frame, width, height);
+    assert!(selected_targets.is_empty());
+    assert!(!selected.shows_selection);
+    assert!(
+        selected.rgba8 == unselected.rgba8,
+        "an unreadable row drew a false focus outline"
+    );
 }

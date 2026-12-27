@@ -1,10 +1,12 @@
 use std::fs;
+use std::io;
 use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_model::{AppSessionId, ObjectId, WorkspaceId};
 use nagi_notes::{
@@ -1070,6 +1072,186 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
     assert!(stored.starts_with("---\nnagi-notes-version: 1\n"));
 }
 
+fn wait_for_restart_child(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                break io::Error::new(io::ErrorKind::TimedOut, "Notes Host child timed out");
+            }
+            Err(error) => break error,
+        }
+    };
+    // The child may have exited since the last poll. Wait in either case to reap it.
+    let _ = child.kill();
+    child.wait()?;
+    Err(error)
+}
+
+#[test]
+fn host_service_restart_reaps_a_child_that_exceeds_its_deadline() {
+    const WAIT_CHILD: &str = "NAGI_NOTES_HOST_RESTART_WAIT_CHILD";
+    const TEST: &str = "host_service_restart_reaps_a_child_that_exceeds_its_deadline";
+    if std::env::var_os(WAIT_CHILD).is_some() {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(WAIT_CHILD, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the waiting Notes Host child");
+    assert_eq!(
+        wait_for_restart_child(&mut child, Duration::from_secs(1))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
+#[test]
+fn host_service_restart_reopens_note_content_and_continues_editing() {
+    const CHILD_STORE: &str = "NAGI_NOTES_HOST_RESTART_CHILD_STORE";
+    const CHILD_NOTE: &str = "NAGI_NOTES_HOST_RESTART_CHILD_NOTE";
+    const TEST: &str = "host_service_restart_reopens_note_content_and_continues_editing";
+    if let Some(path) = std::env::var_os(CHILD_STORE) {
+        let id = std::env::var(CHILD_NOTE).unwrap().parse().unwrap();
+        reopen_and_edit_saved_host_note(std::path::Path::new(&path), ObjectId(id));
+        return;
+    }
+
+    let sandbox = TempDirectory::new();
+    let saved = {
+        let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+        let app = make_app(
+            store,
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("restart boundary").unwrap();
+        session
+            .append_block(Block::new(
+                app.new_block_id(),
+                BlockKind::Paragraph("written before restart".to_owned()),
+            ))
+            .unwrap();
+        app.add_albert_reference(&session, restart_fixture_reference())
+            .unwrap();
+        session.set_tags(vec!["persisted".to_owned()]).unwrap();
+        let saved = session.flush().unwrap();
+        assert_eq!(saved.revision, 1);
+        app.close_note(saved.id).unwrap();
+        saved
+    };
+    let note_id = saved.id;
+
+    // Use files so child output cannot fill a pipe while the parent polls.
+    let logs = TempDirectory::new();
+    let stdout = logs.path().join("restart-child.stdout");
+    let stderr = logs.path().join("restart-child.stderr");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(CHILD_STORE, sandbox.path())
+        .env(CHILD_NOTE, note_id.0.to_string())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .expect("start the exact Notes Host fixture");
+    let status = wait_for_restart_child(&mut child, Duration::from_secs(30));
+    let stdout = fs::read_to_string(stdout).unwrap();
+    let stderr = fs::read_to_string(stderr).unwrap();
+    assert!(
+        status.as_ref().is_ok_and(ExitStatus::success),
+        "Notes Host fixture: {status:?}\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the child must run the Notes Host fixture"
+    );
+
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let mut stale_edit = saved.clone();
+    stale_edit.title = "stale parent edit".to_owned();
+    assert_eq!(
+        store.commit(&stale_edit, saved.revision),
+        Err(StoreError::RevisionConflict {
+            expected: 1,
+            actual: 2,
+        })
+    );
+    let reference_block = saved.blocks[1].clone();
+    assert_eq!(
+        store.load_revision(note_id, saved.revision).unwrap(),
+        Some(saved)
+    );
+    let app = make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let reopened = app.open_note(note_id).unwrap();
+    assert_eq!(reopened.note().revision, 2);
+    assert_eq!(reopened.note().title, "resumed after restart");
+    assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+    assert_eq!(reopened.note().blocks[1], reference_block);
+    assert_eq!(
+        paragraph_text(&reopened.note()),
+        vec![
+            "written before restart".to_owned(),
+            "written after restart".to_owned()
+        ]
+    );
+}
+
+fn restart_fixture_reference() -> AlbertReference {
+    AlbertReference {
+        page_id: ObjectId(0xabc),
+        title: "参照ページ 🌊".to_owned(),
+        url: "https://example.invalid/design#notes".to_owned(),
+        selection: Some("第一行\nsecond line".to_owned()),
+    }
+}
+
+fn reopen_and_edit_saved_host_note(path: &std::path::Path, note_id: ObjectId) {
+    let store = Arc::new(HostPreviewStore::open(path).unwrap());
+    let app = NotesApp::with_providers(
+        store,
+        Arc::new(SequenceIds::new(500)),
+        Arc::new(TestClock::new()),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let reopened = app.open_note(note_id).unwrap();
+    assert_eq!(reopened.note().revision, 1);
+    assert_eq!(reopened.note().title, "restart boundary");
+    assert_eq!(reopened.note().tags, vec!["persisted".to_owned()]);
+    assert_eq!(
+        reopened.note().blocks[1].kind,
+        BlockKind::AlbertReference(restart_fixture_reference())
+    );
+    assert_eq!(
+        paragraph_text(&reopened.note()),
+        vec!["written before restart".to_owned()]
+    );
+
+    reopened
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("written after restart".to_owned()),
+        ))
+        .unwrap();
+    reopened.set_title("resumed after restart").unwrap();
+    let saved = reopened.flush().unwrap();
+    assert_eq!(saved.revision, 2);
+    app.close_note(note_id).unwrap();
+}
+
 #[test]
 fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently() {
     let sandbox = TempDirectory::new();
@@ -1662,6 +1844,238 @@ fn albert_page_and_selection_reference_survives_host_persistence() {
         .export_note(id)
         .unwrap()
         .contains("> 第一行\n> second line"));
+}
+
+#[test]
+fn copying_a_revision_keeps_the_albert_source_without_reusing_the_note_or_block_id() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("source notes").unwrap();
+    let reference = restart_fixture_reference();
+    let block_id = app
+        .add_albert_reference(&session, reference.clone())
+        .unwrap();
+    let original = session.flush().unwrap();
+    session.delete_block(block_id).unwrap();
+    let latest = session.flush().unwrap();
+    app.close_note(original.id).unwrap();
+
+    let copy = app.restore_as_copy(original.id, original.revision).unwrap();
+    assert_ne!(copy.id, original.id);
+    let [copied_block] = copy.blocks.as_slice() else {
+        panic!("the copied revision must contain precisely one reference");
+    };
+    assert_ne!(copied_block.id, block_id);
+    assert_eq!(copied_block.kind, BlockKind::AlbertReference(reference));
+    assert_eq!(store.load(copy.id).unwrap(), Some(copy));
+    assert!(latest.blocks.is_empty());
+    assert_eq!(store.load(original.id).unwrap(), Some(latest));
+    assert_eq!(
+        store.load_revision(original.id, original.revision).unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
+fn notes_revision_restore_replays_the_saved_albert_quote_and_keeps_its_successor() {
+    let sandbox = TempDirectory::new();
+    let (original, updated) = {
+        let app = make_app(
+            Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("revised reference").unwrap();
+        let reference = restart_fixture_reference();
+        let block_id = app
+            .add_albert_reference(&session, reference.clone())
+            .unwrap();
+        let original = session.flush().unwrap();
+        session
+            .update_block(
+                block_id,
+                BlockKind::AlbertReference(AlbertReference {
+                    selection: Some("後から選択した引用".to_owned()),
+                    ..reference
+                }),
+            )
+            .unwrap();
+        let updated = session.flush().unwrap();
+        app.close_note(original.id).unwrap();
+        (original, updated)
+    };
+
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let earlier = app
+        .restore_revision(original.id, original.revision)
+        .unwrap();
+    assert_eq!(earlier.revision, updated.revision + 1);
+    assert_eq!(earlier.blocks, original.blocks);
+    let later = app.restore_revision(updated.id, updated.revision).unwrap();
+    assert_eq!(later.revision, earlier.revision + 1);
+    assert_eq!(later.blocks, updated.blocks);
+    for revision in [original, updated, earlier, later] {
+        assert_eq!(
+            store.load_revision(revision.id, revision.revision).unwrap(),
+            Some(revision)
+        );
+    }
+}
+
+#[test]
+fn a_trashed_note_keeps_its_albert_reference_when_restored_after_reopen() {
+    let sandbox = TempDirectory::new();
+    let original = {
+        let app = make_app(
+            Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("reference in trash").unwrap();
+        app.add_albert_reference(&session, restart_fixture_reference())
+            .unwrap();
+        session.set_tags(vec!["source".to_owned()]).unwrap();
+        let original = session.flush().unwrap();
+        app.close_note(original.id).unwrap();
+        let trashed = app.delete_note(original.id).unwrap();
+        assert!(trashed.deleted);
+        assert_eq!(trashed.blocks, original.blocks);
+        original
+    };
+
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    assert!(app.open_note(original.id).is_err());
+    assert_eq!(app.list_trash().unwrap()[0].id, original.id);
+    let restored = app.restore_note(original.id).unwrap();
+    assert!(!restored.deleted);
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.revision, original.revision + 2);
+    assert_eq!(restored.blocks, original.blocks);
+    assert_eq!(restored.tags, original.tags);
+    assert_eq!(app.open_note(original.id).unwrap().note(), restored);
+    assert_eq!(
+        store.load_revision(original.id, original.revision).unwrap(),
+        Some(original)
+    );
+}
+
+#[test]
+fn stored_albert_references_keep_page_only_empty_and_multiline_selections_distinct() {
+    let sandbox = TempDirectory::new();
+    let app = make_app(
+        Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("source selection variants").unwrap();
+    for selection in [None, Some(""), Some("第一行\n\nsecond line\n")] {
+        let reference = AlbertReference {
+            selection: selection.map(str::to_owned),
+            ..restart_fixture_reference()
+        };
+        app.add_albert_reference(&session, reference).unwrap();
+    }
+    session
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Quote("a distinct following block".to_owned()),
+        ))
+        .unwrap();
+    let saved = session.flush().unwrap();
+    app.close_note(saved.id).unwrap();
+    drop(app);
+
+    let reopened = HostPreviewStore::open(sandbox.path())
+        .unwrap()
+        .load(saved.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.blocks, saved.blocks);
+}
+
+#[test]
+fn reordered_quotes_from_one_albert_page_reopen_with_their_distinct_blocks() {
+    let sandbox = TempDirectory::new();
+    let (before, after) = {
+        let app = make_app(
+            Arc::new(HostPreviewStore::open(sandbox.path()).unwrap()),
+            Arc::new(RecordingActivity::default()),
+            Duration::from_secs(30),
+        );
+        let session = app.create_note("arranged quotations").unwrap();
+        let first = app
+            .add_albert_reference(
+                &session,
+                AlbertReference {
+                    selection: Some("original highlight".to_owned()),
+                    ..restart_fixture_reference()
+                },
+            )
+            .unwrap();
+        let prose = app.new_block_id();
+        session
+            .append_block(Block::new(prose, BlockKind::Paragraph("discussion".into())))
+            .unwrap();
+        let second = app
+            .add_albert_reference(
+                &session,
+                AlbertReference {
+                    selection: Some("later highlight".to_owned()),
+                    ..restart_fixture_reference()
+                },
+            )
+            .unwrap();
+        let before = session.flush().unwrap();
+        assert_eq!(
+            before
+                .blocks
+                .iter()
+                .map(|block| block.id)
+                .collect::<Vec<_>>(),
+            [first, prose, second]
+        );
+        session.move_block(second, 0).unwrap();
+        let after = session.flush().unwrap();
+        app.close_note(before.id).unwrap();
+        (before, after)
+    };
+
+    let store = HostPreviewStore::open(sandbox.path()).unwrap();
+    let reopened = store.load(before.id).unwrap().unwrap();
+    assert_eq!(reopened, after);
+    assert_eq!(
+        reopened.blocks,
+        [
+            before.blocks[2].clone(),
+            before.blocks[0].clone(),
+            before.blocks[1].clone()
+        ]
+    );
+    assert_eq!(reopened.revision, before.revision + 1);
+    let markdown = nagi_notes::export_markdown(&reopened);
+    let later = markdown.find("> later highlight").unwrap();
+    let original = markdown.find("> original highlight").unwrap();
+    let prose = markdown.find("discussion").unwrap();
+    assert!(later < original && original < prose);
+    assert_eq!(
+        store.load_revision(before.id, before.revision).unwrap(),
+        Some(before)
+    );
 }
 
 #[test]
