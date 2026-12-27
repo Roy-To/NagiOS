@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -813,16 +813,21 @@ impl SandboxProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_io_error(error)),
         }
-        let mut file = create_new_write_file(internal_dir, TEMP_TAG_INDEX_FILE)?;
+        let mut file = BufWriter::new(create_new_write_file(internal_dir, TEMP_TAG_INDEX_FILE)?);
         for (id, tags) in &self.tags {
-            let encoded = tags
-                .iter()
-                .map(|tag| hex_encode(tag.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(",");
-            writeln!(file, "{id}\t{encoded}").map_err(map_io_error)?;
+            write!(file, "{id}\t").map_err(map_io_error)?;
+            for (index, tag) in tags.iter().enumerate() {
+                if index != 0 {
+                    file.write_all(b",").map_err(map_io_error)?;
+                }
+                file.write_all(hex_encode(tag.as_bytes()).as_bytes())
+                    .map_err(map_io_error)?;
+            }
+            file.write_all(b"\n").map_err(map_io_error)?;
         }
-        file.sync_all().map_err(map_io_error)?;
+        file.flush().map_err(map_io_error)?;
+        file.get_ref().sync_all().map_err(map_io_error)?;
+        drop(file);
         internal_dir
             .rename(TEMP_TAG_INDEX_FILE, internal_dir, TAG_INDEX_FILE)
             .map_err(map_io_error)?;
@@ -1772,6 +1777,35 @@ mod save_crash_tests {
     }
 
     #[test]
+    fn tag_index_reopens_a_crlf_row_and_a_final_row_without_a_newline() {
+        let temp = TempSandbox::new();
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir(&internal).unwrap();
+        fs::write(internal.join(TAG_INDEX_FILE), b"1\t616263\r\n2\t646566").unwrap();
+        let internal = Dir::open_ambient_dir(&internal, cap_std::ambient_authority()).unwrap();
+        let index = load_tags_index(&internal).unwrap();
+        assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
+        assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
+    }
+
+    #[test]
+    fn buffered_tag_index_writer_preserves_v1_bytes_and_reopens_japanese_tags() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let tags = ["日本語".into(), "work".into()];
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let entry = provider.set_tags(&location, &tags).unwrap();
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        assert_eq!(
+            fs::read_to_string(index).unwrap(),
+            format!("{}\te697a5e69cace8aa9e,776f726b\n", entry.id)
+        );
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
+    }
+
+    #[test]
     fn save_crash_tags_require_directory_sync_after_index_replacement() {
         let temp = TempSandbox::new();
         fs::write(temp.path().join("item"), b"item").unwrap();
@@ -1787,6 +1821,38 @@ mod save_crash_tests {
         assert_eq!(provider.metadata(&location).unwrap().tags, ["new"]);
         let reopened = SandboxProvider::new(temp.path()).unwrap();
         assert_eq!(reopened.metadata(&location).unwrap().tags, ["new"]);
+    }
+
+    #[test]
+    fn trash_index_reopens_legacy_line_endings_without_rewriting_the_index() {
+        let temp = TempSandbox::new();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let mut trashed = Vec::new();
+        for (name, contents) in [("first", b"first".as_slice()), ("記録", b"second")] {
+            fs::write(temp.path().join(name), contents).unwrap();
+            let source = Location::parse(name).unwrap();
+            trashed.push((provider.trash(&source).unwrap(), contents));
+        }
+        drop(provider);
+
+        let index = temp.path().join(INTERNAL_DIR).join(INDEX_FILE);
+        let legacy = fs::read_to_string(&index)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        fs::write(&index, &legacy).unwrap();
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap().len(), trashed.len());
+        assert_eq!(fs::read_to_string(&index).unwrap(), legacy);
+        for (item, contents) in trashed {
+            let entry = reopened.restore(item.id).unwrap();
+            assert_eq!(entry.id, item.id);
+            assert_eq!(
+                reopened.read_file(&entry.child_location(), 32).unwrap(),
+                contents
+            );
+        }
     }
 
     #[test]
@@ -2225,15 +2291,12 @@ fn read_trash_index(
     if index_metadata.file_type().is_symlink() || !index_metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
-    let mut index_file = open_read_file(internal, INDEX_FILE)?;
-    let mut contents = String::new();
-    index_file
-        .read_to_string(&mut contents)
-        .map_err(map_io_error)?;
+    let index_file = BufReader::new(open_read_file(internal, INDEX_FILE)?);
     let mut items = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
-    for line in contents.lines() {
+    for line in index_file.lines() {
+        let line = line.map_err(map_io_error)?;
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() != 6 {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
@@ -2315,13 +2378,10 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
-    let mut tag_file = open_read_file(internal, TAG_INDEX_FILE)?;
-    let mut contents = String::new();
-    tag_file
-        .read_to_string(&mut contents)
-        .map_err(map_io_error)?;
+    let tag_file = BufReader::new(open_read_file(internal, TAG_INDEX_FILE)?);
     let mut tags_by_id = BTreeMap::new();
-    for line in contents.lines() {
+    for line in tag_file.lines() {
+        let line = line.map_err(map_io_error)?;
         let (id, encoded_tags) = line
             .split_once('\t')
             .ok_or_else(|| FilesError::new(FilesErrorKind::CorruptMetadata))?;
