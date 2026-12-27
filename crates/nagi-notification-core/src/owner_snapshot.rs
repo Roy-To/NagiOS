@@ -12,33 +12,45 @@ use crate::{
 /// an authorized storage handle, including the Profile owner's borrowed
 /// `dyn SnapshotStorage` view, and the approved payload codec. The service
 /// retains responsibility for profile quotas and notification record validation.
-pub struct OwnerNotificationSnapshot<'a, T: ?Sized> {
+pub struct OwnerNotificationSnapshot<'a, T: SnapshotStorage + ?Sized> {
     storage: &'a mut T,
     object: ObjectId,
+    classify_corrupt_read: fn(T::Error) -> Option<CorruptionCode>,
 }
 
 impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
     pub fn new(storage: &'a mut T, object: ObjectId) -> Self {
-        Self { storage, object }
+        Self {
+            storage,
+            object,
+            classify_corrupt_read: |_| None,
+        }
+    }
+
+    /// Let the owner classify invalid stored envelopes separately from
+    /// unavailable storage. The classifier applies only to reads.
+    pub fn with_corrupt_read_classifier(
+        mut self,
+        classify: fn(T::Error) -> Option<CorruptionCode>,
+    ) -> Self {
+        self.classify_corrupt_read = classify;
+        self
     }
 
     pub fn load<S>(
         &self,
         decode: impl FnOnce(&[u8]) -> Result<NotificationSnapshot<S>, CorruptionCode>,
     ) -> Result<StoreLoad<S>, PersistenceError> {
-        Ok(
-            match self
-                .storage
-                .read(self.object)
-                .map_err(|_| PersistenceError::Unavailable)?
-            {
-                None => StoreLoad::Empty,
-                Some(snapshot) => match decode(&snapshot.bytes) {
-                    Ok(decoded) => StoreLoad::Snapshot(decoded),
-                    Err(code) => StoreLoad::Corrupt(code),
-                },
-            },
-        )
+        match self.storage.read(self.object) {
+            Ok(None) => Ok(StoreLoad::Empty),
+            Ok(Some(snapshot)) => Ok(match decode(&snapshot.bytes) {
+                Ok(decoded) => StoreLoad::Snapshot(decoded),
+                Err(code) => StoreLoad::Corrupt(code),
+            }),
+            Err(error) => (self.classify_corrupt_read)(error)
+                .map(StoreLoad::Corrupt)
+                .ok_or(PersistenceError::Unavailable),
+        }
     }
 
     /// Commit an ordinary update to the current schema. An explicit migration
@@ -67,10 +79,12 @@ impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
         if next.schema_version() != NOTIFICATION_STORE_SCHEMA_VERSION {
             return Err(PersistenceError::Corrupt);
         }
-        let current = self
-            .storage
-            .read(self.object)
-            .map_err(|_| PersistenceError::Unavailable)?;
+        let current = self.storage.read(self.object).map_err(|error| {
+            match (self.classify_corrupt_read)(error) {
+                Some(_) => PersistenceError::Corrupt,
+                None => PersistenceError::Unavailable,
+            }
+        })?;
         let (generation, revision) = match current {
             None => (0, None),
             Some(snapshot) => {
@@ -121,7 +135,7 @@ pub struct NotificationSnapshotCodec<S> {
 /// the same serialization scope as the read or write. Constructing the
 /// adapter does not touch storage, so the service can authorize the request
 /// before loading any data.
-pub struct OwnerProfileNotificationStore<'a, T: ?Sized, P, S> {
+pub struct OwnerProfileNotificationStore<'a, T: SnapshotStorage + ?Sized, P, S> {
     snapshot: OwnerNotificationSnapshot<'a, T>,
     profile: &'a P,
     quota: StoreQuota,
@@ -391,6 +405,53 @@ mod tests {
         assert_eq!(store.load(&1), Ok(StoreLoad::Empty));
         assert_eq!(store.usage(), other_usage);
         assert_eq!(owner.writes, 0);
+    }
+
+    #[test]
+    fn invalid_owner_envelopes_never_enter_the_payload_codec_or_get_replaced() {
+        struct UnreadableOwner {
+            invalid_envelope: bool,
+        }
+
+        impl SnapshotStorage for UnreadableOwner {
+            type Error = bool;
+
+            fn read(&self, _: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+                Err(self.invalid_envelope)
+            }
+
+            fn compare_and_replace(
+                &mut self,
+                _: ObjectId,
+                _: Option<Revision>,
+                _: &[u8],
+            ) -> ConditionalWriteOutcome<Self::Error> {
+                panic!("an unreadable owner snapshot must not be overwritten")
+            }
+        }
+
+        for invalid_envelope in [false, true] {
+            let mut owner = UnreadableOwner { invalid_envelope };
+            let mut snapshot = OwnerNotificationSnapshot::new(&mut owner, OBJECT)
+                .with_corrupt_read_classifier(|invalid| {
+                    invalid.then_some(CorruptionCode::MalformedSnapshot)
+                });
+            let decode = |_: &[u8]| panic!("the envelope did not supply a payload");
+            let load = snapshot.load::<()>(decode);
+            let write = snapshot.commit(0, &state(1), decode, |_| {
+                panic!("an unreadable snapshot cannot be replaced")
+            });
+            if invalid_envelope {
+                assert_eq!(
+                    load,
+                    Ok(StoreLoad::Corrupt(CorruptionCode::MalformedSnapshot))
+                );
+                assert_eq!(write, Err(PersistenceError::Corrupt));
+            } else {
+                assert_eq!(load, Err(PersistenceError::Unavailable));
+                assert_eq!(write, Err(PersistenceError::Unavailable));
+            }
+        }
     }
 
     #[test]
