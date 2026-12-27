@@ -223,10 +223,14 @@ impl FilesApp {
 pub fn render_three_pane(layout: &FilesLayout, empty_message: &str, locale: Locale) -> String {
     let sidebar_width = 18;
     let resource_width = 34;
+    let locations_label = localization::text(locale, "files.pane.locations").unwrap_or("Locations");
+    let resources_label = localization::text(locale, "files.pane.resources").unwrap_or("Resources");
+    let inspector_label = localization::text(locale, "files.pane.inspector").unwrap_or("Inspector");
+    let inspector_tab_label = localization::inspector_tab_text(locale, layout.inspector_tab);
     let mut output = String::new();
     output.push_str(&format!(
-        "{:<sidebar_width$} | {:<resource_width$} | {} ({:?})\n",
-        "Locations", "Resources", "Inspector", layout.inspector_tab
+        "{:<sidebar_width$} | {:<resource_width$} | {} ({})\n",
+        locations_label, resources_label, inspector_label, inspector_tab_label
     ));
     output.push_str(&format!(
         "{:-<sidebar_width$}-+-{:-<resource_width$}-+-{:-<24}\n",
@@ -266,18 +270,27 @@ pub fn render_three_pane(layout: &FilesLayout, empty_message: &str, locale: Loca
             .collect()
     };
     let inspector = layout.inspector.as_ref().map_or_else(
-        || vec!["No selection".to_owned()],
+        || {
+            vec![localization::text(locale, "files.inspector.no_selection")
+                .unwrap_or("No selection")
+                .to_owned()]
+        },
         |entry| {
+            let kind = localization::entry_kind_text(locale, entry.kind);
+            let kind_label = localization::text(locale, "files.inspector.kind").unwrap_or("Kind");
+            let size_label = localization::text(locale, "files.inspector.size").unwrap_or("Size");
+            let location_label =
+                localization::text(locale, "files.inspector.location").unwrap_or("Location");
             vec![
                 entry.name.to_string(),
-                format!("Kind: {:?}", entry.kind),
+                format!("{kind_label}: {kind}"),
                 format!(
-                    "Size: {}",
+                    "{size_label}: {}",
                     entry
                         .size_bytes
-                        .map_or("—".to_owned(), |n| format!("{n} B"))
+                        .map_or("-".to_owned(), |n| format!("{n} B"))
                 ),
-                format!("Location: {}", entry.location),
+                format!("{location_label}: {}", entry.location),
             ]
         },
     );
@@ -308,6 +321,81 @@ fn breadcrumbs(location: &Location) -> Vec<LocationItem> {
         });
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EntryAvailability, FileName};
+
+    fn selected_layout() -> FilesLayout {
+        let entry = FileEntry {
+            id: ResourceId(1),
+            name: FileName::parse("report.txt").unwrap(),
+            location: Location::root(),
+            kind: EntryKind::File,
+            size_bytes: Some(12),
+            created_at: None,
+            modified_at: None,
+            tags: Vec::new(),
+            availability: EntryAvailability::Available,
+        };
+        FilesLayout {
+            sidebar: default_sidebar(),
+            breadcrumbs: Vec::new(),
+            resources: vec![entry.clone()],
+            selected: BTreeSet::from([entry.id]),
+            focused: Some(entry.id),
+            inspector: Some(entry),
+            inspector_tab: InspectorTab::Metadata,
+        }
+    }
+
+    #[test]
+    fn render_three_pane_localizes_japanese_headers_and_inspector() {
+        let rendered = render_three_pane(&selected_layout(), "空です", Locale::JaJp);
+
+        assert!(
+            rendered.contains("インスペクター (メタデータ)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Locations"), "{rendered}");
+        assert!(!rendered.contains("Resources"), "{rendered}");
+        assert!(!rendered.contains("Inspector"), "{rendered}");
+        assert!(!rendered.contains("Kind:"), "{rendered}");
+        assert!(!rendered.contains("Size:"), "{rendered}");
+        assert!(!rendered.contains("Location:"), "{rendered}");
+        assert!(rendered.contains("種類: ファイル"), "{rendered}");
+        assert!(rendered.contains("サイズ: 12 B"), "{rendered}");
+        assert!(rendered.contains("場所: /"), "{rendered}");
+    }
+
+    #[test]
+    fn render_three_pane_uses_a_supported_placeholder_for_unknown_size() {
+        let mut layout = selected_layout();
+        layout.inspector.as_mut().unwrap().size_bytes = None;
+        for (locale, size_label) in [(Locale::EnUs, "Size"), (Locale::JaJp, "サイズ")] {
+            let rendered = render_three_pane(&layout, "", locale);
+            assert!(rendered.contains(&format!("{size_label}: -")), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn render_three_pane_localizes_japanese_no_selection() {
+        let layout = FilesLayout {
+            sidebar: default_sidebar(),
+            breadcrumbs: Vec::new(),
+            resources: Vec::new(),
+            selected: BTreeSet::new(),
+            focused: None,
+            inspector: None,
+            inspector_tab: InspectorTab::Metadata,
+        };
+        let rendered = render_three_pane(&layout, "空です", Locale::JaJp);
+
+        assert!(rendered.contains("選択されていません"), "{rendered}");
+        assert!(!rendered.contains("No selection"), "{rendered}");
+    }
 }
 
 fn default_sidebar() -> Vec<SidebarItem> {

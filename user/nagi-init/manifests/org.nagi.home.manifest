@@ -1,0 +1,7 @@
+id=org.nagi.home
+name=Home
+version=0.1.0
+entry=nagi-home-product
+surfaces=compact
+grant=apps.discover
+grant=apps.launch

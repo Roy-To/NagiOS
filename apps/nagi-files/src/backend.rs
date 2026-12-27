@@ -6,6 +6,16 @@ use crate::{
 
 pub const DIRECTORY_PAGE_SIZE: usize = 64;
 
+/// Complete listings keep the provider's order for equal folded names.
+pub(crate) fn sort_directory_entries(entries: &mut [FileEntry]) {
+    entries.sort_by_cached_key(|entry| {
+        (
+            entry.kind != EntryKind::Folder,
+            entry.name.as_str().to_lowercase(),
+        )
+    });
+}
+
 /// A handle-free position in the stable Files directory ordering.
 ///
 /// This value only selects where a listing continues; it grants no access.
@@ -70,6 +80,7 @@ pub(crate) struct ListingPageBuilder {
     direction: ListingDirection,
     limit: usize,
     entries: BTreeMap<ListingKey, FileEntry>,
+    has_opposite: bool,
 }
 
 impl ListingPageBuilder {
@@ -83,6 +94,7 @@ impl ListingPageBuilder {
             direction,
             limit: limit.clamp(1, DIRECTORY_PAGE_SIZE),
             entries: BTreeMap::new(),
+            has_opposite: false,
         }
     }
 
@@ -95,6 +107,7 @@ impl ListingPageBuilder {
             _ => false,
         };
         if !in_range {
+            self.has_opposite |= self.cursor.is_some();
             return;
         }
 
@@ -134,13 +147,13 @@ impl ListingPageBuilder {
             },
             ListingDirection::After => ListingPage {
                 entries,
-                has_previous: has_entries,
+                has_previous: has_entries && self.has_opposite,
                 has_next: has_sentinel,
             },
             ListingDirection::Before => ListingPage {
                 entries,
                 has_previous: has_sentinel,
-                has_next: has_entries,
+                has_next: has_entries && self.has_opposite,
             },
         }
     }
@@ -333,6 +346,35 @@ mod listing_page_tests {
             tags: Vec::new(),
             availability: EntryAvailability::Available,
         }
+    }
+
+    #[test]
+    fn nonempty_pages_report_only_existing_neighbors_when_the_cursor_is_stale() {
+        let entries = [
+            entry(1, "bravo", EntryKind::File),
+            entry(2, "delta", EntryKind::File),
+        ];
+        let before_first = ListingCursor::from_entry(&entry(9, "alpha", EntryKind::File));
+        let first = page_entries(
+            entries.clone(),
+            Some(&before_first),
+            ListingDirection::After,
+            1,
+        );
+        assert_eq!(first.entries, vec![entries[0].clone()]);
+        assert!(!first.has_previous);
+        assert!(first.has_next);
+
+        let after_last = ListingCursor::from_entry(&entry(10, "echo", EntryKind::File));
+        let last = page_entries(
+            entries.clone(),
+            Some(&after_last),
+            ListingDirection::Before,
+            1,
+        );
+        assert_eq!(last.entries, vec![entries[1].clone()]);
+        assert!(last.has_previous);
+        assert!(!last.has_next);
     }
 
     #[test]

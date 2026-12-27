@@ -401,3 +401,328 @@ fn escaped_nested_duplicate_json_key_fails_closed() {
     assert_eq!(code, 4, "{output}");
     assert!(output.contains("duplicate map key"), "{output}");
 }
+
+#[cfg(unix)]
+#[test]
+fn two_clean_checkouts_rebuild_the_same_host_artifact_and_fingerprint() {
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) {
+        let result = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    struct TempRoot(PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let parent = TempRoot(fixture());
+    let source = parent.0.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(source.join("third_party")).unwrap();
+    fs::write(
+        source.join("app.rs"),
+        r#"fn main() {
+    if cfg!(fixture_variant) {
+        println!("different build configuration");
+    } else {
+        println!("clean build fixture");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(source.join(".gitignore"), "/out/\n").unwrap();
+    fs::write(
+        source.join("third_party/sources.lock"),
+        "format_version = 1\n[sources]\n",
+    )
+    .unwrap();
+    git(&source, &["init", "--quiet"]);
+    git(&source, &["add", ".", "--"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=Contract Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "rebuild fixture",
+        ],
+    );
+
+    let target = "out/sample";
+    let record = |root: &Path, report: &Path, extra_args: &[&str]| {
+        let mut options = vec![
+            "--artifact".into(),
+            format!("sample={target}"),
+            "--input".into(),
+            "app.rs".into(),
+            "--output".into(),
+            report.to_str().unwrap().into(),
+        ];
+        options.extend(extra_args.iter().map(|argument| (*argument).to_owned()));
+        let result = execute_fingerprint_cli(&options, root);
+        assert_eq!(result.exit_code, 0, "{}", result.lines.join("\n"));
+        serde_json::from_slice::<Value>(&fs::read(report).unwrap()).unwrap()
+    };
+    let mut reports = Vec::new();
+    let mut artifact_digests = Vec::new();
+    let second_checkout = "second checkout";
+    for (name, extra_flags, expected_output) in [
+        ("first", &[][..], "clean build fixture\n"),
+        (second_checkout, &[][..], "clean build fixture\n"),
+        (
+            "variant",
+            &["--cfg", "fixture_variant"][..],
+            "different build configuration\n",
+        ),
+    ] {
+        git(
+            &parent.0,
+            &["clone", "--quiet", "--no-hardlinks", "source", name],
+        );
+        let root = parent.0.join(name);
+        git(
+            &root,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.invalid/nagi.git",
+            ],
+        );
+        fs::create_dir(root.join("out")).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut compiler = Command::new(rustc);
+        compiler
+            .current_dir(&root)
+            .args([
+                "--edition=2021",
+                "--crate-name",
+                "rebuild_sample",
+                "-C",
+                "debuginfo=0",
+            ])
+            .arg("--remap-path-prefix")
+            .arg(format!("{}=/source", root.display()))
+            .args(extra_flags)
+            .args(["app.rs", "-o", target]);
+        let mut build = || {
+            let result = compiler.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        build();
+        if name == "first" {
+            let original = fs::read(root.join(target)).unwrap();
+            build();
+            assert_eq!(fs::read(root.join(target)).unwrap(), original);
+        }
+        let execution = Command::new(root.join(target)).output().unwrap();
+        assert!(execution.status.success(), "run {name} artifact");
+        assert_eq!(execution.stdout, expected_output.as_bytes(), "{name}");
+        let report = parent.0.join(format!("{name}.json"));
+        let recorded = record(&root, &report, &[]);
+        assert_eq!(
+            recorded["compatibility"]["inputs"]["source"]["dirty"],
+            false
+        );
+        let artifact = fs::read(root.join(target)).unwrap();
+        let digest = Sha256::digest(&artifact);
+        assert_eq!(recorded["artifacts"][0]["sha256"], format!("{digest:x}"));
+        assert_eq!(recorded["artifacts"][0]["byte_length"], artifact.len());
+        assert_eq!(recorded["artifacts"][0]["path"], target);
+        reports.push(report);
+        artifact_digests.push(digest);
+    }
+
+    let compare_reports = |left: &Path, right: &Path| {
+        let result = execute_fingerprint_cli(
+            &[
+                "compare".into(),
+                left.to_str().unwrap().into(),
+                right.to_str().unwrap().into(),
+                "--json".into(),
+            ],
+            &source,
+        );
+        let report: Value = serde_json::from_str(&result.lines.join("\n")).unwrap();
+        (result.exit_code, report)
+    };
+
+    assert_eq!(
+        artifact_digests[0], artifact_digests[1],
+        "clean builds differ"
+    );
+    let (exit, report) = compare_reports(&reports[0], &reports[1]);
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["match"], true);
+
+    assert_ne!(artifact_digests[0], artifact_digests[2]);
+    let (exit, report) = compare_reports(&reports[0], &reports[2]);
+    assert_eq!(exit, 4, "{report}");
+    // Deliberately omit the variant flag from the recorded inputs: the
+    // artifact comparison must still distinguish the two actual binaries.
+    assert_eq!(report["inputs_compatible"], true);
+    assert_eq!(report["artifact_inventories_match"], false);
+    assert_eq!(report["match"], false);
+
+    let variant = parent.0.join("variant");
+    let with_flags = parent.0.join("variant-with-flags.json");
+    let recorded = record(&variant, &with_flags, &["--flag", "--cfg fixture_variant"]);
+    assert_eq!(
+        recorded["artifacts"][0]["sha256"],
+        format!("{:x}", artifact_digests[2])
+    );
+    let (exit, comparison) = compare_reports(&reports[2], &with_flags);
+    assert_eq!(exit, 4, "{comparison}");
+    assert_eq!(comparison["inputs_compatible"], false);
+    assert_eq!(comparison["artifact_inventories_match"], true);
+    assert_eq!(comparison["mismatches"].as_array().unwrap().len(), 1);
+    assert_eq!(comparison["mismatches"][0]["class"], "build_flags");
+
+    let second = parent.0.join(second_checkout);
+    let second_artifact = second.join(target);
+    let clean_artifact = fs::read(&second_artifact).unwrap();
+    assert_eq!(
+        fs::read(parent.0.join("first").join(target)).unwrap(),
+        clean_artifact,
+        "clean artifacts differ between checkout paths",
+    );
+
+    let mut altered_artifact = clean_artifact.clone();
+    altered_artifact.push(0);
+    fs::write(&second_artifact, &altered_artifact).unwrap();
+    let altered_report = parent.0.join("second-altered-artifact.json");
+    let recorded = record(&second, &altered_report, &[]);
+    assert_eq!(
+        recorded["artifacts"][0]["byte_length"],
+        altered_artifact.len()
+    );
+    let (exit, comparison) = compare_reports(&reports[1], &altered_report);
+    assert_eq!(exit, 4, "{comparison}");
+    assert_eq!(comparison["inputs_compatible"], true);
+    assert_eq!(comparison["artifact_inventories_match"], false);
+
+    let mut same_length_change = clean_artifact.clone();
+    let last_byte = same_length_change.last_mut().unwrap();
+    *last_byte ^= 1;
+    fs::write(&second_artifact, &same_length_change).unwrap();
+    let (exit, comparison) = compare_reports(&reports[0], &reports[1]);
+    assert_eq!(exit, 0, "{comparison}");
+    assert_eq!(comparison["match"], true);
+
+    let same_length_report = parent.0.join("second-same-length-artifact.json");
+    let recorded = record(&second, &same_length_report, &[]);
+    assert_eq!(
+        recorded["artifacts"][0]["byte_length"],
+        clean_artifact.len()
+    );
+    assert_ne!(
+        recorded["artifacts"][0]["sha256"],
+        format!("{:x}", artifact_digests[1])
+    );
+    let (exit, comparison) = compare_reports(&reports[1], &same_length_report);
+    assert_eq!(exit, 4, "{comparison}");
+    assert_eq!(comparison["inputs_compatible"], true);
+    assert_eq!(comparison["artifact_inventories_match"], false);
+    fs::write(&second_artifact, &clean_artifact).unwrap();
+    git(
+        &second,
+        &[
+            "-c",
+            "user.name=Contract Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "new revision with the same source tree",
+        ],
+    );
+    let new_revision = parent.0.join("second-new-revision.json");
+    let recorded = record(&second, &new_revision, &[]);
+    assert_eq!(
+        recorded["compatibility"]["inputs"]["source"]["dirty"],
+        false
+    );
+    let (exit, comparison) = compare_reports(&reports[1], &new_revision);
+    assert_eq!(exit, 4, "{comparison}");
+    assert_eq!(comparison["inputs_compatible"], false);
+    assert_eq!(comparison["artifact_inventories_match"], true);
+    assert_eq!(comparison["mismatches"].as_array().unwrap().len(), 1);
+    assert_eq!(comparison["mismatches"][0]["class"], "source_revision");
+
+    // The untracked file is not an explicit input and the executable is unchanged.
+    // Its contents must still affect the checkout identity.
+    let untracked = second.join("local-input.txt");
+    let first_untracked_report = parent.0.join("first-untracked.json");
+    fs::write(&untracked, b"first local input").unwrap();
+    let first_untracked = record(&second, &first_untracked_report, &[]);
+    let second_untracked_report = parent.0.join("second-untracked.json");
+    fs::write(&untracked, b"second local input").unwrap();
+    let second_untracked = record(&second, &second_untracked_report, &[]);
+    for report in [&first_untracked, &second_untracked] {
+        assert_eq!(report["compatibility"]["inputs"]["source"]["dirty"], true);
+    }
+    let (exit, comparison) = compare_reports(&first_untracked_report, &second_untracked_report);
+    assert_eq!(exit, 4, "{comparison}");
+    assert_eq!(comparison["inputs_compatible"], false);
+    assert_eq!(comparison["artifact_inventories_match"], true);
+    let mismatches = comparison["mismatches"].as_array().unwrap();
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0]["class"], "dirty_source_state");
+    assert_eq!(mismatches[0]["field"], "source.dirty_tree_digest");
+    fs::remove_file(untracked).unwrap();
+
+    let source_file = second.join("app.rs");
+    let source_text = fs::read_to_string(&source_file).unwrap();
+    fs::write(
+        &source_file,
+        format!("{source_text}// This checkout changed after the build.\n"),
+    )
+    .unwrap();
+    let dirty_report = parent.0.join("second-dirty.json");
+    let recorded = record(&second, &dirty_report, &[]);
+    assert_eq!(recorded["compatibility"]["inputs"]["source"]["dirty"], true);
+    let (exit, comparison) = compare_reports(&new_revision, &dirty_report);
+    assert_eq!(exit, 4, "{comparison}");
+    assert_eq!(comparison["inputs_compatible"], false);
+    assert_eq!(comparison["artifact_inventories_match"], true);
+    assert_eq!(comparison["match"], false);
+
+    fs::write(source_file, source_text).unwrap();
+    let restored_report = parent.0.join("second-restored.json");
+    let restored = record(&second, &restored_report, &[]);
+    assert_eq!(
+        restored["compatibility"]["inputs"]["source"]["dirty"],
+        false
+    );
+    let (exit, comparison) = compare_reports(&new_revision, &restored_report);
+    assert_eq!(exit, 0, "{comparison}");
+    assert_eq!(comparison["match"], true);
+}

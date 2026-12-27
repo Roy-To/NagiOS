@@ -25,14 +25,32 @@ import subprocess
 import time
 from pathlib import Path
 
-from main_image_evidence import evidence, require_guest_check
+from main_image_evidence import (
+    INPUT_ACCEPTANCE_APPS, evidence, input_acceptance_preflight, require_app_input_steps,
+    require_guest_check,
+)
 from main_image_data import DataError, read_data
 from run_qemu_child import qmp_command
+from task24_rfb_automatic import l9_surface_pixels
 
 REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
 DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
 DISPLAY_READY = "NAGI_LINUX_DISPLAY_VT_MODE phase=acquire"
 FAILURE_MARKERS = ("Kernel panic - not syncing:", "nagi-init: startup failed")
+# Release Desktop tile centers, in the guest's 320 × 200 logical surface.
+DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
+                 "settings": (264, 59), "home": (56, 139)}
+# Close controls in the Calendar and Files bottom rows at 320 × 200.
+POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
+NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
+HOME_FOOTER_BORDER = bytes((207, 219, 220))  # Home uses the light UI palette.
+APP_INPUT_CAPTURES = {
+    "calendar": ("calendar-empty", "calendar-saved", "calendar-closed"),
+    "files": ("files", "files-created", "files-closed"),
+    "home": ("home", "home-search", "home-closed"),
+    "notes": ("notes-empty", "notes-saved", "notes-closed"),
+    "settings": ("settings", "settings-dark", "settings-closed"),
+}
 
 
 class FlowError(RuntimeError):
@@ -78,7 +96,7 @@ def qemu_argv(bundle: Path) -> list[str]:
 
 
 class Guest:
-    """One QEMU boot. Input is sent as key presses on the PS/2 keyboard."""
+    """One QEMU boot with keyboard and relative pointer input."""
 
     def __init__(self, bundle: Path, run: Path, boot: int) -> None:
         self.run, self.boot = run, boot
@@ -123,12 +141,58 @@ class Guest:
     def type(self, text: str) -> None:
         self.keys(*(qcode(char) for char in text))
 
+    def move_pointer(self, x: int, y: int) -> None:
+        """Move to logical guest coordinates using relative device reports."""
+        if not 0 <= x < 320 or not 0 <= y < 200:
+            raise FlowError("pointer target is outside the Desktop surface")
+        # The guest clamps at the top and left edges. Re-anchor there so an
+        # app returning with a different cursor position cannot offset a click.
+        for dx, dy in ((-320, -200), (x, y)):
+            while dx or dy:
+                step_x = max(-100, min(100, dx))
+                step_y = max(-100, min(100, dy))
+                events = [
+                    {"type": "rel", "data": {"axis": axis, "value": value}}
+                    for axis, value in (("x", step_x), ("y", step_y)) if value
+                ]
+                qmp_command(self.socket, "input-send-event", 5, arguments={"events": events})
+                time.sleep(0.15)
+                dx -= step_x
+                dy -= step_y
+
+    def click_pointer(self) -> None:
+        for down in (True, False):
+            event = {"type": "btn", "data": {"button": "left", "down": down}}
+            qmp_command(self.socket, "input-send-event", 5, arguments={"events": [event]})
+            time.sleep(0.15)
+
     def screen(self, path: Path) -> bytes:
         qmp_command(self.socket, "screendump", 10,
                     arguments={"filename": str(path), "format": "png"})
         return path.read_bytes()
 
-    def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False) -> bytes:
+    def home_footer(self) -> tuple[int, int]:
+        return home_footer_point(self.ppm_frame())
+
+    def ppm_frame(self) -> bytes:
+        path = self.run / "input-frame.ppm"
+        try:
+            qmp_command(self.socket, "screendump", 10,
+                        arguments={"filename": str(path), "format": "ppm"})
+            return path.read_bytes()
+        finally:
+            path.unlink(missing_ok=True)
+
+    def wait_for_dark_settings(self, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if is_dark_settings_frame(self.ppm_frame()):
+                return
+            time.sleep(0.25)
+        raise FlowError("Settings did not display the selected Dark appearance")
+
+    def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False,
+               accept_unchanged: bool = False) -> bytes:
         """Save the screen once it has changed from the last one and holds still.
 
         Three dumps half a second apart must match. A screen that never changes
@@ -143,7 +207,7 @@ class Guest:
             if require_stable and time.monotonic() >= deadline:
                 break
             same = same + 1 if current == previous else 0
-            if same >= 2 and current != self.last:
+            if same >= 2 and (accept_unchanged or current != self.last):
                 self.last = current
                 return current
             previous = current
@@ -167,6 +231,38 @@ class Guest:
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
 
 
+def home_footer_point(frame: bytes) -> tuple[int, int]:
+    """Locate the complete Home or Search footer button on the guest surface."""
+    pixel = l9_surface_pixels(frame)
+    targets = []
+    if pixel is not None:
+        first = None
+        # The final footer button starts 16px from the bottom. Check both
+        # horizontal borders so a single stray border row cannot be clicked.
+        for x in range(320):
+            border = pixel(x, 184) == pixel(x, 196) == HOME_FOOTER_BORDER
+            if border and first is None:
+                first = x
+            elif not border and first is not None:
+                if x - first >= 12:
+                    targets.append(((first + x) // 2, 190))
+                first = None
+    if len(targets) != 1:
+        raise FlowError("expected exactly one complete Home or Search footer button")
+    return targets[0]
+
+
+def is_dark_settings_frame(frame: bytes) -> bool:
+    pixel = l9_surface_pixels(frame)
+    # The Settings renderer uses the dark canvas, sunken header, and selection
+    # fill on the Dark row. Moving focus changes only the row outline.
+    return pixel is not None and (
+        pixel(4, 100) == bytes((17, 25, 36))
+        and pixel(315, 4) == bytes((11, 17, 26))
+        and pixel(10, 88) == bytes((37, 83, 76))
+    )
+
+
 def saved_text(data: Path) -> dict[str, bool]:
     """Check the Data image itself for the text typed during the run."""
     view = read_data(data)
@@ -185,6 +281,22 @@ def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) 
     identical empty screens and still pass.
     """
     return after_reboot == before_sign_out and before_sign_out != before_input
+
+
+def app_input_observations(steps: list[dict]) -> dict:
+    frames = {step["screen"].split("-", 1)[1].removesuffix(".png"): (index, step["sha256"])
+              for index, step in enumerate(steps)}
+    observations = {}
+    for app, (opening, action, closing) in APP_INPUT_CAPTURES.items():
+        opened = frames.get(opening)
+        acted = frames.get(action)
+        returned = frames.get(closing)
+        action_seen = bool(opened and acted and opened[0] < acted[0] and opened[1] != acted[1])
+        return_seen = bool(action_seen and returned and acted[0] < returned[0]
+                           and returned[1] not in (opened[1], acted[1]))
+        observations[app] = {"opened": opened is not None, "acted": action_seen,
+                             "returned": return_seen}
+    return observations
 
 
 def next_app(guest: Guest) -> None:
@@ -208,8 +320,13 @@ def scrub_secret(directory: Path, secret: str) -> list[str]:
 
 
 class Flow:
-    def __init__(self, bundle: Path, output: Path, locale: str) -> None:
+    def __init__(self, bundle: Path, output: Path, locale: str, *,
+                 pointer_launch: bool = False, include_home: bool = False) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
+        self.pointer_launch = pointer_launch
+        self.include_home = include_home
+        self.home_search_observed = False
+        self.home_close_input = None
         self.password = "".join(secrets.choice(string.ascii_lowercase + string.digits)
                                 for _ in range(20))
         self.steps: list[dict] = []
@@ -222,6 +339,32 @@ class Flow:
         self.steps.append({"step": step, "screen": filename,
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
+
+    def click_after_stable_frame(self, guest: Guest, point: tuple[int, int]) -> None:
+        guest.move_pointer(*point)
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+
+    def open_app(self, guest: Guest, app: str, *, advance: bool = False) -> None:
+        if not self.pointer_launch:
+            if advance:
+                next_app(guest)
+            else:
+                guest.keys("ret")
+            return
+
+        # Focus the tile before recording the Desktop baseline. Then a focus
+        # redraw alone cannot count as an application frame after the click.
+        if advance:
+            guest.keys("tab")
+            guest.pause()
+        self.click_after_stable_frame(guest, DESKTOP_TILES[app])
+
+    def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
+                   advance: bool = False, require_stable: bool = False) -> bytes:
+        self.open_app(guest, app, advance=advance)
+        stable = require_stable or self.pointer_launch or self.include_home
+        return self.shot(guest, name, step, require_stable=stable)
 
     def first_boot(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
@@ -241,8 +384,70 @@ class Flow:
         self.unlock(guest, "after registration")
         self.shot(guest, "desktop", "desktop after first sign-in")
 
-        guest.keys("ret")  # Notes has the initial focus.
-        self.opened["notes"] = self.shot(guest, "notes-empty", "Notes opened")
+        self.opened["notes"] = self.opened_app(guest, "notes", "notes-empty", "Notes opened")
+        self.exercise_notes(guest)
+        self.reopen(guest, "notes")
+
+        self.opened["calendar"] = self.opened_app(
+            guest, "calendar", "calendar-empty", "Calendar opened", advance=True,
+        )
+        self.exercise_calendar(guest)
+        self.reopen(guest, "calendar")
+
+        self.opened["files"] = self.opened_app(guest, "files", "files", "Files opened", advance=True)
+        self.exercise_files(guest)
+        self.reopen(guest, "files")
+
+        self.opened_app(guest, "settings", "settings", "Settings opened", advance=True)
+        self.exercise_settings(guest)
+        if self.include_home:
+            self.exercise_home(guest)
+        guest.keys("tab")
+        self.shot(guest, "sign-out-focused", "Sign out focused")
+        guest.keys("ret")
+        self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
+
+    def exercise_home(self, guest: Guest) -> None:
+        before = self.opened_app(guest, "home", "home", "Home opened", advance=True,
+                                 require_stable=True)
+        search_button = guest.home_footer()
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, search_button)
+        else:
+            guest.keys("tab")
+        self.shot(guest, "home-search", "Search opened from Home", require_stable=True)
+        close_button = guest.home_footer()
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, close_button)
+        else:
+            guest.keys("esc")
+        returned = self.shot(guest, "home-from-search", "Returned to Home", require_stable=True)
+        if returned != before:
+            raise FlowError("return from Search did not restore the opening Home frame")
+        # Home currently closes with Escape even when Search was used by pointer.
+        guest.keys("esc")
+        self.shot(guest, "home-closed", "Home closed with Escape", require_stable=True)
+        self.home_close_input = "escape"
+        self.home_search_observed = True
+
+    def exercise_notes(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # New and both Save buttons occupy the first slot. The compact
+            # body editor draws its controls at the top of the surface.
+            self.click_after_stable_frame(guest, (40, 55))
+            self.shot(guest, "notes-title-form", "Notes title form opened", require_stable=True)
+            guest.type(NOTE_TITLE)
+            self.shot(guest, "notes-title", "Notes title typed", require_stable=True)
+            self.click_after_stable_frame(guest, (40, 55))
+            self.shot(guest, "notes-title-saved", "Notes title saved", require_stable=True)
+            self.click_after_stable_frame(guest, (105, 55))
+            self.shot(guest, "notes-body-form", "Notes body form opened", require_stable=True)
+            guest.type(NOTE_BODY)
+            self.shot(guest, "notes-body", "Notes body typed", require_stable=True)
+            self.click_after_stable_frame(guest, (40, 6))
+            self.shot(guest, "notes-saved", "note saved", require_stable=True)
+            return
+
         guest.keys("ret")
         guest.type(NOTE_TITLE)
         self.shot(guest, "notes-title", "Notes title typed")
@@ -252,46 +457,89 @@ class Flow:
         guest.pause()
         guest.type(NOTE_BODY)
         guest.keys("ret")
-        self.shot(guest, "notes-saved", "note saved")
-        self.reopen(guest, "notes")
+        self.shot(guest, "notes-saved", "note saved", require_stable=self.include_home)
 
-        next_app(guest)
-        self.opened["calendar"] = self.shot(guest, "calendar-empty", "Calendar opened")
-        guest.keys("n")
-        guest.pause()
+    def exercise_calendar(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # Calendar reserves the bottom 20 pixels of its 320 × 200 frame
+            # for four slots. New is the third; Save and Close use the fourth.
+            self.click_after_stable_frame(guest, (198, 190))
+            self.shot(guest, "calendar-editor", "Calendar editor opened by pointer", require_stable=True)
+        else:
+            guest.keys("n")
+            guest.pause()
         guest.type(EVENT_TITLE)
-        self.shot(guest, "calendar-new", "Calendar event typed")
-        guest.keys("ret")
-        self.shot(guest, "calendar-saved", "event saved")
-        guest.keys("esc")
-        guest.pause()
-        self.reopen(guest, "calendar")
+        self.shot(guest, "calendar-new", "Calendar event typed", require_stable=self.pointer_launch)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (274, 190))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "calendar-saved", "event saved",
+                  require_stable=self.pointer_launch or self.include_home)
+        if self.pointer_launch:
+            # Save shows the event detail. Back (first slot) returns to Agenda.
+            self.click_after_stable_frame(guest, (46, 190))
+            self.shot(guest, "calendar-agenda", "Calendar returned to Agenda", require_stable=True)
+        else:
+            guest.keys("esc")
+            guest.pause()
 
-        next_app(guest)
-        self.opened["files"] = self.shot(guest, "files", "Files opened")
-        guest.keys("n")
-        guest.pause()
+    def exercise_files(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # The normal bottom row has seven slots, with New in the fifth.
+            self.click_after_stable_frame(guest, (202, 190))
+            self.shot(guest, "files-folder-form", "Files new folder opened by pointer", require_stable=True)
+        else:
+            guest.keys("n")
+            guest.pause()
         guest.type(FOLDER)
-        guest.keys("ret")
-        self.shot(guest, "files-created", "Files item created")
-        self.reopen(guest, "files")
+        if self.pointer_launch:
+            self.shot(guest, "files-folder-name", "Files folder name typed", require_stable=True)
+            # The name form has two slots; Apply occupies the right slot.
+            self.click_after_stable_frame(guest, (235, 190))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "files-created", "Files item created",
+                  require_stable=self.pointer_launch or self.include_home)
 
-        next_app(guest)
-        self.shot(guest, "settings", "Settings opened")
+    def exercise_settings(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # Product Settings rows have a top of 24 and a 20-pixel pitch.
+            self.click_after_stable_frame(guest, (12, 86))  # Dark, row 3
+            if self.include_home:
+                guest.wait_for_dark_settings()
+            self.shot(guest, "settings-dark", "Settings after Dark pointer press", require_stable=True)
+            self.click_after_stable_frame(guest, (12, 146))  # Close, row 6
+            self.shot(guest, "settings-closed", "Settings closed by pointer", require_stable=True)
+            return
+
         guest.keys("down", "down", "down", "ret")
-        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)")
+        if self.include_home:
+            guest.wait_for_dark_settings()
+        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)",
+                  require_stable=self.include_home)
         guest.keys("esc")
-        guest.pause()
-        guest.keys("tab")
-        self.shot(guest, "sign-out-focused", "Sign out focused")
-        guest.keys("ret")
-        self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
+        if self.include_home:
+            self.shot(guest, "settings-closed", "Settings closed by keyboard", require_stable=True)
+        else:
+            guest.pause()
+
+    def close_to_desktop(self, guest: Guest, app: str) -> None:
+        close_point = None
+        if self.pointer_launch:
+            close_point = NOTES_POINTER_CLOSE[self.locale] if app == "notes" else POINTER_CLOSE.get(app)
+        if close_point is None:
+            guest.keys("esc")
+        else:
+            self.click_after_stable_frame(guest, close_point)
+        self.shot(guest, f"{app}-closed", f"{app} closed",
+                  require_stable=close_point is not None or self.include_home)
 
     def reopen(self, guest: Guest, app: str) -> None:
-        guest.keys("esc")
-        self.shot(guest, f"{app}-closed", f"{app} closed")
-        guest.keys("ret")
-        self.reopened[app] = self.shot(guest, f"{app}-reopened", f"{app} reopened before sign-out")
+        self.close_to_desktop(guest, app)
+        self.reopened[app] = self.opened_app(
+            guest, app, f"{app}-reopened", f"{app} reopened before sign-out",
+        )
         guest.keys("esc")
         guest.pause()
 
@@ -307,17 +555,16 @@ class Flow:
         self.shot(guest, "desktop-after-reboot", "desktop after reboot")
         persisted = {}
         for index, app in enumerate(("notes", "calendar", "files")):
-            if index:
-                next_app(guest)
-            else:
-                guest.keys("ret")
-            image = self.shot(guest, f"{app}-after-reboot", f"{app} reopened after reboot")
+            image = self.opened_app(
+                guest, app, f"{app}-after-reboot", f"{app} reopened after reboot",
+                advance=bool(index),
+            )
             persisted[app] = item_kept(image, self.reopened[app], self.opened[app])
             guest.keys("esc")
             guest.pause()
         # Settings cannot save in this version (known limitation); record only.
-        next_app(guest)
-        self.shot(guest, "settings-after-reboot", "Settings after reboot (informational)")
+        self.opened_app(guest, "settings", "settings-after-reboot",
+                        "Settings after reboot (informational)", advance=True)
         guest.keys("esc")
         return persisted
 
@@ -325,20 +572,45 @@ class Flow:
         expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
             text=True).strip()
-        identity = evidence(self.bundle, expected_source)
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
-        shutil.copyfile(self.bundle / "data-template.raw", run / "data.raw")
-        result = {**identity, "scope": "development_guest", "passed": False,
+        result = {"scope": "development_guest", "passed": False,
+                  "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
+            if self.include_home:
+                preflight = input_acceptance_preflight(self.bundle, expected_source)
+                identity = {key: preflight[key] for key in ("source", "artifacts")}
+            else:
+                identity = evidence(self.bundle, expected_source)
+            result.update(identity)
+            data = run / "data.raw"
+            shutil.copyfile(self.bundle / "data-template.raw", data)
+            with data.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != identity["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
             for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
                 guest = Guest(self.bundle, run, boot)
                 try:
                     outcome = phase(guest)
-                finally:
+                except BaseException:
+                    try:
+                        guest.stop()
+                    except (OSError, RuntimeError, TimeoutError) as cleanup_error:
+                        result["cleanup_error"] = str(cleanup_error)
+                    raise
+                else:
                     guest.stop()
+            if self.include_home:
+                result["home_search_observed"] = self.home_search_observed
+                result["home_close_input"] = self.home_close_input
+                if not self.home_search_observed:
+                    raise FlowError("Home and Search round trip was not observed")
+                result["app_inputs"] = app_input_observations(self.steps)
+                for app, steps in result["app_inputs"].items():
+                    require_app_input_steps(app, result["launch_input"], steps)
             result["persisted"] = outcome
             result["saved_text"] = saved_text(run / "data.raw")
             result["criteria"] = {
@@ -366,15 +638,78 @@ class Flow:
         return result
 
 
+def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bool = False) -> dict:
+    """Run each input route on a fresh copy of the same bundle's Data."""
+    routes = {}
+    identity = {}
+    criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
+    home_close_inputs = {}
+    for route in ("keyboard", "pointer"):
+        route_dir = output / route
+        route_dir.mkdir(mode=0o700)
+        observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
+                        include_home=include_home).run()
+        if route == "keyboard":
+            identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
+        report = {"receipt": f"{route}/result.json", "passed": False}
+        try:
+            if observed.get("launch_input") != route or observed.get("locale") != locale:
+                raise ValueError("guest input route or locale does not match")
+            require_guest_check(observed, identity)
+            if include_home:
+                if observed.get("home_search_observed") is not True:
+                    raise ValueError("missing Home and Search round trip")
+                if observed.get("home_close_input") != "escape":
+                    raise ValueError("missing Home close via Escape")
+                app_inputs = observed.get("app_inputs")
+                if not isinstance(app_inputs, dict) or set(app_inputs) != set(criteria):
+                    raise ValueError("expected input evidence for all five applications")
+                for app, steps in app_inputs.items():
+                    require_app_input_steps(app, route, steps)
+                    criteria[app][route] = steps
+                home_close_inputs[route] = observed["home_close_input"]
+            report["passed"] = True
+        except ValueError as error:
+            report["error"] = observed.get("error") or str(error)
+        routes[route] = report
+    paired = {
+        **identity,
+        "scope": "development_guest_input" if include_home else "development_guest_input_pair",
+        "locale": locale,
+        "passed": all(report["passed"] for report in routes.values()),
+        "routes": routes,
+        "home_included": include_home,
+        "note": "Development input check. Home exits with Escape in both routes when included.",
+    }
+    if include_home:
+        paired["criteria"] = criteria
+        paired["home_close_inputs"] = home_close_inputs
+    (output / "result.json").write_text(json.dumps(paired, indent=2) + "\n")
+    return paired
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument("--pointer-launch", action="store_true",
+                            help="use the pointer for Desktop tiles and supported app controls")
+    input_mode.add_argument("--both-inputs", action="store_true",
+                            help="run keyboard and pointer flows on separate copies of Data")
+    parser.add_argument("--include-home", action="store_true",
+                        help="require the Home package and exercise Home and Search")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
-    result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale).run()
-    print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
+    bundle, output = args.bundle.resolve(), args.output.resolve()
+    if args.both_inputs:
+        result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home)
+        print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
+    else:
+        result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
+                      include_home=args.include_home).run()
+        print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
 

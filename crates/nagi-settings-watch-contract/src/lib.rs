@@ -118,6 +118,42 @@ impl SettingsWatch {
 
     /// Replay retained changes after the last applied cursor. A gap, future
     /// cursor, or different stream requires the subscriber to replace its view.
+    ///
+    /// Advance a local cursor only after applying the corresponding change.
+    /// On a resnapshot, replace both the values and cursor at the same time.
+    ///
+    /// ```
+    /// use nagi_settings_watch_contract::{
+    ///     Changes, Language, ModelPreference, Settings, SettingsWatch, Update,
+    /// };
+    /// use std::num::{NonZeroU64, NonZeroUsize};
+    ///
+    /// let initial = Settings {
+    ///     language: Language::EnUs,
+    ///     notifications: true,
+    ///     model: ModelPreference::Automatic,
+    /// };
+    /// let mut watch = SettingsWatch::new(NonZeroU64::MIN, NonZeroUsize::MIN, initial);
+    /// let mut subscriber = watch.snapshot();
+    /// watch.apply(Update::Notifications(false)).unwrap();
+    /// watch.apply(Update::Language(Language::JaJp)).unwrap();
+    ///
+    /// let Changes::Resnapshot(replacement) = watch.changes_since(subscriber.cursor) else {
+    ///     panic!("the first update fell out of retained history");
+    /// };
+    /// subscriber = replacement;
+    /// watch.apply(Update::Model(ModelPreference::Lite)).unwrap();
+    ///
+    /// let Changes::Events(events) = watch.changes_since(subscriber.cursor) else {
+    ///     panic!("the new model preference is still retained");
+    /// };
+    /// assert_eq!(events.len(), 1);
+    /// assert_eq!(events[0].update, Update::Model(ModelPreference::Lite));
+    /// // The subscriber applies the update before remembering its cursor.
+    /// subscriber.settings.model = ModelPreference::Lite;
+    /// subscriber.cursor = events[0].cursor;
+    /// assert_eq!(subscriber, watch.snapshot());
+    /// ```
     pub fn changes_since(&self, cursor: Cursor) -> Changes {
         let current = self.current.cursor;
         let oldest = self
@@ -129,12 +165,121 @@ impl SettingsWatch {
         {
             return Changes::Resnapshot(self.current);
         }
-        Changes::Events(
-            self.history
-                .iter()
-                .filter(|change| change.cursor.revision > cursor.revision)
-                .copied()
-                .collect(),
-        )
+        // Every effective revision has one event, so this offset is at most
+        // the length of the retained deque even when revision numbers are large.
+        let start = usize::try_from(cursor.revision - oldest)
+            .expect("replay offset fits within the retained history");
+        Changes::Events(self.history.range(start..).copied().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_ahead_of_the_current_revision_replaces_the_view() {
+        let mut watch = SettingsWatch::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::MIN,
+            Settings {
+                language: Language::EnUs,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            },
+        );
+        let initial = watch.snapshot();
+        let update = watch.apply(Update::Notifications(false)).unwrap().unwrap();
+        let current = watch.snapshot();
+        let ahead = Cursor {
+            revision: current.cursor.revision + 1,
+            ..current.cursor
+        };
+
+        assert_eq!(watch.changes_since(ahead), Changes::Resnapshot(current));
+        assert_eq!(
+            watch.changes_since(initial.cursor),
+            Changes::Events(vec![update])
+        );
+        assert_eq!(watch.snapshot(), current);
+    }
+
+    #[test]
+    fn replay_reconstructs_the_same_committed_snapshot_after_interleaved_updates() {
+        let mut watch = SettingsWatch::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::new(3).unwrap(),
+            Settings {
+                language: Language::EnUs,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            },
+        );
+        watch.apply(Update::Language(Language::JaJp)).unwrap();
+        let mut subscriber = watch.snapshot();
+        watch.apply(Update::Model(ModelPreference::Lite)).unwrap();
+        watch.apply(Update::Language(Language::EnUs)).unwrap();
+        assert_eq!(watch.apply(Update::Language(Language::EnUs)), Ok(None));
+        watch.apply(Update::Notifications(false)).unwrap();
+
+        let Changes::Events(changes) = watch.changes_since(subscriber.cursor) else {
+            panic!("all three committed updates are still retained");
+        };
+        assert_eq!(changes.len(), 3);
+        for change in changes {
+            assert_eq!(change.cursor.revision, subscriber.cursor.revision + 1);
+            change.update.apply(&mut subscriber.settings);
+            subscriber.cursor = change.cursor;
+        }
+        assert_eq!(subscriber, watch.snapshot());
+        assert_eq!(
+            watch.changes_since(subscriber.cursor),
+            Changes::Events(vec![])
+        );
+    }
+
+    #[test]
+    fn exhausted_revision_preserves_the_snapshot_and_wrapped_replay_suffix() {
+        let mut watch = SettingsWatch::new(
+            NonZeroU64::MIN,
+            NonZeroUsize::new(3).unwrap(),
+            Settings {
+                language: Language::EnUs,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            },
+        );
+        watch.current.cursor.revision = u64::MAX - 5;
+        let updates = [
+            Update::Notifications(false),
+            Update::Language(Language::JaJp),
+            Update::Model(ModelPreference::Standard),
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite),
+        ];
+        let events = updates.map(|update| watch.apply(update).unwrap().unwrap());
+        let final_snapshot = watch.snapshot();
+        assert_eq!(final_snapshot.cursor.revision, u64::MAX);
+        assert_eq!(final_snapshot.settings.model, ModelPreference::Lite);
+
+        assert_eq!(
+            watch.apply(Update::Notifications(false)),
+            Err(RevisionExhausted)
+        );
+        assert_eq!(watch.apply(updates[4]), Ok(None));
+        assert_eq!(watch.snapshot(), final_snapshot);
+        assert_eq!(
+            watch.changes_since(events[0].cursor),
+            Changes::Resnapshot(final_snapshot)
+        );
+        assert_eq!(
+            watch.changes_since(events[1].cursor),
+            Changes::Events(events[2..].to_vec())
+        );
+        assert_eq!(
+            watch.changes_since(events[3].cursor),
+            Changes::Events(vec![events[4]])
+        );
+        assert_eq!(watch.changes_since(events[4].cursor), Changes::Events(vec![]));
     }
 }

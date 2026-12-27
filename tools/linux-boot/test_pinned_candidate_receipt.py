@@ -3,11 +3,43 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from main_image_evidence import REQUIRED_CRITERIA
+from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
+        from copy import deepcopy
+        from main_image_evidence import BUNDLE_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, **pins}
+            begin(path, source, "2" * 40, 101, 1)
+            flows = {
+                locale: {"source": source, "artifacts": pins, "locale": locale,
+                         "scope": "development_guest_input", "passed": True,
+                         "home_close_inputs": {"keyboard": "escape", "pointer": "escape"},
+                         "criteria": {app: {
+                             route: {"opened": True, "acted": True, "returned": True}
+                             for route in ("keyboard", "pointer")} for app in INPUT_ACCEPTANCE_APPS}}
+                for locale in ("en", "ja")
+            }
+            for bad in ({**flows, "ja": dict(flows["ja"], scope="development_guest")}, deepcopy(flows)):
+                if bad["ja"]["scope"] == "development_guest_input":
+                    del bad["ja"]["criteria"]["home"]["pointer"]
+                with self.assertRaises(ValueError):
+                    complete(path, 101, 1, "success", build, bad, pins, include_home=True)
+            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            self.assertEqual(result["scope"], "development_guest_input")
+            self.assertEqual(result["guest_flows"], {"en": True, "ja": True})
+            self.assertEqual(result["input_observations"]["ja"]["home"], flows["ja"]["criteria"]["home"])
+            self.assertEqual(result["home_close_inputs"], {
+                locale: {"keyboard": "escape", "pointer": "escape"} for locale in ("en", "ja")
+            })
+            self.assertFalse(result["release_accepted"])
+
     def test_incomplete_or_other_attempt_does_not_finish(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
@@ -61,3 +93,56 @@ class PinnedReceiptTests(unittest.TestCase):
             result = complete(path, 102, 1, "failed", {}, {}, {})
             self.assertEqual(result["outcome"], "failed")
             self.assertFalse(result["release_accepted"])
+
+    def test_invalid_completion_outcome_cannot_create_a_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 103, 1)
+            with self.assertRaisesRegex(ValueError, "outcome"):
+                complete(path, 103, 1, "queued", {}, {}, {})
+            self.assertFalse((path / "completed.json").exists())
+
+    def test_completion_rejects_missing_or_invalid_start_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            start = begin(path, "1" * 40, "2" * 40, 104, 1)
+            for changed in ({"state": "completed"}, {"source": "wrong"},
+                            {"workflow_source": None}, {"run_attempt": True}):
+                with self.subTest(changed=changed):
+                    (path / "started.json").write_text(json.dumps({**start, **changed}))
+                    with self.assertRaisesRegex(ValueError, "start receipt"):
+                        complete(path, 104, 1, "failed", {}, {}, {})
+                    self.assertFalse((path / "completed.json").exists())
+
+    def test_failed_outer_run_does_not_credit_unverified_guest_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            begin(path, "1" * 40, "2" * 40, 105, 1)
+            result = complete(path, 105, 1, "failed", {}, {
+                "en": {"locale": "en", "scope": "host_fixture", "passed": True},
+                "ja": {"locale": "ja", "scope": "development_guest", "passed": True},
+            }, {})
+            self.assertEqual(result["guest_flows"], {"en": False, "ja": False})
+            self.assertEqual(result["scope"], "incomplete")
+
+    def test_unreadable_guest_result_still_allows_an_incomplete_receipt(self):
+        from unittest.mock import patch
+        from pinned_candidate_receipt import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            receipts = path / "receipts"
+            flows = path / "flows"
+            receipts.mkdir()
+            (flows / "ja").mkdir(parents=True)
+            (flows / "ja/result.json").write_text('{"passed":')
+            begin(receipts, "1" * 40, "2" * 40, 106, 1)
+            argv = ["receipt", "complete", str(receipts), "106", "1",
+                    "--outcome", "failed", "--bundle", str(path / "bundle"),
+                    "--flows", str(flows)]
+            with patch("sys.argv", argv):
+                main()
+            result = json.loads((receipts / "completed.json").read_text())
+            self.assertEqual(result["outcome"], "failed")
+            self.assertEqual(result["guest_flows"], {"ja": False})
+            self.assertEqual(result["scope"], "incomplete")
