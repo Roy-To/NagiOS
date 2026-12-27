@@ -5,6 +5,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
+nagi-model = { path = "../nagi-model" }
+nagi-persistence-contract = { path = "../nagi-persistence-contract" }
 nagi-localization = { package = "nagi-i18n", path = "../nagi-i18n" }
 
 [workspace]

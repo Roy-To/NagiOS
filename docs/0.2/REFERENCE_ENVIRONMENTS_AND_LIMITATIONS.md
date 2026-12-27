@@ -1,0 +1,49 @@
+# Minagi 0.2 reference environments and known limitations
+
+This document records the development evidence and the checks a release
+candidate still needs for M29.03 and M29.07. See the
+[0.2 acceptance audit](ACCEPTANCE_AUDIT_20261223.md)
+and the [contract version inventory](PACKAGE_SDK_CONTRACT_VERSIONS.md).
+
+## Reference environments
+
+| Environment | Configuration and evidence |
+| --- | --- |
+| 0.2 virtual reference target | [0.2 specification §5](../Nagi_OS_0.2_Codex_Implementation_Spec.md#5-official-02-execution-target) defines QEMU x86-64, q35, UEFI/OVMF, four virtual CPUs, 8 GB reference memory, and VirtIO devices with keyboard and pointer input. |
+| Development guest run | [Run 52124873114](https://github.com/Roy-To/NagiOS/actions/runs/52124873114), attempt 1, source `d219909f830bf3f0800a712d0411df219bc4b46a`, used the [pinned candidate workflow](../../.github/workflows/qemu-pinned-candidate.yml) and [development guest runner](../../tools/linux-boot/run_main_image_flow.py). Its direct kernel boot uses q35/TCG, four virtual CPUs, 8 GiB, separate VirtIO System and Data disks, VGA, and networking disabled. The run passed 60 checks for opening, operating, and leaving Home, Notes, Files, Calendar, and Settings with English and Japanese display and keyboard and pointer input. The receipt records `release_accepted=false`. |
+| First physical reference | [DEC-102](../product-decisions/DEC-102-hardware-support-staged-multidevice-linux-drivers.md) calls for one x86-64 UEFI mini-PC. The exact model, firmware, storage, GPU/display, Ethernet, USB/input, and audio configuration require selection and target evidence. |
+| Other devices | The hardware plan places generic ARM64 on QEMU `aarch64/virt` ahead of a board-specific port. Physical hardware support requires a recorded model, exact image and configuration, and results for the advertised capabilities. |
+
+The guest result covers the devices and operations the run exercised. UEFI
+installation, audio, networking, GPU acceleration, suspend, and physical device
+support each require their own evidence when claimed.
+
+## Known limits of the development evidence
+
+| Area | Remaining evidence |
+| --- | --- |
+| External SDK apps | The [Ubuntu SDK workflow](../../.github/workflows/m21-sdk-linux-host.yml) exercises validation, installation, native child launch, and the host grant contract. The guest still needs a receipt that ties one external app's signed installed generation to its actual child launch and effective permissions using the product path. |
+| Service lifecycle | The reference gate needs start, readiness, stop, and crash observations for an identified Linux service, plus proof that repeated crashes exhaust the configured restart budget. The [host lifecycle tests](../../tools/linux-boot/test_service_lifecycle_log.py) check the logging and budget contracts. |
+| Notifications and jobs | The Linux service still needs evidence of publish, query, mark read, dismiss, and a profile-scoped readback after restart. The background runtime still needs a managed app and a registered worker to run through the supervisor under the same live session. |
+| Updates and recovery | The package installer has host evidence for interrupted install, update, and inventory recovery. The target still needs the selected installed generation, unchanged Data across the authorized system A/B transition, and durable inventory readback. |
+| Built-in apps | The development guest run covers the listed applications and input paths. Cross-app object references, service restart and recovery, and restrictions inside individual apps are tracked separately in the acceptance audit. English and Japanese display are distinct from Japanese IME input. |
+| Release verification | The release gate requires a fixed candidate and artifact fingerprints, the [security disposition evidence](SECURITY_AUTHORITY_DISPOSITIONS.md), and the release acceptance run. |
+
+## Hardware boundary checks
+
+- Record the immutable source, image digests, firmware or boot mode, virtual
+  device set or physical model, and enabled drivers with every acceptance run.
+  Carry the guest results forward only when the fixed candidate and exercised
+  capability set justify doing so.
+- For comparable keyboard/pointer and storage operations, compare the same
+  typed application IDs, actions, session binding, and owner-scoped readback
+  across reference configurations. Device details belong in the platform
+  adapters and diagnostics; higher services consume the declared device or
+  surface capabilities described in the
+  [unified device model](../architecture/unified-device-application-model.md).
+- When a device or feature is unavailable, check that its operation returns a
+  defined unavailable result and that unrelated app, session, and data behavior
+  stays usable. Pair this with the
+  [public SDK boundary check](../../tests/test_public_contract.py).
+  A second configuration and the fixed release evidence are still required
+  for the cross-configuration result.

@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use nagi_sdk::app_contract::{
-    is_valid_app_identifier, is_valid_app_version, AppManifestContract, APP_MANIFEST_SCHEMA_VERSION,
+    is_valid_app_identifier, is_valid_app_version, AppManifestContract, ManifestDiagnostic,
+    APP_MANIFEST_SCHEMA_VERSION,
 };
 
 use crate::{InstallerError, PackageRelativePath};
@@ -89,15 +90,9 @@ impl PackageMetadata {
         }
         if !is_valid_app_version(&self.version) {
             return Err(InstallerError::InvalidMetadata(
-                "version is not a valid SDK semantic version".into(),
+                ManifestDiagnostic::InvalidVersion.to_string(),
             ));
         }
-        // Inventory reads and update precedence use semver's bounded numeric
-        // representation. Reject SDK-valid but unrepresentable core components
-        // here, including fresh installs which do not compare versions yet.
-        semver::Version::parse(&self.version).map_err(|error| {
-            InstallerError::InvalidMetadata(format!("unsupported semantic version: {error}"))
-        })?;
         PackageRelativePath::parse(&self.entrypoint)?;
         let mut capabilities = BTreeSet::new();
         for capability in &self.required_capabilities {

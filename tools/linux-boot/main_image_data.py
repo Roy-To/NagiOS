@@ -224,6 +224,8 @@ class Note:
     body: str
     deleted: bool
     revision: int
+    # Use explicitly for revision preservation; ordinary comparisons use the visible note.
+    stored_record_sha256: str | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -258,7 +260,7 @@ class DataView:
         return title in calendar_titles(self.calendar)
 
 
-def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, bytes], bytes]] | None:
+def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, bytes], bytes, str]] | None:
     """Read the length-framed revision history from the profile index."""
     payload = memoryview(store)
     if store.startswith(SNAPSHOT_MAGIC):
@@ -333,7 +335,7 @@ def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, byte
         actual = tuple(fields.get(field) for field in (b"object-id", b"revision", b"body-byte-length"))
         if actual != expected or b"title" not in fields or fields.get(b"deleted") not in (b"true", b"false"):
             raise DataError("profile Notes record metadata disagrees with its payload")
-        history.append((object_id, revision, fields, body))
+        history.append((object_id, revision, fields, body, hashlib.sha256(record).hexdigest()))
         previous_id, previous_revision = object_id, revision
     if offset != len(payload):
         raise DataError("profile Notes index has trailing bytes")
@@ -345,7 +347,7 @@ def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
     history = _profile_note_history(store)
     if history is None:
         return None
-    latest = {object_id: (fields, body) for object_id, _, fields, body in history}
+    latest = {object_id: (fields, body) for object_id, _, fields, body, _ in history}
     return [(fields[b"title"], body) for fields, body in latest.values()
             if fields[b"deleted"] == b"false"]
 
@@ -364,7 +366,8 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
             body=BLOCK_ID.sub("", body.decode()).strip("\n"),
             deleted=fields[b"deleted"] == b"true",
             revision=revision,
-        )) for object_id, revision, fields, body in history]
+            stored_record_sha256=digest,
+        )) for object_id, revision, fields, body, digest in history]
 
     records = []
     for match in NOTES_HEADER.finditer(payload):

@@ -7,6 +7,12 @@ from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
 
 
+BOOT_MEDIA = {
+    route: {"initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"]}
+    for route in ("keyboard", "pointer")
+}
+
+
 class PinnedReceiptTests(unittest.TestCase):
     def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
         from copy import deepcopy
@@ -22,6 +28,7 @@ class PinnedReceiptTests(unittest.TestCase):
                 locale: {"source": source, "artifacts": pins, "locale": locale,
                          "scope": "development_guest_input", "passed": True,
                          "home_close_inputs": {"keyboard": "escape", "pointer": "escape"},
+                         "boot_media": BOOT_MEDIA,
                          "identity_lifecycle": {route: {
                              "initial_boot": {"ready": True, "terminal": None},
                              "same_data_reboot": {"ready": True, "terminal": "stopped"},
@@ -41,6 +48,7 @@ class PinnedReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Identity lifecycle observation"):
                 complete(path, 101, 1, "success", build, extra_serial, pins, include_home=True)
             result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            self.assertEqual(result["boot_media"], {locale: BOOT_MEDIA for locale in flows})
             self.assertEqual(result["identity_lifecycle"], {
                 locale: flows[locale]["identity_lifecycle"] for locale in flows
             })
@@ -222,3 +230,50 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["outcome"], "failed")
             self.assertEqual(result["guest_flows"], {"ja": False})
             self.assertEqual(result["scope"], "incomplete")
+
+
+
+class BootMediaReceiptTests(unittest.TestCase):
+    def test_five_app_receipt_requires_complete_normalized_media(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, **pins}
+            begin(path, source, "2" * 40, 101, 1)
+            flows = {
+                locale: {"source": source, "artifacts": pins, "locale": locale,
+                         "scope": "development_guest_input", "passed": True,
+                         "home_close_inputs": {"keyboard": "escape", "pointer": "escape"},
+                         "criteria": {
+                             app: {route: {"opened": True, "acted": True, "returned": True}
+                                   for route in ("keyboard", "pointer")}
+                             for app in INPUT_ACCEPTANCE_APPS},
+                         "boot_media": BOOT_MEDIA}
+                for locale in ("en", "ja")
+            }
+            missing = {
+                locale: {key: value for key, value in report.items() if key != "boot_media"}
+                for locale, report in flows.items()
+            }
+            extra = dict(flows["ja"], boot_media=dict(
+                BOOT_MEDIA,
+                pointer=dict(BOOT_MEDIA["pointer"], same_data_reboot=["system", "data", "model"]),
+            ))
+            for label, reports in (
+                ("both-missing", missing),
+                ("one-missing", {**flows, "ja": missing["ja"]}),
+                ("extra-disk", {**flows, "ja": extra}),
+            ):
+                with self.subTest(label=label):
+                    case = path / label
+                    case.mkdir()
+                    begin(case, source, "2" * 40, 101, 1)
+                    with self.assertRaisesRegex(ValueError, "boot media"):
+                        complete(case, 101, 1, "success", build, reports, pins, include_home=True)
+                    self.assertFalse((case / "completed.json").exists())
+            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            self.assertEqual(result["boot_media"], {"en": BOOT_MEDIA, "ja": BOOT_MEDIA})
+            self.assertFalse(result["release_accepted"])

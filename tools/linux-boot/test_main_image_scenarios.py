@@ -4,12 +4,14 @@ import contextlib
 import hashlib
 import io
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from main_image_data import DataView, Note
+from main_image_data import DataView, Note, parse_notes
+from test_run_main_audit_checks import profile_record
 
 import run_main_image_scenarios as scenarios
 
@@ -60,6 +62,27 @@ class ScenarioEvidenceTests(unittest.TestCase):
             body.assert_not_called()
             self.assertIs(result["passed"], False)
             self.assertIn("source", result["error"])
+
+    def test_retains_qemu_and_serial_logs_before_removing_the_private_work_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            output = root / "output"
+            logs = ("qemu-boot1.log", "qemu-boot2.log", "serial-boot1.log", "serial-boot2.log")
+
+            def observed(scenario):
+                for name in logs:
+                    (scenario.run / name).write_text(name)
+                return {"saved": True}
+
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY)):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+
+            self.assertTrue(result["passed"], result)
+            self.assertFalse(list(root.glob("minagi-scenario-*")))
+            for name in logs:
+                self.assertEqual((output / name).read_text(), name)
 
     def test_cleanup_failure_preserves_the_original_failure_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -360,6 +383,38 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 with patch.object(scenarios, "read_data", return_value=DataView()):
                     checks = scenarios.edits(scenario)
                 self.assertIs(checks["signed out before reboot"], signed_out)
+
+    def test_edits_requires_observed_old_revisions_to_survive_under_the_same_id(self):
+        def view(object_id, records):
+            index = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", len(records))
+            for number, title, body in records:
+                index += profile_record(object_id, number, title, body)
+            history = [note for _, note in parse_notes(index)]
+            key = f"{object_id:016x}"
+            return DataView(notes={key: history[-1]}, history={key: history})
+
+        initial = (1, "draft title", b"")
+        original = (2, "draft title", b"<!--nagi:block-id=0000000000000002-->\nfirst body")
+        changed_id = (2, "draft title", b"<!--nagi:block-id=0000000000000003-->\nfirst body")
+        updated = (3, "Edited title", b"edited body")
+        old = view(1, [initial, original])
+        rewritten = view(1, [initial, changed_id, updated])
+        self.assertEqual(old.note("draft title"), rewritten.history["0000000000000001"][1])
+        cases = (
+            ("preserved", old, view(1, [initial, original, updated]), True),
+            ("changed block ID", old, rewritten, False),
+            ("missing", old, view(1, [(1, "draft title", original[2]),
+                                      (2, "Edited title", updated[2])]), False),
+            ("replaced ID", old, view(2, [initial, original, updated]), False),
+            ("unobserved", DataView(), view(1, [initial, original, updated]), False),
+        )
+        for label, before, final, expected in cases:
+            with self.subTest(label=label):
+                scenario = Mock(password="fixture-password", info={})
+                scenario.peek.side_effect = lambda _name, check: check(before)
+                with patch.object(scenarios, "read_data", return_value=final):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["original note revisions unchanged after edit and reboot"], expected)
 
     def test_edit_restore_requires_an_explicit_intermediate_observation(self):
         for recorded in (None, False, "unobserved", True):

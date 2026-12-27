@@ -208,6 +208,8 @@ struct OwnerScopedView<'root, 'report> {
     root: FilesRootView<'root>,
     recovery_reported: &'report Cell<bool>,
     state: RefCell<Option<OwnerScopedState>>,
+    #[cfg(test)]
+    unreadable_metadata: Option<Location>,
 }
 
 struct OwnerScopedState {
@@ -241,6 +243,8 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             root,
             recovery_reported,
             state: RefCell::new(None),
+            #[cfg(test)]
+            unreadable_metadata: None,
         }
     }
 
@@ -638,6 +642,7 @@ fn copy_owner_scoped(
     );
     result.map_err(|error| owner_copy_error(error, &target))?;
     view.metadata(&target)
+        .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
 }
 
 #[derive(Debug)]
@@ -912,6 +917,10 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
+        #[cfg(test)]
+        if self.unreadable_metadata.as_ref() == Some(location) {
+            return Err(FilesError::new(FilesErrorKind::ProviderFailure).at(location.clone()));
+        }
         let state = self.ensure_state()?;
         let metadata = self.public_metadata(location)?;
         self.entry_from_metadata(&state, location, metadata)
@@ -1886,6 +1895,85 @@ mod tests {
         let reply = dispatch(files, read_message(request.as_slice(), MAX_REQUEST).unwrap());
         let reply = encode_message(&reply, MAX_REPLY).unwrap();
         read_message(reply.as_slice(), MAX_REPLY).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_copy_and_duplicate_require_reconciliation_after_readback_failure() {
+        use crate::owner_channel::{Reference, Reply, Request};
+        use crate::CapabilityRight::{Create, Enumerate, Read};
+
+        for duplicate in [false, true] {
+            let copy_name = if duplicate { "report copy" } else { "copy" };
+            with_owner_scoped_root(
+                |_, root| {
+                    root.create_directory(Path::new("report"))?;
+                    root.create_file_new(Path::new("report/body.txt"), b"original")?;
+                    Ok(())
+                },
+                |root| {
+                    with_files_service(root, owner_grants(&[Enumerate, Read, Create]), |files| {
+                        let source = files.metadata(&Location::parse("report").unwrap()).unwrap();
+                        let resource = || Reference {
+                            location: "report".into(),
+                            id: source.id.to_string(),
+                        };
+                        let conflict = owner_channel_round_trip(
+                            files,
+                            Request::Copy {
+                                resource: resource(),
+                                destination: String::new(),
+                                name: "report".into(),
+                            },
+                        );
+                        assert!(matches!(conflict, Reply::Conflict));
+                        let location = Location::parse(copy_name).unwrap();
+                        assert_eq!(
+                            files.metadata(&location).unwrap_err().kind,
+                            FilesErrorKind::NotFound
+                        );
+                        // The copy's existence check uses the root directly.
+                        // Fail only the service-facing metadata readback.
+                        files.provider_mut().unreadable_metadata = Some(location);
+
+                        let request = if duplicate {
+                            Request::Duplicate {
+                                resource: resource(),
+                            }
+                        } else {
+                            Request::Copy {
+                                resource: resource(),
+                                destination: String::new(),
+                                name: copy_name.into(),
+                            }
+                        };
+                        let reply = owner_channel_round_trip(files, request);
+                        assert!(matches!(reply, Reply::ReconciliationRequired), "{reply:?}");
+                    });
+
+                    with_files_service(root, owner_grants(&[Enumerate, Read]), |files| {
+                        let entries = files.list(&Location::root()).unwrap();
+                        assert_eq!(entries.len(), 2);
+                        for directory in ["report", copy_name] {
+                            let body = Location::parse(&format!("{directory}/body.txt")).unwrap();
+                            let entry = files.metadata(&body).unwrap();
+                            let reply = owner_channel_round_trip(
+                                files,
+                                Request::Read {
+                                    resource: Reference {
+                                        location: body.as_str().into(),
+                                        id: entry.id.to_string(),
+                                    },
+                                },
+                            );
+                            assert!(
+                                matches!(reply, Reply::Read { contents } if contents == b"original")
+                            );
+                        }
+                    });
+                },
+            );
+        }
     }
 
     #[test]

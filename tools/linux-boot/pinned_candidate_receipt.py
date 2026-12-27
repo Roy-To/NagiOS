@@ -6,7 +6,7 @@ import re
 
 from main_image_evidence import (
     BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
-    require_identity_lifecycle_report, require_input_acceptance,
+    require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
 )
 
 from package_inventory_observation import require_inventory_readback
@@ -82,6 +82,10 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                "release_accepted": False}
     if include_home and success:
         receipt["input_observations"] = {locale: result["criteria"] for locale, result in flows.items()}
+        reports = {locale: result.get("boot_media") for locale, result in flows.items()}
+        for report in reports.values():
+            require_paired_boot_media(report)
+        receipt["boot_media"] = reports
         receipt["home_close_inputs"] = {locale: result["home_close_inputs"] for locale, result in flows.items()}
     if success and package_inventory:
         observations = {}

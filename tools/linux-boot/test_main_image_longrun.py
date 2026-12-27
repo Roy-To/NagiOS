@@ -41,6 +41,39 @@ class TrendEvidenceTests(unittest.TestCase):
         self.assertFalse(run.checks["trend cycles are complete and ordered"])
 
 
+class SameBootEvidenceTests(unittest.TestCase):
+    def test_same_boot_samples_require_a_return_to_the_same_desktop(self):
+        for returned in (b"desktop", b"wrong"):
+            with self.subTest(returned=returned):
+                run = LongRun(Path("unused"), Path("unused"), "en", 11)
+                guest = Mock(last=b"desktop")
+                guest.settle.side_effect = [b"notes", returned] * 12
+                run.start = Mock(return_value=(guest, {}))
+                with patch("run_main_image_longrun.qemu_resources", return_value=(123_456, 21)):
+                    if returned == b"desktop":
+                        run.same_boot_part()
+                        self.assertTrue(run.checks["host QEMU RSS is bounded within one boot"])
+                        self.assertTrue(run.checks["host QEMU descriptors return to their baseline"])
+                        self.assertEqual(len(run.same_boot_samples), 13)
+                    else:
+                        with self.assertRaisesRegex(FlowError, "return to the opening Desktop"):
+                            run.same_boot_part()
+                        self.assertEqual(len(run.same_boot_samples), 1)
+                run.start.assert_called_once_with(1)
+                guest.stop.assert_called_once()
+
+    def test_growth_in_one_process_is_reported_separately(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        guest = Mock(last=b"desktop")
+        guest.settle.side_effect = [b"notes", b"desktop"] * 12
+        run.start = Mock(return_value=(guest, {}))
+        samples = [(100, 20)] * 8 + [(135, 20)] * 4 + [(135, 21)]
+        with patch("run_main_image_longrun.qemu_resources", side_effect=samples):
+            run.same_boot_part()
+        self.assertFalse(run.checks["host QEMU RSS is bounded within one boot"])
+        self.assertFalse(run.checks["host QEMU descriptors return to their baseline"])
+
+
 class LongRunBootTests(unittest.TestCase):
     def test_registration_failure_reaps_guest_and_keeps_original_error(self):
         run = LongRun(Path("unused"), Path("unused"), "en", 11)
@@ -51,6 +84,17 @@ class LongRunBootTests(unittest.TestCase):
 
         with self.assertRaisesRegex(FlowError, "registration failed"):
             run.start(1)
+        guest.stop.assert_called_once()
+
+    def test_invalid_startup_rss_stops_guest_and_preserves_the_sample_error(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 11)
+        guest = Mock()
+        guest.stop.side_effect = OSError("no serial available")
+        run.s.boot = Mock(return_value=guest)
+        run.s.register = Mock()
+        with patch("run_main_image_longrun.rss_kib", side_effect=ValueError("missing RSS")):
+            with self.assertRaisesRegex(ValueError, "missing RSS"):
+                run.start(1)
         guest.stop.assert_called_once()
 
     def test_unverified_bundle_cannot_reach_the_first_boot(self):
