@@ -174,19 +174,29 @@ impl InMemoryProvider {
         cancellation: &CancellationToken,
         mut check_active: impl FnMut() -> Result<(), FilesError>,
     ) -> Result<FileEntry, FilesError> {
-        check_active()?;
+        let mut poll = || {
+            check_active()?;
+            if cancellation.is_cancelled() {
+                return Err(FilesError::new(FilesErrorKind::Cancelled));
+            }
+            Ok(())
+        };
+        poll()?;
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
+        }
         self.require_folder(destination)?;
         let target = destination.join(name);
         if self.nodes.contains_key(&target) {
             return Err(FilesError::new(FilesErrorKind::Conflict).at(target));
         }
         let source_paths = self.subtree_paths(source)?;
+        if target.is_within(source) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+        }
         let mut additions = Vec::new();
         for old_path in source_paths {
-            check_active()?;
-            if cancellation.is_cancelled() {
-                return Err(FilesError::new(FilesErrorKind::Cancelled));
-            }
+            poll()?;
             let node = self
                 .nodes
                 .get(&old_path)
@@ -207,7 +217,7 @@ impl InMemoryProvider {
                 },
             ));
         }
-        check_active()?;
+        poll()?;
         let root_entry_path = target.clone();
         for (path, node) in additions {
             self.nodes.insert(path, node);
@@ -378,6 +388,9 @@ impl FilesystemProvider for InMemoryProvider {
         destination: &Location,
         name: &FileName,
     ) -> Result<FileEntry, FilesError> {
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
+        }
         self.require_folder(destination)?;
         let target = destination.join(name);
         if self.nodes.contains_key(&target) {

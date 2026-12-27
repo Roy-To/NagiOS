@@ -6103,3 +6103,66 @@ fn sandbox_preview_reader_enforces_the_requested_byte_limit() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
 }
+
+#[test]
+fn in_memory_copy_cannot_put_a_folder_inside_itself() {
+    let mut provider = InMemoryProvider::new();
+    let source = Location::parse("source").unwrap();
+    let nested = Location::parse("source/nested").unwrap();
+    provider.insert_folder(&source).unwrap();
+    let nested_entry = provider.insert_folder(&nested).unwrap();
+    let name = FileName::parse("copy").unwrap();
+
+    let root_error = provider
+        .copy(&Location::root(), &nested, &name, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(root_error.kind, FilesErrorKind::InvalidLocation);
+
+    let error = provider
+        .copy(&source, &nested, &name, &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
+    assert_eq!(provider.list(&source).unwrap(), vec![nested_entry]);
+    assert!(provider.list(&nested).unwrap().is_empty());
+}
+
+#[test]
+fn in_memory_move_cannot_relocate_the_root() {
+    let mut provider = InMemoryProvider::new();
+    let root = Location::root();
+    let source = Location::parse("source").unwrap();
+    let original = provider.insert_folder(&source).unwrap();
+    let error = provider
+        .move_item(&root, &source, &FileName::parse("root").unwrap())
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::InvalidLocation);
+    assert_eq!(provider.list(&root).unwrap(), vec![original]);
+    assert!(provider.list(&source).unwrap().is_empty());
+}
+
+#[test]
+fn in_memory_copy_checks_token_after_the_final_activity_poll() {
+    let mut provider = InMemoryProvider::new();
+    let root = Location::root();
+    let source = Location::parse("source").unwrap();
+    let original = provider.insert_file(&source, b"payload").unwrap();
+    let cancellation = CancellationToken::new();
+    let mut checks = 0;
+    let error = provider
+        .copy_cancellable(
+            &source,
+            &root,
+            &FileName::parse("copy").unwrap(),
+            &cancellation,
+            &mut || {
+                checks += 1;
+                if checks == 3 {
+                    cancellation.cancel();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    assert_eq!(provider.list(&root).unwrap(), vec![original]);
+}
