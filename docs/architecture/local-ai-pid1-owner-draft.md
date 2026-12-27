@@ -15,9 +15,26 @@ test crate and does not register a PID 1 service or connect Home.
 
 `linux_init_c3_system_service_owner.rs` provides the existing revoke-before-stop,
 pidfd ownership, exact reap, and quarantine behavior that the integration must
-preserve. The draft test model does not mint C1/C3 authority, perform launch,
-change the sandbox, or pass real descriptors. Its owner IDs are local
-correlation values, supplied by the trusted adapters. This keeps product
-enablement contingent on review of the real C1/C3 and image descriptor
-integration, including Linux behavior with an expired Session, a missing
-model, a delayed start, and a child that refuses to exit.
+preserve. The disabled-by-default owner adapter now holds the admitted
+resource lease and a real Unix transport, closes both transport directions
+on revocation (including a late start), and keeps the lease until the exact
+C3 reap or a matching no-child receipt. C3 owns the long-lived slot. A
+short-lived Session borrows the slot and closes its transport when dropped;
+C3 can still retire the child afterward. Unexpected loss of the C3 slot
+itself quarantines any unresolved lease for the process lifetime rather
+than making its resources available again. Delivery stays inside the C1
+live effect.
+
+The C3 candidate binds the launch to the opaque spawn instance and the
+existing launch record. Only a `Complete` result from the C3 terminal ledger
+with its exec-gate disposition can retire the resources. An observed exit,
+an unknown result, a reused numeric PID, or another launch record cannot
+retire the slot. The adapter does not create a second reaper or send signals.
+An uncertain exec-gate release still requires complete C3 cleanup before
+retirement.
+
+The candidate tests use real Unix sockets, synthetic C3 identities and a
+fixed memory measurement with the shared Resource Manager admission account.
+The authenticated C1 entrance, trusted image handles, real C3 spawn and
+runtime measurements are still integration inputs. The candidate does not
+register a PID 1 service or change the sandbox.

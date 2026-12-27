@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -465,7 +465,7 @@ impl SandboxProvider {
             name.as_str(),
             &mut activity,
         ) {
-            Ok(()) => self.entry_from_directory(destination, &target_parent, name),
+            Ok(()) => self.entry_after_change(destination, &target_parent, name),
             Err(error) => match self.remove_tree(&target_parent, name.as_str()) {
                 Ok(()) => Err(error.at(target_location)),
                 Err(_) => Err(FilesError::new(FilesErrorKind::PartialFailure).at(target_location)),
@@ -610,16 +610,39 @@ impl SandboxProvider {
         }
     }
 
+    fn entry_after_change(
+        &self,
+        parent_location: &Location,
+        parent: &Dir,
+        name: &FileName,
+    ) -> Result<FileEntry, FilesError> {
+        self.entry_from_directory(parent_location, parent, name)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(parent_location.join(name)))
+    }
+
     fn entry_from_directory(
         &self,
         parent_location: &Location,
         parent: &Dir,
         name: &FileName,
     ) -> Result<FileEntry, FilesError> {
+        #[cfg(test)]
+        if save_crash_tests::FAIL_ENTRY_READBACK.with(|flag| flag.replace(false)) {
+            return Err(FilesError::new(FilesErrorKind::NotFound).at(parent_location.join(name)));
+        }
         let metadata = parent
             .symlink_metadata(name.as_str())
             .map_err(|error| map_io_error(error).at(parent_location.join(name)))?;
         self.ensure_path_mount(parent, name.as_str(), &metadata)?;
+        Ok(self.entry_from_metadata(parent_location, name, &metadata))
+    }
+
+    fn entry_from_metadata(
+        &self,
+        parent_location: &Location,
+        name: &FileName,
+        metadata: &cap_std::fs::Metadata,
+    ) -> FileEntry {
         let file_type = metadata.file_type();
         let kind = if file_type.is_symlink() {
             EntryKind::Symlink
@@ -631,8 +654,8 @@ impl SandboxProvider {
             EntryKind::Unsupported
         };
         let relative_path = Path::new(parent_location.as_str()).join(name.as_str());
-        let id = self.resource_id(&relative_path, &metadata);
-        Ok(FileEntry {
+        let id = self.resource_id(&relative_path, metadata);
+        FileEntry {
             id,
             name: name.clone(),
             location: parent_location.clone(),
@@ -653,7 +676,7 @@ impl SandboxProvider {
             } else {
                 EntryAvailability::Available
             },
-        })
+        }
     }
 
     fn next_trash_name(&mut self) -> Result<String, FilesError> {
@@ -790,16 +813,21 @@ impl SandboxProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_io_error(error)),
         }
-        let mut file = create_new_write_file(internal_dir, TEMP_TAG_INDEX_FILE)?;
+        let mut file = BufWriter::new(create_new_write_file(internal_dir, TEMP_TAG_INDEX_FILE)?);
         for (id, tags) in &self.tags {
-            let encoded = tags
-                .iter()
-                .map(|tag| hex_encode(tag.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(",");
-            writeln!(file, "{id}\t{encoded}").map_err(map_io_error)?;
+            write!(file, "{id}\t").map_err(map_io_error)?;
+            for (index, tag) in tags.iter().enumerate() {
+                if index != 0 {
+                    file.write_all(b",").map_err(map_io_error)?;
+                }
+                file.write_all(hex_encode(tag.as_bytes()).as_bytes())
+                    .map_err(map_io_error)?;
+            }
+            file.write_all(b"\n").map_err(map_io_error)?;
         }
-        file.sync_all().map_err(map_io_error)?;
+        file.flush().map_err(map_io_error)?;
+        file.get_ref().sync_all().map_err(map_io_error)?;
+        drop(file);
         internal_dir
             .rename(TEMP_TAG_INDEX_FILE, internal_dir, TAG_INDEX_FILE)
             .map_err(map_io_error)?;
@@ -888,28 +916,19 @@ impl FilesystemProvider for SandboxProvider {
                 continue;
             }
             let name = FileName::parse(&file_name)?;
+            #[cfg(test)]
+            if let Some(before_read) = save_crash_tests::BEFORE_LISTING_METADATA.take() {
+                before_read(&name);
+            }
             let child_location = location.join(&name);
-            entries.push(
-                self.entry_from_directory(location, &directory, &name)
-                    .map_err(|error| {
-                        if error.location.is_some() {
-                            error
-                        } else {
-                            error.at(child_location)
-                        }
-                    })?,
-            );
+            match self.entry_from_directory(location, &directory, &name) {
+                Ok(entry) => entries.push(entry),
+                Err(error) if error.kind == FilesErrorKind::NotFound => continue,
+                Err(error) if error.location.is_none() => return Err(error.at(child_location)),
+                Err(error) => return Err(error),
+            }
         }
-        entries.sort_by(|left, right| {
-            (left.kind != EntryKind::Folder)
-                .cmp(&(right.kind != EntryKind::Folder))
-                .then_with(|| {
-                    left.name
-                        .as_str()
-                        .to_lowercase()
-                        .cmp(&right.name.as_str().to_lowercase())
-                })
-        });
+        crate::backend::sort_directory_entries(&mut entries);
         Ok(entries)
     }
 
@@ -974,17 +993,30 @@ impl FilesystemProvider for SandboxProvider {
             .metadata()
             .map_err(|error| map_io_error(error).at(location.clone()))?;
         self.ensure_file_mount(&file)?;
-        if !opened.is_file()
-            || self.resource_id(Path::new(location.as_str()), &opened)
-                != self.resource_id(Path::new(location.as_str()), &metadata)
-        {
+        if !opened.is_file() || !same_file_identity(&opened, &metadata) {
             return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
         }
         let partial_write = || FilesError::new(FilesErrorKind::PartialFailure).at(location.clone());
         file.set_len(0).map_err(|_| partial_write())?;
         file.write_all(contents).map_err(|_| partial_write())?;
         file.sync_all().map_err(|_| partial_write())?;
-        self.metadata(location).map_err(|_| partial_write())
+        #[cfg(test)]
+        if let Some(before_readback) = save_crash_tests::WRITE_READBACK.take() {
+            before_readback();
+        }
+        let (current_parent, current_name) =
+            self.public_parent(location).map_err(|_| partial_write())?;
+        let readback = current_parent
+            .symlink_metadata(&current_name)
+            .map_err(|_| partial_write())?;
+        self.ensure_path_mount(&current_parent, &current_name, &readback)
+            .map_err(|_| partial_write())?;
+        if !readback.is_file() || !same_file_identity(&opened, &readback) {
+            return Err(partial_write());
+        }
+        let parent_location = location.parent().ok_or_else(partial_write)?;
+        let name = FileName::parse(&current_name).map_err(|_| partial_write())?;
+        Ok(self.entry_from_metadata(&parent_location, &name, &readback))
     }
 
     fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
@@ -1024,7 +1056,7 @@ impl FilesystemProvider for SandboxProvider {
             .create_dir(name.as_str())
             .map_err(|error| map_destination_error(error).at(target_location.clone()))?;
         sync_directory_change(&parent_dir, &target_location)?;
-        self.entry_from_directory(parent, &parent_dir, name)
+        self.entry_after_change(parent, &parent_dir, name)
     }
 
     fn rename(&mut self, source: &Location, name: &FileName) -> Result<FileEntry, FilesError> {
@@ -1047,7 +1079,7 @@ impl FilesystemProvider for SandboxProvider {
         rename_without_replace(&source_parent, &source_name, &target_parent, name.as_str())
             .map_err(|error| map_destination_error(error).at(target_location.clone()))?;
         sync_directory_change(&target_parent, &target_location)?;
-        self.entry_from_directory(&parent, &target_parent, name)
+        self.entry_after_change(&parent, &target_parent, name)
     }
 
     fn copy(
@@ -1100,7 +1132,7 @@ impl FilesystemProvider for SandboxProvider {
             Ok(()) => {
                 sync_directory_change(&target_parent, &target_location)?;
                 sync_directory_change(&source_parent, source)?;
-                self.entry_from_directory(destination, &target_parent, name)
+                self.entry_after_change(destination, &target_parent, name)
             }
             #[cfg(not(target_os = "linux"))]
             Err(error) if is_cross_device(&error) => {
@@ -1126,7 +1158,7 @@ impl FilesystemProvider for SandboxProvider {
                                 FilesError::new(FilesErrorKind::PartialFailure).at(source.clone())
                             );
                         }
-                        self.entry_from_directory(destination, &target_parent, name)
+                        self.entry_after_change(destination, &target_parent, name)
                     }
                     Err(copy_error) => {
                         if self.remove_tree(&target_parent, name.as_str()).is_err() {
@@ -1266,6 +1298,7 @@ impl FilesystemProvider for SandboxProvider {
         self.persist_index(&self.trash)
             .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(destination.clone()))?;
         self.metadata(destination)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(destination.clone()))
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
@@ -1394,11 +1427,120 @@ mod linux_rename_tests {
 mod save_crash_tests {
     use super::*;
     use crate::tests::TempSandbox;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    type ListingReadHook = Box<dyn FnOnce(&FileName)>;
 
     thread_local! {
+        pub(super) static BEFORE_LISTING_METADATA: RefCell<Option<ListingReadHook>> =
+            const { RefCell::new(None) };
         pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_ENTRY_READBACK: Cell<bool> = const { Cell::new(false) };
+        pub(super) static WRITE_READBACK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
         pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_readback_does_not_return_a_new_file_that_reuses_the_saved_path() {
+        let temp = TempSandbox::new();
+        let original = Location::parse("report.txt").unwrap();
+        let moved = Location::parse("moved.txt").unwrap();
+        let original_path = temp.path().join(original.as_str());
+        let moved_path = temp.path().join(moved.as_str());
+        fs::write(&original_path, b"old body").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        let before = provider.metadata(&original).unwrap();
+        WRITE_READBACK.set(Some(Box::new(move || {
+            fs::rename(&original_path, moved_path).unwrap();
+            fs::write(original_path, b"new object").unwrap();
+        })));
+
+        let error = provider.write_file(&original, b"saved body").unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(original.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        assert_ne!(reopened.metadata(&original).unwrap().id, before.id);
+        assert_eq!(reopened.read_file(&original, 32).unwrap(), b"new object");
+        #[cfg(unix)]
+        assert_eq!(reopened.metadata(&moved).unwrap().id, before.id);
+        assert_eq!(reopened.read_file(&moved, 32).unwrap(), b"saved body");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_readback_succeeds_when_the_written_file_is_still_at_its_path() {
+        let temp = TempSandbox::new();
+        let location = Location::parse("report.txt").unwrap();
+        fs::write(temp.path().join(location.as_str()), b"old").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let before = provider.metadata(&location).unwrap();
+        let saved = provider.write_file(&location, b"new body").unwrap();
+        assert_eq!(saved.id, before.id);
+        assert_eq!(saved.size_bytes, Some(8));
+        assert_eq!(provider.read_file(&location, 32).unwrap(), b"new body");
+    }
+
+    #[test]
+    fn save_with_no_readback_does_not_record_a_successful_activity() {
+        use crate::{
+            ActivityEvent, ActivityOutcome, ActivitySink, Actor, CapabilityGrant, CapabilityRight,
+            CapabilitySet, FilesService,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordedActivity(Arc<Mutex<Vec<ActivityOutcome>>>);
+
+        impl ActivitySink for RecordedActivity {
+            fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+                self.0.lock().unwrap().push(event.result.clone());
+                Ok(())
+            }
+        }
+
+        let temp = TempSandbox::new();
+        let original = Location::parse("report.txt").unwrap();
+        let from = temp.path().join(original.as_str());
+        let to = temp.path().join("moved.txt");
+        fs::write(&from, b"old").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let selected = provider.metadata(&original).unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Write,
+        )]);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let mut service = FilesService::new(provider, rights)
+            .with_activity_sink(RecordedActivity(results.clone()));
+        let moved = to.clone();
+        WRITE_READBACK.set(Some(Box::new(move || fs::rename(from, moved).unwrap())));
+
+        let error = service.write_file(&selected, b"new", Actor::User).unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(
+            *results.lock().unwrap(),
+            [ActivityOutcome::Failed(FilesErrorKind::PartialFailure)]
+        );
+        assert_eq!(fs::read(to).unwrap(), b"new");
+    }
+
+    #[test]
+    fn create_with_missing_readback_reports_partial_failure_and_keeps_the_folder() {
+        let temp = TempSandbox::new();
+        let name = FileName::parse("new-folder").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.create_folder(&Location::root(), &name).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(Location::root().join(&name)));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.metadata(&Location::root().join(&name)).unwrap().kind,
+            EntryKind::Folder
+        );
     }
 
     pub(super) fn interrupt_at(step: &'static str) {
@@ -1408,6 +1550,259 @@ mod save_crash_tests {
                 panic!("simulated interruption at {step}");
             }
         });
+    }
+
+    #[test]
+    fn sandbox_list_skips_an_entry_that_moves_after_enumeration() {
+        let temp = TempSandbox::new();
+        let holding = TempSandbox::new();
+        let source = temp.path().join("report.txt");
+        let destination = holding.path().join("report.txt");
+        fs::write(&source, b"report").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let moved = destination.clone();
+        BEFORE_LISTING_METADATA.set(Some(Box::new(move |name| {
+            assert_eq!(name.as_str(), "report.txt");
+            fs::rename(source, moved).unwrap();
+        })));
+        assert!(provider.list(&Location::root()).unwrap().is_empty());
+        assert_eq!(fs::read(destination).unwrap(), b"report");
+        assert_eq!(
+            provider.list(&Location::parse("missing").unwrap()).unwrap_err().kind,
+            FilesErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn partially_applied_restore_retires_only_its_delete_confirmations() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("restore.txt"), b"restore").unwrap();
+        fs::write(temp.path().join("other.txt"), b"other").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = CapabilitySet::from_grants(
+            [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut service = FilesService::new(provider, grants);
+        let restore = Location::parse("restore.txt").unwrap();
+        let source = service.provider().metadata(&restore).unwrap();
+        let other = service
+            .provider()
+            .metadata(&Location::parse("other.txt").unwrap())
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let (other_trash, _) = service.trash(&other, Actor::User).unwrap();
+        let stale = [
+            service.request_permanent_delete(trash.id).unwrap(),
+            service.request_permanent_delete(trash.id).unwrap(),
+        ];
+        let other_confirmation = service.request_permanent_delete(other_trash.id).unwrap();
+
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(true));
+        let result = service.restore(trash.id, Actor::User);
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(false));
+
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(restore.clone()));
+        assert_eq!(service.provider().metadata(&restore).unwrap().id, source.id);
+        assert_eq!(service.provider().list_trash().unwrap(), vec![other_trash]);
+        for challenge in stale {
+            assert_eq!(
+                service
+                    .confirm_permanent_delete(challenge, Actor::User)
+                    .unwrap_err()
+                    .kind,
+                FilesErrorKind::InvalidConfirmation
+            );
+        }
+        service
+            .confirm_permanent_delete(other_confirmation, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(service.provider().read_file(&restore, 32).unwrap(), b"restore");
+    }
+
+    #[test]
+    fn partially_applied_permanent_delete_retires_only_its_confirmations() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("delete.txt"), b"delete").unwrap();
+        fs::write(temp.path().join("keep.txt"), b"keep").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = CapabilitySet::from_grants(
+            [CapabilityRight::Delete, CapabilityRight::PermanentDelete]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut service = FilesService::new(provider, grants);
+        let target = Location::parse("delete.txt").unwrap();
+        let keep = Location::parse("keep.txt").unwrap();
+        let target_entry = service.provider().metadata(&target).unwrap();
+        let keep_entry = service.provider().metadata(&keep).unwrap();
+        let (target_trash, _) = service.trash(&target_entry, Actor::User).unwrap();
+        let (keep_trash, _) = service.trash(&keep_entry, Actor::User).unwrap();
+        let used = service.request_permanent_delete(target_trash.id).unwrap();
+        let stale = service.request_permanent_delete(target_trash.id).unwrap();
+        let keep_confirmation = service.request_permanent_delete(keep_trash.id).unwrap();
+        let stored = service
+            .provider()
+            .trash
+            .iter()
+            .find(|item| item.entry.id == target_trash.id)
+            .unwrap();
+        let payload = temp
+            .path()
+            .join(INTERNAL_DIR)
+            .join(TRASH_DIR)
+            .join(&stored.trash_name);
+        assert!(payload.is_file());
+
+        FAIL_DIRECTORY_SYNC.with(|fault| fault.set(true));
+        let result = service.confirm_permanent_delete(used, Actor::User);
+        let sync_attempted = FAIL_DIRECTORY_SYNC.with(|fault| !fault.replace(false));
+
+        assert!(sync_attempted);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(target));
+        assert!(!payload.exists());
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap(), vec![keep_trash]);
+        assert_eq!(
+            service
+                .confirm_permanent_delete(stale, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation,
+        );
+        service
+            .confirm_permanent_delete(keep_confirmation, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_with_missing_readback_reports_partial_failure_and_retains_identity() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("before.txt").unwrap();
+        let new_name = FileName::parse("after.txt").unwrap();
+        let target = Location::root().join(&new_name);
+        fs::write(temp.path().join(source.as_str()), b"original bytes").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        let original = provider.metadata(&source).unwrap().id;
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.rename(&source, &new_name).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.metadata(&source).unwrap_err().kind,
+            FilesErrorKind::NotFound
+        );
+        #[cfg(unix)]
+        assert_eq!(reopened.metadata(&target).unwrap().id, original);
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"original bytes");
+    }
+
+    #[test]
+    fn move_with_missing_readback_reports_partial_failure_at_the_new_parent() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("source.txt").unwrap();
+        let parent = Location::parse("archive").unwrap();
+        let name = FileName::parse("moved.txt").unwrap();
+        let target = parent.join(&name);
+        fs::write(temp.path().join(source.as_str()), b"move fixture").unwrap();
+        fs::create_dir(temp.path().join(parent.as_str())).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        let original = provider.metadata(&source).unwrap().id;
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.move_item(&source, &parent, &name).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(
+            reopened.metadata(&source).unwrap_err().kind,
+            FilesErrorKind::NotFound
+        );
+        #[cfg(unix)]
+        assert_eq!(reopened.metadata(&target).unwrap().id, original);
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"move fixture");
+    }
+
+    #[test]
+    fn copy_with_missing_readback_reports_partial_failure_and_preserves_both_files() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("before.txt").unwrap();
+        let name = FileName::parse("copy.txt").unwrap();
+        let target = Location::root().join(&name);
+        fs::write(temp.path().join(source.as_str()), b"copy fixture").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let original = provider.metadata(&source).unwrap().id;
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider
+            .copy(&source, &Location::root(), &name, &CancellationToken::new())
+            .unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&source).unwrap().id, original);
+        assert_ne!(reopened.metadata(&target).unwrap().id, original);
+        assert_eq!(reopened.read_file(&source, 32).unwrap(), b"copy fixture");
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"copy fixture");
+    }
+
+    #[test]
+    fn restore_as_with_missing_readback_keeps_the_restored_file() {
+        let temp = TempSandbox::new();
+        let source = Location::parse("before.txt").unwrap();
+        let target = Location::parse("archive/restored.txt").unwrap();
+        fs::write(temp.path().join(source.as_str()), b"restore fixture").unwrap();
+        fs::create_dir(temp.path().join("archive")).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let trashed = provider.trash(&source).unwrap();
+        FAIL_ENTRY_READBACK.set(true);
+        let failure = provider.restore_to(trashed.id, &target).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(failure.location, Some(target.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened.list_trash().unwrap().is_empty());
+        #[cfg(unix)]
+        assert_eq!(reopened.metadata(&target).unwrap().id, trashed.id);
+        assert_eq!(reopened.read_file(&target, 32).unwrap(), b"restore fixture");
+    }
+
+    #[test]
+    fn tag_index_reopens_a_crlf_row_and_a_final_row_without_a_newline() {
+        let temp = TempSandbox::new();
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir(&internal).unwrap();
+        fs::write(internal.join(TAG_INDEX_FILE), b"1\t616263\r\n2\t646566").unwrap();
+        let internal = Dir::open_ambient_dir(&internal, cap_std::ambient_authority()).unwrap();
+        let index = load_tags_index(&internal).unwrap();
+        assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
+        assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
+    }
+
+    #[test]
+    fn buffered_tag_index_writer_preserves_v1_bytes_and_reopens_japanese_tags() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let tags = ["日本語".into(), "work".into()];
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let entry = provider.set_tags(&location, &tags).unwrap();
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        assert_eq!(
+            fs::read_to_string(index).unwrap(),
+            format!("{}\te697a5e69cace8aa9e,776f726b\n", entry.id)
+        );
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
     }
 
     #[test]
@@ -1426,6 +1821,38 @@ mod save_crash_tests {
         assert_eq!(provider.metadata(&location).unwrap().tags, ["new"]);
         let reopened = SandboxProvider::new(temp.path()).unwrap();
         assert_eq!(reopened.metadata(&location).unwrap().tags, ["new"]);
+    }
+
+    #[test]
+    fn trash_index_reopens_legacy_line_endings_without_rewriting_the_index() {
+        let temp = TempSandbox::new();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let mut trashed = Vec::new();
+        for (name, contents) in [("first", b"first".as_slice()), ("記録", b"second")] {
+            fs::write(temp.path().join(name), contents).unwrap();
+            let source = Location::parse(name).unwrap();
+            trashed.push((provider.trash(&source).unwrap(), contents));
+        }
+        drop(provider);
+
+        let index = temp.path().join(INTERNAL_DIR).join(INDEX_FILE);
+        let legacy = fs::read_to_string(&index)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        fs::write(&index, &legacy).unwrap();
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap().len(), trashed.len());
+        assert_eq!(fs::read_to_string(&index).unwrap(), legacy);
+        for (item, contents) in trashed {
+            let entry = reopened.restore(item.id).unwrap();
+            assert_eq!(entry.id, item.id);
+            assert_eq!(
+                reopened.read_file(&entry.child_location(), 32).unwrap(),
+                contents
+            );
+        }
     }
 
     #[test]
@@ -1864,15 +2291,12 @@ fn read_trash_index(
     if index_metadata.file_type().is_symlink() || !index_metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
-    let mut index_file = open_read_file(internal, INDEX_FILE)?;
-    let mut contents = String::new();
-    index_file
-        .read_to_string(&mut contents)
-        .map_err(map_io_error)?;
+    let index_file = BufReader::new(open_read_file(internal, INDEX_FILE)?);
     let mut items = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
-    for line in contents.lines() {
+    for line in index_file.lines() {
+        let line = line.map_err(map_io_error)?;
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() != 6 {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
@@ -1954,13 +2378,10 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
-    let mut tag_file = open_read_file(internal, TAG_INDEX_FILE)?;
-    let mut contents = String::new();
-    tag_file
-        .read_to_string(&mut contents)
-        .map_err(map_io_error)?;
+    let tag_file = BufReader::new(open_read_file(internal, TAG_INDEX_FILE)?);
     let mut tags_by_id = BTreeMap::new();
-    for line in contents.lines() {
+    for line in tag_file.lines() {
+        let line = line.map_err(map_io_error)?;
         let (id, encoded_tags) = line
             .split_once('\t')
             .ok_or_else(|| FilesError::new(FilesErrorKind::CorruptMetadata))?;
@@ -1987,6 +2408,27 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
         }
     }
     Ok(tags_by_id)
+}
+
+/// A path-based resource ID is insufficient to prove that two Windows file
+/// handles refer to the same object. Missing identity data never compares equal.
+fn same_file_identity(left: &cap_std::fs::Metadata, right: &cap_std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(windows)]
+    {
+        let identity = |metadata: &cap_std::fs::Metadata| {
+            metadata.volume_serial_number().zip(metadata.file_index())
+        };
+        matches!((identity(left), identity(right)), (Some(left), Some(right)) if left == right)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (left, right);
+        false
+    }
 }
 
 fn resource_id(_path: &Path, metadata: &cap_std::fs::Metadata) -> ResourceId {

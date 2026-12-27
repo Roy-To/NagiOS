@@ -1330,24 +1330,28 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let object = ObjectId(42);
-        let attach = |kind| {
+        let attach = |kind, profile, root: &std::path::Path| {
             ProfileVolumeAppOwner::verified_fixture_for(
                 kind,
                 "principal",
-                "profile",
-                File::open(&path).unwrap().into(),
+                profile,
+                File::open(root).unwrap().into(),
                 object,
             )
         };
-        let notes = attach(AppStorageKind::Notes);
+        let notes = attach(AppStorageKind::Notes, "profile", &path);
         assert!(matches!(
             ProfileSnapshotStorage::open_settings(notes.issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
         ));
-        let mut settings = attach(AppStorageKind::Settings);
+        let mut settings = attach(AppStorageKind::Settings, "profile", &path);
         let open = |owner: &ProfileVolumeAppOwner| {
             ProfileSnapshotStorage::open_settings(owner.issue_bundle().unwrap()).unwrap()
         };
+        let other_path = path.join("other-profile");
+        fs::create_dir(&other_path).unwrap();
+        fs::set_permissions(&other_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let other_settings = attach(AppStorageKind::Settings, "other_profile", &other_path);
         let mut first = open(&settings);
         let saved = first
             .with_active_snapshot(|key, storage| {
@@ -1365,6 +1369,17 @@ mod tests {
         };
         drop(first);
 
+        let mut other = open(&other_settings);
+        let saved_other = other
+            .with_active_snapshot(|key, storage| {
+                assert_eq!(key, object);
+                assert_eq!(storage.read(key), Ok(None));
+                storage.compare_and_replace(key, None, b"other profile payload")
+            })
+            .unwrap();
+        assert_eq!(saved_other, ConditionalWriteOutcome::Applied { revision });
+        drop(other);
+
         let mut reopened = open(&settings);
         assert_eq!(
             reopened.with_active_snapshot(|key, storage| storage.read(key)),
@@ -1373,14 +1388,46 @@ mod tests {
                 b"settings payload".to_vec()
             ))))
         );
+        let mut other_reopened = open(&other_settings);
+        assert_eq!(
+            other_reopened.with_active_snapshot(|key, storage| storage.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                revision,
+                b"other profile payload".to_vec()
+            ))))
+        );
         settings.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked provider invoked") }),
             Err(ProfileVolumeNotesOwnerError::Revoked)
         );
+        let saved_other = other_reopened
+            .with_active_snapshot(|key, storage| {
+                storage.compare_and_replace(key, Some(revision), b"other profile updated")
+            })
+            .unwrap();
+        let ConditionalWriteOutcome::Applied {
+            revision: other_revision,
+        } = saved_other
+        else {
+            panic!("the other profile's snapshot was not saved");
+        };
+        assert!(other_revision.get() > revision.get());
+        drop(other_reopened);
+        let mut other_reopened = open(&other_settings);
+        assert_eq!(
+            other_reopened.with_active_snapshot(|key, storage| storage.read(key)),
+            Ok(Ok(Some(Snapshot::new(
+                other_revision,
+                b"other profile updated".to_vec()
+            ))))
+        );
+
         drop(reopened);
         drop(settings);
         drop(notes);
+        drop(other_reopened);
+        drop(other_settings);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1424,6 +1471,30 @@ mod tests {
         assert_eq!(first.revision.get(), 1);
         assert_eq!(first.bytes, legacy_bytes);
 
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+        drop(storage);
+        let mut storage = ProfileSnapshotStorage::open_notes(
+            issue_fixture(&owner, "profile_notes_owner_test").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            storage.with_active_snapshot(|key, provider| provider.read(key)),
+            Ok(Ok(Some(first.clone())))
+        );
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
+        let other_key = ObjectId(object_id.0 + 1);
+        assert_eq!(
+            storage.with_active_snapshot(|_, provider| {
+                provider.compare_and_replace(other_key, Some(first.revision), b"wrong key")
+            }),
+            Ok(ConditionalWriteOutcome::NotApplied {
+                error: SingleObjectSnapshotStorageError::ObjectIdMismatch
+            })
+        );
+        assert!(!path.join(format!("{:016x}", other_key.0)).exists());
+        assert_eq!(fs::read(&object_path).unwrap(), legacy_bytes);
+
         let stale = storage
             .with_active_snapshot(|key, provider| {
                 assert_eq!(
@@ -1447,6 +1518,8 @@ mod tests {
                 current_revision: Some(Revision::new(2).unwrap())
             }
         );
+        let migrated_bytes = fs::read(&object_path).unwrap();
+        assert!(migrated_bytes.starts_with(b"NAGSNP01"));
         drop(storage);
 
         let mut reopened = ProfileSnapshotStorage::open_notes(
@@ -1460,6 +1533,7 @@ mod tests {
                 b"updated-index".to_vec()
             ))))
         );
+        assert_eq!(fs::read(&object_path).unwrap(), migrated_bytes);
         owner.revoke().unwrap();
         assert_eq!(
             reopened.with_active_snapshot(|_, _| -> () { panic!("revoked Notes snapshot used") }),
@@ -2031,6 +2105,184 @@ mod tests {
             }
             owners.end_for_next_session().unwrap();
         }
+    }
+
+    #[test]
+    fn refused_terminal_bundle_stays_unavailable_after_other_apps_reattach() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let notes = attach_fixture(&mut owners.notes);
+        assert_eq!(notes.with_active(|| 1), Ok(1));
+        assert_eq!(
+            terminal.with_active(|| panic!("old Terminal storage effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_files_root_fixture(owners: &mut AppStorageOwners) -> ProfileFilesRoot {
+        let (directory, _peer) = UnixStream::pair().unwrap();
+        *owners.user_files() = ProfileVolumeAppOwner::verified_fixture_for(
+            AppStorageKind::UserFiles,
+            "principal",
+            "profile",
+            directory.into(),
+            ObjectId(42),
+        );
+        owners.user_files().issue_files_root().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_terminal_does_not_keep_the_old_user_files_root_active() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let files = attach_files_root_fixture(&mut owners);
+        assert_eq!(files.with_active_root(|_| 1), Ok(1));
+
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+        assert_eq!(
+            files.with_active_root(|_| panic!("old Files root effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert_eq!(
+            owners.user_files().status(),
+            ProfileVolumeNotesOwnerStatus::Pending
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_root_can_reattach_without_reactivating_the_ended_root() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        let old_root = attach_files_root_fixture(&mut owners);
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let new_root = attach_files_root_fixture(&mut owners);
+        assert_eq!(new_root.with_active_root(|_| 1), Ok(1));
+        assert_eq!(
+            old_root.with_active_root(|_| panic!("old Files root reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[test]
+    fn a_later_calendar_failure_still_stops_when_terminal_is_already_refused() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let notes = attach_fixture(&mut owners.notes);
+        let calendar = attach_fixture(&mut owners.calendar);
+        poison(&calendar);
+        assert_eq!(
+            owners.end_for_next_session(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(
+            notes.with_active(|| ()),
+            Err(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert!(owners.terminal_is_refused());
+        assert_eq!(
+            owners.calendar().status(),
+            ProfileVolumeNotesOwnerStatus::Ended
+        );
+    }
+
+    #[test]
+    fn terminal_and_settings_logout_failures_still_end_notes_and_calendar() {
+        let (mut owners, [notes, settings, calendar, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        poison(&settings);
+
+        assert_eq!(
+            owners.end_for_next_session(),
+            Err(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        for bundle in [notes, calendar] {
+            assert_eq!(
+                bundle.with_active(|| panic!("bundle from failed logout")),
+                Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+            );
+        }
+        assert!(owners.terminal_is_refused());
+        assert_eq!(
+            owners.settings().status(),
+            ProfileVolumeNotesOwnerStatus::Ended
+        );
+    }
+
+    #[test]
+    fn terminal_refusal_does_not_skip_revocation_of_the_next_session() {
+        let (mut owners, [_, _, _, terminal]) = app_storage_fixture();
+        poison(&terminal);
+        owners.end_for_next_session().unwrap();
+
+        let settings = attach_fixture(&mut owners.settings);
+        let calendar = attach_fixture(&mut owners.calendar);
+        owners.revoke().unwrap();
+        owners.end().unwrap();
+        for bundle in [settings, calendar] {
+            assert_eq!(
+                bundle.with_active(|| panic!("revoked storage effect")),
+                Err::<(), _>(ProfileVolumeNotesOwnerError::Revoked)
+            );
+        }
+        assert!(owners.terminal_is_refused());
+    }
+
+    #[test]
+    fn ordinary_session_with_no_terminal_attachment_does_not_refuse_later_terminal() {
+        let mut owners = AppStorageOwners::pending();
+        let notes = attach_fixture(&mut owners.notes);
+        owners.end_for_next_session().unwrap();
+
+        assert!(!owners.terminal_is_refused());
+        assert_eq!(
+            notes.with_active(|| panic!("old Notes storage effect")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+        assert_eq!(
+            attach_fixture(&mut owners.terminal).with_active(|| 1),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn ordinary_terminal_storage_reattaches_without_reviving_the_old_bundle() {
+        let (mut owners, [_, _, _, old]) = app_storage_fixture();
+        owners.end_for_next_session().unwrap();
+        let new = attach_fixture(&mut owners.terminal);
+
+        assert!(!owners.terminal_is_refused());
+        assert_eq!(new.with_active(|| 1), Ok(1));
+        assert_eq!(
+            old.with_active(|| panic!("old Terminal bundle reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Ended)
+        );
+    }
+
+    #[test]
+    fn previously_refused_terminal_does_not_close_a_new_owners_terminal() {
+        let (mut original, [_, _, _, old]) = app_storage_fixture();
+        poison(&old);
+        original.end_for_next_session().unwrap();
+        let (replacement, [_, _, _, fresh]) = app_storage_fixture();
+
+        assert!(original.terminal_is_refused());
+        assert!(!replacement.terminal_is_refused());
+        assert_eq!(
+            old.with_active(|| panic!("refused Terminal bundle reactivated")),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(fresh.with_active(|| 1), Ok(1));
     }
 
     #[test]

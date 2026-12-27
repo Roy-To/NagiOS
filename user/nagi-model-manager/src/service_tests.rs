@@ -517,22 +517,81 @@ fn measured_pressure_unloads_and_recovery_permits_a_new_load() {
         ))
     );
     assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.artifacts.opens.get(), 1);
+
+    service
+        .set_measured_resource_budget(measured_budget(MeasuredMemory::Unavailable))
+        .unwrap();
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                request_id: 3,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        ),
+        Err(ModelServiceError::MemoryAdmission(
+            MemoryAdmissionError::Unavailable
+        ))
+    );
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.unload_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
 
     service
         .set_measured_resource_budget(measured_budget(MeasuredMemory::Available {
             available_bytes: minimum,
         }))
         .unwrap();
+    assert_eq!(service.artifacts.opens.get(), 1);
     service
         .generate(
             &ModelRequest {
-                request_id: 3,
+                request_id: 4,
                 ..request(&cap)
             },
             &NeverCancel,
         )
         .unwrap();
+    assert_eq!(service.artifacts.opens.get(), 2);
     assert_eq!(service.backend().fake.load_count, 2);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+}
+
+#[test]
+fn recovered_memory_does_not_reopen_a_model_when_pressure_unload_failed() {
+    let cap = capability();
+    let mut service = fixture_backend(vec![1], |backend| {
+        backend.fake.unload_error = Some(RuntimeError::UnloadFailed);
+    });
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+
+    let pressure = measured_budget(MeasuredMemory::Available { available_bytes: 0 });
+    assert_eq!(
+        service.set_measured_resource_budget(pressure),
+        Err(RuntimeError::UnloadFailed.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Disabled);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+
+    let recovered = measured_budget(MeasuredMemory::Available {
+        available_bytes: service.model.manifest().resources.minimum_ram_bytes,
+    });
+    service.set_measured_resource_budget(recovered).unwrap();
+    assert_eq!(
+        service.generate(
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        ),
+        Err(RuntimeError::BackendUnavailable.into())
+    );
+    assert_eq!(service.state(), LifecycleState::Disabled);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.backend().unloads.get(), 1);
 }
 
 #[test]
@@ -969,7 +1028,7 @@ fn structured_requests_keep_a_session_on_missing_schema_but_retire_it_on_bad_out
 }
 
 #[test]
-fn load_failure_leaves_no_resident_session() {
+fn load_failure_leaves_no_resident_session_and_a_retry_reopens_the_artifact() {
     let mut service = fixture_backend(vec![1], |backend| {
         backend.fake.load_error = Some(RuntimeError::LoadFailed)
     });
@@ -980,6 +1039,25 @@ fn load_failure_leaves_no_resident_session() {
     );
     assert_eq!(service.state(), LifecycleState::Failed);
     assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.artifacts.opens.get(), 1);
+    assert_eq!(service.backend().fake.infer_count, 0);
+    assert_eq!(service.backend().unloads.get(), 0);
+
+    service.runtime.backend_mut_for_proof_test().fake.load_error = None;
+    let reply = service
+        .generate(
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+    assert_eq!(reply.request_id, 2);
+    assert_eq!(service.artifacts.opens.get(), 2);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    assert_eq!(service.state(), LifecycleState::Ready);
 }
 
 #[test]
@@ -996,6 +1074,23 @@ fn unload_failure_disables_the_service_instead_of_loading_another_context() {
         Err(RuntimeError::BackendUnavailable.into())
     );
     assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 1);
+    assert_eq!(service.backend().unloads.get(), 1);
+
+    service
+        .runtime
+        .backend_mut_for_proof_test()
+        .fake
+        .unload_error = None;
+    service.unload().unwrap();
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.backend().unloads.get(), 2);
+    assert_eq!(service.state(), LifecycleState::Disabled);
+    assert_eq!(
+        service.generate(&request(&cap), &NeverCancel),
+        Err(RuntimeError::BackendUnavailable.into())
+    );
+    assert_eq!(service.artifacts.opens.get(), 1);
 }
 
 #[test]
@@ -1003,13 +1098,80 @@ fn dropping_the_service_unloads_once_and_unload_is_idempotent() {
     let mut service = service();
     let unloads = service.backend().unloads.clone();
     let cap = capability();
+    assert_eq!(service.artifacts.opens.get(), 0);
+    assert_eq!(service.backend().fake.load_count, 0);
     service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(service.artifacts.opens.get(), 1);
     service.unload().unwrap();
     service.unload().unwrap();
     assert_eq!(unloads.get(), 1);
-    service.generate(&request(&cap), &NeverCancel).unwrap();
+    assert_eq!(service.state(), LifecycleState::Unloaded);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+    assert_eq!(service.artifacts.opens.get(), 1);
+
+    for request_id in [2, 3] {
+        service
+            .generate(
+                &ModelRequest {
+                    request_id,
+                    ..request(&cap)
+                },
+                &NeverCancel,
+            )
+            .unwrap();
+        assert_eq!(service.artifacts.opens.get(), 2);
+        assert_eq!(service.backend().fake.load_count, 2);
+    }
     drop(service);
     assert_eq!(unloads.get(), 2);
+}
+
+#[test]
+fn reload_after_unload_requires_a_new_read_of_the_model_artifact() {
+    let mut service = service();
+    let cap = capability();
+    service.generate(&request(&cap), &NeverCancel).unwrap();
+    service.unload().unwrap();
+
+    service.artifacts.missing = true;
+    let missing_request = ModelRequest {
+        request_id: 2,
+        ..request(&cap)
+    };
+    assert_eq!(
+        service.generate(&missing_request, &NeverCancel),
+        Err(RuntimeError::ArtifactUnavailable.into())
+    );
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+
+    service.artifacts.missing = false;
+    let original = service.artifacts.bytes[0];
+    service.artifacts.bytes[0] = original.wrapping_add(1);
+    let modified_request = ModelRequest {
+        request_id: 3,
+        ..request(&cap)
+    };
+    assert_eq!(
+        service.generate(&modified_request, &NeverCancel),
+        Err(RuntimeError::IntegrityMismatch.into())
+    );
+    assert_eq!(service.backend().fake.load_count, 1);
+    assert_eq!(service.backend().fake.infer_count, 1);
+    assert_eq!(service.resource_report().loaded_model_sessions, 0);
+
+    service.artifacts.bytes[0] = original;
+    let fresh_request = ModelRequest {
+        request_id: 4,
+        input: "new question after reload",
+        ..request(&cap)
+    };
+    let response = service.generate(&fresh_request, &NeverCancel).unwrap();
+    assert_eq!(response.request_id, 4);
+    assert!(response.text.ends_with("new question after reload"));
+    assert_eq!(service.artifacts.opens.get(), 4);
+    assert_eq!(service.backend().fake.load_count, 2);
+    assert_eq!(service.state(), LifecycleState::Ready);
 }
 
 #[test]

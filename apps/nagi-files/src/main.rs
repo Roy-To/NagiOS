@@ -1,11 +1,12 @@
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 use nagi_files::localization::{self, Locale};
 use nagi_files::{
-    Actor, CancellationToken, CapabilityGrant, CapabilityRight, CapabilitySet, FileName, FilesApp,
-    FilesError, FilesErrorKind, FilesSearchProvider, FilesService, Location, SandboxProvider,
-    preview_cli, render_three_pane,
+    preview_cli, render_three_pane, Actor, CancellationToken, CapabilityGrant, CapabilityRight,
+    CapabilitySet, FileName, FilesApp, FilesError, FilesErrorKind, FilesSearchProvider,
+    FilesService, Location, LocationItem, ResourceId, SandboxProvider,
 };
 
 fn main() {
@@ -59,9 +60,10 @@ fn run() -> Result<(), String> {
     app.refresh(&mut service)
         .map_err(|error| localized_error(locale, &error))?;
     let search = FilesSearchProvider::default();
+    let mut uncertain_saves = BTreeSet::new();
 
     println!(
-        "{} — sandbox: {} (host preview; Nagi target integration: not run)",
+        "{} - sandbox: {} (host preview; Nagi target integration: not run)",
         localization::text(locale, "files.title").unwrap_or("Files"),
         service.provider().sandbox_root().map_or_else(
             || "authorized directory FD".to_owned(),
@@ -90,12 +92,19 @@ fn run() -> Result<(), String> {
             line,
             &mut service,
             &mut app,
-            report_operation,
+            |result| {
+                if result.action_id == "files.open" {
+                    for resource in &result.affected {
+                        uncertain_saves.remove(resource);
+                    }
+                }
+                report_operation(result);
+            },
             |contents| println!("{contents}"),
         );
         if let Some(result) = common_result {
             if let Err(error) = result {
-                println!("{}", localized_error(locale, &error));
+                report_preview_error(&mut app, locale, &error, false);
             }
             continue;
         }
@@ -120,7 +129,7 @@ fn run() -> Result<(), String> {
                 app.state.toggle_inspector();
                 Ok(())
             }
-            "save" => save_selected(&mut service, &mut app, rest),
+            "save" => save_selected(&mut service, &mut app, rest, &mut uncertain_saves),
             "rename" => rename_item(&mut service, &mut app, rest),
             "copy" => copy_item(&mut service, &mut app, rest),
             "move" => move_item(&mut service, &mut app, rest),
@@ -135,10 +144,15 @@ fn run() -> Result<(), String> {
             _ => Err(FilesError::new(FilesErrorKind::InvalidLocation)),
         };
         if let Err(error) = result {
-            println!("{}", localized_error(locale, &error));
+            report_preview_error(&mut app, locale, &error, command == "save");
         }
     }
     Ok(())
+}
+
+fn save_requires_reopen_message(locale: Locale) -> &'static str {
+    localization::text(locale, "files.preview.save_requires_reopen")
+        .expect("save recovery message exists in the English catalog")
 }
 
 fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
@@ -170,23 +184,34 @@ fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
 }
 
 fn render(app: &FilesApp, locale: Locale) {
-    let layout = app.state.layout();
-    let here = app
-        .state
-        .breadcrumbs
-        .iter()
-        .map(|item| item.label.as_str())
-        .collect::<Vec<_>>()
-        .join(" / ");
+    let here = render_breadcrumbs(&app.state.breadcrumbs, locale);
     println!("\n{here}");
-    println!(
-        "{}",
-        render_three_pane(
-            &layout,
-            localization::text(locale, "files.empty").unwrap_or("This folder is empty."),
-            locale
-        )
-    );
+    println!("{}", render_listing(app, locale));
+}
+
+fn render_listing(app: &FilesApp, locale: Locale) -> String {
+    let layout = app.state.layout();
+    let message = match app.state.load_state {
+        nagi_files::ViewLoadState::Error(kind) => localized_error(locale, &FilesError::new(kind)),
+        _ => localization::text(locale, "files.empty")
+            .unwrap_or("This folder is empty.")
+            .to_owned(),
+    };
+    render_three_pane(&layout, &message, locale)
+}
+
+fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
+    items
+        .iter()
+        .map(|item| {
+            if item.location.is_root() {
+                localization::text(locale, "files.sidebar.home").unwrap_or(&item.label)
+            } else {
+                item.label.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 fn print_help() {
@@ -203,6 +228,7 @@ fn save_selected<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAut
     service: &mut FilesService<P, A>,
     app: &mut FilesApp,
     contents: &str,
+    uncertain_saves: &mut BTreeSet<ResourceId>,
 ) -> Result<(), FilesError> {
     if contents.is_empty() {
         return Err(FilesError::new(FilesErrorKind::InvalidName));
@@ -219,7 +245,17 @@ fn save_selected<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAut
         .find(|entry| entry.id == selected_id)
         .cloned()
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
-    let (saved, result) = service.write_file(&source, contents.as_bytes(), Actor::User)?;
+    if uncertain_saves.contains(&source.id) {
+        return Err(FilesError::new(FilesErrorKind::PartialFailure).at(source.child_location()));
+    }
+    let (saved, result) = service
+        .write_file(&source, contents.as_bytes(), Actor::User)
+        .map_err(|error| {
+            if error.kind == FilesErrorKind::PartialFailure {
+                uncertain_saves.insert(source.id);
+            }
+            error
+        })?;
     report_operation(&result);
     if let Some(entry) = app
         .state
@@ -258,20 +294,17 @@ fn copy_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
 ) -> Result<(), FilesError> {
     let mut parts = value.splitn(3, ' ');
     let index = parts.next().unwrap_or("");
-    let destination =
-        preview_cli::resolve_location(&app.state.location, parts.next().unwrap_or(""))?;
-    let name = match parts.next() {
-        Some(name) => FileName::parse(name)?,
-        None => app.state.entries[preview_cli::parse_index(index, app.state.entries.len())?]
-            .name
-            .clone(),
-    };
+    let destination = transfer_destination(&app.state.location, parts.next())?;
     let entry = app
         .state
         .entries
         .get(preview_cli::parse_index(index, app.state.entries.len())?)
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
         .clone();
+    let name = match parts.next() {
+        Some(name) => FileName::parse(name)?,
+        None => entry.name.clone(),
+    };
     let (_, result) = service.copy(
         &entry,
         &destination,
@@ -290,8 +323,7 @@ fn move_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
 ) -> Result<(), FilesError> {
     let mut parts = value.splitn(3, ' ');
     let index = parts.next().unwrap_or("");
-    let destination =
-        preview_cli::resolve_location(&app.state.location, parts.next().unwrap_or(""))?;
+    let destination = transfer_destination(&app.state.location, parts.next())?;
     let entry = app
         .state
         .entries
@@ -305,6 +337,13 @@ fn move_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
     let (_, result) = service.move_item(&entry, &destination, &name, Actor::User)?;
     report_operation(&result);
     app.refresh(service)
+}
+
+fn transfer_destination(base: &Location, value: Option<&str>) -> Result<Location, FilesError> {
+    let value = value
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+    preview_cli::resolve_location(base, value)
 }
 
 fn duplicate_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
@@ -402,9 +441,10 @@ fn permanently_delete<P: nagi_files::FilesystemProvider, A: nagi_files::Capabili
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
     let challenge = service.request_permanent_delete(item.id)?;
     print!(
-        "{} [y/N] ",
+        "{} {:?} [y/N] ",
         localization::text(locale, "files.confirm.permanent_delete")
-            .unwrap_or("Delete permanently?")
+            .unwrap_or("Delete permanently?"),
+        item.original_location.as_str(),
     );
     io::stdout()
         .flush()
@@ -446,7 +486,7 @@ fn print_search<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuth
             record.kind,
             record
                 .size_bytes
-                .map_or("—".to_owned(), |n| format!("{n} B"))
+                .map_or("-".to_owned(), |n| format!("{n} B"))
         );
     }
     Ok(())
@@ -465,4 +505,86 @@ fn report_operation(result: &nagi_files::OperationResult) {
 
 fn localized_error(locale: Locale, error: &FilesError) -> String {
     localization::error_message(locale, error)
+}
+
+fn report_preview_error(app: &mut FilesApp, locale: Locale, error: &FilesError, save_command: bool) {
+    if error.kind == FilesErrorKind::PartialFailure {
+        app.state.navigate_to(app.state.location.clone());
+        app.state.load_state = nagi_files::ViewLoadState::Error(error.kind);
+    }
+    if save_command && error.kind == FilesErrorKind::PartialFailure {
+        println!("{}", save_requires_reopen_message(locale));
+    } else {
+        println!("{}", localized_error(locale, error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagi_files::{InMemoryProvider, ViewLoadState};
+
+    #[test]
+    fn preview_requires_a_fresh_listing_after_partial_failure() {
+        let mut provider = InMemoryProvider::new();
+        let folder = Location::parse("archive").unwrap();
+        provider.insert_folder(&folder).unwrap();
+        let location = Location::parse("archive/report.txt").unwrap();
+        let entry = provider.insert_file(&location, b"before").unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            folder.clone(),
+            CapabilityRight::Enumerate,
+        )]);
+        let mut service = FilesService::new(provider, rights);
+        let mut app = FilesApp::new(folder.clone());
+        app.refresh(&mut service).unwrap();
+        app.state.select(entry.id, false).unwrap();
+
+        report_preview_error(
+            &mut app,
+            Locale::EnUs,
+            &FilesError::new(FilesErrorKind::Conflict),
+            false,
+        );
+        assert_eq!(app.state.focused, Some(entry.id));
+        report_preview_error(
+            &mut app,
+            Locale::EnUs,
+            &FilesError::new(FilesErrorKind::PartialFailure),
+            false,
+        );
+        assert_eq!(app.state.location, folder);
+        assert!(app.state.entries.is_empty());
+        assert!(app.state.selected.is_empty());
+        assert_eq!(
+            app.state.load_state,
+            ViewLoadState::Error(FilesErrorKind::PartialFailure)
+        );
+        let failed_listing = render_listing(&app, Locale::EnUs);
+        let error = FilesError::new(FilesErrorKind::PartialFailure);
+        assert!(failed_listing.contains(&localized_error(Locale::EnUs, &error)));
+        assert!(!failed_listing.contains("This folder is empty."));
+
+        app.refresh(&mut service).unwrap();
+        assert!(render_listing(&app, Locale::EnUs).contains("report.txt"));
+        assert_eq!(app.state.entries[0].id, entry.id);
+        assert_eq!(app.state.focused, None);
+    }
+
+    #[test]
+    fn render_breadcrumbs_localizes_japanese_root() {
+        let items = [
+            LocationItem {
+                label: "Home".to_owned(),
+                location: Location::root(),
+            },
+            LocationItem {
+                label: "保存資料".to_owned(),
+                location: Location::parse("保存資料").unwrap(),
+            },
+        ];
+
+        assert_eq!(render_breadcrumbs(&items, Locale::JaJp), "ホーム / 保存資料");
+        assert_eq!(render_breadcrumbs(&items, Locale::EnUs), "Home / 保存資料");
+    }
 }

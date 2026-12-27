@@ -457,6 +457,17 @@ fn tab_opens_search_whatever_became_of_the_app_list() {
 }
 
 #[test]
+fn the_drawn_search_hint_has_a_button_outline() {
+    for locale in LOCALES {
+        let frame = ready(locale, apps(3)).frame();
+        let image = draw_home(&frame, 320, 200);
+        let (x, y) = find(&image, &frame.search_key, ColorRole::TextSecondary)
+            .expect("the Search entry is readable");
+        assert_eq!(pixel(&image, x - 2, y - 2), Some(rgba(ColorRole::Border)));
+    }
+}
+
+#[test]
 fn the_search_hint_never_displaces_anything_else() {
     for locale in LOCALES {
         let mut screen = ready(locale, apps(3));
@@ -638,9 +649,7 @@ fn every_message_home_can_show_has_glyphs() {
                 "home.key_search",
             ];
             let app = key.starts_with("app.") && !key.ends_with(".description");
-            // The shared font has no U+30CA yet, which this one name needs.
-            let known = locale == Locale::JaJp && key == "app.terminal";
-            let drawn = own.contains(&key) || (app && !known);
+            let drawn = own.contains(&key) || app;
             let missing = |character: &char| drawn && glyph(*character) == MISSING_GLYPH;
             let missing: String = message.chars().filter(missing).collect();
             assert!(missing.is_empty(), "{key}: {missing:?} in {message:?}");
@@ -649,11 +658,118 @@ fn every_message_home_can_show_has_glyphs() {
 }
 
 #[test]
+fn localized_home_tiles_keep_their_drawn_label_bound_to_the_same_app_id() {
+    let files_id = AppId::from_identifier(b"org.nagi.files");
+    let notes_id = AppId::from_identifier(b"org.nagi.notes");
+    let known: Vec<HomeApp> = snapshot(demo_app_registry(), demo_capabilities())
+        .apps
+        .into_iter()
+        .filter(|app| [files_id, notes_id].contains(&app.descriptor.app_id))
+        .collect();
+    assert_eq!(known.len(), 2);
+
+    for (locale, files, notes) in [
+        (Locale::EnUs, "Files", "Notes"),
+        (Locale::JaJp, "ファイル", "ノート"),
+    ] {
+        let frame = ready(locale, known.clone()).frame();
+        let (image, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
+        for (id, label) in [(files_id, files), (notes_id, notes)] {
+            let row = frame.rows.iter().find(|row| row.app_id == id).unwrap();
+            assert_eq!(row.name, label);
+            let (x, y) =
+                find(&image, label, ColorRole::TextSecondary).expect("localized tile text");
+            let target = targets
+                .iter()
+                .find(|target| target.contains(x as u16, y as u16))
+                .unwrap();
+            assert_eq!(target.id, id);
+        }
+    }
+}
+
+#[test]
+fn terminal_app_name_draws_the_desktop_label_in_both_locales() {
+    let terminal_id = AppId::from_identifier(b"com.nagi.terminal");
+    let terminal = snapshot(demo_app_registry(), demo_capabilities())
+        .apps
+        .into_iter()
+        .find(|app| app.descriptor.app_id == terminal_id)
+        .unwrap();
+
+    for locale in LOCALES {
+        let screen = ready(locale, vec![terminal.clone()]);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[0].name, "Terminal");
+        let image = draw_home(&frame, 320, 200);
+        assert!(find(&image, "Terminal", ColorRole::TextSecondary).is_some());
+    }
+}
+
+#[test]
+fn terminal_search_renders_the_same_app_label_as_home_in_each_locale() {
+    use crate::registry::AppSearchProvider;
+    use crate::{SearchContext, SearchIdentity, SearchScreen};
+
+    let terminal_id = AppId::from_identifier(b"com.nagi.terminal");
+    let registry = Arc::new(demo_app_registry());
+    let provider = AppSearchProvider::new(registry.clone(), true);
+    let controller = HomeController::new(
+        registry,
+        Arc::new(FixtureHomeSource::new(HomeData::default())),
+        Arc::new(SearchCoordinator::new(Duration::from_millis(100), 10)),
+        vec![Arc::new(provider)],
+        true,
+    );
+    for locale in LOCALES {
+        let snapshot = controller.snapshot(locale, demo_capabilities()).unwrap();
+        let home = ready(locale, snapshot.apps).frame();
+        let label = home
+            .rows
+            .iter()
+            .find(|row| row.app_id == terminal_id)
+            .unwrap()
+            .name
+            .clone();
+        assert_eq!(label, "Terminal");
+
+        let mut search = SearchScreen::new(locale);
+        search.set_query(&label);
+        search.set_surface(320, 200);
+        let query = search
+            .begin(
+                controller.allocate_search_request_id(),
+                SearchContext::default(),
+                demo_capabilities(),
+            )
+            .unwrap();
+        let id = query.request_id;
+        let response = controller.search(query).unwrap();
+        let terminal = response
+            .results
+            .iter()
+            .find(|row| row.identity == SearchIdentity::App(terminal_id))
+            .unwrap();
+        let result_id = terminal.result_id;
+        assert!(search.receive(id, Ok(response)));
+        let frame = search.frame();
+        let row = frame
+            .rows
+            .iter()
+            .find(|row| row.result_id == result_id)
+            .unwrap();
+        assert_eq!(row.title, label);
+        assert!(!row.can_open, "availability belongs to the app descriptor");
+        assert!(find(&draw(&frame, 320, 200), &label, ColorRole::TextPrimary).is_some());
+    }
+}
+
+#[test]
 fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
     let mut screen = ready(Locale::EnUs, apps(9));
     screen.handle_key(KeyCode::End);
     let frame = screen.frame();
-    let (image, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+    let (image, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
     assert_eq!(
         targets.last().map(|hit| hit.id),
         frame.rows.last().map(|row| row.app_id)
@@ -669,6 +785,31 @@ fn home_pointer_targets_follow_the_drawn_apps_after_scrolling() {
         assert!(target.contains(x as u16, y as u16), "{}", row.name);
         assert!(!target.contains(0, y as u16));
     }
-    let (_, tiny_targets) = super::home::draw_home_with_targets(&frame, 24, 200);
+    let (_, tiny_targets, _) = super::home::draw_home_with_targets(&frame, 24, 200);
     assert!(tiny_targets.is_empty());
+}
+
+#[test]
+fn home_focus_and_click_target_return_when_the_selected_app_title_fits() {
+    let mut installed = apps(1);
+    installed[0].descriptor.manifest_name_fallback = Some("カレンダー".to_owned());
+    let app_id = installed[0].descriptor.app_id;
+    let mut frame = ready(Locale::JaJp, installed).frame();
+    frame.rows[0].selected = false;
+    let (plain, _, _) = super::home::draw_home_with_targets(&frame, 50, 200);
+    frame.rows[0].selected = true;
+    let (narrow, targets, _) = super::home::draw_home_with_targets(&frame, 50, 200);
+    assert!(targets.is_empty());
+    assert!(!narrow.shows_selection);
+    assert!(narrow.rgba8 == plain.rgba8);
+
+    let (wide, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
+    assert!(wide.shows_selection);
+    let (x, y) = find(&wide, "カレンダー", ColorRole::TextPrimary).expect("visible app title");
+    let [target] = targets.as_slice() else {
+        panic!("expected only one app target");
+    };
+    assert_eq!(target.id, app_id);
+    assert!(target.contains(x as u16, y as u16));
+    assert_eq!(pixel(&wide, 8, y), Some(rgba(ColorRole::Focus)));
 }

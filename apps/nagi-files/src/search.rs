@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     CapabilityAuthorizer, EntryKind, FilesError, FilesErrorKind, FilesService, FilesystemProvider,
     Location, ResourceId,
@@ -58,16 +60,27 @@ impl FilesSearchProvider {
                     // reveal that their names or children exist.
                     continue;
                 }
+                Err(error)
+                    if depth > 0
+                        && matches!(
+                            error.kind,
+                            FilesErrorKind::NotFound
+                                | FilesErrorKind::NotDirectory
+                                | FilesErrorKind::SymlinkNotAllowed
+                        ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             for entry in entries {
                 let child = entry.child_location();
-                if (normalize_search_text(entry.name.as_str()).contains(&query)
-                    || normalize_search_text(child.as_str()).contains(&query)
+                if (normalize_search_text(entry.name.as_str()).contains(query.as_ref())
+                    || normalize_search_text(child.as_str()).contains(query.as_ref())
                     || entry
                         .tags
                         .iter()
-                        .any(|tag| normalize_search_text(tag).contains(&query)))
+                        .any(|tag| normalize_search_text(tag).contains(query.as_ref())))
                     && entry.kind != EntryKind::Symlink
                 {
                     match service.metadata(&child) {
@@ -87,6 +100,7 @@ impl FilesSearchProvider {
                                     | FilesErrorKind::PermissionRequired
                                     | FilesErrorKind::CapabilityUnavailable
                                     | FilesErrorKind::NotFound
+                                    | FilesErrorKind::NotDirectory
                                     | FilesErrorKind::SymlinkNotAllowed
                             ) => {}
                         Err(error) => return Err(error),
@@ -114,7 +128,14 @@ impl FilesSearchProvider {
 
 /// Match the shared Search query canonical form without retaining normalized
 /// user text. Japanese and all other non-ASCII-width scripts remain intact.
-fn normalize_search_text(value: &str) -> String {
+fn normalize_search_text(value: &str) -> Cow<'_, str> {
+    if value
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && !byte.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(value);
+    }
+
     let mut normalized = String::with_capacity(value.len());
     let mut prior_space = true;
     for character in value.chars() {
@@ -140,5 +161,23 @@ fn normalize_search_text(value: &str) -> String {
     if normalized.ends_with(' ') {
         normalized.pop();
     }
-    normalized
+    Cow::Owned(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_search_text;
+
+    #[test]
+    fn search_normalization_reuses_simple_ascii_and_preserves_unicode_rules() {
+        let simple = String::from("archive/plan.txt");
+        let normalized = normalize_search_text(&simple);
+        assert_eq!(normalized, simple);
+        assert_eq!(normalized.as_bytes().as_ptr(), simple.as_bytes().as_ptr());
+        assert_eq!(
+            normalize_search_text("　ＰＬＡＮ\tメモ / ÉTÉ  "),
+            "plan メモ / été"
+        );
+        assert_eq!(normalize_search_text("a\u{000b}b"), "a b");
+    }
 }

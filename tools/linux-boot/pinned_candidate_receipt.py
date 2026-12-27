@@ -4,9 +4,13 @@ import json
 from pathlib import Path
 import re
 
-from main_image_evidence import BUNDLE_FILES, evidence, require_guest_check
+from main_image_evidence import (
+    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check, require_input_acceptance,
+)
 
 ARTIFACTS = {*BUNDLE_FILES, "init"}
+OUTCOMES = ("success", "failed")
+COMMIT_ID = re.compile("[0-9a-f]{40}")
 
 
 def read(path):
@@ -20,7 +24,7 @@ def write(path, value):
 
 
 def begin(directory, candidate, workflow, run, attempt):
-    if any(not re.fullmatch("[0-9a-f]{40}", sha) for sha in (candidate, workflow)):
+    if any(not COMMIT_ID.fullmatch(sha) for sha in (candidate, workflow)):
         raise ValueError("expected full Git commit IDs")
     if run < 1 or attempt < 1:
         raise ValueError("expected a positive run ID and attempt")
@@ -30,8 +34,16 @@ def begin(directory, candidate, workflow, run, attempt):
     return receipt
 
 
-def complete(directory, run, attempt, outcome, build, flows, pins):
+def complete(directory, run, attempt, outcome, build, flows, pins, *, include_home=False):
+    if outcome not in OUTCOMES:
+        raise ValueError("expected a terminal run outcome")
     start = read(directory / "started.json")
+    if (not isinstance(start, dict) or start.get("state") != "started"
+            or any(not isinstance(start.get(key), str) or not COMMIT_ID.fullmatch(start[key])
+                   for key in ("source", "workflow_source"))
+            or any(type(start.get(key)) is not int or start[key] < 1
+                   for key in ("run_id", "run_attempt"))):
+        raise ValueError("invalid start receipt")
     if (start["run_id"], start["run_attempt"]) != (run, attempt):
         raise ValueError("attempt differs from start receipt")
     verified = (
@@ -41,20 +53,30 @@ def complete(directory, run, attempt, outcome, build, flows, pins):
                 for name, value in pins.items())
     )
     success = outcome == "success"
-    if success:
-        if not verified or set(flows) != {"en", "ja"}:
-            raise ValueError("successful run lacks matching bundle or guest evidence")
-        identity = {"source": start["source"], "artifacts": pins}
+    if success and (not verified or set(flows) != {"en", "ja"}):
+        raise ValueError("successful run lacks matching bundle or guest evidence")
+
+    identity = {"source": start["source"], "artifacts": pins}
+    require_flow = require_input_acceptance if include_home else require_guest_check
+    scope = "development_guest_input" if include_home else "development_guest"
+    outcomes = dict.fromkeys(flows, False)
+    if verified:
         for locale, result in flows.items():
-            if not isinstance(result, dict) or result.get("locale") != locale:
-                raise ValueError(f"guest evidence locale mismatch: {locale}")
-            require_guest_check(result, identity)
-    outcomes = {locale: isinstance(result, dict) and result.get("passed") is True
-                for locale, result in flows.items()}
+            try:
+                if locale not in ("en", "ja") or not isinstance(result, dict) or result.get("locale") != locale:
+                    raise ValueError(f"guest evidence locale mismatch: {locale}")
+                require_flow(result, identity)
+                outcomes[locale] = True
+            except ValueError:
+                if success:
+                    raise
     receipt = {**start, "state": "completed", "outcome": outcome,
-               "scope": "development_guest" if success else "incomplete",
+               "scope": scope if success else "incomplete",
                "artifacts": pins if verified else {}, "guest_flows": outcomes,
                "release_accepted": False}
+    if include_home and success:
+        receipt["input_observations"] = {locale: result["criteria"] for locale, result in flows.items()}
+        receipt["home_close_inputs"] = {locale: result["home_close_inputs"] for locale, result in flows.items()}
     write(directory / "completed.json", receipt)
     return receipt
 
@@ -68,9 +90,10 @@ def main():
     start.add_argument("workflow")
     finish = sub.add_parser("complete")
     finish.add_argument("directory", type=Path)
-    finish.add_argument("--outcome", choices=("success", "failed"), required=True)
+    finish.add_argument("--outcome", choices=OUTCOMES, required=True)
     finish.add_argument("--bundle", type=Path, required=True)
     finish.add_argument("--flows", type=Path, required=True)
+    finish.add_argument("--include-home", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -89,15 +112,22 @@ def main():
         if args.outcome == "success":
             build = read(args.bundle / "build.json")
             candidate = read(args.directory / "started.json")["source"]
-            pins = evidence(args.bundle, candidate)["artifacts"]
+            verify_bundle = input_acceptance_preflight if args.include_home else evidence
+            pins = verify_bundle(args.bundle, candidate)["artifacts"]
         flows = {}
         for locale in ("en", "ja"):
             result = args.flows / locale / "result.json"
-            if result.exists():
+            try:
                 flows[locale] = read(result)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                if args.outcome == "success":
+                    raise
+                flows[locale] = None
         print(json.dumps(
             complete(args.directory, args.run, args.attempt, args.outcome,
-                     build, flows, pins),
+                     build, flows, pins, include_home=args.include_home),
             sort_keys=True,
         ))
 
