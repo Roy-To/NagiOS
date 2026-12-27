@@ -36,6 +36,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
+compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
+
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -111,6 +114,8 @@ const STARTABLE: &[(AppId, &str)] = &[
     (AppId::Calendar, "org.nagi.calendar"),
     #[cfg(feature = "linux-home-app")]
     (AppId::Home, "org.nagi.home"),
+    #[cfg(feature = "linux-terminal-app")]
+    (AppId::Terminal, "org.nagi.terminal"),
 ];
 
 type AppLifecycle = ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord>;
@@ -141,6 +146,9 @@ pub(super) fn run(
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
     eprintln!("nagi-init: release Desktop entered");
+    // A mistyped test entry must not pass for a run without one.
+    #[cfg(linux_dev_terminal_session_end)]
+    crate::terminal_session_end_entry::selected().map_err(|_| BackendError::ProtocolViolation)?;
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
@@ -541,6 +549,24 @@ fn launch(
                     .map_err(|_| BackendError::TransportFailure)?
             }
             #[cfg(not(feature = "linux-calendar-app"))]
+            super::ProcessFilesystemPolicy::Application(root)
+        }
+        #[cfg(feature = "linux-terminal-app")]
+        AppId::Terminal => {
+            if storage.terminal_is_refused() {
+                super::log_pid1_stderr(format_args!(
+                    "nagi-init: Terminal was not opened: its storage could not be closed at an earlier sign-out; restart to use it"
+                ));
+                return Err(BackendError::Unavailable.into());
+            }
+            let root = authority
+                .request_profile_app_process_root(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileAppProcessRootKind::Terminal,
+                )
+                .and_then(|root| root.into_process_storage(app_id))
+                .map_err(|_| BackendError::IdentityRejected)?;
             super::ProcessFilesystemPolicy::Application(root)
         }
         #[cfg(feature = "linux-home-app")]
@@ -1017,6 +1043,11 @@ fn launch(
     let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
+    #[cfg(linux_dev_terminal_session_end)]
+    let mut test_revocation = crate::terminal_session_end_entry::RevokeWhileOpen::new(
+        crate::terminal_session_end_entry::selected().ok().flatten(),
+        app == AppId::Terminal,
+    );
     let mut surface_live = || {
         application_surface_is_live(
             frames.is_terminal(),
@@ -1169,6 +1200,12 @@ fn launch(
                 Ok(match console.next_desktop_input(wait)? {
                     DesktopInput::Idle => worker::KeyRecord::Quiet,
                     DesktopInput::Other => worker::KeyRecord::Other,
+                    #[cfg(linux_dev_terminal_session_end)]
+                    DesktopInput::Key(event)
+                        if test_revocation.takes_key(event.code, event.value == 1) =>
+                    {
+                        worker::KeyRecord::Quiet
+                    }
                     DesktopInput::Key(event) => worker::KeyRecord::Key(worker::AppKey {
                         code: event.code,
                         pressed: event.value == 1,
@@ -1206,6 +1243,18 @@ fn launch(
                 }
             }
             worker::KeyBatchEnd::Quiet | worker::KeyBatchEnd::Limit => {}
+        }
+        // Nothing else here reacts to it: the loop condition must notice.
+        #[cfg(linux_dev_terminal_session_end)]
+        if test_revocation.run(|| {
+            authority
+                .finish_release_session(
+                    login_lease,
+                    super::linux_initial_login_c2::ReleaseSessionEnd::Revoked,
+                )
+                .is_ok()
+        }) {
+            super::log_pid1_stderr(format_args!("NAGI_DEV_TERMINAL_SESSION_REVOKED"));
         }
     }
 

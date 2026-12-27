@@ -9,6 +9,9 @@ const SPDX_LICENSE_IDS: &str = include_str!("../data/spdx-license-ids.txt");
 const SPDX_EXCEPTION_IDS: &str = include_str!("../data/spdx-exception-ids.txt");
 pub const SPDX_LICENSE_LIST_VERSION: &str = "3.29.0";
 
+// Each open group recurses in the parser. Bound nesting before parsing.
+const MAX_SPDX_PARENTHESIS_DEPTH: usize = 64;
+
 pub fn assess_license_expression(value: Option<&str>) -> LicenseAssessment {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return LicenseAssessment::Unknown;
@@ -53,6 +56,7 @@ enum Token {
 
 fn tokenize(value: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
+    let mut depth = 0usize;
     let mut chars = value.chars().peekable();
     while let Some(ch) = chars.peek().copied() {
         if ch.is_whitespace() {
@@ -61,10 +65,15 @@ fn tokenize(value: &str) -> Option<Vec<Token>> {
         }
         match ch {
             '(' => {
+                if depth == MAX_SPDX_PARENTHESIS_DEPTH {
+                    return None;
+                }
+                depth += 1;
                 chars.next();
                 tokens.push(Token::LeftParen);
             }
             ')' => {
+                depth = depth.checked_sub(1)?;
                 chars.next();
                 tokens.push(Token::RightParen);
             }
@@ -94,7 +103,7 @@ fn tokenize(value: &str) -> Option<Vec<Token>> {
             }
         }
     }
-    (!tokens.is_empty()).then_some(tokens)
+    (depth == 0 && !tokens.is_empty()).then_some(tokens)
 }
 
 struct Parser {
@@ -218,6 +227,21 @@ mod tests {
         assert!(!is_spdx_expression("LicenseRef-Nagi-Custom"));
         assert!(!is_spdx_expression("DefinitelyNotAnSpdxId"));
         assert!(!is_spdx_expression("MIT WITH Not-A-Real-Exception"));
+    }
+
+    #[test]
+    fn limits_parenthesis_nesting_without_limiting_sibling_groups() {
+        let at_limit = format!("{}MIT{}", "(".repeat(64), ")".repeat(64));
+        assert!(is_spdx_expression(&at_limit));
+
+        let above_limit = format!("({at_limit})");
+        assert_eq!(
+            assess_license_expression(Some(&above_limit)),
+            LicenseAssessment::MalformedExpression(above_limit)
+        );
+
+        let sibling_groups = ["(MIT)"; 65].join(" OR ");
+        assert!(is_spdx_expression(&sibling_groups));
     }
 
     #[test]

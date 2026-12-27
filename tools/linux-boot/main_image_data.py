@@ -12,6 +12,7 @@ changes, these checks fail loudly instead of passing silently.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import struct
@@ -19,13 +20,201 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
+PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
+SNAPSHOT_MAGIC = b"NAGSNP01"
+MAX_PROFILE_NOTES_BYTES = 64 * 1024 * 1024
+MAX_NOTE_BYTES = 16 * 1024 * 1024
+MAX_NOTE_REVISIONS = 16_384
+SNAPSHOT_HEADER = struct.Struct("<8sQQ")
+INDEX_RECORD_HEADER = struct.Struct(">QQI")
+NOTES_METADATA_FIELDS = {
+    b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
+    b"updated-at-ms", b"revision", b"workspace-id", b"workspace-ids", b"tags",
+    b"deleted", b"body-byte-length", b"body-sha256", b"document-sha256",
+}
+NOTES_QUOTED_STRING = rb'"(?:[^"\\\x00]|\\["\\nrt])*"'
+NOTES_TAG_LIST = rb"\[(?:" + NOTES_QUOTED_STRING + rb"(?:, " + NOTES_QUOTED_STRING + rb")*)?\]"
+NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-f]{16}"(?:, "[0-9a-f]{16}")*)?\]'
+MAX_CALENDAR_BYTES = 16 * 1024 * 1024
+MAX_CALENDAR_ITEMS = 65_536
 BLOCK_ID = re.compile(r"<!--nagi:block-id=[0-9a-f]+-->\n?")
 
 
 class DataError(RuntimeError):
     pass
+
+
+def calendar_titles(stored: bytes) -> list[str]:
+    """Read event titles from the saved Calendar snapshot, in store order."""
+    if not stored:
+        return []
+    if stored.startswith(b"NAGSNP01"):
+        if len(stored) < 24:
+            raise DataError("truncated Calendar snapshot envelope")
+        revision, length = struct.unpack_from("<QQ", stored, 8)
+        if revision == 0 or length != len(stored) - 24:
+            raise DataError("invalid Calendar snapshot envelope")
+        stored = stored[24:]
+    return _read_calendar_snapshot(stored)
+
+
+class _CalendarReader:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.at = 0
+
+    def take(self, length: int) -> bytes:
+        end = self.at + length
+        if length < 0 or end > len(self.data):
+            raise DataError("truncated snapshot record")
+        value = self.data[self.at:end]
+        self.at = end
+        return value
+
+    def byte(self) -> int:
+        return self.take(1)[0]
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.take(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack("<Q", self.take(8))[0]
+
+    def i64(self) -> int:
+        return struct.unpack("<q", self.take(8))[0]
+
+    def count(self, maximum: int) -> int:
+        value = self.u32()
+        if value > maximum:
+            raise DataError("snapshot count exceeds its limit")
+        return value
+
+    def string(self, maximum: int) -> str:
+        raw = self.take(self.count(maximum))
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise DataError("snapshot text is not UTF-8") from error
+
+    def finish(self) -> None:
+        if self.at != len(self.data):
+            raise DataError("snapshot has trailing bytes")
+
+
+def _skip_option(reader: _CalendarReader, read: Callable[[_CalendarReader], object]) -> None:
+    present = reader.byte()
+    if present == 1:
+        read(reader)
+    elif present != 0:
+        raise DataError("invalid snapshot option")
+
+
+def _skip_owner(reader: _CalendarReader) -> None:
+    reader.u64()
+    _skip_option(reader, lambda item: item.u64())
+
+
+def _skip_key(reader: _CalendarReader) -> None:
+    kind = reader.byte()
+    if kind not in (0, 1, 2):
+        raise DataError("invalid occurrence key")
+    reader.i64()
+
+
+def _skip_schedule(reader: _CalendarReader) -> None:
+    kind = reader.byte()
+    if kind not in (0, 1, 2, 3):
+        raise DataError("invalid Calendar schedule")
+    start, end = reader.i64(), reader.i64()
+    if end <= start or (kind == 0 and end - start >= 1 << 63):
+        raise DataError("invalid Calendar time range")
+    if kind != 1:
+        return
+    reader.string(128)
+    if reader.byte() > 2 or reader.byte() > 2 or reader.byte() > 1:
+        raise DataError("invalid schedule choice")
+
+
+def _skip_recurrence(reader: _CalendarReader) -> None:
+    frequency = reader.byte()
+    if frequency == 1:
+        weekdays = reader.take(reader.count(7))
+        if len(weekdays) != len(set(weekdays)) or not weekdays or any(day > 6 for day in weekdays):
+            raise DataError("invalid Calendar recurrence weekdays")
+    elif frequency == 3:
+        reader.i64()
+    elif frequency not in (0, 2):
+        raise DataError("invalid recurrence frequency")
+    reader.u32()
+    bound = reader.byte()
+    if bound == 0:
+        reader.u32()
+    elif bound == 1:
+        _skip_key(reader)
+    else:
+        raise DataError("invalid recurrence bound")
+
+
+def _read_calendar_snapshot(snapshot: bytes) -> list[str]:
+    if len(snapshot) > MAX_CALENDAR_BYTES:
+        raise DataError("Calendar snapshot exceeds its size limit")
+    if len(snapshot) < 20 or snapshot[:4] != b"NCS1":
+        raise DataError("invalid Calendar snapshot header")
+    version, declared = struct.unpack("<II", snapshot[4:12])
+    if version != 1 or declared != len(snapshot) - 20:
+        raise DataError("invalid Calendar snapshot header")
+    payload = snapshot[20:]
+    checksum = 0xcbf29ce484222325
+    for byte in payload:
+        checksum = ((checksum ^ byte) * 0x100000001b3) & ((1 << 64) - 1)
+    if checksum != struct.unpack_from("<Q", snapshot, 12)[0]:
+        raise DataError("invalid Calendar snapshot checksum")
+    reader = _CalendarReader(payload)
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+        reader.string(4096)
+        _skip_option(reader, _skip_owner)
+    titles = []
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+        if reader.u64() == 0:
+            raise DataError("invalid Calendar event revision")
+        reader.take(16)
+        reader.string(128)
+        titles.append(reader.string(4096))
+        reader.string(65_536)
+        reader.string(4096)
+        _skip_option(reader, lambda item: item.string(4096))
+        for _ in range(reader.count(256)):
+            reader.string(4096)
+        _skip_schedule(reader)
+        _skip_option(reader, _skip_recurrence)
+        for _ in range(reader.count(4096)):
+            _skip_key(reader)
+        for _ in range(reader.count(4096)):
+            _skip_key(reader)
+            _skip_schedule(reader)
+        for _ in range(reader.count(256)):
+            if reader.byte() not in (0, 1):
+                raise DataError("invalid reminder")
+            reader.i64()
+        for _ in range(reader.count(256)):
+            reader.u64()
+        for _ in range(reader.count(256)):
+            reader.u64()
+        _skip_option(reader, _skip_owner)
+        if reader.byte() not in (0, 1, 2) or reader.byte() not in (0, 1):
+            raise DataError("invalid event state")
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+    for _ in range(reader.count(MAX_CALENDAR_ITEMS)):
+        reader.string(128)
+    reader.finish()
+    return titles
+
 
 
 @dataclass
@@ -57,55 +246,125 @@ class DataView:
 
     def event_titles(self, start: str) -> list[str]:
         """Titles in the newest Calendar snapshot that begin with start."""
-        found, prefix = [], start.encode()
-        at = self.calendar.find(prefix)
-        while at >= 0:
-            if at >= 4:
-                length = struct.unpack("<I", self.calendar[at - 4:at])[0]
-                if len(prefix) <= length <= 4096 and at + length <= len(self.calendar):
-                    found.append(self.calendar[at:at + length].decode(errors="replace"))
-            at = self.calendar.find(prefix, at + 1)
-        return found
+        return [title for title in calendar_titles(self.calendar) if title.startswith(start)]
 
     def event_count(self) -> int:
-        """How many events the newest Calendar snapshot holds (0 when there is none).
-
-        The stored object wraps the Calendar snapshot (magic NCS1, then a
-        20-byte header). Reads only the start of its payload: the calendars
-        (id, name, optional owner of an app id and an optional user id), then
-        the event count; see write_snapshot in
-        crates/nagi-calendar-core/src/snapshot_codec.rs.
-        """
-        start = self.calendar.find(b"NCS1")
-        if start < 0 or len(self.calendar) < start + 24:
-            return 0
-        at = start + 20
-
-        def u32() -> int:
-            nonlocal at
-            value = struct.unpack("<I", self.calendar[at:at + 4])[0]
-            at += 4
-            return value
-
-        for _ in range(u32()):
-            for _text in ("id", "name"):
-                length = u32()
-                at += length
-            if self.calendar[at]:  # owner
-                at += 1 + 8
-                at += 1 + (8 if self.calendar[at] else 0)
-            else:
-                at += 1
-        return u32()
+        """How many events the newest Calendar snapshot holds."""
+        return len(calendar_titles(self.calendar))
 
     def event(self, title: str) -> bool:
-        """True when the newest Calendar snapshot holds an event with this title."""
-        encoded = title.encode()
-        return struct.pack("<I", len(encoded)) + encoded in self.calendar
+        """True when the newest Calendar snapshot has this event title."""
+        return title in calendar_titles(self.calendar)
+
+
+def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, bytes], bytes]] | None:
+    """Read the length-framed revision history from the profile index."""
+    payload = memoryview(store)
+    if store.startswith(SNAPSHOT_MAGIC):
+        if len(store) < SNAPSHOT_HEADER.size:
+            raise DataError("truncated Notes snapshot envelope")
+        _, revision, length = SNAPSHOT_HEADER.unpack_from(store)
+        payload = payload[SNAPSHOT_HEADER.size:]
+        if revision == 0 or length != len(payload):
+            raise DataError("invalid Notes snapshot envelope")
+        if bytes(payload[:len(PROFILE_NOTES_MAGIC)]) != PROFILE_NOTES_MAGIC:
+            raise DataError("invalid profile Notes index header")
+    elif not store.startswith(PROFILE_NOTES_MAGIC):
+        return None
+    offset = len(PROFILE_NOTES_MAGIC)
+    if len(payload) < offset + 4 or len(payload) > MAX_PROFILE_NOTES_BYTES:
+        raise DataError("invalid profile Notes index size")
+    count = struct.unpack_from(">I", payload, offset)[0]
+    if count > MAX_NOTE_REVISIONS:
+        raise DataError("invalid profile Notes record count")
+    offset += 4
+    history = []
+    previous_id, previous_revision = -1, 0
+    for _ in range(count):
+        if len(payload) - offset < INDEX_RECORD_HEADER.size:
+            raise DataError("truncated profile Notes record")
+        object_id, revision, size = INDEX_RECORD_HEADER.unpack_from(payload, offset)
+        offset += INDEX_RECORD_HEADER.size
+        if object_id < previous_id or revision != (previous_revision + 1 if object_id == previous_id else 1):
+            raise DataError("invalid profile Notes record order")
+        if size > MAX_NOTE_BYTES or size > len(payload) - offset:
+            raise DataError("invalid profile Notes record size")
+        record = bytes(payload[offset:offset + size])
+        offset += size
+        try:
+            record.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise DataError("invalid UTF-8 in profile Notes record") from error
+        header, separator, body = record.partition(b"\n---\n")
+        if not separator or not header.startswith(b"---\n"):
+            raise DataError("invalid profile Notes record header")
+        lines = header.removeprefix(b"---\n").split(b"\n")
+        fields = {}
+        for line in lines:
+            key, colon, value = line.partition(b":")
+            key = key.strip()
+            if not colon or not key or key in fields:
+                raise DataError("invalid or duplicate profile Notes metadata")
+            fields[key] = value.strip()
+        # ProfileNotesIndex only accepts documents that round-trip through its
+        # current writer. The raw legacy index may still hold current v3 records.
+        if fields.get(b"nagi-notes-version") != b"3" or b"\r" in header:
+            raise DataError("unsupported profile Notes record version")
+        if fields.keys() != NOTES_METADATA_FIELDS:
+            raise DataError("missing or unknown profile Notes metadata")
+        timestamps = (fields[b"created-at-ms"], fields[b"updated-at-ms"])
+        if any(not re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})", value)
+               or int(value) >= 1 << 64 for value in timestamps):
+            raise DataError("invalid profile Notes timestamp")
+        if (not re.fullmatch(NOTES_QUOTED_STRING, fields[b"title"])
+                or not re.fullmatch(rb"-|[0-9a-f]{16}", fields[b"workspace-id"])
+                or not re.fullmatch(NOTES_WORKSPACE_LIST, fields[b"workspace-ids"])
+                or not re.fullmatch(NOTES_TAG_LIST, fields[b"tags"])):
+            raise DataError("invalid profile Notes title, workspace, or tags")
+        body_digest = hashlib.sha256(body).hexdigest().encode()
+        metadata = b"\n".join(line for line in lines
+                              if not line.startswith(b"document-sha256:"))
+        document = b"---\n" + metadata + b"\n---\n" + body
+        document_digest = hashlib.sha256(document).hexdigest().encode()
+        if fields.get(b"body-sha256") != body_digest or fields.get(b"document-sha256") != document_digest:
+            raise DataError("invalid profile Notes record digest")
+        expected = (f"{object_id:016x}".encode(), str(revision).encode(), str(len(body)).encode())
+        actual = tuple(fields.get(field) for field in (b"object-id", b"revision", b"body-byte-length"))
+        if actual != expected or b"title" not in fields or fields.get(b"deleted") not in (b"true", b"false"):
+            raise DataError("profile Notes record metadata disagrees with its payload")
+        history.append((object_id, revision, fields, body))
+        previous_id, previous_revision = object_id, revision
+    if offset != len(payload):
+        raise DataError("profile Notes index has trailing bytes")
+    return history
+
+
+def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
+    """Return the newest title and body for each live note."""
+    history = _profile_note_history(store)
+    if history is None:
+        return None
+    latest = {object_id: (fields, body) for object_id, _, fields, body in history}
+    return [(fields[b"title"], body) for fields, body in latest.values()
+            if fields[b"deleted"] == b"false"]
+
+
+def _decode_note_title(title: bytes) -> str:
+    escapes = {b'\\': b'\\', b'"': b'"', b'n': b'\n', b'r': b'\r', b't': b'\t'}
+    return re.sub(rb'\\(["\\nrt])', lambda match: escapes[match[1]], title[1:-1]).decode()
 
 
 def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
     """Every revision record in a Notes object file, oldest first."""
+    history = _profile_note_history(payload)
+    if history is not None:
+        return [(f"{object_id:016x}", Note(
+            title=_decode_note_title(fields[b"title"]),
+            body=BLOCK_ID.sub("", body.decode()).strip("\n"),
+            deleted=fields[b"deleted"] == b"true",
+            revision=revision,
+        )) for object_id, revision, fields, body in history]
+
     records = []
     for match in NOTES_HEADER.finditer(payload):
         fields = dict(line.split(": ", 1) for line in match.group(1).decode().splitlines()

@@ -13,7 +13,10 @@ use crate::domain::{AlbertReference, Block, BlockKind, NoteDocument, NoteSummary
 use crate::identity::{HostObjectIdSource, ObjectIdSource};
 use crate::markdown::{export_markdown, import_markdown};
 use crate::references::valid_web_url;
-use crate::session::{Clock, NoteSession, SessionError, SystemClock};
+use crate::session::{
+    normalize_tags, prepare_blocks, replace_workspace_list, Clock, NoteSession, SessionError,
+    SystemClock,
+};
 use crate::store::{NoteStore, StoreError};
 
 pub type OpenDocument = Arc<NoteSession>;
@@ -38,6 +41,11 @@ struct OpenDocuments {
 pub enum AppError {
     Store(StoreError),
     Session(SessionError),
+    /// The returned ID can be read back without repeating the write.
+    OneShotSave {
+        id: ObjectId,
+        source: SessionError,
+    },
     NotFound(ObjectId),
     Deleted(ObjectId),
     DocumentBusy(ObjectId),
@@ -50,6 +58,9 @@ impl fmt::Display for AppError {
         match self {
             Self::Store(error) => error.fmt(f),
             Self::Session(error) => error.fmt(f),
+            Self::OneShotSave { id, source } => {
+                write!(f, "could not confirm save for note {:016x}: {source}", id.0)
+            }
             Self::NotFound(id) => write!(f, "note {:016x} was not found", id.0),
             Self::Deleted(id) => write!(f, "note {:016x} is in the trash", id.0),
             Self::DocumentBusy(id) => {
@@ -201,18 +212,7 @@ impl NotesApp {
     ) -> Result<OpenDocument, AppError> {
         let title = title.into();
         let mut open = lock(&self.open_documents);
-        let mut selected = None;
-        for _ in 0..128 {
-            let id = self.ids.next_object_id();
-            if !open.sessions.contains_key(&id.0)
-                && !open.busy.contains(&id.0)
-                && self.store.load(id)?.is_none()
-            {
-                selected = Some(id);
-                break;
-            }
-        }
-        let id = selected.ok_or(AppError::IdAllocationFailed)?;
+        let id = self.available_note_id(&open)?;
         let note = NoteDocument::new(id, title, self.clock.now());
         let session = NoteSession::start(
             note,
@@ -401,27 +401,58 @@ impl NotesApp {
             .ok_or(StoreError::InvalidDocument(
                 "requested revision is unavailable",
             ))?;
-        let copy = self.create_note(format!("{} (copy)", prior.title))?;
-        let mut blocks = prior.blocks;
-        for block in &mut blocks {
-            block.id = self.ids.next_object_id();
-        }
-        copy.replace_blocks(blocks)?;
-        copy.set_workspace(prior.workspace_id)?;
-        copy.replace_workspaces(ActivityOrigin::User, prior.workspace_ids)?;
-        copy.set_tags(prior.tags)?;
-        copy.flush()?;
-        Ok(copy.note())
+        self.save_one_shot(|id| {
+            let mut copy =
+                NoteDocument::new(id, format!("{} (copy)", prior.title), self.clock.now());
+            let mut blocks = prior.blocks;
+            for block in &mut blocks {
+                block.id = self.ids.next_object_id();
+            }
+            copy.blocks = prepare_blocks(blocks)?;
+            copy.workspace_id = prior.workspace_id;
+            copy.workspace_ids.extend(prior.workspace_id);
+            replace_workspace_list(&mut copy, prior.workspace_ids);
+            copy.tags = normalize_tags(prior.tags);
+            Ok(copy)
+        })
     }
 
     pub fn import_markdown(&self, markdown: &str) -> Result<NoteDocument, AppError> {
-        let session = self.create_note("Untitled")?;
-        let current = session.note();
-        let imported = import_markdown(current.id, markdown, self.ids.as_ref(), self.clock.now());
-        session.set_title(imported.title)?;
-        session.replace_blocks(imported.blocks)?;
-        session.flush()?;
-        Ok(session.note())
+        self.save_one_shot(|id| {
+            let mut imported = import_markdown(id, markdown, self.ids.as_ref(), self.clock.now());
+            imported.blocks = prepare_blocks(imported.blocks)?;
+            Ok(imported)
+        })
+    }
+
+    /// Keep the ID reserved until the completed document is saved or its worker
+    /// has stopped. A failed one-shot write never leaves an editable draft.
+    fn save_one_shot(
+        &self,
+        build: impl FnOnce(ObjectId) -> Result<NoteDocument, SessionError>,
+    ) -> Result<NoteDocument, AppError> {
+        let id = {
+            let mut open = lock(&self.open_documents);
+            let id = self.available_note_id(&open)?;
+            open.busy.insert(id.0);
+            id
+        };
+        let result = build(id).map_err(AppError::from).and_then(|note| {
+            let session = NoteSession::start(
+                note,
+                Arc::clone(&self.store),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.activity),
+                self.debounce,
+                true,
+                ActivityOrigin::User,
+            )?;
+            session
+                .close()
+                .map_err(|source| AppError::OneShotSave { id, source })
+        });
+        self.finish_document_operation(id, false, false);
+        result
     }
 
     pub fn export_note(&self, id: ObjectId) -> Result<String, AppError> {
@@ -494,6 +525,19 @@ impl NotesApp {
         }
     }
 
+    fn available_note_id(&self, open: &OpenDocuments) -> Result<ObjectId, AppError> {
+        for _ in 0..128 {
+            let id = self.ids.next_object_id();
+            if !open.sessions.contains_key(&id.0)
+                && !open.busy.contains(&id.0)
+                && self.store.load(id)?.is_none()
+            {
+                return Ok(id);
+            }
+        }
+        Err(AppError::IdAllocationFailed)
+    }
+
     fn reserve_document(&self, id: ObjectId) -> Result<Option<OpenDocument>, AppError> {
         let mut open = lock(&self.open_documents);
         if !open.busy.insert(id.0) {
@@ -517,4 +561,126 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::InMemoryNoteStore;
+
+    struct FailedOneShotStore {
+        durable: InMemoryNoteStore,
+        applied: bool,
+        attempts: Mutex<Vec<ObjectId>>,
+    }
+
+    impl NoteStore for FailedOneShotStore {
+        fn list(&self, deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
+            self.durable.list(deleted)
+        }
+
+        fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+            self.durable.load(id)
+        }
+
+        fn load_revision(
+            &self,
+            id: ObjectId,
+            revision: u64,
+        ) -> Result<Option<NoteDocument>, StoreError> {
+            self.durable.load_revision(id, revision)
+        }
+
+        fn commit(&self, note: &NoteDocument, expected: u64) -> Result<NoteDocument, StoreError> {
+            lock(&self.attempts).push(note.id);
+            if self.applied {
+                self.durable.commit(note, expected)?;
+                Err(StoreError::OutcomeUnknown)
+            } else {
+                Err(StoreError::SnapshotNotApplied)
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_failure_keeps_storage_readable_by_the_issued_id() {
+        let mut observed = Vec::new();
+        for (restore, applied) in [(false, false), (true, false), (false, true), (true, true)] {
+            let store = Arc::new(FailedOneShotStore {
+                durable: InMemoryNoteStore::new(),
+                applied,
+                attempts: Mutex::new(Vec::new()),
+            });
+            let mut source = NoteDocument::new(ObjectId(0x808), "Source", crate::Timestamp(1));
+            source.blocks.push(Block::new(
+                ObjectId(0x809),
+                BlockKind::Paragraph("body".to_owned()),
+            ));
+            let source = store.durable.commit(&source, 0).unwrap();
+            let app = NotesApp::new(store.clone());
+            let result = if restore {
+                app.restore_as_copy(source.id, source.revision)
+            } else {
+                app.import_markdown("# Imported\n\nbody")
+            };
+            let Err(AppError::OneShotSave {
+                id: failed_id,
+                source: SessionError::SaveFailed(error),
+            }) = result
+            else {
+                panic!("the save failure and the issued note ID must be returned");
+            };
+            assert_eq!(
+                error.source,
+                if applied {
+                    StoreError::OutcomeUnknown
+                } else {
+                    StoreError::SnapshotNotApplied
+                }
+            );
+            let attempts = lock(&store.attempts).clone();
+            let [id] = attempts.as_slice() else {
+                panic!("attempted {attempts:?}");
+            };
+            assert_eq!(failed_id, *id);
+            let saved = store.load(*id).unwrap();
+            assert_eq!(saved.is_some(), applied);
+            assert_eq!(store.load(source.id).unwrap(), Some(source));
+            let visible = app.get_note(*id).ok().map(|note| note.revision);
+            let persisted = saved.map(|note| note.revision);
+            observed.push((
+                restore,
+                applied,
+                lock(&app.open_documents).sessions.len(),
+                visible,
+                persisted,
+            ));
+        }
+        assert_eq!(
+            observed,
+            vec![
+                (false, false, 0, None, None),
+                (true, false, 0, None, None),
+                (false, true, 0, Some(1), Some(1)),
+                (true, true, 0, Some(1), Some(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_shot_import_and_restore_copy_close_only_their_temp_sessions() {
+        let app = NotesApp::new(Arc::new(InMemoryNoteStore::new()));
+        let already_open = app.create_note("Already open").unwrap();
+        let existing_id = already_open.note().id;
+        let imported = app.import_markdown("# Imported\n\nbody").unwrap();
+        let copy = app.restore_as_copy(imported.id, imported.revision).unwrap();
+
+        let open = lock(&app.open_documents);
+        assert_eq!(open.sessions.len(), 1, "one-shot Notes sessions must close");
+        assert!(open.sessions.contains_key(&existing_id.0));
+        drop(open);
+        assert_eq!(app.get_note(imported.id).unwrap(), imported);
+        assert_eq!(app.get_note(copy.id).unwrap(), copy);
+        assert_eq!(copy.search_text(), "body");
+    }
 }

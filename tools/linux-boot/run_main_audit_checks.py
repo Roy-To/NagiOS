@@ -30,6 +30,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from main_image_data import DataError, calendar_titles, profile_note_records
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -66,16 +67,37 @@ def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
     def files(name: str) -> list[Path]:
         return sorted(path for path in (root / name).rglob("*") if path.is_file())
 
-    note_records = [path.read_bytes() for path in files("profile-notes-v1")
-                    if b"nagi-notes-version: " in path.read_bytes()]
-    newest = [newest_note_revision(record) for record in note_records]
-    title = f'title: "{NOTE_TITLE}"'.encode()
+    title = f'"{NOTE_TITLE}"'.encode()
+    note_title = note_body_edited = False
+    for path in files("profile-notes-v1"):
+        if path.name.startswith("."):
+            continue
+        store = path.read_bytes()
+        try:
+            notes = profile_note_records(store)
+        except DataError as error:
+            raise FlowError(str(error)) from error
+        if notes is not None:
+            note_title |= any(name == title for name, _ in notes)
+            note_body_edited |= any(name == title and EDITED_BODY.encode() in body
+                                    for name, body in notes)
+        elif b"nagi-notes-version: " in store:
+            newest = newest_note_revision(store)
+            note_title |= b"title: " + title in newest
+            note_body_edited |= EDITED_BODY.encode() in newest
+    event_title = False
+    for path in sorted(root.glob("profile-calendar-v1/*/objects/snapshot-*")):
+        if not path.is_file():
+            continue
+        try:
+            event_title |= EVENT_TITLE in calendar_titles(path.read_bytes())
+        except DataError as error:
+            raise FlowError(str(error)) from error
     locale_file = root / "accounts/system-locale.v1"
     return {
-        "note_title": any(title in record for record in newest),
-        "note_body_edited": any(EDITED_BODY.encode() in record for record in newest),
-        "event_title": any(EVENT_TITLE.encode() in path.read_bytes()
-                           for path in files("profile-calendar-v1")),
+        "note_title": note_title,
+        "note_body_edited": note_body_edited,
+        "event_title": event_title,
         "folder": any(path.name == FOLDER for path in (root / "profile-files-v1").rglob("*")),
         "locale": locale_file.is_file()
         and LOCALE_TAGS[locale] in locale_file.read_bytes().splitlines(),

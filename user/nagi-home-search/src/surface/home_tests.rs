@@ -594,6 +594,30 @@ fn an_owner_refusal_keeps_the_app_selected_and_explains_that_it_did_not_open() {
 }
 
 #[test]
+fn a_single_app_offers_selection_when_the_arrow_clears_an_owner_refusal() {
+    for locale in LOCALES {
+        let mut screen = ready(locale, apps(1));
+        assert_eq!(screen.handle_key(KeyCode::ArrowDown), HomeKeyAction::Redraw);
+        let select = text(locale, "search.key_select");
+        assert!(!screen.frame().keys.contains(&select));
+
+        let app_id = screen.frame().rows[0].app_id;
+        assert_eq!(
+            screen.handle_key(KeyCode::Enter),
+            HomeKeyAction::Launch(TypedAction::LaunchApp { app_id })
+        );
+        screen.receive_open_refused(app_id);
+        assert!(screen.frame().keys.contains(&select));
+
+        assert_eq!(screen.handle_key(KeyCode::ArrowUp), HomeKeyAction::Redraw);
+        let frame = screen.frame();
+        assert!(frame.rows[0].selected);
+        assert_ne!(frame.status, text(locale, "home.open_refused"));
+        assert!(!frame.keys.contains(&select));
+    }
+}
+
+#[test]
 fn the_public_home_frame_keeps_its_existing_initializer_shape() {
     let frame = HomeFrame {
         phase: HomePhase::Ready,

@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_build_main_image as image_tests  # noqa: E402
+from main_image_data import DataError, parse_notes  # noqa: E402
 from run_main_audit_checks import (  # noqa: E402
-    EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision,
+    EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision, profile_note_records,
 )
 from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, FlowError  # noqa: E402
 
@@ -22,6 +26,24 @@ def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
             + b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n")
 
 
+def profile_record(object_id: int, number: int, title: str, body: bytes,
+                   extra_metadata: bytes = b"", omit: bytes | None = None) -> bytes:
+    # The v3 writer hashes the rendered body, then the document without its digest.
+    metadata = (
+        "---\nnagi-notes-version: 3\n"
+        f"object-id: {object_id:016x}\ntitle: \"{title}\"\n"
+        f"created-at-ms: 1\nupdated-at-ms: 1\nrevision: {number}\n"
+        "workspace-id: -\nworkspace-ids: []\ntags: []\ndeleted: false\n"
+        f"body-byte-length: {len(body)}\nbody-sha256: {hashlib.sha256(body).hexdigest()}\n"
+    ).encode() + extra_metadata
+    if omit is not None:
+        metadata = b"".join(line for line in metadata.splitlines(keepends=True)
+                            if not line.startswith(omit + b":"))
+    digest = hashlib.sha256(metadata + b"---\n" + body).hexdigest().encode()
+    text = metadata + b"document-sha256: " + digest + b"\n---\n" + body
+    return struct.pack(">QQI", object_id, number, len(text)) + text
+
+
 class AuditChecksTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())
@@ -30,11 +52,12 @@ class AuditChecksTest(unittest.TestCase):
              event: str = EVENT_TITLE, folder: str = FOLDER) -> Path:
         notes = self.root / "profile-notes-v1/profile_x/objects"
         notes.mkdir(parents=True)
-        (notes / "7b40").write_bytes(b"NAGSNP01" + note)
+        (notes / "7b40").write_bytes(note)
         (notes / ".notes-index-initialized-v1").write_bytes(b"\0" * 16)
         calendar = self.root / "profile-calendar-v1/profile_x/objects"
         calendar.mkdir(parents=True)
-        (calendar / "snapshot-1").write_bytes(b"NCS1\x0e\0\0\0" + event.encode())
+        (calendar / "snapshot-1").write_bytes(image_tests.DataTests.calendar_snapshot(
+            title=event.encode(), description=EVENT_TITLE.encode()))
         (self.root / "profile-files-v1/profile_x/root" / folder).mkdir(parents=True)
         (self.root / "accounts").mkdir()
         (self.root / "accounts/system-locale.v1").write_bytes(locale)
@@ -63,6 +86,85 @@ class AuditChecksTest(unittest.TestCase):
                                   "event_title": False, "folder": False, "locale": False})
         self.assertTrue(check_stored_text(root, "ja")["locale"])
 
+    def test_profile_index_uses_record_boundaries_and_note_identity(self) -> None:
+        body = EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
+        index = (b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 3)
+                 + profile_record(1, 1, NOTE_TITLE, NOTE_BODY.encode())
+                 + profile_record(1, 2, NOTE_TITLE, body.encode())
+                 + profile_record(2, 1, "another note", b"different text"))
+        snapshot = b"NAGSNP01" + struct.pack("<QQ", 4, len(index)) + index
+        root = self.data(b"")
+        (root / "profile-notes-v1/profile_x/objects/7b40").write_bytes(snapshot)
+        stored = check_stored_text(root, "en")
+        self.assertTrue(stored["note_title"])
+        self.assertTrue(stored["note_body_edited"])
+
+        file = root / "profile-notes-v1/profile_x/objects/7b40"
+        file.write_bytes(snapshot[:-1])
+        with self.assertRaisesRegex(FlowError, "invalid Notes snapshot envelope"):
+            check_stored_text(root, "en")
+
+        index = (b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 2)
+                 + profile_record(1, 1, NOTE_TITLE, NOTE_BODY.encode())
+                 + profile_record(2, 1, "another note", EDITED_BODY.encode()))
+        file.write_bytes(b"NAGSNP01" + struct.pack("<QQ", 2, len(index)) + index)
+        stored = check_stored_text(root, "en")
+        self.assertTrue(stored["note_title"])
+        self.assertFalse(stored["note_body_edited"])
+
+    def test_current_notes_writer_document_is_accepted(self) -> None:
+        # Captured from the actual encode_stored integrity fixture.
+        note = b"""---
+nagi-notes-version: 3
+object-id: 0000000000001234
+title: "integrity title"
+created-at-ms: 1
+updated-at-ms: 1
+revision: 1
+workspace-id: -
+workspace-ids: []
+tags: []
+deleted: false
+body-byte-length: 53
+body-sha256: a4f7e9967a9c2a8ddab652e5af66006f1af7ab5301c7171f4d5cc9080dd36336
+document-sha256: a2b855e7cbfa6e0d88fab816e5dd8561e10d4456ba507e312d0cf97fc8b2645f
+---
+<!--nagi:block-id=0000000000001235-->
+integrity body
+"""
+        record = struct.pack(">QQI", 0x1234, 1, len(note)) + note
+        index = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1) + record
+        self.assertEqual(
+            profile_note_records(index),
+            [(b'"integrity title"', b"<!--nagi:block-id=0000000000001235-->\nintegrity body\n")],
+        )
+
+    def test_shared_data_reader_respects_notes_record_lengths_and_title_escapes(self) -> None:
+        body = b"revision: 0\n---\nnagi-notes-version: 3\n"
+        stored = profile_record(1, 1, r'quote \"here\"', body)
+        index = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1) + stored
+        notes = parse_notes(b"NAGSNP01" + struct.pack("<QQ", 1, len(index)) + index)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0][1].title, 'quote "here"')
+        self.assertEqual(notes[0][1].body, body.decode().rstrip("\n"))
+
+    def test_invalid_profile_metadata_or_encoding_cannot_count_as_saved(self) -> None:
+        prefix = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1)
+        body = EDITED_BODY.encode() + b"\n"
+        good = profile_record(1, 1, NOTE_TITLE, body)
+        self.assertEqual(profile_note_records(prefix + good), [(f'"{NOTE_TITLE}"'.encode(), body)])
+        for index, bad in enumerate((
+            profile_record(1, 1, NOTE_TITLE, body + b"\xff"),
+            profile_record(1, 1, NOTE_TITLE, body, b"revision : 1\n"),
+            good[:-1] + b"!",
+            good.replace(b"updated-at-ms: 1", b"updated-at-ms: 2"),
+            *(profile_record(1, 1, NOTE_TITLE, body, omit=field) for field in (
+                b"created-at-ms", b"updated-at-ms", b"workspace-id", b"workspace-ids", b"tags",
+            )),
+        )):
+            with self.subTest(case=index), self.assertRaises(DataError):
+                profile_note_records(prefix + bad)
+
     def test_revisions_out_of_order_fail(self) -> None:
         with self.assertRaises(FlowError):
             newest_note_revision(revision(2, NOTE_BODY) + revision(1, EDITED_BODY))
@@ -70,6 +172,13 @@ class AuditChecksTest(unittest.TestCase):
     def test_store_without_revision_records_fails(self) -> None:
         with self.assertRaises(FlowError):
             newest_note_revision(b"NAGSNP01 nothing here")
+
+    def test_corrupt_calendar_snapshot_does_not_count_as_saved(self) -> None:
+        root = self.data(revision(1, EDITED_BODY))
+        snapshot = root / "profile-calendar-v1/profile_x/objects/snapshot-1"
+        snapshot.write_bytes(snapshot.read_bytes()[:-1])
+        with self.assertRaisesRegex(FlowError, "invalid Calendar snapshot"):
+            check_stored_text(root, "en")
 
     def test_desktops_must_differ_between_languages(self) -> None:
         def result(name: str, digest: str) -> Path:

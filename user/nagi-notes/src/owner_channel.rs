@@ -13,11 +13,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Maximum complete wire frame, including the four-byte length prefix.
 pub const MAX_REQUEST: usize = 16 * 1024 * 1024;
 /// Maximum complete wire frame, including the four-byte length prefix.
 pub const MAX_REPLY: usize = 16 * 1024 * 1024;
+const OWNER_ROUND_TRIP_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -76,12 +78,14 @@ pub enum WireStoreError {
 /// Client-side NoteStore for an inherited, one-child owner channel.
 pub struct OwnerChannelNoteStore {
     stream: Mutex<Option<UnixStream>>,
+    round_trip_budget: Duration,
 }
 
 impl OwnerChannelNoteStore {
     pub fn new(stream: UnixStream) -> io::Result<Self> {
         Ok(Self {
             stream: Mutex::new(Some(stream)),
+            round_trip_budget: OWNER_ROUND_TRIP_BUDGET,
         })
     }
 
@@ -91,17 +95,28 @@ impl OwnerChannelNoteStore {
             .lock()
             .map_err(|_| StoreError::Io("Notes owner channel lock poisoned".to_owned()))?;
         let frame = encode_message(&request, MAX_REQUEST).map_err(map_transport_error)?;
-        let channel = stream.as_mut().ok_or(StoreError::Unavailable)?;
-        let reply = channel
-            .write_all(&frame)
-            .and_then(|()| read_message::<Reply>(channel, MAX_REPLY))
-            .and_then(|reply| match (&request, &reply) {
-                (_, Reply::Rejected { .. })
-                | (Request::List { .. }, Reply::Listed { .. })
-                | (Request::Load { .. } | Request::LoadRevision { .. }, Reply::Loaded { .. })
-                | (Request::Commit { .. }, Reply::Committed { .. }) => Ok(reply),
-                _ => Err(invalid_frame()),
-            });
+        let reply = {
+            let channel = stream.as_ref().ok_or(StoreError::Unavailable)?;
+            let mut io = DeadlineIo {
+                stream: channel,
+                deadline: Instant::now() + self.round_trip_budget,
+            };
+            io.write_all(&frame)
+                .and_then(|()| read_message::<Reply>(&mut io, MAX_REPLY))
+                .and_then(|reply| {
+                    io.remaining()?;
+                    match (&request, &reply) {
+                        (_, Reply::Rejected { .. })
+                        | (Request::List { .. }, Reply::Listed { .. })
+                        | (
+                            Request::Load { .. } | Request::LoadRevision { .. },
+                            Reply::Loaded { .. },
+                        )
+                        | (Request::Commit { .. }, Reply::Committed { .. }) => Ok(reply),
+                        _ => Err(invalid_frame()),
+                    }
+                })
+        };
         match reply {
             Ok(reply) => Ok(reply),
             Err(error) => {
@@ -114,6 +129,59 @@ impl OwnerChannelNoteStore {
                 }
             }
         }
+    }
+}
+
+// The entire frame exchange shares one deadline, including short reads and writes.
+struct DeadlineIo<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineIo<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+
+    fn configure_timeout(&self, configured: io::Result<()>) -> io::Result<()> {
+        match configured {
+            // macOS can reject timeout setup after the peer closes. The
+            // exchange can still read queued bytes or observe EOF immediately.
+            Err(error)
+                if cfg!(target_os = "macos")
+                    && error.kind() == io::ErrorKind::InvalidInput
+                    && self.stream.peer_addr().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::NotConnected
+                        )
+                    }) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+impl Read for DeadlineIo<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.configure_timeout(self.stream.set_read_timeout(Some(self.remaining()?)))?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for DeadlineIo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.configure_timeout(self.stream.set_write_timeout(Some(self.remaining()?)))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -461,6 +529,85 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn owner_channel_bounds_silent_owner_round_trip() {
+        use std::sync::mpsc;
+
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut store = OwnerChannelNoteStore::new(client).unwrap();
+        store.round_trip_budget = Duration::from_millis(100);
+        let (done, result) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let first = store.list(false);
+            let second = store.list(false);
+            done.send((first, second)).unwrap();
+        });
+
+        assert!(matches!(
+            read_request(&mut peer).unwrap(),
+            Request::List {
+                include_deleted: false
+            },
+        ));
+        let bounded = result.recv_timeout(Duration::from_secs(2));
+        drop(peer);
+        caller.join().unwrap();
+
+        let (first, second) = bounded.expect("silent Notes owner blocked the request");
+        assert!(matches!(first, Err(StoreError::Io(_))));
+        assert!(matches!(second, Err(StoreError::Unavailable)));
+    }
+
+    #[test]
+    fn owner_channel_times_out_after_a_partial_reply() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut peer).unwrap(),
+                Request::List { .. }
+            ));
+            peer.write_all(&[0]).unwrap();
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        });
+        let mut store = OwnerChannelNoteStore::new(client).unwrap();
+        store.round_trip_budget = Duration::from_millis(100);
+
+        assert!(matches!(store.list(false), Err(StoreError::Io(_))));
+        assert!(matches!(store.list(false), Err(StoreError::Unavailable)));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn owner_channel_timeout_leaves_a_sent_commit_outcome_unknown() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut peer).unwrap(),
+                Request::Commit { .. }
+            ));
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        });
+        let mut store = OwnerChannelNoteStore::new(client).unwrap();
+        store.round_trip_budget = Duration::from_millis(100);
+        let mut note = NoteDocument::new(ObjectId(0x2401), "commit".to_owned(), Timestamp(1));
+        note.blocks.push(Block::new(
+            ObjectId(0x2402),
+            BlockKind::Paragraph("body".into()),
+        ));
+
+        assert!(matches!(
+            store.commit(&note, 0),
+            Err(StoreError::OutcomeUnknown)
+        ));
+        assert!(matches!(store.load(note.id), Err(StoreError::Unavailable)));
+        peer.join().unwrap();
+    }
 
     #[test]
     fn owner_channel_roundtrips_list_load_revision_and_commit() {

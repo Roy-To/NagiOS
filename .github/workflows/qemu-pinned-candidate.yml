@@ -92,25 +92,23 @@ jobs:
           python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
       - name: Run the English development guest flow
         id: en
-        env:
-          GITHUB_SHA: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--both-inputs --include-home); fi
-          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" --locale en "${args[@]}"
+          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
+            --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
         if: '!cancelled() && steps.build.outcome == ''success'''
-        env:
-          GITHUB_SHA: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--both-inputs --include-home); fi
-          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" --locale ja "${args[@]}"
+          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
+            --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Record the completed outcome
         if: '!cancelled()'
         run: |

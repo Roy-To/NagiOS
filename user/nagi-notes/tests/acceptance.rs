@@ -436,6 +436,49 @@ fn failed_save_keeps_dirty_content_and_retry_persists_it() {
 }
 
 #[test]
+fn autosave_failure_keeps_the_edit_dirty_until_an_explicit_retry_commits() {
+    let store = Arc::new(FailingOnceStore::new());
+    // Let the initial document commit before arming the automatic-save failure.
+    store.failures.store(0, Ordering::SeqCst);
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_millis(20),
+    );
+    let session = app.create_note("autosave retry").unwrap();
+    assert_eq!(session.flush().unwrap().revision, 1);
+
+    store.failures.store(1, Ordering::SeqCst);
+    session.set_title("kept in the draft").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !matches!(session.status(), nagi_notes::SaveStatus::Failed(_))
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(session.is_dirty());
+    assert_eq!(session.note().title, "kept in the draft");
+    assert!(matches!(
+        session.status(),
+        nagi_notes::SaveStatus::Failed(_)
+    ));
+    assert_eq!(
+        store.load(session.note().id).unwrap().unwrap().title,
+        "autosave retry"
+    );
+
+    let saved = session.retry().unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.title, "kept in the draft");
+    assert!(!session.is_dirty());
+    assert_eq!(
+        store.load(session.note().id).unwrap().unwrap().title,
+        "kept in the draft"
+    );
+}
+
+#[test]
 fn unknown_commit_result_keeps_draft_dirty_without_automatic_retry() {
     let store = Arc::new(FailingOnceStore::after_apply_once());
     let app = make_app(
@@ -527,6 +570,47 @@ fn activity_callback_reentry_cannot_deadlock_note_close_or_delete() {
         .lock()
         .unwrap()
         .contains(&Err(AppError::DocumentBusy(id))));
+}
+
+#[test]
+fn one_shot_import_reserves_its_identity_without_blocking_another_note() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store = Arc::new(BlockingStore::new(entered_tx, release_rx));
+    let app = Arc::new(make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let importing = Arc::clone(&app);
+    let import = thread::spawn(move || importing.import_markdown("# Import\n\nbody"));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let imported_id = ObjectId(100);
+    let observing = Arc::clone(&app);
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        let reserved = matches!(
+            observing.open_note(imported_id),
+            Err(AppError::DocumentBusy(id)) if id == imported_id
+        );
+        let listed = observing.list_notes().unwrap();
+        let unrelated = observing.create_note("Unrelated").unwrap();
+        let unrelated = observing.close_note(unrelated.note().id).unwrap();
+        observed_tx.send((reserved, listed, unrelated)).unwrap();
+    });
+    let observed = observed_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    let imported = import.join().unwrap().unwrap();
+    observer.join().unwrap();
+
+    let (reserved, listed, unrelated) = observed.unwrap();
+    assert!(reserved);
+    assert!(listed.is_empty());
+    assert_eq!(imported.id, imported_id);
+    assert_ne!(unrelated.id, imported.id);
+    assert_eq!(app.get_note(imported_id).unwrap(), imported);
+    assert_eq!(app.get_note(unrelated.id).unwrap(), unrelated);
 }
 
 #[test]
@@ -1253,6 +1337,54 @@ fn reopen_and_edit_saved_host_note(path: &std::path::Path, note_id: ObjectId) {
 }
 
 #[test]
+fn host_backend_keeps_earlier_revision_bytes_and_content_unchanged() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("Original title").unwrap();
+    let block_id = app.new_block_id();
+    session
+        .append_block(Block::new(
+            block_id,
+            BlockKind::Paragraph("Original body".to_owned()),
+        ))
+        .unwrap();
+    let first = session.flush().unwrap();
+    let revision_path = sandbox
+        .path()
+        .join(format!("{:016x}", first.id.0))
+        .join("rev-00000000000000000001.md");
+    let first_bytes = fs::read(&revision_path).unwrap();
+
+    session.set_title("Changed title").unwrap();
+    session
+        .update_block(block_id, BlockKind::Paragraph("Changed body".to_owned()))
+        .unwrap();
+    let second = session.flush().unwrap();
+
+    assert_eq!(second.revision, 2);
+    assert_eq!(fs::read(&revision_path).unwrap(), first_bytes);
+    let old = store.load_revision(first.id, 1).unwrap().unwrap();
+    assert_eq!(old.revision, 1);
+    assert_eq!(old.title, "Original title");
+    assert_eq!(
+        old.blocks[0].kind,
+        BlockKind::Paragraph("Original body".to_owned())
+    );
+    let latest = store.load(first.id).unwrap().unwrap();
+    assert_eq!(latest.revision, 2);
+    assert_eq!(latest.title, "Changed title");
+    assert_eq!(
+        latest.blocks[0].kind,
+        BlockKind::Paragraph("Changed body".to_owned())
+    );
+}
+
+#[test]
 fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently() {
     let sandbox = TempDirectory::new();
     let store = HostPreviewStore::open(sandbox.path()).unwrap();
@@ -1264,6 +1396,34 @@ fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently(
         store.load(ObjectId(42)),
         Err(StoreError::Corrupt(_))
     ));
+}
+
+#[test]
+fn rejected_oversized_host_save_creates_no_note_directory() {
+    let sandbox = TempDirectory::new();
+    let store = HostPreviewStore::open(sandbox.path()).unwrap();
+    let id = ObjectId(71);
+    let mut note = NoteDocument::new(id, "draft", Timestamp(1));
+    note.blocks.push(Block::new(
+        ObjectId(72),
+        BlockKind::Paragraph("x".repeat(16 * 1024 * 1024)),
+    ));
+
+    assert!(matches!(
+        store.commit(&note, 0),
+        Err(StoreError::InvalidDocument("note exceeds 16 MiB"))
+    ));
+    assert_eq!(fs::read_dir(store.root()).unwrap().count(), 0);
+    drop(store);
+
+    let reopened = HostPreviewStore::open(sandbox.path()).unwrap();
+    assert_eq!(reopened.load(id).unwrap(), None);
+    note.blocks[0].kind = BlockKind::Paragraph("saved body".to_owned());
+    let saved = reopened.commit(&note, 0).unwrap();
+    assert_eq!(saved.revision, 1);
+    drop(reopened);
+    let reopened = HostPreviewStore::open(sandbox.path()).unwrap();
+    assert_eq!(reopened.load_revision(id, 1).unwrap(), Some(saved));
 }
 
 #[test]
