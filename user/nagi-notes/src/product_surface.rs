@@ -358,6 +358,7 @@ struct NotesProductView {
     /// How the body was last drawn. The keys page through what is on screen.
     body_extent: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    body_scrollbar: Option<BodyScrollbar>,
     pointer_controls: Vec<PointerControl>,
     body_wheel: VerticalWheel,
     /// The selected note was last drawn with what tells it from the others.
@@ -426,6 +427,7 @@ impl NotesProductView {
             body_scroll: 0,
             body_extent: BodyExtent::default(),
             body_wheel_target: None,
+            body_scrollbar: None,
             pointer_controls: Vec::new(),
             body_wheel: VerticalWheel::default(),
             named_on_screen: false,
@@ -536,6 +538,7 @@ impl NotesProductView {
         self.body_scroll = 0;
         self.body_extent = BodyExtent::default();
         self.body_wheel_target = None;
+        self.body_scrollbar = None;
         self.body_wheel = VerticalWheel::default();
         self.named_on_screen = false;
         let Some(summary) = self.notes.get(self.selected_index).cloned() else {
@@ -584,6 +587,7 @@ impl NotesProductView {
 
     /// Pages through the body, keeping one line in view as a point of reference.
     fn scroll_body(&mut self, code: u16) -> ProductInputOutcome {
+        self.body_wheel = VerticalWheel::default();
         let page = self.body_extent.visible_lines.saturating_sub(1).max(1);
         let lines = if code == INPUT_KEY_PAGE_UP {
             -(page as isize)
@@ -637,16 +641,33 @@ impl NotesProductView {
                     || typed_character(code, self.shift.is_held()).is_some())
     }
 
+    fn can_scroll_with_pointer(&self) -> bool {
+        self.title_draft.is_none()
+            && self.body_draft.is_none()
+            && self.delete == DeleteState::Idle
+            && !self.discard_asked
+    }
+
+    fn pointer_over_scrollable_body(&self, x: u16, y: u16) -> bool {
+        self.can_scroll_with_pointer()
+            && [
+                self.body_wheel_target,
+                self.body_scrollbar.map(|bar| bar.track),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|target| target.contains(x, y))
+    }
+
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
+        if let SurfaceInputKind::PointerMotion { x, y } = event.kind {
+            if !self.pointer_over_scrollable_body(x, y) {
+                self.body_wheel = VerticalWheel::default();
+            }
+            return ProductInputOutcome::Unchanged;
+        }
         if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = event.kind {
-            if self.title_draft.is_some()
-                || self.body_draft.is_some()
-                || self.delete != DeleteState::Idle
-                || self.discard_asked
-                || !self
-                    .body_wheel_target
-                    .is_some_and(|target| target.contains(x, y))
-            {
+            if !self.pointer_over_scrollable_body(x, y) {
                 self.body_wheel = VerticalWheel::default();
                 return ProductInputOutcome::Unchanged;
             }
@@ -673,6 +694,21 @@ impl NotesProductView {
                 x,
                 y,
             } => {
+                if let Some(bar) = self
+                    .body_scrollbar
+                    .filter(|bar| self.can_scroll_with_pointer() && bar.track.contains(x, y))
+                {
+                    let y = i32::from(y);
+                    if (bar.thumb_top..bar.thumb_bottom).contains(&y) {
+                        return ProductInputOutcome::Unchanged;
+                    }
+                    let page = if y < bar.thumb_top {
+                        INPUT_KEY_PAGE_UP
+                    } else {
+                        INPUT_KEY_PAGE_DOWN
+                    };
+                    return self.scroll_body(page);
+                }
                 let Some(control) = self
                     .pointer_controls
                     .iter()
@@ -715,12 +751,6 @@ impl NotesProductView {
     }
 
     fn control_labels(&self) -> Vec<(Option<u16>, &'static str)> {
-        if !(self.lists_notes()
-            || self.storage_state == ProductStorageState::NewDraft
-            || self.trash)
-        {
-            return Vec::new();
-        }
         if self.discard_asked {
             return vec![
                 (None, "product.pointer_keep"),
@@ -742,6 +772,9 @@ impl NotesProductView {
                 controls.push((Some(INPUT_KEY_TAB), "product.pointer_paragraph"));
             }
             return controls;
+        }
+        if !self.lists_notes() && !self.trash {
+            return vec![(Some(INPUT_KEY_ESCAPE), "product.pointer_close")];
         }
         let mut controls = Vec::new();
         if self.notes.len() > 1 {
@@ -1481,11 +1514,24 @@ impl NotesProductView {
             shown = canvas.render(self);
         }
         self.body_extent = shown.body;
-        self.body_wheel_target = shown.body_wheel_target;
+        let wheel_target = shown
+            .body_wheel_target
+            .filter(|_| self.can_scroll_with_pointer());
+        if self.body_wheel_target != wheel_target {
+            self.body_wheel = VerticalWheel::default();
+        }
+        self.body_wheel_target = wheel_target;
+        self.body_scrollbar = shown
+            .body_scrollbar
+            .filter(|_| self.can_scroll_with_pointer());
         self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
-        if self.delete == DeleteState::Asked && shown.delete_question {
-            self.delete = DeleteState::Shown;
+        if matches!(self.delete, DeleteState::Asked | DeleteState::Shown) {
+            self.delete = if shown.delete_question {
+                DeleteState::Shown
+            } else {
+                DeleteState::Asked
+            };
         }
     }
 
@@ -2019,6 +2065,13 @@ impl WheelTarget {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BodyScrollbar {
+    track: WheelTarget,
+    thumb_top: i32,
+    thumb_bottom: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PointerControl {
     // The keep-editing button dismisses a question without typing a key.
     code: Option<u16>,
@@ -2030,6 +2083,7 @@ struct PointerControl {
 struct Shown {
     body: BodyExtent,
     body_wheel_target: Option<WheelTarget>,
+    body_scrollbar: Option<BodyScrollbar>,
     pointer_controls: Vec<PointerControl>,
     /// What names the note is on the screen.
     names_note: bool,
@@ -2256,6 +2310,7 @@ impl NotesProductCanvas {
         let primary = rgba(color(LIGHT_THEME, ColorRole::TextPrimary));
         let secondary = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
         let [title_field, _] = view.fields();
+        let mut body_scrollbar = None;
         for &(part, y) in &layout.rows {
             match part {
                 Part::Notice => self.draw_line(
@@ -2283,7 +2338,8 @@ impl NotesProductCanvas {
                     self.draw_line(line_x, y, &content.position, text_width, 1, secondary)
                 }
                 Part::Body => {
-                    self.draw_body(line_x, y, text_width, &content, &body, view.body_scroll)
+                    body_scrollbar =
+                        self.draw_body(line_x, y, text_width, &content, &body, view.body_scroll);
                 }
                 Part::Error => self.draw_lines(
                     line_x,
@@ -2327,9 +2383,7 @@ impl NotesProductCanvas {
             let y = control_y;
             for (code, label, width) in controls {
                 if (view.trash && code == Some(INPUT_KEY_ENTER) && !names_note)
-                    || (view.delete == DeleteState::Asked
-                        && code == Some(INPUT_KEY_DELETE)
-                        && !delete_question)
+                    || (content.asking && code == Some(INPUT_KEY_DELETE) && !delete_question)
                     || (view.discard_asked && !discard_question)
                 {
                     continue;
@@ -2367,6 +2421,7 @@ impl NotesProductCanvas {
         Shown {
             body: body.extent,
             body_wheel_target,
+            body_scrollbar,
             names_note,
             delete_question,
             discard_question,
@@ -2382,7 +2437,7 @@ impl NotesProductCanvas {
         content: &ScreenContent,
         body: &BodyLines,
         scroll: usize,
-    ) {
+    ) -> Option<BodyScrollbar> {
         let BodyExtent {
             visible_lines,
             max_scroll,
@@ -2420,9 +2475,7 @@ impl NotesProductCanvas {
         if editing && visible_lines > 0 {
             self.draw_focus_frame(x, y, width, height);
         }
-        if max_scroll > 0 {
-            self.draw_scroll_bar(x + width + 2, y, height, first_line, body);
-        }
+        (max_scroll > 0).then(|| self.draw_scroll_bar(x + width + 2, y, height, first_line, body))
     }
 
     /// Shows which part of the body is on screen, in the card's right padding.
@@ -2433,17 +2486,35 @@ impl NotesProductCanvas {
         height: i32,
         first_line: usize,
         body: &BodyLines,
-    ) {
+    ) -> BodyScrollbar {
         let extent = body.extent;
         let share = |lines: usize, of: usize, length: i32| {
             (i64::from(length) * lines as i64 / of.max(1) as i64) as i32
         };
         let bar = share(extent.visible_lines, body.lines.len(), height).clamp(4, height.max(4));
-        let offset = share(first_line, extent.max_scroll, height - bar);
+        let travel = height - bar;
+        let offset = share(first_line, extent.max_scroll, travel);
+        // Keep the active track available in both directions while between
+        // the endpoints, even when the thumb moves by less than a full pixel.
+        let offset = if first_line > 0 && first_line < extent.max_scroll && travel > 1 {
+            offset.clamp(1, travel - 1)
+        } else {
+            offset
+        };
         let track = rgba(color(LIGHT_THEME, ColorRole::Border));
         let thumb = rgba(color(LIGHT_THEME, ColorRole::TextSecondary));
         self.fill_rect(x, y, 2, height, track);
         self.fill_rect(x, y + offset, 2, bar, thumb);
+        BodyScrollbar {
+            track: WheelTarget {
+                x,
+                y,
+                width: 2,
+                height,
+            },
+            thumb_top: y + offset,
+            thumb_bottom: y + offset + bar,
+        }
     }
 
     fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: [u8; 4]) {
@@ -3137,6 +3208,31 @@ mod tests {
     }
 
     #[test]
+    fn notes_with_unavailable_storage_can_be_closed_with_the_pointer() {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut view = NotesProductView::new(locale);
+            assert_eq!(view.storage_state, ProductStorageState::Unavailable);
+            let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+            view.draw(&mut canvas);
+            assert_eq!(view.pointer_controls.len(), 1);
+            let close = &view.pointer_controls[0];
+            assert_eq!(close.code, Some(INPUT_KEY_ESCAPE));
+            assert_eq!(
+                view.apply_input(SurfaceInputEvent {
+                    kind: SurfaceInputKind::PointerButton {
+                        x: close.target.x as u16,
+                        y: close.target.y as u16,
+                        button: 1,
+                        pressed: true,
+                    },
+                    ..key(0, false)
+                }),
+                ProductInputOutcome::Close
+            );
+        }
+    }
+
+    #[test]
     fn wheel_scrolls_visible_note_body_only_and_drops_old_focus_remainder() {
         use super::{BodyExtent, WheelTarget};
 
@@ -3701,6 +3797,34 @@ mod tests {
 
     #[test]
     fn product_body_edit_keeps_draft_when_save_readback_is_unknown() {
+        assert_unconfirmed_body_edit(|view| view.apply_input(key(INPUT_KEY_ENTER, true)));
+    }
+
+    #[test]
+    fn clicking_notes_save_after_unknown_readback_keeps_the_draft_without_writing_again() {
+        let mut canvas = NotesProductCanvas::for_assignment(320, 200).unwrap();
+        assert_unconfirmed_body_edit(|view| {
+            view.draw(&mut canvas);
+            let save = view
+                .pointer_controls
+                .iter()
+                .find(|control| control.code == Some(INPUT_KEY_ENTER))
+                .expect("drawn Save control");
+            view.apply_input(SurfaceInputEvent {
+                kind: SurfaceInputKind::PointerButton {
+                    x: save.target.x as u16,
+                    y: save.target.y as u16,
+                    button: 1,
+                    pressed: true,
+                },
+                ..key(0, false)
+            })
+        });
+    }
+
+    fn assert_unconfirmed_body_edit(
+        mut save: impl FnMut(&mut NotesProductView) -> ProductInputOutcome,
+    ) {
         let seed = InMemoryNoteStore::new();
         let mut initial = NoteDocument::new(ObjectId(0x26), "Saved title", Timestamp(1));
         initial.blocks.push(Block::new(
@@ -3723,19 +3847,13 @@ mod tests {
             view.apply_input(key(30, true)),
             ProductInputOutcome::Refresh
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::SaveRejected
-        );
+        assert_eq!(save(&mut view), ProductInputOutcome::SaveRejected);
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         assert_eq!(
             view.body_draft.as_ref().map(|(_, text)| text.as_str()),
             Some("existing bodya")
         );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::SaveRejected
-        );
+        assert_eq!(save(&mut view), ProductInputOutcome::SaveRejected);
         assert_eq!(store.commits.load(Ordering::SeqCst), 1);
         assert_eq!(view.refusal, Some(super::Refusal::Unconfirmed));
         assert_eq!(view.selected_document.as_ref(), Some(&initial));

@@ -6,8 +6,8 @@ use nagi_ui::{ColorRole, KeyboardOperation};
 
 use super::items::{plain_node, ScreenItem};
 use super::{
-    draw_keys, draw_lines, draw_rows, wrap, wrap_keys, Canvas, ListRow, RowTarget, SearchImage,
-    LINE_PITCH, MARGIN, ROW_HEIGHT,
+    draw_footer_button, draw_keys, draw_lines, draw_rows, width_of, wrap, wrap_keys, Canvas,
+    FooterTarget, ListRow, RowTarget, SearchImage, LINE_PITCH, MARGIN, ROW_HEIGHT,
 };
 use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 
@@ -77,7 +77,7 @@ pub(crate) fn draw_home_with_targets(
     frame: &HomeFrame,
     width: u16,
     height: u16,
-) -> (SearchImage, Vec<RowTarget<AppId>>) {
+) -> (SearchImage, Vec<RowTarget<AppId>>, Option<FooterTarget>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -95,7 +95,10 @@ pub(crate) fn draw_home_with_targets(
         .cloned()
         .collect();
     let all_keys = wrap_keys(&all_keys, text_width);
-    if 18 + needed + height_of(&all_keys) <= surface_height {
+    let show_search_entry = !frame.search_key.is_empty()
+        && width_of(&frame.search_key) <= text_width
+        && 18 + needed + height_of(&all_keys) <= surface_height;
+    if show_search_entry {
         keys = all_keys;
     }
     let keys_height = height_of(&keys);
@@ -108,8 +111,13 @@ pub(crate) fn draw_home_with_targets(
         y = 20;
     }
     let mut bottom = surface_height;
+    let mut search_entry = None;
     if show_keys {
         bottom -= keys_height;
+        if show_search_entry {
+            search_entry =
+                draw_footer_button(&mut canvas, &keys, bottom, text_width, &frame.search_key);
+        }
         draw_keys(&mut canvas, &keys, bottom);
     }
     let role = if frame.phase == HomePhase::Failed {
@@ -142,6 +150,7 @@ pub(crate) fn draw_home_with_targets(
             shows_selection,
         },
         targets,
+        search_entry,
     )
 }
 
