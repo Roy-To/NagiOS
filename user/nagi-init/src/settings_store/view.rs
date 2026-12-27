@@ -76,7 +76,9 @@ impl<'a, S: PreferencesPersistence> SettingsView<'a, S> {
                 self.password = Some(PasswordPanel::new());
                 SettingsViewAction::Redraw(self.preferences())
             }
-            action @ (SettingsAction::Save(_) | SettingsAction::Reload) => {
+            action @ (SettingsAction::Save(_)
+            | SettingsAction::SaveProfileChoice(_)
+            | SettingsAction::Reload) => {
                 self.session.update(action, &mut self.panel);
                 SettingsViewAction::Redraw(self.preferences())
             }

@@ -1,10 +1,14 @@
 //! The Settings consumer of the owner-issued profile snapshot.
 
-use super::codec::{decode, encode_replacement, DecodeError};
+use super::codec::{decode, encode_replacement, encode_update, DecodeError, ProfileChoiceUpdate};
 use nagi_localization::Locale;
 use nagi_model::ObjectId;
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+use nagi_settings_watch_contract::{
+    Changes, Cursor, Language, ModelPreference, Settings, SettingsWatch, Update,
+};
 use nagi_ui::ThemeMode;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Preferences {
@@ -73,6 +77,7 @@ impl ObservedPreferences {
         key: ObjectId,
         storage: &mut dyn SnapshotStorage<Error = E>,
         preferences: Preferences,
+        profile_choice: Option<ProfileChoiceUpdate>,
     ) -> Result<Revision, PreferencesError> {
         let (observed_key, snapshot) = self
             .current
@@ -81,11 +86,13 @@ impl ObservedPreferences {
         if *observed_key != key {
             return Err(PreferencesError::ReloadRequired);
         }
-        let (next, bytes) = encode_replacement(
-            snapshot.as_ref().map(|snapshot| snapshot.bytes.as_slice()),
-            preferences.locale,
-            preferences.theme,
-        )
+        let current = snapshot.as_ref().map(|snapshot| snapshot.bytes.as_slice());
+        let (next, bytes) = match profile_choice {
+            Some(update) => {
+                encode_update(current, preferences.locale, preferences.theme, Some(update))
+            }
+            None => encode_replacement(current, preferences.locale, preferences.theme),
+        }
         .map_err(PreferencesError::Invalid)?;
         let expected = snapshot.as_ref().map(|snapshot| snapshot.revision);
         match storage.compare_and_replace(key, expected, &bytes) {
@@ -135,6 +142,92 @@ pub(crate) struct SettingsStore<S: SettingsSnapshotScope> {
     observed: ObservedPreferences,
 }
 
+/// One ordered view of the committed values for an owner-issued scope. The
+/// owner must discard the observer when its Profile or incarnation changes.
+pub(crate) struct ProfileSettingsWatch<S: SettingsSnapshotScope> {
+    store: SettingsStore<S>,
+    fallback_locale: Locale,
+    changes: SettingsWatch,
+    storage_revision: u64,
+    exhausted: bool,
+}
+
+impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
+    pub(crate) fn open(
+        scope: S,
+        stream: NonZeroU64,
+        fallback_locale: Locale,
+    ) -> Result<(Self, ReadPreferences), PreferencesError> {
+        let mut store = SettingsStore::new(scope);
+        let read = store.reload()?;
+        let initial = store.observed_profile_settings(fallback_locale)?;
+        let storage_revision = store.observed_storage_revision();
+        let fallback_locale = stored_locale(read, fallback_locale);
+        let watch = Self {
+            store,
+            fallback_locale,
+            changes: SettingsWatch::new(stream, NonZeroUsize::new(32).unwrap(), initial),
+            storage_revision,
+            exhausted: false,
+        };
+        Ok((watch, read))
+    }
+
+    pub(crate) fn snapshot(
+        &mut self,
+    ) -> Result<nagi_settings_watch_contract::Snapshot, PreferencesError> {
+        self.refresh_preferences()?;
+        Ok(self.changes.snapshot())
+    }
+
+    pub(crate) fn changes_since(&mut self, cursor: Cursor) -> Result<Changes, PreferencesError> {
+        self.refresh_preferences()?;
+        Ok(self.changes.changes_since(cursor))
+    }
+
+    pub(crate) fn refresh_preferences(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        let exhausted = PreferencesError::Invalid(DecodeError::RevisionExhausted);
+        if self.exhausted {
+            return Err(exhausted);
+        }
+        let read = self.store.reload()?;
+        let effective = self.store.observed_profile_settings(self.fallback_locale)?;
+        let revision = self.store.observed_storage_revision();
+        let changes = if self.storage_revision.checked_add(1) == Some(revision) {
+            [
+                Update::Language(effective.language),
+                Update::Notifications(effective.notifications),
+                Update::Model(effective.model),
+            ]
+            .into_iter()
+            .try_for_each(|update| self.changes.apply(update).map(|_| ()))
+        } else if revision != self.storage_revision || effective != self.changes.snapshot().settings
+        {
+            self.changes.replace_after_gap(effective)
+        } else {
+            Ok(())
+        };
+        if changes.is_err() {
+            self.exhausted = true;
+            return Err(exhausted);
+        }
+        self.storage_revision = revision;
+        self.fallback_locale = stored_locale(read, self.fallback_locale);
+        Ok(read)
+    }
+}
+
+fn stored_locale(read: ReadPreferences, fallback: Locale) -> Locale {
+    match read {
+        ReadPreferences::Restored {
+            preferences,
+            invalid_locale: false,
+            ..
+        } => preferences.locale,
+        _ => fallback,
+    }
+}
+
 impl<S: SettingsSnapshotScope> SettingsStore<S> {
     pub(crate) fn new(scope: S) -> Self {
         Self {
@@ -157,8 +250,77 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
     pub(crate) fn save(&mut self, preferences: Preferences) -> Result<Revision, PreferencesError> {
         let observed = &mut self.observed;
         self.scope
-            .with_settings_storage(|key, storage| observed.save(key, storage, preferences))
+            .with_settings_storage(|key, storage| observed.save(key, storage, preferences, None))
             .map_err(|_| PreferencesError::Unavailable)?
+    }
+
+    pub(crate) fn save_profile_choice(
+        &mut self,
+        missing_locale: Locale,
+        update: ProfileChoiceUpdate,
+    ) -> Result<Revision, PreferencesError> {
+        let observed = &mut self.observed;
+        self.scope
+            .with_settings_storage(|key, storage| {
+                let preferences = Preferences {
+                    locale: missing_locale,
+                    theme: ThemeMode::Light,
+                };
+                observed.save(key, storage, preferences, Some(update))
+            })
+            .map_err(|_| PreferencesError::Unavailable)?
+    }
+
+    /// Reauthorize the owner scope and read effective values from its object.
+    pub(crate) fn read_profile_settings(
+        &mut self,
+        missing_locale: Locale,
+    ) -> Result<Settings, PreferencesError> {
+        self.reload()?;
+        self.observed_profile_settings(missing_locale)
+    }
+
+    pub(crate) fn observed_profile_settings(
+        &self,
+        fallback_locale: Locale,
+    ) -> Result<Settings, PreferencesError> {
+        let (_, snapshot) = self
+            .observed
+            .current
+            .as_ref()
+            .ok_or(PreferencesError::ReloadRequired)?;
+        let saved = snapshot
+            .as_ref()
+            .map(|value| decode(&value.bytes))
+            .transpose()
+            .map_err(PreferencesError::Invalid)?;
+        let locale = saved
+            .as_ref()
+            .filter(|value| !value.invalid_locale)
+            .map_or(fallback_locale, |value| value.preferences.locale);
+        Ok(Settings {
+            language: match locale {
+                Locale::EnUs => Language::EnUs,
+                Locale::JaJp => Language::JaJp,
+            },
+            notifications: saved
+                .as_ref()
+                .and_then(|value| value.preferences.notifications_enabled)
+                .unwrap_or(false),
+            model: saved
+                .and_then(|value| value.preferences.model_preference)
+                .unwrap_or(ModelPreference::Automatic),
+        })
+    }
+
+    // A missing object precedes the first persisted revision (1). Callers use
+    // this only after an authorized reload and successful settings decode.
+    fn observed_storage_revision(&self) -> u64 {
+        self.observed
+            .current
+            .as_ref()
+            .and_then(|(_, snapshot)| snapshot.as_ref())
+            .map_or(0, |snapshot| snapshot.revision.get())
     }
 }
 

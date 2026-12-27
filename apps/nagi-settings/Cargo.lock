@@ -219,6 +219,7 @@ dependencies = [
  "nagi-persistence-contract",
  "nagi-sdk",
  "nagi-settings-owner-channel",
+ "nagi-settings-watch-contract",
  "nagi-ui",
  "serde_json",
  "zeroize",
@@ -231,6 +232,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "nagi-settings-watch-contract"
+version = "0.1.0"
 
 [[package]]
 name = "nagi-ui"

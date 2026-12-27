@@ -42,6 +42,7 @@ nagi-search-ipc = { path = "../../crates/nagi-search-ipc", optional = true }
 nagi-action-ipc = { path = "../../crates/nagi-action-ipc", optional = true }
 nagi-init-service-call = { path = "../../crates/nagi-init-service-call", optional = true }
 nagi-service-contract = { path = "../../crates/nagi-service-contract", optional = true }
+nagi-settings-watch-contract = { path = "../../crates/nagi-settings-watch-contract" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nagi-abi = { path = "../../crates/nagi-abi" }
