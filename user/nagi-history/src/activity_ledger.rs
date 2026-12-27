@@ -1042,16 +1042,26 @@ mod tests {
 
     impl ActivityDirectory {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(std::format!(
-                "nagi-activity-reopen-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos(),
-            ));
-            std::fs::create_dir(&root).expect("reserve a fresh Activity fixture directory");
-            Self(root)
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+            let temp = std::env::temp_dir();
+            let process = std::process::id();
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            loop {
+                let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+                let root = temp.join(std::format!(
+                    "nagi-activity-reopen-{process}-{timestamp}-{sequence}"
+                ));
+                match std::fs::create_dir(&root) {
+                    Ok(()) => return Self(root),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("reserve a fresh Activity fixture directory: {error}"),
+                }
+            }
         }
     }
 

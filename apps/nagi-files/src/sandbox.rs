@@ -620,6 +620,15 @@ impl SandboxProvider {
             .symlink_metadata(name.as_str())
             .map_err(|error| map_io_error(error).at(parent_location.join(name)))?;
         self.ensure_path_mount(parent, name.as_str(), &metadata)?;
+        Ok(self.entry_from_metadata(parent_location, name, &metadata))
+    }
+
+    fn entry_from_metadata(
+        &self,
+        parent_location: &Location,
+        name: &FileName,
+        metadata: &cap_std::fs::Metadata,
+    ) -> FileEntry {
         let file_type = metadata.file_type();
         let kind = if file_type.is_symlink() {
             EntryKind::Symlink
@@ -631,8 +640,8 @@ impl SandboxProvider {
             EntryKind::Unsupported
         };
         let relative_path = Path::new(parent_location.as_str()).join(name.as_str());
-        let id = self.resource_id(&relative_path, &metadata);
-        Ok(FileEntry {
+        let id = self.resource_id(&relative_path, metadata);
+        FileEntry {
             id,
             name: name.clone(),
             location: parent_location.clone(),
@@ -653,7 +662,7 @@ impl SandboxProvider {
             } else {
                 EntryAvailability::Available
             },
-        })
+        }
     }
 
     fn next_trash_name(&mut self) -> Result<String, FilesError> {
@@ -974,17 +983,30 @@ impl FilesystemProvider for SandboxProvider {
             .metadata()
             .map_err(|error| map_io_error(error).at(location.clone()))?;
         self.ensure_file_mount(&file)?;
-        if !opened.is_file()
-            || self.resource_id(Path::new(location.as_str()), &opened)
-                != self.resource_id(Path::new(location.as_str()), &metadata)
-        {
+        if !opened.is_file() || !same_file_identity(&opened, &metadata) {
             return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
         }
         let partial_write = || FilesError::new(FilesErrorKind::PartialFailure).at(location.clone());
         file.set_len(0).map_err(|_| partial_write())?;
         file.write_all(contents).map_err(|_| partial_write())?;
         file.sync_all().map_err(|_| partial_write())?;
-        self.metadata(location).map_err(|_| partial_write())
+        #[cfg(test)]
+        if let Some(before_readback) = save_crash_tests::WRITE_READBACK.take() {
+            before_readback();
+        }
+        let (current_parent, current_name) =
+            self.public_parent(location).map_err(|_| partial_write())?;
+        let readback = current_parent
+            .symlink_metadata(&current_name)
+            .map_err(|_| partial_write())?;
+        self.ensure_path_mount(&current_parent, &current_name, &readback)
+            .map_err(|_| partial_write())?;
+        if !readback.is_file() || !same_file_identity(&opened, &readback) {
+            return Err(partial_write());
+        }
+        let parent_location = location.parent().ok_or_else(partial_write)?;
+        let name = FileName::parse(&current_name).map_err(|_| partial_write())?;
+        Ok(self.entry_from_metadata(&parent_location, &name, &readback))
     }
 
     fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
@@ -1402,7 +1424,95 @@ mod save_crash_tests {
         pub(super) static BEFORE_LISTING_METADATA: RefCell<Option<ListingReadHook>> =
             const { RefCell::new(None) };
         pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static WRITE_READBACK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
         pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_readback_does_not_return_a_new_file_that_reuses_the_saved_path() {
+        let temp = TempSandbox::new();
+        let original = Location::parse("report.txt").unwrap();
+        let moved = Location::parse("moved.txt").unwrap();
+        let original_path = temp.path().join(original.as_str());
+        let moved_path = temp.path().join(moved.as_str());
+        fs::write(&original_path, b"old body").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        let before = provider.metadata(&original).unwrap();
+        WRITE_READBACK.set(Some(Box::new(move || {
+            fs::rename(&original_path, moved_path).unwrap();
+            fs::write(original_path, b"new object").unwrap();
+        })));
+
+        let error = provider.write_file(&original, b"saved body").unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(original.clone()));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
+        assert_ne!(reopened.metadata(&original).unwrap().id, before.id);
+        assert_eq!(reopened.read_file(&original, 32).unwrap(), b"new object");
+        #[cfg(unix)]
+        assert_eq!(reopened.metadata(&moved).unwrap().id, before.id);
+        assert_eq!(reopened.read_file(&moved, 32).unwrap(), b"saved body");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_readback_succeeds_when_the_written_file_is_still_at_its_path() {
+        let temp = TempSandbox::new();
+        let location = Location::parse("report.txt").unwrap();
+        fs::write(temp.path().join(location.as_str()), b"old").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let before = provider.metadata(&location).unwrap();
+        let saved = provider.write_file(&location, b"new body").unwrap();
+        assert_eq!(saved.id, before.id);
+        assert_eq!(saved.size_bytes, Some(8));
+        assert_eq!(provider.read_file(&location, 32).unwrap(), b"new body");
+    }
+
+    #[test]
+    fn save_with_no_readback_does_not_record_a_successful_activity() {
+        use crate::{
+            ActivityEvent, ActivityOutcome, ActivitySink, Actor, CapabilityGrant, CapabilityRight,
+            CapabilitySet, FilesService,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordedActivity(Arc<Mutex<Vec<ActivityOutcome>>>);
+
+        impl ActivitySink for RecordedActivity {
+            fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+                self.0.lock().unwrap().push(event.result.clone());
+                Ok(())
+            }
+        }
+
+        let temp = TempSandbox::new();
+        let original = Location::parse("report.txt").unwrap();
+        let from = temp.path().join(original.as_str());
+        let to = temp.path().join("moved.txt");
+        fs::write(&from, b"old").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let selected = provider.metadata(&original).unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Write,
+        )]);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let mut service = FilesService::new(provider, rights)
+            .with_activity_sink(RecordedActivity(results.clone()));
+        let moved = to.clone();
+        WRITE_READBACK.set(Some(Box::new(move || fs::rename(from, moved).unwrap())));
+
+        let error = service.write_file(&selected, b"new", Actor::User).unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(
+            *results.lock().unwrap(),
+            [ActivityOutcome::Failed(FilesErrorKind::PartialFailure)]
+        );
+        assert_eq!(fs::read(to).unwrap(), b"new");
     }
 
     pub(super) fn interrupt_at(step: &'static str) {
@@ -2012,6 +2122,27 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
         }
     }
     Ok(tags_by_id)
+}
+
+/// A path-based resource ID is insufficient to prove that two Windows file
+/// handles refer to the same object. Missing identity data never compares equal.
+fn same_file_identity(left: &cap_std::fs::Metadata, right: &cap_std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(windows)]
+    {
+        let identity = |metadata: &cap_std::fs::Metadata| {
+            metadata.volume_serial_number().zip(metadata.file_index())
+        };
+        matches!((identity(left), identity(right)), (Some(left), Some(right)) if left == right)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (left, right);
+        false
+    }
 }
 
 fn resource_id(_path: &Path, metadata: &cap_std::fs::Metadata) -> ResourceId {

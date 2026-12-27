@@ -37,8 +37,10 @@ impl PreviewSandbox {
 
 impl Drop for PreviewSandbox {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let allocated_bytes = allocated_bytes(&self.0).unwrap_or_default();
         fs::remove_dir_all(&self.0).expect("remove the task-owned acceptance sandbox");
+        #[cfg(unix)]
         println!(
             "NAGI_FILES_PREVIEW_ACCEPTANCE_SCRATCH_CLEANED path={} allocated_bytes={allocated_bytes}",
             self.0.display()
@@ -397,6 +399,7 @@ fn host_component_file_info_matches_long_japanese_open_bytes() {
     assert_eq!(opened, contents);
 }
 
+#[cfg(unix)]
 fn allocated_bytes(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
 
