@@ -108,16 +108,8 @@ impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
                 Ok(())
             }
             ConditionalWriteOutcome::Conflict { .. } => Err(PersistenceError::Conflict),
-            ConditionalWriteOutcome::OutcomeUnknown { .. } => {
-                match self.storage.read(self.object) {
-                    Ok(Some(observed))
-                        if Some(observed.revision) != revision && observed.bytes == bytes =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(PersistenceError::Unavailable),
-                }
-            }
+            // A visible revision can still be lost after a failed directory sync.
+            ConditionalWriteOutcome::OutcomeUnknown { .. } => Err(PersistenceError::OutcomeUnknown),
             _ => Err(PersistenceError::Unavailable),
         }
     }
@@ -331,7 +323,7 @@ mod tests {
     fn service_store_binds_reads_writes_and_usage_to_one_profile() {
         let mut owner = Owner {
             current: None,
-            write: Write::Unknown { apply: true },
+            write: Write::Apply,
             writes: 0,
         };
         let other_usage = StoreUsage {
@@ -488,19 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_outcome_is_confirmed_only_by_exact_owner_readback() {
+    fn uncertain_writes_stay_unknown_even_when_the_new_bytes_are_visible() {
         for apply in [false, true] {
             let mut owner = Owner {
                 current: Some(Snapshot::new(Revision::new(80).unwrap(), vec![1])),
                 write: Write::Unknown { apply },
                 writes: 0,
             };
-            let expected = if apply {
-                Ok(())
-            } else {
-                Err(PersistenceError::Unavailable)
-            };
-            assert_eq!(commit(&mut owner, 1), expected);
+            assert_eq!(commit(&mut owner, 1), Err(PersistenceError::OutcomeUnknown));
             assert_eq!(owner.writes, 1);
             assert_eq!(
                 owner.current.unwrap().bytes,
@@ -510,13 +497,13 @@ mod tests {
     }
 
     #[test]
-    fn a_new_revision_with_a_different_payload_does_not_confirm_the_write() {
+    fn a_superseded_payload_keeps_the_write_outcome_unknown() {
         let mut owner = Owner {
             current: Some(Snapshot::new(Revision::new(80).unwrap(), vec![1])),
             write: Write::Superseded,
             writes: 0,
         };
-        assert_eq!(commit(&mut owner, 1), Err(PersistenceError::Unavailable));
+        assert_eq!(commit(&mut owner, 1), Err(PersistenceError::OutcomeUnknown));
         assert_eq!(owner.writes, 1);
         assert_eq!(owner.current.unwrap().bytes, vec![3]);
     }

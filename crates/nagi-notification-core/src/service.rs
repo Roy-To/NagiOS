@@ -163,6 +163,7 @@ pub enum NotificationError {
     PolicyRejected(PolicyReason),
     LocalizationRejected,
     PersistenceUnavailable,
+    PersistenceOutcomeUnknown,
     PersistenceConflict,
     CapacityRejected,
     RecoveryReadOnly,
@@ -187,6 +188,7 @@ impl NotificationError {
             Self::PolicyRejected(_) => "NOTIFICATION_POLICY_REJECTED",
             Self::LocalizationRejected => "NOTIFICATION_LOCALIZATION_REJECTED",
             Self::PersistenceUnavailable => "NOTIFICATION_STORE_UNAVAILABLE",
+            Self::PersistenceOutcomeUnknown => "NOTIFICATION_STORE_OUTCOME_UNKNOWN",
             Self::PersistenceConflict => "NOTIFICATION_STORE_CONFLICT",
             Self::CapacityRejected => "NOTIFICATION_CAPACITY_REJECTED",
             Self::RecoveryReadOnly => "NOTIFICATION_RECOVERY_READ_ONLY",
@@ -1850,6 +1852,7 @@ where
 fn map_persistence_error(error: PersistenceError) -> NotificationError {
     match error {
         PersistenceError::Unavailable => NotificationError::PersistenceUnavailable,
+        PersistenceError::OutcomeUnknown => NotificationError::PersistenceOutcomeUnknown,
         PersistenceError::Conflict => NotificationError::PersistenceConflict,
         PersistenceError::Corrupt => NotificationError::CorruptState,
         PersistenceError::QuotaExceeded => NotificationError::CapacityRejected,
@@ -1859,6 +1862,7 @@ fn map_persistence_error(error: PersistenceError) -> NotificationError {
 fn persistence_reason(error: PersistenceError) -> NotificationReasonCode {
     match error {
         PersistenceError::Unavailable => NotificationReasonCode::PersistenceUnavailable,
+        PersistenceError::OutcomeUnknown => NotificationReasonCode::PersistenceOutcomeUnknown,
         PersistenceError::Conflict => NotificationReasonCode::PersistenceConflict,
         PersistenceError::Corrupt => NotificationReasonCode::CorruptState,
         PersistenceError::QuotaExceeded => NotificationReasonCode::CapacityExceeded,
