@@ -40,6 +40,8 @@ impl<'a, T: SnapshotStorage> OwnerNotificationSnapshot<'a, T> {
         )
     }
 
+    /// Commit an ordinary update to the current schema. An explicit migration
+    /// requires its own owner-approved path.
     pub fn commit<S>(
         &mut self,
         expected_generation: u64,
@@ -59,12 +61,13 @@ impl<'a, T: SnapshotStorage> OwnerNotificationSnapshot<'a, T> {
             .map_err(|_| PersistenceError::Unavailable)?;
         let (generation, revision) = match current {
             None => (0, None),
-            Some(snapshot) => (
-                decode(&snapshot.bytes)
-                    .map_err(|_| PersistenceError::Corrupt)?
-                    .generation(),
-                Some(snapshot.revision),
-            ),
+            Some(snapshot) => {
+                let decoded = decode(&snapshot.bytes).map_err(|_| PersistenceError::Corrupt)?;
+                if decoded.schema_version() != NOTIFICATION_STORE_SCHEMA_VERSION {
+                    return Err(PersistenceError::Corrupt);
+                }
+                (decoded.generation(), Some(snapshot.revision))
+            }
         };
         if generation != expected_generation {
             return Err(PersistenceError::Conflict);
@@ -163,6 +166,11 @@ mod tests {
     fn decode(bytes: &[u8]) -> Result<NotificationSnapshot<()>, CorruptionCode> {
         match bytes {
             [generation] => Ok(state(u64::from(*generation))),
+            [generation, schema] => Ok(NotificationSnapshot::from_parts(
+                u16::from(*schema),
+                u64::from(*generation),
+                vec![],
+            )),
             _ => Err(CorruptionCode::MalformedSnapshot),
         }
     }
@@ -243,9 +251,33 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_commit_preserves_existing_noncurrent_schemas() {
+        for schema in [0, NOTIFICATION_STORE_SCHEMA_VERSION + 1] {
+            let bytes = vec![1, u8::try_from(schema).unwrap()];
+            let snapshot = Snapshot::new(Revision::new(80).unwrap(), bytes);
+            let mut owner = Owner {
+                current: Some(snapshot.clone()),
+                write: Write::Apply,
+                writes: 0,
+            };
+            assert_eq!(
+                OwnerNotificationSnapshot::new(&mut owner, OBJECT).load(decode),
+                Ok(StoreLoad::Snapshot(NotificationSnapshot::from_parts(
+                    schema,
+                    1,
+                    vec![]
+                ))),
+            );
+            assert_eq!(commit(&mut owner, 1), Err(PersistenceError::Corrupt));
+            assert_eq!(owner.current, Some(snapshot));
+            assert_eq!(owner.writes, 0);
+        }
+    }
+
+    #[test]
     fn corrupt_payload_is_detected_without_a_write() {
         let mut owner = Owner {
-            current: Some(Snapshot::new(Revision::new(80).unwrap(), vec![1, 2])),
+            current: Some(Snapshot::new(Revision::new(80).unwrap(), vec![1, 2, 3])),
             write: Write::Apply,
             writes: 0,
         };
