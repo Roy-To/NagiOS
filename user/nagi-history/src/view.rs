@@ -1231,8 +1231,8 @@ mod tests {
         RevisionId, TransactionId, UndoDescriptor,
     };
     use crate::wayback::{
-        CheckpointMutationPolicy, CheckpointObject, CheckpointOrigin, CheckpointReason,
-        CheckpointScope, CheckpointStore, CheckpointValidity, SnapshotBackendRef,
+        CheckpointMutationPolicy, CheckpointObject, CheckpointOrigin, CheckpointPinRequest,
+        CheckpointReason, CheckpointScope, CheckpointStore, CheckpointValidity, SnapshotBackendRef,
     };
     use crate::{ActivityContext, AppId, AppSessionId, NodeId, WorkspaceId};
 
@@ -1497,6 +1497,96 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_timeline_preserves_pinned_checkpoint_after_cleanup() {
+        struct AllowPin;
+        impl CheckpointMutationPolicy for AllowPin {
+            fn can_change_pin(
+                &self,
+                _actor: Actor,
+                _checkpoint: &CheckpointRecord,
+                _pinned: bool,
+            ) -> bool {
+                true
+            }
+        }
+
+        let mut store = CheckpointStore::new();
+        let mut activity = ActivityLedger::new();
+        let make_draft = |id: u64, seconds: i64| {
+            crate::wayback::CheckpointDraft::new(
+                time(seconds),
+                USER,
+                CONTEXT,
+                CheckpointScope::Document,
+                CheckpointOrigin::User,
+                CheckpointReason::UserRequested,
+                SnapshotBackendRef(id),
+            )
+            .with_object(CheckpointObject::new(ObjectId(1), RevisionId(id)))
+            .unwrap()
+        };
+        let pinned = store.create(make_draft(1, 0), &mut activity).unwrap().0;
+        store
+            .set_pinned(
+                CheckpointPinRequest::new(
+                    pinned,
+                    true,
+                    time(0),
+                    USER,
+                    Provenance::Direct {
+                        originating_intent: None,
+                    },
+                ),
+                &AllowPin,
+                &mut activity,
+            )
+            .unwrap();
+        for id in 2..=(crate::wayback::MAX_CHECKPOINTS as u64 + 1) {
+            store
+                .create(make_draft(id, id as i64), &mut activity)
+                .unwrap();
+        }
+        assert!(store.get(crate::activity::CheckpointId(2)).is_none());
+        assert!(store.get(pinned).unwrap().is_pinned());
+
+        let render = |locale| {
+            let mut output = [0; 8192];
+            let length = render_checkpoint_timeline(
+                &store,
+                CheckpointQuery::default(),
+                USER,
+                &Visible,
+                &EpochTimeFormatter,
+                locale,
+                &mut output,
+            )
+            .unwrap();
+            String::from_utf8(output[..length].to_vec()).unwrap()
+        };
+        let english = render(UserLocale::EnUs);
+        let pinned_line = english
+            .lines()
+            .find(|line| line.contains("Pinned checkpoint #1 |"))
+            .expect("pinned checkpoint was removed from the rendered timeline");
+        assert!(pinned_line.starts_with("t=0.0 | "));
+        assert!(!english.lines().any(|line| line.contains("Checkpoint #2 |")));
+        assert!(english
+            .lines()
+            .any(|line| line.contains("Checkpoint #65 |")));
+
+        let japanese = render(UserLocale::JaJp);
+        assert!(japanese
+            .lines()
+            .any(|line| line.starts_with("t=0.0 | 固定したチェックポイント #1 |")));
+        assert!(!japanese
+            .lines()
+            .any(|line| line.contains("チェックポイント #2 |")));
+        assert!(japanese
+            .lines()
+            .any(|line| line.contains("チェックポイント #65 |")));
+    }
+
+    #[test]
     fn action_group_and_transaction_filters_are_independent() {
         let mut ledger = ActivityLedger::new();
         let group = ActionGroupId(4);
@@ -1623,6 +1713,226 @@ mod tests {
             event_action_availability(ledger.get(conditional).unwrap()).undo(),
             UndoAvailability::RequiresPreconditionCheck
         );
+    }
+
+    #[test]
+    fn render_event_detail_shows_supported_undo_and_wayback_labels() {
+        let descriptor = UndoDescriptor::new(
+            InverseKind::RestoreObjectRevision,
+            RevisionId(9),
+            RevisionId(8),
+        );
+        let mut ledger = ActivityLedger::new();
+        let reversible = ledger
+            .append(
+                ActivityDraft::new(
+                    time(1),
+                    USER,
+                    CONTEXT,
+                    crate::activity::ActionKind::ObjectChanged,
+                )
+                .with_target(ObjectId(7))
+                .unwrap()
+                .with_result(EventResult::Succeeded)
+                .with_reversibility(Reversibility::Reversible(descriptor)),
+            )
+            .unwrap();
+        let conditional = ledger
+            .append(
+                ActivityDraft::new(
+                    time(2),
+                    USER,
+                    CONTEXT,
+                    crate::activity::ActionKind::ObjectChanged,
+                )
+                .with_target(ObjectId(7))
+                .unwrap()
+                .with_result(EventResult::Succeeded)
+                .with_reversibility(Reversibility::ConditionallyReversible(descriptor)),
+            )
+            .unwrap();
+        let render = |id, locale| {
+            let mut output = [0; 768];
+            let length = render_event_detail(
+                &ledger,
+                id,
+                USER,
+                &Visible,
+                &EpochTimeFormatter,
+                locale,
+                &mut output,
+            )
+            .unwrap();
+            String::from_utf8(output[..length].to_vec()).unwrap()
+        };
+        for (id, en_actions, ja_actions) in [
+            (
+                reversible,
+                "Available actions: Undo, Open in Wayback",
+                "利用可能な操作: 取り消し, Waybackで開く",
+            ),
+            (
+                conditional,
+                "Available actions: Undo (check conditions), Open in Wayback",
+                "利用可能な操作: 取り消し（条件確認が必要）, Waybackで開く",
+            ),
+        ] {
+            let english = render(id, UserLocale::EnUs);
+            assert!(english.lines().any(|line| line == en_actions), "{english}");
+            let japanese = render(id, UserLocale::JaJp);
+            assert!(
+                japanese.lines().any(|line| line == ja_actions),
+                "{japanese}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_event_detail_never_shows_fake_undo_for_failed_or_irreversible_events() {
+        let descriptor = UndoDescriptor::new(
+            InverseKind::RestoreObjectRevision,
+            RevisionId(2),
+            RevisionId(1),
+        );
+        let mut ledger = ActivityLedger::new();
+        let failed = ledger
+            .append(
+                ActivityDraft::new(
+                    time(1),
+                    USER,
+                    CONTEXT,
+                    crate::activity::ActionKind::ObjectChanged,
+                )
+                .with_target(ObjectId(9))
+                .unwrap()
+                .with_reversibility(Reversibility::Reversible(descriptor))
+                .with_result(EventResult::Failed(FailureCode::BackendFailure)),
+            )
+            .unwrap();
+        let irreversible = ledger
+            .append(
+                ActivityDraft::new(
+                    time(2),
+                    USER,
+                    CONTEXT,
+                    crate::activity::ActionKind::ObjectDeleted,
+                )
+                .with_target(ObjectId(9))
+                .unwrap()
+                .with_reversibility(Reversibility::Irreversible),
+            )
+            .unwrap();
+        let render = |id, locale| {
+            let mut output = [0; 768];
+            let length = render_event_detail(
+                &ledger,
+                id,
+                USER,
+                &Visible,
+                &EpochTimeFormatter,
+                locale,
+                &mut output,
+            )
+            .unwrap();
+            String::from_utf8(output[..length].to_vec()).unwrap()
+        };
+        let actions = |text: &str, prefix: &str| {
+            String::from(
+                text.lines()
+                    .find(|line| line.starts_with(prefix))
+                    .unwrap_or_else(|| panic!("missing actions line in {text}")),
+            )
+        };
+
+        let failed_en = render(failed, UserLocale::EnUs);
+        let failed_en_actions = actions(&failed_en, "Available actions:");
+        assert_eq!(failed_en_actions, "Available actions: Open in Wayback");
+        assert!(!failed_en_actions.contains("Undo"));
+        let failed_ja = render(failed, UserLocale::JaJp);
+        let failed_ja_actions = actions(&failed_ja, "利用可能な操作:");
+        assert_eq!(failed_ja_actions, "利用可能な操作: Waybackで開く");
+        assert!(!failed_ja_actions.contains("取り消し"));
+
+        let irreversible_en = render(irreversible, UserLocale::EnUs);
+        assert_eq!(
+            actions(&irreversible_en, "Available actions:"),
+            "Available actions: None"
+        );
+        assert!(!irreversible_en.contains("Undo"));
+        let irreversible_ja = render(irreversible, UserLocale::JaJp);
+        assert_eq!(
+            actions(&irreversible_ja, "利用可能な操作:"),
+            "利用可能な操作: ありません"
+        );
+        assert!(!irreversible_ja.contains("取り消し"));
+    }
+
+    #[test]
+    fn render_event_detail_keeps_redacted_secret_metadata_out_of_both_languages() {
+        let secret = b"synthetic credential body that must not be rendered";
+        let mut ledger = ActivityLedger::new();
+        let id = ledger
+            .append(
+                ActivityDraft::new(
+                    time(1),
+                    USER,
+                    CONTEXT,
+                    crate::activity::ActionKind::ObjectAccessed,
+                )
+                .with_redacted_payload(MetadataKey::DocumentContent, PrivacyClass::Content, secret)
+                .unwrap()
+                .with_metadata(
+                    MetadataKey::AccessToken,
+                    MetadataValue::Code(987_654),
+                    PrivacyClass::PublicMetadata,
+                )
+                .unwrap()
+                .with_metadata(
+                    MetadataKey::ByteCount,
+                    MetadataValue::Bytes(4_096),
+                    PrivacyClass::Sensitive,
+                )
+                .unwrap()
+                .with_metadata(
+                    MetadataKey::ItemCount,
+                    MetadataValue::Count(3),
+                    PrivacyClass::PublicMetadata,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let render = |locale| {
+            let mut output = [0; 2_048];
+            let length = render_event_detail(
+                &ledger,
+                id,
+                USER,
+                &Visible,
+                &EpochTimeFormatter,
+                locale,
+                &mut output,
+            )
+            .unwrap();
+            String::from_utf8(output[..length].to_vec()).unwrap()
+        };
+
+        let english = render(UserLocale::EnUs);
+        assert!(!english.contains("synthetic credential body"));
+        assert!(!english.contains("987654"));
+        assert!(!english.contains("4096"));
+        assert!(english.contains("document content = [redacted] (content)"));
+        assert!(english.contains("access token = [redacted] (public)"));
+        assert!(english.contains("byte count = [redacted] (sensitive)"));
+        assert!(english.contains("item count = 3 (public)"));
+
+        let japanese = render(UserLocale::JaJp);
+        assert!(!japanese.contains("synthetic credential body"));
+        assert!(!japanese.contains("987654"));
+        assert!(!japanese.contains("4096"));
+        assert!(japanese.contains("ドキュメント本文 = [秘匿]（本文）"));
+        assert!(japanese.contains("アクセストークン = [秘匿]（公開情報）"));
+        assert!(japanese.contains("バイト数 = [秘匿]（機微情報）"));
+        assert!(japanese.contains("項目数 = 3（公開情報）"));
     }
 
     #[test]
