@@ -409,8 +409,14 @@ def read_data_tree(image: Path, *, validate_image=None):
             raise DataError(f"could not read the saved data: {error}") from error
 
 
-def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
-    """Read ext4 directory inodes from a repaired copy of a single-profile fixture."""
+@dataclass(frozen=True)
+class FilesInodeView:
+    profile_root: tuple[str, int, int]
+    entries: dict[str, int]
+
+
+def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
+    """Read the Files root identity and directory inodes from a fresh copy."""
     with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
         scratch = Path(directory) / "data.raw"
         shutil.copyfile(image, scratch)
@@ -438,14 +444,18 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
         profile = next(iter(profiles))
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
             raise DataError("unexpected Files fixture profile name")
-        root = f"/profile-files-v1/{profile}/root"
+        profile_dir = f"/profile-files-v1/{profile}"
+        root_inode = directories(profile_dir).get("root")
+        if root_inode is None:
+            raise DataError("missing Files fixture root")
+        root = f"{profile_dir}/root"
         result = directories(root)
         for parent in parents:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
                 raise DataError("missing Files fixture parent")
             result.update({f"{parent}/{name}": inode
                            for name, inode in directories(f"{root}/{parent}").items()})
-        return result
+        return FilesInodeView((profile, profiles[profile], root_inode), result)
 
 
 def read_data(image: Path) -> DataView:

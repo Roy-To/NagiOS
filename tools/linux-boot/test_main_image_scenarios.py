@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from main_image_data import DataView, Note, parse_notes
+from main_image_data import DataView, FilesInodeView, Note, parse_notes
 from test_run_main_audit_checks import profile_record
 
 import run_main_image_scenarios as scenarios
@@ -38,15 +38,36 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 scenario = Mock()
                 first, second = Mock(), Mock()
                 scenario.boot.side_effect = [first, second]
-                with patch.object(scenarios, "read_files_inodes", side_effect=[before, after]):
+                root = ("fixture-owner", 4, 5)
+                views = [FilesInodeView(root, before), FilesInodeView(root, after)]
+                with patch.object(scenarios, "read_files_inodes", side_effect=views):
                     result = scenarios.files_move(scenario)
                 self.assertIs(all(result.values()), expected)
                 first.stop.assert_called_once_with()
                 second.stop.assert_called_once_with()
 
+    def test_files_move_rejects_a_different_profile_or_root(self):
+        source = "z-m23-source"
+        copy = f"{source} copy"
+        moved = f"a-m23-destination/{copy}"
+        before = {source: 10, copy: 11}
+
+        root = ("first-fixture-owner", 4, 5)
+        for changed in [("second-fixture-owner", 4, 5), ("first-fixture-owner", 4, 6)]:
+            with self.subTest(changed=changed):
+                scenario = Mock()
+                before_view = FilesInodeView(root, before)
+                after_view = FilesInodeView(changed, {source: 10, moved: 11})
+                with patch.object(scenarios, "read_files_inodes", side_effect=[before_view, after_view]):
+                    result = scenarios.files_move(scenario)
+                self.assertFalse(result["M23.03 reboot reopens the same Files owner root"])
+                self.assertFalse(result["M23.03 same-volume move retains the owner inode"])
+                self.assertNotIn(changed[0], json.dumps(result))
+
     def test_missing_duplicate_fails_before_move(self):
         scenario = Mock()
-        with patch.object(scenarios, "read_files_inodes", return_value={"z-m23-source": 10}):
+        view = FilesInodeView(("fixture-owner", 4, 5), {"z-m23-source": 10})
+        with patch.object(scenarios, "read_files_inodes", return_value=view):
             checks = scenarios.files_move(scenario)
         self.assertFalse(all(checks.values()))
         scenario.boot.assert_called_once_with()

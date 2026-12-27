@@ -218,7 +218,8 @@ def files_move(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
 
-    before = read_files_inodes(s.data, (parent,))
+    before_view = read_files_inodes(s.data, (parent,))
+    before = before_view.entries
     if source not in before or copy not in before or before[source] == before[copy] or moved in before:
         return {"M23.01 duplicate materialized as a separate directory": False}
     guest = s.boot()
@@ -240,14 +241,17 @@ def files_move(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
 
-    after = read_files_inodes(s.data, (parent,))
+    after_view = read_files_inodes(s.data, (parent,))
+    after = after_view.entries
+    same_root = after_view.profile_root == before_view.profile_root
     return {
         "M23.01 duplicate materialized as a separate directory": True,
+        "M23.03 reboot reopens the same Files owner root": same_root,
         "M23.01 move changes the directory location": (
-            copy not in after and moved in after and after.get(source) == before[source]
+            same_root and copy not in after and moved in after and after.get(source) == before[source]
         ),
         "M23.03 same-volume move retains the owner inode": (
-            copy not in after and after.get(moved) == before[copy]
+            same_root and copy not in after and after.get(moved) == before[copy]
         ),
     }
 
