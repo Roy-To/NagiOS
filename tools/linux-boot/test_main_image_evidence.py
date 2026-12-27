@@ -10,10 +10,44 @@ from pathlib import Path
 from build_main_image import newc
 from main_image_evidence import (
     BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+    require_input_acceptance,
 )
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_input_acceptance_requires_both_paths_for_each_app_and_fixed_bundle(self):
+        from copy import deepcopy
+
+        identity = {"source": "a" * 40,
+                    "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
+        receipt = {**identity, "scope": "development_guest_input", "passed": True,
+                   "criteria": {
+                       app: {device: {"opened": True, "acted": True, "returned": True}
+                             for device in ("keyboard", "pointer")}
+                       for app in ("calendar", "files", "home", "notes", "settings")
+                   }}
+        require_input_acceptance(receipt, identity)
+
+        keyboard_only = deepcopy(receipt)
+        del keyboard_only["criteria"]["home"]["pointer"]
+        with self.assertRaisesRegex(ValueError, "home"):
+            require_input_acceptance(keyboard_only, identity)
+        visited_only = deepcopy(receipt)
+        visited_only["criteria"]["settings"]["pointer"]["acted"] = False
+        with self.assertRaisesRegex(ValueError, "settings.*pointer"):
+            require_input_acceptance(visited_only, identity)
+        missing_app = deepcopy(receipt)
+        del missing_app["criteria"]["calendar"]
+        with self.assertRaisesRegex(ValueError, "five"):
+            require_input_acceptance(missing_app, identity)
+        wrong_bundle = deepcopy(receipt)
+        wrong_bundle["artifacts"]["system.raw"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "fixed source and artifacts"):
+            require_input_acceptance(wrong_bundle, identity)
+        host_preflight = dict(receipt, scope="input_acceptance_preflight")
+        with self.assertRaisesRegex(ValueError, "successful development guest input"):
+            require_input_acceptance(host_preflight, identity)
+
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_input_preflight_requires_all_five_regular_nonempty_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
