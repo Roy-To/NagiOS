@@ -98,6 +98,15 @@ pub fn run_product_surface_session_with_store(
     locale: Locale,
     store: Option<Arc<dyn NoteStore>>,
 ) -> io::Result<()> {
+    run_surface_session(stream, locale, store, Instant::now)
+}
+
+fn run_surface_session(
+    stream: UnixStream,
+    locale: Locale,
+    store: Option<Arc<dyn NoteStore>>,
+    now: impl Fn() -> Instant,
+) -> io::Result<()> {
     let mut adapter = NotesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
     if store.is_some() {
@@ -124,7 +133,7 @@ pub fn run_product_surface_session_with_store(
             }
         })?;
 
-    let result = drive_surface(&mut view, &events, |view| {
+    let result = drive_surface(&mut view, &events, &now, |view| {
         view.render_and_present(&mut canvas, &mut presenter)
     });
     // A normal teardown may still have a live storage owner. The store's
@@ -154,6 +163,7 @@ pub fn run_product_surface_session_with_store(
 fn drive_surface(
     view: &mut NotesProductView,
     events: &Receiver<InputMessage>,
+    now: impl Fn() -> Instant,
     mut draw: impl FnMut(&mut NotesProductView) -> io::Result<()>,
 ) -> io::Result<()> {
     draw(view)?;
@@ -162,15 +172,15 @@ fn drive_surface(
         if view
             .autosave
             .deadline()
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| now() >= deadline)
         {
-            view.save_pending_draft(Instant::now());
+            view.save_pending_draft(now());
             draw(view)?;
             undrawn_keys = 0;
         }
         let message = if undrawn_keys == 0 {
             if let Some(deadline) = view.autosave.deadline() {
-                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                match events.recv_timeout(deadline.saturating_duration_since(now())) {
                     Ok(message) => Some(message),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => None,
@@ -3459,7 +3469,7 @@ mod tests {
         sender.send(Ok(Some(key(30, true)))).unwrap();
         let mut sender = Some(sender);
         let start = std::time::Instant::now();
-        super::drive_surface(&mut view, &receiver, |view| {
+        super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
             if view
                 .selected_document
                 .as_ref()
