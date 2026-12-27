@@ -156,24 +156,40 @@ fn read_snapshot(scope: &mut impl SettingsSnapshotScope) -> SettingsOwnerReply {
     }
 }
 
-/// Store only a complete, valid snapshot that directly follows the expected
-/// revision. Storage still compares that revision with the current one.
+/// Store only a valid successor of the expected revision. A choice-only
+/// update may carry unchanged display fields from a legacy snapshot.
 fn replace_snapshot(
     scope: &mut impl SettingsSnapshotScope,
     expected: Option<u64>,
     bytes: &[u8],
 ) -> SettingsOwnerWriteOutcome {
     let next = expected.unwrap_or(0).checked_add(1);
-    let valid = codec::decode(bytes).is_ok_and(|decoded| {
-        Some(decoded.revision.get()) == next && !decoded.invalid_locale && !decoded.invalid_theme
-    });
+    let Ok(decoded) = codec::decode(bytes) else {
+        return SettingsOwnerWriteOutcome::Rejected;
+    };
     let expected = expected.map(Revision::new);
-    if !valid || expected == Some(None) {
+    if Some(decoded.revision.get()) != next || expected == Some(None) {
         return SettingsOwnerWriteOutcome::Rejected;
     }
     let expected = expected.flatten();
     let mut started = false;
     let outcome = scope.with_settings_storage(|key, storage| {
+        if decoded.invalid_locale || decoded.invalid_theme {
+            let Ok(current) = storage.read(key) else {
+                return SettingsOwnerWriteOutcome::NotApplied;
+            };
+            let current_revision = current.as_ref().map(|snapshot| snapshot.revision);
+            if current_revision != expected {
+                return SettingsOwnerWriteOutcome::Conflict {
+                    current_revision: current_revision.map(Revision::get),
+                };
+            }
+            if !current.is_some_and(|snapshot| {
+                codec::only_profile_choice_changed(&snapshot.bytes, &decoded)
+            }) {
+                return SettingsOwnerWriteOutcome::Rejected;
+            }
+        }
         started = true;
         match storage.compare_and_replace(key, expected, bytes) {
             ConditionalWriteOutcome::Applied { revision } => SettingsOwnerWriteOutcome::Applied {

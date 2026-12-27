@@ -143,17 +143,24 @@ pub(crate) fn encode_update(
                 .revision
                 .checked_add(1)
                 .ok_or(DecodeError::RevisionExhausted)?;
-            (revision, snapshot.preferences.unknown)
+            let fields = if profile_choice.is_some() {
+                serde_json::from_slice(snapshot.payload).map_err(|_| DecodeError::Corrupt)?
+            } else {
+                snapshot.preferences.unknown
+            };
+            (revision, fields)
         }
         None => (NonZeroU64::MIN, Map::new()),
     };
-    fields.insert("schema".into(), Value::from(SCHEMA));
-    fields.insert("locale".into(), Value::from(locale.code()));
-    let theme = match theme {
-        ThemeMode::Light => "light",
-        ThemeMode::Dark => "dark",
-    };
-    fields.insert("theme".into(), Value::from(theme));
+    if current.is_none() || profile_choice.is_none() {
+        fields.insert("schema".into(), Value::from(SCHEMA));
+        fields.insert("locale".into(), Value::from(locale.code()));
+        let theme = match theme {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        };
+        fields.insert("theme".into(), Value::from(theme));
+    }
     match profile_choice {
         Some(ProfileChoiceUpdate::Notifications(enabled)) => {
             fields.insert(NOTIFICATIONS_ENABLED.into(), Value::from(enabled));
@@ -170,6 +177,27 @@ pub(crate) fn encode_update(
     }
     let payload = serde_json::to_vec(&fields).map_err(|_| DecodeError::Corrupt)?;
     Ok((revision, encode_container(revision, &payload)?))
+}
+
+/// The owner permits a legacy invalid display field to survive a Profile
+/// choice update only when everything except that one choice is unchanged.
+pub(crate) fn only_profile_choice_changed(
+    current: &[u8],
+    replacement: &DecodedSettings<'_>,
+) -> bool {
+    let Ok(current) = decode(current) else {
+        return false;
+    };
+    let Ok(mut saved) = serde_json::from_slice::<Map<String, Value>>(current.payload) else {
+        return false;
+    };
+    let Ok(mut next) = serde_json::from_slice::<Map<String, Value>>(replacement.payload) else {
+        return false;
+    };
+    let notifications_changed =
+        saved.remove(NOTIFICATIONS_ENABLED) != next.remove(NOTIFICATIONS_ENABLED);
+    let model_changed = saved.remove(MODEL_PREFERENCE) != next.remove(MODEL_PREFERENCE);
+    notifications_changed != model_changed && saved == next
 }
 
 fn encode_container(revision: NonZeroU64, payload: &[u8]) -> Result<Vec<u8>, DecodeError> {

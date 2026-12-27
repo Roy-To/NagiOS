@@ -179,3 +179,36 @@ fn updates_each_profile_choice_independently() {
     assert_eq!(decoded.locale, Locale::JaJp);
     assert_eq!(decoded.theme, ThemeMode::Dark);
 }
+
+#[test]
+fn profile_choice_updates_keep_raw_legacy_fields() {
+    let snapshots = [
+        serde_json::json!({"schema": 1, "theme": {"old": 2}, "future": true}),
+        serde_json::json!({"schema": 1, "locale": "unsupported", "future": [1, null]}),
+    ];
+    let updates = [
+        (
+            ProfileChoiceUpdate::Notifications(true),
+            "notifications_enabled",
+            Value::from(true),
+        ),
+        (
+            ProfileChoiceUpdate::Model(ModelPreference::Lite),
+            "model_preference",
+            Value::from("lite"),
+        ),
+    ];
+    for original in snapshots {
+        let bytes = container(42, &serde_json::to_vec(&original).unwrap());
+        for (update, key, value) in &updates {
+            let (revision, successor) =
+                encode_update(Some(&bytes), Locale::JaJp, ThemeMode::Dark, Some(*update)).unwrap();
+            let mut expected = original.clone();
+            expected[key] = value.clone();
+            let actual: Value =
+                serde_json::from_slice(decode(&successor).unwrap().payload).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(revision.get(), 43);
+        }
+    }
+}

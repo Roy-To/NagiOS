@@ -249,25 +249,9 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
         let observed = &mut self.observed;
         self.scope
             .with_settings_storage(|key, storage| {
-                let (observed_key, snapshot) = observed
-                    .current
-                    .as_ref()
-                    .ok_or(PreferencesError::ReloadRequired)?;
-                if *observed_key != key {
-                    return Err(PreferencesError::ReloadRequired);
-                }
-                let preferences = match snapshot {
-                    Some(snapshot) => {
-                        let saved = decode(&snapshot.bytes).map_err(PreferencesError::Invalid)?;
-                        Preferences {
-                            locale: saved.preferences.locale,
-                            theme: saved.preferences.theme,
-                        }
-                    }
-                    None => Preferences {
-                        locale: missing_locale,
-                        theme: ThemeMode::Light,
-                    },
+                let preferences = Preferences {
+                    locale: missing_locale,
+                    theme: ThemeMode::Light,
                 };
                 observed.save(key, storage, preferences, Some(update))
             })
