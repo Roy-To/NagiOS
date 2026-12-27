@@ -25,7 +25,7 @@ def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
 
 
 def profile_record(object_id: int, number: int, title: str, body: bytes,
-                   extra_metadata: bytes = b"") -> bytes:
+                   extra_metadata: bytes = b"", omit: bytes | None = None) -> bytes:
     # The v3 writer hashes the rendered body, then the document without its digest.
     metadata = (
         "---\nnagi-notes-version: 3\n"
@@ -34,6 +34,9 @@ def profile_record(object_id: int, number: int, title: str, body: bytes,
         "workspace-id: -\nworkspace-ids: []\ntags: []\ndeleted: false\n"
         f"body-byte-length: {len(body)}\nbody-sha256: {hashlib.sha256(body).hexdigest()}\n"
     ).encode() + extra_metadata
+    if omit is not None:
+        metadata = b"".join(line for line in metadata.splitlines(keepends=True)
+                            if not line.startswith(omit + b":"))
     digest = hashlib.sha256(metadata + b"---\n" + body).hexdigest().encode()
     text = metadata + b"document-sha256: " + digest + b"\n---\n" + body
     return struct.pack(">QQI", object_id, number, len(text)) + text
@@ -106,18 +109,48 @@ class AuditChecksTest(unittest.TestCase):
         self.assertTrue(stored["note_title"])
         self.assertFalse(stored["note_body_edited"])
 
+    def test_current_notes_writer_document_is_accepted(self) -> None:
+        # Captured from the actual encode_stored integrity fixture.
+        note = b"""---
+nagi-notes-version: 3
+object-id: 0000000000001234
+title: "integrity title"
+created-at-ms: 1
+updated-at-ms: 1
+revision: 1
+workspace-id: -
+workspace-ids: []
+tags: []
+deleted: false
+body-byte-length: 53
+body-sha256: a4f7e9967a9c2a8ddab652e5af66006f1af7ab5301c7171f4d5cc9080dd36336
+document-sha256: a2b855e7cbfa6e0d88fab816e5dd8561e10d4456ba507e312d0cf97fc8b2645f
+---
+<!--nagi:block-id=0000000000001235-->
+integrity body
+"""
+        record = struct.pack(">QQI", 0x1234, 1, len(note)) + note
+        index = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1) + record
+        self.assertEqual(
+            profile_note_records(index),
+            [(b'"integrity title"', b"<!--nagi:block-id=0000000000001235-->\nintegrity body\n")],
+        )
+
     def test_invalid_profile_metadata_or_encoding_cannot_count_as_saved(self) -> None:
         prefix = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1)
         body = EDITED_BODY.encode() + b"\n"
         good = profile_record(1, 1, NOTE_TITLE, body)
         self.assertEqual(profile_note_records(prefix + good), [(f'"{NOTE_TITLE}"'.encode(), body)])
-        for bad in (
+        for index, bad in enumerate((
             profile_record(1, 1, NOTE_TITLE, body + b"\xff"),
             profile_record(1, 1, NOTE_TITLE, body, b"revision : 1\n"),
             good[:-1] + b"!",
             good.replace(b"updated-at-ms: 1", b"updated-at-ms: 2"),
-        ):
-            with self.subTest(record=bad), self.assertRaises(FlowError):
+            *(profile_record(1, 1, NOTE_TITLE, body, omit=field) for field in (
+                b"created-at-ms", b"updated-at-ms", b"workspace-id", b"workspace-ids", b"tags",
+            )),
+        )):
+            with self.subTest(case=index), self.assertRaises(FlowError):
                 profile_note_records(prefix + bad)
 
     def test_revisions_out_of_order_fail(self) -> None:

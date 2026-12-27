@@ -51,6 +51,15 @@ MAX_NOTE_BYTES = 16 * 1024 * 1024
 MAX_NOTE_REVISIONS = 16_384
 SNAPSHOT_HEADER = struct.Struct("<8sQQ")
 INDEX_RECORD_HEADER = struct.Struct(">QQI")
+NOTES_METADATA_FIELDS = {
+    b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
+    b"updated-at-ms", b"revision", b"workspace-id", b"workspace-ids", b"tags",
+    b"deleted", b"body-byte-length", b"body-sha256", b"document-sha256",
+}
+NOTES_QUOTED_STRING = rb'"(?:[^"\\\x00]|\\["\\nrt])*"'
+NOTES_TAG_LIST = rb"\[(?:" + NOTES_QUOTED_STRING + rb"(?:, " + NOTES_QUOTED_STRING + rb")*)?\]"
+NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-f]{16}"(?:, "[0-9a-f]{16}")*)?\]'
+
 
 
 def newest_note_revision(store: bytes) -> bytes:
@@ -122,6 +131,17 @@ def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
         # current writer. The raw legacy index may still hold current v3 records.
         if fields.get(b"nagi-notes-version") != b"3" or b"\r" in header:
             raise FlowError("unsupported profile Notes record version")
+        if fields.keys() != NOTES_METADATA_FIELDS:
+            raise FlowError("missing or unknown profile Notes metadata")
+        timestamps = (fields[b"created-at-ms"], fields[b"updated-at-ms"])
+        if any(not re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})", value)
+               or int(value) >= 1 << 64 for value in timestamps):
+            raise FlowError("invalid profile Notes timestamp")
+        if (not re.fullmatch(NOTES_QUOTED_STRING, fields[b"title"])
+                or not re.fullmatch(rb"-|[0-9a-f]{16}", fields[b"workspace-id"])
+                or not re.fullmatch(NOTES_WORKSPACE_LIST, fields[b"workspace-ids"])
+                or not re.fullmatch(NOTES_TAG_LIST, fields[b"tags"])):
+            raise FlowError("invalid profile Notes title, workspace, or tags")
         body_digest = hashlib.sha256(body).hexdigest().encode()
         metadata = b"\n".join(line for line in lines
                               if not line.startswith(b"document-sha256:"))
