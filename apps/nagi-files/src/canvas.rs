@@ -16,6 +16,8 @@ const PANE_GAP: i32 = 4;
 const BREADCRUMB_HEIGHT: i32 = 22;
 const PANE_TITLE_HEIGHT: i32 = 22;
 const ROW_HEIGHT: i32 = 18;
+// Row and text padding, the kind marker, an ellipsis, and one wide glyph.
+const MIN_RESOURCE_PANE_WIDTH: i32 = 14 + 21 + 10 + 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FilesCanvasRect {
@@ -242,7 +244,7 @@ fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCan
 }
 
 fn resource_rows_are_drawn(bounds: FilesCanvasRect) -> bool {
-    bounds.width > 12 && bounds.height > 1
+    bounds.width >= MIN_RESOURCE_PANE_WIDTH && bounds.height > 1
 }
 
 fn draw_pane(canvas: &mut impl FilesCanvas, bounds: FilesCanvasRect, title: &str) {
@@ -332,9 +334,15 @@ fn draw_resources(
         if layout.focused == Some(entry.id) {
             canvas.frame_rect(row, ColorRole::Focus);
         }
-        let value = format!("{} {}", kind_marker(entry.kind), entry.name);
+        let text_bounds = FilesCanvasRect::new(row.x + 4, row.y, row.width - 8, row.height);
+        let marker = kind_marker(entry.kind);
+        let name = fit_caption_tail(
+            entry.name.as_str(),
+            text_bounds.width - caption_width(marker) - caption_advance(' '),
+        );
+        let value = format!("{marker} {name}");
         canvas.text(
-            FilesCanvasRect::new(row.x + 4, row.y, (row.width - 8).max(0), row.height),
+            text_bounds,
             &value,
             TypeRole::Caption,
             ColorRole::TextPrimary,
