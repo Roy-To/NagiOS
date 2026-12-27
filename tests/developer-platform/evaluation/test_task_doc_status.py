@@ -1,11 +1,11 @@
-"""The NDP-09 task document must carry an honest, evidence-backed status line.
+"""Host-only NDP task documents must carry evidence-backed status lines.
 
 Checks (host only, static text): the `状態:` line is PARTIAL (not NOT STARTED, not
 DONE), the evidence section links only files that exist inside the repository (after
 resolving `..` and symlinks) through inline links only (reference-style links and
-definitions are rejected, since they would bypass the existence check), and it says - in one bullet, not scattered words - that
-Stage 3 / Nagi target acceptance is not done and that the judgement is PROVISIONAL.
-The same checks run against a temporary copy that is edited to confirm they can fail.
+definitions are rejected, since they would bypass the existence check). Each task
+records its provisional judgement and unverified work. NDP-09 also exercises
+the shared checks against deliberately edited temporary copies.
 """
 from pathlib import Path
 import io
@@ -15,8 +15,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-TASK_DOC = (ROOT / "docs" / "development" / "co-developer-starter-kit" / "tasks"
-            / "NDP-09_VALIDATION_ORCHESTRATOR.md")
+TASKS = ROOT / "docs" / "development" / "co-developer-starter-kit" / "tasks"
+TASK_DOC = TASKS / "NDP-09_VALIDATION_ORCHESTRATOR.md"
 EVIDENCE_HEADING = "## 実績・根拠"
 # Evidence the section must cite (relative to the repository root).
 REQUIRED_EVIDENCE = (
@@ -51,11 +51,10 @@ def status_value(line):
 
 
 def evidence_section(text):
-    start = text.find(EVIDENCE_HEADING)
-    if start < 0:
+    lines = text.splitlines()
+    if lines.count(EVIDENCE_HEADING) != 1:
         return ""
-    end = text.find("\n## ", start + len(EVIDENCE_HEADING))
-    return text[start:] if end < 0 else text[start:end]
+    return "\n".join(lines[lines.index(EVIDENCE_HEADING):]).split("\n## ", 1)[0]
 
 
 def is_inside(path, root):
@@ -142,10 +141,10 @@ def reference_links(text, section):
     return found
 
 
-class TaskDocStatus(unittest.TestCase):
-    """`doc_path` is swapped for the temporary-copy checks below."""
+class TaskDocChecks:
+    """Shared by the host tasks and NDP-09, including temporary copies."""
 
-    doc_path = TASK_DOC
+    implementation_heading = "## 実装"
 
     def text(self):
         return doc_text(self.doc_path)
@@ -185,9 +184,19 @@ class TaskDocStatus(unittest.TestCase):
                 self.assertTrue(is_inside(path, root), "outside repository: " + dest)
                 self.assertTrue(path.is_file(), dest)
             resolved.add(path)
-        for required in REQUIRED_EVIDENCE:
+        for required in self.required_evidence:
             with self.subTest(required=required):
                 self.assertIn((root / required).resolve(), resolved)
+
+    def test_purpose_and_scope_sections_are_kept(self):
+        text = self.text()
+        for heading in ("## 目的", "## 編集範囲案", self.implementation_heading):
+            self.assertIn(heading, text)
+
+
+class TaskDocStatus(TaskDocChecks, unittest.TestCase):
+    doc_path = TASK_DOC
+    required_evidence = REQUIRED_EVIDENCE
 
     def test_states_stage3_and_target_acceptance_not_done(self):
         section = evidence_section(self.text())
@@ -204,10 +213,50 @@ class TaskDocStatus(unittest.TestCase):
                                 "no single line says {} is 未実施".format(subject))
                 self.assertEqual(lines_with_all(section, subject[:1] + ("実施済み",)), [])
 
-    def test_purpose_and_scope_sections_are_kept(self):
-        text = self.text()
-        for heading in ("## 目的", "## 編集範囲案", "## 実装"):
-            self.assertIn(heading, text)
+
+class HostTaskChecks(TaskDocChecks):
+    @property
+    def required_evidence(self):
+        base = Path("tools/nagi-developer-platform") / self.component
+        return [base / name for name in ("README.md", *self.files)]
+
+    def test_host_scope_and_provisional_judgement(self):
+        line = status_line(self.text())
+        self.assertRegex(line, r"PARTIAL（host限定、PROVISIONAL[。）]")
+        self.assertNotRegex(line, r"DONE|PASS")
+        section = evidence_section(self.text())
+        self.assertRegex(section, r"hostテスト[1-9][0-9]*件成功")
+        self.assertTrue(lines_with_all(section, ("Core Developer", "PROVISIONAL",
+                                                 "host限定", "PARTIAL")))
+        for subject in ("実PT-01 scanner接続", "実`nagi-pkg`によるパッケージ作成", "Nagi target受入"):
+            with self.subTest(subject=subject):
+                self.assertIn(subject + "は未実施。", section)
+                self.assertNotIn(subject + "は実施済み", section)
+
+
+class GeneratorTask(HostTaskChecks, unittest.TestCase):
+    doc_path = TASKS / "NDP-03_TEMPLATE_GENERATOR.md"
+    component = "generator"
+    files = ("generate.py", "test_generate.py")
+
+
+class WindowsRulesTask(HostTaskChecks, unittest.TestCase):
+    doc_path = TASKS / "NDP-04_WINDOWS_API_RULES.md"
+    component = "api/windows"
+    files = ("diagnose.py", "rules.json", "test_windows.py")
+    implementation_heading = "## 最初の実装単位"
+
+
+class LinuxRulesTask(HostTaskChecks, unittest.TestCase):
+    doc_path = TASKS / "NDP-05_LINUX_API_RULES.md"
+    component = "api/linux"
+    files = ("diagnose.py", "rules.json", "test_linux.py")
+
+
+class MappingTask(HostTaskChecks, unittest.TestCase):
+    doc_path = TASKS / "NDP-07_UI_MAPPING_REPORT.md"
+    component = "ui/mapping"
+    files = ("map_ui.py", "rules.json", "test_mapping.py", "test_mapping_xaml.py")
 
 
 def run_checks_on(path):
