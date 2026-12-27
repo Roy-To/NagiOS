@@ -96,6 +96,9 @@ const ERROR_HEADER_BYTES: usize = 16 + 2 + 1 + 2;
 impl ErrorEnvelope<'_> {
     /// Encode as a bounded binary payload for an IPC `Error` message.
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, AppError> {
+        if self.message_key.is_some_and(str::is_empty) {
+            return Err(AppError::new(ErrorCode::InvalidIpcMessage));
+        }
         let key = self.message_key.unwrap_or("").as_bytes();
         let key_len =
             u16::try_from(key.len()).map_err(|_| AppError::new(ErrorCode::InvalidIpcMessage))?;
@@ -156,6 +159,22 @@ mod tests {
         assert_eq!(ErrorEnvelope::decode(&bytes[..length]).unwrap(), original);
         assert_eq!(original.code.identifier(), "APP_PERMISSION_DENIED");
         assert_eq!(ErrorCode::from_wire(999), None);
+    }
+
+    #[test]
+    fn empty_localization_key_is_rejected_instead_of_becoming_absent() {
+        let error = ErrorEnvelope {
+            correlation_id: CorrelationId([7; 16]),
+            code: ErrorCode::PermissionDenied,
+            retryable: false,
+            message_key: Some(""),
+        };
+        let mut wire = [0xa5; 32];
+        assert_eq!(
+            error.encode(&mut wire),
+            Err(AppError::new(ErrorCode::InvalidIpcMessage))
+        );
+        assert!(wire.iter().all(|&byte| byte == 0xa5));
     }
 
     #[test]

@@ -52,8 +52,12 @@ pub fn text(locale: Locale, key: &str) -> &'static str {
         Locale::EnUs => EN_US,
         Locale::JaJp => JA_JP,
     };
+    lookup_with_fallback(selected, EN_US, key)
+}
+
+fn lookup_with_fallback(selected: &'static str, english: &'static str, key: &str) -> &'static str {
     lookup(selected, key)
-        .or_else(|| lookup(EN_US, key))
+        .or_else(|| lookup(english, key))
         .unwrap_or(MISSING_TEXT)
 }
 
@@ -63,9 +67,37 @@ pub fn format(locale: Locale, key: &str, value: &str) -> String {
 }
 
 fn lookup(catalog: &'static str, key: &str) -> Option<&'static str> {
-    catalog.lines().find_map(|line| {
-        line.split_once('=')
-            .filter(|(k, _)| *k == key)
-            .map(|(_, v)| v)
-    })
+    catalog
+        .lines()
+        .find_map(|line| {
+            line.split_once('=')
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v)
+        })
+        .filter(|value| !value.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lookup_with_fallback, MISSING_TEXT};
+
+    #[test]
+    fn blank_selected_entry_falls_back_without_trimming_nonblank_text() {
+        let english = "terminal.title=Terminal\n";
+        for selected in ["terminal.title=\n", "terminal.title= \t\r\n"] {
+            assert_eq!(
+                lookup_with_fallback(selected, english, "terminal.title"),
+                "Terminal"
+            );
+            assert_eq!(
+                lookup_with_fallback(selected, selected, "terminal.title"),
+                MISSING_TEXT
+            );
+        }
+        let localized = "terminal.title= 端末 \n";
+        assert_eq!(
+            lookup_with_fallback(localized, english, "terminal.title"),
+            " 端末 "
+        );
+    }
 }

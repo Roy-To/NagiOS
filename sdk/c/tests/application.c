@@ -32,6 +32,11 @@ static void check_rejections(nagi_application_t app) {
     context.logical_width = 1;
     context.logical_height = 0;
     assert(nagi_application_surface(&app, context, &surface, &node) == -1);
+    context.logical_height = 1;
+    context.class_id = (nagi_presentation_class_t)3;
+    assert(nagi_application_surface(&app, context, &surface, &node) == -1);
+    context.class_id = (nagi_presentation_class_t)-1;
+    assert(nagi_application_surface(&app, context, &surface, &node) == -1);
     assert(surface.value == 17);
     assert(node.value == 23);
 }

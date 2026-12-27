@@ -24,7 +24,7 @@ use nagi_identity_session::{
 pub(crate) use nagi_profile_volume_notes_owner::{
     ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError, ProfileVolumeNotesOwnerStatus,
     CALENDAR_APP_GID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
-    SETTINGS_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -535,8 +535,10 @@ pub(crate) enum ProfileSnapshotKind {
 pub(crate) enum ProfileAppProcessRootKind {
     Settings,
     Calendar,
-    /// Not launched yet: the Desktop entry comes with the next change.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(all(nagi_release_build, feature = "linux-terminal-app")),
+        allow(dead_code)
+    )]
     Terminal,
 }
 
