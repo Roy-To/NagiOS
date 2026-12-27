@@ -35,6 +35,13 @@ linux-calendar-app = [
     "dep:nagi-desktop-surface-contract",
     "nagi-calendar-product/linux-product-entry",
 ]
+# Product Terminal launch. The app keeps its files in its own storage area,
+# mounted at /data, and has no owner channel.
+linux-terminal-app = [
+    "desktop-login",
+    "m10-desktop",
+    "dep:nagi-desktop-surface-contract",
+]
 # Home on the release Desktop, and PID 1's side of its owner channel. No product
 # build enables it, and no image contains Home.
 linux-home-app = ["desktop-login", "dep:nagi-home-owner-channel"]
