@@ -198,17 +198,12 @@ fn valid_payload_type(value: &str) -> bool {
     if value.is_empty() || value.len() > 128 {
         return false;
     }
-    let mut separators = 0;
-    value.bytes().all(|byte| {
-        if byte == b'@' {
-            separators += 1;
-            separators == 1
-        } else {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
-        }
-    }) && value.split_once('@').is_some_and(|(name, version)| {
-        !name.is_empty() && !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
-    })
+    let Some((name, version)) = value.split_once('@') else {
+        return false;
+    };
+    super::manifest::valid_symbol(name)
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn write_u16(buffer: &mut [u8], offset: &mut usize, value: u16) {
@@ -406,5 +401,20 @@ mod tests {
             request().encode(&mut [0; 8]),
             Err(AppError::new(ErrorCode::BufferTooSmall))
         );
+    }
+
+    #[test]
+    fn payload_type_requires_a_canonical_name_before_version() {
+        for payload_type in ["-@1", ".@1", "_@1"] {
+            let mut bad = request();
+            bad.payload_type = payload_type;
+            let mut wire = [0xa5; 256];
+            assert_eq!(
+                bad.encode(&mut wire),
+                Err(AppError::new(ErrorCode::InvalidIpcMessage)),
+                "accepted malformed payload type {payload_type:?}"
+            );
+            assert!(wire.iter().all(|&byte| byte == 0xa5));
+        }
     }
 }
