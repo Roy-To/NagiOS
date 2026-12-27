@@ -5,7 +5,7 @@ mod native;
 use std::{
     ffi::c_int,
     fs::File,
-    io,
+    io::{self, Write},
     net::Shutdown,
     os::fd::{AsFd, FromRawFd, OwnedFd},
     os::unix::net::UnixStream,
@@ -63,12 +63,41 @@ fn set_up() -> io::Result<(File, u64, UnixStream)> {
     let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
     let stream = UnixStream::from(owned);
     stream.peer_addr()?;
-    stream.set_write_timeout(Some(SEND_BUDGET))?;
     Ok((model, expected_size, stream))
 }
 
+struct DeadlineWriter<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        self.stream.set_write_timeout(Some(remaining))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn send(
+    stream: &UnixStream,
+    id: u64,
+    message: Message,
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    write_frame(&mut DeadlineWriter { stream, deadline }, id, &message)
+}
+
 fn send_terminal(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     state: &mut Lifecycle,
     id: u64,
     reply: Terminal,
@@ -80,7 +109,7 @@ fn send_terminal(
     let reply = state
         .begin_write(id, now, SEND_BUDGET)
         .ok_or(FrameError::Invalid)?;
-    let sent = write_frame(stream, id, &Message::Terminal(reply));
+    let sent = send(stream, id, Message::Terminal(reply), now + SEND_BUDGET);
     if !state.finish_write(id, Instant::now(), sent.is_ok()) {
         return sent.and(Err(FrameError::Io(io::ErrorKind::TimedOut.into())));
     }
@@ -88,7 +117,7 @@ fn send_terminal(
 }
 
 fn serve(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     incoming: &mpsc::Receiver<Incoming>,
     model: File,
     size: u64,
@@ -109,7 +138,12 @@ fn serve(
         let file = model.try_clone().map_err(FrameError::Io)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        write_frame(stream, id, &Message::Stage(Stage::LoadingModel))?;
+        send(
+            stream,
+            id,
+            Message::Stage(Stage::LoadingModel),
+            deadline.min(Instant::now() + SEND_BUDGET),
+        )?;
         let work = thread::spawn(move || native::infer(file, size, prompt, &worker_cancel));
         let mut cancelling = None;
         loop {
@@ -138,7 +172,12 @@ fn serve(
                         return Err(FrameError::Invalid);
                     }
                     let rejected = Message::Terminal(Terminal::Failed(Failure::Busy));
-                    if let Err(error) = write_frame(stream, next, &rejected) {
+                    let budget = if cancelling.is_some() {
+                        POLL
+                    } else {
+                        SEND_BUDGET
+                    };
+                    if let Err(error) = send(stream, next, rejected, Instant::now() + budget) {
                         cancel.store(true, Ordering::Release);
                         return Err(error);
                     }
@@ -149,7 +188,12 @@ fn serve(
                         if !state.confirm_stopped(id, Instant::now()) {
                             return Err(FrameError::Io(io::ErrorKind::TimedOut.into()));
                         }
-                        write_frame(stream, id, &Message::Terminal(Terminal::Failed(reason)))?;
+                        send(
+                            stream,
+                            id,
+                            Message::Terminal(Terminal::Failed(reason)),
+                            Instant::now() + SEND_BUDGET,
+                        )?;
                     } else {
                         let reply = match result {
                             Ok(answer) => Terminal::Answer(answer),
@@ -179,7 +223,7 @@ fn serve(
 }
 
 fn run() -> Result<(), FrameError> {
-    let (model, size, mut stream) = set_up().map_err(FrameError::Io)?;
+    let (model, size, stream) = set_up().map_err(FrameError::Io)?;
     let mut input = stream.try_clone().map_err(FrameError::Io)?;
     let (send, recv) = mpsc::sync_channel(1);
     let reader = thread::spawn(move || loop {
@@ -189,7 +233,7 @@ fn run() -> Result<(), FrameError> {
             break;
         }
     });
-    let result = serve(&mut stream, &recv, model, size);
+    let result = serve(&stream, &recv, model, size);
     let _ = stream.shutdown(Shutdown::Both);
     drop(recv);
     reader.join().map_err(|_| FrameError::Invalid)?;
@@ -203,5 +247,33 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn a_partial_reply_cannot_resume_after_its_deadline() {
+        let (sender, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut writer = DeadlineWriter {
+            stream: &sender,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        writer.write_all(b"prefix").unwrap();
+        writer.deadline = Instant::now();
+        let error = writer.write_all(b"late body").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        let mut observed = [0; 6];
+        peer.read_exact(&mut observed).unwrap();
+        assert_eq!(&observed, b"prefix");
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
