@@ -362,12 +362,16 @@ mod tests {
     impl TestEngine {
         fn new(script: &str) -> Self {
             use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+            let sequence = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let directory = std::env::temp_dir().join(format!(
-                "nagi-files-m16-engine-{}-{unique}",
+                "nagi-files-m16-engine-{}-{unique}-{sequence}",
                 std::process::id()
             ));
             std::fs::DirBuilder::new()
@@ -395,6 +399,28 @@ mod tests {
             let _ = std::fs::remove_file(self.0.join("completion"));
             let _ = std::fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn completion_profile_requires_execute_access_for_the_fixture_user() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::Path;
+
+        let fixture = TestEngine::new("exit 0");
+        let executable = fixture.0.join("completion");
+        let baseline = Path::new("/usr/bin/true");
+        assert!(llama::validate_completion_pair(baseline, &executable).is_ok());
+
+        // A privileged runner can execute with any execute bit set.
+        let uid = std::fs::metadata(&executable).unwrap().uid();
+        let mode = if uid == 0 { 0o000 } else { 0o001 };
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            llama::validate_completion_pair(baseline, &executable)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
     }
 
     #[test]

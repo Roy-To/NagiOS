@@ -2,6 +2,7 @@
 //! pinned executable and verified model must stay immutable during the run.
 
 use nagi_local_ai_channel::{Failure, Terminal, MAX_ANSWER_BYTES};
+use rustix::fs::{accessat, Access, AtFlags, CWD};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -23,6 +24,16 @@ fn executable_identity(path: &Path) -> io::Result<(u64, u64)> {
             "the fixture needs a regular executable for each CPU profile",
         ));
     }
+    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).map_err(|error| {
+        if error == rustix::io::Errno::ACCESS {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the fixture user needs execute access to the completion executable",
+            )
+        } else {
+            error.into()
+        }
+    })?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
