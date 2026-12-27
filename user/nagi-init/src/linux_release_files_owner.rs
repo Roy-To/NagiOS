@@ -95,9 +95,11 @@ fn serve(
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
                     check_listing()?;
-                    crate::supervisor::authorize_launch_and_commit(record, FILES_SEARCH_GRANTS, || {
-                        Ok::<_, io::Error>(())
-                    })
+                    crate::supervisor::authorize_launch_and_commit(
+                        record,
+                        FILES_SEARCH_GRANTS,
+                        || Ok::<_, io::Error>(()),
+                    )
                     .map_err(|_| revoked())
                 })
             }
