@@ -1206,10 +1206,14 @@ fn launch(
                     {
                         worker::KeyRecord::Quiet
                     }
-                    DesktopInput::Key(event) => worker::KeyRecord::Key(worker::AppKey {
-                        code: event.code,
-                        pressed: event.value == 1,
-                    }),
+                    DesktopInput::Key(event) => app_key_record(
+                        app,
+                        displayed_frame.is_some(),
+                        worker::AppKey {
+                            code: event.code,
+                            pressed: event.value == 1,
+                        },
+                    ),
                     DesktopInput::SyncLost => worker::KeyRecord::SyncLost,
                 })
             },
@@ -1503,6 +1507,17 @@ fn application_surface_is_live(
         Ok(result == 0 && descriptor.revents == 0)
     })
     .unwrap_or(false)
+}
+
+fn app_key_record(app: AppId, displayed: bool, key: worker::AppKey) -> worker::KeyRecord {
+    // Filter on the Desktop thread that commits the frame, before the
+    // surface worker can queue a key whose delivery might be delayed.
+    #[cfg(feature = "linux-home-app")]
+    if app == AppId::Home && !displayed && !(key.code == libnagi::INPUT_KEY_ESCAPE && key.pressed) {
+        return worker::KeyRecord::Other;
+    }
+    let _ = (app, displayed);
+    worker::KeyRecord::Key(key)
 }
 
 fn escape_closes_application(app: AppId, code: u16, value: i32) -> bool {
@@ -2298,6 +2313,56 @@ mod tests {
         assert_eq!(
             painter_pixel_from_rgba([0x11, 0x27, 0xa3, 0xf4]),
             0xf4a32711
+        );
+    }
+
+    #[cfg(feature = "linux-home-app")]
+    #[test]
+    fn home_startup_keys_are_discarded_before_the_worker_can_receive_them() {
+        use super::{app_key_record, worker};
+
+        let key = |code, pressed| worker::AppKey { code, pressed };
+        let escape = key(libnagi::INPUT_KEY_ESCAPE, true);
+        let down = key(libnagi::INPUT_KEY_DOWN, true);
+        let enter = key(libnagi::INPUT_KEY_ENTER, true);
+        let mut queue = worker::AppKeyInput::default();
+        let mut received = Vec::new();
+        for (displayed, keys) in [
+            (
+                false,
+                vec![
+                    down,
+                    enter,
+                    key(enter.code, false),
+                    key(escape.code, false),
+                    escape,
+                ],
+            ),
+            (true, vec![down, enter]),
+        ] {
+            let mut edges = keys.into_iter();
+            assert_eq!(
+                queue.read_batch(
+                    std::time::Duration::ZERO,
+                    |_| false,
+                    |_| Ok(edges.next().map_or(worker::KeyRecord::Quiet, |edge| {
+                        app_key_record(AppId::Home, displayed, edge)
+                    })),
+                ),
+                worker::KeyBatchEnd::Quiet,
+            );
+            // The worker may not receive the first batch until the frame is visible.
+            assert!(queue
+                .flush_with(|edge| {
+                    received.push(edge);
+                    Ok::<_, std::convert::Infallible>(true)
+                })
+                .unwrap());
+        }
+        assert_eq!(received, [escape, down, enter]);
+        assert_eq!(
+            app_key_record(AppId::Notes, false, enter),
+            worker::KeyRecord::Key(enter)
         );
     }
 
