@@ -5,7 +5,7 @@ use crate::{
     Location, OperationIntent, OperationKind, PermissionDecision, ProviderAvailability, ResourceId,
     Reversibility, TransactionId, TrashEntry,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -1320,14 +1320,18 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
         Some(extension) => FileName::parse(&format!("{base} {suffix}.{extension}")),
         None => FileName::parse(&format!("{base} {suffix}")),
     };
-    for index in 1..=1000 {
-        let suffix = if index == 1 {
-            "copy".to_owned()
-        } else {
-            format!("copy {index}")
-        };
-        let name = make_name(&suffix)?;
-        if !entries.iter().any(|entry| entry.name == name) {
+    let first = make_name("copy")?;
+    if !entries.iter().any(|entry| entry.name == first) {
+        return Ok(first);
+    }
+    let occupied: HashSet<&str> = entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| name.strip_prefix(base).is_some_and(|rest| rest.starts_with(" copy ")))
+        .collect();
+    for index in 2..=1000 {
+        let name = make_name(&format!("copy {index}"))?;
+        if !occupied.contains(name.as_str()) {
             return Ok(name);
         }
     }
