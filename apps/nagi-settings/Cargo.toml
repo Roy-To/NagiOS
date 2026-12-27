@@ -37,6 +37,7 @@ nagi-localization = { path = "../../user/nagi-localization" }
 nagi-model = { path = "../../crates/nagi-model" }
 nagi-persistence-contract = { path = "../../crates/nagi-persistence-contract" }
 nagi-settings-owner-channel = { path = "../../crates/nagi-settings-owner-channel" }
+nagi-settings-watch-contract = { path = "../../crates/nagi-settings-watch-contract" }
 nagi-account-credential = { path = "../../crates/nagi-account-credential" }
 nagi-ui = { path = "../../user/nagi-ui" }
 serde_json = "1"
