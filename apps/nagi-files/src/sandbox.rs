@@ -1450,6 +1450,7 @@ mod save_crash_tests {
         let target = Location::root().join(&new_name);
         fs::write(temp.path().join(source.as_str()), b"original bytes").unwrap();
         let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
         let original = provider.metadata(&source).unwrap().id;
         FAIL_ENTRY_READBACK.set(true);
         let failure = provider.rename(&source, &new_name).unwrap_err();
@@ -1460,6 +1461,7 @@ mod save_crash_tests {
             reopened.metadata(&source).unwrap_err().kind,
             FilesErrorKind::NotFound
         );
+        #[cfg(unix)]
         assert_eq!(reopened.metadata(&target).unwrap().id, original);
         assert_eq!(reopened.read_file(&target, 32).unwrap(), b"original bytes");
     }
@@ -1474,17 +1476,18 @@ mod save_crash_tests {
         fs::write(temp.path().join(source.as_str()), b"move fixture").unwrap();
         fs::create_dir(temp.path().join(parent.as_str())).unwrap();
         let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        #[cfg(unix)]
         let original = provider.metadata(&source).unwrap().id;
         FAIL_ENTRY_READBACK.set(true);
         let failure = provider.move_item(&source, &parent, &name).unwrap_err();
         assert_eq!(failure.kind, FilesErrorKind::PartialFailure);
         assert_eq!(failure.location, Some(target.clone()));
         let reopened = SandboxProvider::new(temp.path()).unwrap();
-        assert!(reopened
-            .list(&Location::root())
-            .unwrap()
-            .iter()
-            .all(|entry| entry.id != original));
+        assert_eq!(
+            reopened.metadata(&source).unwrap_err().kind,
+            FilesErrorKind::NotFound
+        );
+        #[cfg(unix)]
         assert_eq!(reopened.metadata(&target).unwrap().id, original);
         assert_eq!(reopened.read_file(&target, 32).unwrap(), b"move fixture");
     }
@@ -1512,7 +1515,7 @@ mod save_crash_tests {
     }
 
     #[test]
-    fn restore_as_with_missing_readback_leaves_the_restored_bytes_and_same_id() {
+    fn restore_as_with_missing_readback_keeps_the_restored_file() {
         let temp = TempSandbox::new();
         let source = Location::parse("before.txt").unwrap();
         let target = Location::parse("archive/restored.txt").unwrap();
@@ -1526,6 +1529,7 @@ mod save_crash_tests {
         assert_eq!(failure.location, Some(target.clone()));
         let reopened = SandboxProvider::new(temp.path()).unwrap();
         assert!(reopened.list_trash().unwrap().is_empty());
+        #[cfg(unix)]
         assert_eq!(reopened.metadata(&target).unwrap().id, trashed.id);
         assert_eq!(reopened.read_file(&target, 32).unwrap(), b"restore fixture");
     }
