@@ -244,6 +244,25 @@ where
         })
     }
 
+    #[allow(dead_code)]
+    pub(super) fn request_notification_snapshot(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotificationSnapshot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_notification_snapshot_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+            )
+        })
+    }
+
     pub(super) fn request_profile_app_process_root(
         &mut self,
         lease: SessionLease,

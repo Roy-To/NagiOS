@@ -152,6 +152,7 @@ nagi-c2-accepted-connection-proof-contract = { path = "../../crates/nagi-c2-acce
 nagi-init-spawn-contract = { path = "../../crates/nagi-init-spawn-contract" }
 nagi-linux-account-verifier = { path = "../nagi-linux-account-verifier" }
 nagi-settings-owner-channel = { path = "../../crates/nagi-settings-owner-channel", optional = true }
+nagi-notification-core = { path = "../../crates/nagi-notification-core" }
 nagi-profile-volume-notes-owner = { path = "../../crates/nagi-profile-volume-owner" }
 nagi-data-boot-selection = { path = "../../crates/nagi-data-boot-selection" }
 nagi-system-principal-contract = { path = "../../crates/nagi-system-principal-contract" }
