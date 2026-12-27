@@ -565,6 +565,22 @@ mod tests {
 
     #[test]
     fn authenticated_slot_images_allow_retry_without_changing_the_confirmed_slot() {
+        extern crate std;
+
+        use std::{fs, io::Write, path::Path};
+
+        struct TempRoot(std::path::PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fn write_slot(path: &Path, bytes: &[u8]) {
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+
         const KERNEL_A: &[u8] = b"confirmed kernel";
         const INIT_A: &[u8] = b"confirmed init";
         const KERNEL_B: &[u8] = b"candidate kernel";
@@ -594,16 +610,114 @@ mod tests {
         assert!(permits_trial(&confirmed.manifest, &candidate.manifest));
         assert!(!permits_trial(&confirmed.manifest, &lower.manifest));
 
-        // A synthetic incomplete write to B must not replace the confirmed
-        // image. A is read back, and an exact retry of B still qualifies.
-        assert!(UpdateBundle::verify(&slot_b[..len_b - 1], key).is_err());
-        let fallback = UpdateBundle::verify(&slot_a[..len_a], key).unwrap();
+        let fixture_dir =
+            std::env::temp_dir().join(std::format!("nagi-slot-reopen-{}", std::process::id()));
+        fs::create_dir(&fixture_dir).unwrap();
+        let root = TempRoot(fixture_dir);
+        let a_path = root.0.join("system-a.bundle");
+        let b_path = root.0.join("system-b.bundle");
+        let data_dir = root.0.join("data");
+        fs::create_dir(&data_dir).unwrap();
+        let data_path = data_dir.join("note.txt");
+        let data_contents = b"note written before installing the update";
+        write_slot(&data_path, data_contents);
+        #[cfg(unix)]
+        let original_data_identity = [&data_dir, &data_path].map(|path| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        });
+        let assert_same_data = |expected: &[u8]| {
+            assert_eq!(fs::read(&data_path).unwrap(), expected);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let current_identity = [&data_dir, &data_path].map(|path| {
+                    let metadata = fs::metadata(path).unwrap();
+                    (metadata.dev(), metadata.ino())
+                });
+                assert_eq!(current_identity, original_data_identity);
+            }
+        };
+        write_slot(&a_path, &slot_a[..len_a]);
+        write_slot(&b_path, &slot_b[..len_b - 1]);
+
+        let incomplete = fs::read(&b_path).unwrap();
+        assert_eq!(
+            UpdateBundle::verify(&incomplete, key).err(),
+            Some(BundleError::Layout)
+        );
+        let saved_a = fs::read(&a_path).unwrap();
+        assert_eq!(saved_a, slot_a[..len_a]);
+        let fallback = UpdateBundle::verify(&saved_a, key).unwrap();
         assert_eq!(fallback.manifest, confirmed.manifest);
         assert_eq!((fallback.kernel, fallback.init), (KERNEL_A, INIT_A));
-        let retry = UpdateBundle::verify(&slot_b[..len_b], key).unwrap();
+        assert_same_data(data_contents);
+
+        let mut partial_b = slot_b;
+        partial_b[len_b - 1] ^= 1;
+        write_slot(&b_path, &partial_b[..len_b]);
+        let reopened_b = fs::read(&b_path).unwrap();
+        assert_eq!(reopened_b.len(), len_b);
+        assert_eq!(
+            UpdateBundle::verify(&reopened_b, key).err(),
+            Some(BundleError::Payload(
+                PayloadKind::Init,
+                PayloadError::Digest
+            ))
+        );
+        assert_eq!(fs::read(&a_path).unwrap(), saved_a);
+        assert_same_data(data_contents);
+        let edited_data = b"note edited after falling back to the confirmed slot";
+        write_slot(&data_path, edited_data);
+        write_slot(&b_path, &slot_b[..len_b]);
+        let saved_b = fs::read(&b_path).unwrap();
+        assert_eq!(saved_b, slot_b[..len_b]);
+        let retry = UpdateBundle::verify(&saved_b, key).unwrap();
         assert_eq!(retry.manifest, candidate.manifest);
         assert!(permits_trial(&fallback.manifest, &retry.manifest));
         assert_eq!((retry.kernel, retry.init), (KERNEL_B, INIT_B));
+        assert_same_data(edited_data);
+
+        // Treat the reopened B manifest as the newly confirmed version for
+        // the next eligibility check. The old A remains intact and authentic.
+        let previous_bytes = fs::read(&a_path).unwrap();
+        assert_eq!(previous_bytes, saved_a);
+        let previous = UpdateBundle::verify(&previous_bytes, key).unwrap();
+        assert!(!permits_trial(&retry.manifest, &previous.manifest));
+        assert!(permits_trial(&retry.manifest, &retry.manifest));
+        assert_same_data(edited_data);
+
+        write_slot(&a_path, &older[..len_older]);
+        let staged_older = fs::read(&a_path).unwrap();
+        let verified_older = UpdateBundle::verify(&staged_older, key).unwrap();
+        assert_eq!(verified_older.manifest, lower.manifest);
+        assert!(!permits_trial(&retry.manifest, &verified_older.manifest));
+        assert_eq!(fs::read(&b_path).unwrap(), saved_b);
+        assert_same_data(edited_data);
+
+        let (slot_c, len_c) = image(b"3.0.0", 7, b"next kernel", b"next init");
+        write_slot(&a_path, &slot_c[..len_c - 1]);
+        assert_eq!(
+            UpdateBundle::verify(&fs::read(&a_path).unwrap(), key).err(),
+            Some(BundleError::Layout)
+        );
+        let confirmed_b = fs::read(&b_path).unwrap();
+        assert_eq!(confirmed_b, saved_b);
+        let confirmed_b = UpdateBundle::verify(&confirmed_b, key).unwrap();
+        assert_eq!(confirmed_b.manifest, retry.manifest);
+        assert_same_data(edited_data);
+
+        let edited_again = b"note edited after the next interrupted update";
+        write_slot(&data_path, edited_again);
+        write_slot(&a_path, &slot_c[..len_c]);
+        let reopened_a = fs::read(&a_path).unwrap();
+        assert_eq!(reopened_a, slot_c[..len_c]);
+        let next = UpdateBundle::verify(&reopened_a, key).unwrap();
+        assert!(permits_trial(&confirmed_b.manifest, &next.manifest));
+        assert_eq!(next.manifest.rollback_index, 7);
+        assert_eq!(fs::read(&b_path).unwrap(), saved_b);
+        assert_same_data(edited_again);
     }
 
     #[test]

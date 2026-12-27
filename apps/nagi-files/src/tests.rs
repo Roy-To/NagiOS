@@ -747,6 +747,22 @@ fn checkpoint_failure_is_visible_and_does_not_fake_checkpoint_success() {
         service.metadata(&folder.child_location()).unwrap().id,
         folder.id
     );
+
+    let item = Location::parse("notes.txt").unwrap();
+    let original = service
+        .provider_mut()
+        .insert_file(&item, b"original")
+        .unwrap();
+    let (saved, save_result) = service
+        .write_file(&original, b"updated", Actor::User)
+        .unwrap();
+    assert_eq!(save_result.outcome, OperationOutcome::Applied);
+    assert_eq!(
+        save_result.checkpoint,
+        HookStatus::Failed("snapshot service down".into())
+    );
+    assert_eq!(saved.id, original.id);
+    assert_eq!(service.read_file(&item).unwrap(), b"updated");
 }
 
 #[test]
@@ -4894,6 +4910,116 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
             std::thread::sleep(std::time::Duration::from_secs(300));
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_file_save_preserves_tags_and_same_root_hard_link_identity() {
+    #[derive(Default)]
+    struct SaveCheckpoint(Arc<Mutex<Vec<crate::CheckpointSnapshot>>>);
+
+    impl CheckpointHook for SaveCheckpoint {
+        fn checkpoint_before(&mut self, _: &WaybackCheckpointRequest) -> Result<String, String> {
+            Err("expected an existing file snapshot".into())
+        }
+
+        fn checkpoint_before_with_snapshots(
+            &mut self,
+            _: &WaybackCheckpointRequest,
+            snapshots: &[crate::CheckpointSnapshot],
+        ) -> Result<String, String> {
+            self.0.lock().unwrap().extend_from_slice(snapshots);
+            Ok("save-checkpoint".into())
+        }
+    }
+
+    let sandbox = TempSandbox::new();
+    let location = Location::parse("item.txt").unwrap();
+    let alias = Location::parse("alias.txt").unwrap();
+    let path = sandbox.path().join(location.as_str());
+    let alias_path = sandbox.path().join(alias.as_str());
+    fs::write(&path, b"the original longer body").unwrap();
+    fs::hard_link(&path, &alias_path).unwrap();
+
+    let mut provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.set_tags(&location, &["kept".to_owned()]).unwrap();
+    let checkpoint = SaveCheckpoint::default();
+    let captured = checkpoint.0.clone();
+    let mut service =
+        FilesService::new(provider, full_capabilities()).with_checkpoint_hook(checkpoint);
+    let (saved, result) = service.write_file(&original, b"short", Actor::User).unwrap();
+    assert_eq!(saved.id, original.id);
+    assert_eq!(result.checkpoint, HookStatus::Created("save-checkpoint".into()));
+    let snapshots = captured.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].resource_id, original.id);
+    assert_eq!(snapshots[0].location, location);
+    assert_eq!(snapshots[0].contents, b"the original longer body");
+    drop(service);
+
+    let reopened = SandboxProvider::new(sandbox.path()).unwrap();
+    for path in [&location, &alias] {
+        let entry = reopened.metadata(path).unwrap();
+        assert_eq!(entry.id, original.id);
+        assert_eq!(entry.tags, ["kept"]);
+        assert_eq!(reopened.read_file(path, 32).unwrap(), b"short");
+    }
+}
+
+#[test]
+fn write_grant_without_read_does_not_capture_the_old_body_for_wayback() {
+    let sandbox = TempSandbox::new();
+    let item = Location::parse("private.txt").unwrap();
+    let path = sandbox.path().join(item.as_str());
+    fs::write(&path, b"original").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&item).unwrap();
+
+    let grants = CapabilitySet::from_grants([
+        CapabilityGrant::allow(item.clone(), CapabilityRight::Write),
+        CapabilityGrant::deny(item.clone(), CapabilityRight::Read),
+    ]);
+    let checkpoints = CheckpointRecorder::default();
+    let requests = checkpoints.0.clone();
+    let mut service = FilesService::new(provider, grants).with_checkpoint_hook(checkpoints);
+
+    let (saved, result) = service
+        .write_file(&original, b"updated", Actor::User)
+        .unwrap();
+    assert_eq!(saved.id, original.id);
+    assert_eq!(result.outcome, OperationOutcome::Applied);
+    assert!(matches!(result.checkpoint, HookStatus::Failed(_)));
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(
+        service.read_file(&item).unwrap_err().kind,
+        FilesErrorKind::PermissionDenied
+    );
+    assert_file_bytes(&path, b"updated");
+}
+
+#[test]
+fn read_grant_without_write_leaves_the_body_and_checkpoint_untouched() {
+    let sandbox = TempSandbox::new();
+    let item = Location::parse("document.txt").unwrap();
+    fs::write(sandbox.path().join(item.as_str()), b"original").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&item).unwrap();
+    let grants = CapabilitySet::from_grants([
+        CapabilityGrant::allow(item.clone(), CapabilityRight::Read),
+        CapabilityGrant::deny(item.clone(), CapabilityRight::Write),
+    ]);
+    let checkpoints = CheckpointRecorder::default();
+    let requests = checkpoints.0.clone();
+    let mut service = FilesService::new(provider, grants).with_checkpoint_hook(checkpoints);
+
+    let error = service
+        .write_file(&original, b"updated", Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(service.read_file(&item).unwrap(), b"original");
+    let reopened = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(reopened.metadata(&item).unwrap().id, original.id);
 }
 
 #[test]
