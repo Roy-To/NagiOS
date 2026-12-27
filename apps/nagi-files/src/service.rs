@@ -580,7 +580,10 @@ where
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
         self.begin_operation(&intent)?;
-        match self.provider.read_file(&location, crate::MAX_PREVIEW_BYTES) {
+        match self
+            .provider
+            .read_file_for_resource(&location, source.id, crate::MAX_PREVIEW_BYTES)
+        {
             Ok(contents) if contents.len() <= crate::MAX_PREVIEW_BYTES => {
                 let result = self.success(&intent, vec![source.id], HookStatus::NotApplicable);
                 Ok((contents, result))
