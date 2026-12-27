@@ -1,0 +1,16 @@
+# application@1 Host contract fixture. This is input for the SDK tests only.
+service=application
+version=1
+open_operation=1
+surface_operation=2
+app_id=0x8123456789abcdef
+session_id=0x8000000000000001
+logical_width=1280
+logical_height=720
+dpi=144
+touch=true
+keyboard=true
+pointer=false
+presentation_class=expanded
+surface_id=0x8000000000000001
+node_id=1

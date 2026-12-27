@@ -829,14 +829,21 @@ impl Installer {
             .create_new(true)
             .open(&temporary)
             .map_err(|error| io_error("create atomic state temporary", error))?;
-        serde_json::to_writer(&mut file, value)
-            .map_err(|error| InstallerError::InventoryFailure(error.to_string()))?;
-        file.write_all(b"\n")
-            .map_err(|error| io_error("finish atomic state temporary", error))?;
-        file.sync_all()
-            .map_err(|error| io_error("sync atomic state temporary", error))?;
-        replace_file(&temporary, destination)
-            .map_err(|error| io_error("atomically replace state file", error))?;
+        let publish = (|| {
+            serde_json::to_writer(&mut file, value)
+                .map_err(|error| InstallerError::InventoryFailure(error.to_string()))?;
+            file.write_all(b"\n")
+                .map_err(|error| io_error("finish atomic state temporary", error))?;
+            file.sync_all()
+                .map_err(|error| io_error("sync atomic state temporary", error))?;
+            drop(file);
+            replace_file(&temporary, destination)
+                .map_err(|error| io_error("atomically replace state file", error))
+        })();
+        if let Err(error) = publish {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         if let Some(parent) = destination.parent() {
             sync_directory(parent)?;
         }
@@ -1520,6 +1527,56 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn failed_atomic_json_write_removes_temporary_file() {
+        let root = TestRoot::new();
+        let installer = Installer::open(&root.0).unwrap();
+        let destination = installer.root().join("blocked-state.json");
+        fs::write(&destination, b"keep").unwrap();
+
+        struct FailedSerialization;
+        impl serde::Serialize for FailedSerialization {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom("fixture serialization failure"))
+            }
+        }
+
+        let error = installer
+            .write_json_atomically(&destination, &FailedSerialization)
+            .unwrap_err();
+        assert!(matches!(error, InstallerError::InventoryFailure(_)));
+        let has_temporary_file = || {
+            fs::read_dir(&root.0).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".blocked-state.json.tmp-")
+            })
+        };
+        assert_eq!(fs::read(&destination).unwrap(), b"keep");
+        assert!(
+            !has_temporary_file(),
+            "atomic write left a temporary file behind"
+        );
+
+        fs::remove_file(&destination).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("existing"), b"keep").unwrap();
+        let error = installer
+            .write_json_atomically(&destination, &serde_json::json!({"version": 1}))
+            .unwrap_err();
+        assert!(error.to_string().contains("atomically replace state file"));
+        assert_eq!(fs::read(destination.join("existing")).unwrap(), b"keep");
+        assert!(
+            !has_temporary_file(),
+            "atomic write left a temporary file behind"
+        );
     }
 
     fn metadata(version: &str, capabilities: &[&str]) -> PackageMetadata {

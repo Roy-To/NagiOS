@@ -219,6 +219,42 @@ fn committed_aborted_and_partial_transactions_have_distinct_states() {
 }
 
 #[test]
+fn transaction_finish_cannot_precede_its_latest_entry_time() {
+    let mut ledger = ledger();
+    let id = ledger
+        .start_transaction(transaction("tx-time", 10))
+        .unwrap();
+    for (name, time) in [("latest-time", 20), ("last-appended", 15)] {
+        ledger
+            .append_entry(entry(
+                name,
+                time,
+                Some("tx-time"),
+                Reversibility::ExactReversible,
+            ))
+            .unwrap();
+    }
+    let boundary = ledger.current_boundary().unwrap();
+    let error = LedgerError::InvalidTransition("transaction finish time precedes its latest entry");
+    assert_eq!(ledger.commit_transaction(&id, 19), Err(error.clone()));
+    assert_eq!(
+        ledger.mark_partial_failure(&id, 19, HumanSummary::Public("Update failed".into())),
+        Err(error)
+    );
+    assert_eq!(ledger.current_boundary().unwrap(), boundary);
+    assert_eq!(
+        ledger.transaction(&id).unwrap().unwrap().state,
+        TransactionState::Open
+    );
+    ledger.commit_transaction(&id, 20).unwrap();
+    let reopened = ActivityLedger::from_json(&ledger.serialize().unwrap()).unwrap();
+    assert_eq!(
+        reopened.transaction(&id).unwrap().unwrap().state,
+        TransactionState::Committed { at_ms: 20 }
+    );
+}
+
+#[test]
 fn aborted_transactions_cannot_claim_recorded_mutations() {
     let mut ledger = ledger();
     let id = ledger.start_transaction(transaction("abort-1", 1)).unwrap();

@@ -201,13 +201,16 @@ impl Workspace for DirWorkspace {
     }
 
     fn create_file(&self, path: &str) -> Result<()> {
+        let host = self.host(path)?;
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.host(path)?)
+            .open(&host)
         {
             Ok(_) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                regular_file(&host).map(|_| ())
+            }
             Err(error) => Err(map(error)),
         }
     }

@@ -670,7 +670,21 @@ impl<S: LedgerStore> ActivityLedger<S> {
             payload: payload.clone(),
             record_hash: String::new(),
         });
-        project_transactions(&projected)?;
+        let (transactions, entries, _) = project_transactions(&projected)?;
+        if let LedgerPayload::TransactionFinished(finished) = &payload {
+            // Validate new finishes without rejecting older stored ledgers on open.
+            let transaction = &transactions[&finished.id];
+            if transaction
+                .value
+                .entry_ids
+                .iter()
+                .any(|entry_id| entries[entry_id].timestamp_ms > finished.finished_at_ms)
+            {
+                return Err(LedgerError::InvalidTransition(
+                    "transaction finish time precedes its latest entry",
+                ));
+            }
+        }
         let hash = calculate_record_hash(sequence, &previous_hash, &payload)?;
         if let LedgerPayload::ActivityEntry(entry) = &mut payload {
             entry.integrity.entry_hash = hash.clone();

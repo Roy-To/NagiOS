@@ -32,6 +32,7 @@ pub(super) struct OwnerView {
     trash: Vec<TrashEntry>,
     preview: Vec<String>,
     rejected: bool,
+    reconciliation_required: bool,
     copy_conflict: bool,
     restore_conflict: bool,
     has_previous_page: bool,
@@ -51,6 +52,7 @@ impl OwnerView {
             trash: Vec::new(),
             preview: Vec::new(),
             rejected: false,
+            reconciliation_required: false,
             copy_conflict: false,
             restore_conflict: false,
             has_previous_page: false,
@@ -143,6 +145,11 @@ impl OwnerView {
     fn request(&mut self, request: Request) -> io::Result<Reply> {
         match exchange(&mut self.channel, &request)? {
             Reply::Rejected => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Reply::ReconciliationRequired => {
+                self.reconciliation_required = true;
+                self.pointer_controls.clear();
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
             reply => Ok(reply),
         }
     }
@@ -156,7 +163,8 @@ impl OwnerView {
     }
 
     pub(super) fn pointer_strip_height(&self, width: i32, height: i32) -> i32 {
-        let rows = if width < POINTER_FULL_WIDTH
+        let rows = if self.reconciliation_required
+            || width < POINTER_FULL_WIDTH
             || self.keys.name_input().is_some()
             || self.keys.in_trash()
         {
@@ -187,6 +195,16 @@ impl OwnerView {
         }
         let y = height - strip;
         canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
+        if self.reconciliation_required {
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[(crate::key_input::ESC, "files.pointer.close", true)],
+            );
+            return;
+        }
         if width < POINTER_FULL_WIDTH {
             let label = if self.keys.name_input().is_some() {
                 "files.pointer.cancel"
@@ -369,11 +387,35 @@ impl OwnerView {
         self.select_trash_row(self.trash[next].id)
     }
 
+    fn pointer_control_at(&self, x: i32, y: i32) -> Option<u16> {
+        self.pointer_controls.iter().find_map(|&(code, rect)| {
+            ((rect.x..rect.x + rect.width).contains(&x)
+                && (rect.y..rect.y + rect.height).contains(&y))
+            .then_some(code)
+        })
+    }
+
     pub(super) fn on_input(
         &mut self,
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
+        if self.reconciliation_required {
+            let disposition = match input.kind {
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x,
+                    y,
+                } if self.pointer_control_at(i32::from(x), i32::from(y))
+                    == Some(crate::key_input::ESC) =>
+                {
+                    InputDisposition::Close
+                }
+                _ => reconciliation_input_disposition(&input.kind),
+            };
+            return Ok(disposition);
+        }
         if let SurfaceInputKind::PointerMotion { x, y } = input.kind {
             let over_rows = if self.keys.in_trash() {
                 self.trash_wheel_target(x, y)
@@ -400,10 +442,7 @@ impl OwnerView {
                 y,
             } => {
                 let (x, y) = (i32::from(x), i32::from(y));
-                if let Some(&(code, _)) = self.pointer_controls.iter().find(|&&(_, rect)| {
-                    (rect.x..rect.x + rect.width).contains(&x)
-                        && (rect.y..rect.y + rect.height).contains(&y)
-                }) {
+                if let Some(code) = self.pointer_control_at(x, y) {
                     match code {
                         POINTER_PREVIOUS_PAGE => return self.step_owner_page(app, false),
                         POINTER_NEXT_PAGE => return self.step_owner_page(app, true),
@@ -473,6 +512,9 @@ impl OwnerView {
         self.copy_conflict = false;
         self.restore_conflict = false;
         if let Err(error) = self.apply(app, action) {
+            if self.reconciliation_required {
+                return Ok(InputDisposition::StateChanged);
+            }
             if error.kind() != io::ErrorKind::PermissionDenied {
                 return Err(error);
             }
@@ -769,8 +811,23 @@ impl OwnerView {
     ) -> i32 {
         self.trash_pointer_rows.clear();
         let mut drawn_trash = Vec::new();
-        let active_overlay = self.keys.name_input().is_some() || self.keys.in_trash();
-        let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
+        let active_overlay = self.reconciliation_required
+            || self.keys.name_input().is_some()
+            || self.keys.in_trash();
+        let message = |key| {
+            crate::localization::text(locale, key)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (caption, lines) = if self.reconciliation_required {
+            (
+                "files.error.partial_failure",
+                vec![
+                    message("files.error.partial_close"),
+                    message("files.error.partial_check"),
+                ],
+            )
+        } else if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if invalid {
                 "files.error.invalid_name"
             } else if self.restore_conflict {
@@ -862,6 +919,16 @@ impl OwnerView {
             }
         }
         top
+    }
+}
+
+fn reconciliation_input_disposition(kind: &SurfaceInputKind) -> InputDisposition {
+    match kind {
+        SurfaceInputKind::Key {
+            code,
+            pressed: true,
+        } if *code == crate::key_input::ESC => InputDisposition::Close,
+        _ => InputDisposition::Unchanged,
     }
 }
 
@@ -1512,6 +1579,57 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_reply_is_not_permission_denied_and_locks_operations_until_close() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let request = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::Trash { .. }));
+            owner
+                .write_all(&encode_message(&Reply::ReconciliationRequired, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+
+        let mut view = OwnerView::new(client);
+        let error = view
+            .request(Request::Trash {
+                resource: Reference {
+                    location: "document.txt".into(),
+                    id: "00000000000000000000000000000001".into(),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(view.reconciliation_required);
+        assert!(!view.rejected);
+
+        assert_eq!(
+            view.on_input(&mut FilesApp::new(Location::root()), key_input(111))
+                .unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(
+                &mut FilesApp::new(Location::root()),
+                key_input(crate::key_input::ESC)
+            )
+            .unwrap(),
+            InputDisposition::Close
+        );
+        let app = FilesApp::new(Location::root());
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        let [(crate::key_input::ESC, bounds)] = view.pointer_controls.as_slice() else {
+            panic!("only the close control may be shown during reconciliation");
+        };
+        assert_eq!(
+            view.on_input(&mut FilesApp::new(Location::root()), pointer_input(*bounds))
+                .unwrap(),
+            InputDisposition::Close
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn owner_view_loads_directory_pages_on_navigation_and_escape_stops_at_the_current_page() {
         let mut provider = InMemoryProvider::new();
         for index in 0..130 {
@@ -1690,7 +1808,13 @@ mod tests {
         let server = thread::spawn(move || {
             for paginated in [true, false] {
                 let request = read_message(&mut owner, MAX_REQUEST).unwrap();
-                let Request::List { directory, after, before, .. } = request else {
+                let Request::List {
+                    directory,
+                    after,
+                    before,
+                    ..
+                } = request
+                else {
                     panic!("expected a directory listing");
                 };
                 assert_eq!(directory, "archive");
@@ -1713,7 +1837,10 @@ mod tests {
             &mut app,
             archive.clone(),
             None,
-            Some(PageCursor { folder: false, name: "old.txt".into() }),
+            Some(PageCursor {
+                folder: false,
+                name: "old.txt".into(),
+            }),
             Some(true),
         )
         .unwrap();

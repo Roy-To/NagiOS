@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from main_image_data import DataView, Note
+
 import run_main_image_scenarios as scenarios
 
 
@@ -31,6 +33,94 @@ class ScenarioEvidenceTests(unittest.TestCase):
             body.assert_not_called()
             self.assertIs(result["passed"], False)
             self.assertIn("source", result["error"])
+
+    def test_cleanup_failure_preserves_the_original_failure_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            output = root / "output"
+            real_unlink = Path.unlink
+
+            def unlink(path, *args, **kwargs):
+                if path.name == "pending.png":
+                    raise PermissionError("scratch image could not be removed")
+                return real_unlink(path, *args, **kwargs)
+
+            body = Mock(side_effect=scenarios.FlowError("readback did not finish"))
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": body}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(Path, "unlink", unlink)):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["error"], "readback did not finish")
+            self.assertEqual(result["cleanup failures"], ["remove pending.png"])
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_data_cleanup_failure_keeps_private_disk_outside_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            real_unlink, real_read = Path.unlink, Path.read_bytes
+            private_disks = []
+            simulated_readback = []
+
+            def observed(scenario):
+                private_disks.append(scenario.data)
+                simulated_readback.append(scenario.password.encode())
+                (output / "screen.png").write_bytes(b"ordinary fixture image")
+                return {"saved": True}
+
+            def unlink(path, *args, **kwargs):
+                if path in private_disks:
+                    raise PermissionError("scratch disk could not be removed")
+                return real_unlink(path, *args, **kwargs)
+
+            def read(path):
+                if path in private_disks:
+                    self.fail("evidence scan read the private disk")
+                if path == output / "screen.png":
+                    return simulated_readback[0]
+                return real_read(path)
+
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(Path, "unlink", unlink),
+                  patch.object(Path, "read_bytes", read)):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+            self.assertFalse(private_disks[0].is_relative_to(output))
+            private_disks[0].unlink()
+            private_disks[0].parent.rmdir()
+            self.assertFalse((output / "screen.png").exists())
+            self.assertIs(result["passed"], False)
+            self.assertIn("remove data.raw", result["cleanup failures"])
+            self.assertEqual(scenarios.exit_code("fixture", result), 1)
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_serial_move_failure_marks_receipt_failed_and_preserves_serial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            output = root / "output"
+
+            def observed(scenario):
+                (scenario.run / "serial-boot1.log").write_text("fixture serial")
+                return {"saved": True}
+
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY),
+                  patch.object(scenarios.shutil, "move", side_effect=OSError("move failed"))):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+            self.assertIs(result["passed"], False)
+            self.assertEqual(result["checks"], {"saved": True})
+            self.assertEqual(result["cleanup failures"], [
+                "archive serial-boot1.log", "remove private work directory",
+            ])
+            private_logs = list(root.glob("minagi-scenario-*/serial-boot1.log"))
+            self.assertEqual(len(private_logs), 1)
+            self.assertEqual(private_logs[0].read_text(), "fixture serial")
+            self.assertFalse((output / "serial-boot1.log").exists())
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
     def test_empty_or_non_boolean_observations_never_pass(self):
         for observations in ({}, {"saved": "unobserved"}, {"saved": True}):
@@ -91,3 +181,179 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertIn("Data copy", result["error"])
             self.assertEqual(result["artifacts"], IDENTITY["artifacts"])
+
+    def test_pass_flag_does_not_override_failed_or_missing_observations(self):
+        for observations in ({}, {"stored": False}, {"stored": "unobserved"}, ["stored"]):
+            with self.subTest(observations=observations):
+                self.assertEqual(scenarios.exit_code("edits", {
+                    "passed": True, "locale": "en", "checks": observations,
+                }), 1)
+        self.assertEqual(scenarios.exit_code("edits", {
+            "passed": True, "locale": "en", "checks": {"stored": True},
+        }), 0)
+
+    def test_cleanup_failure_cannot_be_excused_as_a_known_product_failure(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for passed, checks in ((False, {"saved": False}), (True, {"saved": True})):
+                with self.subTest(passed=passed), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        "passed": passed, "locale": "en", "checks": checks,
+                        "cleanup failures": ["archive serial-boot1.log"],
+                    }), 1)
+
+    def test_known_failure_requires_the_scenario_to_explicitly_report_failure(self):
+        with patch.dict(scenarios.KNOWN_FAILURES, {"fixture": ("#1", {"saved"})}):
+            for incomplete in ({}, {"passed": None}, {"passed": 0}):
+                with self.subTest(incomplete=incomplete), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(scenarios.exit_code("fixture", {
+                        **incomplete, "locale": "en", "checks": {"saved": False},
+                    }), 1)
+
+    def test_a_files_item_seen_after_the_first_cut_survives_the_second_cut(self):
+        for latter, kept in (({"cut-item"}, True), (set(), False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                views = [
+                    DataView(files={"cut-item"}), DataView(files=latter), DataView(files=latter),
+                ]
+                with (patch.object(scenarios, "read_data", side_effect=views),
+                      patch.object(scenarios, "qmp_command"),
+                      patch.object(scenarios.time, "sleep")):
+                    checks = scenarios.power_cut(scenario)
+                self.assertIs(checks["Files item on Data after first cut stays saved"], kept)
+
+    def test_a_note_seen_after_the_second_cut_survives_the_last_boot(self):
+        saved = Note("cut note", "cut body", False, 1)
+        for latter, kept in (({"id": saved}, True), ({}, False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                views = [
+                    DataView(), DataView(notes={"id": saved}), DataView(notes=latter),
+                ]
+                with (patch.object(scenarios, "read_data", side_effect=views),
+                      patch.object(scenarios, "qmp_command"),
+                      patch.object(scenarios.time, "sleep")):
+                    checks = scenarios.power_cut(scenario)
+                self.assertIs(checks["note on Data after second cut stays saved"], kept)
+
+    def test_a_note_first_seen_at_the_last_boot_still_requires_the_complete_body(self):
+        for note, correct in (
+            (None, True),
+            (Note("cut note", "cut body", False, 1), True),
+            (Note("cut note", "cut", False, 1), False),
+        ):
+            with self.subTest(note=note):
+                scenario = Mock(steps=[], info={})
+                views = [DataView(), DataView(), DataView(notes={"id": note} if note else {})]
+                with (patch.object(scenarios, "read_data", side_effect=views),
+                      patch.object(scenarios, "qmp_command"),
+                      patch.object(scenarios.time, "sleep")):
+                    checks = scenarios.power_cut(scenario)
+                self.assertIs(checks["note cut after saving is whole or absent"], correct)
+
+    def test_failed_fsck_cannot_supply_a_free_block_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "data.raw"
+            image.write_bytes(FIXTURE)
+            with (patch.object(scenarios.subprocess, "run", return_value=Mock(returncode=4)),
+                  patch.object(scenarios, "free_blocks", return_value=1) as count):
+                with self.assertRaisesRegex(scenarios.DataError, "e2fsck exit 4"):
+                    scenarios.free_blocks_after_run(image)
+            count.assert_not_called()
+            self.assertEqual(image.read_bytes(), FIXTURE)
+
+    def test_notes_confirmed_before_space_recovery_are_not_lost(self):
+        original = Note("full note", "written when data was almost full", False, 2)
+        for notes, kept in (({"id": original}, True), ({}, False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=0),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", side_effect=[
+                          DataView(notes={"id": original}), DataView(notes=notes),
+                      ])):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(checks["note on Data before freeing space stays saved"], kept)
+
+    def test_files_confirmed_before_space_recovery_are_not_lost(self):
+        for files, kept in (({"full-item-1"}, True), (set(), False)):
+            with self.subTest(kept=kept):
+                scenario = Mock(steps=[], info={})
+                with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=0),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", side_effect=[
+                          DataView(files={"full-item-1"}), DataView(files=files),
+                      ])):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(checks["Files items on Data before freeing space stay saved"], kept)
+
+    def test_deleted_note_does_not_count_as_a_saved_typing_result(self):
+        scenario = Mock(info={})
+        view = DataView(notes={"id": Note("title", "body", True, 2)})
+        checks = scenarios.typed_checks(
+            scenario, view, DataView(), "32 keys/s",
+            {"title": "title", "body": "body", "event": "event", "name": "name"},
+        )
+        self.assertIs(checks["at 32 keys/s: one new note saved"], False)
+        self.assertIs(checks["at 32 keys/s: note body whole"], False)
+
+    def test_incomplete_key_timing_records_do_not_prove_the_queue_kept_up(self):
+        complete = [(0.0, 0.002), (0.020, 0.022)]
+        self.assertTrue(scenarios.sends_keep_up(complete, "ab", 7))
+        for sends in ([], complete[:1], [*complete, (0.040, 0.042)]):
+            self.assertFalse(scenarios.sends_keep_up(sends, "ab", 7))
+
+    def test_inverted_and_nonfinite_key_timestamps_do_not_count_as_evidence(self):
+        for sends in (
+            [(0.0, 0.002), (0.020, 0.001)],
+            [(0.0, 0.002), (float("inf"), float("inf"))],
+            [(float("nan"), 0.002), (0.020, 0.022)],
+        ):
+            with self.subTest(sends=sends):
+                self.assertFalse(scenarios.sends_keep_up(sends, "ab", 7))
+
+    def test_edits_requires_the_unlock_frame_after_sign_out(self):
+        for frame, signed_out in ((b"unlock", True), (b"desktop", False)):
+            with self.subTest(signed_out=signed_out):
+                scenario = Mock(password="fixture-password", evidence={}, info={})
+                scenario.evidence = dict.fromkeys((
+                    "note moved to the trash before the restore", "event saved before it was deleted",
+                    "a-restore moved to the trash", "0-trash created before it was moved to the trash",
+                    "0-trash moved to the trash",
+                ), True)
+                scenario.shot.side_effect = lambda _guest, name, _step: (
+                    b"unlock" if name == "unlock" else frame
+                )
+                with patch.object(scenarios, "read_data", return_value=DataView()):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["signed out before reboot"], signed_out)
+
+    def test_edit_restore_requires_an_explicit_intermediate_observation(self):
+        for recorded in (None, False, "unobserved", True):
+            with self.subTest(recorded=recorded):
+                scenario = Mock(password="fixture-password", evidence={}, info={})
+                if recorded is not None:
+                    scenario.evidence["note moved to the trash before the restore"] = recorded
+                view = DataView(
+                    notes={"id": Note("restore note", "kept", False, 3)},
+                    history={"id": [Note("restore note", "kept", True, 2)]},
+                )
+                with patch.object(scenarios, "read_data", return_value=view):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["restored note kept"], recorded is True)
+
+    def test_edit_reboot_reports_filesystem_damage_even_if_the_objects_are_readable(self):
+        for repairs, clean in (([], True), (["fixture: inode repaired"], False)):
+            with self.subTest(clean=clean):
+                scenario = Mock(password="fixture-password", evidence={}, info={})
+                view = DataView(files={"z-renamed"}, repairs=repairs)
+                with patch.object(scenarios, "read_data", return_value=view):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["item renamed"], True)
+                self.assertIs(checks["no file system damage after edits"], clean)

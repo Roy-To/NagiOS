@@ -93,6 +93,7 @@ pub enum Reply {
     Trashed {
         id: String,
     },
+    ReconciliationRequired,
     Rejected,
 }
 
