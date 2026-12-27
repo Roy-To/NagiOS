@@ -561,7 +561,16 @@ mod tests {
         drop(owner);
 
         let owner = open_owner();
-        let store = open_store(&owner);
+        let persisted = open_store(&owner);
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let worker_store = persisted.clone();
+        let worker = std::thread::spawn(move || {
+            while let Ok(request) = wire::read_request(&mut peer) {
+                let reply = wire::dispatch(&*worker_store, request);
+                wire::write_reply(&mut peer, &reply).unwrap();
+            }
+        });
+        let store = Arc::new(wire::OwnerChannelNoteStore::new(client).unwrap());
         let app = NotesApp::new(store.clone());
         assert_eq!(store.load(first.id).unwrap(), Some(second.clone()));
         assert_eq!(
@@ -573,7 +582,26 @@ mod tests {
         assert_eq!(restored.revision, 3);
         assert_eq!(restored.title, first.title);
         assert_eq!(restored.blocks[0].kind, reference);
-        assert_eq!(store.load_revision(first.id, 2).unwrap(), Some(second));
+        assert_eq!(
+            store.load_revision(first.id, 2).unwrap(),
+            Some(second.clone())
+        );
+        let copy = app.restore_as_copy(first.id, 1).unwrap();
+        assert_ne!(copy.id, first.id);
+        assert_ne!(copy.blocks[0].id, first.blocks[0].id);
+        assert_eq!(copy.blocks[0].kind, reference);
+        drop(app);
+        drop(store);
+        worker.join().unwrap();
+        drop(persisted);
+        drop(owner);
+
+        let owner = open_owner();
+        let reopened = open_store(&owner);
+        assert_eq!(reopened.load(first.id).unwrap(), Some(restored));
+        assert_eq!(reopened.load_revision(first.id, 1).unwrap(), Some(first));
+        assert_eq!(reopened.load_revision(second.id, 2).unwrap(), Some(second));
+        assert_eq!(reopened.load(copy.id).unwrap(), Some(copy));
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
