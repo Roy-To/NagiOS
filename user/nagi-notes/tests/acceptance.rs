@@ -573,6 +573,47 @@ fn activity_callback_reentry_cannot_deadlock_note_close_or_delete() {
 }
 
 #[test]
+fn one_shot_import_reserves_its_identity_without_blocking_another_note() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store = Arc::new(BlockingStore::new(entered_tx, release_rx));
+    let app = Arc::new(make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let importing = Arc::clone(&app);
+    let import = thread::spawn(move || importing.import_markdown("# Import\n\nbody"));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let imported_id = ObjectId(100);
+    let observing = Arc::clone(&app);
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        let reserved = matches!(
+            observing.open_note(imported_id),
+            Err(AppError::DocumentBusy(id)) if id == imported_id
+        );
+        let listed = observing.list_notes().unwrap();
+        let unrelated = observing.create_note("Unrelated").unwrap();
+        let unrelated = observing.close_note(unrelated.note().id).unwrap();
+        observed_tx.send((reserved, listed, unrelated)).unwrap();
+    });
+    let observed = observed_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    let imported = import.join().unwrap().unwrap();
+    observer.join().unwrap();
+
+    let (reserved, listed, unrelated) = observed.unwrap();
+    assert!(reserved);
+    assert!(listed.is_empty());
+    assert_eq!(imported.id, imported_id);
+    assert_ne!(unrelated.id, imported.id);
+    assert_eq!(app.get_note(imported_id).unwrap(), imported);
+    assert_eq!(app.get_note(unrelated.id).unwrap(), unrelated);
+}
+
+#[test]
 fn edits_arriving_during_a_save_are_committed_in_a_followup_revision() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
