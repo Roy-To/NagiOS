@@ -3,11 +3,39 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from main_image_evidence import REQUIRED_CRITERIA
+from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
+        from copy import deepcopy
+        from main_image_evidence import BUNDLE_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, **pins}
+            begin(path, source, "2" * 40, 101, 1)
+            flows = {
+                locale: {"source": source, "artifacts": pins, "locale": locale,
+                         "scope": "development_guest_input", "passed": True,
+                         "criteria": {app: {
+                             route: {"opened": True, "acted": True, "returned": True}
+                             for route in ("keyboard", "pointer")} for app in INPUT_ACCEPTANCE_APPS}}
+                for locale in ("en", "ja")
+            }
+            for bad in ({**flows, "ja": dict(flows["ja"], scope="development_guest")}, deepcopy(flows)):
+                if bad["ja"]["scope"] == "development_guest_input":
+                    del bad["ja"]["criteria"]["home"]["pointer"]
+                with self.assertRaises(ValueError):
+                    complete(path, 101, 1, "success", build, bad, pins, include_home=True)
+            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            self.assertEqual(result["scope"], "development_guest_input")
+            self.assertEqual(result["guest_flows"], {"en": True, "ja": True})
+            self.assertEqual(result["input_observations"]["ja"]["home"], flows["ja"]["criteria"]["home"])
+            self.assertFalse(result["release_accepted"])
+
     def test_incomplete_or_other_attempt_does_not_finish(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
