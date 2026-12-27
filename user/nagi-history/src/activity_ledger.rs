@@ -989,6 +989,172 @@ mod tests {
         }
     }
 
+    struct FileStore(std::path::PathBuf);
+
+    impl FileStore {
+        fn slot_path(&self, slot: ArchiveSlot) -> std::path::PathBuf {
+            self.0.join(match slot {
+                ArchiveSlot::A => "activity-a.bin",
+                ArchiveSlot::B => "activity-b.bin",
+            })
+        }
+    }
+
+    impl ActivityLedgerFileStore for FileStore {
+        fn read_activity_slot(
+            &mut self,
+            slot: ArchiveSlot,
+            buffer: &mut [u8; GUEST_ARCHIVE_FILE_BYTES],
+        ) -> Result<Option<usize>, ActivityLedgerError> {
+            match std::fs::read(self.slot_path(slot)) {
+                Ok(bytes) if bytes.len() <= buffer.len() => {
+                    buffer[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(Some(bytes.len()))
+                }
+                Ok(_) => Err(ActivityLedgerError::Storage),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(ActivityLedgerError::Storage),
+            }
+        }
+
+        fn write_activity_slot(
+            &mut self,
+            slot: ArchiveSlot,
+            bytes: &[u8],
+        ) -> Result<(), ActivityLedgerError> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.slot_path(slot))
+                .map_err(|_| ActivityLedgerError::Storage)?;
+            file.write_all(bytes)
+                .map_err(|_| ActivityLedgerError::Storage)?;
+            file.sync_all().map_err(|_| ActivityLedgerError::Storage)
+        }
+
+        fn flush_activity_slots(&mut self) -> Result<(), ActivityLedgerError> {
+            Ok(())
+        }
+    }
+
+    struct ActivityDirectory(std::path::PathBuf);
+
+    impl ActivityDirectory {
+        fn new() -> Self {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+            let temp = std::env::temp_dir();
+            let process = std::process::id();
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            loop {
+                let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+                let root = temp.join(std::format!(
+                    "nagi-activity-reopen-{process}-{timestamp}-{sequence}"
+                ));
+                match std::fs::create_dir(&root) {
+                    Ok(()) => return Self(root),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("reserve a fresh Activity fixture directory: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for ActivityDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_prepared_and_committed_activity(root: &std::path::Path) -> u64 {
+        let (mut ledger, sequence) = new_move_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger.serialize_recoverable(&mut archive).unwrap();
+        ActivityLedgerArchiveBackend::new(FileStore(root.to_path_buf()))
+            .write_archive(&archive[..length])
+            .unwrap();
+
+        ledger
+            .transition(sequence, ActivityOutcome::Committed)
+            .unwrap();
+        let length = ledger.serialize_recoverable(&mut archive).unwrap();
+        ActivityLedgerArchiveBackend::new(FileStore(root.to_path_buf()))
+            .write_archive(&archive[..length])
+            .unwrap();
+
+        sequence
+    }
+
+    #[test]
+    fn reopening_the_two_slot_archive_reads_the_latest_confirmed_activity() {
+        let directory = ActivityDirectory::new();
+        let root = &directory.0;
+        let sequence = write_prepared_and_committed_activity(root);
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let mut reopened = ActivityLedgerArchiveBackend::new(FileStore(root.clone()));
+        let length = reopened.load_archive(&mut archive).unwrap().unwrap();
+        let loaded = ActivityLedger::restore_recoverable(&archive[..length]).unwrap();
+        let record = loaded.record_at(0).unwrap();
+        assert_eq!(record.sequence(), sequence);
+        assert_eq!(record.context(), CONTEXT);
+        assert_eq!(record.object_ids(), OBJECTS);
+        assert_eq!(
+            record.outcomes(),
+            &[ActivityOutcome::Prepared, ActivityOutcome::Committed],
+        );
+    }
+
+    #[test]
+    fn reopening_activity_after_an_interrupted_write_keeps_the_previous_generation() {
+        let directory = ActivityDirectory::new();
+        let root = &directory.0;
+        let sequence = write_prepared_and_committed_activity(root);
+        let store = FileStore(root.clone());
+        let newest = store.slot_path(ArchiveSlot::B);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(newest)
+            .unwrap()
+            .set_len(SLOT_HEADER_BYTES as u64)
+            .unwrap();
+
+        let mut reopened = ActivityLedgerArchiveBackend::new(store);
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = reopened.load_archive(&mut archive).unwrap().unwrap();
+        let loaded = ActivityLedger::restore_recoverable(&archive[..length]).unwrap();
+        let record = loaded.record_at(0).unwrap();
+        assert_eq!(record.sequence(), sequence);
+        assert_eq!(record.context(), CONTEXT);
+        assert_eq!(record.object_ids(), OBJECTS);
+        assert_eq!(record.outcomes(), &[ActivityOutcome::Prepared]);
+    }
+
+    #[test]
+    fn reopening_two_incomplete_activity_slots_reports_corruption() {
+        let directory = ActivityDirectory::new();
+        write_prepared_and_committed_activity(&directory.0);
+        let store = FileStore(directory.0.clone());
+        for slot in [ArchiveSlot::A, ArchiveSlot::B] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(store.slot_path(slot))
+                .unwrap()
+                .set_len(SLOT_HEADER_BYTES as u64)
+                .unwrap();
+        }
+        let mut reopened = ActivityLedgerArchiveBackend::new(store);
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        assert_eq!(
+            reopened.load_archive(&mut archive),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
     #[test]
     fn two_slot_store_recovers_previous_ledger_when_new_slot_is_corrupt() {
         let (mut ledger, sequence) = new_move_ledger();

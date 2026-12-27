@@ -1,10 +1,12 @@
 """Exercise the synthetic local AI image with actual e2fsprogs tools."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,150 @@ sys.path.insert(0, str(TOOL.parent))
 import local_ai_model_image_fixture as fixture
 MKE2FS = os.environ.get("NAGI_FIXTURE_MKE2FS") or shutil.which("mke2fs")
 DEBUGFS = os.environ.get("NAGI_FIXTURE_DEBUGFS") or shutil.which("debugfs")
+
+
+class DescriptorAdmissionTests(unittest.TestCase):
+    def test_descriptor_requires_objects_before_allocating_a_staging_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            path = output / fixture.DESCRIPTOR
+            for record in ([], {}, {"storage": []}):
+                with self.subTest(record=record):
+                    raw = fixture.system.encode_metadata(record)
+                    path.write_bytes(raw)
+                    with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                        with self.assertRaisesRegex(ValueError, "descriptor and storage must be objects"):
+                            fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                        staging.assert_not_called()
+
+
+    def test_malformed_storage_sections_fail_before_opening_the_image(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            for storage in ({}, {"system": {}, "verity": []}, {"system": [], "verity": {}}):
+                with self.subTest(storage=storage):
+                    raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
+                    (output / fixture.DESCRIPTOR).write_bytes(raw)
+                    with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                        with self.assertRaisesRegex(ValueError, "system and verity must be objects"):
+                            fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                        staging.assert_not_called()
+
+    def test_declared_length_must_match_fixed_image_geometry_before_staging(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            blocks = fixture.system.MIN_DATA_BLOCKS
+            size = blocks * fixture.system.DATA_BLOCK_SIZE
+            storage = {"system": {"size_bytes": size}, "verity": {"num_data_blocks": blocks}}
+            raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
+            (output / fixture.DESCRIPTOR).write_bytes(raw)
+            with (output / fixture.system.IMAGE_NAME).open("wb") as image:
+                image.truncate(size)
+            with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                with self.assertRaisesRegex(ValueError, "length does not match"):
+                    fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                staging.assert_not_called()
+
+    def test_missing_or_wrong_length_image_does_not_create_staging(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            image = output / fixture.system.IMAGE_NAME
+            system = fixture.system
+            blocks = system.MIN_DATA_BLOCKS
+            size = (
+                blocks * system.DATA_BLOCK_SIZE
+                + system._expected_tree_blocks(blocks) * system.HASH_BLOCK_SIZE
+            )
+            storage = {
+                "system": {"size_bytes": size},
+                "verity": {"num_data_blocks": blocks},
+            }
+            raw = fixture.system.encode_metadata(fixture.descriptor(1, storage))
+            (output / fixture.DESCRIPTOR).write_bytes(raw)
+            with patch.object(fixture.tempfile, "TemporaryDirectory") as staging:
+                with self.assertRaises(FileNotFoundError):
+                    fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                image.write_bytes(b"short")
+                with self.assertRaisesRegex(ValueError, "expected size"):
+                    fixture.verify(output, fixture.digest(raw), 1, "unused-debugfs")
+                staging.assert_not_called()
+
+
+class ReadbackStagingTests(unittest.TestCase):
+    def test_payload_reader_is_reaped_when_it_exceeds_the_deadline(self):
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        children = []
+        popen = subprocess.Popen
+
+        def record_child(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with (
+            patch.object(fixture, "DEBUGFS_READBACK_SECONDS", 0.2),
+            patch.object(subprocess, "Popen", side_effect=record_child),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                fixture.readback_payload(command, b"model", "model.gguf")
+        self.assertEqual([child.poll() for child in children], [-signal.SIGKILL])
+
+    def test_exact_payload_with_closed_stdout_still_requires_child_exit(self):
+        command = [
+            sys.executable, "-c",
+            "import os, time; os.write(1, b'model'); os.close(1); time.sleep(30)",
+        ]
+        wait = subprocess.Popen.wait
+        with (
+            patch.object(fixture, "DEBUGFS_READBACK_SECONDS", 1),
+            patch.object(subprocess.Popen, "wait", autospec=True, side_effect=wait) as waits,
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                fixture.readback_payload(command, b"model", "model.gguf")
+        timed_waits = [
+            call for call in waits.call_args_list if call.kwargs.get("timeout") is not None
+        ]
+        self.assertEqual(len(timed_waits), 1)
+        self.assertEqual(timed_waits[0].args[0].poll(), -signal.SIGKILL)
+
+    def test_payload_readback_requires_exact_bytes_and_a_successful_exit(self):
+        def command(tail, status):
+            return [
+                sys.executable, "-c",
+                f"import os; os.write(1, b'mo'); os.write(1, {tail!r}); raise SystemExit({status})",
+            ]
+
+        fixture.readback_payload(command(b"del", 0), b"model", "model.gguf")
+        with self.assertRaisesRegex(ValueError, "synthetic payload mismatch: model.gguf"):
+            fixture.readback_payload(command(b"delx", 0), b"model", "model.gguf")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            fixture.readback_payload(command(b"del", 4), b"model", "model.gguf")
+        self.assertEqual(error.exception.returncode, 4)
+
+    def test_image_staging_is_chunked_and_requires_exactly_the_expected_bytes(self):
+        class RecordingSource(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.requests = []
+
+            def read(self, size=-1):
+                self.requests.append(size)
+                return super().read(size)
+
+        chunk = fixture.READBACK_CHUNK_BYTES
+        contents = b"a" * chunk + b"tail"
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = RecordingSource(contents)
+            staged = root / "valid"
+            fixture.stage_image(source, staged, len(contents))
+            self.assertEqual(source.requests, [chunk, 4, 1])
+            self.assertEqual(staged.read_bytes(), contents)
+            self.assertEqual(staged.stat().st_mode & 0o777, 0o400)
+            for name, data in (("short", contents[:-1]), ("long", contents + b"x")):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(ValueError, "length changed during staging"):
+                        fixture.stage_image(RecordingSource(data), root / name, len(contents))
 
 
 @unittest.skipUnless(MKE2FS and DEBUGFS, "e2fsprogs tools are required")
@@ -67,7 +213,8 @@ class LocalAiImageTests(unittest.TestCase):
             output = Path(root) / "created"
             pin = fixture.create(output, 7, MKE2FS)
             actual_verify = fixture.system.verify_image
-            actual_run = subprocess.run
+            actual_popen = subprocess.Popen
+            actual_open = Path.open
             observed = []
 
             def verify(image, metadata):
@@ -78,10 +225,20 @@ class LocalAiImageTests(unittest.TestCase):
 
             def readback(args, **kwargs):
                 self.assertEqual(Path(args[-1]), observed[0])
-                return actual_run(args, **kwargs)
+                self.assertEqual(list(observed[0].parent.iterdir()), observed)
+                self.assertTrue(args[2].startswith("cat /"))
+                return actual_popen(args, **kwargs)
 
-            with patch.object(fixture.system, "verify_image", side_effect=verify), patch.object(
-                    fixture.subprocess, "run", side_effect=readback):
+            def reject_extracted_payload(path, *args, **kwargs):
+                if observed and path.parent == observed[0].parent:
+                    self.assertNotIn(path.name, fixture.PAYLOADS)
+                return actual_open(path, *args, **kwargs)
+
+            with (
+                patch.object(Path, "open", reject_extracted_payload),
+                patch.object(fixture.system, "verify_image", side_effect=verify),
+                patch.object(fixture.subprocess, "Popen", side_effect=readback),
+            ):
                 fixture.verify(output, pin, 7, DEBUGFS)
             self.assertEqual(len(observed), 1)
             self.assertFalse(observed[0].exists())

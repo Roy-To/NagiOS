@@ -1,6 +1,27 @@
 (() => {
   "use strict";
 
+  function createLatestHomeLoader(load, apply) {
+    let latest = 0;
+    return async (locale) => {
+      const request = ++latest;
+      try {
+        const payload = await load(locale);
+        if (request !== latest) return false;
+        apply(payload);
+        return true;
+      } catch (error) {
+        if (request !== latest) return false;
+        throw error;
+      }
+    };
+  }
+
+  if (typeof module !== "undefined") {
+    module.exports = { createLatestHomeLoader };
+    return;
+  }
+
   const categoryKeys = [
     ["everything", "search.category.everything"],
     ["apps", "search.category.apps"],
@@ -10,16 +31,19 @@
     ["actions", "search.category.actions"],
     ["workspaces", "search.category.workspaces"],
   ];
+  const initialSearch = searchQueryFromHash();
   const state = {
     locale: "en-US",
     strings: {},
     home: null,
-    page: location.hash.startsWith("#/search") ? "search" : "home",
-    query: new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "",
-    requestId: Date.now() * 1000,
+    page: initialSearch === null ? "home" : "search",
+    query: initialSearch ?? "",
+    requestId: 0,
     activeRequestId: null,
     searchAbort: null,
     results: [],
+    providerIssues: [],
+    searchStatus: null,
     category: "everything",
     selectedIndex: -1,
     debounce: null,
@@ -31,6 +55,7 @@
   const banner = document.getElementById("preview-banner");
   const dialog = document.getElementById("action-dialog");
   let cancelQuestion = () => {};
+  let questionPhase = null;
   const toast = document.getElementById("toast");
   const offlineFallback = {
     "home.load_error": "Home preview is unavailable.",
@@ -72,27 +97,44 @@
     return svg;
   }
 
+  function searchQueryFromHash() {
+    const hash = location.hash;
+    if (hash === "#/search") return "";
+    const prefix = "#/search?";
+    if (!hash.startsWith(prefix)) return null;
+    return new URLSearchParams(hash.slice(prefix.length)).get("q") || "";
+  }
+
+  function searchHash(query) {
+    return query ? `#/search?q=${encodeURIComponent(query)}` : "#/search";
+  }
+
+  function focusSearchField() {
+    const id = state.page === "search" ? "search-input" : "home-search-input";
+    document.getElementById(id)?.focus();
+  }
+
   function navigate(page, query = state.query) {
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
     state.page = page;
     state.query = query;
     state.category = "everything";
-    state.selectedIndex = -1;
-    const hash = page === "search" ? `#/search${query ? `?q=${encodeURIComponent(query)}` : ""}` : "#/";
+    resetSearchResults();
+    const hash = page === "search" ? searchHash(query) : "#/";
     if (location.hash !== hash) location.hash = hash;
     render();
-    if (page === "search") {
-      const input = document.getElementById("search-input");
-      input?.focus();
-    } else {
-      document.getElementById("home-search-input")?.focus();
-    }
+    focusSearchField();
   }
 
   function updateNavigation() {
-    document.getElementById("nav-home").classList.toggle("active", state.page === "home");
-    document.getElementById("nav-search").classList.toggle("active", state.page === "search");
+    for (const page of ["home", "search"]) {
+      const link = document.getElementById(`nav-${page}`);
+      const current = state.page === page;
+      link.classList.toggle("active", current);
+      if (current) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
   }
 
   function applyStaticLocalization() {
@@ -127,22 +169,27 @@
     input.value = value;
     const hint = element("span", "search-hint", catalog("search.keyboard_help"));
     wrap.append(input, hint);
-    input.addEventListener("input", () => {
-      state.query = input.value;
+    const updateSearch = () => {
+      const query = input.value;
+      if (query === state.query) return;
+      state.query = query;
       cancelActiveSearch();
-      state.results = [];
-      state.providerIssues = [];
-      state.selectedIndex = -1;
       window.clearTimeout(state.debounce);
       const target = homeField ? document.getElementById("home-search-results") : document.getElementById("results");
-      if (homeField && !input.value.trim()) {
-        renderResults(target);
+      if (!query.trim()) {
+        runSearch(query, target);
         return;
       }
       renderLoading(target);
-      state.debounce = window.setTimeout(() => runSearch(input.value, target), 120);
+      state.debounce = window.setTimeout(() => runSearch(query, target), 120);
+    };
+    input.addEventListener("input", (event) => {
+      if (!event.isComposing) updateSearch();
     });
+    input.addEventListener("compositionend", updateSearch);
     input.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       if (event.key === "Enter") {
         event.preventDefault();
         window.clearTimeout(state.debounce);
@@ -156,9 +203,7 @@
         if (!homeField) navigate("home", "");
         else {
           input.value = "";
-          state.query = "";
-          cancelActiveSearch();
-          document.getElementById("home-search-results").replaceChildren();
+          updateSearch();
         }
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -168,7 +213,7 @@
     return wrap;
   }
 
-  function renderQuestion() {
+  function renderQuestion(draft) {
     const panel = element("section", "surface ask-panel");
     const title = element("h2", "", catalog("ask.title"));
     title.id = "ask-title";
@@ -180,6 +225,7 @@
     field.id = "ask-question";
     field.rows = 3;
     field.autocomplete = "off";
+    field.value = draft?.question ?? "";
     fieldLabel.htmlFor = field.id;
 
     const resultLabel = element("label", "", catalog("ask.scenario"));
@@ -192,12 +238,17 @@
       option.value = value;
       scenarios.append(option);
     }
+    if (draft?.scenario) scenarios.value = draft.scenario;
 
     const controls = element("div", "ask-controls");
     const example = element("button", "button button-quiet", catalog("ask.use_sample"));
     example.type = "button";
     example.addEventListener("click", () => {
-      field.value = catalog("ask.sample");
+      const sample = catalog("ask.sample");
+      if (field.value !== sample) {
+        field.value = sample;
+        resetQuestionOutcome();
+      }
       field.focus();
     });
     const send = element("button", "button button-primary", catalog("ask.send"));
@@ -206,35 +257,51 @@
     stop.type = "button";
     stop.setAttribute("aria-disabled", "true");
     const status = element("p", "ask-status");
+    status.id = "ask-question-status";
     status.setAttribute("role", "status");
+    const showQuestionPhase = (phase) => {
+      questionPhase = phase;
+      status.textContent = phase ? catalog(`ask.${phase}`) : "";
+      if (phase === "invalid") {
+        field.setAttribute("aria-invalid", "true");
+        field.setAttribute("aria-errormessage", status.id);
+      } else {
+        field.removeAttribute("aria-invalid");
+        field.removeAttribute("aria-errormessage");
+      }
+    };
+    const resetQuestionOutcome = () => {
+      if (!cancelQuestion()) showQuestionPhase(null);
+    };
+    field.addEventListener("input", resetQuestionOutcome);
+    scenarios.addEventListener("change", () => {
+      if (questionPhase !== "invalid") resetQuestionOutcome();
+    });
+    showQuestionPhase(questionPhase);
     const fake = createFakeQuestion(({ phase }) => {
       const busy = phase === "loading" || phase === "generating";
       send.setAttribute("aria-disabled", String(busy));
       stop.setAttribute("aria-disabled", String(!busy));
-      status.textContent = catalog(`ask.${phase}`);
+      showQuestionPhase(phase);
     });
     cancelQuestion = () => fake.cancel();
     stop.addEventListener("click", cancelQuestion);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (send.getAttribute("aria-disabled") === "true") return;
-      if (!fake.ask(field.value, scenarios.value)) status.textContent = catalog("ask.invalid");
-    });
-    form.addEventListener("keydown", (event) => {
-      if (event.isComposing) return;
-      if (event.key === "Escape" && fake.cancel()) event.preventDefault();
-      if (event.target === field && event.key === "Enter" && !event.shiftKey) {
-        event.preventDefault();
-        form.requestSubmit();
+      if (!fake.ask(field.value, scenarios.value)) {
+        showQuestionPhase("invalid");
+        field.focus();
       }
     });
+    bindQuestionKeys(form, field, send, cancelQuestion);
     controls.append(send, stop, example);
     form.append(fieldLabel, field, resultLabel, scenarios, controls, status);
     panel.append(title, form);
     return panel;
   }
 
-  function renderHome() {
+  function renderHome(questionDraft) {
     app.replaceChildren();
     const heading = element("div", "page-heading");
     const titleBox = element("div");
@@ -336,7 +403,7 @@
     else section.append(emptyState(catalog("home.no_apps"), ""));
     app.append(section);
 
-    app.append(renderQuestion());
+    app.append(renderQuestion(questionDraft));
     updateNavigation();
     if (state.query.trim()) runSearch(state.query, document.getElementById("home-search-results"));
   }
@@ -363,43 +430,30 @@
       chip.addEventListener("click", () => {
         state.category = key;
         state.selectedIndex = -1;
-        renderCategories();
+        for (const tab of categories.children) {
+          tab.classList.toggle("active", tab === chip);
+          tab.setAttribute("aria-selected", String(tab === chip));
+        }
         renderResults(document.getElementById("results"));
       });
       categories.append(chip);
     }
     categories.id = "categories";
     toolbar.append(categories);
-    toolbar.append(element("span", "result-count", `${state.results.length} ${catalog("search.result_count")}`)).id = "result-count";
+    const resultCount = element("span", "result-count");
+    resultCount.id = "result-count";
+    toolbar.append(resultCount);
     app.append(toolbar);
     const results = element("div", "results-list");
     results.id = "results";
     results.setAttribute("role", "listbox");
     app.append(results);
-    app.append(element("div", "provider-issues")).id = "provider-issues";
+    const issues = element("div", "provider-issues");
+    issues.id = "provider-issues";
+    app.append(issues);
     updateNavigation();
     if (state.query.trim()) runSearch(state.query, results);
     else renderResults(results);
-  }
-
-  function renderCategories() {
-    const old = document.getElementById("categories");
-    if (!old) return;
-    const selected = state.category;
-    old.replaceChildren();
-    for (const [key, labelKey] of categoryKeys) {
-      const chip = element("button", `category-chip${selected === key ? " active" : ""}`, catalog(labelKey));
-      chip.type = "button";
-      chip.setAttribute("role", "tab");
-      chip.setAttribute("aria-selected", String(selected === key));
-      chip.addEventListener("click", () => {
-        state.category = key;
-        state.selectedIndex = -1;
-        renderCategories();
-        renderResults(document.getElementById("results"));
-      });
-      old.append(chip);
-    }
   }
 
   function cancelActiveSearch() {
@@ -411,47 +465,63 @@
     state.activeRequestId = null;
   }
 
+  function resetSearchResults() {
+    state.results = [];
+    state.providerIssues = [];
+    state.selectedIndex = -1;
+    state.searchStatus = null;
+  }
+
   async function runSearch(query, target) {
     if (!target) return;
+    if (state.page === "search") {
+      const hash = searchHash(query.trim() ? query : "");
+      if (location.hash !== hash) history.replaceState(history.state, "", hash);
+    }
     if (!query.trim()) {
-      state.results = [];
+      resetSearchResults();
       state.query = "";
       renderResults(target);
       return;
     }
-    if (state.searchAbort) state.searchAbort.abort();
-    const previousRequestId = state.activeRequestId;
-    if (previousRequestId !== null) {
-      fetch(`/api/cancel?request_id=${previousRequestId}`, { method: "POST" }).catch(() => {});
-    }
-    const requestId = ++state.requestId;
+    cancelActiveSearch();
+    // The preview server compares IDs across tabs. Use the time at submission
+    // so a tab that has been open longer can still issue newer requests.
+    const requestId = Math.max(state.requestId + 1, Date.now() * 1000);
+    state.requestId = requestId;
     const abort = new AbortController();
     state.searchAbort = abort;
     state.activeRequestId = requestId;
-    if (state.page === "search") renderLoading(target);
+    renderLoading(target);
     try {
       const params = new URLSearchParams({ q: query, locale: state.locale, request_id: String(requestId) });
       const response = await fetch(`/api/search?${params}`, { signal: abort.signal, cache: "no-store" });
-      if (response.status === 409) return;
       if (!response.ok) throw new Error("search_request_failed");
       const payload = await response.json();
-      if (abort.signal.aborted || payload.requestId !== state.activeRequestId) return;
+      if (abort.signal.aborted || requestId !== state.activeRequestId) return;
+      if (payload.requestId !== requestId) throw new Error("search_reply_uncorrelated");
       state.results = payload.results;
       state.providerIssues = payload.providerIssues;
       state.strings = payload.strings;
       state.selectedIndex = -1;
+      state.searchStatus = null;
       renderResults(target);
     } catch (error) {
-      if (error.name === "AbortError") return;
-      target.replaceChildren(emptyState(catalog("search.error"), ""));
+      if (abort.signal.aborted || requestId !== state.activeRequestId || error.name === "AbortError") return;
+      state.searchStatus = "search.error";
+      renderResults(target);
+    } finally {
+      if (state.activeRequestId === requestId) {
+        state.searchAbort = null;
+        state.activeRequestId = null;
+      }
     }
   }
 
   function renderLoading(target) {
-    target.replaceChildren(element("div", "empty-state", catalog("search.loading")));
-    const input = document.getElementById(state.page === "home" ? "home-search-input" : "search-input");
-    input?.setAttribute("aria-expanded", "false");
-    input?.removeAttribute("aria-activedescendant");
+    resetSearchResults();
+    state.searchStatus = "search.loading";
+    renderResults(target);
   }
 
   function renderResults(target) {
@@ -471,9 +541,13 @@
       const messages = (state.providerIssues || []).map((issue) => {
         const key = issue.kind === "timed_out" ? "search.provider_timeout" :
           issue.kind === "permission_denied" ? "search.provider_denied" : "search.provider_failed";
-        return `${issue.providerId}: ${catalog(key)}`;
+        return `${issue.providerId}: ${issue.message || catalog(key)}`;
       });
       if (messages.length) issueTarget.textContent = messages.join(" · ");
+    }
+    if (state.searchStatus) {
+      target.append(emptyState(catalog(state.searchStatus), ""));
+      return;
     }
     if (!state.query.trim()) {
       if (state.page === "search") target.append(emptyState(catalog("search.empty_prompt"), ""));
@@ -566,64 +640,86 @@
     notify.timeout = window.setTimeout(() => toast.classList.remove("visible"), 2200);
   }
 
-  async function loadHome() {
-    const response = await fetch(`/api/home?locale=${encodeURIComponent(state.locale)}`, { cache: "no-store" });
-    if (!response.ok) throw new Error("home_request_failed");
-    const payload = await response.json();
-    state.home = payload;
-    state.strings = payload.strings;
-    document.documentElement.lang = payload.locale;
-    banner.textContent = catalog("home.preview_notice");
-    localeSelect.value = payload.locale;
-  }
+  const loadHome = createLatestHomeLoader(
+    async (locale = state.locale) => {
+      const response = await fetch(`/api/home?locale=${encodeURIComponent(locale)}`, { cache: "no-store" });
+      if (!response.ok) throw new Error("home_request_failed");
+      return response.json();
+    },
+    (payload) => {
+      state.locale = payload.locale;
+      state.home = payload;
+      state.strings = payload.strings;
+      document.documentElement.lang = payload.locale;
+      banner.textContent = catalog("home.preview_notice");
+      localeSelect.value = payload.locale;
+    },
+  );
 
-  function render() {
+  function render(questionDraft) {
+    window.clearTimeout(state.debounce);
     cancelQuestion();
     cancelQuestion = () => {};
+    if (!questionDraft) questionPhase = null;
     if (!state.home) return;
+    if (dialog.open) closeDialog();
     banner.textContent = catalog("home.preview_notice");
     if (state.page === "search") renderSearch();
-    else renderHome();
+    else renderHome(questionDraft);
+  }
+
+  async function loadInitialHome() {
+    try {
+      if (!await loadHome()) return;
+      applyStaticLocalization();
+      render();
+    } catch {
+      app.replaceChildren(emptyState(catalog("home.load_error"), catalog("home.load_error_help")));
+      banner.textContent = catalog("home.local_preview_only");
+    }
   }
 
   async function refreshLocale() {
-    state.locale = localeSelect.value;
-    await loadHome();
-    applyStaticLocalization();
-    render();
+    try {
+      if (!await loadHome(localeSelect.value)) return;
+      applyStaticLocalization();
+      render({
+        question: document.getElementById("ask-question")?.value,
+        scenario: document.getElementById("ask-scenario")?.value,
+      });
+    } catch {
+      localeSelect.value = state.locale;
+      notify(catalog("ui.language_load_error"));
+      // A failed language request can supersede the initial Home load.
+      if (!state.home) await loadInitialHome();
+    }
   }
 
-  localeSelect.addEventListener("change", () => refreshLocale().catch(() => notify(catalog("ui.language_load_error"))));
+  localeSelect.addEventListener("change", refreshLocale);
   document.getElementById("dialog-close").addEventListener("click", closeDialog);
   document.getElementById("dialog-done").addEventListener("click", closeDialog);
   dialog.addEventListener("click", (event) => {
     if (event.target === dialog) closeDialog();
   });
+  window.addEventListener("pagehide", () => cancelQuestion());
   window.addEventListener("hashchange", () => {
-    const page = location.hash.startsWith("#/search") ? "search" : "home";
-    if (page === state.page) return;
+    const search = searchQueryFromHash();
+    const page = search === null ? "home" : "search";
+    const query = search ?? state.query;
+    const pageChanged = page !== state.page;
+    if (!pageChanged && query === state.query) return;
     window.clearTimeout(state.debounce);
     cancelActiveSearch();
     state.page = page;
+    state.query = query;
     state.category = "everything";
-    state.selectedIndex = -1;
-    if (page === "search") {
-      const query = new URLSearchParams(location.hash.split("?")[1] || "").get("q") || "";
-      state.query = query;
-    }
+    resetSearchResults();
     render();
+    if (pageChanged) focusSearchField();
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && dialog.open) closeDialog();
   });
 
-  loadHome()
-    .then(() => {
-      applyStaticLocalization();
-      render();
-    })
-    .catch(() => {
-      app.replaceChildren(emptyState(catalog("home.load_error"), catalog("home.load_error_help")));
-      banner.textContent = catalog("home.local_preview_only");
-    });
+  loadInitialHome();
 })();

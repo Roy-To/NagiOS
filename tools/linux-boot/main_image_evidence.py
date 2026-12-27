@@ -2,10 +2,13 @@
 import hashlib
 import json
 import re
+import subprocess
 
 from boot_acceptance import _init_from_newc
 
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
+INPUT_ACCEPTANCE_APPS = ("calendar", "files", "home", "notes", "settings")
+INPUT_ACCEPTANCE_PACKAGES = tuple(f"{app}.xapp" for app in INPUT_ACCEPTANCE_APPS)
 REQUIRED_CRITERIA = frozenset(
     f"{stage}_{app}" for stage in ("reopened", "stored")
     for app in ("notes", "calendar", "files")
@@ -16,6 +19,8 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 
 def evidence(bundle, expected_source):
     build = json.loads((bundle / "build.json").read_text())
+    if not isinstance(build, dict):
+        raise ValueError("bundle manifest must be a JSON object")
     if not SOURCE.fullmatch(expected_source) or build.get("source") != expected_source:
         raise ValueError("bundle source does not match the expected checkout")
     artifacts = {}
@@ -31,10 +36,28 @@ def evidence(bundle, expected_source):
     return {"source": expected_source, "artifacts": artifacts}
 
 
-def require_guest_check(result, identity):
-    if (result.get("scope") != "development_guest"
-            or result.get("passed") is not True):
-        raise ValueError("expected a successful development guest check")
+def input_acceptance_preflight(bundle, expected_source):
+    """Check the fixed bundle contains the five app files before any guest boot."""
+    identity = evidence(bundle, expected_source)
+    listing = subprocess.run(
+        ["debugfs", "-R", "ls -p /", str(bundle / "system.raw")],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    # debugfs -p uses slash-delimited inode/mode/uid/gid/name/size records.
+    regular_file = re.compile(r"/\d+/10[0-7]{4}/\d+/\d+/([^/]+)/[1-9]\d*/")
+    present = {
+        entry.group(1)
+        for line in listing.stdout.splitlines()
+        if (entry := regular_file.fullmatch(line))
+    }
+    missing = [name for name in INPUT_ACCEPTANCE_PACKAGES if name not in present]
+    if missing:
+        raise ValueError("System image needs nonempty application files: " + ", ".join(missing))
+    return {**identity, "scope": "input_acceptance_preflight",
+            "packages": list(INPUT_ACCEPTANCE_PACKAGES)}
+
+
+def require_fixed_guest_identity(result, identity):
     source = identity.get("source")
     artifacts = identity.get("artifacts", {})
     if (not isinstance(source, str) or not SOURCE.fullmatch(source)
@@ -43,7 +66,56 @@ def require_guest_check(result, identity):
                    for item in artifacts.values())
             or result.get("source") != source or result.get("artifacts") != artifacts):
         raise ValueError("guest evidence does not match fixed source and artifacts")
+
+
+def require_guest_check(result, identity):
+    if (result.get("scope") != "development_guest"
+            or result.get("passed") is not True):
+        raise ValueError("expected a successful development guest check")
+    require_fixed_guest_identity(result, identity)
     criteria = result.get("criteria")
     if (not isinstance(criteria, dict) or set(criteria) != REQUIRED_CRITERIA
             or any(value is not True for value in criteria.values())):
         raise ValueError("guest criteria were not all observed")
+
+
+def require_input_acceptance(result, identity):
+    if (not isinstance(result, dict) or result.get("scope") != "development_guest_input"
+            or result.get("passed") is not True):
+        raise ValueError("expected a successful development guest input check")
+    require_fixed_guest_identity(result, identity)
+    if result.get("home_close_inputs") != {"keyboard": "escape", "pointer": "escape"}:
+        raise ValueError("expected Home close via Escape in both input routes")
+    criteria = result.get("criteria")
+    if not isinstance(criteria, dict) or set(criteria) != set(INPUT_ACCEPTANCE_APPS):
+        raise ValueError("expected input evidence for all five applications")
+    for app, routes in criteria.items():
+        if not isinstance(routes, dict) or set(routes) != {"keyboard", "pointer"}:
+            raise ValueError(f"{app}: expected keyboard and pointer evidence")
+        for device, steps in routes.items():
+            require_app_input_steps(app, device, steps)
+
+
+def require_app_input_steps(app, device, steps):
+    if (not isinstance(steps, dict) or set(steps) != {"opened", "acted", "returned"}
+            or any(value is not True for value in steps.values())):
+        raise ValueError(f"{app} {device}: opening, action and return must pass")
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Verify the five-app input acceptance bundle.")
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("--source", required=True, help="full commit ID used to build the bundle")
+    parser.add_argument("--receipt", type=Path, help="also verify a development guest input receipt")
+    args = parser.parse_args()
+    try:
+        report = input_acceptance_preflight(args.bundle, args.source)
+        if args.receipt is not None:
+            require_input_acceptance(json.loads(args.receipt.read_text()), report)
+            report["guest_input_receipt_verified"] = True
+        print(json.dumps(report, indent=2))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{error}\n")
