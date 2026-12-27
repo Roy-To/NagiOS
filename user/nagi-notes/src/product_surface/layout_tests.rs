@@ -18,6 +18,11 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 
+#[allow(dead_code)]
+mod focus_outline {
+    include!("../../../../tests/fixtures/focus_outline.rs");
+}
+
 pub(super) const LOCALES: [Locale; 2] = [Locale::EnUs, Locale::JaJp];
 const KEY_A: u16 = 30;
 const KEY_S: u16 = 31;
@@ -32,6 +37,21 @@ pub(super) fn press(view: &mut NotesProductView, code: u16) -> ProductInputOutco
         sequence: 1,
         kind: SurfaceInputKind::Key {
             code,
+            pressed: true,
+        },
+    })
+}
+
+fn click(view: &mut NotesProductView, x: i32, y: i32) -> ProductInputOutcome {
+    view.apply_input(SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerButton {
+            x: x as u16,
+            y: y as u16,
+            button: 1,
             pressed: true,
         },
     })
@@ -300,6 +320,63 @@ fn typed_text_caret_and_focus_stay_visible_on_a_low_surface() {
                     assert!(closed.pixels.chunks_exact(4).all(|pixel| pixel != focus));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_single_line_editor_draws_only_its_shared_focus_outline_and_caret() {
+    let size = (240, 44);
+    let (width, height) = (i32::from(size.0), i32::from(size.1));
+    let field_x = margin(size.0, size.1) + super::CARD_PADDING;
+    let field_width = width - 2 * field_x;
+    let line_height = super::GLYPH_HEIGHT;
+    let treatment = nagi_ui::focus_treatment();
+    for locale in LOCALES {
+        for edit in [INPUT_KEY_TAB, INPUT_KEY_ENTER] {
+            let mut view = open(locale, &[note(1, Some(""))]);
+            press(&mut view, edit);
+            press(&mut view, KEY_A);
+            press(&mut view, KEY_S);
+            // Give the compact render room for just one line of the field.
+            let canvas = show(&mut view, size);
+            let (text_x, y) = find(&canvas, "as", ColorRole::TextPrimary)
+                .expect("the edited field must be readable");
+            let mut expected: Vec<_> = focus_outline::mask(
+                width,
+                height,
+                (text_x + text_advance("as"), y - 1, 1, line_height + 2),
+            )
+            .collect();
+            for inset in 0..i32::from(treatment.width_px) {
+                let grow = i32::from(treatment.offset_px) + 1 + inset;
+                let outline = focus_outline::mask(
+                    width,
+                    height,
+                    (
+                        field_x - grow,
+                        y - grow,
+                        field_width + 2 * grow,
+                        line_height + 2 * grow,
+                    ),
+                );
+                for (expected, outline) in expected.iter_mut().zip(outline) {
+                    *expected |= outline;
+                }
+            }
+            let focus = role(treatment.color);
+            let actual = canvas.pixels.chunks_exact(4).map(|pixel| pixel == focus);
+            if let Some(index) = actual
+                .zip(expected)
+                .position(|(actual, expected)| actual != expected)
+            {
+                let column = index % width as usize;
+                let row = index / width as usize;
+                panic!("{locale:?}, edit key {edit}, unexpected pixel at ({column}, {row}), field ({field_x}, {y})");
+            }
+            discard(&mut view);
+            let closed = show(&mut view, size);
+            assert!(closed.pixels.chunks_exact(4).all(|pixel| pixel != focus));
         }
     }
 }
@@ -927,4 +1004,284 @@ fn a_title_of_spaces_only_is_not_saved() {
     );
     assert_eq!(view.title_draft.as_deref(), Some("  "));
     assert!(store.list(true).unwrap().is_empty());
+}
+
+#[test]
+fn clicking_the_old_cancel_position_never_discards_an_edited_note() {
+    for locale in LOCALES {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let original = store.commit(&note(1, Some("body")), 0).unwrap();
+        let mut view = NotesProductView::with_store(locale, store.clone());
+        press(&mut view, INPUT_KEY_ENTER);
+        press(&mut view, KEY_A);
+        show(&mut view, (320, 200));
+        let former_cancel = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ESCAPE))
+            .unwrap()
+            .target;
+        assert_eq!(
+            click(&mut view, former_cancel.x, former_cancel.y),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.discard_asked);
+        show(&mut view, (320, 200));
+        let discard = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ESCAPE))
+            .unwrap()
+            .target;
+        assert!(!discard.contains(former_cancel.x as u16, former_cancel.y as u16));
+        click(&mut view, former_cancel.x, former_cancel.y);
+        assert_eq!(view.title_draft.as_deref(), Some("Titlea"));
+        assert_eq!(store.load(original.id).unwrap().unwrap(), original);
+
+        if view.discard_asked {
+            let keep = view
+                .pointer_controls
+                .iter()
+                .find(|control| control.code.is_none())
+                .unwrap()
+                .target;
+            assert_eq!(
+                click(&mut view, keep.x, keep.y),
+                ProductInputOutcome::Refresh
+            );
+        }
+        show(&mut view, (320, 200));
+        let save = view
+            .pointer_controls
+            .iter()
+            .find(|control| control.code == Some(INPUT_KEY_ENTER))
+            .unwrap()
+            .target;
+        assert_eq!(
+            click(&mut view, save.x, save.y),
+            ProductInputOutcome::Refresh
+        );
+        let updated = store.load(original.id).unwrap().unwrap();
+        assert_eq!(updated.title, "Titlea");
+        assert_eq!(updated.blocks, original.blocks);
+        assert_eq!(updated.revision, original.revision + 1);
+    }
+}
+
+#[test]
+fn notes_discards_wheel_remainder_when_leaving_and_returning_to_read_mode() {
+    let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    assert!(view.body_extent.max_scroll >= 3);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    press(&mut view, INPUT_KEY_TAB);
+    show(&mut view, size);
+    assert!(view.body_draft.is_some());
+    press(&mut view, INPUT_KEY_ESCAPE);
+    show(&mut view, size);
+    assert!(view.body_draft.is_none());
+
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 3);
+}
+
+fn wheel_over_notes_body(view: &mut NotesProductView, vertical: i16) -> ProductInputOutcome {
+    let target = view.body_wheel_target.expect("scrollable body");
+    wheel_notes_at(view, target.x, target.y, vertical)
+}
+
+fn wheel_notes_at(
+    view: &mut NotesProductView,
+    x: i32,
+    y: i32,
+    vertical: i16,
+) -> ProductInputOutcome {
+    view.apply_input(SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerWheel {
+            x: x as u16,
+            y: y as u16,
+            horizontal: 0,
+            vertical,
+        },
+    })
+}
+
+#[test]
+fn notes_wheel_reaches_the_visible_scroll_track_but_not_its_outside_edge() {
+    let mut view = open(Locale::JaJp, &[note(1, Some(&numbered_lines()))]);
+    let canvas = show(&mut view, (320, 200));
+    let body = view.body_wheel_target.unwrap();
+    let track_x = body.x + body.width + 2;
+    let y = body.y + 1;
+    assert_eq!(
+        pixel(&canvas, track_x, y),
+        Some(role(ColorRole::TextSecondary))
+    );
+    assert_eq!(
+        wheel_notes_at(&mut view, track_x + 2, y, -120),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        wheel_notes_at(&mut view, track_x, y, -120),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 3);
+}
+
+#[test]
+fn leaving_the_notes_body_with_the_pointer_drops_the_partial_wheel_notch() {
+    let mut view = open(Locale::JaJp, &[note(1, Some(&numbered_lines()))]);
+    show(&mut view, (320, 200));
+    let track = view.body_scrollbar.unwrap().track;
+    let motion = |x| SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerMotion {
+            x,
+            y: track.y as u16,
+        },
+    };
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    for x in [(track.x + track.width) as u16, track.x as u16] {
+        assert_eq!(view.apply_input(motion(x)), ProductInputOutcome::Unchanged);
+    }
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 3);
+}
+
+#[test]
+fn paging_with_the_keyboard_does_not_carry_a_partial_wheel_notch() {
+    let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(
+        press(&mut view, INPUT_KEY_PAGE_DOWN),
+        ProductInputOutcome::Refresh
+    );
+    show(&mut view, size);
+    let page = view.body_scroll;
+    assert!(page + 3 < view.body_extent.max_scroll);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, page);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, page + 3);
+}
+
+#[test]
+fn clicking_the_notes_scroll_track_starts_a_fresh_wheel_gesture() {
+    let mut view = open(Locale::JaJp, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    let track = view.body_scrollbar.unwrap().track;
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(
+        click(&mut view, track.x, track.y + track.height - 1),
+        ProductInputOutcome::Refresh
+    );
+    let page = view.body_extent.visible_lines.saturating_sub(1).max(1);
+    assert_eq!(view.body_scroll, page);
+    show(&mut view, size);
+
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Unchanged
+    );
+    assert_eq!(view.body_scroll, page);
+    assert_eq!(
+        wheel_over_notes_body(&mut view, -60),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, page + 3);
+    assert!(!view.has_unsaved_text());
+}
+
+#[test]
+fn primary_click_pages_notes_above_or_below_the_drawn_scroll_thumb() {
+    let mut view = open(Locale::EnUs, &[note(1, Some(&numbered_lines()))]);
+    let size = (320, 200);
+    show(&mut view, size);
+    let track = view.body_scrollbar.unwrap().track;
+    let page = view.body_extent.visible_lines.saturating_sub(1).max(1);
+    let click = |view: &mut NotesProductView, y, button, pressed| {
+        view.apply_input(SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence: 1,
+            kind: SurfaceInputKind::PointerButton {
+                x: track.x as u16,
+                y: y as u16,
+                button,
+                pressed,
+            },
+        })
+    };
+
+    let bottom = track.y + track.height - 1;
+    for (y, button, pressed) in [(bottom, 2, true), (bottom, 1, false), (track.y, 1, true)] {
+        assert_eq!(
+            click(&mut view, y, button, pressed),
+            ProductInputOutcome::Unchanged
+        );
+    }
+    assert_eq!(view.body_scroll, 0);
+    assert_eq!(
+        click(&mut view, bottom, 1, true),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, page);
+    let scrolled = show(&mut view, size);
+    assert_eq!(
+        pixel(&scrolled, track.x, track.y),
+        Some(role(ColorRole::Border))
+    );
+    assert_eq!(
+        click(&mut view, track.y, 1, true),
+        ProductInputOutcome::Refresh
+    );
+    assert_eq!(view.body_scroll, 0);
+    assert!(!view.has_unsaved_text());
 }

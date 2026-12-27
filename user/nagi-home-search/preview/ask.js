@@ -40,4 +40,19 @@ function createFakeQuestion(onUpdate, schedule = (callback) => setTimeout(callba
   };
 }
 
-if (typeof module !== "undefined") module.exports = { createFakeQuestion };
+function bindQuestionKeys(form, field, send, cancel) {
+  form.addEventListener("keydown", (event) => {
+    // The key that ends IME composition can already have isComposing=false.
+    if (event.isComposing || event.keyCode === 229) return;
+    const modified = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey;
+    if (event.key === "Escape" && !event.repeat && !modified && cancel()) event.preventDefault();
+    if (event.key !== "Enter") return;
+    if (event.target === send && event.repeat) event.preventDefault();
+    if (event.target === field && !modified) {
+      event.preventDefault();
+      if (!event.repeat) form.requestSubmit();
+    }
+  });
+}
+
+if (typeof module !== "undefined") module.exports = { bindQuestionKeys, createFakeQuestion };
