@@ -15,9 +15,10 @@ use nagi_files::{
     WaybackCheckpointRequest,
 };
 use nagi_history::activity::{
-    ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityLedger, ActivityQuery,
-    ActivitySink, Actor, ActorId, ActorKind, CheckpointId, EventResult, FailureCode, Reversibility,
-    RevisionId, Timestamp, UserLocale,
+    open_event_target, ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent,
+    ActivityLedger, ActivityQuery, ActivitySink, ActivityTargetOpenPolicy, ActivityTargetOpener,
+    Actor, ActorId, ActorKind, CheckpointId, EventResult, FailureCode, Reversibility, RevisionId,
+    TargetOpenError, TargetOpenRequest, Timestamp, UserLocale,
 };
 use nagi_history::wayback::{
     CheckpointAccessPolicy, CheckpointDraft, CheckpointObject, CheckpointOrigin, CheckpointQuery,
@@ -42,7 +43,7 @@ use nagi_model::{AppId, ObjectId, TransactionId, WorkspaceId};
 use nagi_notes::{
     ActionPolicyError, ActionPrincipal, ActivityEvent as NotesActivityEvent,
     ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink, AppError,
-    NoteStore, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider, OpenDocument,
+    NoteDocument, NoteStore, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider, OpenDocument,
     SearchProvider as NotesSearchProviderContract,
 };
 
@@ -1201,6 +1202,11 @@ impl IntegratedHost {
         action: &TypedAction,
         capabilities: &CapabilityContext,
     ) -> Result<OpenedObject, OpenObjectError> {
+        if matches!(action, TypedAction::OpenActivityEvent { .. }) {
+            return self
+                .open_activity_note(action, PREVIEW_USER, capabilities)
+                .map(OpenedObject::ActivityNote);
+        }
         let TypedAction::OpenObject { object_id, app_id } = action else {
             return Err(OpenObjectError::UnsupportedAction);
         };
@@ -1246,6 +1252,50 @@ impl IntegratedHost {
         }
     }
 
+    fn open_activity_note(
+        &self,
+        action: &TypedAction,
+        viewer: Actor,
+        capabilities: &CapabilityContext,
+    ) -> Result<NoteDocument, OpenObjectError> {
+        let TypedAction::OpenActivityEvent { event_id } = action else {
+            return Err(OpenObjectError::UnsupportedAction);
+        };
+        for grant in [ACTIVITY_READ_CAPABILITY, NOTES_OPEN_CAPABILITY] {
+            if !capabilities.allows(Some(&capability(grant))) {
+                return Err(OpenObjectError::PermissionDenied);
+            }
+        }
+        let history = self
+            .history
+            .state
+            .lock()
+            .map_err(|_| OpenObjectError::Failed)?;
+        let mut opener = PreviewActivityNoteOpener {
+            store: self.note_store.as_ref(),
+            opened: None,
+        };
+        open_event_target(
+            &history.activity,
+            *event_id,
+            0,
+            viewer,
+            &PreviewActivityPolicy,
+            &PreviewActivityNotePolicy,
+            &mut opener,
+        )
+        .map_err(|error| match error {
+            TargetOpenError::EventUnavailable
+            | TargetOpenError::TargetUnavailable
+            | TargetOpenError::Denied(FailureCode::MissingObject) => OpenObjectError::NotFound,
+            TargetOpenError::Denied(FailureCode::PermissionDenied) => {
+                OpenObjectError::PermissionDenied
+            }
+            TargetOpenError::Denied(_) => OpenObjectError::Failed,
+        })?;
+        opener.opened.ok_or(OpenObjectError::Failed)
+    }
+
     pub fn home_apps(&self, locale: Locale) -> Result<Vec<String>, HomeError> {
         let snapshot = self.home.snapshot(locale, host_preview_capabilities())?;
         Ok(snapshot
@@ -1259,8 +1309,50 @@ impl IntegratedHost {
     }
 }
 
+struct PreviewActivityNotePolicy;
+
+impl ActivityTargetOpenPolicy for PreviewActivityNotePolicy {
+    fn authorize_open(
+        &self,
+        viewer: Actor,
+        event: &ActivityEvent,
+        target: ObjectId,
+    ) -> Result<(), FailureCode> {
+        // Match the identity recorded by the Host Notes Activity producer.
+        if viewer != PREVIEW_USER || event.context().app_id != nagi_notes::APP_ID {
+            return Err(FailureCode::PermissionDenied);
+        }
+        // Home's event-only action cannot disambiguate multiple targets.
+        if event.targets().count() != 1 {
+            return Err(FailureCode::MissingObject);
+        }
+        HostUserNotesPolicy
+            .authorize(ActionPrincipal::User, NotesActionKind::Open, Some(target))
+            .map_err(|_| FailureCode::PermissionDenied)
+    }
+}
+
+struct PreviewActivityNoteOpener<'a> {
+    store: &'a dyn NoteStore,
+    opened: Option<NoteDocument>,
+}
+
+impl ActivityTargetOpener for PreviewActivityNoteOpener<'_> {
+    fn open(&mut self, request: TargetOpenRequest) -> Result<(), FailureCode> {
+        let note = self
+            .store
+            .load(request.target())
+            .map_err(|_| FailureCode::BackendFailure)?
+            .filter(|note| note.id == request.target() && !note.deleted)
+            .ok_or(FailureCode::MissingObject)?;
+        self.opened = Some(note);
+        Ok(())
+    }
+}
+
 pub enum OpenedObject {
     Note(OpenDocument),
+    ActivityNote(NoteDocument),
     File { entry: FileEntry, contents: Vec<u8> },
     Folder(FileEntry),
 }

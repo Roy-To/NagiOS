@@ -15,6 +15,51 @@ REQUIRED_CRITERIA = frozenset(
 )
 SOURCE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+IDENTITY_LIFECYCLE = re.compile(
+    r"nagi-init: service-lifecycle service=nagi\.identity "
+    r"catalog_generation=([1-9][0-9]{0,19}) launch_generation=([1-9][0-9]{0,19}) "
+    r"event=(starting|ready|stopped|crashed|exit_unknown)"
+)
+IDENTITY_TERMINAL_EVENTS = ("stopped", "crashed", "exit_unknown")
+IDENTITY_LIFECYCLE_BOOTS = ("initial_boot", "same_data_reboot")
+INPUT_ROUTES = ("keyboard", "pointer")
+
+
+def identity_lifecycle(serial):
+    """Summarize one boot's fixed Identity service launch without copying serial text."""
+    observations = [
+        match.groups() for line in serial.splitlines(keepends=True)
+        if line.endswith("\n") and (match := IDENTITY_LIFECYCLE.fullmatch(line.rstrip("\r\n")))
+    ]
+    if not observations:
+        return None
+    catalog, launch, event = observations[0]
+    if event != "starting" or any(pair[:2] != (catalog, launch) for pair in observations):
+        return None
+    events = [item[2] for item in observations[1:]]
+    ready = events[:1] == ["ready"]
+    remaining = events[1:] if ready else events
+    if len(remaining) > 1 or (remaining and remaining[0] not in IDENTITY_TERMINAL_EVENTS):
+        return None
+    return {"ready": ready, "terminal": remaining[0] if remaining else None}
+
+
+def require_identity_lifecycle_report(report, *, paired):
+    """Allow only the fixed lifecycle fields from the pinned guest flow."""
+    routes = INPUT_ROUTES if paired else None
+    by_route = report if routes is not None else {"single": report}
+    if not isinstance(by_route, dict) or set(by_route) != set(routes or ("single",)):
+        raise ValueError("unexpected Identity lifecycle routes")
+    for boots in by_route.values():
+        if not isinstance(boots, dict) or set(boots) != set(IDENTITY_LIFECYCLE_BOOTS):
+            raise ValueError("unexpected Identity lifecycle boots")
+        for entry in boots.values():
+            if entry is not None and (
+                not isinstance(entry, dict) or set(entry) != {"ready", "terminal"}
+                or type(entry["ready"]) is not bool
+                or entry["terminal"] not in (*IDENTITY_TERMINAL_EVENTS, None)
+            ):
+                raise ValueError("unexpected Identity lifecycle observation")
 
 
 def evidence(bundle, expected_source):

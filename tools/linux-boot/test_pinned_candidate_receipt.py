@@ -28,6 +28,10 @@ class PinnedReceiptTests(unittest.TestCase):
                          "scope": "development_guest_input", "passed": True,
                          "home_close_inputs": {"keyboard": "escape", "pointer": "escape"},
                          "boot_media": BOOT_MEDIA,
+                         "identity_lifecycle": {route: {
+                             "initial_boot": {"ready": True, "terminal": None},
+                             "same_data_reboot": {"ready": True, "terminal": "stopped"},
+                         } for route in ("keyboard", "pointer")},
                          "criteria": {app: {
                              route: {"opened": True, "acted": True, "returned": True}
                              for route in ("keyboard", "pointer")} for app in INPUT_ACCEPTANCE_APPS}}
@@ -38,7 +42,15 @@ class PinnedReceiptTests(unittest.TestCase):
                     del bad["ja"]["criteria"]["home"]["pointer"]
                 with self.assertRaises(ValueError):
                     complete(path, 101, 1, "success", build, bad, pins, include_home=True)
+            extra_serial = deepcopy(flows)
+            extra_serial["ja"]["identity_lifecycle"]["pointer"]["initial_boot"]["serial"] = "ignored log"
+            with self.assertRaisesRegex(ValueError, "Identity lifecycle observation"):
+                complete(path, 101, 1, "success", build, extra_serial, pins, include_home=True)
             result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            self.assertEqual(result["boot_media"], {locale: BOOT_MEDIA for locale in flows})
+            self.assertEqual(result["identity_lifecycle"], {
+                locale: flows[locale]["identity_lifecycle"] for locale in flows
+            })
             self.assertEqual(result["scope"], "development_guest_input")
             self.assertEqual(result["guest_flows"], {"en": True, "ja": True})
             self.assertEqual(result["input_observations"]["ja"]["home"], flows["ja"]["criteria"]["home"])

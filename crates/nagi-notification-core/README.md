@@ -66,6 +66,12 @@ committed. Only an
 explicit migration adapter can move an older snapshot to the current schema.
 The in-memory implementation and mock adapters are for contract tests only.
 
+`OwnerNotificationSnapshot` is the host bridge for a single object already
+bound by the Profile/Data owner. It uses the owner's revision for conditional
+replacement, and an uncertain write is confirmed by exact readback. The
+integration supplies the authorized object, existing payload codec, and
+profile-wide quota enforcement.
+
 ## Deferred integration
 
 NOTIFY-01 is registered in `.dev/workstreams.json` on the dedicated

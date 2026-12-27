@@ -5,8 +5,8 @@ from pathlib import Path
 import re
 
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check, require_input_acceptance,
-    require_paired_boot_media,
+    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+    require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
 )
 
 ARTIFACTS = {*BUNDLE_FILES, "init"}
@@ -82,6 +82,13 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *, include_ho
             require_paired_boot_media(report)
         receipt["boot_media"] = reports
         receipt["home_close_inputs"] = {locale: result["home_close_inputs"] for locale, result in flows.items()}
+    if success and any("identity_lifecycle" in result for result in flows.values()):
+        observations = {}
+        for locale, result in flows.items():
+            report = result.get("identity_lifecycle")
+            require_identity_lifecycle_report(report, paired=include_home)
+            observations[locale] = report
+        receipt["identity_lifecycle"] = observations
     write(directory / "completed.json", receipt)
     return receipt
 
