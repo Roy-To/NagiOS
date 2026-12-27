@@ -89,3 +89,24 @@ class PointerLaunchTests(unittest.TestCase):
             call.settle(Path("report/01-settings-dark.png"), require_stable=False),
             call.keys("esc"), call.pause(),
         ])
+
+    def test_calendar_pointer_path_opens_editor_saves_goes_back_and_closes(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        runner.exercise_calendar(guest)
+        runner.close_to_desktop(guest, "calendar")
+        baseline = call.settle(Path("fixture/pending.png"),
+                               require_stable=True, accept_unchanged=True)
+        self.assertEqual(guest.mock_calls, [
+            call.move_pointer(198, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/01-calendar-editor.png"), require_stable=True),
+            call.type(flow.EVENT_TITLE),
+            call.settle(Path("report/02-calendar-new.png"), require_stable=True),
+            call.move_pointer(274, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/03-calendar-saved.png"), require_stable=True),
+            call.move_pointer(46, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/04-calendar-agenda.png"), require_stable=True),
+            call.move_pointer(274, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/05-calendar-closed.png"), require_stable=True),
+        ])

@@ -312,14 +312,7 @@ class Flow:
         self.opened["calendar"] = self.opened_app(
             guest, "calendar", "calendar-empty", "Calendar opened", advance=True,
         )
-        guest.keys("n")
-        guest.pause()
-        guest.type(EVENT_TITLE)
-        self.shot(guest, "calendar-new", "Calendar event typed")
-        guest.keys("ret")
-        self.shot(guest, "calendar-saved", "event saved")
-        guest.keys("esc")
-        guest.pause()
+        self.exercise_calendar(guest)
         self.reopen(guest, "calendar")
 
         self.opened["files"] = self.opened_app(guest, "files", "files", "Files opened", advance=True)
@@ -337,6 +330,30 @@ class Flow:
         guest.keys("ret")
         self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
 
+    def exercise_calendar(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # Calendar reserves the bottom 20 pixels of its 320 × 200 frame
+            # for four slots. New is the third; Save and Close use the fourth.
+            self.click_after_stable_frame(guest, (198, 190))
+            self.shot(guest, "calendar-editor", "Calendar editor opened by pointer", require_stable=True)
+        else:
+            guest.keys("n")
+            guest.pause()
+        guest.type(EVENT_TITLE)
+        self.shot(guest, "calendar-new", "Calendar event typed", require_stable=self.pointer_launch)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (274, 190))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "calendar-saved", "event saved", require_stable=self.pointer_launch)
+        if self.pointer_launch:
+            # Save shows the event detail. Back (first slot) returns to Agenda.
+            self.click_after_stable_frame(guest, (46, 190))
+            self.shot(guest, "calendar-agenda", "Calendar returned to Agenda", require_stable=True)
+        else:
+            guest.keys("esc")
+            guest.pause()
+
     def exercise_settings(self, guest: Guest) -> None:
         if self.pointer_launch:
             # Product Settings rows have a top of 24 and a 20-pixel pitch.
@@ -351,9 +368,16 @@ class Flow:
         guest.keys("esc")
         guest.pause()
 
+    def close_to_desktop(self, guest: Guest, app: str) -> None:
+        pointer_close = self.pointer_launch and app == "calendar"
+        if pointer_close:
+            self.click_after_stable_frame(guest, (274, 190))
+        else:
+            guest.keys("esc")
+        self.shot(guest, f"{app}-closed", f"{app} closed", require_stable=pointer_close)
+
     def reopen(self, guest: Guest, app: str) -> None:
-        guest.keys("esc")
-        self.shot(guest, f"{app}-closed", f"{app} closed")
+        self.close_to_desktop(guest, app)
         self.reopened[app] = self.opened_app(
             guest, app, f"{app}-reopened", f"{app} reopened before sign-out",
         )
@@ -449,7 +473,7 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--pointer-launch", action="store_true",
-                        help="click Desktop tiles and Settings controls")
+                        help="click Desktop tiles and Calendar and Settings controls")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
     result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale,
