@@ -1,6 +1,6 @@
 # NDP-05 — Linux由来APIの静的差分rules
 
-状態: 担当確定（Core Developer、2026-11-15）/ NOT STARTED。PT-03。NDP-01、PT-01 interface合意、host-only開始承認が必要。NDP-04の実装完了待ちは不要だが同じ接続契約を使う。
+状態: 担当確定（Core Developer、2026-11-15）/ PARTIAL（host限定、PROVISIONAL。根拠は末尾の「実績・根拠」節）。PT-03。NDP-01、PT-01 interface合意、host-only開始承認が必要。NDP-04の実装完了待ちは不要だが同じ接続契約を使う。
 
 ## 目的
 
@@ -29,5 +29,16 @@ host-independentなrules試験は、POSIX機能を本当に実行するテスト
 ## 次
 
 不足APIをownerへ短く返し、NDP-08/11で使える検証・評価材料へつなぐ。接続待ちを独自SDKの作成で回避しない。
+
+## 実績・根拠
+
+- [diagnose.py](../../../../tools/nagi-developer-platform/api/linux/diagnose.py) は [rules.json](../../../../tools/nagi-developer-platform/api/linux/rules.json) に従い、PT-01 report v1の断片からPOSIX・Linux固有APIやGTK・Qtへの依存候補を分類する。詳細は [api/linux/README.md](../../../../tools/nagi-developer-platform/api/linux/README.md) を参照。
+- 2026-12-27のhostテスト36件成功（Python 3.9.6、skip 0件）。[test_linux.py](../../../../tools/nagi-developer-platform/api/linux/test_linux.py) で手書きのreportを使い、宣言と呼出しの候補の区別、複数platformの混在、未知APIの扱いを確認。
+
+- 実PT-01 scanner接続は未実施。
+- 実`nagi-pkg`によるパッケージ作成は未実施。
+- Nagi target受入は未実施。
+
+Core Developerからrunnerへの委任に基づく判断（PROVISIONAL）。統合branchの実装とhostテストは確認できたが、上記の接続・パッケージ作成・受入が残るため、状態はhost限定のPARTIALとする。権限や安全境界は変えず、受入後に記録を見直す。
 
 共通: [規則](../03_COMMON_RULES.md)、[キュー](../05_BACKLOG_AND_PARALLEL.md)。
