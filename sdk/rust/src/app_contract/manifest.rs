@@ -230,7 +230,7 @@ fn valid_resource_uri(value: &str) -> bool {
         .is_some_and(valid_package_relative_target)
 }
 
-fn valid_symbol(value: &str) -> bool {
+pub(super) fn valid_symbol(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
