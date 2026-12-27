@@ -1,0 +1,116 @@
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+from subprocess import CompletedProcess
+import tempfile
+import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
+
+from package_inventory_observation import BASE_APPS, package_receipt, read_installed_inventory
+
+
+def receipt(identifier, package, key_digest):
+    return (
+        f'identifier="{identifier}"\nversion="0.1.0"\ngeneration=3\n'
+        f'signed_package_bytes={len(package)}\n'
+        f'signed_package_sha256={hashlib.sha256(package).hexdigest()}\n'
+        f'executable_bytes=4\nexecutable_sha256={"a" * 64}\n'
+        f'trusted_public_key_sha256={key_digest}\n'
+    )
+
+
+class PackageInventoryObservationTests(unittest.TestCase):
+    def test_receipt_must_match_package_identity_bytes_and_key(self):
+        package = b"synthetic package payload"
+        actual = receipt("org.nagi.notes", package, "b" * 64)
+        self.assertEqual(package_receipt(actual, "org.nagi.notes", package, "b" * 64)["generation"], 3)
+        for broken in (
+            actual.replace("org.nagi.notes", "org.nagi.files"),
+            actual.replace("generation=3", "generation=0"),
+            actual.replace(hashlib.sha256(package).hexdigest(), "c" * 64),
+            actual.replace("b" * 64, "d" * 64),
+            actual + "unexpected=metadata\n",
+        ):
+            with self.subTest(receipt=broken), self.assertRaises(ValueError):
+                package_receipt(broken, "org.nagi.notes", package, "b" * 64)
+
+    def test_readback_uses_the_owner_tool_for_each_fixed_system_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            tree = Path(folder)
+            store = tree / "package-store"
+            store.mkdir()
+            data = tree / "data.raw"
+            system = tree / "system.raw"
+            public = tree / "test-public.raw"
+            public.write_bytes(bytes(32))
+            tool = tree / "installed_package_receipt"
+            packages = {app: f"synthetic {app} package".encode() for app in (*BASE_APPS, "home")}
+
+            @contextmanager
+            def extracted(image):
+                self.assertEqual(image, data)
+                yield tree, 0, []
+
+            def run(argv, **kwargs):
+                if argv[0] == "debugfs":
+                    self.assertEqual(argv[-1], str(system))
+                    app = argv[2].removeprefix("cat /").removesuffix(".xapp")
+                    return CompletedProcess(argv, 0, stdout=packages[app])
+                self.assertEqual(argv[:4], [str(tool), str(store), str(store.stat().st_uid), str(public)])
+                app = argv[-1].removeprefix("org.nagi.")
+                return CompletedProcess(
+                    argv, 0, stdout=receipt(argv[-1], packages[app], hashlib.sha256(bytes(32)).hexdigest())
+                )
+
+            with patch("package_inventory_observation.read_data_tree", extracted), patch(
+                "package_inventory_observation.subprocess.run", side_effect=run
+            ) as dispatch:
+                entries = read_installed_inventory(data, system, public, tool, include_home=True)
+
+            self.assertEqual(dispatch.call_count, 2 * len(packages))
+            self.assertEqual(set(entries), {f"org.nagi.{app}" for app in packages})
+            for app, package in packages.items():
+                self.assertEqual(entries[f"org.nagi.{app}"]["signed_package_sha256"],
+                                 hashlib.sha256(package).hexdigest())
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("mke2fs", "debugfs", "e2fsck")),
+                         "ext4 tools are required")
+    def test_the_ext4_readback_does_not_modify_guest_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data_tree = root / "data-tree"
+            (data_tree / "package-store").mkdir(parents=True)
+            (data_tree / "package-store" / "package-digest-index.v1").write_bytes(b"owner snapshot")
+            system_tree = root / "system-tree"
+            system_tree.mkdir()
+            packages = {app: f"synthetic {app} package".encode() for app in BASE_APPS}
+            for app, package in packages.items():
+                (system_tree / f"{app}.xapp").write_bytes(package)
+            data = root / "data.raw"
+            system = root / "system.raw"
+            for image, tree in ((data, data_tree), (system, system_tree)):
+                with image.open("wb") as stream:
+                    stream.truncate(8 * 1024 * 1024)
+                subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", str(tree), str(image)], check=True)
+            public = root / "test-public.raw"
+            public.write_bytes(bytes(32))
+            tool = root / "installed_package_receipt"
+            run_real = subprocess.run
+            before = hashlib.sha256(data.read_bytes()).digest()
+
+            def run(argv, **kwargs):
+                if argv[0] != str(tool):
+                    return run_real(argv, **kwargs)
+                self.assertEqual((Path(argv[1]) / "package-digest-index.v1").read_bytes(), b"owner snapshot")
+                app = argv[-1].removeprefix("org.nagi.")
+                return CompletedProcess(
+                    argv, 0, stdout=receipt(argv[-1], packages[app], hashlib.sha256(bytes(32)).hexdigest())
+                )
+
+            with patch("package_inventory_observation.subprocess.run", side_effect=run):
+                entries = read_installed_inventory(data, system, public, tool)
+
+            self.assertEqual(set(entries), {f"org.nagi.{app}" for app in packages})
+            self.assertEqual(hashlib.sha256(data.read_bytes()).digest(), before)
