@@ -117,14 +117,15 @@ pub(crate) fn strip_fits(tabs: &[CategoryTab], status: &str, width: u16, height:
 /// title first, then the keys, then the categories. The text field and the
 /// status stay longest; the status names the chosen category.
 pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
-    draw_with_targets(frame, width, height).0
+    draw_with_targets(frame, width, height, None).0
 }
 
 pub(crate) fn draw_with_targets(
     frame: &SearchFrame,
     width: u16,
     height: u16,
-) -> (SearchImage, Vec<RowTarget<u64>>) {
+    close_label: Option<&str>,
+) -> (SearchImage, Vec<RowTarget<u64>>, Option<FooterTarget>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -154,8 +155,11 @@ pub(crate) fn draw_with_targets(
     draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
 
     let mut bottom = surface_height;
+    let mut close_target = None;
     if show_keys {
         bottom -= keys_height;
+        close_target = close_label
+            .and_then(|label| draw_footer_button(&mut canvas, &keys, bottom, text_width, label));
         draw_keys(&mut canvas, &keys, bottom);
     }
 
@@ -202,6 +206,7 @@ pub(crate) fn draw_with_targets(
             shows_selection,
         },
         targets,
+        close_target,
     )
 }
 
@@ -274,6 +279,61 @@ fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
         canvas.text(x + TAB_PADDING, text_y, &label, color);
         x += label_width;
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FooterTarget {
+    left: i32,
+    top: i32,
+    width: i32,
+}
+
+impl FooterTarget {
+    const PADDING: i32 = 2;
+    const HEIGHT: i32 = GLYPH_HEIGHT + 2 * Self::PADDING;
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn contains(self, x: u16, y: u16) -> bool {
+        (self.left..self.left + self.width).contains(&i32::from(x))
+            && (self.top..self.top + Self::HEIGHT).contains(&i32::from(y))
+    }
+}
+
+/// Adds a button around the complete final hint, before drawing the footer text.
+fn draw_footer_button(
+    canvas: &mut Canvas,
+    lines: &[String],
+    top: i32,
+    text_width: i32,
+    label: &str,
+) -> Option<FooterTarget> {
+    let final_line = lines.last()?;
+    let prefix = final_line.strip_suffix(label)?;
+    if label.is_empty() || width_of(final_line) > text_width {
+        return None;
+    }
+
+    let padding = FooterTarget::PADDING;
+    let target = FooterTarget {
+        left: MARGIN + width_of(prefix) - padding,
+        top: top + (lines.len() as i32 - 1) * LINE_PITCH,
+        width: width_of(label) + 2 * padding,
+    };
+    canvas.fill(
+        target.left,
+        target.top,
+        target.width,
+        FooterTarget::HEIGHT,
+        ColorRole::Surface,
+    );
+    canvas.frame(
+        target.left,
+        target.top,
+        target.width,
+        FooterTarget::HEIGHT,
+        ColorRole::Border,
+    );
+    Some(target)
 }
 
 fn draw_keys(canvas: &mut Canvas, lines: &[String], top: i32) {
