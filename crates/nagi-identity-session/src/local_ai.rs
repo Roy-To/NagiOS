@@ -30,6 +30,16 @@ impl LocalAiRequestSession {
         })
     }
 
+    /// Recheck the originating Desktop after model verification and before
+    /// asking C3 to spawn. C3 still owns request cancellation and exact reap
+    /// if the session ends after this check.
+    pub fn revalidate_before_spawn(
+        &self,
+        current_session: &Arc<SessionLeaseRevalidationHandle>,
+    ) -> Result<(), ResolutionError> {
+        self.with_current_session(current_session, || ())
+    }
+
     /// Deliver a single terminal reply on the retained Desktop lease. The
     /// current handle must come from the trusted reply destination. The broker
     /// checks its request/child match and performs bounded delivery inside
@@ -39,9 +49,17 @@ impl LocalAiRequestSession {
         current_session: &Arc<SessionLeaseRevalidationHandle>,
         deliver: impl FnOnce() -> R,
     ) -> Result<R, ResolutionError> {
+        self.with_current_session(current_session, deliver)
+    }
+
+    fn with_current_session<R>(
+        &self,
+        current_session: &Arc<SessionLeaseRevalidationHandle>,
+        effect: impl FnOnce() -> R,
+    ) -> Result<R, ResolutionError> {
         if !Arc::ptr_eq(&self.session, current_session) {
             return Err(ResolutionError::Denied);
         }
-        self.session.with_live_session_effect(deliver)
+        self.session.with_live_session_effect(effect)
     }
 }

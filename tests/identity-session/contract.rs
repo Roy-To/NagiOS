@@ -2517,6 +2517,11 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
     assert_eq!(calls.get(), 1);
 
     let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(2)).unwrap();
+    assert_eq!(request.revalidate_before_spawn(&Arc::clone(&lease)), Ok(()));
+    assert_eq!(
+        request.revalidate_before_spawn(&other_lease),
+        Err(ResolutionError::Denied)
+    );
     assert_eq!(
         request.deliver(&Arc::clone(&lease), || calls.set(3)),
         Ok(())
@@ -2528,6 +2533,10 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
     assert_eq!(
         service.end_session(&caller, &session_id),
         Ok(EndSessionResult::Ended)
+    );
+    assert_eq!(
+        request.revalidate_before_spawn(&lease),
+        Err(ResolutionError::Ended)
     );
     assert_eq!(
         request.deliver(&lease, || calls.set(99)),
@@ -2555,6 +2564,10 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
             .unwrap(),
     );
     assert_eq!(
+        late_reply.revalidate_before_spawn(&new_lease),
+        Err(ResolutionError::Denied)
+    );
+    assert_eq!(
         late_reply.deliver(&new_lease, || calls.set(99)),
         Err(ResolutionError::Denied)
     );
@@ -2563,6 +2576,10 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
     assert_eq!(new_request.deliver(&new_lease, || calls.set(6)), Ok(()));
 
     clock.set(200);
+    assert_eq!(
+        expiring.revalidate_before_spawn(&other_lease),
+        Err(ResolutionError::Expired)
+    );
     assert_eq!(
         expiring.deliver(&other_lease, || calls.set(99)),
         Err(ResolutionError::Expired)
