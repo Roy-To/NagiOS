@@ -5864,6 +5864,80 @@ fn sandbox_restore_records_applied_activity_without_claiming_a_trash_snapshot() 
 }
 
 #[test]
+fn sandbox_search_rebuilds_from_the_reopened_files_store() {
+    let temp = TempSandbox::new();
+    let original = Location::parse("source-title.txt").unwrap();
+    let revised = FileName::parse("revised-title.txt").unwrap();
+    let contents = b"existing file body";
+    fs::write(temp.path().join(original.as_str()), contents).unwrap();
+
+    let reopen = || {
+        FilesService::new(
+            SandboxProvider::new(temp.path()).unwrap(),
+            full_capabilities(),
+        )
+    };
+    let search = FilesSearchProvider::default();
+    let root = Location::root();
+    let (id, renamed_location) = {
+        let mut files = reopen();
+        let hits = search
+            .search(&mut files, &root, original.as_str(), 1)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let entry = files.metadata(&hits[0].location).unwrap();
+        let (renamed, _) = files.rename(&entry, &revised, Actor::User).unwrap();
+        assert_eq!(renamed.id, entry.id);
+        (entry.id, renamed.child_location())
+    };
+
+    let mut files = reopen();
+    assert!(search
+        .search(&mut files, &root, original.as_str(), 10)
+        .unwrap()
+        .is_empty());
+    let hits = search.search(&mut files, &root, revised.as_str(), 1).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].resource_id, id);
+    assert_eq!(hits[0].location, renamed_location);
+    assert_eq!(files.read_file(&hits[0].location).unwrap(), contents);
+
+    let renamed_entry = files.metadata(&renamed_location).unwrap();
+    let (trashed, _) = files.trash(&renamed_entry, Actor::User).unwrap();
+    drop(files);
+
+    let mut files = reopen();
+    assert!(search
+        .search(&mut files, &root, revised.as_str(), 10)
+        .unwrap()
+        .is_empty());
+    assert!(search
+        .search(&mut files, &root, "title", 10)
+        .unwrap()
+        .is_empty());
+    let trash_entries = files.list_trash().unwrap();
+    assert_eq!(trash_entries.len(), 1);
+    assert_eq!(trash_entries[0].id, trashed.id);
+    assert_eq!(trash_entries[0].original_location, renamed_location);
+
+    let final_name = FileName::parse("restored-title.txt").unwrap();
+    let (restored, _) = files
+        .restore_as(trashed.id, &root, &final_name, Actor::User)
+        .unwrap();
+    assert_eq!(restored.id, id);
+    drop(files);
+
+    let mut files = reopen();
+    let hits = search.search(&mut files, &root, "title", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].resource_id, id);
+    assert_eq!(hits[0].title, final_name.as_str());
+    assert_eq!(hits[0].location, root.join(&final_name));
+    assert_eq!(files.read_file(&hits[0].location).unwrap(), contents);
+    assert!(files.list_trash().unwrap().is_empty());
+}
+
+#[test]
 fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
     let temp = TempSandbox::new();
     let source_path = Location::parse("report.txt").unwrap();
