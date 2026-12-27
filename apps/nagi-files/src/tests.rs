@@ -766,6 +766,162 @@ fn checkpoint_failure_is_visible_and_does_not_fake_checkpoint_success() {
 }
 
 #[test]
+fn sandbox_rename_without_read_right_does_not_capture_a_wayback_snapshot() {
+    let temp = TempSandbox::new();
+    let old = Location::parse("old").unwrap();
+    fs::write(temp.path().join(old.as_str()), b"private fixture body").unwrap();
+    let mut grants = full_capabilities();
+    grants.grant(CapabilityGrant::deny(old, CapabilityRight::Read));
+
+    let reopened =
+        rename_without_checkpoint(&temp, grants, "checkpoint read permission unavailable");
+    assert_eq!(
+        reopened
+            .read_file(&Location::parse("new").unwrap(), 1024)
+            .unwrap(),
+        b"private fixture body"
+    );
+}
+
+#[test]
+fn sandbox_directory_rename_keeps_children_without_claiming_a_wayback_snapshot() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("old")).unwrap();
+    fs::write(temp.path().join("old/entry"), b"nested body").unwrap();
+
+    let reopened = rename_without_checkpoint(&temp, full_capabilities(), "regular files only");
+    assert_eq!(
+        reopened
+            .read_file(&Location::parse("new/entry").unwrap(), 1024)
+            .unwrap(),
+        b"nested body"
+    );
+}
+
+#[test]
+fn sandbox_checkpoint_accepts_a_regular_file_at_the_wayback_capture_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const FILE_SIZE: u64 = 16 * 1024 * 1024;
+    struct CheckpointAtLimit {
+        expected_id: crate::ResourceId,
+        expected_location: Location,
+    }
+
+    impl CheckpointHook for CheckpointAtLimit {
+        fn checkpoint_before(&mut self, _: &WaybackCheckpointRequest) -> Result<String, String> {
+            Err("expected a snapshot of the file".into())
+        }
+
+        fn checkpoint_before_with_snapshots(
+            &mut self,
+            request: &WaybackCheckpointRequest,
+            snapshots: &[crate::CheckpointSnapshot],
+        ) -> Result<String, String> {
+            assert_eq!(request.action_id, "files.rename");
+            assert_eq!(snapshots.len(), 1);
+            let snapshot = &snapshots[0];
+            assert_eq!(snapshot.resource_id, self.expected_id);
+            assert_eq!(snapshot.location, self.expected_location);
+            assert_eq!(snapshot.contents.len() as u64, FILE_SIZE);
+            assert!(snapshot.contents.starts_with(b"synthetic private prefix"));
+            assert!(snapshot.contents.ends_with(b"tail"));
+            Ok("checkpoint-at-limit".into())
+        }
+    }
+
+    let sandbox = TempSandbox::new();
+    let old = Location::parse("old").unwrap();
+    let mut file = File::create(sandbox.path().join(old.as_str())).unwrap();
+    file.write_all(b"synthetic private prefix").unwrap();
+    file.seek(SeekFrom::Start(FILE_SIZE - 4)).unwrap();
+    file.write_all(b"tail").unwrap();
+    drop(file);
+
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&old).unwrap();
+    let activity = ActivityRecorder::default();
+    let mut service = FilesService::new(provider, full_capabilities())
+        .with_checkpoint_hook(CheckpointAtLimit {
+            expected_id: original.id,
+            expected_location: old,
+        })
+        .with_activity_sink(activity.clone());
+
+    let (renamed, result) = service
+        .rename(&original, &FileName::parse("new").unwrap(), Actor::User)
+        .unwrap();
+    assert_eq!(renamed.id, original.id);
+    assert_eq!(renamed.size_bytes, Some(FILE_SIZE));
+    assert_eq!(result.checkpoint, HookStatus::Created("checkpoint-at-limit".into()));
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transaction_id, result.transaction_id);
+    assert!(!format!("{:?}", events[0]).contains("synthetic private prefix"));
+}
+
+#[test]
+fn sandbox_rename_preserves_a_file_beyond_the_wayback_capture_limit() {
+    use std::io::{Read, Write};
+
+    const FILE_SIZE: u64 = 16 * 1024 * 1024 + 1;
+    let temp = TempSandbox::new();
+    let mut fixture = File::create(temp.path().join("old")).unwrap();
+    fixture.write_all(b"large fixture").unwrap();
+    fixture.set_len(FILE_SIZE).unwrap();
+    drop(fixture);
+
+    let reopened = rename_without_checkpoint(&temp, full_capabilities(), "FileTooLarge");
+    let new = Location::parse("new").unwrap();
+    assert_eq!(reopened.metadata(&new).unwrap().size_bytes, Some(FILE_SIZE));
+    let mut prefix = [0; b"large fixture".len()];
+    File::open(temp.path().join(new.as_str()))
+        .unwrap()
+        .read_exact(&mut prefix)
+        .unwrap();
+    assert_eq!(&prefix, b"large fixture");
+}
+
+fn rename_without_checkpoint(
+    temp: &TempSandbox,
+    grants: CapabilitySet,
+    expected_refusal: &str,
+) -> SandboxProvider {
+    let old = Location::parse("old").unwrap();
+    let new = Location::parse("new").unwrap();
+    let provider = SandboxProvider::new(temp.path()).unwrap();
+    // A fixture supplies the current reference even when this caller has only
+    // permission to rename it. The product service still checks both rights.
+    let original = provider.metadata(&old).unwrap();
+    let activity = ActivityRecorder::default();
+    let checkpoints = CheckpointRecorder::default();
+    let mut files = FilesService::new(provider, grants)
+        .with_activity_sink(activity.clone())
+        .with_checkpoint_hook(checkpoints.clone());
+    let (moved, result) = files
+        .rename(&original, &FileName::parse("new").unwrap(), Actor::User)
+        .unwrap();
+    assert_eq!(moved.id, original.id);
+    assert!(matches!(
+        result.checkpoint, HookStatus::Failed(reason) if reason.contains(expected_refusal)
+    ));
+    assert!(checkpoints.0.lock().unwrap().is_empty());
+    let activity = activity.0.lock().unwrap();
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].transaction_id, result.transaction_id);
+    assert_eq!(activity[0].result, ActivityOutcome::Succeeded);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&new).unwrap().id, original.id);
+    assert_eq!(
+        reopened.metadata(&old).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+    reopened
+}
+
+#[test]
 fn agent_mutation_fails_closed_when_activity_is_unavailable() {
     let mut service = memory_service();
     let error = service
@@ -777,6 +933,104 @@ fn agent_mutation_fails_closed_when_activity_is_unavailable() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::ActivityUnavailable);
     assert!(service.list(&Location::root()).unwrap().is_empty());
+}
+
+#[test]
+fn sandbox_agent_move_stops_before_checkpoint_when_activity_rejects_start() {
+    struct RefusingActivity;
+    impl ActivitySink for RefusingActivity {
+        fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+            assert_eq!(event.result, ActivityOutcome::Started);
+            Err("fixture refused the start record".into())
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let archive = Location::parse("archive").unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
+    fs::create_dir(temp.path().join(archive.as_str())).unwrap();
+    let checkpoint = CheckpointRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(RefusingActivity)
+    .with_checkpoint_hook(checkpoint.clone());
+    let source = files.metadata(&source_path).unwrap();
+    let target = archive.join(&source.name);
+
+    let error = files
+        .move_item(&source, &archive, &source.name, Actor::Agent)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::ActivityFailure);
+    assert!(checkpoint.0.lock().unwrap().is_empty());
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&source_path).unwrap().id, source.id);
+    assert_eq!(
+        reopened.read_file(&source_path, 32).unwrap(),
+        b"source bytes"
+    );
+    assert_eq!(
+        reopened.metadata(&target).unwrap_err().kind,
+        FilesErrorKind::NotFound
+    );
+}
+
+#[test]
+fn sandbox_agent_move_collision_records_failure_without_replacing_either_resource() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let archive = Location::parse("archive").unwrap();
+    let occupied_path = Location::parse("archive/report.txt").unwrap();
+    fs::create_dir(temp.path().join(archive.as_str())).unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"source bytes").unwrap();
+    fs::write(
+        temp.path().join(occupied_path.as_str()),
+        b"destination bytes",
+    )
+    .unwrap();
+    let activity = ActivityRecorder::default();
+    let checkpoint = CheckpointRecorder::default();
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone())
+    .with_checkpoint_hook(checkpoint.clone());
+    let source = files.metadata(&source_path).unwrap();
+    let occupied = files.metadata(&occupied_path).unwrap();
+
+    let error = files
+        .move_item(&source, &archive, &source.name, Actor::Agent)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::Conflict);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for (entry, expected) in [
+        (&source, b"source bytes".as_slice()),
+        (&occupied, b"destination bytes".as_slice()),
+    ] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, 32).unwrap(), expected);
+    }
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Failed(error.kind));
+    assert_eq!(events[1].transaction_id, events[0].transaction_id);
+    assert_eq!(events[1].source.as_ref(), Some(&source_path));
+    assert_eq!(events[1].destination.as_ref(), Some(&occupied_path));
+    assert_eq!(events[1].target_resources, vec![source.id]);
+    let snapshots = checkpoint.0.lock().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].transaction_id, events[1].transaction_id);
+    assert_eq!(snapshots[0].source.as_ref(), Some(&source_path));
+    assert_eq!(snapshots[0].affected, vec![source.id]);
 }
 
 #[test]
@@ -801,6 +1055,57 @@ fn duplicate_action_has_its_own_action_id_and_preserves_the_source() {
         service.read_file(&copy.child_location()).unwrap(),
         b"contents"
     );
+}
+
+#[test]
+fn sandbox_agent_duplicate_reports_completion_log_failure_after_a_confirmed_copy() {
+    struct RefuseCompletion(Arc<Mutex<Vec<ActivityEvent>>>);
+    impl ActivitySink for RefuseCompletion {
+        fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+            self.0.lock().unwrap().push(event.clone());
+            if event.result == ActivityOutcome::Started {
+                Ok(())
+            } else {
+                Err("fixture could not record completion".into())
+            }
+        }
+    }
+
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("source.txt").unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"original body").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut files = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(RefuseCompletion(events.clone()));
+    let source = files.metadata(&source_path).unwrap();
+    let (copy, operation) = files
+        .duplicate(&source, Actor::Agent, &CancellationToken::new())
+        .unwrap();
+    assert_eq!(operation.outcome, OperationOutcome::Applied);
+    assert_eq!(
+        operation.activity,
+        HookStatus::Failed("fixture could not record completion".into())
+    );
+    assert_ne!(source.id, copy.id);
+    drop(files);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    for entry in [&source, &copy] {
+        let path = entry.child_location();
+        assert_eq!(reopened.metadata(&path).unwrap().id, entry.id);
+        assert_eq!(reopened.read_file(&path, 32).unwrap(), b"original body");
+    }
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[1].result, ActivityOutcome::Succeeded);
+    assert!(events.iter().all(|event| {
+        event.transaction_id == operation.transaction_id && event.action_id == "files.duplicate"
+    }));
 }
 
 #[test]
@@ -5099,6 +5404,45 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
         .unwrap()
         .next()
         .is_none());
+}
+
+#[test]
+fn sandbox_restore_records_applied_activity_without_claiming_a_trash_snapshot() {
+    let temp = TempSandbox::new();
+    let original = Location::parse("document.txt").unwrap();
+    fs::write(temp.path().join(original.as_str()), b"restored fixture contents").unwrap();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    let id = provider.metadata(&original).unwrap().id;
+    let trash = provider.trash(&original).unwrap();
+    assert_eq!(trash.id, id);
+    drop(provider);
+
+    let activity = ActivityRecorder::default();
+    let checkpoint = CheckpointRecorder::default();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    )
+    .with_activity_sink(activity.clone())
+    .with_checkpoint_hook(checkpoint.clone());
+    let (restored, result) = service.restore(id, Actor::User).unwrap();
+    assert_eq!(restored.id, id);
+    assert_eq!(result.outcome, OperationOutcome::Applied);
+    assert!(matches!(result.checkpoint, HookStatus::Failed(_)));
+    assert!(checkpoint.0.lock().unwrap().is_empty());
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transaction_id, result.transaction_id);
+    assert_eq!(events[0].action_id, "files.restore");
+    assert_eq!(events[0].target_resources.as_slice(), &[id]);
+    assert_eq!(events[0].destination.as_ref(), Some(&original));
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    drop(service);
+
+    let reopened = SandboxProvider::new(temp.path()).unwrap();
+    assert_eq!(reopened.metadata(&original).unwrap().id, id);
+    assert_eq!(reopened.read_file(&original, 100).unwrap(), b"restored fixture contents");
+    assert!(reopened.list_trash().unwrap().is_empty());
 }
 
 #[test]
