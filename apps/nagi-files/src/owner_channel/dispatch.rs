@@ -143,6 +143,9 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                 {
                     Reply::Conflict
                 }
+                Err(error) if error.kind == FilesErrorKind::PartialFailure => {
+                    Reply::ReconciliationRequired
+                }
                 Err(_) => return None,
             }
         }
@@ -164,6 +167,9 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                     ) =>
                 {
                     Reply::Conflict
+                }
+                Err(error) if error.kind == FilesErrorKind::PartialFailure => {
+                    Reply::ReconciliationRequired
                 }
                 Err(_) => return None,
             }
