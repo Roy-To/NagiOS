@@ -117,6 +117,15 @@ fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
         panel.on_primary_pointer_button(20, 165),
         SettingsAction::Redraw
     );
+    assert_eq!(panel.focus(), 0);
+    assert_eq!(
+        panel.visible_rows().map(|(key, _)| key).collect::<Vec<_>>(),
+        [
+            "settings.profile.notifications-off",
+            "settings.profile.model-automatic",
+            "settings.profile.back",
+        ],
+    );
     assert_eq!(
         panel.on_key(press(INPUT_KEY_ENTER)),
         SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::Notifications(true))

@@ -18,6 +18,7 @@ const N: u16 = 49;
 const M: u16 = 50;
 const R: u16 = 19;
 const F2: u16 = 60;
+pub(super) const F3: u16 = 61;
 const T: u16 = 20;
 const NAME_LIMIT: usize = 255;
 
@@ -50,6 +51,7 @@ pub(crate) enum BrokeredFilesKeyAction {
     Shared(FilesKeyAction),
     CopyTo(Location),
     Duplicate,
+    Search(String),
 }
 
 #[derive(Debug)]
@@ -58,6 +60,7 @@ enum Purpose {
     Rename,
     Move,
     Copy,
+    Search,
     RestoreAs(ResourceId, Location),
 }
 
@@ -98,6 +101,12 @@ impl FilesKeys {
             .is_some_and(|edit| matches!(edit.purpose, Purpose::Copy))
     }
 
+    pub(crate) fn choosing_search_query(&self) -> bool {
+        self.name
+            .as_ref()
+            .is_some_and(|edit| matches!(edit.purpose, Purpose::Search))
+    }
+
     pub fn in_trash(&self) -> bool {
         self.in_trash
     }
@@ -128,7 +137,9 @@ impl FilesKeys {
     ) -> FilesKeyAction {
         match self.on_event_internal(event, state, trash, false) {
             BrokeredFilesKeyAction::Shared(action) => action,
-            BrokeredFilesKeyAction::CopyTo(_) | BrokeredFilesKeyAction::Duplicate => {
+            BrokeredFilesKeyAction::CopyTo(_)
+            | BrokeredFilesKeyAction::Duplicate
+            | BrokeredFilesKeyAction::Search(_) => {
                 FilesKeyAction::Ignored
             }
         }
@@ -243,6 +254,10 @@ impl FilesKeys {
                 Shared(Public::Redraw)
             }
             D if allow_brokered_actions && current.is_some() => BrokeredFilesKeyAction::Duplicate,
+            F3 if allow_brokered_actions => {
+                self.edit_name(Purpose::Search, "");
+                Shared(Public::Redraw)
+            }
             DELETE if current.is_some() => Shared(Public::Trash),
             T => {
                 self.in_trash = true;
@@ -290,6 +305,16 @@ impl FilesKeys {
                 Shared(Public::Redraw)
             }
             ENTER | KEYPAD_ENTER => {
+                if matches!(edit.purpose, Purpose::Search) {
+                    let query = edit.text.trim();
+                    if query.is_empty() {
+                        edit.invalid = true;
+                        return Shared(Public::Redraw);
+                    }
+                    let query = query.to_owned();
+                    self.name = None;
+                    return BrokeredFilesKeyAction::Search(query);
+                }
                 if matches!(edit.purpose, Purpose::Move | Purpose::Copy) {
                     let Ok(destination) = Location::parse(&edit.text) else {
                         edit.invalid = true;
@@ -313,7 +338,7 @@ impl FilesKeys {
                     Some(Purpose::RestoreAs(id, parent)) => {
                         Shared(Public::RestoreAs(id, parent, name))
                     }
-                    Some(Purpose::Move | Purpose::Copy) | None => Shared(Public::Ignored),
+                    Some(Purpose::Move | Purpose::Copy | Purpose::Search) | None => Shared(Public::Ignored),
                 }
             }
             BACKSPACE => {

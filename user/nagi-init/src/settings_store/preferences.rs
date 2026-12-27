@@ -148,6 +148,7 @@ pub(crate) struct ProfileSettingsWatch<S: SettingsSnapshotScope> {
     store: SettingsStore<S>,
     fallback_locale: Locale,
     changes: SettingsWatch,
+    storage_revision: u64,
     exhausted: bool,
 }
 
@@ -160,11 +161,13 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         let mut store = SettingsStore::new(scope);
         let read = store.reload()?;
         let initial = store.observed_profile_settings(fallback_locale)?;
+        let storage_revision = store.observed_storage_revision();
         let fallback_locale = stored_locale(read, fallback_locale);
         let watch = Self {
             store,
             fallback_locale,
             changes: SettingsWatch::new(stream, NonZeroUsize::new(32).unwrap(), initial),
+            storage_revision,
             exhausted: false,
         };
         Ok((watch, read))
@@ -189,16 +192,26 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         }
         let read = self.store.reload()?;
         let effective = self.store.observed_profile_settings(self.fallback_locale)?;
-        for update in [
-            Update::Language(effective.language),
-            Update::Notifications(effective.notifications),
-            Update::Model(effective.model),
-        ] {
-            if self.changes.apply(update).is_err() {
-                self.exhausted = true;
-                return Err(exhausted);
-            }
+        let revision = self.store.observed_storage_revision();
+        let changes = if self.storage_revision.checked_add(1) == Some(revision) {
+            [
+                Update::Language(effective.language),
+                Update::Notifications(effective.notifications),
+                Update::Model(effective.model),
+            ]
+            .into_iter()
+            .try_for_each(|update| self.changes.apply(update).map(|_| ()))
+        } else if revision != self.storage_revision || effective != self.changes.snapshot().settings
+        {
+            self.changes.replace_after_gap(effective)
+        } else {
+            Ok(())
+        };
+        if changes.is_err() {
+            self.exhausted = true;
+            return Err(exhausted);
         }
+        self.storage_revision = revision;
         self.fallback_locale = stored_locale(read, self.fallback_locale);
         Ok(read)
     }
@@ -298,6 +311,16 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
                 .and_then(|value| value.preferences.model_preference)
                 .unwrap_or(ModelPreference::Automatic),
         })
+    }
+
+    // A missing object precedes the first persisted revision (1). Callers use
+    // this only after an authorized reload and successful settings decode.
+    fn observed_storage_revision(&self) -> u64 {
+        self.observed
+            .current
+            .as_ref()
+            .and_then(|(_, snapshot)| snapshot.as_ref())
+            .map_or(0, |snapshot| snapshot.revision.get())
     }
 }
 

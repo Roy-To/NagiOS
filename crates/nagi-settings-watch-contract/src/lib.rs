@@ -98,6 +98,16 @@ impl SettingsWatch {
         self.current
     }
 
+    /// Publish a fresh snapshot when intervening committed values are unavailable.
+    /// Previous cursors must resnapshot even when the final values are unchanged.
+    pub fn replace_after_gap(&mut self, settings: Settings) -> Result<(), RevisionExhausted> {
+        let mut cursor = self.current.cursor;
+        cursor.revision = cursor.revision.checked_add(1).ok_or(RevisionExhausted)?;
+        self.current = Snapshot { cursor, settings };
+        self.history.clear();
+        Ok(())
+    }
+
     /// Record a committed update. Equal values do not move the revision.
     pub fn apply(&mut self, update: Update) -> Result<Option<Change>, RevisionExhausted> {
         let mut settings = self.current.settings;
@@ -280,6 +290,9 @@ mod tests {
             watch.changes_since(events[3].cursor),
             Changes::Events(vec![events[4]])
         );
-        assert_eq!(watch.changes_since(events[4].cursor), Changes::Events(vec![]));
+        assert_eq!(
+            watch.changes_since(events[4].cursor),
+            Changes::Events(vec![])
+        );
     }
 }

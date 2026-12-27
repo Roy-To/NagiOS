@@ -335,10 +335,12 @@ fn the_profile_watch_publishes_only_authorized_committed_values() {
     .unwrap();
     let initial = watch.snapshot().unwrap();
     watch.store.save(DARK_JAPANESE).unwrap();
+    watch.refresh_preferences().unwrap();
     watch
         .store
         .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
         .unwrap();
+    watch.refresh_preferences().unwrap();
     watch.store.scope.storage.publish_unknown = true;
     assert_eq!(
         watch.store.save_profile_choice(
@@ -374,4 +376,45 @@ fn the_profile_watch_publishes_only_authorized_committed_values() {
         reopened.changes_since(current),
         Ok(Changes::Resnapshot(reopened.snapshot().unwrap()))
     );
+}
+
+#[test]
+fn a_gap_in_storage_revisions_requires_a_fresh_profile_snapshot() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(9).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    for enabled in [true, false] {
+        watch
+            .store
+            .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(enabled))
+            .unwrap();
+    }
+
+    let Changes::Resnapshot(replacement) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("two unseen saves must not look like an uninterrupted stream");
+    };
+    assert_ne!(replacement.cursor, initial.cursor);
+    assert_eq!(replacement.settings, initial.settings);
+    assert_eq!(
+        watch.changes_since(replacement.cursor),
+        Ok(Changes::Events(vec![]))
+    );
+
+    watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    let Changes::Events(updates) = watch.changes_since(replacement.cursor).unwrap() else {
+        panic!("a consecutive save should continue the stream");
+    };
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].update, Update::Notifications(true));
+    assert!(matches!(
+        watch.changes_since(initial.cursor),
+        Ok(Changes::Resnapshot(_))
+    ));
 }

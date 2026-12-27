@@ -68,9 +68,10 @@ The in-memory implementation and mock adapters are for contract tests only.
 
 `OwnerNotificationSnapshot` is the host bridge for a single object already
 bound by the Profile/Data owner. It uses the owner's revision for conditional
-replacement, and an uncertain write is confirmed by exact readback. The
-integration supplies the authorized object, existing payload codec, and
-profile-wide quota enforcement.
+replacement. A write remains `OutcomeUnknown` until the storage owner
+establishes durability. Reading back the expected bytes only establishes
+current visibility. The integration supplies the authorized object, the
+approved payload codec, and aggregate quota accounting.
 
 ## Deferred integration
 

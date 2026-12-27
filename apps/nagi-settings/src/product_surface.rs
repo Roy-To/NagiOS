@@ -5,7 +5,10 @@
 //! and the focus-visible state used by the Settings process.
 
 use crate::settings_store::{
-    panel::{SettingsAction, SettingsPanel, SettingsStatus},
+    panel::{
+        SettingsAction, SettingsPanel, SettingsStatus, ROWS_TOP, ROW_HEIGHT, ROW_LEFT, ROW_STEP,
+        ROW_WIDTH,
+    },
     preferences::Preferences,
     runtime::{PreferencesPersistence, SettingsRuntime, SettingsSession},
 };
@@ -13,18 +16,13 @@ use libnagi::{
     InputEvent, INPUT_EVENT_KEY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE,
     INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
-use nagi_localization::{text, Locale};
-use nagi_ui::{ColorRole, ThemeMode, TypeRole};
+use nagi_localization::text;
+use nagi_ui::{ColorRole, TypeRole};
 
 pub(crate) const PRODUCT_SETTINGS_WIDTH: i32 = libnagi::SURFACE_WIDTH as i32;
 pub(crate) const PRODUCT_SETTINGS_HEIGHT: i32 = libnagi::SURFACE_HEIGHT as i32;
 
 const TITLE_TOP: i32 = 6;
-const ROWS_TOP: i32 = 24;
-const ROW_LEFT: i32 = 8;
-const ROW_WIDTH: i32 = 304;
-const ROW_HEIGHT: i32 = 18;
-const ROW_STEP: i32 = 20;
 const STATUS_TOP: i32 = 168;
 const STATUS_LINE_HEIGHT: i32 = 10;
 const INPUT_KEY_KEYPAD_ENTER: u16 = 96;
@@ -129,56 +127,11 @@ impl ProductSettingsNotice {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Row {
-    English,
-    Japanese,
-    Light,
-    Dark,
-    Password,
-    Reload,
-    Close,
-}
-
-const ROWS: [Row; 7] = [
-    Row::English,
-    Row::Japanese,
-    Row::Light,
-    Row::Dark,
-    Row::Password,
-    Row::Reload,
-    Row::Close,
-];
-
-impl Row {
-    const fn label_key(self) -> &'static str {
-        match self {
-            Self::English => "desktop.settings.option.en-US",
-            Self::Japanese => "desktop.settings.option.ja-JP",
-            Self::Light => "settings.theme.light",
-            Self::Dark => "settings.theme.dark",
-            Self::Password => "settings.password.title",
-            Self::Reload => "settings.preferences.reload",
-            Self::Close => "settings.preferences.close",
-        }
-    }
-
-    fn selected(self, preferences: Preferences) -> bool {
-        match self {
-            Self::English => preferences.locale == Locale::EnUs,
-            Self::Japanese => preferences.locale == Locale::JaJp,
-            Self::Light => preferences.theme == ThemeMode::Light,
-            Self::Dark => preferences.theme == ThemeMode::Dark,
-            Self::Password | Self::Reload | Self::Close => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProductSettingsPresentation {
     preferences: Preferences,
     status: SettingsStatus,
     notice: Option<ProductSettingsNotice>,
-    focus: usize,
+    panel: SettingsPanel,
 }
 
 impl ProductSettingsPresentation {
@@ -186,8 +139,8 @@ impl ProductSettingsPresentation {
         self.preferences
     }
 
-    pub(crate) const fn focus(self) -> usize {
-        self.focus
+    pub(crate) fn focus(self) -> usize {
+        self.panel.focus()
     }
 }
 
@@ -195,7 +148,6 @@ pub(crate) struct ProductSettings<'a, S: PreferencesPersistence> {
     session: SettingsSession<'a, S>,
     panel: SettingsPanel,
     notice: Option<ProductSettingsNotice>,
-    focus: usize,
 }
 
 impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
@@ -210,7 +162,6 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
             session,
             panel,
             notice: None,
-            focus: 0,
         }
     }
 
@@ -223,21 +174,15 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
             preferences: self.session.preferences(),
             status: self.session.status(),
             notice: self.notice,
-            focus: self.focus,
+            panel: self.panel,
         }
     }
 
     pub(crate) fn handle_input(&mut self, input: ProductSettingsInput) -> ProductSettingsAction {
         let dismissed_notice = self.notice.take().is_some();
         let code = match input {
-            ProductSettingsInput::FocusNext => {
-                self.focus = (self.focus + 1) % ROWS.len();
-                INPUT_KEY_TAB
-            }
-            ProductSettingsInput::FocusPrevious => {
-                self.focus = (self.focus + ROWS.len() - 1) % ROWS.len();
-                INPUT_KEY_UP
-            }
+            ProductSettingsInput::FocusNext => INPUT_KEY_TAB,
+            ProductSettingsInput::FocusPrevious => INPUT_KEY_UP,
             ProductSettingsInput::Activate => INPUT_KEY_ENTER,
             ProductSettingsInput::Cancel => INPUT_KEY_ESCAPE,
         };
@@ -259,23 +204,19 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
         if matches!(action, SettingsAction::Redraw) {
             self.notice = None;
         }
-        if let Some(index) = row_at(x, y) {
-            self.focus = index;
-        }
         self.apply(action)
     }
 
     pub(crate) fn handle_pointer_button(&mut self, x: u16, y: u16) -> ProductSettingsAction {
-        let Some(index) = row_at(x, y) else {
+        if self.panel.pointer_row(x, y).is_none() {
             return ProductSettingsAction::Ignored;
-        };
+        }
         let dismissed_notice = self.notice.take().is_some();
-        let previous_focus = self.focus;
+        let previous_focus = self.panel.focus();
         let action = self.panel.on_primary_pointer_button(x, y);
-        self.focus = index;
         let result = self.apply(action);
         if matches!(result, ProductSettingsAction::Ignored)
-            && (dismissed_notice || self.focus != previous_focus)
+            && (dismissed_notice || self.panel.focus() != previous_focus)
         {
             ProductSettingsAction::Redraw(self.preferences())
         } else {
@@ -363,14 +304,15 @@ pub(crate) fn draw_product_settings(
         presentation.preferences.locale,
         "desktop.settings.option.selected",
     );
-    for (index, row) in ROWS.into_iter().enumerate() {
+    let rows = presentation.panel.visible_rows();
+    let row_count = rows.len();
+    for (index, (key, selected)) in rows.enumerate() {
         let row_bounds = ProductCanvasRect::new(
             ROW_LEFT,
             ROWS_TOP + index as i32 * ROW_STEP,
             ROW_WIDTH,
             ROW_HEIGHT,
         );
-        let selected = row.selected(presentation.preferences);
         canvas.fill_rect(
             row_bounds,
             if selected {
@@ -379,11 +321,11 @@ pub(crate) fn draw_product_settings(
                 ColorRole::Surface
             },
         );
-        if index == presentation.focus {
+        if index == presentation.focus() {
             canvas.frame_rect(row_bounds, ColorRole::Focus);
         }
 
-        let label = text(presentation.preferences.locale, row.label_key());
+        let label = text(presentation.preferences.locale, key);
         let selected_width = if selected {
             display_width(selected_label) + 8
         } else {
@@ -428,14 +370,20 @@ pub(crate) fn draw_product_settings(
     let status = text(presentation.preferences.locale, status_key);
     let available_width = (PRODUCT_SETTINGS_WIDTH - 16).min(display_width(status));
     let lines = wrap_text(status, available_width.max(1));
-    let available_lines =
-        ((PRODUCT_SETTINGS_HEIGHT - STATUS_TOP) / STATUS_LINE_HEIGHT).max(0) as usize;
+    let last_row_bottom = ROWS_TOP + (row_count as i32 - 1) * ROW_STEP + ROW_HEIGHT;
+    let status_top = STATUS_TOP.max(last_row_bottom + 2);
+    let line_height = if status_top > STATUS_TOP {
+        8
+    } else {
+        STATUS_LINE_HEIGHT
+    };
+    let available_lines = ((PRODUCT_SETTINGS_HEIGHT - status_top) / line_height).max(0) as usize;
     for (index, line) in lines.into_iter().take(available_lines).enumerate() {
         let line_bounds = ProductCanvasRect::new(
             8,
-            STATUS_TOP + index as i32 * STATUS_LINE_HEIGHT,
+            status_top + index as i32 * line_height,
             PRODUCT_SETTINGS_WIDTH - 16,
-            STATUS_LINE_HEIGHT,
+            line_height,
         );
         canvas.text(line_bounds, &line, TypeRole::Caption, ColorRole::Danger);
     }
@@ -447,25 +395,6 @@ const fn status_key(status: SettingsStatus) -> Option<&'static str> {
         SettingsStatus::SaveFailed => Some("settings.preferences.save-failed"),
         SettingsStatus::ReloadRequired => Some("settings.preferences.reload-required"),
         SettingsStatus::LocaleSyncFailed => Some("settings.preferences.locale-sync-failed"),
-    }
-}
-
-fn row_at(x: u16, y: u16) -> Option<usize> {
-    const LEFT: u16 = ROW_LEFT as u16;
-    const RIGHT: u16 = (ROW_LEFT + ROW_WIDTH) as u16;
-    const TOP: u16 = ROWS_TOP as u16;
-    const HEIGHT: u16 = ROW_HEIGHT as u16;
-    const STEP: u16 = ROW_STEP as u16;
-
-    if !(LEFT..RIGHT).contains(&x) || y < TOP {
-        return None;
-    }
-    let offset = y - TOP;
-    let index = usize::from(offset / STEP);
-    if index >= ROWS.len() || offset % STEP >= HEIGHT {
-        None
-    } else {
-        Some(index)
     }
 }
 

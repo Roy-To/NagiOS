@@ -11,8 +11,8 @@ const MAGIC: &[u8; 16] = b"NAGI-SETTINGS\0\0\x01";
 const HEADER_BYTES: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 4096;
 const SCHEMA: u64 = 1;
-const NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
-const MODEL_PREFERENCE: &str = "model_preference";
+pub(crate) const NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
+pub(crate) const MODEL_PREFERENCE: &str = "model_preference";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileChoiceUpdate {
@@ -177,27 +177,6 @@ pub(crate) fn encode_update(
     }
     let payload = serde_json::to_vec(&fields).map_err(|_| DecodeError::Corrupt)?;
     Ok((revision, encode_container(revision, &payload)?))
-}
-
-/// The owner permits a legacy invalid display field to survive a Profile
-/// choice update only when everything except that one choice is unchanged.
-pub(crate) fn only_profile_choice_changed(
-    current: &[u8],
-    replacement: &DecodedSettings<'_>,
-) -> bool {
-    let Ok(current) = decode(current) else {
-        return false;
-    };
-    let Ok(mut saved) = serde_json::from_slice::<Map<String, Value>>(current.payload) else {
-        return false;
-    };
-    let Ok(mut next) = serde_json::from_slice::<Map<String, Value>>(replacement.payload) else {
-        return false;
-    };
-    let notifications_changed =
-        saved.remove(NOTIFICATIONS_ENABLED) != next.remove(NOTIFICATIONS_ENABLED);
-    let model_changed = saved.remove(MODEL_PREFERENCE) != next.remove(MODEL_PREFERENCE);
-    notifications_changed != model_changed && saved == next
 }
 
 fn encode_container(revision: NonZeroU64, payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
