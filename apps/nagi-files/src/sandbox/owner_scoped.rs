@@ -208,6 +208,8 @@ struct OwnerScopedView<'root, 'report> {
     root: FilesRootView<'root>,
     recovery_reported: &'report Cell<bool>,
     state: RefCell<Option<OwnerScopedState>>,
+    #[cfg(test)]
+    unreadable_metadata: Option<Location>,
 }
 
 struct OwnerScopedState {
@@ -241,6 +243,8 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
             root,
             recovery_reported,
             state: RefCell::new(None),
+            #[cfg(test)]
+            unreadable_metadata: None,
         }
     }
 
@@ -913,6 +917,10 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
+        #[cfg(test)]
+        if self.unreadable_metadata.as_ref() == Some(location) {
+            return Err(FilesError::new(FilesErrorKind::ProviderFailure).at(location.clone()));
+        }
         let state = self.ensure_state()?;
         let metadata = self.public_metadata(location)?;
         self.entry_from_metadata(&state, location, metadata)
@@ -1892,23 +1900,18 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_copy_and_duplicate_require_reconciliation_after_readback_failure() {
-        use crate::owner_channel::{dispatch_with_check, Reference, Reply, Request};
+        use crate::owner_channel::{Reference, Reply, Request};
         use crate::CapabilityRight::{Create, Enumerate, Read};
 
         for duplicate in [false, true] {
-            let fixture_root = std::cell::OnceCell::new();
             let copy_name = if duplicate { "report copy" } else { "copy" };
             with_owner_scoped_root(
-                |data, root| {
-                    fixture_root.set(files_root_fixture_path(data)).unwrap();
+                |_, root| {
                     root.create_directory(Path::new("report"))?;
                     root.create_file_new(Path::new("report/body.txt"), b"original")?;
-                    root.create_directory(Path::new(INTERNAL_DIR))
+                    Ok(())
                 },
                 |root| {
-                    let fixture_root = fixture_root.get().unwrap();
-                    let tags = fixture_root.join(INTERNAL_DIR).join(TAG_INDEX_FILE);
-                    let copied_body = fixture_root.join(copy_name).join("body.txt");
                     with_files_service(root, owner_grants(&[Enumerate, Read, Create]), |files| {
                         let source = files.metadata(&Location::parse("report").unwrap()).unwrap();
                         let resource = || Reference {
@@ -1924,7 +1927,14 @@ mod tests {
                             },
                         );
                         assert!(matches!(conflict, Reply::Conflict));
-                        assert!(!copied_body.exists());
+                        let location = Location::parse(copy_name).unwrap();
+                        assert_eq!(
+                            files.metadata(&location).unwrap_err().kind,
+                            FilesErrorKind::NotFound
+                        );
+                        // The copy's existence check uses the root directly.
+                        // Fail only the service-facing metadata readback.
+                        files.provider_mut().unreadable_metadata = Some(location);
 
                         let request = if duplicate {
                             Request::Duplicate {
@@ -1937,21 +1947,10 @@ mod tests {
                                 name: copy_name.into(),
                             }
                         };
-                        let mut injected = false;
-                        let reply = dispatch_with_check(files, request, &mut || {
-                            if !injected && copied_body.is_file() {
-                                // The directory copy has written its child and is
-                                // about to sync. Only the later metadata read uses tags.
-                                std::fs::write(&tags, b"invalid tags")?;
-                                injected = true;
-                            }
-                            Ok(())
-                        });
-                        assert!(injected);
-                        assert!(matches!(reply, Reply::ReconciliationRequired));
+                        let reply = owner_channel_round_trip(files, request);
+                        assert!(matches!(reply, Reply::ReconciliationRequired), "{reply:?}");
                     });
 
-                    std::fs::remove_file(&tags).unwrap();
                     with_files_service(root, owner_grants(&[Enumerate, Read]), |files| {
                         let entries = files.list(&Location::root()).unwrap();
                         assert_eq!(entries.len(), 2);
