@@ -20,6 +20,7 @@ import hashlib
 import json
 import secrets
 import shutil
+import socket
 import string
 import subprocess
 import time
@@ -27,10 +28,10 @@ from pathlib import Path
 
 from main_image_evidence import (
     IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
-    input_acceptance_preflight, require_app_input_steps, require_guest_check,
+    input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
 )
 from main_image_data import DataError, read_data
-from run_qemu_child import qmp_command
+from run_qemu_child import QmpConnection, qmp_command
 from task24_rfb_automatic import l9_surface_pixels
 
 REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
@@ -95,6 +96,39 @@ def qemu_argv(bundle: Path) -> list[str]:
     ]
 
 
+def query_block_devices(socket_path: Path, timeout: float = 15) -> object:
+    """Read the attached disks of a development guest using the existing QMP transport."""
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("QMP boot media connection deadline exceeded")
+            connection.settimeout(remaining)
+            try:
+                connection.connect(str(socket_path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(min(remaining, 0.05))
+
+        stream = QmpConnection(connection)
+        greeting = json.loads(stream.readline(deadline))
+        if not isinstance(greeting, dict) or "QMP" not in greeting:
+            raise FlowError("QMP boot media greeting missing")
+        for command in ("qmp_capabilities", "query-block"):
+            stream.write_json({"execute": command}, deadline)
+            while True:
+                response = json.loads(stream.readline(deadline))
+                if not isinstance(response, dict):
+                    raise FlowError("invalid QMP boot media response")
+                if "event" in response:
+                    continue
+                if "error" in response or "return" not in response:
+                    raise FlowError(f"QMP boot media command failed: {command}")
+                break
+        return response["return"]
+
+
 class Guest:
     """One QEMU boot with keyboard and relative pointer input."""
 
@@ -112,6 +146,38 @@ class Guest:
 
     def launch_argv(self, bundle: Path) -> list[str]:
         return qemu_argv(bundle)
+
+    def boot_media(self, bundle: Path) -> list[str]:
+        """Compare QMP's inserted disks with the fixed System and copied Data."""
+        expected = {
+            "systemdisk": (bundle / "system.raw", True),
+            "datadisk": (self.run / "data.raw", False),
+        }
+        devices = query_block_devices(self.socket)
+        if not isinstance(devices, list):
+            raise FlowError("QMP boot media response is not a device list")
+        observed = set()
+        for device in devices:
+            if not isinstance(device, dict):
+                raise FlowError("invalid QMP boot media entry")
+            if "inserted" not in device:
+                continue  # An empty tray does not supply storage.
+            name, qdev, inserted = device.get("device"), device.get("qdev"), device["inserted"]
+            if (not isinstance(name, str) or name not in expected or name in observed
+                    or not isinstance(qdev, str) or not qdev or not isinstance(inserted, dict)):
+                raise FlowError("unexpected or duplicate boot media")
+            path, readonly = expected[name]
+            filename = inserted.get("file")
+            if (not isinstance(filename, str) or not filename
+                    or (self.run / filename).resolve() != path.resolve()
+                    or inserted.get("ro") is not readonly
+                    or inserted.get("drv") != "raw"
+                    or inserted.get("backing_file_depth") != 0):
+                raise FlowError("boot media differ from the fixed System and Data images")
+            observed.add(name)
+        if observed != set(expected):
+            raise FlowError("missing fixed System or Data boot media")
+        return ["system", "data"]
 
     def lines(self) -> list[str]:
         if not self.serial.exists():
@@ -580,6 +646,7 @@ class Flow:
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
+        boot_media = {}
         try:
             if self.include_home:
                 preflight = input_acceptance_preflight(self.bundle, expected_source)
@@ -599,6 +666,9 @@ class Flow:
             ):
                 guest = Guest(self.bundle, run, boot)
                 try:
+                    if self.include_home:
+                        label = "initial_boot" if boot == 1 else "same_data_reboot"
+                        boot_media[label] = guest.boot_media(self.bundle)
                     outcome = phase(guest)
                 except BaseException:
                     try:
@@ -615,6 +685,7 @@ class Flow:
                     )
             result["identity_lifecycle"] = lifecycle
             if self.include_home:
+                result["boot_media"] = boot_media
                 result["home_search_observed"] = self.home_search_observed
                 result["home_close_input"] = self.home_close_input
                 if not self.home_search_observed:
@@ -653,6 +724,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     include_home: bool = False, source: str | None = None) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
+    media_by_route = {}
     identity = {}
     criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
     home_close_inputs = {}
@@ -680,6 +752,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 for app, steps in app_inputs.items():
                     require_app_input_steps(app, route, steps)
                     criteria[app][route] = steps
+                require_boot_media(observed.get("boot_media"))
+                media_by_route[route] = observed["boot_media"]
                 home_close_inputs[route] = observed["home_close_input"]
             if "identity_lifecycle" in observed:
                 lifecycle[route] = observed["identity_lifecycle"]
@@ -699,6 +773,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     if set(lifecycle) == set(routes):
         paired["identity_lifecycle"] = lifecycle
     if include_home:
+        paired["boot_media"] = media_by_route
         paired["criteria"] = criteria
         paired["home_close_inputs"] = home_close_inputs
     (output / "result.json").write_text(json.dumps(paired, indent=2) + "\n")

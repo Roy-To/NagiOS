@@ -131,6 +131,8 @@ def require_input_acceptance(result, identity):
     require_fixed_guest_identity(result, identity)
     if result.get("home_close_inputs") != {"keyboard": "escape", "pointer": "escape"}:
         raise ValueError("expected Home close via Escape in both input routes")
+    if "boot_media" in result:
+        require_paired_boot_media(result["boot_media"])
     criteria = result.get("criteria")
     if not isinstance(criteria, dict) or set(criteria) != set(INPUT_ACCEPTANCE_APPS):
         raise ValueError("expected input evidence for all five applications")
@@ -139,6 +141,20 @@ def require_input_acceptance(result, identity):
             raise ValueError(f"{app}: expected keyboard and pointer evidence")
         for device, steps in routes.items():
             require_app_input_steps(app, device, steps)
+
+
+def require_boot_media(report):
+    """Validate the normalized disks from the initial boot and same-Data reboot."""
+    if report != {"initial_boot": ["system", "data"],
+                  "same_data_reboot": ["system", "data"]}:
+        raise ValueError("expected System and Data boot media in both boots")
+
+
+def require_paired_boot_media(report):
+    if not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}:
+        raise ValueError("expected boot media evidence for both input routes")
+    for route in ("keyboard", "pointer"):
+        require_boot_media(report[route])
 
 
 def require_app_input_steps(app, device, steps):
