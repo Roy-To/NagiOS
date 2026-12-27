@@ -23,16 +23,14 @@ check of main, not 0.2 release acceptance.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import shutil
-import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
-from main_image_data import DataError, calendar_titles
+from main_image_data import DataError, calendar_titles, profile_note_records
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -45,22 +43,6 @@ LOCALE_TAGS = {"en": b"en-US", "ja": b"ja-JP"}
 DATA_PATHS = ("profile-notes-v1", "profile-calendar-v1", "profile-files-v1",
               "accounts/system-locale.v1")
 REVISION_SPLIT = re.compile(rb"---\nnagi-notes-version: ")
-PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
-SNAPSHOT_MAGIC = b"NAGSNP01"
-MAX_PROFILE_NOTES_BYTES = 64 * 1024 * 1024
-MAX_NOTE_BYTES = 16 * 1024 * 1024
-MAX_NOTE_REVISIONS = 16_384
-SNAPSHOT_HEADER = struct.Struct("<8sQQ")
-INDEX_RECORD_HEADER = struct.Struct(">QQI")
-NOTES_METADATA_FIELDS = {
-    b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
-    b"updated-at-ms", b"revision", b"workspace-id", b"workspace-ids", b"tags",
-    b"deleted", b"body-byte-length", b"body-sha256", b"document-sha256",
-}
-NOTES_QUOTED_STRING = rb'"(?:[^"\\\x00]|\\["\\nrt])*"'
-NOTES_TAG_LIST = rb"\[(?:" + NOTES_QUOTED_STRING + rb"(?:, " + NOTES_QUOTED_STRING + rb")*)?\]"
-NOTES_WORKSPACE_LIST = rb'\[(?:"[0-9a-f]{16}"(?:, "[0-9a-f]{16}")*)?\]'
-
 
 
 def newest_note_revision(store: bytes) -> bytes:
@@ -79,88 +61,6 @@ def newest_note_revision(store: bytes) -> bytes:
     return parts[-1]
 
 
-def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
-    """Return the newest title/body pair per note from the real profile index."""
-    payload = memoryview(store)
-    if store.startswith(SNAPSHOT_MAGIC):
-        if len(store) < SNAPSHOT_HEADER.size:
-            raise FlowError("truncated Notes snapshot envelope")
-        _, revision, length = SNAPSHOT_HEADER.unpack_from(store)
-        payload = payload[SNAPSHOT_HEADER.size:]
-        if revision == 0 or length != len(payload):
-            raise FlowError("invalid Notes snapshot envelope")
-        if bytes(payload[:len(PROFILE_NOTES_MAGIC)]) != PROFILE_NOTES_MAGIC:
-            raise FlowError("invalid profile Notes index header")
-    elif not store.startswith(PROFILE_NOTES_MAGIC):
-        return None
-    offset = len(PROFILE_NOTES_MAGIC)
-    if len(payload) < offset + 4 or len(payload) > MAX_PROFILE_NOTES_BYTES:
-        raise FlowError("invalid profile Notes index size")
-    count = struct.unpack_from(">I", payload, offset)[0]
-    if count > MAX_NOTE_REVISIONS:
-        raise FlowError("invalid profile Notes record count")
-    offset += 4
-    latest = {}
-    previous_id, previous_revision = -1, 0
-    for _ in range(count):
-        if len(payload) - offset < INDEX_RECORD_HEADER.size:
-            raise FlowError("truncated profile Notes record")
-        object_id, revision, size = INDEX_RECORD_HEADER.unpack_from(payload, offset)
-        offset += INDEX_RECORD_HEADER.size
-        if object_id < previous_id or revision != (previous_revision + 1 if object_id == previous_id else 1):
-            raise FlowError("invalid profile Notes record order")
-        if size > MAX_NOTE_BYTES or size > len(payload) - offset:
-            raise FlowError("invalid profile Notes record size")
-        record = bytes(payload[offset:offset + size])
-        offset += size
-        try:
-            record.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise FlowError("invalid UTF-8 in profile Notes record") from error
-        header, separator, body = record.partition(b"\n---\n")
-        if not separator or not header.startswith(b"---\n"):
-            raise FlowError("invalid profile Notes record header")
-        lines = header.removeprefix(b"---\n").split(b"\n")
-        fields = {}
-        for line in lines:
-            key, colon, value = line.partition(b":")
-            key = key.strip()
-            if not colon or not key or key in fields:
-                raise FlowError("invalid or duplicate profile Notes metadata")
-            fields[key] = value.strip()
-        # ProfileNotesIndex only accepts documents that round-trip through its
-        # current writer. The raw legacy index may still hold current v3 records.
-        if fields.get(b"nagi-notes-version") != b"3" or b"\r" in header:
-            raise FlowError("unsupported profile Notes record version")
-        if fields.keys() != NOTES_METADATA_FIELDS:
-            raise FlowError("missing or unknown profile Notes metadata")
-        timestamps = (fields[b"created-at-ms"], fields[b"updated-at-ms"])
-        if any(not re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})", value)
-               or int(value) >= 1 << 64 for value in timestamps):
-            raise FlowError("invalid profile Notes timestamp")
-        if (not re.fullmatch(NOTES_QUOTED_STRING, fields[b"title"])
-                or not re.fullmatch(rb"-|[0-9a-f]{16}", fields[b"workspace-id"])
-                or not re.fullmatch(NOTES_WORKSPACE_LIST, fields[b"workspace-ids"])
-                or not re.fullmatch(NOTES_TAG_LIST, fields[b"tags"])):
-            raise FlowError("invalid profile Notes title, workspace, or tags")
-        body_digest = hashlib.sha256(body).hexdigest().encode()
-        metadata = b"\n".join(line for line in lines
-                              if not line.startswith(b"document-sha256:"))
-        document = b"---\n" + metadata + b"\n---\n" + body
-        document_digest = hashlib.sha256(document).hexdigest().encode()
-        if fields.get(b"body-sha256") != body_digest or fields.get(b"document-sha256") != document_digest:
-            raise FlowError("invalid profile Notes record digest")
-        expected = (f"{object_id:016x}".encode(), str(revision).encode(), str(len(body)).encode())
-        actual = tuple(fields.get(field) for field in (b"object-id", b"revision", b"body-byte-length"))
-        if actual != expected or b"title" not in fields or fields.get(b"deleted") not in (b"true", b"false"):
-            raise FlowError("profile Notes record metadata disagrees with its payload")
-        latest[object_id] = None if fields[b"deleted"] == b"true" else (fields[b"title"], body)
-        previous_id, previous_revision = object_id, revision
-    if offset != len(payload):
-        raise FlowError("profile Notes index has trailing bytes")
-    return [entry for entry in latest.values() if entry is not None]
-
-
 def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
     """Look for the typed text in the files copied out of the Data disk."""
 
@@ -173,7 +73,10 @@ def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
         if path.name.startswith("."):
             continue
         store = path.read_bytes()
-        notes = profile_note_records(store)
+        try:
+            notes = profile_note_records(store)
+        except DataError as error:
+            raise FlowError(str(error)) from error
         if notes is not None:
             note_title |= any(name == title for name, _ in notes)
             note_body_edited |= any(name == title and EDITED_BODY.encode() in body
