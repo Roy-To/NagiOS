@@ -54,7 +54,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from main_image_data import DataError, DataView, Note, read_data, repairs
+from main_image_data import DataError, DataView, read_data, repairs
 from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
@@ -182,7 +182,7 @@ class Scenario:
 
 def edits(s: Scenario) -> dict[str, bool]:
     checks: dict[str, bool] = {}
-    original_record: tuple[str, tuple[Note, ...]] | None = None
+    original_record: tuple[str, int, tuple[str | None, ...]] | None = None
 
     def observe_original_note(view: DataView) -> bool:
         nonlocal original_record
@@ -191,9 +191,10 @@ def edits(s: Scenario) -> dict[str, bool]:
             return False
         object_id = next(key for key, note in view.notes.items() if note is original)
         revisions = tuple(view.history.get(object_id, ()))
-        if not revisions or revisions[-1] != original:
+        digests = tuple(note.stored_record_sha256 for note in revisions)
+        if not digests or None in digests or digests[-1] != original.stored_record_sha256:
             return False
-        original_record = (object_id, revisions)
+        original_record = (object_id, original.revision, digests)
         return True
 
     guest = s.boot()
@@ -367,13 +368,15 @@ def edits(s: Scenario) -> dict[str, bool]:
     edited = view.note("Edited title")
     revisions_unchanged = False
     if original_record is not None and edited is not None:
-        object_id, old_revisions = original_record
+        object_id, original_revision, old_digests = original_record
         saved_revisions = view.history.get(object_id, [])
         revisions_unchanged = (
             view.notes.get(object_id) is edited and not edited.deleted
-            and edited.revision > old_revisions[-1].revision
-            and bool(saved_revisions) and saved_revisions[-1] == edited
-            and tuple(saved_revisions[:len(old_revisions)]) == old_revisions
+            and edited.revision > original_revision
+            and edited.stored_record_sha256 is not None and bool(saved_revisions)
+            and saved_revisions[-1].stored_record_sha256 == edited.stored_record_sha256
+            and tuple(note.stored_record_sha256 for note in saved_revisions[:len(old_digests)])
+            == old_digests
         )
     restored = view.note("restore note")
     gone = view.note("gone note")
