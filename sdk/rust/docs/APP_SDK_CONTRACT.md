@@ -57,7 +57,7 @@ Every manifest has:
 | `schemaVersion` | Serialized manifest shape; v1 accepts exactly `1`. |
 | `sdkContractVersion` | Required public API major/minor. Host requires the same major and a host minor at least this high. |
 | `id` | Stable reverse-domain ASCII app identifier, independent of display names and package paths. |
-| `version` | App's semantic version. |
+| `version` | App's semantic version. The major, minor, and patch components each range from 0 to 18446744073709551615 (inclusive). |
 | `origin`, `publisherId` | First-party/third-party classification and optional publisher identity; first-party metadata includes a publisher. |
 | `displayName` | `en-US` name and optional `ja-JP` name. `ja-JP` must be present when Japanese is declared supported. |
 | `supportedLocales` | Unique BCP-47-style tags. `en-US` is required as the fallback locale. |

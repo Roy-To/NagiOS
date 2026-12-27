@@ -100,7 +100,7 @@ impl<'a> AppIdentity<'a> {
     }
 }
 
-/// Validate the app-facing semantic version syntax used by manifest v1.
+/// Validate manifest v1 SemVer, with each core component representable as a `u64`.
 pub fn is_valid_app_version(value: &str) -> bool {
     let (without_build, build) = match value.split_once('+') {
         Some((left, right)) if !right.is_empty() && !right.contains('+') => (left, Some(right)),
@@ -118,6 +118,7 @@ pub fn is_valid_app_version(value: &str) -> bool {
             !part.is_empty()
                 && part.bytes().all(|byte| byte.is_ascii_digit())
                 && (part == "0" || !part.starts_with('0'))
+                && part.parse::<u64>().is_ok()
         });
     let identifiers_valid = |suffix: &str, reject_numeric_leading_zero: bool| {
         suffix.split('.').all(|part| {

@@ -1234,6 +1234,27 @@ mod tests {
     }
 
     #[test]
+    fn app_version_core_uses_the_installer_range() {
+        for (maximum, overflow) in [
+            ("18446744073709551615.0.0", "18446744073709551616.0.0"),
+            ("0.18446744073709551615.0", "0.18446744073709551616.0"),
+            ("0.0.18446744073709551615", "0.0.18446744073709551616"),
+        ] {
+            let mut document = complete_manifest();
+            document["version"] = json!(maximum);
+            assert_eq!(
+                validate_manifest_document(&document).unwrap().version,
+                maximum
+            );
+            check(
+                "/version",
+                json!(overflow),
+                "version must be a semantic version",
+            );
+        }
+    }
+
+    #[test]
     fn locale_errors_distinguish_blank_missing_and_duplicate_values() {
         check(
             "/displayName/en-US",
