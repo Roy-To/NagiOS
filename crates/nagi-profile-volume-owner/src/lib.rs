@@ -39,6 +39,7 @@ pub enum AppStorageKind {
     Calendar,
     Terminal,
     UserFiles,
+    Notifications,
 }
 
 /// Linux identity assigned to the only app currently allowed to receive the
@@ -460,6 +461,7 @@ pub struct AppStorageOwners {
     calendar: ProfileVolumeAppOwner,
     terminal: ProfileVolumeAppOwner,
     user_files: ProfileVolumeAppOwner,
+    notifications: ProfileVolumeAppOwner,
 }
 
 impl AppStorageOwners {
@@ -470,6 +472,7 @@ impl AppStorageOwners {
             calendar: ProfileVolumeAppOwner::pending_for(AppStorageKind::Calendar),
             terminal: ProfileVolumeAppOwner::pending_for(AppStorageKind::Terminal),
             user_files: ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles),
+            notifications: ProfileVolumeAppOwner::pending_for(AppStorageKind::Notifications),
         }
     }
 
@@ -491,6 +494,11 @@ impl AppStorageOwners {
 
     pub fn user_files(&mut self) -> &mut ProfileVolumeAppOwner {
         &mut self.user_files
+    }
+
+    /// The notification store is attached lazily by its same-Session PID 1 owner.
+    pub fn notifications(&mut self) -> &mut ProfileVolumeAppOwner {
+        &mut self.notifications
     }
 
     pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 4] {
@@ -539,7 +547,9 @@ impl AppStorageOwners {
             // Attempt every transition even when one owner fails closed.
             result = result.and(transition(owner));
         }
-        result.and(transition(&mut self.user_files))
+        result
+            .and(transition(&mut self.user_files))
+            .and(transition(&mut self.notifications))
     }
 }
 
@@ -1021,6 +1031,13 @@ impl ProfileSnapshotStorage {
         bundle: ProfileVolumeNotesBundle,
     ) -> Result<Self, ProfileVolumeNotesOwnerError> {
         bundle.validate_kind(AppStorageKind::Calendar)?;
+        Self::open(bundle)
+    }
+
+    pub fn open_notifications(
+        bundle: ProfileVolumeNotesBundle,
+    ) -> Result<Self, ProfileVolumeNotesOwnerError> {
+        bundle.validate_kind(AppStorageKind::Notifications)?;
         Self::open(bundle)
     }
 
@@ -1546,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn calendar_and_settings_snapshots_stay_separate_across_reopen_and_logout() {
+    fn snapshots_stay_separate_across_reopen_and_logout() {
         use std::fs::{self, File};
         use std::os::unix::fs::PermissionsExt;
 
@@ -1570,6 +1587,11 @@ mod tests {
         let mut owners = AppStorageOwners::pending();
         owners.settings = attach(AppStorageKind::Settings, "settings");
         owners.calendar = attach(AppStorageKind::Calendar, "calendar");
+        *owners.notifications() = attach(AppStorageKind::Notifications, "notifications");
+        assert!(matches!(
+            ProfileSnapshotStorage::open_notifications(owners.calendar().issue_bundle().unwrap()),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
         assert!(matches!(
             ProfileSnapshotStorage::open_calendar(owners.settings().issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
@@ -1595,7 +1617,18 @@ mod tests {
         first(&mut calendar, b"calendar");
         drop(calendar);
         let mut calendar = open_calendar(&owners);
+        let open_notifications = |owners: &mut AppStorageOwners| {
+            ProfileSnapshotStorage::open_notifications(
+                owners.notifications().issue_bundle().unwrap(),
+            )
+            .unwrap()
+        };
+        let mut notifications = open_notifications(&mut owners);
+        first(&mut notifications, b"notifications");
+        drop(notifications);
+        let mut notifications = open_notifications(&mut owners);
         for (storage, expected) in [
+            (&mut notifications, &b"notifications"[..]),
             (&mut settings, &b"settings"[..]),
             (&mut calendar, &b"calendar"[..]),
         ] {
@@ -1607,13 +1640,13 @@ mod tests {
             assert_eq!(snapshot.bytes, expected);
         }
         owners.end().unwrap();
-        for storage in [&mut settings, &mut calendar] {
+        for storage in [&mut settings, &mut calendar, &mut notifications] {
             assert_eq!(
                 storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
                 Err(ProfileVolumeNotesOwnerError::Ended),
             );
         }
-        drop((settings, calendar, owners));
+        drop((settings, calendar, notifications, owners));
         fs::remove_dir_all(path).unwrap();
     }
 
