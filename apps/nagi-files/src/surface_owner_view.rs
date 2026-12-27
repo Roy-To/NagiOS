@@ -574,11 +574,7 @@ impl OwnerView {
                         destination: None,
                         name: None,
                     })? {
-                        Reply::Changed { .. } => {
-                            let directory = app.state.location.clone();
-                            self.refresh(app, directory)?;
-                            return self.refresh_trash();
-                        }
+                        Reply::Changed { .. } => return self.refresh_after_restore(app),
                         Reply::RestoreConflict { destination } => {
                             let item = self
                                 .trash
@@ -608,11 +604,7 @@ impl OwnerView {
                         name: Some(name.as_str().to_owned()),
                     })?;
                     match reply {
-                        Reply::Changed { .. } => {
-                            let directory = app.state.location.clone();
-                            self.refresh(app, directory)?;
-                            return self.refresh_trash();
-                        }
+                        Reply::Changed { .. } => return self.refresh_after_restore(app),
                         Reply::RestoreConflict { .. } => {
                             self.keys.begin_restore_as(id, destination, &name);
                             self.restore_conflict = true;
@@ -643,7 +635,15 @@ impl OwnerView {
         Ok(())
     }
 
+    fn refresh_after_restore(&mut self, app: &mut FilesApp) -> io::Result<()> {
+        // The restore was acknowledged. Drop old choices before either readback.
+        self.trash.clear();
+        self.refresh(app, app.state.location.clone())?;
+        self.refresh_trash()
+    }
+
     fn refresh_trash(&mut self) -> io::Result<()> {
+        self.trash.clear();
         let Reply::TrashListed { entries } = self.request(Request::List {
             directory: String::new(),
             trash: true,
@@ -1551,7 +1551,95 @@ mod tests {
     }
 
     #[test]
-    fn typed_restore_conflict_opens_the_existing_alternate_name_editor() {
+    fn rejected_trash_refresh_discards_the_previous_rows() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let path = Location::parse("report.txt").unwrap();
+        provider.insert_file(&path, b"trash fixture").unwrap();
+        let trashed = provider.trash(&path).unwrap();
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let first = read_message(&mut owner, MAX_REQUEST).unwrap();
+            let listed = dispatch(&mut service, first);
+            owner
+                .write_all(&encode_message(&listed, MAX_REPLY).unwrap())
+                .unwrap();
+            let next = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(next, Request::List { trash: true, .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.on_input(&mut app, key_input(20)).unwrap(); // T
+        assert_eq!(view.trash[0].id, trashed.id);
+        view.on_input(&mut app, key_input(1)).unwrap(); // Escape
+        view.on_input(&mut app, key_input(20)).unwrap();
+        assert!(view.rejected);
+        assert!(view.trash.is_empty());
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn completed_restore_is_not_left_selectable_when_folder_readback_is_rejected() {
+        use crate::FilesystemProvider;
+
+        let mut provider = InMemoryProvider::new();
+        let path = Location::parse("report.txt").unwrap();
+        provider.insert_file(&path, b"restore fixture").unwrap();
+        let trashed = provider.trash(&path).unwrap();
+        let rights = CapabilitySet::from_grants(
+            [CapabilityRight::Enumerate, CapabilityRight::Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..2 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+            let readback = read_message::<Request>(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(readback, Request::List { trash: false, .. }));
+            owner
+                .write_all(&encode_message(&Reply::Rejected, MAX_REPLY).unwrap())
+                .unwrap();
+            let provider = service.provider_mut();
+            assert_eq!(provider.metadata(&path).unwrap().id, trashed.id);
+            assert_eq!(provider.read_file(&path, 64).unwrap(), b"restore fixture");
+            assert!(provider.list_trash().unwrap().is_empty());
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.on_input(&mut app, key_input(20)).unwrap(); // T
+        assert_eq!(view.trash[0].id, trashed.id);
+        view.on_input(&mut app, key_input(28)).unwrap(); // Enter
+        assert!(view.rejected);
+        assert!(view.trash.is_empty());
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn typed_restore_conflict_resolves_with_an_alternate_name_and_the_original_id() {
         use crate::FilesystemProvider;
         use std::fs;
 
@@ -1589,7 +1677,7 @@ mod tests {
         let server = thread::spawn(move || {
             let mut service =
                 FilesService::new(crate::SandboxProvider::new(server_root).unwrap(), rights);
-            for index in 0..4 {
+            for index in 0..7 {
                 let request = read_message(&mut owner, MAX_REQUEST).unwrap();
                 if index == 3 {
                     assert!(matches!(
@@ -1599,6 +1687,16 @@ mod tests {
                             name: Some(name),
                             ..
                         } if destination.is_empty() && name == "report.txt"
+                    ));
+                }
+                if index == 4 {
+                    assert!(matches!(
+                        &request,
+                        Request::Restore {
+                            destination: Some(destination),
+                            name: Some(name),
+                            ..
+                        } if destination.is_empty() && name == "new.txt"
                     ));
                 }
                 let reply = dispatch(&mut service, request);
@@ -1628,6 +1726,23 @@ mod tests {
             InputDisposition::StateChanged
         );
         assert!(view.restore_conflict);
+        for _ in 0.."report.txt".len() {
+            view.on_input(&mut app, key_input(14)).unwrap(); // Backspace
+        }
+        for code in [49, 18, 17, 52, 20, 45, 20] {
+            view.on_input(&mut app, key_input(code)).unwrap(); // new.txt
+        }
+        assert_eq!(view.name_input(), Some(("new.txt", false)));
+        view.on_input(&mut app, key_input(28)).unwrap();
+        assert!(!view.restore_conflict);
+        assert!(view.trash.is_empty());
+        assert!(app
+            .state
+            .entries
+            .iter()
+            .any(|entry| entry.id == trashed.id && entry.name.as_str() == "new.txt"));
+        assert_eq!(fs::read(root.0.join("report.txt")).unwrap(), b"current");
+        assert_eq!(fs::read(root.0.join("new.txt")).unwrap(), b"old");
         server.join().unwrap();
     }
 }
