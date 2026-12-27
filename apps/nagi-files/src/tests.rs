@@ -6045,6 +6045,30 @@ fn existing_file_save_preserves_tags_and_same_root_hard_link_identity() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn sandbox_resource_read_requires_the_selected_identity() {
+    let sandbox = TempSandbox::new();
+    let selected = Location::parse("selected.txt").unwrap();
+    let other = Location::parse("other.txt").unwrap();
+    fs::write(sandbox.path().join(selected.as_str()), b"selected").unwrap();
+    fs::write(sandbox.path().join(other.as_str()), b"other").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let id = provider.metadata(&selected).unwrap().id;
+
+    assert_eq!(
+        provider.read_file_for_resource(&selected, id, 32).unwrap(),
+        b"selected"
+    );
+    assert_eq!(
+        provider
+            .read_file_for_resource(&other, id, 32)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::Conflict
+    );
+}
+
 #[test]
 fn write_grant_without_read_does_not_capture_the_old_body_for_wayback() {
     let sandbox = TempSandbox::new();

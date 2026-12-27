@@ -401,6 +401,48 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
         })
     }
 
+    fn read_file_with_expected_resource(
+        &self,
+        location: &Location,
+        expected: Option<ResourceId>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        let path = self.public_path(location)?;
+        let before = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if expected.is_some_and(|id| id != resource_id(before)) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
+        }
+        if before.kind == FilesRootEntryKind::Symlink {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(location.clone()));
+        }
+        if before.kind != FilesRootEntryKind::RegularFile {
+            return Err(FilesError::new(FilesErrorKind::IsDirectory).at(location.clone()));
+        }
+        if before.size_bytes > max_bytes as u64 {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        let mut contents = Vec::new();
+        self.root
+            .with_open_file(&path, OFlags::RDONLY, Mode::empty(), |file| {
+                let opened = file.metadata()?;
+                use std::os::unix::fs::MetadataExt;
+                if opened.dev() != before.device || opened.ino() != before.inode {
+                    return Err(std::io::Error::other("file changed during open"));
+                }
+                let mut limited = (&mut *file).take((max_bytes as u64).saturating_add(1));
+                limited.read_to_end(&mut contents)?;
+                Ok(())
+            })
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if contents.len() > max_bytes {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        Ok(contents)
+    }
+
     fn ensure_internal_dir(&self, state: &mut OwnerScopedState) -> Result<(), FilesError> {
         if !state.internal_exists {
             match self.root.create_directory(Path::new(INTERNAL_DIR)) {
@@ -927,37 +969,16 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     }
 
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {
-        let path = self.public_path(location)?;
-        let before = self
-            .root
-            .metadata(&path)
-            .map_err(|error| map_io_error(error).at(location.clone()))?;
-        if before.kind == FilesRootEntryKind::Symlink {
-            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(location.clone()));
-        }
-        if before.kind != FilesRootEntryKind::RegularFile {
-            return Err(FilesError::new(FilesErrorKind::IsDirectory).at(location.clone()));
-        }
-        if before.size_bytes > max_bytes as u64 {
-            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
-        }
-        let mut contents = Vec::new();
-        self.root
-            .with_open_file(&path, OFlags::RDONLY, Mode::empty(), |file| {
-                let opened = file.metadata()?;
-                use std::os::unix::fs::MetadataExt;
-                if opened.dev() != before.device || opened.ino() != before.inode {
-                    return Err(std::io::Error::other("file changed during open"));
-                }
-                let mut limited = (&mut *file).take((max_bytes as u64).saturating_add(1));
-                limited.read_to_end(&mut contents)?;
-                Ok(())
-            })
-            .map_err(|error| map_io_error(error).at(location.clone()))?;
-        if contents.len() > max_bytes {
-            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
-        }
-        Ok(contents)
+        self.read_file_with_expected_resource(location, None, max_bytes)
+    }
+
+    fn read_file_for_resource(
+        &self,
+        location: &Location,
+        id: ResourceId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        self.read_file_with_expected_resource(location, Some(id), max_bytes)
     }
 
     fn write_file(
@@ -2236,6 +2257,14 @@ mod tests {
                         .with_activity_sink(Activity(events.clone()))
                         .with_checkpoint_hook(Snapshots(snapshots.clone()));
                         let original = files.metadata(&removed).unwrap();
+                        assert_eq!(
+                            files
+                                .provider()
+                                .read_file_for_resource(&untouched, original.id, 32)
+                                .unwrap_err()
+                                .kind,
+                            FilesErrorKind::Conflict
+                        );
                         let (trash, moved) = files.trash(&original, Actor::User).unwrap();
                         assert_eq!(
                             moved.checkpoint,

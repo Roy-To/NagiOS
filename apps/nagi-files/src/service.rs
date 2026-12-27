@@ -1227,7 +1227,7 @@ where
         }
         let contents = self
             .provider
-            .read_file(location, MAX_CHECKPOINT_CAPTURE_BYTES)
+            .read_file_for_resource(location, entry.id, MAX_CHECKPOINT_CAPTURE_BYTES)
             .map_err(|error| format!("Files checkpoint source read failed: {error:?}"))?;
         if contents.len() > MAX_CHECKPOINT_CAPTURE_BYTES {
             return Err("Files checkpoint source exceeds the 16 MiB host capture limit".into());
