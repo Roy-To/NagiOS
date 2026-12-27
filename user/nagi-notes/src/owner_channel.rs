@@ -9,7 +9,7 @@ use crate::identity::HostObjectIdSource;
 use crate::markdown::{decode_stored, encode_stored, encode_stored_checked};
 use crate::{NoteStore, StoreError};
 use nagi_model::{ObjectId, WorkspaceId};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -558,6 +558,27 @@ mod tests {
         let (first, second) = bounded.expect("silent Notes owner blocked the request");
         assert!(matches!(first, Err(StoreError::Io(_))));
         assert!(matches!(second, Err(StoreError::Unavailable)));
+    }
+
+    #[test]
+    fn owner_channel_times_out_after_a_partial_reply() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut peer).unwrap(),
+                Request::List { .. }
+            ));
+            peer.write_all(&[0]).unwrap();
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        });
+        let mut store = OwnerChannelNoteStore::new(client).unwrap();
+        store.round_trip_budget = Duration::from_millis(100);
+
+        assert!(matches!(store.list(false), Err(StoreError::Io(_))));
+        assert!(matches!(store.list(false), Err(StoreError::Unavailable)));
+        peer.join().unwrap();
     }
 
     #[test]
