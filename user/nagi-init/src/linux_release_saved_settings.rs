@@ -50,6 +50,20 @@ impl SessionSettings {
         self.current
     }
 
+    #[cfg(feature = "linux-home-app")]
+    pub(super) fn home_notifications_enabled(&mut self) -> bool {
+        let Some(watch) = self.watch.as_mut() else {
+            return false;
+        };
+        match watch.snapshot() {
+            Ok(snapshot) => snapshot.settings.notifications,
+            Err(_) => {
+                self.watch = None;
+                false
+            }
+        }
+    }
+
     fn open_watch(
         &mut self,
         scope: AuthorizedProfileSnapshot,

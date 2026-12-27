@@ -235,6 +235,17 @@ pub(super) fn run(
                         placement_id = placement_id
                             .checked_add(1)
                             .ok_or(BackendError::Unavailable)?;
+                        #[cfg(feature = "linux-home-app")]
+                        let allowed_notifications = home_notifications.filter(|_| {
+                            #[cfg(feature = "linux-settings-surface")]
+                            {
+                                app == AppId::Home && settings.home_notifications_enabled()
+                            }
+                            #[cfg(not(feature = "linux-settings-surface"))]
+                            {
+                                false
+                            }
+                        });
                         let chosen = match launch(
                             app,
                             placement_id,
@@ -249,7 +260,7 @@ pub(super) fn run(
                             console,
                             pointer,
                             #[cfg(feature = "linux-home-app")]
-                            home_notifications,
+                            allowed_notifications,
                             || {
                                 login_live()
                                     && matches!(
