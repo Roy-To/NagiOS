@@ -334,6 +334,27 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     checks = scenarios.edits(scenario)
                 self.assertIs(checks["signed out before reboot"], signed_out)
 
+    def test_edits_requires_observed_old_revisions_to_survive_under_the_same_id(self):
+        initial = Note("draft title", "", False, 1)
+        original = Note("draft title", "first body", False, 2)
+        updated = Note("Edited title", "edited body", False, 4)
+        old = DataView(notes={"id": original}, history={"id": [initial, original]})
+        cases = (
+            ("preserved", old, "id", [initial, original, updated], True),
+            ("rewritten", old, "id", [initial, Note("draft title", "changed", False, 2), updated], False),
+            ("missing", old, "id", [original, updated], False),
+            ("replaced id", old, "other", [initial, original, updated], False),
+            ("unobserved", DataView(), "id", [initial, original, updated], False),
+        )
+        for label, before, object_id, history, expected in cases:
+            with self.subTest(label=label):
+                scenario = Mock(password="fixture-password", info={})
+                scenario.peek.side_effect = lambda _name, check: check(before)
+                final = DataView(notes={object_id: updated}, history={object_id: history})
+                with patch.object(scenarios, "read_data", return_value=final):
+                    checks = scenarios.edits(scenario)
+                self.assertIs(checks["original note revisions unchanged after edit and reboot"], expected)
+
     def test_edit_restore_requires_an_explicit_intermediate_observation(self):
         for recorded in (None, False, "unobserved", True):
             with self.subTest(recorded=recorded):
