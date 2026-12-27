@@ -708,6 +708,64 @@ fn localized_title_and_body_use_shared_message_ids_and_selected_locale_adapter()
 }
 
 #[test]
+fn home_selects_one_visible_notification_in_the_callers_profile() {
+    let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
+    let first = publish(&mut service, "A", plain_request("first"));
+    let urgent = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            localized("notify.test.title"),
+            public_text("urgent"),
+            Priority::Urgent,
+            Some(Timestamp(110)),
+            None,
+            Vec::new(),
+        ),
+    );
+    let viewer = caller("A");
+    let view = service
+        .read_home_notification(&viewer, &locale())
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.id, urgent);
+    assert!(view.title.starts_with("notify.test.title@ja-JP"));
+    assert_eq!(
+        service.read_home_notification(&caller("B"), &locale()),
+        Ok(None)
+    );
+
+    clock.set(110);
+    let view = service
+        .read_home_notification(&viewer, &locale())
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.id, first);
+    let unauthorized = TestCaller {
+        allow_record_operations: false,
+        ..viewer.clone()
+    };
+    assert_eq!(
+        service.read_home_notification(&unauthorized, &locale()),
+        Ok(None)
+    );
+    shared
+        .0
+        .borrow_mut()
+        .denied
+        .push(NotificationOperation::List);
+    assert_eq!(
+        service.read_home_notification(&viewer, &locale()),
+        Err(NotificationError::PermissionDenied)
+    );
+    shared.0.borrow_mut().denied.clear();
+    service.dismiss(&viewer, first).unwrap();
+    assert_eq!(service.read_home_notification(&viewer, &locale()), Ok(None));
+    assert_eq!(store.commit_attempts.get(), 3);
+}
+
+#[test]
 fn query_applies_source_group_and_read_state_before_the_limit() {
     let (mut service, _, _, _, _) = make_service(StoreQuota::default());
     let mut send = |source: &str, group: &str, priority| {
