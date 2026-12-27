@@ -395,16 +395,19 @@ fn write_results_keep_their_meaning() {
         assert_eq!(scope.writes(), writes);
     }
 
-    // A write can be visible on readback without being safe to publish as confirmed.
-    let unknown = Scope::new(Some(snapshot(1, old.clone()))).fail(Fault::Unknown);
-    let mut served = serve_scope(&unknown);
-    assert_eq!(
-        served.ask(&replace(Some(1), &next)),
-        outcome(SettingsOwnerWriteOutcome::OutcomeUnknown)
-    );
-    assert!(served.committed.try_recv().is_err());
-    assert_eq!(unknown.current().unwrap().bytes, next);
-    served.close();
+    // The storage operation can stop before writing, or the scope can
+    // fail after the write. Neither outcome enters the confirmed queue.
+    for (fault, stored) in [(Fault::Unknown, &old), (Fault::ScopeAfter, &next)] {
+        let unknown = Scope::new(Some(snapshot(1, old.clone()))).fail(fault);
+        let mut served = serve_scope(&unknown);
+        assert_eq!(
+            served.ask(&replace(Some(1), &next)),
+            outcome(SettingsOwnerWriteOutcome::OutcomeUnknown)
+        );
+        assert!(served.committed.try_recv().is_err());
+        assert_eq!(&unknown.current().unwrap().bytes, stored);
+        served.close();
+    }
 
     // Another writer got there first.
     let mut scope = Scope::new(Some(snapshot(3, old.clone())));
