@@ -273,7 +273,7 @@ mod linux {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use super::*;
         use std::io::Write;
         use std::os::fd::OwnedFd;
@@ -368,8 +368,13 @@ mod linux {
             assert!(device.read_report().unwrap().is_none());
         }
 
+        #[cfg(not(feature = "linux-home-app"))]
         #[test]
         fn home_then_selected_app_drain_old_input_before_launch_first_frame_and_return() {
+            exercise_two_application_pointer_handoff();
+        }
+
+        pub(in super::super::super) fn exercise_two_application_pointer_handoff() {
             use super::super::super::{
                 flush_pointer, prepare_pointer_for_displayed_frame, with_application_pointer_route,
                 AppPointerRoute,
@@ -524,6 +529,42 @@ mod linux {
         }
 
         #[test]
+        fn a_refused_launch_discards_old_clicks_before_the_desktop_can_receive_input() {
+            use super::super::super::with_application_pointer_route;
+            use super::super::{SurfaceInputKind, EV_KEY, EV_REL, EV_SYN, SYN_REPORT};
+
+            let (mut input, reader) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            let mut pointer = Some(PointerDevice {
+                device: File::from(OwnedFd::from(reader)),
+                state: PointerState::new(20, 12),
+            });
+            let refused = with_application_pointer_route(&mut pointer, |_| {
+                write_record(&mut input, EV_KEY, BTN_LEFT, 1);
+                write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+                write_record(&mut input, EV_REL, REL_X, 5);
+                Ok::<Option<()>, ()>(None)
+            });
+
+            assert_eq!(refused, Ok(None));
+            let pointer = pointer.as_mut().unwrap();
+            assert!(pointer.read_report().unwrap().is_none());
+            write_record(&mut input, EV_KEY, BTN_LEFT, 1);
+            write_record(&mut input, EV_SYN, SYN_REPORT, 0);
+            let report = pointer.read_report().unwrap().unwrap();
+            assert!(!report.reset);
+            assert_eq!(
+                report.events,
+                [SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: 10,
+                    y: 6,
+                }]
+            );
+        }
+
+        #[test]
         fn returning_from_an_app_releases_a_pointer_that_disconnected_during_the_launch() {
             use super::super::super::with_application_pointer_route;
 
@@ -605,6 +646,8 @@ mod linux {
     }
 }
 
+#[cfg(all(target_os = "linux", test, feature = "linux-home-app"))]
+pub(super) use linux::tests::exercise_two_application_pointer_handoff;
 #[cfg(target_os = "linux")]
 pub(super) use linux::PointerDevice;
 
