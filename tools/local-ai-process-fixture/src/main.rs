@@ -156,13 +156,15 @@ fn serve<M: MemoryMeasurement>(
 ) -> Result<(), FrameError> {
     let mut reader = stream.try_clone().map_err(FrameError::Io)?;
     let (tx, rx) = mpsc::sync_channel(1);
-    let reader_task = std::thread::spawn(move || loop {
-        let frame = read_frame(&mut reader);
-        let done = !matches!(&frame, Ok(Some(_)));
-        if tx.send(frame).is_err() || done {
-            break;
-        }
-    });
+    let reader_task = std::thread::Builder::new()
+        .spawn(move || loop {
+            let frame = read_frame(&mut reader);
+            let done = !matches!(&frame, Ok(Some(_)));
+            if tx.send(frame).is_err() || done {
+                break;
+            }
+        })
+        .map_err(FrameError::Io)?;
 
     let work_limit = if engine.is_some() {
         LLAMA_WORK_LIMIT
@@ -277,6 +279,7 @@ fn serve_requests<M: MemoryMeasurement>(
                         if lifecycle.stage_allowed(id, ready) {
                             send(stream, id, &Message::Stage(stage), ready + WRITE_LIMIT)?;
                         }
+                        continue;
                     }
                     Admission::Busy => failure(stream, id, Failure::Busy)?,
                     Admission::Stale | Admission::Closed => return Err(FrameError::Invalid),
@@ -289,26 +292,27 @@ fn serve_requests<M: MemoryMeasurement>(
                 }
             }
             Ok(Ok(Some(_))) => return Err(FrameError::Invalid),
-            Err(RecvTimeoutError::Timeout) => {
-                let Some(active) = work.as_mut() else {
-                    continue;
-                };
-                let now = Instant::now();
-                let id = active.id;
-                if !lifecycle.stage_allowed(id, now) {
-                    continue;
-                }
-                let Some(answer) = active.result().map_err(FrameError::Io)? else {
-                    continue;
-                };
-                let ready = Instant::now();
-                if !lifecycle.approve(id, answer, ready) {
-                    continue;
-                }
-                work = None;
-                write_reply(stream, &mut lifecycle, id, ready)?;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
+
+        // Check for completion even if incoming frames keep the queue busy.
+        // A matching cancel or disconnect is handled above before publishing.
+        let Some(active) = work.as_mut() else {
+            continue;
+        };
+        let id = active.id;
+        if !lifecycle.stage_allowed(id, Instant::now()) {
+            continue;
+        }
+        let Some(answer) = active.result().map_err(FrameError::Io)? else {
+            continue;
+        };
+        let ready = Instant::now();
+        if !lifecycle.approve(id, answer, ready) {
+            continue;
+        }
+        work = None;
+        write_reply(stream, &mut lifecycle, id, ready)?;
     }
 }
 
@@ -322,15 +326,14 @@ fn main() -> Result<(), FrameError> {
             Some(llama::Llama::verify(executable.into(), model.into()).map_err(FrameError::Io)?),
         ),
         [flag, baseline, optimized, model] if flag == "--llama-profiles" => {
-            let chosen = if admission::avx2_available() {
-                optimized
-            } else {
-                baseline
-            };
-            (
-                false,
-                Some(llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?),
-            )
+            llama::validate_completion_pair(baseline.as_ref(), optimized.as_ref())
+                .map_err(FrameError::Io)?;
+            let profile = admission::CpuProfile::detected();
+            let chosen = profile.executable(baseline, optimized);
+            let engine =
+                llama::Llama::verify(chosen.into(), model.into()).map_err(FrameError::Io)?;
+            eprintln!("nagi-ai-fixture: completion-profile={}", profile.label());
+            (false, Some(engine))
         }
         _ => return Err(FrameError::Invalid),
     };
@@ -351,6 +354,174 @@ mod tests {
     impl MemoryMeasurement for FixedMemory {
         fn currently_available_bytes(&self) -> Option<u64> {
             Some(FIXTURE_MODEL_MINIMUM_BYTES)
+        }
+    }
+
+    struct TestEngine(std::path::PathBuf);
+
+    impl TestEngine {
+        fn new(script: &str) -> Self {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+            let sequence = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "nagi-files-m16-engine-{}-{unique}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let fixture = Self(directory);
+            let mut executable = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(fixture.0.join("completion"))
+                .unwrap();
+            writeln!(executable, "#!/bin/sh\n{script}").unwrap();
+            fixture
+        }
+
+        fn engine(&self) -> llama::Llama {
+            llama::Llama::synthetic_executable(self.0.join("completion"))
+        }
+    }
+
+    impl Drop for TestEngine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("completion"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn completion_profile_requires_execute_access_for_the_fixture_user() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::Path;
+
+        let fixture = TestEngine::new("exit 0");
+        let executable = fixture.0.join("completion");
+        let baseline = Path::new("/usr/bin/true");
+        assert!(llama::validate_completion_pair(baseline, &executable).is_ok());
+
+        // A privileged runner can execute with any execute bit set.
+        let uid = std::fs::metadata(&executable).unwrap().uid();
+        let mode = if uid == 0 { 0o000 } else { 0o001 };
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            llama::validate_completion_pair(baseline, &executable)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+        );
+    }
+
+    #[test]
+    fn cancelling_and_rejecting_engine_output_release_admission_for_the_next_answer() {
+        let fixture = TestEngine::new(
+            r#"
+IFS= read -r prompt || exit 1
+if [ "$prompt" = hold ]; then exec /bin/sleep 30; fi
+if [ "$prompt" = fail ]; then printf '%s' 'discarded text'; exit 9; fi
+printf '%s' "$prompt"
+"#,
+        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker =
+            std::thread::spawn(move || serve(server, false, Some(fixture.engine()), FixedMemory));
+        for (id, prompt, expected) in [
+            (1, "hold\n", Terminal::Failed(Failure::Cancelled)),
+            (2, "fail\n", Terminal::Failed(Failure::EngineExited)),
+            (3, "次の質問\n", Terminal::Answer("次の質問".into())),
+        ] {
+            write_frame(
+                &mut client,
+                id,
+                &Message::Client(Client::Start(prompt.into())),
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Stage(Stage::LoadingModel)))
+            );
+            if id == 1 {
+                write_frame(&mut client, id, &Message::Client(Client::Cancel)).unwrap();
+            }
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Terminal(expected)))
+            );
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn disconnect_with_a_spawned_engine_closes_the_fixture_promptly() {
+        let fixture = TestEngine::new("exec /bin/sleep 30");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let timeout = Duration::from_secs(5);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let (finished, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            finished
+                .send(serve(server, false, Some(fixture.engine()), FixedMemory))
+                .unwrap();
+        });
+        write_frame(
+            &mut client,
+            1,
+            &Message::Client(Client::Start("fixture".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Some((1, Message::Stage(Stage::LoadingModel)))
+        );
+        client.shutdown(Shutdown::Both).unwrap();
+        result.recv_timeout(timeout).unwrap().unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn buffered_unrelated_cancels_do_not_defer_completed_work() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        for (id, request) in [
+            (1, Client::Start("first".into())),
+            (10, Client::Cancel),
+            (2, Client::Start("second".into())),
+            (11, Client::Cancel),
+        ] {
+            tx.send(Ok(Some((id, Message::Client(request))))).unwrap();
+        }
+        tx.send(Ok(None)).unwrap();
+        serve_requests(&server, &rx, false, None, FixedMemory, WORK_LIMIT).unwrap();
+        for id in [1, 2] {
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Stage(Stage::Generating)))
+            );
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((
+                    id,
+                    Message::Terminal(Terminal::Answer("synthetic answer".into()))
+                ))
+            );
         }
     }
 
@@ -403,6 +574,57 @@ mod tests {
                     id,
                     Message::Terminal(Terminal::Failed(Failure::EngineExited))
                 ))
+            );
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn memory_rejection_keeps_the_connection_available_for_a_fresh_measurement() {
+        struct Samples(std::cell::Cell<usize>);
+
+        impl MemoryMeasurement for Samples {
+            fn currently_available_bytes(&self) -> Option<u64> {
+                let index = self.0.get();
+                self.0.set(index + 1);
+                [
+                    None,
+                    Some(FIXTURE_MODEL_MINIMUM_BYTES - 1),
+                    Some(FIXTURE_MODEL_MINIMUM_BYTES),
+                ]
+                .get(index)
+                .copied()
+                .flatten()
+            }
+        }
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            serve(
+                server,
+                false,
+                Some(llama::Llama::missing_fixture_executable()),
+                Samples(std::cell::Cell::new(0)),
+            )
+        });
+        for (id, expected) in [
+            (1, Failure::MemoryUnavailable),
+            (2, Failure::InsufficientMemory),
+            (3, Failure::EngineExited),
+        ] {
+            write_frame(
+                &mut client,
+                id,
+                &Message::Client(Client::Start("fixture".into())),
+            )
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut client).unwrap(),
+                Some((id, Message::Terminal(Terminal::Failed(expected))))
             );
         }
         client.shutdown(Shutdown::Both).unwrap();
