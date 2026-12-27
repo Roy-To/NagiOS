@@ -734,6 +734,52 @@ mod tests {
     }
 
     #[test]
+    fn restore_as_requires_permission_for_both_locations() {
+        let original = Location::parse("archive/report.txt").unwrap();
+        let destination = Location::parse("restored/report.txt").unwrap();
+        for (allow_original, allow_destination) in [(true, false), (false, true), (true, true)] {
+            let mut provider = InMemoryProvider::new();
+            provider.insert_folder(&original.parent().unwrap()).unwrap();
+            provider.insert_folder(&destination.parent().unwrap()).unwrap();
+            let entry = provider.insert_file(&original, b"payload").unwrap();
+            let trashed = provider.trash(&original).unwrap();
+            let grants = [
+                (allow_original, &original),
+                (allow_destination, &destination),
+            ]
+            .into_iter()
+            .filter(|(allowed, _)| *allowed)
+            .map(|(_, location)| CapabilityGrant::allow(location.clone(), CapabilityRight::Restore));
+            let mut files = FilesService::new(provider, CapabilitySet::from_grants(grants));
+
+            let reply = dispatch(
+                &mut files,
+                Request::Restore {
+                    trash_id: trashed.id.to_string(),
+                    destination: Some("restored".into()),
+                    name: Some("report.txt".into()),
+                },
+            );
+            if allow_original && allow_destination {
+                assert!(matches!(reply, Reply::Changed { entry: restored }
+                    if restored.id == entry.id.to_string() && restored.parent == "restored"));
+                assert_eq!(
+                    files.provider().read_file(&destination, 32).unwrap(),
+                    b"payload"
+                );
+                assert!(files.provider().list_trash().unwrap().is_empty());
+            } else {
+                assert!(matches!(reply, Reply::Rejected));
+                assert_eq!(files.provider().list_trash().unwrap(), vec![trashed]);
+                assert_eq!(
+                    files.provider().read_file(&destination, 32).unwrap_err().kind,
+                    FilesErrorKind::NotFound
+                );
+            }
+        }
+    }
+
+    #[test]
     fn list_channel_returns_bounded_pages_with_a_reusable_position() {
         use CapabilityRight::Enumerate;
 

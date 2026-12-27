@@ -888,17 +888,17 @@ impl FilesystemProvider for SandboxProvider {
                 continue;
             }
             let name = FileName::parse(&file_name)?;
+            #[cfg(test)]
+            if let Some(before_read) = save_crash_tests::BEFORE_LISTING_METADATA.take() {
+                before_read(&name);
+            }
             let child_location = location.join(&name);
-            entries.push(
-                self.entry_from_directory(location, &directory, &name)
-                    .map_err(|error| {
-                        if error.location.is_some() {
-                            error
-                        } else {
-                            error.at(child_location)
-                        }
-                    })?,
-            );
+            match self.entry_from_directory(location, &directory, &name) {
+                Ok(entry) => entries.push(entry),
+                Err(error) if error.kind == FilesErrorKind::NotFound => continue,
+                Err(error) if error.location.is_none() => return Err(error.at(child_location)),
+                Err(error) => return Err(error),
+            }
         }
         entries.sort_by(|left, right| {
             (left.kind != EntryKind::Folder)
@@ -1394,9 +1394,13 @@ mod linux_rename_tests {
 mod save_crash_tests {
     use super::*;
     use crate::tests::TempSandbox;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    type ListingReadHook = Box<dyn FnOnce(&FileName)>;
 
     thread_local! {
+        pub(super) static BEFORE_LISTING_METADATA: RefCell<Option<ListingReadHook>> =
+            const { RefCell::new(None) };
         pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
         pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
     }
@@ -1408,6 +1412,27 @@ mod save_crash_tests {
                 panic!("simulated interruption at {step}");
             }
         });
+    }
+
+    #[test]
+    fn sandbox_list_skips_an_entry_that_moves_after_enumeration() {
+        let temp = TempSandbox::new();
+        let holding = TempSandbox::new();
+        let source = temp.path().join("report.txt");
+        let destination = holding.path().join("report.txt");
+        fs::write(&source, b"report").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let moved = destination.clone();
+        BEFORE_LISTING_METADATA.set(Some(Box::new(move |name| {
+            assert_eq!(name.as_str(), "report.txt");
+            fs::rename(source, moved).unwrap();
+        })));
+        assert!(provider.list(&Location::root()).unwrap().is_empty());
+        assert_eq!(fs::read(destination).unwrap(), b"report");
+        assert_eq!(
+            provider.list(&Location::parse("missing").unwrap()).unwrap_err().kind,
+            FilesErrorKind::NotFound
+        );
     }
 
     #[test]
