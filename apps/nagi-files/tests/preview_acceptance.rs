@@ -37,8 +37,10 @@ impl PreviewSandbox {
 
 impl Drop for PreviewSandbox {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let allocated_bytes = allocated_bytes(&self.0).unwrap_or_default();
         fs::remove_dir_all(&self.0).expect("remove the task-owned acceptance sandbox");
+        #[cfg(unix)]
         println!(
             "NAGI_FILES_PREVIEW_ACCEPTANCE_SCRATCH_CLEANED path={} allocated_bytes={allocated_bytes}",
             self.0.display()
@@ -110,6 +112,198 @@ impl FilesCanvas for FilesCanvasCapture {
     ) {
         self.texts.push(value.to_owned());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn host_preview_requires_reopening_the_same_file_after_an_uncertain_save() {
+    let sandbox = PreviewSandbox::new();
+    fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
+    fs::write(sandbox.path().join("other.txt"), b"unrelated").unwrap();
+
+    let output = run_size_limited_preview(
+        sandbox.path(),
+        "enumerate,read,write",
+        "en-US",
+        format!(
+            "select 1\nsave {}\nsave premature\nopen 2\nsave still premature\nopen 1\nsave recovered\nquit\n",
+            "x".repeat(8192)
+        )
+        .as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(stdout.matches("files.write applied").count(), 1, "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("The file may have changed. Open it again before saving.")
+            .count(),
+        3,
+        "{stdout}"
+    );
+    assert_file_bytes(sandbox.path().join("draft.txt"), b"recovered");
+    assert_file_bytes(sandbox.path().join("other.txt"), b"unrelated");
+}
+
+#[cfg(unix)]
+#[test]
+fn host_preview_failed_reopen_cannot_clear_an_uncertain_save() {
+    let sandbox = PreviewSandbox::new();
+    fs::write(sandbox.path().join("draft.txt"), b"original").unwrap();
+    let commands = format!(
+        "select 1\nsave {}\nrefresh\nopen 1\nsave premature\nquit\n",
+        "x".repeat(8192)
+    );
+    let output = run_size_limited_preview(
+        sandbox.path(),
+        "enumerate,write",
+        "ja-JP",
+        commands.as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(!stdout.contains("files.open applied"), "{stdout}");
+    assert!(!stdout.contains("files.write applied"), "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("ファイルが変更されたかもしれません。保存の前に、もう一度開いてください。")
+            .count(),
+        2,
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_preview_needs_a_fresh_read_of_the_same_file_after_renaming_an_uncertain_save() {
+    let sandbox = PreviewSandbox::new();
+    let original = sandbox.path().join("draft.txt");
+    fs::write(&original, b"original").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let before = nagi_files::FilesystemProvider::metadata(
+        &provider, &Location::parse("draft.txt").unwrap(),
+    )
+    .unwrap();
+
+    let commands = format!(
+        concat!(
+            "select 1\nsave {}\nrename 1 renamed.txt\n",
+            "save premature\nopen 1\nsave recovered\nquit\n"
+        ),
+        "x".repeat(8192)
+    );
+    let output = run_size_limited_preview(
+        sandbox.path(),
+        "enumerate,read,write,rename",
+        "en-US",
+        commands.as_bytes(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(stdout.contains("files.rename applied"), "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("The file may have changed. Open it again before saving.")
+            .count(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("files.write applied").count(), 1, "{stdout}");
+    assert!(!original.exists());
+    let reopened = SandboxProvider::new(sandbox.path()).unwrap();
+    let renamed = Location::parse("renamed.txt").unwrap();
+    let after = nagi_files::FilesystemProvider::metadata(&reopened, &renamed).unwrap();
+    assert_eq!(after.id, before.id);
+    assert_file_bytes(sandbox.path().join("renamed.txt"), b"recovered");
+}
+
+#[cfg(unix)]
+fn run_size_limited_preview(
+    root: &Path,
+    permissions: &str,
+    locale: &str,
+    commands: &[u8],
+) -> std::process::Output {
+    // Restrict the preview child only. Ignore the size-limit signal so its
+    // normal I/O error path can report the result of a short write.
+    let mut preview = Command::new("sh");
+    preview
+        .args([
+            "-c",
+            r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#,
+            "files-preview-size-limit",
+            env!("CARGO_BIN_EXE_nagi-files-preview"),
+        ])
+        .arg(root)
+        .args(["--allow", permissions, "--locale", locale]);
+    run_preview_with_deadline(&mut preview, commands, std::time::Duration::from_secs(10))
+        .expect("run the size-limited Files preview")
+}
+
+#[cfg(unix)]
+fn run_preview_with_deadline(
+    command: &mut Command,
+    commands: &[u8],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{self, Read};
+    use std::process::Output;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    thread::scope(|scope| {
+        let send = scope.spawn(move || stdin.write_all(commands));
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let diagnostics = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                result => {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(result.err().unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "Files preview did not exit")
+                    }));
+                }
+            }
+        };
+        send.join().unwrap()?;
+        Ok(Output {
+            status,
+            stdout: output.join().unwrap()?,
+            stderr: diagnostics.join().unwrap()?,
+        })
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_deadline_handles_a_child_that_does_not_read_its_input() {
+    let mut child = Command::new("/bin/sleep");
+    child.arg("30");
+    let commands = vec![b'x'; 1024 * 1024];
+    let error =
+        run_preview_with_deadline(&mut child, &commands, std::time::Duration::from_millis(100))
+            .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -397,6 +591,7 @@ fn host_component_file_info_matches_long_japanese_open_bytes() {
     assert_eq!(opened, contents);
 }
 
+#[cfg(unix)]
 fn allocated_bytes(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
 
@@ -733,4 +928,29 @@ fn host_preview_displays_empty_only_after_a_successful_directory_read() {
     let (failed, after_available) = after_missing.split_once("Home / available").unwrap();
     assert!(!failed.contains("This folder is empty."), "{failed}");
     assert!(after_available.contains("This folder is empty."), "{after_available}");
+}
+
+#[test]
+fn host_preview_search_respects_the_current_folder_and_read_permission() {
+    let sandbox = PreviewSandbox::new();
+    let name = "日本語 plan.txt";
+    for folder in ["team", "outside"] {
+        fs::create_dir(sandbox.path().join(folder)).unwrap();
+        fs::write(sandbox.path().join(folder).join(name), b"contents").unwrap();
+    }
+    let commands = "cd team\nsearch 日本語　ＰＬＡＮ\nquit\n";
+    let visible_result = format!("team/{name}  (File, 8 B)");
+    let outside_result = format!("outside/{name}  (File, 8 B)");
+    let allowed = run_host_preview(sandbox.path(), "enumerate,read", commands.as_bytes());
+    let stdout = String::from_utf8_lossy(&allowed.stdout);
+    assert!(allowed.status.success(), "{stdout}");
+    assert_eq!(stdout.matches(&visible_result).count(), 1, "{stdout}");
+    assert!(!stdout.contains(&outside_result), "{stdout}");
+
+    let denied = run_host_preview(sandbox.path(), "enumerate", commands.as_bytes());
+    let stdout = String::from_utf8_lossy(&denied.stdout);
+    assert!(denied.status.success(), "{stdout}");
+    assert!(stdout.contains(&format!("[F] {name}")), "{stdout}");
+    assert!(!stdout.contains(&visible_result), "{stdout}");
+    assert!(!stdout.contains(&outside_result), "{stdout}");
 }
