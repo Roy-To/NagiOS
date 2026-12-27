@@ -98,6 +98,15 @@ pub fn run_product_surface_session_with_store(
     locale: Locale,
     store: Option<Arc<dyn NoteStore>>,
 ) -> io::Result<()> {
+    run_surface_session(stream, locale, store, Instant::now)
+}
+
+fn run_surface_session(
+    stream: UnixStream,
+    locale: Locale,
+    store: Option<Arc<dyn NoteStore>>,
+    now: impl Fn() -> Instant,
+) -> io::Result<()> {
     let mut adapter = NotesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
     if store.is_some() {
@@ -124,7 +133,7 @@ pub fn run_product_surface_session_with_store(
             }
         })?;
 
-    let result = drive_surface(&mut view, &events, |view| {
+    let result = drive_surface(&mut view, &events, &now, |view| {
         view.render_and_present(&mut canvas, &mut presenter)
     });
     // A normal teardown may still have a live storage owner. The store's
@@ -154,6 +163,7 @@ pub fn run_product_surface_session_with_store(
 fn drive_surface(
     view: &mut NotesProductView,
     events: &Receiver<InputMessage>,
+    now: impl Fn() -> Instant,
     mut draw: impl FnMut(&mut NotesProductView) -> io::Result<()>,
 ) -> io::Result<()> {
     draw(view)?;
@@ -162,15 +172,15 @@ fn drive_surface(
         if view
             .autosave
             .deadline()
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| now() >= deadline)
         {
-            view.save_pending_draft(Instant::now());
+            view.save_pending_draft(now());
             draw(view)?;
             undrawn_keys = 0;
         }
         let message = if undrawn_keys == 0 {
             if let Some(deadline) = view.autosave.deadline() {
-                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                match events.recv_timeout(deadline.saturating_duration_since(now())) {
                     Ok(message) => Some(message),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => None,
@@ -1070,6 +1080,7 @@ impl NotesProductView {
         if let Err(refusal) = self.save_body_draft() {
             return self.refuse_draft_save(Instant::now(), refusal);
         }
+        self.autosave = Autosave::default();
         if self.outdated {
             // The paragraphs on the screen are not those the storage has.
             return self.end_edit();
@@ -1433,8 +1444,16 @@ impl NotesProductView {
         ]
     }
 
+    fn save_warning(&self) -> Option<Refusal> {
+        if self.write_outcome_unknown {
+            Some(Refusal::Unconfirmed)
+        } else {
+            self.autosave.failure().or(self.refusal)
+        }
+    }
+
     fn field(&self, name: &'static str, enabled: bool, focused: bool) -> AccessibleField {
-        let refusal = self.autosave.failure().or(self.refusal).filter(|_| focused);
+        let refusal = self.save_warning().filter(|_| focused);
         AccessibleField {
             control: AccessibleNode {
                 role: role_for_component(ComponentKind::TextField),
@@ -1780,7 +1799,11 @@ impl<'a> ScreenContent<'a> {
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
                 _ if view.discard_asked => {
                     let mut warning = wrap_text(text("product.discard_confirm"), text_width);
-                    if let Some(failure) = view.autosave.failure() {
+                    if let Some(failure) = view
+                        .autosave
+                        .failure()
+                        .or(view.write_outcome_unknown.then_some(Refusal::Unconfirmed))
+                    {
                         warning.extend(wrap_text(text(failure.message()), text_width));
                     }
                     warning
@@ -1789,13 +1812,12 @@ impl<'a> ScreenContent<'a> {
                     wrap_text(text("product.restore_rejected"), text_width)
                 }
                 DeleteState::Rejected => wrap_text(text("product.delete_rejected"), text_width),
-                _ => view
-                    .autosave
-                    .failure()
-                    .or(view.refusal)
-                    .map_or_else(Vec::new, |refusal| {
-                        wrap_text(text(refusal.message()), text_width)
-                    }),
+                _ if !editing && view.write_outcome_unknown => {
+                    wrap_text(text("product.save_unconfirmed_reopen"), text_width)
+                }
+                _ => view.save_warning().map_or_else(Vec::new, |refusal| {
+                    wrap_text(text(refusal.message()), text_width)
+                }),
             },
             lead_hint: wrap_entries(&lead_hint, text_width),
             key_hints: wrap_entries(&key_hints, text_width),
@@ -3447,7 +3469,7 @@ mod tests {
         sender.send(Ok(Some(key(30, true)))).unwrap();
         let mut sender = Some(sender);
         let start = std::time::Instant::now();
-        super::drive_surface(&mut view, &receiver, |view| {
+        super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
             if view
                 .selected_document
                 .as_ref()
@@ -3611,6 +3633,37 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_first_save_is_found_once_when_notes_reopens() {
+        let store = Arc::new(BodyReadbackUnknownStore {
+            inner: InMemoryNoteStore::new(),
+            commits: AtomicUsize::new(0),
+        });
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(30, true)),
+            ProductInputOutcome::Refresh
+        );
+        let id = view.selected_document.as_ref().unwrap().id;
+        let now = std::time::Instant::now();
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+        view.save_pending_draft(now);
+        assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+        drop(view);
+
+        let reopened = NotesProductView::with_store(Locale::EnUs, store.clone());
+        let note = reopened.selected_document.unwrap();
+        assert_eq!((note.id, note.revision, note.title.as_str()), (id, 1, "a"));
+        assert_eq!(store.list(false).unwrap().len(), 1);
+    }
+
+    #[test]
     fn product_autosave_uses_idle_and_continuous_input_deadlines() {
         let start = std::time::Instant::now();
         let mut autosave = super::Autosave::default();
@@ -3690,6 +3743,49 @@ mod tests {
         let persisted = store.inner.load(initial.id).unwrap().unwrap();
         assert_eq!(persisted.revision, initial.revision + 1);
         assert_eq!(persisted.search_text(), "existing bodya");
+
+        let warning = view.localizer.text("product.save_unconfirmed_reopen");
+        assert!(!warning.is_empty());
+        let expected_warning = super::wrap_text(warning, 300);
+        assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+        assert!(view.body_draft.is_none());
+        let reading = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
+        assert_eq!(reading.error, expected_warning);
+        assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+
+        // Starting to type again does not confirm the previous write.
+        for (edit_key, focused_field) in [(INPUT_KEY_TAB, 1), (INPUT_KEY_ENTER, 0)] {
+            assert_eq!(
+                view.apply_input(key(edit_key, true)),
+                ProductInputOutcome::Refresh
+            );
+            assert_eq!(
+                view.apply_input(key(31, true)),
+                ProductInputOutcome::Refresh
+            );
+            let editing = super::ScreenContent::new(&view, 300, super::OptionalHints::default());
+            assert_eq!(
+                editing.error,
+                super::wrap_text(view.localizer.text("product.save_rejected"), 300)
+            );
+            assert_eq!(
+                view.fields()[focused_field]
+                    .error_message
+                    .as_ref()
+                    .map(|key| key.as_str()),
+                Some("product.save_rejected")
+            );
+
+            view.save_pending_draft(std::time::Instant::now());
+            assert_eq!(view.autosave.failure(), Some(super::Refusal::Unconfirmed));
+            assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+            assert_eq!(discard(&mut view), ProductInputOutcome::Refresh);
+        }
+
+        let reopened = NotesProductView::with_store(Locale::EnUs, store);
+        assert_eq!(reopened.selected_document.as_ref(), Some(&persisted));
+        let reading = super::ScreenContent::new(&reopened, 300, super::OptionalHints::default());
+        assert!(reading.error.is_empty());
     }
 
     #[test]

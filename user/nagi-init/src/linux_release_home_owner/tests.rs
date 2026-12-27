@@ -1226,6 +1226,12 @@ fn home_without_a_choice_is_not_waited_for() {
     assert!(!choice.is_held());
 }
 
+/// Exercises both delivery boundaries through the Home-enabled open_in_turn.
+#[test]
+fn home_and_its_chosen_app_receive_only_their_own_pointer_input() {
+    super::super::pointer::exercise_two_application_pointer_handoff();
+}
+
 /// U-1 and U-8: the chosen app is opened once, and nothing is opened from it.
 #[test]
 fn one_app_is_opened_after_home() {
