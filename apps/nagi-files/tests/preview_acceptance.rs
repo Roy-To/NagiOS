@@ -164,7 +164,7 @@ fn host_preview_failed_reopen_cannot_clear_an_uncertain_save() {
     assert!(!stdout.contains("files.write applied"), "{stdout}");
     assert_eq!(
         stdout
-            .matches("ファイルが変更された可能性があります。保存の前に開き直してください。")
+            .matches("ファイルが変更されたかもしれません。保存の前に、もう一度開いてください。")
             .count(),
         2,
         "{stdout}"
@@ -224,7 +224,8 @@ fn run_size_limited_preview(
 ) -> std::process::Output {
     // Restrict the preview child only. Ignore the size-limit signal so its
     // normal I/O error path can report the result of a short write.
-    let mut preview = Command::new("sh")
+    let mut preview = Command::new("sh");
+    preview
         .args([
             "-c",
             r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#,
@@ -232,14 +233,75 @@ fn run_size_limited_preview(
             env!("CARGO_BIN_EXE_nagi-files-preview"),
         ])
         .arg(root)
-        .args(["--allow", permissions, "--locale", locale])
+        .args(["--allow", permissions, "--locale", locale]);
+    run_preview_with_deadline(&mut preview, commands, std::time::Duration::from_secs(10))
+        .expect("run the size-limited Files preview")
+}
+
+#[cfg(unix)]
+fn run_preview_with_deadline(
+    command: &mut Command,
+    commands: &[u8],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{self, Read};
+    use std::process::Output;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    preview.stdin.take().unwrap().write_all(commands).unwrap();
-    preview.wait_with_output().unwrap()
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    thread::scope(|scope| {
+        let send = scope.spawn(move || stdin.write_all(commands));
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let diagnostics = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                result => {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(result.err().unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "Files preview did not exit")
+                    }));
+                }
+            }
+        };
+        send.join().unwrap()?;
+        Ok(Output {
+            status,
+            stdout: output.join().unwrap()?,
+            stderr: diagnostics.join().unwrap()?,
+        })
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_deadline_handles_a_child_that_does_not_read_its_input() {
+    let mut child = Command::new("/bin/sleep");
+    child.arg("30");
+    let commands = vec![b'x'; 1024 * 1024];
+    let error =
+        run_preview_with_deadline(&mut child, &commands, std::time::Duration::from_millis(100))
+            .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[test]
