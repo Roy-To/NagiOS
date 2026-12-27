@@ -466,14 +466,20 @@ class ProfileSettings:
     theme: str
 
 
-def read_profile_settings(image: Path) -> ProfileSettings:
+@dataclass(frozen=True)
+class SettingsReadback:
+    choices: ProfileSettings
+    owner_binding: tuple[bytes, ...] = field(repr=False)
+
+
+def read_profile_settings(image: Path) -> SettingsReadback:
     with read_data_tree(image) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Settings readback requires undamaged Data")
         return profile_settings_from_tree(tree)
 
 
-def profile_settings_from_tree(tree: Path) -> ProfileSettings:
+def profile_settings_from_tree(tree: Path) -> SettingsReadback:
     root = tree / "profile-settings-v1"
     profiles = sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
     if len(profiles) != 1:
@@ -484,8 +490,9 @@ def profile_settings_from_tree(tree: Path) -> ProfileSettings:
     if any(path.is_symlink() for path in (root, profile, marker, objects)) or not marker.is_file():
         raise DataError("missing Settings owner binding")
     with marker.open("rb") as stream:
-        fields = stream.read(1025).splitlines()
-    if (len(fields) != 10 or fields[0] != b"NAGI-SETTINGS-APP-ROOT-2"
+        binding = stream.read(1025)
+    fields = tuple(binding.splitlines())
+    if (len(binding) > 1024 or len(fields) != 10 or fields[0] != b"NAGI-SETTINGS-APP-ROOT-2"
             or fields[2] != profile.name.encode() or fields[4] != b"org.nagi.settings"
             or not re.fullmatch(rb"[0-9a-f]{16}", fields[7]) or int(fields[7], 16) == 0):
         raise DataError("invalid Settings owner binding")
@@ -523,7 +530,7 @@ def profile_settings_from_tree(tree: Path) -> ProfileSettings:
     if (language not in ("en-US", "ja-JP") or theme not in ("light", "dark")
             or type(notifications) is not bool or model not in ("automatic", "standard", "lite")):
         raise DataError("invalid Settings choice values")
-    return ProfileSettings(revision, language, notifications, model, theme)
+    return SettingsReadback(ProfileSettings(revision, language, notifications, model, theme), fields)
 
 
 def repairs(report: str) -> list[str]:

@@ -31,7 +31,7 @@ from main_image_evidence import (
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
     require_profile_settings,
 )
-from main_image_data import DataError, read_data, read_profile_settings
+from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
@@ -354,6 +354,23 @@ def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) 
     identical empty screens and still pass.
     """
     return after_reboot == before_sign_out and before_sign_out != before_input
+
+
+def profile_settings_receipt(
+    saved: SettingsReadback, reopened: SettingsReadback, locale: str,
+) -> dict:
+    if reopened.owner_binding != saved.owner_binding:
+        raise FlowError("the Settings owner binding changed across reboot")
+    if reopened.choices != saved.choices:
+        raise FlowError("the same Data did not retain its Settings across reboot")
+    choices = saved.choices
+    report = {
+        "language": choices.language, "notifications": choices.notifications,
+        "model": choices.model, "theme": choices.theme, "revision": choices.revision,
+        "same_data_reboot": True,
+    }
+    require_profile_settings(report, locale, paired=False)
+    return report
 
 
 def app_input_observations(steps: list[dict]) -> dict:
@@ -755,17 +772,7 @@ class Flow:
             result["identity_lifecycle"] = lifecycle
             if self.profile_settings:
                 saved, reopened = settings_readbacks
-                language = {"en": "en-US", "ja": "ja-JP"}[self.locale]
-                if (saved.language != language or not saved.notifications
-                        or saved.model != "standard" or saved.theme != "dark"):
-                    raise FlowError("the first boot did not save the expected Settings")
-                if reopened != saved:
-                    raise FlowError("the same Data did not retain its Settings across reboot")
-                result["profile_settings"] = {
-                    "language": saved.language, "notifications": saved.notifications,
-                    "model": saved.model, "theme": saved.theme, "revision": saved.revision,
-                    "same_data_reboot": True,
-                }
+                result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
             if self.inventory_inputs is not None:
                 require_inventory_readback(inventory, include_home=self.include_home)
                 result["package_inventory"] = inventory

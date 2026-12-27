@@ -429,12 +429,36 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             snapshot.write_bytes(self.CHOICES)
             snapshot.with_name("snapshot-0000000000000008").write_bytes(self.LEGACY)
             self.assertEqual(
-                profile_settings_from_tree(tree), ProfileSettings(3, "ja-JP", True, "standard", "dark")
+                profile_settings_from_tree(tree).choices, ProfileSettings(3, "ja-JP", True, "standard", "dark")
             )
             snapshot.write_bytes(self.LEGACY)
             self.assertEqual(
-                profile_settings_from_tree(tree), ProfileSettings(1, "ja-JP", False, "automatic", "dark")
+                profile_settings_from_tree(tree).choices, ProfileSettings(1, "ja-JP", False, "automatic", "dark")
             )
+
+    def test_same_values_and_revision_do_not_accept_a_different_settings_reservation(self):
+        for changed_binding in ("profile", "object"):
+            with self.subTest(changed_binding=changed_binding), tempfile.TemporaryDirectory() as directory:
+                tree = Path(directory)
+                original = self.settings_fixture(tree)
+                original.write_bytes(self.CHOICES)
+                saved = profile_settings_from_tree(tree)
+                self.assertEqual(flow.profile_settings_receipt(saved, saved, "ja"), {
+                    "language": "ja-JP", "notifications": True, "model": "standard",
+                    "theme": "dark", "revision": 3, "same_data_reboot": True,
+                })
+                profile = original.parent.parent
+                marker = profile / "app-root.v2"
+                if changed_binding == "object":
+                    original.rename(original.with_name("snapshot-0000000000000008"))
+                    marker.write_text(marker.read_text().replace("0000000000000007", "0000000000000008"))
+                else:
+                    marker.write_text(marker.read_text().replace("profile_apps", "profile_later"))
+                    profile.rename(profile.with_name("profile_later"))
+                reopened = profile_settings_from_tree(tree)
+                self.assertEqual(saved.choices, reopened.choices)
+                with self.assertRaisesRegex(flow.FlowError, "owner binding changed"):
+                    flow.profile_settings_receipt(saved, reopened, "ja")
 
     def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
         with tempfile.TemporaryDirectory() as directory:
