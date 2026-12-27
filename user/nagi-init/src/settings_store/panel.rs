@@ -55,6 +55,13 @@ const ROWS: [Row; 8] = [
 ];
 const PROFILE_ROWS: [Row; 3] = [Row::Notifications, Row::Model, Row::Back];
 
+pub(crate) const ROWS_TOP: i32 = 24;
+pub(crate) const ROW_LEFT: i32 = 8;
+pub(crate) const ROW_WIDTH: i32 = 304;
+pub(crate) const ROW_HEIGHT: i32 = 18;
+pub(crate) const ROW_STEP: i32 = 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SettingsPanel {
     focus: usize,
     preferences: Preferences,
@@ -98,6 +105,56 @@ impl SettingsPanel {
         }
     }
 
+    pub(crate) fn focus(&self) -> usize {
+        self.focus
+    }
+
+    pub(crate) fn pointer_row(&self, x: u16, y: u16) -> Option<usize> {
+        row_at(x, y, self.rows().len())
+    }
+
+    pub(crate) fn visible_rows(&self) -> impl ExactSizeIterator<Item = (&'static str, bool)> + '_ {
+        self.rows().iter().map(|row| match row {
+            Row::English => (
+                "desktop.settings.option.en-US",
+                self.preferences.locale == Locale::EnUs,
+            ),
+            Row::Japanese => (
+                "desktop.settings.option.ja-JP",
+                self.preferences.locale == Locale::JaJp,
+            ),
+            Row::Light => (
+                "settings.theme.light",
+                self.preferences.theme == ThemeMode::Light,
+            ),
+            Row::Dark => (
+                "settings.theme.dark",
+                self.preferences.theme == ThemeMode::Dark,
+            ),
+            Row::Password => ("settings.password.title", false),
+            Row::Reload => ("settings.preferences.reload", false),
+            Row::Close => ("settings.preferences.close", false),
+            Row::Profile => ("settings.profile.title", false),
+            Row::Back => ("settings.profile.back", false),
+            Row::Notifications
+                if self
+                    .profile_choices
+                    .is_some_and(|value| value.notifications) =>
+            {
+                ("settings.profile.notifications-on", false)
+            }
+            Row::Notifications => ("settings.profile.notifications-off", false),
+            Row::Model => (
+                match self.profile_choices.map(|value| value.model) {
+                    Some(ModelPreference::Standard) => "settings.profile.model-standard",
+                    Some(ModelPreference::Lite) => "settings.profile.model-lite",
+                    _ => "settings.profile.model-automatic",
+                },
+                false,
+            ),
+        })
+    }
+
     pub(crate) fn show_save_error(&mut self, status: SettingsStatus) {
         self.status = status;
     }
@@ -123,7 +180,7 @@ impl SettingsPanel {
     }
 
     pub(crate) fn on_pointer_motion(&mut self, x: u16, y: u16) -> SettingsAction {
-        let Some(index) = row_at(x, y, self.rows().len()) else {
+        let Some(index) = self.pointer_row(x, y) else {
             return SettingsAction::Ignored;
         };
         if self.focus == index {
@@ -134,7 +191,7 @@ impl SettingsPanel {
     }
 
     pub(crate) fn on_primary_pointer_button(&mut self, x: u16, y: u16) -> SettingsAction {
-        let Some(index) = row_at(x, y, self.rows().len()) else {
+        let Some(index) = self.pointer_row(x, y) else {
             return SettingsAction::Ignored;
         };
         self.focus = index;
@@ -213,38 +270,11 @@ impl SettingsPanel {
             pixel(ColorRole::TextPrimary),
         );
 
-        for (index, row) in self.rows().iter().enumerate() {
-            let y = 24 + index as i32 * 20;
-            let bounds = Rect::new(8, y, 304, 18);
-            let (key, selected) = match row {
-                Row::English => ("desktop.settings.option.en-US", locale == Locale::EnUs),
-                Row::Japanese => ("desktop.settings.option.ja-JP", locale == Locale::JaJp),
-                Row::Light => ("settings.theme.light", theme == ThemeMode::Light),
-                Row::Dark => ("settings.theme.dark", theme == ThemeMode::Dark),
-                Row::Password => ("settings.password.title", false),
-                Row::Reload => ("settings.preferences.reload", false),
-                Row::Close => ("settings.preferences.close", false),
-                Row::Profile => ("settings.profile.title", false),
-                Row::Back => ("settings.profile.back", false),
-                Row::Notifications
-                    if self
-                        .profile_choices
-                        .is_some_and(|value| value.notifications) =>
-                {
-                    ("settings.profile.notifications-on", false)
-                }
-                Row::Notifications => ("settings.profile.notifications-off", false),
-                Row::Model => (
-                    match self.profile_choices.map(|value| value.model) {
-                        Some(ModelPreference::Standard) => "settings.profile.model-standard",
-                        Some(ModelPreference::Lite) => "settings.profile.model-lite",
-                        _ => "settings.profile.model-automatic",
-                    },
-                    false,
-                ),
-            };
+        for (index, (key, selected)) in self.visible_rows().enumerate() {
+            let y = ROWS_TOP + index as i32 * ROW_STEP;
+            let bounds = Rect::new(ROW_LEFT, y, ROW_WIDTH, ROW_HEIGHT);
             painter.fill(bounds, pixel(ColorRole::Surface));
-            if index == self.focus {
+            if index == self.focus() {
                 painter.frame(bounds, pixel(ColorRole::Focus));
             }
             if selected {
@@ -269,17 +299,12 @@ impl SettingsPanel {
 }
 
 fn row_at(x: u16, y: u16, rows: usize) -> Option<usize> {
-    const LEFT: u16 = 8;
-    const RIGHT: u16 = 312;
-    const TOP: u16 = 24;
-    const ROW_HEIGHT: u16 = 18;
-    const ROW_STEP: u16 = 20;
-
-    if !(LEFT..RIGHT).contains(&x) || y < TOP {
+    let (x, y) = (i32::from(x), i32::from(y));
+    if !(ROW_LEFT..ROW_LEFT + ROW_WIDTH).contains(&x) || y < ROWS_TOP {
         return None;
     }
-    let offset = y - TOP;
-    let index = usize::from(offset / ROW_STEP);
+    let offset = y - ROWS_TOP;
+    let index = (offset / ROW_STEP) as usize;
     if index >= rows || offset % ROW_STEP >= ROW_HEIGHT {
         None
     } else {
