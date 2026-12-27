@@ -136,16 +136,10 @@ pub fn analyze(project: &Path) -> Result<Value, String> {
             }
         };
 
-        if name == "Cargo.toml" {
-            parse_cargo_dependencies(&contents, &relative_text, &mut scan.dependencies);
-        } else if name == "package.json" || name == "vcpkg.json" {
-            if !parse_json_dependencies(&contents, &relative_text, &mut scan.dependencies) {
-                scan.skip_file("Some manifests could not be parsed.");
-            }
-        } else if name == "CMakeLists.txt" {
-            parse_cmake_dependencies(&contents, &relative_text, &mut scan.dependencies);
-        } else if name == "Makefile" {
-            parse_make_dependencies(&contents, &relative_text, &mut scan.dependencies);
+        if is_manifest(name)
+            && !read_dependencies(name, &contents, &relative_text, &mut scan.dependencies)
+        {
+            scan.skip_file("Dependencies in some manifests could not be fully read.");
         }
 
         if is_source_file(&relative) {
@@ -368,6 +362,8 @@ fn is_manifest(name: &str) -> bool {
             | "CMakeLists.txt"
             | "meson.build"
             | "Makefile"
+            | "makefile"
+            | "GNUmakefile"
             | "package.json"
             | "vcpkg.json"
             | "conanfile.py"
@@ -408,7 +404,29 @@ fn detect_language(path: &Path, languages: &mut BTreeSet<&'static str>) {
     }
 }
 
-fn parse_cargo_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
+/// Collect the direct dependencies a manifest declares. Return false when some
+/// may be missing, including every manifest type that has no reader here.
+fn read_dependencies(
+    name: &str,
+    contents: &str,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) -> bool {
+    match name {
+        "Cargo.toml" => parse_cargo_dependencies(contents, path, output),
+        "package.json" | "vcpkg.json" => parse_json_dependencies(contents, path, output),
+        "CMakeLists.txt" => parse_cmake_dependencies(contents, path, output),
+        "Makefile" | "makefile" | "GNUmakefile" => parse_make_dependencies(contents, path, output),
+        _ => false,
+    }
+}
+
+fn parse_cargo_dependencies(
+    contents: &str,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) -> bool {
+    let mut complete = true;
     let mut section = Vec::new();
     for raw_line in contents.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -421,40 +439,51 @@ fn parse_cargo_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(S
                 insert_cargo_dependency(name, path, output);
             }
         } else {
-            collect_cargo_assignment(&section, line, path, output);
+            complete &= collect_cargo_assignment(&section, line, path, output);
         }
     }
+    complete
 }
 
 /// Record the dependencies declared by one `key = value` pair, looking into
-/// inline tables such as `dependencies = { serde = "1" }`.
+/// inline tables such as `dependencies = { serde = "1" }`. Return false for an
+/// inline table that continues on another line.
 fn collect_cargo_assignment(
     parent: &[String],
     assignment: &str,
     path: &str,
     output: &mut BTreeSet<(String, String)>,
-) {
+) -> bool {
     // `target.<cfg>.dependencies.<name>` is the longest path that names a
     // dependency, which also bounds the recursion on untrusted input.
     const MAX_KEY_PATH: usize = 4;
 
     let mut parts = split_unquoted(assignment, '=', 2).into_iter();
     let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
-        return;
+        return true;
     };
     let mut key_path = parent.to_vec();
     key_path.extend(split_toml_key(key));
     if let Some(name) = cargo_dependency_name(&key_path) {
         insert_cargo_dependency(name, path, output);
-    } else if key_path.len() < MAX_KEY_PATH {
-        let table = value
-            .trim()
-            .strip_prefix('{')
-            .and_then(|value| value.strip_suffix('}'));
-        for entry in table.map_or_else(Vec::new, |table| split_unquoted(table, ',', usize::MAX)) {
-            collect_cargo_assignment(&key_path, entry, path, output);
+        return true;
+    }
+    let Some(table) = value.trim().strip_prefix('{') else {
+        return true;
+    };
+    let Some(table) = table.strip_suffix('}') else {
+        // Only these root keys can lead to a dependency; `[lints]` cannot.
+        return !key_path
+            .first()
+            .is_some_and(|root| root == "target" || root.ends_with("dependencies"));
+    };
+    let mut complete = true;
+    if key_path.len() < MAX_KEY_PATH {
+        for entry in split_unquoted(table, ',', usize::MAX) {
+            complete &= collect_cargo_assignment(&key_path, entry, path, output);
         }
     }
+    complete
 }
 
 /// Return the dependency named by a full dotted key path, if any.
@@ -466,7 +495,9 @@ fn cargo_dependency_name(key_path: &[String]) -> Option<&str> {
         other => other,
     };
     match table {
-        ["dependencies" | "dev-dependencies" | "build-dependencies", name, ..] => Some(name),
+        // Cargo still accepts the underscore spellings in older editions.
+        ["dependencies" | "dev-dependencies" | "dev_dependencies" | "build-dependencies"
+        | "build_dependencies", name, ..] => Some(name),
         _ => None,
     }
 }
@@ -526,72 +557,100 @@ fn split_toml_key(key: &str) -> Vec<String> {
     segments
 }
 
-/// Return false when the manifest is not valid JSON.
+/// Read `package.json` and `vcpkg.json`. Return false for invalid JSON or an
+/// unexpected shape.
 fn parse_json_dependencies(
     contents: &str,
     path: &str,
     output: &mut BTreeSet<(String, String)>,
 ) -> bool {
-    let Ok(document) = serde_json::from_str::<Value>(contents) else {
+    let Ok(Value::Object(document)) = serde_json::from_str::<Value>(contents) else {
         return false;
     };
+    let mut complete = true;
     for section in [
         "dependencies",
         "devDependencies",
         "peerDependencies",
+        "optionalDependencies",
         "overrides",
     ] {
-        if let Some(dependencies) = document.get(section).and_then(Value::as_object) {
+        if let Some(dependencies) = document.get(section) {
+            complete &= collect_json_dependencies(dependencies, path, output);
+        }
+    }
+    // vcpkg features carry their own dependency lists.
+    if let Some(features) = document.get("features").and_then(Value::as_object) {
+        for dependencies in features
+            .values()
+            .filter_map(|feature| feature.get("dependencies"))
+        {
+            complete &= collect_json_dependencies(dependencies, path, output);
+        }
+    }
+    complete
+}
+
+fn collect_json_dependencies(
+    dependencies: &Value,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) -> bool {
+    match dependencies {
+        Value::Object(dependencies) => {
             for name in dependencies.keys() {
                 output.insert((name.clone(), path.to_owned()));
             }
+            true
         }
-    }
-    if let Some(dependencies) = document.get("dependencies").and_then(Value::as_array) {
         // vcpkg entries are either a name or an object carrying `name`.
-        for name in dependencies
-            .iter()
-            .filter_map(|entry| entry.as_str().or_else(|| entry.get("name")?.as_str()))
-        {
-            output.insert((name.to_owned(), path.to_owned()));
+        Value::Array(dependencies) => {
+            let mut complete = true;
+            for entry in dependencies {
+                match entry
+                    .as_str()
+                    .or_else(|| entry.get("name").and_then(Value::as_str))
+                {
+                    Some(name) => {
+                        output.insert((name.to_owned(), path.to_owned()));
+                    }
+                    None => complete = false,
+                }
+            }
+            complete
         }
+        _ => false,
     }
-    true
 }
 
-fn parse_cmake_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("find_package(") || lower.starts_with("find_package (") {
-            if let Some(name) = line
-                .split_once('(')
-                .and_then(|(_, args)| {
-                    args.trim_start()
-                        .split(|character: char| character.is_whitespace() || character == ')')
-                        .next()
-                })
-                .filter(|name| !name.is_empty())
-            {
-                output.insert((name.trim_matches('"').to_owned(), path.to_owned()));
-            }
-        } else if lower.starts_with("pkg_check_modules(")
-            || lower.starts_with("pkg_check_modules (")
-        {
-            let args = line
-                .split_once('(')
-                .map(|(_, args)| args.trim())
-                .unwrap_or("");
-            let mut words = args.split(|character: char| {
-                character.is_whitespace() || matches!(character, ')' | ';')
-            });
-            let _prefix = words.next();
-            for name in words.filter(|word| {
-                !word.is_empty()
-                    && !matches!(
+/// Return false when the file links or fetches dependencies through commands
+/// whose arguments are not resolved here.
+fn parse_cmake_dependencies(
+    contents: &str,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) -> bool {
+    let mut complete = true;
+    for (command, arguments) in cmake_commands(contents) {
+        let mut words = arguments
+            .split(|character: char| character.is_whitespace() || character == ';')
+            .map(|word| word.trim_matches('"'))
+            .filter(|word| !word.is_empty());
+        match command.to_ascii_lowercase().as_str() {
+            "find_package" => match words.next() {
+                Some(name) => {
+                    output.insert((name.to_owned(), path.to_owned()));
+                }
+                None => complete = false,
+            },
+            "pkg_check_modules" | "pkg_search_module" => {
+                let _prefix = words.next();
+                for name in words.filter(|word| {
+                    !matches!(
                         *word,
                         "REQUIRED"
                             | "QUIET"
+                            | "GLOBAL"
                             | "IMPORTED_TARGET"
                             | "NO_CMAKE_PATH"
                             | "NO_CMAKE_ENVIRONMENT_PATH"
@@ -600,14 +659,87 @@ fn parse_cmake_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(S
                             | "NO_CMAKE_BUILDS_PATH"
                             | "NO_CMAKE_SYSTEM_PACKAGE_REGISTRY"
                     )
-            }) {
-                output.insert((name.trim_matches('"').to_owned(), path.to_owned()));
+                }) {
+                    output.insert((name.to_owned(), path.to_owned()));
+                }
+            }
+            "target_link_libraries"
+            | "link_libraries"
+            | "find_library"
+            | "fetchcontent_declare"
+            | "externalproject_add"
+            | "cpmaddpackage" => {
+                complete = false;
+            }
+            // Included scripts are not scanned; bare module names ship with CMake.
+            "include" => {
+                complete &=
+                    !words.any(|word| word.contains(['/', '$']) || word.ends_with(".cmake"));
+            }
+            _ => {}
+        }
+    }
+    complete
+}
+
+/// Return each `name(arguments)` command, which may span lines.
+fn cmake_commands(contents: &str) -> Vec<(String, String)> {
+    let mut commands = Vec::new();
+    let mut word = String::new();
+    let mut arguments = String::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut characters = contents.chars();
+    while let Some(character) = characters.next() {
+        if character == '#' && !quoted {
+            // Drop a line comment but keep the line break as a separator.
+            for skipped in characters.by_ref() {
+                if skipped == '\n' {
+                    break;
+                }
+            }
+            if depth > 0 {
+                arguments.push('\n');
+            }
+        } else if depth == 0 {
+            if character == '(' {
+                depth = 1;
+            } else if character.is_ascii_alphanumeric() || character == '_' {
+                word.push(character);
+            } else if matches!(character, '\n' | '\r') {
+                word.clear();
+            }
+        } else {
+            match character {
+                '\\' => {
+                    arguments.push(character);
+                    arguments.extend(characters.next());
+                    continue;
+                }
+                '"' => quoted = !quoted,
+                '(' if !quoted => depth += 1,
+                ')' if !quoted => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                commands.push((std::mem::take(&mut word), std::mem::take(&mut arguments)));
+            } else {
+                arguments.push(character);
             }
         }
     }
+    if depth > 0 {
+        commands.push((word, arguments));
+    }
+    commands
 }
 
-fn parse_make_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
+/// Return false when flags come from a helper program or an included file.
+fn parse_make_dependencies(
+    contents: &str,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) -> bool {
     for token in contents.split_whitespace() {
         if let Some(name) = token.strip_prefix("-l") {
             let name = name.trim_matches(|character: char| {
@@ -618,6 +750,14 @@ fn parse_make_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(St
             }
         }
     }
+    !contents.contains("pkg-config")
+        && !contents.contains("--libs")
+        && !contents.lines().any(|line| {
+            matches!(
+                line.split_whitespace().next(),
+                Some("include" | "-include" | "sinclude")
+            )
+        })
 }
 
 fn scan_source(contents: &str, path: &str, scan: &mut Scan) {

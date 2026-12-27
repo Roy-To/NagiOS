@@ -1114,6 +1114,122 @@ fn port_readiness_lists_dotted_key_and_inline_table_cargo_dependencies() {
 }
 
 #[test]
+fn port_readiness_lists_dependencies_from_other_manifest_forms() {
+    for (label, manifest, contents, expected) in [
+        (
+            "cargo-underscore",
+            "Cargo.toml",
+            "[dev_dependencies]\na = \"1\"\n[build_dependencies]\nb = \"1\"\n",
+            &["a", "b"][..],
+        ),
+        (
+            "npm-optional",
+            "package.json",
+            r#"{"optionalDependencies":{"fsevents":"2"}}"#,
+            &["fsevents"],
+        ),
+        (
+            "vcpkg-feature",
+            "vcpkg.json",
+            r#"{"features":{"tls":{"description":"TLS","dependencies":["openssl"]}}}"#,
+            &["openssl"],
+        ),
+        (
+            "cmake-multiline",
+            "CMakeLists.txt",
+            "find_package( # GUI )\n  Qt5\n  REQUIRED)\nPKG_CHECK_MODULES (GTK REQUIRED\n  gtk4\n  \"glib-2.0\")\n# find_package(Commented)\n",
+            &["Qt5", "glib-2.0", "gtk4"],
+        ),
+        (
+            "make-lowercase",
+            "makefile",
+            "LDLIBS = -lssl\n",
+            &["ssl"],
+        ),
+        (
+            "make-gnu",
+            "GNUmakefile",
+            "LDLIBS = -lcrypto\n",
+            &["crypto"],
+        ),
+    ] {
+        let fixture = PortingFixture::new(&format!("manifest-{label}"));
+        fixture.write(manifest, contents);
+        let report = readiness_report(&fixture);
+        assert_eq!(dependency_names(&report), expected, "{label}");
+        assert_eq!(report["manifests"], serde_json::json!([manifest]));
+        assert_eq!(report["analysis"]["truncated"], false, "{label}");
+        assert_eq!(report["analysis"]["conclusion"], "requires-review");
+    }
+}
+
+#[test]
+fn port_readiness_requires_review_when_manifest_dependencies_are_not_fully_read() {
+    for (label, manifest, contents) in [
+        ("meson", "meson.build", "project('x', 'c')\n"),
+        ("conan-py", "conanfile.py", "\n"),
+        ("conan-txt", "conanfile.txt", "\n"),
+        ("go", "go.mod", "module x\n"),
+        ("maven", "pom.xml", "<project/>\n"),
+        ("gradle", "build.gradle", "\n"),
+        ("gradle-kts", "build.gradle.kts", "\n"),
+        ("cargo-inline", "Cargo.toml", "dependencies = {\n}\n"),
+        ("json-shape", "package.json", "[]"),
+        ("json-section", "package.json", r#"{"dependencies":"x"}"#),
+        ("vcpkg-entry", "vcpkg.json", r#"{"dependencies":[{}]}"#),
+        (
+            "cmake-link",
+            "CMakeLists.txt",
+            "target_link_libraries(app\n ssl)\n",
+        ),
+        (
+            "cmake-include",
+            "CMakeLists.txt",
+            "include(cmake/deps.cmake)\n",
+        ),
+        ("cmake-open", "CMakeLists.txt", "find_package("),
+        (
+            "make-pkg-config",
+            "Makefile",
+            "LIBS = $(shell pkg-config --libs gtk4)\n",
+        ),
+        ("make-include", "Makefile", "-include deps.mk\n"),
+    ] {
+        let fixture = PortingFixture::new(&format!("unread-{label}"));
+        fixture.write(manifest, contents);
+        assert_incomplete(&readiness_report(&fixture), "could not be fully read");
+    }
+}
+
+#[test]
+fn port_readiness_keeps_the_no_boundary_conclusion_for_fully_read_manifests() {
+    for (label, manifest, contents) in [
+        (
+            "cargo",
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nmetadata = { a = [\"{\"] }\n[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = [\n] }\n[features]\nstd = []\n",
+        ),
+        ("npm", "package.json", r#"{"name":"x","dependencies":{}}"#),
+        ("vcpkg", "vcpkg.json", r#"{"dependencies":[]}"#),
+        (
+            "cmake",
+            "CMakeLists.txt",
+            "project(x C)\ninclude(CTest)\nadd_executable(x main.c)\n",
+        ),
+        ("make", "Makefile", "x: main.c\n\tcc -o x main.c\n"),
+    ] {
+        let fixture = PortingFixture::new(&format!("complete-{label}"));
+        fixture.write(manifest, contents);
+        let report = readiness_report(&fixture);
+        assert_eq!(
+            report["analysis"]["conclusion"], "no-known-boundary-detected",
+            "{label}"
+        );
+        assert_eq!(report["analysis"]["truncated"], false, "{label}");
+    }
+}
+
+#[test]
 fn port_readiness_bounds_nested_inline_tables() {
     let fixture = PortingFixture::new("nested-inline-tables");
     let depth = 50_000;
@@ -1133,7 +1249,7 @@ fn port_readiness_requires_review_when_a_file_could_not_be_inspected() {
 
     let fixture = PortingFixture::new("uninspected-manifest");
     fixture.write("package.json", "{ not json");
-    assert_incomplete(&readiness_report(&fixture), "could not be parsed");
+    assert_incomplete(&readiness_report(&fixture), "could not be fully read");
 }
 
 #[cfg(unix)]
