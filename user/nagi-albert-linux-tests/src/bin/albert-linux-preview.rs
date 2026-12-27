@@ -530,6 +530,55 @@ mod tests {
     }
 
     #[test]
+    fn locale_switch_repaints_loading_status_without_restarting_navigation() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("wheel -360").unwrap();
+        preview.command("request https://example.test/ja").unwrap();
+        let active = preview.state.active_tab_id().unwrap();
+        let request_id = preview.pending[&active].id;
+        let original_page = preview.page();
+        let english = preview.frame().unwrap();
+
+        preview.command("language ja-JP").unwrap();
+        let localized = preview.frame().unwrap();
+        assert_ne!(&english[187 * STRIDE..], &localized[187 * STRIDE..]);
+        assert_eq!(preview.status_label(), "読み込み中");
+        assert_eq!(preview.state.active_tab_id(), Some(active));
+        assert_eq!(preview.pending[&active].id, request_id);
+        assert_eq!(preview.page(), original_page);
+        assert_eq!(preview.scroll(), 3);
+
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.status_label(), "表示済み");
+        assert_eq!(preview.url(), SECOND_PAGE);
+        assert_eq!(preview.scroll(), 0);
+        assert!(preview.pending.is_empty());
+    }
+
+    #[test]
+    fn locale_switch_preserves_the_keyboard_selected_history_row() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("address https://example.test/ja").unwrap();
+        preview.command("key ctrl 35").unwrap();
+        preview.command("key 108").unwrap();
+        let english = preview.frame().unwrap();
+
+        preview.command("language ja-JP").unwrap();
+        let localized = preview.frame().unwrap();
+        let heading = 69 * STRIDE..78 * STRIDE;
+        let rows = 84 * STRIDE..168 * STRIDE;
+        assert_ne!(&english[heading.clone()], &localized[heading]);
+        assert_eq!(&english[rows.clone()], &localized[rows]);
+        assert_eq!(preview.url(), SECOND_PAGE);
+
+        preview.command("key 28").unwrap();
+        assert!(preview.panel.is_none());
+        assert_eq!(preview.url(), FIRST_PAGE);
+    }
+
+    #[test]
     fn tabs_keep_independent_scroll_until_their_page_changes() {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
