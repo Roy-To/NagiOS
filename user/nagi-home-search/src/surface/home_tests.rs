@@ -673,7 +673,7 @@ fn localized_home_tiles_keep_their_drawn_label_bound_to_the_same_app_id() {
         (Locale::JaJp, "ファイル", "ノート"),
     ] {
         let frame = ready(locale, known.clone()).frame();
-        let (image, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+        let (image, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
         for (id, label) in [(files_id, files), (notes_id, notes)] {
             let row = frame.rows.iter().find(|row| row.app_id == id).unwrap();
             assert_eq!(row.name, label);
@@ -796,14 +796,14 @@ fn home_focus_and_click_target_return_when_the_selected_app_title_fits() {
     let app_id = installed[0].descriptor.app_id;
     let mut frame = ready(Locale::JaJp, installed).frame();
     frame.rows[0].selected = false;
-    let (plain, _) = super::home::draw_home_with_targets(&frame, 50, 200);
+    let (plain, _, _) = super::home::draw_home_with_targets(&frame, 50, 200);
     frame.rows[0].selected = true;
-    let (narrow, targets) = super::home::draw_home_with_targets(&frame, 50, 200);
+    let (narrow, targets, _) = super::home::draw_home_with_targets(&frame, 50, 200);
     assert!(targets.is_empty());
     assert!(!narrow.shows_selection);
     assert!(narrow.rgba8 == plain.rgba8);
 
-    let (wide, targets) = super::home::draw_home_with_targets(&frame, 320, 200);
+    let (wide, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);
     assert!(wide.shows_selection);
     let (x, y) = find(&wide, "カレンダー", ColorRole::TextPrimary).expect("visible app title");
     let [target] = targets.as_slice() else {
