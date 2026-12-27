@@ -16,8 +16,8 @@ use libnagi::{
     InputEvent, INPUT_EVENT_KEY, INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE,
     INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
-use nagi_localization::{text, Locale};
-use nagi_ui::{ColorRole, ThemeMode, TypeRole};
+use nagi_localization::text;
+use nagi_ui::{ColorRole, TypeRole};
 
 pub(crate) const PRODUCT_SETTINGS_WIDTH: i32 = libnagi::SURFACE_WIDTH as i32;
 pub(crate) const PRODUCT_SETTINGS_HEIGHT: i32 = libnagi::SURFACE_HEIGHT as i32;
