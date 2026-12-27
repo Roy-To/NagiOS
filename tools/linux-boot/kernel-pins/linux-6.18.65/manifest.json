@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "purpose": "L11-4 Linux 0.1 x86_64 development kernel input",
+  "selection": {
+    "decision": "DEC-077",
+    "selection_date": "2026-11-25",
+    "series_policy": "LTS",
+    "version": "6.18.65",
+    "upstream_release_date": "2026-11-23",
+    "selection_basis": "kernel.org listed 6.18.65 as the current longterm release on the selection date",
+    "series_projected_end_of_support": "2028-12"
+  },
+  "source": {
+    "project": "Linux kernel",
+    "version": "6.18.65",
+    "archive": "linux-6.18.65.tar.xz",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.65.tar.xz",
+    "size_bytes": 155483608,
+    "sha256": "c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d",
+    "local_archive_sha256_matches_upstream_list": true,
+    "upstream_checksums_url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc",
+    "upstream_checksums_sha256": "1a0155ed6f79651fdb1a55eaeee9cb3d2d4b35b61fc539f6bbdcb4f4de49b190",
+    "detached_signature": {
+      "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.65.tar.sign",
+      "signer": "Greg Kroah-Hartman",
+      "expected_fingerprint": "647F28654894E3BD457199BE38DBBDC86092693E",
+      "verification_command": "xz -cd linux-6.18.65.tar.xz | gpg --verify linux-6.18.65.tar.sign -",
+      "verified_during_generation": false
+    },
+    "downstream_patches": []
+  },
+  "configuration": {
+    "architecture": "x86_64",
+    "kbuild_arch": "x86",
+    "base_defconfig": "arch/x86/configs/x86_64_defconfig",
+    "base_defconfig_sha256": "f157c1c162578abba4d6e9490aef0588e26aaa2331f47023fda03c42e7c66f02",
+    "fragment": "nagi-x86_64.config.fragment",
+    "fragment_sha256": "09bf9a090749fa27564e34d9f9ae5b80a4c6993c214502ac99c70853a1d7f707",
+    "full_config": "x86_64.config",
+    "full_config_sha256": "7f91cc433a619aeb90ad3314f1cd7be5a29c3c6ba7e4dd21022f9e944cc5ef12",
+    "previous_full_config_sha256": "197864794fa2c650f3e920b59656d3d9c765a37ced889af30c53ee2abf9e56c9",
+    "generation": [
+      "make -C \"$source_root\" ARCH=x86 x86_64_defconfig",
+      "env KCONFIG_CONFIG=\"$source_root/.config\" \"$source_root/scripts/kconfig/merge_config.sh\" -m \"$source_root/.config\" \"$fragment\"",
+      "make -C \"$source_root\" ARCH=x86 olddefconfig",
+      "make -s -C \"$source_root\" ARCH=x86 kernelrelease"
+    ],
+    "required_symbols": {
+      "CONFIG_BLK_DEV_INITRD": "y",
+      "CONFIG_BINFMT_ELF": "y",
+      "CONFIG_VIRTIO_BLK": "y",
+      "CONFIG_EXT4_FS": "y",
+      "CONFIG_DM_VERITY": "y",
+      "CONFIG_DRM_BOCHS": "y",
+      "CONFIG_DRM_FBDEV_EMULATION": "y",
+      "CONFIG_FB": "y",
+      "CONFIG_FB_CORE": "y",
+      "CONFIG_FB_DEVICE": "y",
+      "CONFIG_SECURITY_LANDLOCK": "y",
+      "CONFIG_LSM": "landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf",
+      "CONFIG_NAMESPACES": "y",
+      "CONFIG_TMPFS": "y",
+      "CONFIG_USER_NS": "y"
+    },
+    "verified_generation_environment": {
+      "workflow": ".github/workflows/l11-4-kernel-6.18.65-gcc13.yml",
+      "workflow_run_id": "46266114822",
+      "workflow_run_attempt": 1,
+      "source_commit": "f7abbee2dc6041846e08e48968d99cdc89c19e1a",
+      "runner": "ubuntu-24.04",
+      "runner_image_version": "20261122.23.1",
+      "architecture": "x86_64",
+      "compiler_command": "x86_64-linux-gnu-gcc",
+      "compiler_version": "13.3.0",
+      "gcc_package_version": "13.3.0-6ubuntu2~24.04.1",
+      "gnu_make": "4.3",
+      "binutils_version": "2.42"
+    },
+    "config_result": "kernelrelease reported 6.18.65; all 35 fragment entries exactly matched after GCC 13.3.0 olddefconfig; generated config SHA-256 7f91cc433a619aeb90ad3314f1cd7be5a29c3c6ba7e4dd21022f9e944cc5ef12"
+  },
+  "verified_build": {
+    "status": "success",
+    "workflow_run_id": "46266114822",
+    "workflow_run_attempt": 1,
+    "source_commit": "f7abbee2dc6041846e08e48968d99cdc89c19e1a",
+    "artifact_id": "15311693701",
+    "artifact_name": "linux-6.18.65-x86_64-gcc13-46266114822-1",
+    "artifact_size_bytes": 15845786,
+    "build_receipt_sha256": "bf9ecc751d4487e13afa3d3c64ae8772365eab3f4e242260bc684bfeb71795ef",
+    "toolchain_manifest_sha256": "54f7307e28fdda8119b7ad6e710b8f16d01e39c331b744652c8aeaae96b000b8",
+    "checksums_file_sha256": "a959c59adbc2e208dc6fe4bb18383acb748a15d65e1cb9b6905115a7a78c7418",
+    "bzimage_sha256": "e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e",
+    "system_map_sha256": "df34dcf09ad1080b6a4de79c7c30bed82a7f048a4c40ad554a9e4f14e8beece4",
+    "module_count": 9,
+    "module_regular_file_count": 22,
+    "module_symlink_count_excluded": 1,
+    "qemu_started": false,
+    "linux_image_acceptance": false
+  },
+  "acceptance": {
+    "kernel_build_performed": true,
+    "qemu_started": false,
+    "linux_image_acceptance": false
+  }
+}

@@ -1,9 +1,12 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
-use nagi_package::{build_xapp, PackageView, MAX_PACKAGE_BYTES, SIGNATURE_BYTES};
+use nagi_package::{
+    build_xapp, PackageView, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, SIGNATURE_BYTES,
+};
 
 mod app_manifest;
 
@@ -17,7 +20,8 @@ fn main() {
         "build-signed" => build_signed(&mut args),
         "info" => {
             let path = PathBuf::from(args.next().unwrap_or_else(|| usage("missing package path")));
-            let bytes = fs::read(&path).unwrap_or_else(|error| panic!("read package: {error}"));
+            let bytes = read_bounded_file(&path, MAX_PACKAGE_BYTES)
+                .unwrap_or_else(|error| panic!("read package: {error}"));
             let package = PackageView::parse(&bytes)
                 .unwrap_or_else(|error| panic!("parse package: {error:?}"));
             println!(
@@ -36,6 +40,19 @@ fn usage(message: &str) -> ! {
     std::process::exit(2)
 }
 
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|character| {
+            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
 fn manifest_command(args: &mut impl Iterator<Item = String>) {
     if args.next().as_deref() != Some("validate") {
         usage("manifest requires the `validate` subcommand");
@@ -51,7 +68,7 @@ fn manifest_command(args: &mut impl Iterator<Item = String>) {
         .unwrap_or_else(|error| usage(&format!("invalid manifest: {error}")));
     println!(
         "PASS nagi-pkg manifest validate: {} AppId={} sdk={}.{}",
-        path.display(),
+        display_path(&path),
         manifest.app_id.0,
         manifest.sdk_contract_version.major,
         manifest.sdk_contract_version.minor
@@ -86,25 +103,14 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
     if args.next().is_some() {
         usage("too many arguments");
     }
-    let mut manifest =
-        fs::read(&manifest_path).unwrap_or_else(|error| panic!("read manifest: {error}"));
+    let mut manifest = read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES)
+        .unwrap_or_else(|error| panic!("read manifest: {error}"));
     // Manifests shared by several packages of one application omit
     // `entry=`; each package names its own ELF.
-    if !manifest
-        .split(|byte| *byte == b'\n')
-        .any(|line| line.starts_with(b"entry="))
-    {
-        let name = executable_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_else(|| usage("executable path has no file name"));
-        if !manifest.ends_with(b"\n") {
-            manifest.push(b'\n');
-        }
-        manifest.extend_from_slice(format!("entry={name}\n").as_bytes());
-    }
-    let executable =
-        fs::read(&executable_path).unwrap_or_else(|error| panic!("read executable: {error}"));
+    let name = executable_path.file_name().and_then(|name| name.to_str());
+    append_default_entry(&mut manifest, name).unwrap_or_else(|message| usage(&message));
+    let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
+        .unwrap_or_else(|error| panic!("read executable: {error}"));
     if executable.len() < 4 || &executable[..4] != b"\x7fELF" {
         usage("executable is not an ELF image");
     }
@@ -134,7 +140,7 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
     fs::write(&output, &package[..length]).unwrap_or_else(|error| panic!("write package: {error}"));
     println!(
         "PASS nagi-pkg build signed: {} AppId={} grants={}",
-        output.display(),
+        display_path(&output),
         parsed.manifest().app_id().0,
         parsed.manifest().grants().count()
     );
@@ -152,8 +158,8 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
     if args.next().is_some() {
         usage("too many arguments");
     }
-    let executable =
-        fs::read(&executable_path).unwrap_or_else(|error| panic!("read NAPP executable: {error}"));
+    let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
+        .unwrap_or_else(|error| panic!("read NAPP executable: {error}"));
     if executable.len() < 8 || &executable[..4] != b"NAPP" {
         usage("sample executable is not a NAPP artifact");
     }
@@ -187,7 +193,203 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
     println!(
         "PASS nagi-pkg build{}: {} AppId={}",
         if signed { " signed" } else { "" },
-        output.display(),
+        display_path(&output),
         parsed.manifest().app_id().0
     );
+}
+
+fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    read_bounded(&mut file, limit)
+}
+
+fn read_retrying_interrupts(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn read_bounded(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    // Allocate no more than the format limit. Probe one byte separately so an
+    // oversized input is rejected without growing the package buffer.
+    let mut bytes = vec![0; limit];
+    let mut length = 0;
+    while length < limit {
+        let count = read_retrying_interrupts(reader, &mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    if length == limit && read_retrying_interrupts(reader, &mut [0; 1])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input exceeds its byte limit",
+        ));
+    }
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
+fn append_default_entry(manifest: &mut Vec<u8>, name: Option<&str>) -> Result<(), String> {
+    if manifest
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(b"entry="))
+    {
+        return Ok(());
+    }
+    let name = name.ok_or_else(|| "executable path has no file name".to_owned())?;
+    let entry = format!("entry={name}\n");
+    let separator_length = if manifest.ends_with(b"\n") { 0 } else { 1 };
+    let completed_length = manifest
+        .len()
+        .checked_add(separator_length)
+        .and_then(|length| length.checked_add(entry.len()));
+    if completed_length.is_none_or(|length| length > MAX_MANIFEST_BYTES) {
+        return Err(format!(
+            "manifest byte limit ({MAX_MANIFEST_BYTES}) exceeded after adding entry"
+        ));
+    }
+    if separator_length != 0 {
+        manifest.push(b'\n');
+    }
+    manifest.extend_from_slice(entry.as_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::read_bounded;
+    use std::io::{self, Cursor, ErrorKind, Read};
+
+    struct InterruptOnCalls<R> {
+        inner: R,
+        calls: usize,
+        interrupt_on: Vec<usize>,
+    }
+
+    impl<R> InterruptOnCalls<R> {
+        fn new(inner: R, interrupt_on: &[usize]) -> Self {
+            Self {
+                inner,
+                calls: 0,
+                interrupt_on: interrupt_on.to_vec(),
+            }
+        }
+    }
+
+    impl<R: Read> Read for InterruptOnCalls<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.interrupt_on.contains(&self.calls) {
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
+            self.inner.read(buffer)
+        }
+    }
+
+    #[test]
+    fn bounded_reader_accepts_limit_and_rejects_one_more_byte() {
+        let mut exact = Cursor::new(b"1234");
+        let bytes = read_bounded(&mut exact, 4).expect("exact limit");
+        assert_eq!(bytes, b"1234");
+        assert!(bytes.capacity() <= 4);
+
+        let mut oversized = Cursor::new(b"12345");
+        assert_eq!(
+            read_bounded(&mut oversized, 4).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn bounded_reader_retries_interrupted_reads_and_probe() {
+        let mut reader = InterruptOnCalls::new(Cursor::new(b"1234"), &[1, 3]);
+        let bytes = read_bounded(&mut reader, 4).expect("retry interrupted reads");
+        assert_eq!(bytes, b"1234");
+    }
+
+    #[test]
+    fn bounded_reader_preserves_short_reads_through_repeated_interruptions() {
+        let chunks = b"ab".as_slice().chain(b"cd".as_slice());
+        // Interrupt twice between chunks, then once during the overflow probe.
+        let mut reader = InterruptOnCalls::new(chunks, &[2, 3, 5]);
+        assert_eq!(read_bounded(&mut reader, 4).unwrap(), b"abcd");
+        assert_eq!(reader.calls, 6);
+    }
+
+    #[test]
+    fn bounded_reader_propagates_errors_during_body_and_probe() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        // With space left the error comes from the body, at the limit from the probe.
+        for limit in [3, 2] {
+            let mut reader = b"ab".as_slice().chain(Broken);
+            assert_eq!(
+                read_bounded(&mut reader, limit).unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_reader_probes_only_one_extra_byte_even_at_zero_limit() {
+        assert!(read_bounded(&mut io::empty(), 0).unwrap().is_empty());
+        for limit in [0, 2, 4] {
+            let mut reader = Cursor::new(b"abcdef");
+            assert_eq!(
+                read_bounded(&mut reader, limit).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(reader.position(), limit as u64 + 1);
+        }
+    }
+
+    #[test]
+    fn bounded_reader_retries_interrupted_probe_before_rejecting_oversize() {
+        let mut reader = InterruptOnCalls::new(Cursor::new(b"12345"), &[2]);
+        assert_eq!(
+            read_bounded(&mut reader, 4).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
+
+#[cfg(test)]
+mod manifest_completion_tests {
+    use super::append_default_entry;
+    use nagi_package::MAX_MANIFEST_BYTES;
+
+    #[test]
+    fn default_entry_completes_only_within_manifest_limit() {
+        let suffix_length = b"\nentry=x\n".len();
+        let mut manifest = vec![b'a'; MAX_MANIFEST_BYTES - suffix_length];
+        append_default_entry(&mut manifest, Some("x")).expect("entry fits exact limit");
+        assert_eq!(manifest.len(), MAX_MANIFEST_BYTES);
+        assert!(manifest.ends_with(b"\nentry=x\n"));
+
+        let mut at_limit_without_entry = vec![b'a'; MAX_MANIFEST_BYTES];
+        let before = at_limit_without_entry.clone();
+        let error = append_default_entry(&mut at_limit_without_entry, Some("x"))
+            .expect_err("entry must not exceed manifest limit");
+        assert!(error.contains("manifest byte limit"));
+        assert_eq!(at_limit_without_entry, before);
+    }
+
+    #[test]
+    fn existing_entry_at_manifest_limit_is_preserved() {
+        let mut manifest = b"entry=existing.elf\n".to_vec();
+        manifest.resize(MAX_MANIFEST_BYTES, b'#');
+        let before = manifest.clone();
+        append_default_entry(&mut manifest, None).expect("existing entry fits");
+        assert_eq!(manifest, before);
+    }
 }

@@ -1,8 +1,11 @@
 # Nagi UI Design System Contract
 
 Status: shared user-space design and interaction foundation. The host-side
-contract is testable independently of the Nagi renderer. Target visual and
-input acceptance remains blocked until the M5 ELF loader starts the desktop.
+contract is testable independently of the Nagi renderer. On the Linux
+edition, the PID 1 desktop (`user/nagi-init`), Notes, Files and Settings
+depend on it, and Calendar can use it through an optional feature. Visual
+and input acceptance comes only from the QEMU desktop test on the release
+package.
 
 The reusable Rust API is in [`user/nagi-ui`](../../user/nagi-ui). It is a
 backend-neutral `no_std`, allocation-free crate with no external dependencies.
@@ -15,8 +18,8 @@ invoke services, or perform accessibility calls.
 Resolve semantic colors through `palette(ThemeMode::{Light,Dark})` and use
 roles such as `Canvas`, `SurfaceRaised`, `TextPrimary`, `Accent`, `Focus`, and
 `Danger`. Applications receive theme and reduced-motion preferences from the
-system setting/service when available. The M10 preview currently selects
-Light explicitly because its appearance service is not implemented.
+system setting/service when available. Linux 0.1 Settings cannot save a
+theme change, so there is no live appearance preference to receive yet.
 
 Typography roles cover caption, secondary body, labels, body, strong body,
 heading, title, monospace, and code. `FontFamily` chooses a generic system or
@@ -51,7 +54,7 @@ targets, background IDs are rejected, and closing returns the opener ID for
 the adapter to restore if it is still available. Dialog Enter/Escape behavior
 is deterministic; the app handles the resulting action.
 
-Raw device input, capabilities, display syscalls, and focus-service calls stay
+Raw device input, capabilities, display access, and focus-service calls stay
 outside this crate.
 
 ## Application shell and surfaces
@@ -85,7 +88,8 @@ operation. `AccessibleField` associates an invalid input with a stable error
 message key and rejects inconsistent or non-input relations. Shell regions
 and error surfaces also carry stable message keys. This supports future
 renderer and accessibility-service adapters; it does not claim that Nagi has
-an assistive-technology service or that current M10 exposes metadata to one.
+an assistive-technology service or that the 0.1 desktop exposes metadata to
+one.
 
 ## First-party integration
 
@@ -101,16 +105,17 @@ Add `nagi-ui` as a local path dependency. At the app boundary:
 5. Include role/state metadata alongside rendered components.
 
 When a service is unavailable, inject a test adapter or preserve the app's
-current behavior behind the same local interface. Do not add a kernel syscall
-or make the shared UI crate depend on a compositor, localization catalog, AI,
-Capability policy, or Servo.
+current behavior behind the same local interface. Do not add a Linux kernel
+change or make the shared UI crate depend on a compositor, localization
+catalog, AI, Capability policy, or Servo.
 
 ## Verification boundary
 
 `cargo run -p nagi-ui --example component_gallery` builds and runs the public
 API gallery, including keyboard activation and a Japanese command query. It
 is a host-side contract/demo harness, not target rendering evidence. Host
-tests, Nagi target compilation, and QEMU guest acceptance are reported
-separately. The current M10 QEMU preview stops at the existing M5 empty-PT_TLS
-loader failure before UI startup; this workstream does not change kernel or
-loader ownership or claim target visual/input acceptance.
+tests, Linux target compilation, and QEMU guest acceptance are reported
+separately. This workstream does not change PID 1 display or input ownership
+and does not claim target visual/input acceptance. The M10 QEMU preview and
+its M5 loader blocker belonged to the frozen own kernel
+([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)).

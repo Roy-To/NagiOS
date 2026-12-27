@@ -42,7 +42,7 @@ where
     }
 
     pub fn refresh(&mut self) -> Result<(), FilesError> {
-        match self.app.refresh(&self.service) {
+        match self.app.refresh(&mut self.service) {
             Ok(()) => {
                 self.last_feedback_error = None;
                 Ok(())
@@ -56,12 +56,12 @@ where
 
     pub fn navigate(&mut self, location: Location) -> Result<(), FilesError> {
         self.last_feedback_error = None;
-        self.app.navigate(&self.service, location)
+        self.app.navigate(&mut self.service, location)
     }
 
     pub fn navigate_parent(&mut self) -> Result<bool, FilesError> {
         self.last_feedback_error = None;
-        self.app.navigate_parent(&self.service)
+        self.app.navigate_parent(&mut self.service)
     }
 
     /// Creates a folder through FilesService. If creation succeeds but the
@@ -288,7 +288,7 @@ where
     /// Lists restorable provider trash entries through FilesService's
     /// Enumerate authorization. The screen can use the returned resource IDs
     /// to offer a restore action without exposing permanent deletion here.
-    pub fn list_trash(&self) -> Result<Vec<TrashEntry>, FilesError> {
+    pub fn list_trash(&mut self) -> Result<Vec<TrashEntry>, FilesError> {
         self.service.list_trash()
     }
 
@@ -350,6 +350,23 @@ where
         self.app.state.select(id, additive)
     }
 
+    /// Selects the visible resource row under an app-local pixel position.
+    /// The caller maps the shared surface-contract input event to these
+    /// coordinates; this method does not decode or authorize transport input.
+    pub fn select_resource_at(
+        &mut self,
+        bounds: FilesCanvasRect,
+        x: i32,
+        y: i32,
+    ) -> Result<Option<crate::ResourceId>, FilesError> {
+        let content_bounds = self.content_bounds(bounds);
+        let id = crate::canvas::hit_test_resource(content_bounds, &self.app.state.layout(), x, y);
+        if let Some(id) = id {
+            self.select(id, false)?;
+        }
+        Ok(id)
+    }
+
     pub fn clear_selection(&mut self) {
         self.last_feedback_error = None;
         self.app.state.clear_selection();
@@ -387,17 +404,7 @@ where
         empty_message: &str,
         locale: Locale,
     ) {
-        let status_height = if self.last_feedback_error.is_some() && bounds.height >= 24 {
-            22
-        } else {
-            0
-        };
-        let content_bounds = FilesCanvasRect::new(
-            bounds.x,
-            bounds.y,
-            bounds.width,
-            bounds.height - status_height,
-        );
+        let content_bounds = self.content_bounds(bounds);
         draw_three_pane(
             canvas,
             content_bounds,
@@ -405,7 +412,10 @@ where
             empty_message,
             locale,
         );
-        if let Some(error) = self.last_feedback_error.filter(|_| status_height > 0) {
+        if let Some(error) = self
+            .last_feedback_error
+            .filter(|_| content_bounds.height < bounds.height)
+        {
             let message = localization::error_message(locale, &FilesError::new(error));
             canvas.text(
                 FilesCanvasRect::new(
@@ -419,6 +429,20 @@ where
                 ColorRole::TextPrimary,
             );
         }
+    }
+
+    fn content_bounds(&self, bounds: FilesCanvasRect) -> FilesCanvasRect {
+        let status_height = if self.last_feedback_error.is_some() && bounds.height >= 24 {
+            22
+        } else {
+            0
+        };
+        FilesCanvasRect::new(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height - status_height,
+        )
     }
 
     fn focused_selected_entry(&self) -> Result<Option<FileEntry>, FilesError> {

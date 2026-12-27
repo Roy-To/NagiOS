@@ -16,6 +16,8 @@
 
 ---
 
+> **2026-11-25 1.0製品方針:** [DEC-021の純正アプリ最低機能B案](product-decisions/DEC-021-roadmap-0.5-1.0.md#2026-11-25-純正アプリの最低機能-b案1112)を参照する。日常・業務の実用性と純正アプリ間の連携を優先し、個別の1.0優先・最小機能案はPROVISIONALとして扱う。本書のPhase／M-APPと[0.2仕様 §27](Nagi_OS_0.2_Codex_Implementation_Spec.md#27-first-party-software-target-for-02)の対象・受入・着手条件を引き継ぐ。
+
 ## 0. この文書の目的
 
 この文書は、Nagi OS に搭載する純正アプリケーション群と、それらを成立させる Nagi Platform 共通基盤を実装するための最終実装指示書である。
@@ -1402,6 +1404,8 @@ Workspace / Continue / Ask Nagi / Capture を中心にし、Desktop dashboard �
 ---
 
 # 55. Terminal v0.2
+
+> **2026-12-23 注記:** 0.2 の Terminal の範囲は [DEC-130](product-decisions/DEC-130-terminal-0.2-scope.md) で組み込みコマンドだけに狭めた（外部プログラム・PTY・パイプ・タブ・画面分割・複数セッション・Natural／Assisted Surface・AI は 0.2 に入れない）。この章のそのほかの内容は 0.3 以降の候補である。詳しくは [Terminal 0.2 設計書](architecture/terminal-0.2-design.md) を参照。
 
 ## 55.1 Purpose
 

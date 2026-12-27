@@ -6,6 +6,8 @@
 
 mod model;
 mod service;
+#[cfg(test)]
+mod storage_redaction_tests;
 mod store;
 
 pub use model::*;

@@ -2,10 +2,10 @@
 //!
 //! The Notes store executes a complete NoteStore operation through one
 //! `UserStorageRootAdapter::with_live_root_effect` callback. Its object I/O
-//! delegates to the borrowed `ProfileRootEffect` and never reacquires C1.
+//! uses the borrowed C1 root or the Linux owner's reserved-object view.
 
 #[cfg(target_os = "linux")]
-use super::linux_profile_backend::LinuxProfileStorageRoot;
+use super::linux_profile_backend::{map_object_failure, LinuxProfileStorageRoot};
 use super::{
     same_candidate, summary, validate_candidate, NoteStore, StoreError, MAX_STORED_NOTE_BYTES,
 };
@@ -21,7 +21,8 @@ use nagi_identity_session::{
 use nagi_model::ObjectId;
 #[cfg(target_os = "linux")]
 use nagi_profile_volume_notes_owner::{
-    AppStorageKind, ProfileVolumeNotesBundle, ProfileVolumeNotesOwnerError,
+    AppStorageKind, NotesObject, NotesObjectError, ProfileVolumeNotesBundle,
+    ProfileVolumeNotesOwnerError,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -222,13 +223,7 @@ where
     authorizer: A,
     binding: ProfileRootNotesBinding,
     #[cfg(target_os = "linux")]
-    linux_attachment: Option<LinuxNotesAttachment>,
-}
-
-#[cfg(target_os = "linux")]
-struct LinuxNotesAttachment {
-    bundle: ProfileVolumeNotesBundle,
-    root: std::sync::Arc<LinuxProfileStorageRoot>,
+    linux_root: Option<std::sync::Arc<LinuxProfileStorageRoot>>,
 }
 
 impl<B, C, A> C1ProfileRootNotesInput<B, C, A>
@@ -265,7 +260,7 @@ where
             authorizer,
             binding,
             #[cfg(target_os = "linux")]
-            linux_attachment: None,
+            linux_root: None,
         })
     }
 
@@ -277,26 +272,16 @@ where
     /// this from a NoteStore effect or from a C1 root-effect callback: it
     /// acquires a separate lease and would re-enter the session gate.
     pub fn read_object_one_lease(&mut self, object_id: ObjectId) -> Result<Vec<u8>, StoreError> {
-        let mut operation = || {
-            let access = IdentityAccessContext::new(&self.identity, &self.caller);
-            self.storage
-                .read_object(
-                    &access,
-                    &self.root,
-                    &self.profile_id,
-                    object_id,
-                    &mut self.authorizer,
-                )
-                .map_err(map_root_failure)
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(attachment) = self.linux_attachment.as_ref() {
-            return match attachment.bundle.with_active(operation) {
-                Ok(result) => result,
-                Err(error) => Err(map_bundle_store_failure(error)),
-            };
-        }
-        operation()
+        let access = IdentityAccessContext::new(&self.identity, &self.caller);
+        self.storage
+            .read_object(
+                &access,
+                &self.root,
+                &self.profile_id,
+                object_id,
+                &mut self.authorizer,
+            )
+            .map_err(map_root_failure)
     }
 
     /// One isolated root operation through the existing adapter. Do not call
@@ -306,27 +291,17 @@ where
         object_id: ObjectId,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        let mut operation = || {
-            let access = IdentityAccessContext::new(&self.identity, &self.caller);
-            self.storage
-                .write_object(
-                    &access,
-                    &self.root,
-                    &self.profile_id,
-                    object_id,
-                    bytes,
-                    &mut self.authorizer,
-                )
-                .map_err(map_root_failure)
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(attachment) = self.linux_attachment.as_ref() {
-            return match attachment.bundle.with_active(operation) {
-                Ok(result) => result,
-                Err(error) => Err(map_bundle_store_failure(error)),
-            };
-        }
-        operation()
+        let access = IdentityAccessContext::new(&self.identity, &self.caller);
+        self.storage
+            .write_object(
+                &access,
+                &self.root,
+                &self.profile_id,
+                object_id,
+                bytes,
+                &mut self.authorizer,
+            )
+            .map_err(map_root_failure)
     }
 }
 
@@ -370,62 +345,41 @@ where
         )
         .map_err(ProfileRootNotesInputError::Binding)?;
 
-        let (mut input, linux_root) = bundle
-            .with_duplicated_object_directory(|object_directory| {
-                use super::linux_profile_backend::{
-                    initialize_notes_index, LinuxProfileStorageBackend,
-                };
-
-                let startup_directory = rustix::io::fcntl_dupfd_cloexec(&object_directory, 0)
-                    .map_err(|_| {
-                        ProfileRootNotesInputError::Root(StorageRootFailure::Unavailable)
-                    })?;
-                let backend = LinuxProfileStorageBackend::from_authenticated_identity_fd(
-                    object_directory,
-                    &identity,
-                    &caller,
-                    &requested_profile,
-                    io_budget,
-                )
-                .map_err(ProfileRootNotesInputError::Root)?;
-                let linux_root = backend.root_for_durability();
-                let mut input = Self::open(
-                    UserStorageRootAdapter::new(backend),
-                    identity,
-                    caller,
-                    requested_profile,
-                    notes_object_id,
-                    authorizer,
-                )?;
-                // The outer bundle callback already holds the attachment
-                // guard. Install the retained bundle after this root effect.
-                let empty = empty_profile_root_notes_object();
-                input
-                    .with_live_root_effect(|io| {
-                        initialize_notes_index(
-                            &startup_directory,
-                            notes_object_id,
-                            bundle.allows_initial_index(),
-                            &empty,
-                            io_budget,
-                            || {
-                                ProfileNotesIndex::read(io, notes_object_id)
-                                    .map(|_| ())
-                                    .map_err(|_| StorageRootFailure::Unavailable)
-                            },
-                        )
-                        .map_err(map_root_failure)
-                    })
-                    .map_err(|_| {
-                        ProfileRootNotesInputError::Root(StorageRootFailure::Unavailable)
-                    })?;
-                Ok((input, linux_root))
-            })
-            .map_err(ProfileRootNotesInputError::Bundle)??;
-        input.linux_attachment = Some(LinuxNotesAttachment {
-            bundle,
-            root: linux_root,
-        });
+        let backend = super::linux_profile_backend::LinuxProfileStorageBackend::from_authenticated_attachment(
+            bundle, &identity, &caller, &requested_profile, io_budget,
+        )
+        .map_err(ProfileRootNotesInputError::Root)?;
+        let linux_root = backend.root_for_owner_effect();
+        let mut input = Self::open(
+            UserStorageRootAdapter::new(backend),
+            identity,
+            caller,
+            requested_profile,
+            notes_object_id,
+            authorizer,
+        )?;
+        let access = IdentityAccessContext::new(&input.identity, &input.caller);
+        input
+            .storage
+            .with_live_root_effect(
+                &access,
+                &input.root,
+                &input.profile_id,
+                &mut input.authorizer,
+                |_| {
+                    Ok(linux_root.with_object(|mut object| {
+                        object.initialize(&empty_profile_root_notes_object(), |bytes| {
+                            ProfileNotesIndex::decode(bytes)
+                                .map(|_| ())
+                                .map_err(|_| NotesObjectError::Unavailable)
+                        })
+                    }))
+                },
+            )
+            .map_err(ProfileRootNotesInputError::Root)?
+            .map_err(ProfileRootNotesInputError::Bundle)?
+            .map_err(|error| ProfileRootNotesInputError::Root(map_object_failure(error)))?;
+        input.linux_root = Some(linux_root);
         Ok(input)
     }
 }
@@ -441,71 +395,85 @@ where
         &mut self,
         effect: impl FnOnce(&mut dyn ProfileRootNotesObjectIo) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        let operation = || {
-            let access = IdentityAccessContext::new(&self.identity, &self.caller);
-            self.storage
-                .with_live_root_effect(
-                    &access,
-                    &self.root,
-                    &self.profile_id,
-                    &mut self.authorizer,
-                    |root_effect| {
-                        let mut io = C1ProfileRootNotesObjectIo {
-                            root_effect,
-                            #[cfg(target_os = "linux")]
-                            linux_root: self
-                                .linux_attachment
-                                .as_ref()
-                                .map(|attachment| &*attachment.root),
-                        };
-                        Ok(effect(&mut io))
-                    },
-                )
-                .map_err(map_root_failure)?
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(attachment) = self.linux_attachment.as_ref() {
-            return match attachment.bundle.with_active(operation) {
-                Ok(result) => result,
-                Err(error) => Err(map_bundle_store_failure(error)),
-            };
-        }
-        operation()
+        let access = IdentityAccessContext::new(&self.identity, &self.caller);
+        self.storage
+            .with_live_root_effect(
+                &access,
+                &self.root,
+                &self.profile_id,
+                &mut self.authorizer,
+                |root_effect| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(root) = &self.linux_root {
+                        return Ok(root
+                            .with_object(|object| {
+                                effect(&mut LinuxNotesObjectIo {
+                                    object,
+                                    object_id: root.object_id(),
+                                })
+                            })
+                            .map_err(map_bundle_store_failure)
+                            .and_then(|result| result));
+                    }
+                    Ok(effect(&mut C1ProfileRootNotesObjectIo { root_effect }))
+                },
+            )
+            .map_err(map_root_failure)?
     }
 }
 
 struct C1ProfileRootNotesObjectIo<'effect, 'backend, B: ProfileStorageBackend> {
     root_effect: &'effect mut ProfileRootEffect<'backend, B>,
-    #[cfg(target_os = "linux")]
-    linux_root: Option<&'effect LinuxProfileStorageRoot>,
 }
 
 impl<B: ProfileStorageBackend> ProfileRootNotesObjectIo for C1ProfileRootNotesObjectIo<'_, '_, B> {
     fn read_object(&mut self, object_id: ObjectId) -> Result<Vec<u8>, StoreError> {
         self.root_effect
-            .read_object(ObjectId(object_id.0))
+            .read_object(object_id)
             .map_err(map_root_failure)
     }
 
     fn write_object(&mut self, object_id: ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
-        let c1_object_id = ObjectId(object_id.0);
-        #[cfg(target_os = "linux")]
-        let requires_directory_sync = self.linux_root.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let requires_directory_sync = false;
-        let result = self.root_effect.write_object(c1_object_id, bytes);
-        finish_root_write(result, requires_directory_sync, bytes, || {
-            self.root_effect.read_object(c1_object_id)
+        let result = self.root_effect.write_object(object_id, bytes);
+        finish_root_write(result, false, bytes, || {
+            self.root_effect.read_object(object_id)
         })
     }
+}
 
-    #[cfg(target_os = "linux")]
-    fn confirm_existing_object(&mut self) -> Result<(), StoreError> {
-        if let Some(root) = self.linux_root {
-            root.confirm_directory_sync()
-                .map_err(map_durable_write_failure)?;
+#[cfg(target_os = "linux")]
+struct LinuxNotesObjectIo<'owner> {
+    object: NotesObject<'owner>,
+    object_id: ObjectId,
+}
+
+#[cfg(target_os = "linux")]
+impl ProfileRootNotesObjectIo for LinuxNotesObjectIo<'_> {
+    fn read_object(&mut self, object_id: ObjectId) -> Result<Vec<u8>, StoreError> {
+        if object_id != self.object_id {
+            return Err(map_root_failure(StorageRootFailure::CrossProfile));
         }
-        Ok(())
+        self.object
+            .read()
+            .map_err(map_object_failure)
+            .map_err(map_root_failure)
+    }
+
+    fn write_object(&mut self, object_id: ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
+        if object_id != self.object_id {
+            return Err(map_root_failure(StorageRootFailure::CrossProfile));
+        }
+        self.object
+            .write(bytes)
+            .map_err(map_object_failure)
+            .map_err(map_durable_write_failure)
+    }
+
+    fn confirm_existing_object(&mut self) -> Result<(), StoreError> {
+        self.object
+            .confirm_directory_sync()
+            .map_err(map_object_failure)
+            .map_err(map_durable_write_failure)
     }
 }
 
@@ -1105,6 +1073,7 @@ pub(super) mod tests {
         binding: ProfileRootNotesBinding,
         objects: HashMap<ObjectId, Vec<u8>>,
         effect_calls: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
     }
 
     impl ProfileRootNotesEffectProvider for MemoryInput {
@@ -1115,6 +1084,7 @@ pub(super) mod tests {
             self.effect_calls.fetch_add(1, Ordering::SeqCst);
             let mut io = MemoryIo {
                 objects: &mut self.objects,
+                writes: &self.writes,
             };
             effect(&mut io)
         }
@@ -1128,6 +1098,7 @@ pub(super) mod tests {
 
     struct MemoryIo<'a> {
         objects: &'a mut HashMap<ObjectId, Vec<u8>>,
+        writes: &'a AtomicUsize,
     }
 
     impl ProfileRootNotesObjectIo for MemoryIo<'_> {
@@ -1140,6 +1111,7 @@ pub(super) mod tests {
 
         fn write_object(&mut self, object_id: ObjectId, bytes: &[u8]) -> Result<(), StoreError> {
             self.objects.insert(object_id, bytes.to_vec());
+            self.writes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1154,6 +1126,7 @@ pub(super) mod tests {
                 binding,
                 objects,
                 effect_calls: Arc::clone(&effect_calls),
+                writes: Arc::new(AtomicUsize::new(0)),
             },
             effect_calls,
         )
@@ -1225,6 +1198,170 @@ pub(super) mod tests {
         assert_eq!(store.load_revision(note.id, 1).unwrap(), Some(saved));
         assert_eq!(store.list(false).unwrap().len(), 1);
         assert_eq!(effect_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn root_note_store_roundtrips_first_commit_with_empty_paragraph_after_reopen() {
+        let binding = binding(
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            ObjectId(0xfeed_0001),
+        )
+        .unwrap();
+        let (input, _) = memory_input(binding.clone());
+        let store = ProfileRootNotesStore::new(input);
+        let mut note = NoteDocument::new(ObjectId(0x2345), "title only", Timestamp(10));
+        note.blocks.push(Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph(String::new()),
+        ));
+
+        let mut expected = note.clone();
+        expected.revision = 1;
+        assert_eq!(store.commit(&note, 0), Ok(expected.clone()));
+
+        let objects = store.input.lock().unwrap().objects.clone();
+        let reopened = ProfileRootNotesStore::new(MemoryInput {
+            binding,
+            objects,
+            effect_calls: Arc::new(AtomicUsize::new(0)),
+            writes: Arc::new(AtomicUsize::new(0)),
+        });
+        assert_eq!(reopened.load(note.id), Ok(Some(expected.clone())));
+        assert_eq!(
+            reopened.load_revision(note.id, 1),
+            Ok(Some(expected.clone()))
+        );
+        let listed = reopened.list(false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, note.id);
+        assert_eq!(listed[0].title, "title only");
+        assert_eq!(listed[0].revision, 1);
+        assert!(!listed[0].deleted);
+    }
+
+    #[test]
+    fn root_note_store_rejects_unreadable_updates_before_write_and_preserves_saved_revision() {
+        let binding = binding(
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            "principal_notes_a",
+            "caller_notes_a",
+            "profile_notes_a",
+            ObjectId(0xfeed_0001),
+        )
+        .unwrap();
+        let (input, _) = memory_input(binding.clone());
+        let store = ProfileRootNotesStore::new(input);
+        let mut initial = NoteDocument::new(ObjectId(0x2345), "stored title", Timestamp(10));
+        initial.blocks.push(Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph("initial readable body".to_owned()),
+        ));
+        let saved = store.commit(&initial, 0).unwrap();
+        let saved_bytes = store
+            .input
+            .lock()
+            .unwrap()
+            .objects
+            .get(&binding.notes_object_id())
+            .cloned()
+            .unwrap();
+        let writes = Arc::clone(&store.input.lock().unwrap().writes);
+        let writes_before = writes.load(Ordering::SeqCst);
+
+        let mut empty_after_body = saved.clone();
+        empty_after_body.blocks = vec![
+            Block::new(
+                ObjectId(0x2346),
+                BlockKind::Paragraph("body paragraph".to_owned()),
+            ),
+            Block::new(ObjectId(0x2347), BlockKind::Paragraph(String::new())),
+        ];
+        let mut marker_after_blank_line = saved.clone();
+        marker_after_blank_line.blocks = vec![Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph(
+                "body paragraph\n\n<!--nagi:block-id=000000000000beef-->\n".to_owned(),
+            ),
+        )];
+        let mut crlf_marker_after_blank_line = saved.clone();
+        crlf_marker_after_blank_line.blocks = vec![Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph(
+                "body paragraph\r\n\r\n<!--nagi:block-id=000000000000beef-->\r\n".to_owned(),
+            ),
+        )];
+
+        for (case, candidate) in [
+            ("empty paragraph after body", &empty_after_body),
+            (
+                "marker-like body after blank line",
+                &marker_after_blank_line,
+            ),
+            (
+                "CRLF marker-like body after blank line",
+                &crlf_marker_after_blank_line,
+            ),
+        ] {
+            assert_eq!(
+                store.commit(candidate, saved.revision),
+                Err(StoreError::InvalidDocument(
+                    "stored Markdown cannot reproduce this Notes document"
+                )),
+                "{case} must be a clear rejection, not a successful or unknown write"
+            );
+            assert_eq!(
+                store
+                    .input
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .get(&binding.notes_object_id())
+                    .map(Vec::as_slice),
+                Some(saved_bytes.as_slice()),
+                "{case} must preserve the existing profile object"
+            );
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                writes_before,
+                "{case} must not write"
+            );
+            assert_eq!(
+                store.load_revision(saved.id, saved.revision),
+                Ok(Some(saved.clone())),
+                "{case} must leave the prior revision readable"
+            );
+        }
+
+        let mut readable_update = saved.clone();
+        readable_update.blocks = vec![Block::new(
+            ObjectId(0x2346),
+            BlockKind::Paragraph("a normal readable update".to_owned()),
+        )];
+        let mut expected = readable_update.clone();
+        expected.revision = saved.revision + 1;
+        assert_eq!(
+            store.commit(&readable_update, saved.revision),
+            Ok(expected.clone())
+        );
+        let objects = store.input.lock().unwrap().objects.clone();
+        let reopened = ProfileRootNotesStore::new(MemoryInput {
+            binding,
+            objects,
+            effect_calls: Arc::new(AtomicUsize::new(0)),
+            writes: Arc::new(AtomicUsize::new(0)),
+        });
+        assert_eq!(
+            reopened.load_revision(saved.id, saved.revision),
+            Ok(Some(saved))
+        );
+        assert_eq!(reopened.load(initial.id), Ok(Some(expected)));
     }
 
     #[test]
@@ -1344,8 +1481,10 @@ pub(super) mod tests {
             ObjectId(0xfeed_0001),
             [empty_profile_root_notes_object(), vec![1]].concat(),
         );
+        let writes = AtomicUsize::new(0);
         let mut io = MemoryIo {
             objects: &mut objects,
+            writes: &writes,
         };
         assert!(matches!(
             ProfileNotesIndex::read(&mut io, ObjectId(0xfeed_0001)),

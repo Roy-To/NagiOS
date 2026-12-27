@@ -1,0 +1,4 @@
+id=org.nagi.login
+name=Nagi Login
+version=0.1.0
+entry=login.elf

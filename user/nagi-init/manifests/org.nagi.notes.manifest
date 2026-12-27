@@ -1,0 +1,5 @@
+id=org.nagi.notes
+name=Nagi Notes
+version=0.1.0
+entry=notes.elf
+surfaces=compact,expanded

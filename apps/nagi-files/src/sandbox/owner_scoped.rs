@@ -1,0 +1,2265 @@
+//! Linux Files provider whose root is borrowed from the Data owner for one
+//! complete FilesService operation. The long-lived provider stores only the
+//! owner scope reference; no root FD, directory handle or file handle escapes.
+
+use std::cell::{Cell, RefCell, RefMut};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use nagi_identity_session::SessionLeaseRevalidationHandle;
+use nagi_profile_volume_notes_owner::{
+    FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, FilesRootScope, FilesRootView,
+};
+use rustix::fs::{Mode, OFlags};
+
+use crate::backend::ListingPageBuilder;
+use crate::{
+    CancellationToken, EntryAvailability, EntryKind, FileEntry, FileName, FilesError,
+    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection,
+    ListingPage, Location, ProviderAvailability, ResourceId, TrashEntry,
+};
+
+use super::{
+    decode_kind, encode_kind, hex_decode, hex_encode, is_internal_component, map_destination_error,
+    map_io_error, next_trash_id, report_trash_recovery, system_time_seconds, valid_trash_name,
+    StoredTrash, INDEX_FILE, INTERNAL_DIR, TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE,
+    TRASH_DIR,
+};
+
+const MAX_METADATA_INDEX_BYTES: usize = 1024 * 1024;
+
+/// Owner scope that carries the actual C1 lease handle bound to that root.
+///
+/// This is not a marker asserting that another wrapper performs C1 checks.
+/// The provider obtains the handle from the same scope value and calls the
+/// real C1 gate itself before each owner callback.
+///
+/// Implementors must bind the returned handle to the exact root exposed by
+/// this value; a handle from another attachment must not be returned. Product
+/// callers should pass one owner-issued scope value that retains both.
+pub trait C1SessionBoundFilesRootScope: FilesRootScope {
+    fn c1_session_revalidation_handle(&self) -> &SessionLeaseRevalidationHandle;
+}
+
+/// Borrowed view of a single value binding an owner root and its C1 handle.
+#[doc(hidden)]
+pub struct BorrowedFilesRootScope<'scope, S: C1SessionBoundFilesRootScope + ?Sized> {
+    root_scope: &'scope S,
+}
+
+impl<'scope, S: C1SessionBoundFilesRootScope + ?Sized> BorrowedFilesRootScope<'scope, S> {
+    pub fn new(root_scope: &'scope S) -> Self {
+        Self { root_scope }
+    }
+}
+
+impl<S: C1SessionBoundFilesRootScope + ?Sized> FilesRootScope for BorrowedFilesRootScope<'_, S> {
+    fn with_files_root<R>(
+        &self,
+        effect: impl for<'view> FnOnce(FilesRootView<'view>) -> R,
+    ) -> Result<R, nagi_profile_volume_notes_owner::ProfileVolumeNotesOwnerError> {
+        self.root_scope.with_files_root(effect)
+    }
+}
+
+impl<S: C1SessionBoundFilesRootScope + ?Sized> C1SessionBoundFilesRootScope
+    for BorrowedFilesRootScope<'_, S>
+{
+    fn c1_session_revalidation_handle(&self) -> &SessionLeaseRevalidationHandle {
+        self.root_scope.c1_session_revalidation_handle()
+    }
+}
+
+/// A provider bound to an owner-issued root scope. This value contains no
+/// descriptor; every FilesService operation borrows a fresh owner view.
+/// Construction requires one scope value containing both the owner root and
+/// its opaque handle issued from a checked C1 Session. The provider itself
+/// revalidates that Session around every complete FilesService operation
+/// before entering the owner callback.
+///
+/// ```compile_fail
+/// use nagi_files::OwnerScopedSandboxProvider;
+/// use nagi_profile_volume_notes_owner::ProfileFilesRoot;
+///
+/// fn owner_scope_alone_is_not_a_c1_gate(root: ProfileFilesRoot) {
+///     let _provider = OwnerScopedSandboxProvider::new(root);
+/// }
+/// ```
+pub struct OwnerScopedSandboxProvider<S: C1SessionBoundFilesRootScope> {
+    root_scope: S,
+    recovery_reported: Cell<bool>,
+}
+
+impl<S: C1SessionBoundFilesRootScope> OwnerScopedSandboxProvider<S> {
+    pub fn new(root_scope: S) -> Self {
+        Self {
+            root_scope,
+            recovery_reported: Cell::new(false),
+        }
+    }
+}
+
+impl<S: C1SessionBoundFilesRootScope> FilesystemProvider for OwnerScopedSandboxProvider<S> {
+    fn with_operation_scope<R>(
+        &mut self,
+        _token: &FilesOperationScopeToken,
+        operation: impl FnOnce(&mut dyn FilesystemProvider) -> Result<R, FilesError>,
+    ) -> Result<R, FilesError>
+    where
+        Self: Sized,
+    {
+        let recovery_reported = &self.recovery_reported;
+        let root_scope = &self.root_scope;
+        root_scope
+            .c1_session_revalidation_handle()
+            .with_live_session_effect(|| {
+                root_scope.with_files_root(|root| {
+                    let mut view = OwnerScopedView::new(root, recovery_reported);
+                    operation(&mut view)
+                })
+            })
+            .map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable))?
+            .map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable))?
+    }
+
+    fn availability(&self) -> ProviderAvailability {
+        ProviderAvailability::Available
+    }
+
+    fn list(&self, location: &Location) -> Result<Vec<FileEntry>, FilesError> {
+        Err(scope_required(location))
+    }
+
+    fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
+        Err(scope_required(location))
+    }
+
+    fn read_file(&self, location: &Location, _max_bytes: usize) -> Result<Vec<u8>, FilesError> {
+        Err(scope_required(location))
+    }
+
+    fn write_file(
+        &mut self,
+        location: &Location,
+        _contents: &[u8],
+    ) -> Result<FileEntry, FilesError> {
+        Err(scope_required(location))
+    }
+
+    fn set_tags(&mut self, location: &Location, _tags: &[String]) -> Result<FileEntry, FilesError> {
+        Err(scope_required(location))
+    }
+
+    fn create_folder(
+        &mut self,
+        parent: &Location,
+        _name: &FileName,
+    ) -> Result<FileEntry, FilesError> {
+        Err(scope_required(parent))
+    }
+
+    fn rename(&mut self, source: &Location, _name: &FileName) -> Result<FileEntry, FilesError> {
+        Err(scope_required(source))
+    }
+
+    fn copy(
+        &mut self,
+        source: &Location,
+        _destination: &Location,
+        _name: &FileName,
+        _cancellation: &CancellationToken,
+    ) -> Result<FileEntry, FilesError> {
+        Err(scope_required(source))
+    }
+
+    fn move_item(
+        &mut self,
+        source: &Location,
+        _destination: &Location,
+        _name: &FileName,
+    ) -> Result<FileEntry, FilesError> {
+        Err(scope_required(source))
+    }
+
+    fn trash(&mut self, source: &Location) -> Result<TrashEntry, FilesError> {
+        Err(scope_required(source))
+    }
+
+    fn list_trash(&self) -> Result<Vec<TrashEntry>, FilesError> {
+        Err(FilesError::new(FilesErrorKind::ProviderUnavailable))
+    }
+
+    fn restore(&mut self, _id: ResourceId) -> Result<FileEntry, FilesError> {
+        Err(FilesError::new(FilesErrorKind::ProviderUnavailable))
+    }
+
+    fn permanently_delete(&mut self, _id: ResourceId) -> Result<(), FilesError> {
+        Err(FilesError::new(FilesErrorKind::ProviderUnavailable))
+    }
+}
+
+fn scope_required(location: &Location) -> FilesError {
+    FilesError::new(FilesErrorKind::ProviderUnavailable).at(location.clone())
+}
+
+struct OwnerScopedView<'root, 'report> {
+    root: FilesRootView<'root>,
+    recovery_reported: &'report Cell<bool>,
+    state: RefCell<Option<OwnerScopedState>>,
+}
+
+struct OwnerScopedState {
+    internal_exists: bool,
+    trash_exists: bool,
+    trash: Vec<StoredTrash>,
+    next_trash_id: u64,
+    tags: BTreeMap<ResourceId, Vec<String>>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum TrashStorageRequirement {
+    None,
+    InternalDirectory,
+    TrashDirectory,
+    Inconsistent,
+}
+
+fn trash_storage_requirement(internal_exists: bool, trash_exists: bool) -> TrashStorageRequirement {
+    match (internal_exists, trash_exists) {
+        (false, false) => TrashStorageRequirement::None,
+        (true, false) => TrashStorageRequirement::InternalDirectory,
+        (true, true) => TrashStorageRequirement::TrashDirectory,
+        (false, true) => TrashStorageRequirement::Inconsistent,
+    }
+}
+
+impl<'root, 'report> OwnerScopedView<'root, 'report> {
+    fn new(root: FilesRootView<'root>, recovery_reported: &'report Cell<bool>) -> Self {
+        Self {
+            root,
+            recovery_reported,
+            state: RefCell::new(None),
+        }
+    }
+
+    /// Load metadata only after FilesService has entered this operation's
+    /// capability-authorized provider path. The state is retained only for
+    /// this callback-scoped owner view.
+    fn ensure_state(&self) -> Result<RefMut<'_, OwnerScopedState>, FilesError> {
+        if self.state.borrow().is_none() {
+            let should_report_recovery = !self.recovery_reported.get();
+            let state = self.load_state(should_report_recovery)?;
+            *self.state.borrow_mut() = Some(state);
+            self.recovery_reported.set(true);
+        }
+        Ok(RefMut::map(self.state.borrow_mut(), |state| {
+            state.as_mut().expect("owner-scoped state was initialized")
+        }))
+    }
+
+    fn load_state(&self, report_recovery: bool) -> Result<OwnerScopedState, FilesError> {
+        let (internal_exists, trash_exists) = match self.root.metadata(Path::new(INTERNAL_DIR)) {
+            Ok(metadata) if metadata.kind == FilesRootEntryKind::Directory => {
+                let trash_exists = match self.root.metadata(&internal_path(TRASH_DIR)) {
+                    Ok(metadata) if metadata.kind == FilesRootEntryKind::Directory => true,
+                    Ok(_) => return Err(FilesError::new(FilesErrorKind::SandboxEscape)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(map_io_error(error)),
+                };
+                (true, trash_exists)
+            }
+            Ok(_) => return Err(FilesError::new(FilesErrorKind::SandboxEscape)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
+            Err(error) => return Err(map_io_error(error)),
+        };
+
+        let tags = if internal_exists {
+            load_tags_index(&self.root)?
+        } else {
+            BTreeMap::new()
+        };
+        let trash = if internal_exists {
+            load_trash_index(&self.root, trash_exists, report_recovery)?
+        } else {
+            Vec::new()
+        };
+        let next_trash_id = next_trash_id(&trash);
+        Ok(OwnerScopedState {
+            internal_exists,
+            trash_exists,
+            trash,
+            next_trash_id,
+            tags,
+        })
+    }
+
+    fn public_path(&self, location: &Location) -> Result<PathBuf, FilesError> {
+        if location
+            .components()
+            .next()
+            .is_some_and(is_internal_component)
+        {
+            return Err(FilesError::new(FilesErrorKind::SandboxEscape).at(location.clone()));
+        }
+        Ok(path_for(location))
+    }
+
+    fn public_metadata(&self, location: &Location) -> Result<FilesRootMetadata, FilesError> {
+        self.root
+            .metadata(&self.public_path(location)?)
+            .map_err(|error| map_io_error(error).at(location.clone()))
+    }
+
+    fn checked_destination(
+        &self,
+        parent: &Location,
+        name: &FileName,
+    ) -> Result<(PathBuf, Location), FilesError> {
+        let parent_path = self.public_path(parent)?;
+        let parent_metadata = self
+            .root
+            .metadata(&parent_path)
+            .map_err(|error| map_io_error(error).at(parent.clone()))?;
+        if parent_metadata.kind != FilesRootEntryKind::Directory {
+            return Err(FilesError::new(FilesErrorKind::NotDirectory).at(parent.clone()));
+        }
+        if is_internal_component(name.as_str()) {
+            return Err(FilesError::new(FilesErrorKind::SandboxEscape));
+        }
+        let target = parent.join(name);
+        let target_path = path_for(&target);
+        match self.root.metadata(&target_path) {
+            Ok(_) => Err(FilesError::new(FilesErrorKind::Conflict).at(target)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((target_path, target)),
+            Err(error) => Err(map_io_error(error).at(target)),
+        }
+    }
+
+    fn entry_from_metadata(
+        &self,
+        state: &OwnerScopedState,
+        location: &Location,
+        metadata: FilesRootMetadata,
+    ) -> Result<FileEntry, FilesError> {
+        let name = location
+            .file_name()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        let name = FileName::parse(name)?;
+        let kind = entry_kind(metadata.kind);
+        let id = resource_id(metadata);
+        Ok(FileEntry {
+            id,
+            name,
+            location: location
+                .parent()
+                .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?,
+            kind,
+            size_bytes: matches!(kind, EntryKind::File | EntryKind::Symlink)
+                .then_some(metadata.size_bytes),
+            created_at: metadata.created_at_seconds,
+            modified_at: metadata.modified_at_seconds,
+            tags: state.tags.get(&id).cloned().unwrap_or_default(),
+            availability: if metadata.mode & 0o222 == 0 {
+                EntryAvailability::ReadOnly
+            } else {
+                EntryAvailability::Available
+            },
+        })
+    }
+
+    fn entry_from_root_entry(
+        &self,
+        state: &OwnerScopedState,
+        parent: &Location,
+        name: &str,
+        metadata: FilesRootMetadata,
+    ) -> Result<FileEntry, FilesError> {
+        let name = FileName::parse(name)?;
+        let id = resource_id(metadata);
+        let kind = entry_kind(metadata.kind);
+        Ok(FileEntry {
+            id,
+            name,
+            location: parent.clone(),
+            kind,
+            size_bytes: matches!(kind, EntryKind::File | EntryKind::Symlink)
+                .then_some(metadata.size_bytes),
+            created_at: metadata.created_at_seconds,
+            modified_at: metadata.modified_at_seconds,
+            tags: state.tags.get(&id).cloned().unwrap_or_default(),
+            availability: if metadata.mode & 0o222 == 0 {
+                EntryAvailability::ReadOnly
+            } else {
+                EntryAvailability::Available
+            },
+        })
+    }
+
+    fn ensure_internal_dir(&self, state: &mut OwnerScopedState) -> Result<(), FilesError> {
+        if !state.internal_exists {
+            match self.root.create_directory(Path::new(INTERNAL_DIR)) {
+                Ok(()) => state.internal_exists = true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    self.verify_internal_directory()?;
+                    state.internal_exists = true;
+                }
+                Err(error) => return Err(map_io_error(error)),
+            }
+            state.tags = load_tags_index(&self.root)?;
+            state.trash = load_trash_index(&self.root, state.trash_exists, false)?;
+            state.next_trash_id = next_trash_id(&state.trash);
+        }
+        self.verify_internal_directory()
+    }
+
+    fn ensure_trash_dir(&self, state: &mut OwnerScopedState) -> Result<(), FilesError> {
+        self.ensure_internal_dir(state)?;
+        if !state.trash_exists {
+            match self.root.create_directory(&internal_path(TRASH_DIR)) {
+                Ok(()) => state.trash_exists = true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    self.verify_trash_directory()?;
+                    state.trash_exists = true;
+                }
+                Err(error) => return Err(map_io_error(error)),
+            }
+            state.trash = load_trash_index(&self.root, true, false)?;
+            state.next_trash_id = next_trash_id(&state.trash);
+        }
+        self.verify_trash_storage(state)
+    }
+
+    fn verify_internal_directory(&self) -> Result<(), FilesError> {
+        let metadata = self
+            .root
+            .metadata(Path::new(INTERNAL_DIR))
+            .map_err(map_io_error)?;
+        if metadata.kind != FilesRootEntryKind::Directory {
+            return Err(FilesError::new(FilesErrorKind::SandboxEscape));
+        }
+        Ok(())
+    }
+
+    fn verify_trash_directory(&self) -> Result<(), FilesError> {
+        self.verify_internal_directory()?;
+        let metadata = self
+            .root
+            .metadata(&internal_path(TRASH_DIR))
+            .map_err(map_io_error)?;
+        if metadata.kind != FilesRootEntryKind::Directory {
+            return Err(FilesError::new(FilesErrorKind::SandboxEscape));
+        }
+        Ok(())
+    }
+
+    fn verify_trash_storage(&self, state: &OwnerScopedState) -> Result<(), FilesError> {
+        match trash_storage_requirement(state.internal_exists, state.trash_exists) {
+            TrashStorageRequirement::None => Ok(()),
+            TrashStorageRequirement::InternalDirectory => self.verify_internal_directory(),
+            TrashStorageRequirement::TrashDirectory => self.verify_trash_directory(),
+            TrashStorageRequirement::Inconsistent => {
+                Err(FilesError::new(FilesErrorKind::SandboxEscape))
+            }
+        }
+    }
+
+    fn persist_index(
+        &self,
+        state: &OwnerScopedState,
+        items: &[StoredTrash],
+    ) -> Result<(), FilesError> {
+        self.verify_trash_storage(state)?;
+        let mut contents = String::new();
+        for item in items {
+            let original = hex_encode(item.entry.original_location.as_str().as_bytes());
+            let trash_name = hex_encode(item.trash_name.as_bytes());
+            let kind = encode_kind(item.entry.kind);
+            let size = item
+                .entry
+                .size_bytes
+                .map_or_else(|| "-".to_owned(), |size| size.to_string());
+            use std::fmt::Write as _;
+            writeln!(
+                contents,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                item.entry.id, item.entry.deleted_at, kind, size, original, trash_name
+            )
+            .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
+            if contents.len() > MAX_METADATA_INDEX_BYTES {
+                return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+            }
+        }
+        self.root
+            .write_temp_and_replace(
+                &internal_path(TEMP_INDEX_FILE),
+                &internal_path(INDEX_FILE),
+                contents.as_bytes(),
+            )
+            .map_err(map_io_error)
+    }
+
+    fn persist_tags(&self, state: &OwnerScopedState) -> Result<(), FilesError> {
+        self.verify_internal_directory()?;
+        let contents = encode_tags_index(&state.tags)?;
+        self.root
+            .write_temp_and_replace(
+                &internal_path(TEMP_TAG_INDEX_FILE),
+                &internal_path(TAG_INDEX_FILE),
+                contents.as_bytes(),
+            )
+            .map_err(map_io_error)
+    }
+
+    fn next_trash_name(&self, state: &mut OwnerScopedState) -> Result<String, FilesError> {
+        if !state.trash_exists {
+            return Err(FilesError::new(FilesErrorKind::ProviderUnavailable));
+        }
+        loop {
+            let id = state.next_trash_id;
+            state.next_trash_id = state.next_trash_id.wrapping_add(1).max(1);
+            let name = format!("{id}-{}", system_time_seconds(SystemTime::now()));
+            match self
+                .root
+                .metadata(&internal_path(&format!("{TRASH_DIR}/{name}")))
+            {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(name),
+                Err(error) => return Err(map_io_error(error)),
+            }
+        }
+    }
+
+    fn restore_to(&self, id: ResourceId, destination: &Location) -> Result<FileEntry, FilesError> {
+        let target = {
+            let mut state = self.ensure_state()?;
+            self.verify_trash_storage(&state)?;
+            let index = state
+                .trash
+                .iter()
+                .position(|item| item.entry.id == id)
+                .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
+            let item = state.trash[index].clone();
+            let trash_path = internal_path(&format!("{TRASH_DIR}/{}", item.trash_name));
+            let trash_metadata = self.root.metadata(&trash_path).map_err(map_io_error)?;
+            if !matches!(
+                trash_metadata.kind,
+                FilesRootEntryKind::RegularFile | FilesRootEntryKind::Directory
+            ) {
+                return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+            }
+            if trash_metadata.kind == FilesRootEntryKind::Directory {
+                self.root
+                    .validate_tree_mounts(&trash_path)
+                    .map_err(map_io_error)?;
+            }
+            let (destination_path, target) = self.checked_restore_destination(destination)?;
+            self.root
+                .rename_without_replacement(&trash_path, &destination_path)
+                .map_err(|error| map_destination_error(error).at(target.clone()))?;
+            state.trash.remove(index);
+            self.persist_index(&state, &state.trash)
+                .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target.clone()))?;
+            target
+        };
+        self.metadata(&target)
+    }
+
+    fn checked_restore_destination(
+        &self,
+        destination: &Location,
+    ) -> Result<(PathBuf, Location), FilesError> {
+        let name = destination
+            .file_name()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        let parent = destination
+            .parent()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        let name = FileName::parse(name)?;
+        self.checked_destination(&parent, &name)
+    }
+
+    fn restore_destination(&self, item: &TrashEntry) -> Result<Location, FilesError> {
+        let original = &item.original_location;
+        let parent = original
+            .parent()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        match self.root.metadata(&self.public_path(&parent)?) {
+            Ok(metadata) if metadata.kind == FilesRootEntryKind::Directory => Ok(original.clone()),
+            Ok(_) => Err(FilesError::new(FilesErrorKind::NotDirectory).at(parent)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = original
+                    .file_name()
+                    .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+                Location::parse(name)
+            }
+            Err(error) => Err(map_io_error(error).at(parent)),
+        }
+    }
+}
+
+fn copy_owner_scoped(
+    view: &mut OwnerScopedView<'_, '_>,
+    source: &Location,
+    destination: &Location,
+    name: &FileName,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<FileEntry, FilesError> {
+    check_active()?;
+    let source_path = view.public_path(source)?;
+    let source_metadata = view
+        .root
+        .metadata(&source_path)
+        .map_err(|error| map_io_error(error).at(source.clone()))?;
+    match source_metadata.kind {
+        FilesRootEntryKind::Directory | FilesRootEntryKind::RegularFile => {}
+        FilesRootEntryKind::Symlink => {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+        }
+        FilesRootEntryKind::Other => {
+            return Err(FilesError::new(FilesErrorKind::UnsupportedEntry).at(source.clone()));
+        }
+    }
+    let (destination_path, target) = view.checked_destination(destination, name)?;
+    if source_metadata.kind == FilesRootEntryKind::Directory
+        && destination_path.starts_with(&source_path)
+    {
+        return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+    }
+    let result = copy_owner_scoped_path(
+        &view.root,
+        &source_path,
+        &destination_path,
+        source_metadata.kind,
+        cancellation,
+        check_active,
+    );
+    result.map_err(|error| owner_copy_error(error, &target))?;
+    view.metadata(&target)
+}
+
+#[derive(Debug)]
+enum OwnerCopyError {
+    Cancelled,
+    Activity(FilesError),
+    Io(std::io::Error),
+    PartialFailure,
+}
+
+fn owner_copy_error(error: OwnerCopyError, target: &Location) -> FilesError {
+    match error {
+        OwnerCopyError::Cancelled => FilesError::new(FilesErrorKind::Cancelled).at(target.clone()),
+        OwnerCopyError::Activity(error) => error,
+        OwnerCopyError::Io(error) => map_destination_error(error).at(target.clone()),
+        OwnerCopyError::PartialFailure => {
+            FilesError::new(FilesErrorKind::PartialFailure).at(target.clone())
+        }
+    }
+}
+
+fn poll_copy_activity(
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<(), OwnerCopyError> {
+    if cancellation.is_cancelled() {
+        return Err(OwnerCopyError::Cancelled);
+    }
+    check_active().map_err(OwnerCopyError::Activity)
+}
+
+fn copy_owner_scoped_path(
+    root: &impl OwnerCopyRoot,
+    source: &Path,
+    destination: &Path,
+    source_kind: FilesRootEntryKind,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<(), OwnerCopyError> {
+    let mut destination_created = false;
+    let result = copy_owner_scoped_tree(
+        root,
+        source,
+        destination,
+        source_kind,
+        cancellation,
+        check_active,
+        &mut destination_created,
+    );
+    if result.is_err() && destination_created && root.remove_path(destination).is_err() {
+        return Err(OwnerCopyError::PartialFailure);
+    }
+    result
+}
+
+fn copy_owner_scoped_tree(
+    root: &impl OwnerCopyRoot,
+    source: &Path,
+    destination: &Path,
+    source_kind: FilesRootEntryKind,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    destination_created: &mut bool,
+) -> Result<(), OwnerCopyError> {
+    if source_kind == FilesRootEntryKind::RegularFile {
+        return copy_owner_scoped_file(root, source, destination, cancellation, check_active);
+    }
+
+    poll_copy_activity(cancellation, check_active)?;
+    root.create_directory(destination)
+        .map_err(OwnerCopyError::Io)?;
+    *destination_created = true;
+    let mut directories = vec![(source.to_path_buf(), destination.to_path_buf())];
+    while let Some((source_directory, destination_directory)) = directories.pop() {
+        poll_copy_activity(cancellation, check_active)?;
+        let mut visit_error = None;
+        let visit_result = root.visit_directory(&source_directory, &mut |entry| {
+            if let Err(error) = poll_copy_activity(cancellation, check_active) {
+                visit_error = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let source_entry = source_directory.join(&entry.name);
+            let destination_entry = destination_directory.join(&entry.name);
+            let result = match entry.metadata.kind {
+                FilesRootEntryKind::RegularFile => copy_owner_scoped_file(
+                    root,
+                    &source_entry,
+                    &destination_entry,
+                    cancellation,
+                    check_active,
+                ),
+                FilesRootEntryKind::Directory => match root.create_directory(&destination_entry) {
+                    Ok(()) => {
+                        directories.push((source_entry, destination_entry));
+                        Ok(())
+                    }
+                    Err(error) => Err(OwnerCopyError::Io(error)),
+                },
+                FilesRootEntryKind::Symlink => Err(OwnerCopyError::Io(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+                FilesRootEntryKind::Other => {
+                    Err(OwnerCopyError::Io(std::io::ErrorKind::Unsupported.into()))
+                }
+            };
+            if let Err(error) = result {
+                visit_error = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        if let Some(error) = visit_error {
+            return Err(error);
+        }
+        visit_result.map_err(OwnerCopyError::Io)?;
+        poll_copy_activity(cancellation, check_active)?;
+        root.sync_directory(&destination_directory)
+            .map_err(OwnerCopyError::Io)?;
+    }
+    Ok(())
+}
+
+fn copy_owner_scoped_file(
+    root: &impl OwnerCopyRoot,
+    source: &Path,
+    destination: &Path,
+    cancellation: &CancellationToken,
+    check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+) -> Result<(), OwnerCopyError> {
+    poll_copy_activity(cancellation, check_active)?;
+    let mut activity_error = None;
+    let mut is_cancelled = || {
+        if cancellation.is_cancelled() {
+            return true;
+        }
+        match check_active() {
+            Ok(()) => false,
+            Err(error) => {
+                activity_error = Some(error);
+                true
+            }
+        }
+    };
+    let result = root.copy_path(source, destination, &mut is_cancelled);
+    if let Some(error) = activity_error {
+        return Err(OwnerCopyError::Activity(error));
+    }
+    if cancellation.is_cancelled() {
+        return Err(OwnerCopyError::Cancelled);
+    }
+    result.map_err(OwnerCopyError::Io)?;
+    Ok(())
+}
+
+trait OwnerCopyRoot {
+    fn create_directory(&self, path: &Path) -> std::io::Result<()>;
+    fn visit_directory(
+        &self,
+        path: &Path,
+        visitor: &mut dyn FnMut(FilesRootEntry) -> std::io::Result<()>,
+    ) -> std::io::Result<()>;
+    fn copy_path(
+        &self,
+        source: &Path,
+        destination: &Path,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<()>;
+    fn sync_directory(&self, path: &Path) -> std::io::Result<()>;
+    fn remove_path(&self, path: &Path) -> std::io::Result<()>;
+}
+
+impl OwnerCopyRoot for FilesRootView<'_> {
+    fn create_directory(&self, path: &Path) -> std::io::Result<()> {
+        FilesRootView::create_directory(self, path)
+    }
+
+    fn visit_directory(
+        &self,
+        path: &Path,
+        visitor: &mut dyn FnMut(FilesRootEntry) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        FilesRootView::visit_directory(self, path, visitor)
+    }
+
+    fn copy_path(
+        &self,
+        source: &Path,
+        destination: &Path,
+        is_cancelled: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<()> {
+        FilesRootView::copy_path(self, source, destination, is_cancelled).map(|_| ())
+    }
+
+    fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
+        FilesRootView::sync_directory(self, path)
+    }
+
+    fn remove_path(&self, path: &Path) -> std::io::Result<()> {
+        FilesRootView::remove_path(self, path)
+    }
+}
+
+impl FilesystemProvider for OwnerScopedView<'_, '_> {
+    fn availability(&self) -> ProviderAvailability {
+        ProviderAvailability::Available
+    }
+
+    fn list(&self, location: &Location) -> Result<Vec<FileEntry>, FilesError> {
+        let state = self.ensure_state()?;
+        let path = self.public_path(location)?;
+        let mut entries = self
+            .root
+            .list(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+            .into_iter()
+            .filter(|entry| !(location.is_root() && is_internal_component(&entry.name)))
+            .map(|entry| self.entry_from_root_entry(&state, location, &entry.name, entry.metadata))
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by(|left, right| {
+            (left.kind != EntryKind::Folder)
+                .cmp(&(right.kind != EntryKind::Folder))
+                .then_with(|| {
+                    left.name
+                        .as_str()
+                        .to_lowercase()
+                        .cmp(&right.name.as_str().to_lowercase())
+                })
+        });
+        Ok(entries)
+    }
+
+    fn list_page(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+    ) -> Result<ListingPage, FilesError> {
+        let mut check_active = || Ok(());
+        self.list_page_cancellable(location, cursor, direction, limit, &mut check_active)
+    }
+
+    fn list_page_cancellable(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        let state = self.ensure_state()?;
+        let path = self.public_path(location)?;
+        let mut page = ListingPageBuilder::new(cursor, direction, limit);
+        let mut conversion_error = None;
+        let mut cancellation_error = None;
+        let visited = self.root.visit_directory(&path, |entry| {
+            if let Err(error) = check_active() {
+                cancellation_error = Some(error);
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            if location.is_root() && is_internal_component(&entry.name) {
+                return Ok(());
+            }
+            match self.entry_from_root_entry(&state, location, &entry.name, entry.metadata) {
+                Ok(entry) => page.push(entry),
+                Err(error) => {
+                    conversion_error = Some(error);
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+            }
+            Ok(())
+        });
+        if let Some(error) = cancellation_error {
+            return Err(error);
+        }
+        if let Some(error) = conversion_error {
+            return Err(error);
+        }
+        visited.map_err(|error| map_io_error(error).at(location.clone()))?;
+        Ok(page.finish())
+    }
+
+    fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
+        let state = self.ensure_state()?;
+        let metadata = self.public_metadata(location)?;
+        self.entry_from_metadata(&state, location, metadata)
+    }
+
+    fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {
+        let path = self.public_path(location)?;
+        let before = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if before.kind == FilesRootEntryKind::Symlink {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(location.clone()));
+        }
+        if before.kind != FilesRootEntryKind::RegularFile {
+            return Err(FilesError::new(FilesErrorKind::IsDirectory).at(location.clone()));
+        }
+        if before.size_bytes > max_bytes as u64 {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        let mut contents = Vec::new();
+        self.root
+            .with_open_file(&path, OFlags::RDONLY, Mode::empty(), |file| {
+                let opened = file.metadata()?;
+                use std::os::unix::fs::MetadataExt;
+                if opened.dev() != before.device || opened.ino() != before.inode {
+                    return Err(std::io::Error::other("file changed during open"));
+                }
+                let mut limited = (&mut *file).take((max_bytes as u64).saturating_add(1));
+                limited.read_to_end(&mut contents)?;
+                Ok(())
+            })
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if contents.len() > max_bytes {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        Ok(contents)
+    }
+
+    fn write_file(
+        &mut self,
+        location: &Location,
+        contents: &[u8],
+    ) -> Result<FileEntry, FilesError> {
+        let path = self.public_path(location)?;
+        let before = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if before.kind == FilesRootEntryKind::Symlink {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(location.clone()));
+        }
+        if before.kind != FilesRootEntryKind::RegularFile {
+            return Err(FilesError::new(FilesErrorKind::IsDirectory).at(location.clone()));
+        }
+        self.root
+            .write_existing_file(&path, contents)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(location.clone()))?;
+        self.metadata(location)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(location.clone()))
+    }
+
+    fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
+        let entry = self.metadata(location)?;
+        {
+            let mut state = self.ensure_state()?;
+            self.ensure_internal_dir(&mut state)?;
+            let previous = state.tags.get(&entry.id).cloned();
+            if tags.is_empty() {
+                state.tags.remove(&entry.id);
+            } else {
+                state.tags.insert(entry.id, tags.to_vec());
+            }
+            if let Err(error) = self.persist_tags(&state) {
+                match previous {
+                    Some(previous) => {
+                        state.tags.insert(entry.id, previous);
+                    }
+                    None => {
+                        state.tags.remove(&entry.id);
+                    }
+                }
+                return Err(error.at(location.clone()));
+            }
+        }
+        self.metadata(location)
+    }
+
+    fn create_folder(
+        &mut self,
+        parent: &Location,
+        name: &FileName,
+    ) -> Result<FileEntry, FilesError> {
+        let (path, target) = self.checked_destination(parent, name)?;
+        self.root
+            .create_directory(&path)
+            .map_err(|error| map_destination_error(error).at(target.clone()))?;
+        self.metadata(&target)
+    }
+
+    fn rename(&mut self, source: &Location, name: &FileName) -> Result<FileEntry, FilesError> {
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation));
+        }
+        let source_path = self.public_path(source)?;
+        let source_metadata = self
+            .root
+            .metadata(&source_path)
+            .map_err(|error| map_io_error(error).at(source.clone()))?;
+        if source_metadata.kind == FilesRootEntryKind::Symlink {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+        }
+        if source_metadata.kind == FilesRootEntryKind::Directory {
+            self.root
+                .validate_tree_mounts(&source_path)
+                .map_err(|error| map_io_error(error).at(source.clone()))?;
+        } else if source_metadata.kind != FilesRootEntryKind::RegularFile {
+            return Err(FilesError::new(FilesErrorKind::UnsupportedEntry).at(source.clone()));
+        }
+        let parent = source
+            .parent()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        let (destination_path, target) = self.checked_destination(&parent, name)?;
+        self.root
+            .rename_without_replacement(&source_path, &destination_path)
+            .map_err(|error| map_destination_error(error).at(target.clone()))?;
+        self.metadata(&target)
+    }
+
+    fn copy(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+    ) -> Result<FileEntry, FilesError> {
+        let mut check_active = || Ok(());
+        copy_owner_scoped(
+            self,
+            source,
+            destination,
+            name,
+            cancellation,
+            &mut check_active,
+        )
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        copy_owner_scoped(self, source, destination, name, cancellation, check_active)
+    }
+
+    fn move_item(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+    ) -> Result<FileEntry, FilesError> {
+        let source_path = self.public_path(source)?;
+        let source_metadata = self
+            .root
+            .metadata(&source_path)
+            .map_err(|error| map_io_error(error).at(source.clone()))?;
+        if source_metadata.kind == FilesRootEntryKind::Symlink {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+        }
+        if source_metadata.kind == FilesRootEntryKind::Directory {
+            self.root
+                .validate_tree_mounts(&source_path)
+                .map_err(|error| map_io_error(error).at(source.clone()))?;
+        } else if source_metadata.kind != FilesRootEntryKind::RegularFile {
+            return Err(FilesError::new(FilesErrorKind::UnsupportedEntry).at(source.clone()));
+        }
+        let target = destination.join(name);
+        if source.is_root() || target == *source || target.is_within(source) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource));
+        }
+        let (destination_path, target) = self.checked_destination(destination, name)?;
+        self.root
+            .rename_without_replacement(&source_path, &destination_path)
+            .map_err(|error| map_destination_error(error).at(target.clone()))?;
+        self.metadata(&target)
+    }
+
+    fn trash(&mut self, source: &Location) -> Result<TrashEntry, FilesError> {
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation));
+        }
+        let source_path = self.public_path(source)?;
+        let metadata = self
+            .root
+            .metadata(&source_path)
+            .map_err(|error| map_io_error(error).at(source.clone()))?;
+        if !matches!(
+            metadata.kind,
+            FilesRootEntryKind::RegularFile | FilesRootEntryKind::Directory
+        ) {
+            return Err(FilesError::new(FilesErrorKind::UnsupportedEntry).at(source.clone()));
+        }
+        if metadata.kind == FilesRootEntryKind::Directory {
+            self.root
+                .validate_tree_mounts(&source_path)
+                .map_err(|error| map_io_error(error).at(source.clone()))?;
+        }
+        let entry = self.metadata(source)?;
+        let deleted_at = system_time_seconds(SystemTime::now());
+        let trashed = {
+            let mut state = self.ensure_state()?;
+            self.ensure_trash_dir(&mut state)?;
+            if state.trash.iter().any(|item| item.entry.id == entry.id) {
+                return Err(FilesError::new(FilesErrorKind::Conflict).at(source.clone()));
+            }
+            let trash_name = self.next_trash_name(&mut state)?;
+            let trash_path = internal_path(&format!("{TRASH_DIR}/{trash_name}"));
+            let trashed = TrashEntry {
+                id: entry.id,
+                original_location: source.clone(),
+                kind: entry.kind,
+                size_bytes: entry.size_bytes,
+                deleted_at,
+            };
+            let mut next = state.trash.clone();
+            next.push(StoredTrash {
+                entry: trashed.clone(),
+                trash_name,
+            });
+            // Unmoved rows are ignored by the index loader. The existing
+            // index must be durable before the payload can leave its source.
+            self.persist_index(&state, &next)
+                .map_err(|error| error.at(source.clone()))?;
+            self.root
+                .rename_without_replacement(&source_path, &trash_path)
+                .map_err(|error| map_destination_error(error).at(source.clone()))?;
+            #[cfg(test)]
+            super::save_crash_tests::interrupt_at("after owner-scoped trash move");
+            state.trash = next;
+            trashed
+        };
+        Ok(trashed)
+    }
+
+    fn list_trash(&self) -> Result<Vec<TrashEntry>, FilesError> {
+        let state = self.ensure_state()?;
+        self.verify_trash_storage(&state)?;
+        Ok(state.trash.iter().map(|item| item.entry.clone()).collect())
+    }
+
+    fn restore(&mut self, id: ResourceId) -> Result<FileEntry, FilesError> {
+        let item = {
+            let state = self.ensure_state()?;
+            state
+                .trash
+                .iter()
+                .find(|item| item.entry.id == id)
+                .map(|item| item.entry.clone())
+                .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+        };
+        let destination = self.restore_destination(&item)?;
+        self.restore_to(id, &destination)
+    }
+
+    fn restore_destination(&self, item: &TrashEntry) -> Result<Location, FilesError> {
+        OwnerScopedView::restore_destination(self, item)
+    }
+
+    fn restore_to(
+        &mut self,
+        id: ResourceId,
+        destination: &Location,
+    ) -> Result<FileEntry, FilesError> {
+        OwnerScopedView::restore_to(self, id, destination)
+    }
+
+    fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
+        let mut state = self.ensure_state()?;
+        self.verify_trash_storage(&state)?;
+        let index = state
+            .trash
+            .iter()
+            .position(|item| item.entry.id == id)
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
+        let item = state.trash[index].clone();
+        let trash_path = internal_path(&format!("{TRASH_DIR}/{}", item.trash_name));
+        self.root
+            .validate_tree_mounts(&trash_path)
+            .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
+        self.root
+            .remove_path(&trash_path)
+            .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
+        let mut next_trash = state.trash.clone();
+        next_trash.remove(index);
+        let previous_tags = state.tags.remove(&id);
+        self.persist_index(&state, &next_trash).map_err(|_| {
+            if let Some(tags) = previous_tags.clone() {
+                state.tags.insert(id, tags);
+            }
+            FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location.clone())
+        })?;
+        state.trash = next_trash;
+        if self.persist_tags(&state).is_err() {
+            if let Some(tags) = previous_tags {
+                state.tags.insert(id, tags);
+            }
+            return Err(
+                FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location)
+            );
+        }
+        Ok(())
+    }
+}
+
+fn path_for(location: &Location) -> PathBuf {
+    if location.is_root() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(location.as_str())
+    }
+}
+
+fn internal_path(relative: &str) -> PathBuf {
+    Path::new(INTERNAL_DIR).join(relative)
+}
+
+fn entry_kind(kind: FilesRootEntryKind) -> EntryKind {
+    match kind {
+        FilesRootEntryKind::RegularFile => EntryKind::File,
+        FilesRootEntryKind::Directory => EntryKind::Folder,
+        FilesRootEntryKind::Symlink => EntryKind::Symlink,
+        FilesRootEntryKind::Other => EntryKind::Unsupported,
+    }
+}
+
+fn resource_id(metadata: FilesRootMetadata) -> ResourceId {
+    ResourceId((u128::from(metadata.device) << 64) | u128::from(metadata.inode))
+}
+
+fn encode_tags_index(tags: &BTreeMap<ResourceId, Vec<String>>) -> Result<String, FilesError> {
+    let mut contents = String::new();
+    for (id, tags) in tags {
+        let encoded = tags
+            .iter()
+            .map(|tag| hex_encode(tag.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(",");
+        use std::fmt::Write as _;
+        writeln!(contents, "{id}\t{encoded}")
+            .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
+        if contents.len() > MAX_METADATA_INDEX_BYTES {
+            return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+        }
+    }
+    Ok(contents)
+}
+
+fn read_index_text(root: &FilesRootView<'_>, path: &Path) -> Result<Option<String>, FilesError> {
+    let metadata = match root.metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(map_io_error(error)),
+    };
+    if metadata.kind != FilesRootEntryKind::RegularFile
+        || metadata.size_bytes > MAX_METADATA_INDEX_BYTES as u64
+    {
+        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+    }
+    let mut bytes = Vec::new();
+    root.with_open_file(path, OFlags::RDONLY, Mode::empty(), |file| {
+        let mut bounded = (&mut *file).take((MAX_METADATA_INDEX_BYTES as u64).saturating_add(1));
+        bounded.read_to_end(&mut bytes)
+    })
+    .map_err(map_io_error)?;
+    if bytes.len() > MAX_METADATA_INDEX_BYTES {
+        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))
+}
+
+fn load_tags_index(
+    root: &FilesRootView<'_>,
+) -> Result<BTreeMap<ResourceId, Vec<String>>, FilesError> {
+    let Some(contents) = read_index_text(root, &internal_path(TAG_INDEX_FILE))? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut tags_by_id = BTreeMap::new();
+    for line in contents.lines() {
+        let (id, encoded_tags) = line
+            .split_once('\t')
+            .ok_or_else(|| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+        let id = u128::from_str_radix(id, 16)
+            .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+        let mut tags = Vec::new();
+        if !encoded_tags.is_empty() {
+            for encoded_tag in encoded_tags.split(',') {
+                let value = String::from_utf8(hex_decode(encoded_tag)?)
+                    .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+                let tag = crate::Tag::parse(&value)
+                    .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+                if tags
+                    .iter()
+                    .any(|existing: &String| existing == tag.as_str())
+                {
+                    return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+                }
+                tags.push(tag.as_str().to_owned());
+            }
+        }
+        if tags_by_id.insert(ResourceId(id), tags).is_some() {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+    }
+    Ok(tags_by_id)
+}
+
+fn load_trash_index(
+    root: &FilesRootView<'_>,
+    trash_exists: bool,
+    report_recovery: bool,
+) -> Result<Vec<StoredTrash>, FilesError> {
+    let Some(contents) = read_index_text(root, &internal_path(INDEX_FILE))? else {
+        return load_trash_orphans(root, trash_exists, Vec::new(), 0, report_recovery);
+    };
+    let mut dangling = 0;
+    let mut items = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    for line in contents.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() != 6 {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+        let id = u128::from_str_radix(fields[0], 16)
+            .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+        if !seen_ids.insert(ResourceId(id)) {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+        let deleted_at = fields[1]
+            .parse::<i64>()
+            .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+        let kind = decode_kind(fields[2])?;
+        let size_bytes = if fields[3] == "-" {
+            None
+        } else {
+            Some(
+                fields[3]
+                    .parse::<u64>()
+                    .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?,
+            )
+        };
+        let original = String::from_utf8(hex_decode(fields[4])?)
+            .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+        let original_location = Location::parse(&original)?;
+        if original_location.is_root()
+            || original_location
+                .components()
+                .next()
+                .is_some_and(is_internal_component)
+        {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+        let trash_name = String::from_utf8(hex_decode(fields[5])?)
+            .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
+        if !valid_trash_name(&trash_name) || !seen_names.insert(trash_name.clone()) {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+        if !trash_exists {
+            dangling += 1;
+            continue;
+        }
+        let trash_path = internal_path(&format!("{TRASH_DIR}/{trash_name}"));
+        let metadata = match root.metadata(&trash_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                dangling += 1;
+                continue;
+            }
+            Err(error) => return Err(map_io_error(error)),
+        };
+        if !matches!(
+            metadata.kind,
+            FilesRootEntryKind::RegularFile | FilesRootEntryKind::Directory
+        ) {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+        items.push(StoredTrash {
+            entry: TrashEntry {
+                id: ResourceId(id),
+                original_location,
+                kind,
+                size_bytes,
+                deleted_at,
+            },
+            trash_name,
+        });
+    }
+    load_trash_orphans(root, trash_exists, items, dangling, report_recovery)
+}
+
+fn load_trash_orphans(
+    root: &FilesRootView<'_>,
+    trash_exists: bool,
+    mut items: Vec<StoredTrash>,
+    dangling: usize,
+    report_recovery: bool,
+) -> Result<Vec<StoredTrash>, FilesError> {
+    let indexed_count = items.len();
+    if !trash_exists {
+        if report_recovery {
+            report_trash_recovery(0, dangling);
+        }
+        return Ok(items);
+    }
+    let entries = root.list(&internal_path(TRASH_DIR)).map_err(map_io_error)?;
+    let names: BTreeSet<_> = items.iter().map(|item| item.trash_name.clone()).collect();
+    let mut ids: BTreeSet<_> = items.iter().map(|item| item.entry.id).collect();
+    for entry in entries {
+        let name = entry.name.as_str();
+        if !valid_trash_name(name) {
+            continue;
+        }
+        if names.contains(name) {
+            continue;
+        }
+        let kind = match entry.metadata.kind {
+            FilesRootEntryKind::Directory => EntryKind::Folder,
+            FilesRootEntryKind::RegularFile => EntryKind::File,
+            _ => continue,
+        };
+        let id = resource_id(entry.metadata);
+        if !ids.insert(id) {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+        }
+        let original_location = Location::parse(name)?;
+        items.push(StoredTrash {
+            entry: TrashEntry {
+                id,
+                original_location,
+                kind,
+                size_bytes: (kind == EntryKind::File).then_some(entry.metadata.size_bytes),
+                deleted_at: name
+                    .split_once('-')
+                    .and_then(|(_, timestamp)| timestamp.parse().ok())
+                    .unwrap_or(0),
+            },
+            trash_name: name.to_owned(),
+        });
+    }
+    if report_recovery {
+        report_trash_recovery(items.len().saturating_sub(indexed_count), dangling);
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nagi_model::UserId;
+    use nagi_profile_volume_notes_owner::{
+        AppStorageKind, FilesRootEntry, FilesRootMetadata, ProfileFilesRoot, ProfileVolumeAppOwner,
+        ProfileVolumeNotesOwnerStatus, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    };
+    use rustix::fs::{fchown, statx, AtFlags, Gid, StatxFlags, Uid};
+    use std::fs::{self, DirBuilder, File};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const PROFILE: &str = "profile_files_owner_trash";
+    const PRINCIPAL: &str = "principal_files_owner_trash";
+
+    struct TestDataRoot(PathBuf);
+
+    impl TestDataRoot {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after the Unix epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "nagi-files-owner-trash-{}-{nonce}",
+                std::process::id()
+            ));
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create private Linux Data fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDataRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct FileSnapshot {
+        name: String,
+        metadata: FilesRootMetadata,
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct TrashTreeSnapshot {
+        internal_directory: FilesRootMetadata,
+        trash_directory: FilesRootMetadata,
+        internal_listing: Vec<FilesRootEntry>,
+        trash_listing: Vec<FilesRootEntry>,
+        index: Vec<u8>,
+        trash_files: Vec<FileSnapshot>,
+    }
+
+    fn read_file(root: &FilesRootView<'_>, path: &Path) -> io::Result<Vec<u8>> {
+        root.with_open_file(path, OFlags::RDONLY, Mode::empty(), |file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    fn trash_tree_snapshot(root: &FilesRootView<'_>) -> io::Result<TrashTreeSnapshot> {
+        let internal_directory = root.metadata(Path::new(INTERNAL_DIR))?;
+        let trash_directory = root.metadata(&internal_path(TRASH_DIR))?;
+        let mut internal_listing = root.list(Path::new(INTERNAL_DIR))?;
+        internal_listing.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut trash_listing = root.list(&internal_path(TRASH_DIR))?;
+        trash_listing.sort_by(|left, right| left.name.cmp(&right.name));
+
+        let index = read_file(root, &internal_path(INDEX_FILE))?;
+        let mut trash_files = trash_listing
+            .iter()
+            .map(|entry| {
+                let path = internal_path(&format!("{TRASH_DIR}/{}", entry.name));
+                Ok(FileSnapshot {
+                    name: entry.name.clone(),
+                    metadata: entry.metadata,
+                    bytes: read_file(root, &path)?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        trash_files.sort_by(|left, right| left.name.cmp(&right.name));
+
+        Ok(TrashTreeSnapshot {
+            internal_directory,
+            trash_directory,
+            internal_listing,
+            trash_listing,
+            index,
+            trash_files,
+        })
+    }
+
+    fn set_fixture_owner(path: &std::path::Path, mode: u32) {
+        let descriptor = File::open(path).expect("open Files fixture entry for ownership");
+        fchown(
+            &descriptor,
+            Some(Uid::from_raw(USER_FILES_APP_UID)),
+            Some(Gid::from_raw(USER_FILES_APP_GID)),
+        )
+        .expect("set Files fixture UID/GID");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("set private Files fixture mode");
+    }
+
+    #[test]
+    fn tag_index_rejects_content_above_read_limit() {
+        let mut tags = BTreeMap::new();
+        for index in 0..20_000 {
+            tags.insert(ResourceId(index), vec!["a".repeat(32)]);
+        }
+
+        assert!(matches!(
+            encode_tags_index(&tags)
+                .map(|_| ())
+                .map_err(|error| error.kind),
+            Err(FilesErrorKind::ProviderFailure)
+        ));
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FakeCopyKind {
+        Directory,
+        RegularFile,
+    }
+
+    #[derive(Default)]
+    struct FakeCopyRoot {
+        entries: RefCell<BTreeMap<PathBuf, FakeCopyKind>>,
+    }
+
+    impl FakeCopyRoot {
+        fn insert(&self, path: &str, kind: FakeCopyKind) {
+            self.entries.borrow_mut().insert(PathBuf::from(path), kind);
+        }
+
+        fn insert_deep_tree(&self, directories: usize) {
+            let mut directory = String::from("source");
+            self.insert(&directory, FakeCopyKind::Directory);
+            for level in 0..directories {
+                directory.push_str(&format!("/d{level}"));
+                self.insert(&directory, FakeCopyKind::Directory);
+            }
+            self.insert(&format!("{directory}/leaf.txt"), FakeCopyKind::RegularFile);
+        }
+
+        fn contains(&self, path: &str) -> bool {
+            self.entries.borrow().contains_key(Path::new(path))
+        }
+
+        fn metadata(kind: FakeCopyKind) -> FilesRootMetadata {
+            FilesRootMetadata {
+                kind: match kind {
+                    FakeCopyKind::Directory => FilesRootEntryKind::Directory,
+                    FakeCopyKind::RegularFile => FilesRootEntryKind::RegularFile,
+                },
+                device: 1,
+                inode: 1,
+                size_bytes: 0,
+                mode: 0,
+                uid: USER_FILES_APP_UID,
+                gid: USER_FILES_APP_GID,
+                created_at_seconds: None,
+                modified_at_seconds: None,
+            }
+        }
+    }
+
+    impl OwnerCopyRoot for FakeCopyRoot {
+        fn create_directory(&self, path: &Path) -> io::Result<()> {
+            let mut entries = self.entries.borrow_mut();
+            if entries.contains_key(path) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            entries.insert(path.to_path_buf(), FakeCopyKind::Directory);
+            Ok(())
+        }
+
+        fn visit_directory(
+            &self,
+            path: &Path,
+            visitor: &mut dyn FnMut(FilesRootEntry) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let entries = {
+                let entries = self.entries.borrow();
+                if entries.get(path) != Some(&FakeCopyKind::Directory) {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                entries
+                    .iter()
+                    .filter_map(|(child, kind)| {
+                        if child.parent() != Some(path) {
+                            return None;
+                        }
+                        Some(FilesRootEntry {
+                            name: child.file_name()?.to_str()?.to_owned(),
+                            metadata: Self::metadata(*kind),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for entry in entries {
+                visitor(entry)?;
+            }
+            Ok(())
+        }
+
+        fn copy_path(
+            &self,
+            source: &Path,
+            destination: &Path,
+            is_cancelled: &mut dyn FnMut() -> bool,
+        ) -> io::Result<()> {
+            if is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut entries = self.entries.borrow_mut();
+            if entries.get(source) != Some(&FakeCopyKind::RegularFile) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            entries.insert(destination.to_path_buf(), FakeCopyKind::RegularFile);
+            Ok(())
+        }
+
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            if self.entries.borrow().get(path) == Some(&FakeCopyKind::Directory) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::NotADirectory.into())
+            }
+        }
+
+        fn remove_path(&self, path: &Path) -> io::Result<()> {
+            self.entries
+                .borrow_mut()
+                .retain(|entry, _| !entry.starts_with(path));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn owner_scoped_copy_traverses_deep_trees_without_recursing() {
+        let root = FakeCopyRoot::default();
+        root.insert_deep_tree(160);
+        let cancellation = CancellationToken::new();
+        let mut check_active = || Ok(());
+
+        copy_owner_scoped_path(
+            &root,
+            Path::new("source"),
+            Path::new("copy"),
+            FilesRootEntryKind::Directory,
+            &cancellation,
+            &mut check_active,
+        )
+        .expect("copy the deep tree");
+
+        let mut leaf = String::from("copy");
+        for level in 0..160 {
+            leaf.push_str(&format!("/d{level}"));
+        }
+        leaf.push_str("/leaf.txt");
+        assert!(root.contains(&leaf));
+    }
+
+    #[test]
+    fn owner_scoped_copy_removes_a_partial_tree_when_the_owner_becomes_inactive() {
+        let root = FakeCopyRoot::default();
+        root.insert("source", FakeCopyKind::Directory);
+        for name in ["a", "b", "c"] {
+            root.insert(&format!("source/{name}.txt"), FakeCopyKind::RegularFile);
+        }
+        let cancellation = CancellationToken::new();
+        let mut checks = 0;
+        let mut check_active = || {
+            checks += 1;
+            if checks == 7 {
+                Err(FilesError::new(FilesErrorKind::ProviderUnavailable))
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(matches!(
+            copy_owner_scoped_path(
+                &root,
+                Path::new("source"),
+                Path::new("copy"),
+                FilesRootEntryKind::Directory,
+                &cancellation,
+                &mut check_active,
+            ),
+            Err(OwnerCopyError::Activity(_))
+        ));
+
+        assert!(!root.contains("copy"));
+        assert!(root.contains("source/a.txt"));
+        assert!(root.contains("source/b.txt"));
+        assert!(root.contains("source/c.txt"));
+    }
+
+    #[test]
+    fn owner_scoped_trash_storage_requirement_covers_each_storage_state() {
+        assert_eq!(
+            trash_storage_requirement(false, false),
+            TrashStorageRequirement::None
+        );
+        assert_eq!(
+            trash_storage_requirement(true, false),
+            TrashStorageRequirement::InternalDirectory
+        );
+        assert_eq!(
+            trash_storage_requirement(true, true),
+            TrashStorageRequirement::TrashDirectory
+        );
+        assert_eq!(
+            trash_storage_requirement(false, true),
+            TrashStorageRequirement::Inconsistent
+        );
+    }
+
+    fn with_owner_scoped_root<R>(
+        prepare: impl FnOnce(&Path, &FilesRootView<'_>) -> io::Result<()>,
+        exercise: impl FnOnce(&ProfileFilesRoot) -> R,
+    ) -> R {
+        let data_directory = TestDataRoot::new();
+        let data = File::open(&data_directory.0).expect("open Linux Data fixture");
+        assert_eq!(
+            data.metadata().unwrap().uid(),
+            0,
+            "run this fixture as root"
+        );
+        assert_eq!(data.metadata().unwrap().mode() & 0o777, 0o700);
+        let mount_id = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .expect("read the real Data fixture mount ID")
+            .stx_mnt_id;
+
+        let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
+        owner
+            .attach_linux_profile(&data, mount_id, &[0x73; 32], UserId(73), PROFILE, PRINCIPAL)
+            .expect("reserve the Files root through the C1 profile-volume owner");
+        assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Verified);
+        let files_root = owner
+            .issue_files_root()
+            .expect("issue owner-scoped Files root");
+        files_root
+            .validate_scope(PRINCIPAL, PROFILE, &data, mount_id)
+            .expect("retain principal, profile, and actual mount binding");
+
+        files_root
+            .with_active_root(|root| prepare(&data_directory.0, &root))
+            .expect("enter the active Files owner scope")
+            .expect("prepare Files fixture");
+        exercise(&files_root)
+    }
+
+    fn root_names(root: &FilesRootView<'_>) -> io::Result<Vec<String>> {
+        let mut entries = root.list(Path::new("."))?;
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(entries.into_iter().map(|entry| entry.name).collect())
+    }
+
+    fn files_root_fixture_path(data_directory: &Path) -> PathBuf {
+        data_directory
+            .join("profile-files-v1")
+            .join(PROFILE)
+            .join("root")
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_tag_capacity_rejection_preserves_the_reopenable_index() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_file_new(Path::new("item"), b"body")?;
+                let item_id = resource_id(root.metadata(Path::new("item"))?);
+                let row_size =
+                    encode_tags_index(&BTreeMap::from([(ResourceId(0), vec!["a".repeat(32)])]))
+                        .unwrap()
+                        .len();
+                let mut tags = BTreeMap::new();
+                for index in 0..(MAX_METADATA_INDEX_BYTES / row_size - 1) {
+                    tags.insert(ResourceId(index as u128), vec!["a".repeat(32)]);
+                }
+                tags.insert(item_id, vec!["original".to_owned()]);
+                let index = encode_tags_index(&tags).unwrap();
+                root.create_file_new(&internal_path(TAG_INDEX_FILE), index.as_bytes())?;
+                Ok(())
+            },
+            |files_root| {
+                let item = Location::parse("item").unwrap();
+                let recovery_reported = Cell::new(false);
+                let initial = files_root
+                    .with_active_root(|root| {
+                        let initial = read_file(&root, &internal_path(TAG_INDEX_FILE)).unwrap();
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                        let updated_tags = (0..20)
+                            .map(|index| format!("new-tag-{index:02}"))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            provider.set_tags(&item, &updated_tags).unwrap_err().kind,
+                            FilesErrorKind::ProviderFailure
+                        );
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                        initial
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        assert_eq!(
+                            read_file(&root, &internal_path(TAG_INDEX_FILE)).unwrap(),
+                            initial
+                        );
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_trash_index_failure_leaves_original_in_place() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_directory(&internal_path(TRASH_DIR))?;
+                root.create_directory(&internal_path(TEMP_INDEX_FILE))?;
+                root.create_file_new(Path::new("item"), b"original")?;
+                Ok(())
+            },
+            |files_root| {
+                let location = Location::parse("item").unwrap();
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.trash(&location).is_err());
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.list_trash().unwrap().is_empty());
+                        assert_eq!(provider.read_file(&location, 16).unwrap(), b"original");
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_trash_reopens_after_move_with_original_location_and_id() {
+        use super::super::save_crash_tests::INTERRUPT_AT;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        const AFTER_MOVE: &str = "after owner-scoped trash move";
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("folder"))?;
+                root.create_file_new(Path::new("folder/item"), b"original")?;
+                Ok(())
+            },
+            |files_root| {
+                let location = Location::parse("folder/item").unwrap();
+                let recovery_reported = Cell::new(false);
+                let original = files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        let original = provider.metadata(&location).unwrap();
+                        INTERRUPT_AT.with(|slot| slot.set(Some(AFTER_MOVE)));
+                        let result = catch_unwind(AssertUnwindSafe(|| provider.trash(&location)));
+                        assert!(result.is_err());
+                        assert_eq!(INTERRUPT_AT.with(|slot| slot.replace(None)), None);
+                        original
+                    })
+                    .unwrap();
+
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut reopened = OwnerScopedView::new(root, &recovery_reported);
+                        let entries = reopened.list_trash().unwrap();
+                        assert_eq!(entries.len(), 1);
+                        assert_eq!(entries[0].original_location, location);
+                        assert_eq!(entries[0].id, original.id);
+                        assert_eq!(
+                            reopened.restore(original.id).unwrap().child_location(),
+                            location
+                        );
+                        assert_eq!(reopened.read_file(&location, 16).unwrap(), b"original");
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_list_trash_returns_empty_without_creating_storage_on_a_fresh_root() {
+        let (listed, before, after) = with_owner_scoped_root(
+            |_, _| Ok(()),
+            |files_root| {
+                let before = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the fresh Files root");
+                let recovery_reported = Cell::new(false);
+                let listed = files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect("list an unused trash");
+                let after = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the Files root after listing trash");
+                (listed, before, after)
+            },
+        );
+
+        assert!(listed.is_empty());
+        assert_eq!(after, before);
+        assert!(after.iter().all(|name| name != INTERNAL_DIR));
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_list_trash_returns_empty_when_only_the_internal_directory_exists() {
+        let (listed, before, after) = with_owner_scoped_root(
+            |data_directory, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                set_fixture_owner(
+                    &files_root_fixture_path(data_directory).join(INTERNAL_DIR),
+                    0o700,
+                );
+                Ok(())
+            },
+            |files_root| {
+                let before = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the Files root before listing trash");
+                let recovery_reported = Cell::new(false);
+                let listed = files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect("list trash before the trash directory exists");
+                let after = files_root
+                    .with_active_root(|root| root_names(&root))
+                    .expect("enter the active Files owner scope")
+                    .expect("read the Files root after listing trash");
+                (listed, before, after)
+            },
+        );
+
+        assert!(listed.is_empty());
+        assert_eq!(after, before);
+        assert!(after.iter().all(|name| name != TRASH_DIR));
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_list_trash_rejects_internal_and_trash_non_directories() {
+        let internal_error = with_owner_scoped_root(
+            |data_directory, root| {
+                root.create_file_new(Path::new(INTERNAL_DIR), b"not a directory")?;
+                set_fixture_owner(
+                    &files_root_fixture_path(data_directory).join(INTERNAL_DIR),
+                    0o600,
+                );
+                Ok(())
+            },
+            |files_root| {
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect_err("reject a non-directory internal storage entry")
+                    .kind
+            },
+        );
+        assert_eq!(internal_error, FilesErrorKind::SandboxEscape);
+
+        let trash_error = with_owner_scoped_root(
+            |data_directory, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_file_new(&internal_path(TRASH_DIR), b"not a directory")?;
+                let root_path = files_root_fixture_path(data_directory);
+                set_fixture_owner(&root_path.join(INTERNAL_DIR), 0o700);
+                set_fixture_owner(&root_path.join(INTERNAL_DIR).join(TRASH_DIR), 0o600);
+                Ok(())
+            },
+            |files_root| {
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        OwnerScopedView::new(root, &recovery_reported).list_trash()
+                    })
+                    .expect("enter the active Files owner scope")
+                    .expect_err("reject a non-directory trash storage entry")
+                    .kind
+            },
+        );
+        assert_eq!(trash_error, FilesErrorKind::SandboxEscape);
+    }
+
+    #[test]
+    #[ignore = "requires root to verify the fixture mount ID and Files UID/GID"]
+    fn owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes()
+    {
+        let data_directory = TestDataRoot::new();
+        let data = File::open(&data_directory.0).expect("open Linux Data fixture");
+        assert_eq!(
+            data.metadata().unwrap().uid(),
+            0,
+            "run this fixture as root"
+        );
+        assert_eq!(data.metadata().unwrap().mode() & 0o777, 0o700);
+        let mount_id = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .expect("read the real Data fixture mount ID")
+            .stx_mnt_id;
+
+        let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
+        owner
+            .attach_linux_profile(&data, mount_id, &[0x73; 32], UserId(73), PROFILE, PRINCIPAL)
+            .expect("reserve the Files root through the C1 profile-volume owner");
+        assert_eq!(owner.status(), ProfileVolumeNotesOwnerStatus::Verified);
+        let files_root = owner
+            .issue_files_root()
+            .expect("issue owner-scoped Files root");
+        files_root
+            .validate_scope(PRINCIPAL, PROFILE, &data, mount_id)
+            .expect("retain principal, profile, and actual mount binding");
+
+        let root_metadata = files_root
+            .with_active_root(|root| {
+                root.with_open_dir(Path::new("."), |directory| directory.metadata())
+            })
+            .expect("enter the active Files owner scope")
+            .expect("inspect the scoped Files root");
+        assert_eq!(root_metadata.uid, USER_FILES_APP_UID);
+        assert_eq!(root_metadata.gid, USER_FILES_APP_GID);
+        assert_eq!(root_metadata.mode & 0o777, 0o700);
+
+        let indexed_name = "1700000000-1";
+        let orphan_name = "1700000000-2";
+        let dangling_name = "1700000000-3";
+        let indexed_bytes = b"indexed trash payload";
+        let orphan_bytes = b"orphan trash payload";
+        let dangling_id = ResourceId(0xdead_beef);
+
+        let (indexed_id, orphan_id) = files_root
+            .with_active_root(|root| -> io::Result<_> {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_directory(&internal_path(TRASH_DIR))?;
+                let indexed_metadata = root.create_file_new(
+                    &internal_path(&format!("{TRASH_DIR}/{indexed_name}")),
+                    indexed_bytes,
+                )?;
+                let orphan_metadata = root.create_file_new(
+                    &internal_path(&format!("{TRASH_DIR}/{orphan_name}")),
+                    orphan_bytes,
+                )?;
+                let indexed_id = resource_id(indexed_metadata);
+                let orphan_id = resource_id(orphan_metadata);
+                let index = format!(
+                    "{}\t1700000000\tf\t{}\t{}\t{}\n{}\t1700000001\tf\t-\t{}\t{}\n",
+                    indexed_id,
+                    indexed_metadata.size_bytes,
+                    hex_encode(b"indexed.txt"),
+                    hex_encode(indexed_name.as_bytes()),
+                    dangling_id,
+                    hex_encode(b"dangling.txt"),
+                    hex_encode(dangling_name.as_bytes()),
+                );
+                root.create_file_new(&internal_path(INDEX_FILE), index.as_bytes())?;
+                Ok((indexed_id, orphan_id))
+            })
+            .expect("enter the active Files owner scope")
+            .expect("prepare indexed, orphan, and dangling trash records");
+
+        // Test setup runs as boot owner. Make the internal tree match the
+        // Files process identity before exercising the read-only operation.
+        let files_path = data_directory
+            .0
+            .join("profile-files-v1")
+            .join(PROFILE)
+            .join("root");
+        set_fixture_owner(&files_path.join(INTERNAL_DIR), 0o700);
+        set_fixture_owner(&files_path.join(INTERNAL_DIR).join(TRASH_DIR), 0o700);
+        set_fixture_owner(&files_path.join(INTERNAL_DIR).join(INDEX_FILE), 0o600);
+        set_fixture_owner(
+            &files_path
+                .join(INTERNAL_DIR)
+                .join(TRASH_DIR)
+                .join(indexed_name),
+            0o600,
+        );
+        set_fixture_owner(
+            &files_path
+                .join(INTERNAL_DIR)
+                .join(TRASH_DIR)
+                .join(orphan_name),
+            0o600,
+        );
+        let before = files_root
+            .with_active_root(|root| trash_tree_snapshot(&root))
+            .expect("enter the active Files owner scope")
+            .expect("snapshot Files-UID fixture before listing");
+        assert_eq!(before.internal_directory.uid, USER_FILES_APP_UID);
+        assert_eq!(before.internal_directory.gid, USER_FILES_APP_GID);
+        assert_eq!(before.trash_directory.uid, USER_FILES_APP_UID);
+        assert_eq!(before.trash_directory.gid, USER_FILES_APP_GID);
+        assert!(before
+            .internal_listing
+            .iter()
+            .all(|entry| entry.metadata.uid == USER_FILES_APP_UID
+                && entry.metadata.gid == USER_FILES_APP_GID));
+        assert!(before
+            .trash_listing
+            .iter()
+            .all(|entry| entry.metadata.uid == USER_FILES_APP_UID
+                && entry.metadata.gid == USER_FILES_APP_GID));
+
+        let recovery_reported = Cell::new(false);
+        let listed = files_root
+            .with_active_root(|root| {
+                let provider = OwnerScopedView::new(root, &recovery_reported);
+                provider.list_trash()
+            })
+            .expect("enter the active Files owner scope")
+            .expect("read the owner-scoped trash list");
+        assert_eq!(listed.len(), 2);
+        let indexed = listed.iter().find(|entry| entry.id == indexed_id).unwrap();
+        assert_eq!(
+            indexed.original_location,
+            Location::parse("indexed.txt").unwrap()
+        );
+        assert_eq!(indexed.kind, EntryKind::File);
+        assert_eq!(indexed.size_bytes, Some(indexed_bytes.len() as u64));
+        let orphan = listed.iter().find(|entry| entry.id == orphan_id).unwrap();
+        assert_eq!(
+            orphan.original_location,
+            Location::parse(orphan_name).unwrap()
+        );
+        assert_eq!(orphan.kind, EntryKind::File);
+        assert_eq!(orphan.size_bytes, Some(orphan_bytes.len() as u64));
+        assert!(listed.iter().all(|entry| entry.id != dangling_id));
+
+        let after = files_root
+            .with_active_root(|root| trash_tree_snapshot(&root))
+            .expect("enter the active Files owner scope")
+            .expect("read back persisted trash tree");
+        assert_eq!(
+            after, before,
+            "listing trash must not write or rewrite storage"
+        );
+
+        drop(files_root);
+        drop(owner);
+        drop(data);
+        drop(data_directory);
+    }
+}

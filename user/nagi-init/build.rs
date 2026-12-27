@@ -1,11 +1,14 @@
+use nagi_package::{PackageView, MAX_PACKAGE_BYTES};
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(linux_dev_preview_smoke)");
     println!("cargo:rustc-check-cfg=cfg(linux_dev_system_mount)");
+    println!("cargo:rustc-check-cfg=cfg(linux_dev_system_verity)");
     println!("cargo:rustc-check-cfg=cfg(linux_dev_ws10)");
     println!("cargo:rustc-check-cfg=cfg(linux_dev_notes_performance)");
     println!("cargo:rustc-check-cfg=cfg(linux_desktop_dev_smoke)");
@@ -20,13 +23,50 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(linux_task24_calendar_app)");
     println!("cargo:rustc-check-cfg=cfg(nagi_release_build)");
     // Cargo reports custom profiles that inherit dev as "debug" here.
-    if env::var("PROFILE").expect("Cargo PROFILE").as_str() != "debug" {
+    let profile = env::var("PROFILE").expect("Cargo PROFILE");
+    if env::var_os("CARGO_FEATURE_LINUX_FILES_DESKTOP").is_some() && profile != "debug" {
+        panic!("linux-files-desktop is a development-only feature");
+    }
+    if env::var_os("CARGO_FEATURE_LINUX_DEV_DATA_SELECTION").is_some() && profile != "debug" {
+        panic!("linux-dev-data-selection is restricted to debug Developer Preview builds");
+    }
+    if profile != "debug" {
         println!("cargo:rustc-cfg=nagi_release_build");
     }
     println!("cargo:rerun-if-env-changed=NAGI_M16_PACKAGE");
     println!("cargo:rerun-if-env-changed=NAGI_FONT_DIR");
     println!("cargo:rerun-if-env-changed=NAGI_ACCEPTANCE_PACKAGES");
     println!("cargo:rerun-if-env-changed=NAGI_FILES_SEARCH_PACKAGE");
+    println!("cargo:rerun-if-env-changed=NAGI_DEV_SYSTEM_VERITY_ROOT_HASH");
+    println!("cargo:rerun-if-env-changed=NAGI_DEV_SYSTEM_VERITY_DATA_BLOCKS");
+    println!("cargo:rerun-if-env-changed=NAGI_DEV_SYSTEM_VERITY_SALT");
+    if let Some(root) = env::var_os("NAGI_DEV_SYSTEM_VERITY_ROOT_HASH") {
+        let root = root.to_string_lossy();
+        if root.len() != 64
+            || !root
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            panic!("NAGI_DEV_SYSTEM_VERITY_ROOT_HASH must be 64 lowercase hexadecimal characters");
+        }
+        let blocks = env::var("NAGI_DEV_SYSTEM_VERITY_DATA_BLOCKS")
+            .expect("NAGI_DEV_SYSTEM_VERITY_DATA_BLOCKS is required with a root hash");
+        if blocks.parse::<u64>().map_or(true, |value| value == 0) {
+            panic!("NAGI_DEV_SYSTEM_VERITY_DATA_BLOCKS must be a positive integer");
+        }
+        let salt = env::var("NAGI_DEV_SYSTEM_VERITY_SALT")
+            .expect("NAGI_DEV_SYSTEM_VERITY_SALT is required with a root hash");
+        if salt.len() != 64
+            || !salt
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            panic!("NAGI_DEV_SYSTEM_VERITY_SALT must be 64 lowercase hexadecimal characters");
+        }
+        println!("cargo:rustc-env=NAGI_DEV_SYSTEM_VERITY_ROOT_HASH={root}");
+        println!("cargo:rustc-env=NAGI_DEV_SYSTEM_VERITY_DATA_BLOCKS={blocks}");
+        println!("cargo:rustc-env=NAGI_DEV_SYSTEM_VERITY_SALT={salt}");
+    }
     if env::var_os("CARGO_FEATURE_ISOLATED_PROCESS_ACCEPTANCE").is_some()
         || env::var_os("CARGO_FEATURE_M19_SEARCH_IPC").is_some()
     {
@@ -39,6 +79,9 @@ fn main() {
         for entry in fs::read_dir(&packages).expect("read acceptance package directory") {
             let path = entry.expect("package entry").path();
             println!("cargo:rerun-if-changed={}", path.display());
+            if path.extension().and_then(|extension| extension.to_str()) == Some("xapp") {
+                validate_package_file(&path);
+            }
         }
     }
     if env::var_os("CARGO_FEATURE_M19_FILES_SEARCH_PRODUCTION").is_some() {
@@ -52,6 +95,7 @@ fn main() {
                 package.display()
             );
         }
+        validate_package_file(&package);
     }
     println!("cargo:rerun-if-env-changed=NAGI_TARGET_CLANG");
     println!("cargo:rerun-if-env-changed=NAGI_MESA_BUILD");
@@ -77,7 +121,11 @@ fn main() {
         fs::write(out_dir.join("linux-boot-catalog-public-key"), public_key)
             .expect("stage Linux boot catalog public key");
         println!("cargo:rerun-if-env-changed=NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256");
-        let login_pin = env::var("NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256").unwrap_or_default();
+        let login_pin = if profile == "debug" {
+            env::var("NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256").unwrap_or_default()
+        } else {
+            String::new()
+        };
         assert!(
             login_pin.is_empty()
                 || (login_pin.len() == 64
@@ -95,10 +143,9 @@ fn main() {
             .map(PathBuf::from)
             .expect("M16 requires NAGI_M16_PACKAGE from the package service build");
         println!("cargo:rerun-if-changed={}", package.display());
-        let bytes = fs::read(&package).expect("read M16 package artifact");
-        if bytes.is_empty() || bytes.len() > 8192 {
-            panic!("M16 package artifact is empty or oversized");
-        }
+        let bytes = read_bounded_file(&package, MAX_PACKAGE_BYTES)
+            .expect("read bounded M16 package artifact");
+        PackageView::parse(&bytes).expect("M16 package artifact must be a valid XAPP v1 package");
         fs::write(package_output, bytes).expect("stage M16 package artifact");
     } else {
         fs::write(package_output, []).expect("write empty M16 package placeholder");
@@ -883,6 +930,37 @@ fn main() {
             println!("cargo:rustc-link-arg-bin=nagi-init={}", output.display());
         }
     }
+}
+
+fn validate_package_file(path: &std::path::Path) {
+    let bytes = read_bounded_file(path, MAX_PACKAGE_BYTES)
+        .unwrap_or_else(|error| panic!("read bounded XAPP {}: {error}", path.display()));
+    PackageView::parse(&bytes)
+        .unwrap_or_else(|error| panic!("invalid XAPP {}: {error:?}", path.display()));
+}
+
+fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = vec![0; limit];
+    let mut length = 0;
+    while length < limit {
+        let count = file.read(&mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    if length == limit {
+        let mut extra = [0; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input exceeds its byte limit",
+            ));
+        }
+    }
+    bytes.truncate(length);
+    Ok(bytes)
 }
 
 /// Generate `system_fonts.rs`: the pinned fonts from `./nagi fetch`

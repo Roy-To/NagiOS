@@ -3,6 +3,7 @@
 use crate::tabs::TabId;
 
 pub const MAX_UPLOAD_FILES: usize = 32;
+/// Kept requests. A new one replaces the oldest that is no longer open.
 pub const MAX_UPLOAD_SESSIONS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -101,19 +102,30 @@ impl UploadsState {
         accept: Vec<String>,
         multiple: bool,
     ) -> Result<UploadRequestId, UploadError> {
-        if self.sessions.len() >= MAX_UPLOAD_SESSIONS {
-            return Err(UploadError::CapacityReached);
-        }
         let normalized_origin =
             crate::permissions::parse_origin(origin).map_err(|_| UploadError::InvalidRequest)?;
         if normalized_origin != origin || accept.len() > 32 {
             return Err(UploadError::InvalidRequest);
         }
         let id = UploadRequestId(self.next_id);
-        self.next_id = self
+        let next_id = self
             .next_id
             .checked_add(1)
             .ok_or(UploadError::IdsExhausted)?;
+        if self.sessions.len() >= MAX_UPLOAD_SESSIONS {
+            let finished = self
+                .sessions
+                .iter()
+                .position(|session| {
+                    !matches!(
+                        session.phase,
+                        UploadPhase::AwaitingSelection | UploadPhase::Selected
+                    )
+                })
+                .ok_or(UploadError::CapacityReached)?;
+            self.sessions.remove(finished);
+        }
+        self.next_id = next_id;
         let request = UploadSelectionRequest {
             id,
             tab_id,
@@ -243,6 +255,39 @@ mod tests {
         let ticket = uploads.submit(&mut runtime, id).unwrap();
         assert_eq!(ticket, UploadTicket(9));
         assert_eq!(uploads.sessions()[0].phase, UploadPhase::Submitted);
+    }
+
+    #[test]
+    fn finished_uploads_make_room_and_open_ones_are_kept() {
+        let mut runtime = TestRuntime;
+        let mut uploads = UploadsState::new();
+        let mut add = |uploads: &mut UploadsState| {
+            uploads.request_selection(
+                &mut runtime,
+                TabId(3),
+                "https://example.test",
+                Vec::new(),
+                false,
+            )
+        };
+        let ids: Vec<_> = (0..MAX_UPLOAD_SESSIONS)
+            .map(|_| add(&mut uploads).unwrap())
+            .collect();
+        let before = uploads.clone();
+        assert_eq!(add(&mut uploads), Err(UploadError::CapacityReached));
+        assert_eq!(uploads, before);
+
+        uploads.cancel(ids[4]).unwrap();
+        uploads.submit(&mut TestRuntime, ids[1]).unwrap();
+        for gone in [ids[1], ids[4]] {
+            let new = add(&mut uploads).unwrap();
+            assert_eq!(uploads.sessions().len(), MAX_UPLOAD_SESSIONS);
+            let mut sessions = uploads.sessions().iter();
+            assert!(sessions.all(|session| session.request.id != gone));
+            assert_eq!(uploads.sessions().last().unwrap().request.id, new);
+        }
+        assert_eq!(add(&mut uploads), Err(UploadError::CapacityReached));
+        uploads.submit(&mut TestRuntime, ids[0]).unwrap();
     }
 
     #[test]

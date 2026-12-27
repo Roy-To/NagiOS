@@ -497,6 +497,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-calendar-product"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libnagi",
+ "nagi-calendar-core",
+ "nagi-persistence-contract",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-capability"
 version = "0.2.0"
 dependencies = [
@@ -518,11 +530,41 @@ name = "nagi-clipboard"
 version = "0.1.0"
 
 [[package]]
+name = "nagi-data-boot-selection"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+]
+
+[[package]]
+name = "nagi-desktop-surface-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-nipc-v1-stream",
+ "nagi-sdk",
+]
+
+[[package]]
 name = "nagi-files"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "nagi-abi",
+ "nagi-desktop-surface-contract",
+ "nagi-files-inherited-fd",
+ "nagi-identity-session",
+ "nagi-profile-volume-notes-owner",
  "nagi-ui",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nagi-files-inherited-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "rustix",
 ]
 
@@ -532,6 +574,15 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "sha2",
+]
+
+[[package]]
+name = "nagi-home-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "nagi-package",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -574,7 +625,9 @@ dependencies = [
  "nagi-audio",
  "nagi-calendar-core",
  "nagi-calendar-input-adapter",
+ "nagi-calendar-product",
  "nagi-clipboard",
+ "nagi-data-boot-selection",
  "nagi-history",
  "nagi-init-package-provider",
  "nagi-init-service-call",
@@ -602,6 +655,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -611,6 +665,7 @@ dependencies = [
  "ed25519-dalek",
  "nagi-model",
  "nagi-package",
+ "nagi-sdk",
  "sha2",
 ]
 
@@ -763,6 +818,14 @@ name = "nagi-service-contract"
 version = "0.1.0"
 dependencies = [
  "nagi-capability",
+]
+
+[[package]]
+name = "nagi-settings-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1239,6 +1302,12 @@ dependencies = [
  "syn 3.0.6",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 
 [[package]]
 name = "zerotrie"

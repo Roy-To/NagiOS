@@ -15,12 +15,33 @@ use crate::{
     FilesErrorKind, FilesystemProvider, Location, ProviderAvailability, ResourceId, TrashEntry,
 };
 
+#[cfg(target_os = "linux")]
+mod owner_scoped;
+#[cfg(target_os = "linux")]
+pub use owner_scoped::{
+    BorrowedFilesRootScope, C1SessionBoundFilesRootScope, OwnerScopedSandboxProvider,
+};
+
 const INTERNAL_DIR: &str = ".nagi-files";
 const TRASH_DIR: &str = "trash";
 const INDEX_FILE: &str = "trash-index-v1";
 const TEMP_INDEX_FILE: &str = "trash-index-v1.tmp";
 const TAG_INDEX_FILE: &str = "tags-v1";
 const TEMP_TAG_INDEX_FILE: &str = "tags-v1.tmp";
+
+struct CopyActivity<'a> {
+    cancellation: &'a CancellationToken,
+    check_active: &'a mut dyn FnMut() -> Result<(), FilesError>,
+}
+
+impl CopyActivity<'_> {
+    fn poll(&mut self) -> Result<(), FilesError> {
+        if self.cancellation.is_cancelled() {
+            return Err(FilesError::new(FilesErrorKind::Cancelled));
+        }
+        (self.check_active)()
+    }
+}
 
 #[derive(Clone)]
 struct StoredTrash {
@@ -163,6 +184,12 @@ impl SandboxProvider {
     }
 
     fn remove_tree(&self, parent: &Dir, name: &str) -> Result<(), FilesError> {
+        struct RemoveDirectory {
+            directory: Dir,
+            children: Vec<String>,
+            next: usize,
+        }
+
         let metadata = match parent.symlink_metadata(name) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -174,18 +201,103 @@ impl SandboxProvider {
         } else if metadata.is_dir() {
             let directory = open_directory_relative(parent, name)?;
             self.ensure_dir_mount(&directory)?;
+            let mut children = Vec::new();
             for entry in directory.entries().map_err(map_io_error)? {
                 let entry = entry.map_err(map_io_error)?;
                 let child_name = entry
                     .file_name()
                     .into_string()
                     .map_err(|_| FilesError::new(FilesErrorKind::InvalidName))?;
-                self.remove_tree(&directory, &child_name)?;
+                FileName::parse(&child_name)?;
+                children.push(child_name);
             }
-            directory.remove_open_dir().map_err(map_io_error)
+            let mut pending = vec![RemoveDirectory {
+                directory,
+                children,
+                next: 0,
+            }];
+            while !pending.is_empty() {
+                let frame = pending.last_mut().expect("checked non-empty");
+                if frame.next == frame.children.len() {
+                    let frame = pending.pop().expect("checked non-empty");
+                    frame.directory.remove_open_dir().map_err(map_io_error)?;
+                    continue;
+                }
+                let index = pending.len() - 1;
+                let child_name = pending[index].children[pending[index].next].clone();
+                pending[index].next += 1;
+                let metadata = match pending[index].directory.symlink_metadata(&child_name) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(map_io_error(error)),
+                };
+                self.ensure_path_mount(&pending[index].directory, &child_name, &metadata)?;
+                if metadata.file_type().is_symlink() || metadata.is_file() {
+                    pending[index]
+                        .directory
+                        .remove_file(&child_name)
+                        .map_err(map_io_error)?;
+                    continue;
+                }
+                if !metadata.is_dir() {
+                    return Err(FilesError::new(FilesErrorKind::UnsupportedEntry));
+                }
+                let child = open_directory_relative(&pending[index].directory, &child_name)?;
+                self.ensure_dir_mount(&child)?;
+                let mut grandchildren = Vec::new();
+                for entry in child.entries().map_err(map_io_error)? {
+                    let entry = entry.map_err(map_io_error)?;
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| FilesError::new(FilesErrorKind::InvalidName))?;
+                    FileName::parse(&name)?;
+                    grandchildren.push(name);
+                }
+                pending.push(RemoveDirectory {
+                    directory: child,
+                    children: grandchildren,
+                    next: 0,
+                });
+            }
+            Ok(())
         } else {
             Err(FilesError::new(FilesErrorKind::UnsupportedEntry))
         }
+    }
+
+    fn copy_file_tree(
+        &self,
+        source_parent: &Dir,
+        source_name: &str,
+        destination_parent: &Dir,
+        destination_name: &str,
+        metadata: &cap_std::fs::Metadata,
+        activity: &mut CopyActivity<'_>,
+    ) -> Result<(), FilesError> {
+        let mut source_file = open_read_file(source_parent, source_name)?;
+        let opened_metadata = source_file.metadata().map_err(map_io_error)?;
+        self.ensure_file_mount(&source_file)?;
+        if !opened_metadata.is_file()
+            || self.resource_id(Path::new(source_name), metadata)
+                != self.resource_id(Path::new(source_name), &opened_metadata)
+        {
+            return Err(FilesError::new(FilesErrorKind::Conflict));
+        }
+        let mut destination_file = create_new_write_file(destination_parent, destination_name)?;
+        self.ensure_file_mount(&destination_file)?;
+        let mut buffer = Box::new([0_u8; 64 * 1024]);
+        loop {
+            activity.poll()?;
+            let read = source_file.read(buffer.as_mut()).map_err(map_io_error)?;
+            if read == 0 {
+                break;
+            }
+            destination_file
+                .write_all(&buffer[..read])
+                .map_err(map_io_error)?;
+        }
+        Ok(())
     }
 
     fn copy_tree(
@@ -194,11 +306,15 @@ impl SandboxProvider {
         source_name: &str,
         destination_parent: &Dir,
         destination_name: &str,
-        cancellation: &CancellationToken,
+        activity: &mut CopyActivity<'_>,
     ) -> Result<(), FilesError> {
-        if cancellation.is_cancelled() {
-            return Err(FilesError::new(FilesErrorKind::Cancelled));
+        struct CopyDirectory {
+            source: Dir,
+            destination: Dir,
+            children: Vec<String>,
+            next: usize,
         }
+
         let metadata = source_parent
             .symlink_metadata(source_name)
             .map_err(map_io_error)?;
@@ -207,35 +323,20 @@ impl SandboxProvider {
             return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed));
         }
         if metadata.is_file() {
-            let mut source_file = open_read_file(source_parent, source_name)?;
-            let opened_metadata = source_file.metadata().map_err(map_io_error)?;
-            self.ensure_file_mount(&source_file)?;
-            if !opened_metadata.is_file()
-                || self.resource_id(Path::new(source_name), &metadata)
-                    != self.resource_id(Path::new(source_name), &opened_metadata)
-            {
-                return Err(FilesError::new(FilesErrorKind::Conflict));
-            }
-            let mut destination_file = create_new_write_file(destination_parent, destination_name)?;
-            self.ensure_file_mount(&destination_file)?;
-            let mut buffer = [0_u8; 64 * 1024];
-            loop {
-                if cancellation.is_cancelled() {
-                    return Err(FilesError::new(FilesErrorKind::Cancelled));
-                }
-                let read = source_file.read(&mut buffer).map_err(map_io_error)?;
-                if read == 0 {
-                    break;
-                }
-                destination_file
-                    .write_all(&buffer[..read])
-                    .map_err(map_io_error)?;
-            }
-            return Ok(());
+            return self.copy_file_tree(
+                source_parent,
+                source_name,
+                destination_parent,
+                destination_name,
+                &metadata,
+                activity,
+            );
         }
         if !metadata.is_dir() {
             return Err(FilesError::new(FilesErrorKind::UnsupportedEntry));
         }
+
+        activity.poll()?;
         destination_parent
             .create_dir(destination_name)
             .map_err(map_io_error)?;
@@ -249,25 +350,127 @@ impl SandboxProvider {
         }
         let destination_directory = open_directory_relative(destination_parent, destination_name)?;
         self.ensure_dir_mount(&destination_directory)?;
+        let mut children = Vec::new();
         for entry in source_directory.entries().map_err(map_io_error)? {
-            if cancellation.is_cancelled() {
-                return Err(FilesError::new(FilesErrorKind::Cancelled));
-            }
+            activity.poll()?;
             let entry = entry.map_err(map_io_error)?;
             let child_name = entry
                 .file_name()
                 .into_string()
                 .map_err(|_| FilesError::new(FilesErrorKind::InvalidName))?;
             FileName::parse(&child_name)?;
-            self.copy_tree(
-                &source_directory,
-                &child_name,
-                &destination_directory,
-                &child_name,
-                cancellation,
-            )?;
+            children.push(child_name);
+        }
+        let mut pending = vec![CopyDirectory {
+            source: source_directory,
+            destination: destination_directory,
+            children,
+            next: 0,
+        }];
+
+        while !pending.is_empty() {
+            let frame = pending.last_mut().expect("checked non-empty");
+            if frame.next == frame.children.len() {
+                pending.pop();
+                continue;
+            }
+            let child_name = frame.children[frame.next].clone();
+            frame.next += 1;
+            let frame_index = pending.len() - 1;
+            activity.poll()?;
+            let child_metadata = pending[frame_index]
+                .source
+                .symlink_metadata(&child_name)
+                .map_err(map_io_error)?;
+            self.ensure_path_mount(&pending[frame_index].source, &child_name, &child_metadata)?;
+            if child_metadata.file_type().is_symlink() {
+                return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed));
+            }
+            if child_metadata.is_file() {
+                self.copy_file_tree(
+                    &pending[frame_index].source,
+                    &child_name,
+                    &pending[frame_index].destination,
+                    &child_name,
+                    &child_metadata,
+                    activity,
+                )?;
+                continue;
+            }
+            if !child_metadata.is_dir() {
+                return Err(FilesError::new(FilesErrorKind::UnsupportedEntry));
+            }
+            pending[frame_index]
+                .destination
+                .create_dir(&child_name)
+                .map_err(map_io_error)?;
+            let child_source = open_directory_relative(&pending[frame_index].source, &child_name)?;
+            self.ensure_dir_mount(&child_source)?;
+            let opened_metadata = child_source.dir_metadata().map_err(map_io_error)?;
+            if self.resource_id(Path::new(&child_name), &child_metadata)
+                != self.resource_id(Path::new(&child_name), &opened_metadata)
+            {
+                return Err(FilesError::new(FilesErrorKind::Conflict));
+            }
+            let child_destination =
+                open_directory_relative(&pending[frame_index].destination, &child_name)?;
+            self.ensure_dir_mount(&child_destination)?;
+            let mut grandchildren = Vec::new();
+            for entry in child_source.entries().map_err(map_io_error)? {
+                activity.poll()?;
+                let entry = entry.map_err(map_io_error)?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| FilesError::new(FilesErrorKind::InvalidName))?;
+                FileName::parse(&name)?;
+                grandchildren.push(name);
+            }
+            pending.push(CopyDirectory {
+                source: child_source,
+                destination: child_destination,
+                children: grandchildren,
+                next: 0,
+            });
         }
         Ok(())
+    }
+
+    fn copy_checked(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        let mut activity = CopyActivity {
+            cancellation,
+            check_active,
+        };
+        activity.poll()?;
+        let (source_parent, source_name) = self.public_parent(source)?;
+        let source_metadata = source_parent
+            .symlink_metadata(&source_name)
+            .map_err(map_io_error)?;
+        if source_metadata.file_type().is_symlink() {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
+        }
+        self.ensure_path_mount(&source_parent, &source_name, &source_metadata)?;
+        let (target_parent, target_location) = self.checked_destination(destination, name)?;
+        match self.copy_tree(
+            &source_parent,
+            &source_name,
+            &target_parent,
+            name.as_str(),
+            &mut activity,
+        ) {
+            Ok(()) => self.entry_from_directory(destination, &target_parent, name),
+            Err(error) => match self.remove_tree(&target_parent, name.as_str()) {
+                Ok(()) => Err(error.at(target_location)),
+                Err(_) => Err(FilesError::new(FilesErrorKind::PartialFailure).at(target_location)),
+            },
+        }
     }
 
     fn from_root_dir(root_dir: Dir, root_path: Option<PathBuf>) -> Result<Self, FilesError> {
@@ -600,7 +803,7 @@ impl SandboxProvider {
         internal_dir
             .rename(TEMP_TAG_INDEX_FILE, internal_dir, TAG_INDEX_FILE)
             .map_err(map_io_error)?;
-        Ok(())
+        sync_directory_change(internal_dir, &Location::root())
     }
 
     fn verify_internal_directory(&self) -> Result<(), FilesError> {
@@ -794,6 +997,10 @@ impl FilesystemProvider for SandboxProvider {
             self.tags.insert(entry.id, tags.to_vec());
         }
         if let Err(error) = self.persist_tags() {
+            // A failed directory sync follows the rename. Keep the visible index state.
+            if error.kind == FilesErrorKind::PartialFailure {
+                return Err(error.at(location.clone()));
+            }
             match previous {
                 Some(previous) => {
                     self.tags.insert(entry.id, previous);
@@ -850,28 +1057,19 @@ impl FilesystemProvider for SandboxProvider {
         name: &FileName,
         cancellation: &CancellationToken,
     ) -> Result<FileEntry, FilesError> {
-        let (source_parent, source_name) = self.public_parent(source)?;
-        let source_metadata = source_parent
-            .symlink_metadata(&source_name)
-            .map_err(map_io_error)?;
-        if source_metadata.file_type().is_symlink() {
-            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(source.clone()));
-        }
-        self.ensure_path_mount(&source_parent, &source_name, &source_metadata)?;
-        let (target_parent, target_location) = self.checked_destination(destination, name)?;
-        match self.copy_tree(
-            &source_parent,
-            &source_name,
-            &target_parent,
-            name.as_str(),
-            cancellation,
-        ) {
-            Ok(()) => self.entry_from_directory(destination, &target_parent, name),
-            Err(error) => match self.remove_tree(&target_parent, name.as_str()) {
-                Ok(()) => Err(error.at(target_location)),
-                Err(_) => Err(FilesError::new(FilesErrorKind::PartialFailure).at(target_location)),
-            },
-        }
+        let mut check_active = || Ok(());
+        self.copy_checked(source, destination, name, cancellation, &mut check_active)
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        self.copy_checked(source, destination, name, cancellation, check_active)
     }
 
     fn move_item(
@@ -906,12 +1104,18 @@ impl FilesystemProvider for SandboxProvider {
             }
             #[cfg(not(target_os = "linux"))]
             Err(error) if is_cross_device(&error) => {
+                let mut check_active = || Ok(());
+                let cancellation = CancellationToken::new();
+                let mut activity = CopyActivity {
+                    cancellation: &cancellation,
+                    check_active: &mut check_active,
+                };
                 match self.copy_tree(
                     &source_parent,
                     &source_name,
                     &target_parent,
                     name.as_str(),
-                    &CancellationToken::new(),
+                    &mut activity,
                 ) {
                     Ok(()) => {
                         if self.remove_tree(&source_parent, &source_name).is_err() {
@@ -955,6 +1159,9 @@ impl FilesystemProvider for SandboxProvider {
         let entry = self.metadata(source)?;
         let deleted_at = system_time_seconds(SystemTime::now());
         self.ensure_trash_dir()?;
+        if self.trash.iter().any(|item| item.entry.id == entry.id) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(source.clone()));
+        }
         let trash_name = self.next_trash_name()?;
         let stored = StoredTrash {
             entry: TrashEntry {
@@ -970,14 +1177,22 @@ impl FilesystemProvider for SandboxProvider {
             .trash_dir
             .as_ref()
             .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
+        let entry = stored.entry.clone();
+        let mut next = self.trash.clone();
+        next.push(stored);
+        // A row without a payload is ignored on reopen. Persist it before the
+        // move so that a moved payload always has its original location.
+        self.persist_index(&next)
+            .map_err(|error| error.at(source.clone()))?;
+        #[cfg(test)]
+        save_crash_tests::interrupt_at("before trash move");
         rename_without_replace(&source_parent, &source_name, trash_dir, &trash_name)
             .map_err(|error| map_destination_error(error).at(source.clone()))?;
-        let entry = stored.entry.clone();
-        self.trash.push(stored);
+        #[cfg(test)]
+        save_crash_tests::interrupt_at("after trash move");
+        self.trash = next;
         sync_directory_change(trash_dir, source)?;
         sync_directory_change(&source_parent, source)?;
-        self.persist_index(&self.trash)
-            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(source.clone()))?;
         Ok(entry)
     }
 
@@ -1175,7 +1390,123 @@ mod linux_rename_tests {
     }
 }
 
+#[cfg(test)]
+mod save_crash_tests {
+    use super::*;
+    use crate::tests::TempSandbox;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn interrupt_at(step: &'static str) {
+        INTERRUPT_AT.with(|selected| {
+            if selected.get() == Some(step) {
+                selected.set(None);
+                panic!("simulated interruption at {step}");
+            }
+        });
+    }
+
+    #[test]
+    fn save_crash_tags_require_directory_sync_after_index_replacement() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        provider.set_tags(&location, &["old".into()]).unwrap();
+
+        FAIL_DIRECTORY_SYNC.with(|flag| flag.set(true));
+        let result = provider.set_tags(&location, &["new".into()]);
+        let sync_attempted = FAIL_DIRECTORY_SYNC.with(|flag| !flag.replace(false));
+        assert!(sync_attempted);
+        assert_eq!(result.unwrap_err().kind, FilesErrorKind::PartialFailure);
+        assert_eq!(provider.metadata(&location).unwrap().tags, ["new"]);
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&location).unwrap().tags, ["new"]);
+    }
+
+    #[test]
+    fn save_crash_trash_index_failure_leaves_original_in_place() {
+        let temp = TempSandbox::new();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        fs::write(temp.path().join("folder/item"), b"original").unwrap();
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir_all(internal.join(TRASH_DIR)).unwrap();
+        fs::create_dir(internal.join(TEMP_INDEX_FILE)).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let location = Location::parse("folder/item").unwrap();
+
+        assert!(provider.trash(&location).is_err());
+        drop(provider);
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened.list_trash().unwrap().is_empty());
+        assert_eq!(
+            fs::read(temp.path().join("folder/item")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_crash_trash_rejects_a_second_link_before_writing_a_duplicate_row() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("first"), b"original").unwrap();
+        fs::hard_link(temp.path().join("first"), temp.path().join("second")).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+
+        let original = provider.trash(&Location::parse("first").unwrap()).unwrap();
+        let error = provider
+            .trash(&Location::parse("second").unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::Conflict);
+        assert_eq!(fs::read(temp.path().join("second")).unwrap(), b"original");
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list_trash().unwrap(), [original]);
+    }
+
+    #[test]
+    fn save_crash_trash_move_keeps_index_and_payload_consistent_on_reopen() {
+        for (step, moved) in [("before trash move", false), ("after trash move", true)] {
+            let temp = TempSandbox::new();
+            fs::create_dir(temp.path().join("folder")).unwrap();
+            fs::write(temp.path().join("folder/item"), b"original").unwrap();
+            let location = Location::parse("folder/item").unwrap();
+            let mut provider = SandboxProvider::new(temp.path()).unwrap();
+            let original = provider.metadata(&location).unwrap();
+
+            INTERRUPT_AT.with(|selected| selected.set(Some(step)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.trash(&location)
+            }));
+            assert!(result.is_err(), "{step}");
+            drop(provider);
+
+            let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+            let entries = reopened.list_trash().unwrap();
+            if moved {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].original_location, location);
+                assert_eq!(entries[0].id, original.id);
+                reopened.restore(entries[0].id).unwrap();
+            } else {
+                assert!(entries.is_empty());
+            }
+            assert_eq!(
+                fs::read(temp.path().join("folder/item")).unwrap(),
+                b"original"
+            );
+        }
+    }
+}
+
 fn sync_directory_change(directory: &Dir, location: &Location) -> Result<(), FilesError> {
+    #[cfg(test)]
+    if save_crash_tests::FAIL_DIRECTORY_SYNC.with(|flag| flag.replace(false)) {
+        return Err(FilesError::new(FilesErrorKind::PartialFailure).at(location.clone()));
+    }
     #[cfg(target_os = "linux")]
     {
         sync_directory_change_with(directory, location, File::sync_all)

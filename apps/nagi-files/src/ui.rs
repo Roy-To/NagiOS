@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    localization::{self, Locale},
     CapabilityAuthorizer, EntryKind, FileEntry, FilesContextSnapshot, FilesError, FilesErrorKind,
     FilesService, FilesystemProvider, Location, ResourceId,
+    localization::{self, Locale},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +41,7 @@ pub struct FilesLayout {
     pub breadcrumbs: Vec<LocationItem>,
     pub resources: Vec<FileEntry>,
     pub selected: BTreeSet<ResourceId>,
+    pub focused: Option<ResourceId>,
     pub inspector: Option<FileEntry>,
     pub inspector_tab: InspectorTab,
 }
@@ -83,6 +84,7 @@ impl FilesViewState {
             breadcrumbs: self.breadcrumbs.clone(),
             resources: self.entries.clone(),
             selected: self.selected.clone(),
+            focused: self.focused,
             inspector: self.inspector_visible.then_some(inspector).flatten(),
             inspector_tab: self.inspector_tab,
         }
@@ -158,7 +160,7 @@ impl FilesApp {
         publisher.publish(&self.context_snapshot())
     }
 
-    pub fn refresh<P, A>(&mut self, service: &FilesService<P, A>) -> Result<(), FilesError>
+    pub fn refresh<P, A>(&mut self, service: &mut FilesService<P, A>) -> Result<(), FilesError>
     where
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
@@ -191,7 +193,7 @@ impl FilesApp {
 
     pub fn navigate<P, A>(
         &mut self,
-        service: &FilesService<P, A>,
+        service: &mut FilesService<P, A>,
         location: Location,
     ) -> Result<(), FilesError>
     where
@@ -204,7 +206,7 @@ impl FilesApp {
 
     pub fn navigate_parent<P, A>(
         &mut self,
-        service: &FilesService<P, A>,
+        service: &mut FilesService<P, A>,
     ) -> Result<bool, FilesError>
     where
         P: FilesystemProvider,

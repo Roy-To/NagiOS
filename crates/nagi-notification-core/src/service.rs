@@ -383,10 +383,7 @@ where
         if request.actions.len() > self.quota.max_actions_per_notification {
             return Err(ValidationError::TooManyActions.into());
         }
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
         let source = match self.adapters.authenticate_source(caller, &request.source) {
             Ok(source) => source,
@@ -612,15 +609,11 @@ where
         if snapshot.records().iter().any(|existing| existing.id == id) {
             return Err(NotificationError::DuplicateNotificationId);
         }
-        let now_expired = snapshot
-            .records()
-            .iter()
-            .filter(|existing| existing.expired_at(now))
-            .count();
-        snapshot
-            .records_mut()
-            .retain(|existing| !existing.expired_at(now));
-        snapshot.records_mut().push(record);
+        let records = snapshot.records_mut();
+        let before_expiry = records.len();
+        records.retain(|existing| !existing.expired_at(now));
+        let now_expired = before_expiry - records.len();
+        records.push(record);
         let mut evicted = Vec::new();
         if !self.make_room(&profile, &mut snapshot, &mut evicted)? {
             self.emit(
@@ -705,10 +698,7 @@ where
         if query.limit == 0 || query.limit > self.quota.max_query_results {
             return Err(ValidationError::InvalidQueryLimit.into());
         }
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let decision = self
             .adapters
             .authorize(caller, &profile, None, NotificationOperation::List);
@@ -847,10 +837,7 @@ where
         &mut self,
         caller: &A::Caller,
     ) -> Result<CleanupOutcome, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
         if !self
             .adapters
@@ -875,15 +862,14 @@ where
         let mut snapshot = self.load_snapshot(&profile)?;
         let now = self.clock.now();
         let mut expired = Vec::new();
-        let mut retained = Vec::with_capacity(snapshot.records().len());
-        for record in snapshot.records_mut().drain(..) {
-            if record.expired_at(now) && expired.len() < MAX_CLEANUP_BATCH {
+        snapshot.records_mut().retain(|record| {
+            if expired.len() < MAX_CLEANUP_BATCH && record.expired_at(now) {
                 expired.push(record.id);
+                false
             } else {
-                retained.push(record);
+                true
             }
-        }
-        *snapshot.records_mut() = retained;
+        });
         if !expired.is_empty() {
             self.commit_next(&profile, snapshot)?;
             self.emit(
@@ -903,10 +889,7 @@ where
         caller: &A::Caller,
         id: NotificationId,
     ) -> Result<NotificationSummary, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let snapshot = self.load_snapshot(&profile)?;
         let record = snapshot
             .records()
@@ -948,10 +931,7 @@ where
         id: NotificationId,
         locale: &LocaleContext,
     ) -> Result<NotificationUiView, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let snapshot = self.load_snapshot(&profile)?;
         let record = snapshot
             .records()
@@ -1043,8 +1023,8 @@ where
         })
     }
 
-    /// Revalidates the source and rechecks notification capability at the
-    /// moment a UI activates a descriptor. It only resolves descriptor
+    /// Revalidates the source and rechecks the caller's current Read and
+    /// ResolveAction capability at the moment a UI activates a descriptor. It only resolves descriptor
     /// availability; the source provider remains responsible for executing
     /// its operation under its own fresh capability checks.
     pub fn activate_action(
@@ -1053,31 +1033,44 @@ where
         id: NotificationId,
         action_id: &ActionId,
     ) -> Result<ActionResolution, NotificationError> {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         let snapshot = self.load_snapshot(&profile)?;
         let record = snapshot
             .records()
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
+        let source = &record.source;
+        // A record the caller cannot read has the same external response as
+        // a missing record. Preserve the reason in internal diagnostics.
+        if !self
+            .adapters
+            .authorize(caller, &profile, Some(source), NotificationOperation::Read)
+            .allowed
+        {
+            self.emit(
+                &profile,
+                Some(id),
+                Some(source),
+                NotificationEventCode::CapabilityDenied,
+                Some(NotificationReasonCode::PermissionDenied),
+                1,
+            );
+            return Err(NotificationError::NotFound);
+        }
         if !record.visible_at(self.clock.now()) || record.lifecycle != LifecycleState::Active {
             return Err(NotificationError::Expired);
         }
-        let source = record.source.clone();
         let action = record
             .actions
             .iter()
             .find(|action| action.id() == action_id)
-            .cloned()
             .ok_or(NotificationError::ActionUnavailable)?;
-        if self.adapters.revalidate_source(caller, &source).is_err() {
+        if self.adapters.revalidate_source(caller, source).is_err() {
             self.emit(
                 &profile,
                 Some(id),
-                Some(&source),
+                Some(source),
                 NotificationEventCode::SourceUnavailable,
                 Some(NotificationReasonCode::SourceRejected),
                 1,
@@ -1089,7 +1082,7 @@ where
             .authorize(
                 caller,
                 &profile,
-                Some(&source),
+                Some(source),
                 NotificationOperation::ResolveAction,
             )
             .allowed
@@ -1097,7 +1090,7 @@ where
             self.emit(
                 &profile,
                 Some(id),
-                Some(&source),
+                Some(source),
                 NotificationEventCode::ActionDenied,
                 Some(NotificationReasonCode::PermissionDenied),
                 1,
@@ -1106,12 +1099,12 @@ where
         }
         let availability = self
             .adapters
-            .resolve_action_descriptor(&source, &action)
+            .resolve_action_descriptor(source, action)
             .map_err(|_| {
                 self.emit(
                     &profile,
                     Some(id),
-                    Some(&source),
+                    Some(source),
                     NotificationEventCode::ActionDenied,
                     Some(NotificationReasonCode::ActionUnavailable),
                     1,
@@ -1122,7 +1115,7 @@ where
             self.emit(
                 &profile,
                 Some(id),
-                Some(&source),
+                Some(source),
                 NotificationEventCode::ActionDenied,
                 Some(NotificationReasonCode::ActionUnavailable),
                 1,
@@ -1132,7 +1125,7 @@ where
         self.emit(
             &profile,
             Some(id),
-            Some(&source),
+            Some(source),
             NotificationEventCode::ActionAllowed,
             None,
             1,
@@ -1154,10 +1147,7 @@ where
     where
         F: FnMut(&mut NotificationRecord<A::Source>) -> MutationOutcome,
     {
-        let profile = self
-            .adapters
-            .profile_scope(caller)
-            .map_err(|_| NotificationError::ProfileUnavailable)?;
+        let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
         let mut snapshot = self.load_snapshot(&profile)?;
         let index = snapshot
@@ -1206,6 +1196,12 @@ where
         };
         self.emit(&profile, Some(id), Some(&source), code, reason, 1);
         Ok(outcome)
+    }
+
+    fn resolve_profile(&mut self, caller: &A::Caller) -> Result<A::Profile, NotificationError> {
+        self.adapters
+            .profile_scope(caller)
+            .map_err(|_| NotificationError::ProfileUnavailable)
     }
 
     fn validate_content(&mut self, content: &NotificationContent) -> Result<(), NotificationError> {
@@ -1357,6 +1353,9 @@ where
             || snapshot.records().iter().any(|record| {
                 record.estimated_bytes() > self.quota.max_notification_bytes
                     || !ids.insert(record.id)
+                    // Restored and migrated data must already satisfy the
+                    // persistence-boundary redaction rule.
+                    || !record.respects_storage_redaction()
             })
         {
             self.read_only_profiles.push(profile.clone());
@@ -1507,14 +1506,13 @@ where
         let actions = record
             .actions
             .iter()
-            .cloned()
             .map(|action| {
                 self.redact_action(
                     caller,
                     profile,
                     &record.source,
                     boundary,
-                    &action,
+                    action,
                     may_view_sensitive,
                 )
             })

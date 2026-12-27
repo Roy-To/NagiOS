@@ -4,6 +4,7 @@
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
 use std::fs;
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::process::Command;
 
 unsafe extern "C" {
@@ -15,6 +16,7 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> c_int;
     fn reboot(command: c_int) -> c_int;
+    fn tcdrain(fd: c_int) -> c_int;
 }
 
 fn mount_guest_filesystem(name: &CStr, target: &CStr) -> io::Result<()> {
@@ -63,7 +65,14 @@ fn run() -> io::Result<()> {
         }
         println!("LIVE_PID1_CI PASS {test}");
     }
-    println!("LIVE_PID1_CI COMPLETE {}", tests.len());
+    let mut console = io::stdout().lock();
+    writeln!(console, "LIVE_PID1_CI COMPLETE {}", tests.len())?;
+    console.flush()?;
+    // Buffered tty writes may still be pending after flush. Drain them before
+    // reboot so the kernel's poweroff message cannot interrupt the test output.
+    if unsafe { tcdrain(console.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 

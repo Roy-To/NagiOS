@@ -255,6 +255,19 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_numeric_region_tag_and_orders_fallbacks() {
+        let locale = LocaleId::parse("ES_419").unwrap();
+        assert_eq!(locale.as_str(), "es-419");
+        assert_eq!(locale.language(), "es");
+        assert_eq!(locale.script(), None);
+        assert_eq!(locale.region(), Some("419"));
+
+        let candidates = locale.fallback_candidates();
+        let tags: Vec<&str> = candidates.iter().map(LocaleId::as_str).collect();
+        assert_eq!(tags, ["es-419", "es"]);
+    }
+
+    #[test]
     fn rejects_malformed_or_unsupported_tags() {
         for tag in ["", " ja-JP", "j", "ja--JP", "ja-JP-u-ca-japanese", "日本語"] {
             assert!(LocaleId::parse(tag).is_err(), "accepted {tag:?}");
@@ -272,5 +285,40 @@ mod tests {
         let candidates = LocaleId::parse("zh-Hant-TW").unwrap().fallback_candidates();
         let tags: Vec<&str> = candidates.iter().map(LocaleId::as_str).collect();
         assert_eq!(tags, ["zh-Hant-TW", "zh-Hant", "zh"]);
+    }
+
+    #[test]
+    fn normalizes_variant_tag_and_lists_fallback_candidates_once() {
+        let locale = LocaleId::parse("SL_Latn_SI_ROZAJ_BISKE").unwrap();
+        assert_eq!(locale.as_str(), "sl-Latn-SI-rozaj-biske");
+
+        let candidates = locale.fallback_candidates();
+        let tags: Vec<&str> = candidates.iter().map(LocaleId::as_str).collect();
+        assert_eq!(
+            tags,
+            [
+                "sl-Latn-SI-rozaj-biske",
+                "sl-Latn-SI-rozaj",
+                "sl-Latn-SI",
+                "sl-Latn",
+                "sl"
+            ]
+        );
+
+        let mut dedup = candidates.clone();
+        dedup.dedup();
+        assert_eq!(dedup.len(), tags.len());
+    }
+
+    #[test]
+    fn normalizes_variant_case_and_rejects_case_insensitive_duplicates() {
+        let normalized = LocaleId::parse("sl-ROZAJ-biske").unwrap();
+        assert_eq!(normalized.as_str(), "sl-rozaj-biske");
+
+        let error = LocaleId::parse("sl-ROZAJ-rozaj").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid locale `sl-ROZAJ-rozaj`: duplicate variant subtag"
+        );
     }
 }

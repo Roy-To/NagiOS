@@ -36,7 +36,7 @@ Foundationの35項目はLinux基盤の起動・保存・保護・デバイス・
 
 | ID | 検討テーマ | 追加で決めること | 既存方針の参照 |
 |---|---|---|---|
-| PX-08 | **Memoryの自動学習範囲** | **B基本方針CONFIRMED:** 許可された情報を自然に学ぶ／推測は推測として扱う／重要な内容は確認。細分類・確認条件・除外の追加詳細はPROVISIONAL | [関連DEC 1](DEC-004-memory-learning-forgetting.md)・[関連DEC 2](DEC-058-habit-first-learning-and-optional-teach-mode.md) |
+| PX-08 | **Memoryの自動学習範囲** | **B案CONFIRMED:** 許可されたユーザー由来情報の自然学習、本人確認、推定と確定の区別、未回答時の扱い、Insightsでの訂正。具体設計・版・受入はPROVISIONAL | [関連DEC 1](DEC-004-memory-learning-forgetting.md)・[関連DEC 2](DEC-058-habit-first-learning-and-optional-teach-mode.md) |
 | PX-09 | **Memoryの保持・忘却・管理体験** | **B基本方針CONFIRMED:** 自然忘却＋ユーザー管理。将来Cの高度な重複統合・矛盾検出を追加する方向もCONFIRMED。条件・UI・Cの具体方式／版／時期はPROVISIONAL | [関連DEC 1](DEC-004-memory-learning-forgetting.md)・[関連DEC 2](DEC-059-learning-history-insights.md) |
 | PX-10 | **Nagiの個人化・対話スタイル** | **B基本方針CONFIRMED:** 利用に応じて口調・説明量・説明方法などが安定的に自然適応。**将来Cの高水準方向CONFIRMED:** Project／Task／作業状況に応じる状況適応へ拡張。UI・モデル／アルゴリズム・判定・評価・提供版／時期はPROVISIONAL | [DEC-057](DEC-057-growing-personal-agent-os.md)・[DEC-003](DEC-003-memory-classification.md)・[DEC-004](DEC-004-memory-learning-forgetting.md) |
 
@@ -52,7 +52,7 @@ Foundationの35項目はLinux基盤の起動・保存・保護・デバイス・
 | ID | 検討テーマ | 追加で決めること | 既存方針の参照 |
 |---|---|---|---|
 | PX-13 | **Nagiによるアプリ制作体験** | **B＋将来Cと優先順位を高水準CONFIRMED:** 将来は対話型共同制作Bから個人適応・継続改善Cへ。**当面はローカル完結型IDEを急がず**、ローカルLLMと許可されたCloud開発AI／既存IDE・人間の橋渡し、他OS→Nagi Native移植支援を重視。高度な統合制作環境は1.0計画の最終盤を目安とする低優先の長期方向。具体UI・Memory同意・Cloud Connector・性能・提供版はPROVISIONAL | [関連DEC 1](DEC-071-nagi-native-app-creation-experience.md)・[関連DEC 2](DEC-045-nagi-porting-toolkit.md)・[関連DEC 3](DEC-075-builder-app-trial-and-installation.md) |
-| PX-14 | **第三者アプリ開発・移植・配布環境** | **B＋将来Cの高水準方針CONFIRMED:** 既存IDE／公開SDKとPorting Toolkit／任意の許可済みCloud AI・Local LLM橋渡し、Build／Test／Package／独立Target受入を一連の開発者体験Bにまとめ、将来は互換性・継続保守・更新Package／配布準備を支援するCへ。初期言語・Framework／SDK／CLI／Cloud／署名・配布詳細・技術・性能・版はPROVISIONAL | [関連DEC 1](DEC-017-third-party-developer-ecosystem.md)・[関連DEC 2](DEC-045-nagi-porting-toolkit.md)・[関連DEC 3](DEC-021-roadmap-0.5-1.0.md) |
+| PX-14 | **第三者アプリ開発・移植・配布環境** | **B＋将来Cの高水準方針CONFIRMED:** 既存IDE／公開SDKとPorting Toolkit／任意の許可済みCloud AI・Local LLM橋渡し、Build／Test／Package／独立Target受入を一連の開発者体験Bにまとめ、将来は互換性・継続保守・更新Package／配布準備を支援するCへ。11月25日にRust／C／C++重点、適合支援・開発者資料と外部Package配布／初期カタログ型Storeを追加確定。言語別対応、ABI／wrapper、配布技術、1.0必須範囲・性能・版はPROVISIONAL | [関連DEC 1](DEC-017-third-party-developer-ecosystem.md)・[関連DEC 2](DEC-045-nagi-porting-toolkit.md)・[関連DEC 3](DEC-021-roadmap-0.5-1.0.md) |
 | PX-15 | **Nagi OS 1.0の製品完成基準** | **B＋将来Cの高水準完成方針CONFIRMED:** 正式対応するPC／Target・アプリ／機能の範囲で、日常の代表作業をAIと通常GUIで安全・安定に完結・継続できる実用OS Bを1.0の基準とし、将来は対応端末・アプリ・利用形態を広げる総合OS Cへ。具体的な代表作業・1.0必須アプリ・機器・数値閾値・公開判定・日程はPROVISIONAL | [関連DEC 1](DEC-021-roadmap-0.5-1.0.md)・[関連DEC 2](DEC-074-human-led-agent-organization.md)・[関連DEC 3](DEC-017-third-party-developer-ecosystem.md) |
 
 ## 2.1 PX-01〜PX-15の決定記録（2026-11-17）
@@ -103,11 +103,12 @@ Foundationの35項目はLinux基盤の起動・保存・保護・デバイス・
 - **PROVISIONAL／OPEN:** 頻度・提示タイミング・作業中の抑制条件、保留・却下／再提示の具体制御、候補重要度・便益の評価、通知／UI、技術・提供版。
 - **進捗:** PARTIALLY_RECORDED（基本方針のみDEC反映）。DEC-008の控えめな先回りと重大警告の別扱い、DEC-073の根拠・不確かさ・Memory／Privacy／Permission、Workflow／Actionの個別承認を維持。他PXの並行PRは今回のbranchで上書きせず、統合時に照合する。
 
-### PX-08検討結果（2026-11-17）
+### PX-08検討結果（2026-11-17、2026-11-25追記）
 
 - **CONFIRMED（採用済み）:** バランス型B案。許可された情報を普段の利用から自然に学び、観測・事実・推測を混同せず、重要な内容はユーザーに確認する。正本は[DEC-004](DEC-004-memory-learning-forgetting.md)のPX-08節。
-- **PROVISIONAL（未決）:** 具体的な記憶対象分類、重要度判定、どの段階で確認するか、除外の追加詳細、状態／確信度、保持・実装・適用版。既存のMemory保護・忘却、Permission／Source・Profile境界、Workflow承認は変更しない。
-- **進捗:** PARTIALLY_RECORDED。基本方針をDECに記録するが、追加詳細や実装の完了を意味しない。
+- **2026-11-25 追加合意（CONFIRMED）:** 4/12 B案の学習対象、重要な意思決定と重要な個人情報の本人確認、観測・推定・確認待ち・確認済みの区別、未回答を承認としない扱いを[DEC-004](DEC-004-memory-learning-forgetting.md)に記録。Persona／Secretの学習・利用境界は[DEC-057](DEC-057-growing-personal-agent-os.md)を参照。
+- **PROVISIONAL（未決）:** 重要度や学習対象の詳細判定、確認タイミング・UI・状態Schema・閾値・保持期間・実装・提供版・受入。Memory保護・忘却、Permission／Source・Profile境界、Workflow承認を維持する。
+- **進捗:** PARTIALLY_RECORDED。B案の基本方針と4/12の承認事項を記録済み。具体設計・実装・受入は未確定。
 
 ### PX-09検討結果（2026-11-17）
 
@@ -146,8 +147,10 @@ Foundationの35項目はLinux基盤の起動・保存・保護・デバイス・
 
 - **CONFIRMED — B＋将来C:** B＝一般的なIDE／開発ホスト、正規Nagi SDKとPorting Toolkitの診断・段階的移植・検証、Local LLMと任意のCloud開発AIの安全な橋渡し、Build／Test／Package／Nagi Target受入への分かりやすい一貫した開発者体験。将来C＝SDK／依存変更影響・互換性・継続保守・更新Package／配布準備を支援する長期方向。正本は[DEC-017](DEC-017-third-party-developer-ecosystem.md)、Toolkitの境界は[DEC-045](DEC-045-nagi-porting-toolkit.md)。
 - **既存CONFIRMEDの維持:** Nagi Native Apps専用、Rust SDK中心・必要な安定C ABI、Level 0〜3、Windows／Linuxの同等重点／Android将来・Apple系後順位、PT-01〜06非AI基盤、PX-13のCloud橋渡し優先・統合型初心者IDEの後順位、DEC-002のCloud送信事前許可、Host試験／Nagi Target Acceptanceの独立、Package署名・インストール・共有・公開の別承認、DEC-017／021の1.0開発者環境／配布基盤という高水準目標を維持。
-- **PROVISIONAL／OPEN:** 最初の対象言語・Framework／UI部品、SDK／ABI・CLI／IDE接続の詳細、Cloud Provider／Connector／データ受渡し、PT成果／診断形式、具体的なPackage／署名／配布技術と手順、実測性能・品質・担当／提供Version・Acceptance。
+- **PROVISIONAL／OPEN:** 初期重点言語ごとの対応範囲・Framework／UI部品、SDK／ABI・CLI／IDE接続の詳細、Cloud Provider／Connector／データ受渡し、PT成果／診断形式、具体的なPackage／署名／配布技術と手順、実測性能・品質・担当／提供Version・Acceptance。
 - **進捗:** PARTIALLY_RECORDED（高水準方向のみDECへ反映。Porting Toolkit実装完了、Target受入、1.0公開判断・Release Gateの達成は意味しない）。他PXの未マージPRにある確定判断はこのbranchで一括上書きしない。
+
+- **2026-11-25追加記録:** [DEC-017の2026-11-25追加合意](DEC-017-third-party-developer-ecosystem.md#2026-11-25-追加合意--公開sdk統合支援外部配布) により、初期重点言語、既存公開APIへの段階統合支援、機械可読API・AIが参照しやすい開発者文書、専用配布サーバーを前提にしない正規Package配布と初期カタログ型StoreをCONFIRMED。個別機能の提供版・1.0必須範囲やカタログ運用はPROVISIONALのため、PX-14はPARTIALLY_RECORDED。
 
 ### PX-15の決定記録（2026-11-17）
 
@@ -190,6 +193,7 @@ Foundationの35項目はLinux基盤の起動・保存・保護・デバイス・
 | 2026-11-17 | PX-06の統合TaskセンターBと将来の高度オーケストレーションCを高水準方針として採用。既存の前景優先・待機と停止／復旧の区別・Scope／Permission・Gateを維持。 | PARTIALLY_RECORDED：高水準CONFIRMED、Queue・Priority・表示・依存関係・Scheduler・並列度・実装・版はPROVISIONAL |
 | 2026-11-17 | PX-07のB（文脈・好みに応じ自然に提案）と将来C（候補の整理・根拠／期待効果の比較・Feedback活用）を高水準方針として決定。DEC-008／073の既存CONFIRMEDを維持。 | PARTIALLY_RECORDED：高水準CONFIRMED、頻度・提示条件・抑制・却下／再提示・重要度判定・UI・技術・版はPROVISIONAL |
 | 2026-11-17 | PX-08でバランス型B基本方針を採用。許可された情報の自然な学習／推測の明示的な区別／重要な内容の本人確認をDEC-004に反映。既存Memory／Privacy／忘却・Gateを維持 | PARTIALLY_RECORDED：B基本方針CONFIRMED、細部PROVISIONAL |
+| 2026-11-25 | PX-08の4/12 B案として、学習対象・本人確認・学習状態・未回答の扱いをDEC-004、Persona／Secret境界をDEC-057に記録。既存Gateを維持。 | PARTIALLY_RECORDED：今回の承認事項はCONFIRMED、具体設計・版・受入はPROVISIONAL |
 | 2026-11-17 | PX-09でB「自然忘却＋ユーザー管理」と将来C「高度な重複統合・矛盾検出」の方向をCONFIRMEDとしてDEC-004／059に反映。閾値・UI・Cの具体方式／版／時期はPROVISIONAL、既存のSource／Profile／Permission・忘却・Gateを維持 | PARTIALLY_RECORDED：基本方針／将来方向CONFIRMED、詳細PROVISIONAL |
 | 2026-11-17 | PX-10のB基本方針と将来Cの高水準な状況適応方向をDEC-057へ記録 | PARTIALLY_RECORDED。具体的なUI・技術・判定・評価・提供版／時期はPROVISIONAL |
 | 2026-11-17 | PX-11で日常の主要作業を純正アプリで実用的に完結できる品質優先Bと将来の総合的な純正環境Cを高水準方針として採用。Phase 1〜3・PDF／ユーティリティ採用・AI非依存・1.0開発者／配布目標を維持。 | PARTIALLY_RECORDED：高水準CONFIRMED、個別1.0必須／任意／後続・最小機能・形式・性能・技術・搭載／配布形態・版はPROVISIONAL |

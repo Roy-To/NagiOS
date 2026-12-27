@@ -166,6 +166,55 @@ impl InMemoryProvider {
             .map(|(_, node)| node.bytes.len() as u64)
             .sum()
     }
+
+    fn copy_checked(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        check_active()?;
+        self.require_folder(destination)?;
+        let target = destination.join(name);
+        if self.nodes.contains_key(&target) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(target));
+        }
+        let source_paths = self.subtree_paths(source)?;
+        let mut additions = Vec::new();
+        for old_path in source_paths {
+            check_active()?;
+            if cancellation.is_cancelled() {
+                return Err(FilesError::new(FilesErrorKind::Cancelled));
+            }
+            let node = self
+                .nodes
+                .get(&old_path)
+                .expect("enumerated node exists")
+                .clone();
+            let suffix = old_path
+                .as_str()
+                .strip_prefix(source.as_str())
+                .expect("subtree path prefix");
+            let new_path = Location::parse(&format!("{}{}", target.as_str(), suffix))?;
+            let id = self.allocate_id();
+            additions.push((
+                new_path,
+                Node {
+                    id,
+                    tags: Vec::new(),
+                    ..node
+                },
+            ));
+        }
+        check_active()?;
+        let root_entry_path = target.clone();
+        for (path, node) in additions {
+            self.nodes.insert(path, node);
+        }
+        self.to_entry(&root_entry_path, name)
+    }
 }
 
 impl Default for InMemoryProvider {
@@ -310,42 +359,18 @@ impl FilesystemProvider for InMemoryProvider {
         name: &FileName,
         cancellation: &CancellationToken,
     ) -> Result<FileEntry, FilesError> {
-        self.require_folder(destination)?;
-        let target = destination.join(name);
-        if self.nodes.contains_key(&target) {
-            return Err(FilesError::new(FilesErrorKind::Conflict).at(target));
-        }
-        let source_paths = self.subtree_paths(source)?;
-        let mut additions = Vec::new();
-        for old_path in source_paths {
-            if cancellation.is_cancelled() {
-                return Err(FilesError::new(FilesErrorKind::Cancelled));
-            }
-            let node = self
-                .nodes
-                .get(&old_path)
-                .expect("enumerated node exists")
-                .clone();
-            let suffix = old_path
-                .as_str()
-                .strip_prefix(source.as_str())
-                .expect("subtree path prefix");
-            let new_path = Location::parse(&format!("{}{}", target.as_str(), suffix))?;
-            let id = self.allocate_id();
-            additions.push((
-                new_path,
-                Node {
-                    id,
-                    tags: Vec::new(),
-                    ..node
-                },
-            ));
-        }
-        let root_entry_path = target.clone();
-        for (path, node) in additions {
-            self.nodes.insert(path, node);
-        }
-        self.to_entry(&root_entry_path, name)
+        self.copy_checked(source, destination, name, cancellation, || Ok(()))
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        self.copy_checked(source, destination, name, cancellation, check_active)
     }
 
     fn move_item(

@@ -28,6 +28,10 @@ The command only validates metadata. It never launches the declared entrypoint.
 `nagi-pkg` rejects manifests larger than 1 MiB, malformed JSON, unknown
 unscoped properties, unsafe package-relative entrypoints, unsupported versions,
 duplicate declarations, and invalid locale/resource/route metadata.
+See the [full diagnostic catalog](MANIFEST_DIAGNOSTICS.md) for messages and
+fixes. Use `AppIdentity::new_detailed` and `AppManifestContract::validate_detailed`
+to inspect a failure in Rust. The existing `new` and `validate` entry points
+use the same rules and retain the v1 wire codes. No manifest migration is required.
 
 For independent JSON Schema Draft 2020-12 validation of the examples:
 
@@ -37,8 +41,10 @@ python3 -m venv /tmp/nagi-app-sdk-schema
 /tmp/nagi-app-sdk-schema/bin/python tools/nagi-pkg/schema_validation/validate_fixtures.py
 ```
 
-The four examples are SDK-owned fixtures only. They do not copy or alter Albert,
-Files, Notes, Search, or Activity app source.
+The schema check covers four SDK-owned fixtures and the standalone
+[Hello Nagi sample](../../../samples/hello-nagi/manifest.json). The fixtures
+contain metadata only. See the [host build steps](../../README.md#build-and-package-the-sample)
+to stage and validate the sample with its portable payload.
 
 ## Manifest v1
 
@@ -185,6 +191,13 @@ and app identity to it, propagates denial, and rejects malformed requests or an
 invalid resolver result. It does not create policy, issue handles, widen rights,
 or assume app owner authority. The lifecycle only reaches `Ready` after a
 resolved or empty request set is reported.
+
+When the signed installer receives a decoded SDK sidecar, it checks its
+identifier, version, entrypoint target, and declared capabilities against
+the authenticated XAPP manifest before writing to the package store. The
+signed manifest remains the source for Home and Supervisor launch and
+authority decisions. SDK-only metadata may be used as untrusted display
+data. Including the SDK JSON in the signed package is a 0.3 candidate.
 
 ## Independent version policy
 

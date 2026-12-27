@@ -1,0 +1,72 @@
+name: Minagi release boot smoke
+
+on:
+  push:
+    paths:
+      - '.github/workflows/qemu-release-smoke.yml'
+      - 'tools/linux-boot/run_release_boot_smoke.py'
+      - 'tools/linux-boot/run_qemu_child.py'
+  pull_request:
+    paths:
+      - '.github/workflows/qemu-release-smoke.yml'
+      - 'tools/linux-boot/run_release_boot_smoke.py'
+      - 'tools/linux-boot/run_qemu_child.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    name: Boot x86-64 release on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86
+      - name: Fetch and verify pinned public Minagi 0.1.1 boot assets
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir minagi-release
+          cd minagi-release
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio system.raw data-template.raw; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          8009b3060852732bb436bbe0737d5baf2a8f5ccdcc15dd97e143d19053000dde  system.raw
+          0a8f1e84a13f051b21bf55d056f02e64410275fcd72839f594e3b5e065b2cc8e  data-template.raw
+          SUMS
+      - name: Boot to first-owner registration with TCG
+        shell: bash
+        run: |
+          mkdir -p out/logs
+          python3 -B tools/linux-boot/run_release_boot_smoke.py \
+            "$RUNNER_TEMP/minagi-release" out/logs/release-boot | tee out/logs/release-boot-timing.log
+      - name: Upload serial log and first-owner screenshot
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: minagi-v0.1.1-boot-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: |
+            out/logs/release-boot/serial.log
+            out/logs/release-boot/qemu.log
+            out/logs/release-boot/first-owner.png
+            out/logs/release-boot-timing.log
+          retention-days: 7

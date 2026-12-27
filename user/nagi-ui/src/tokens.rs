@@ -579,6 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn full_motion_roles_resolve_to_documented_durations() {
+        assert_eq!(
+            motion_duration_ms(MotionRole::Fast, MotionPreference::Full),
+            120
+        );
+        assert_eq!(
+            motion_duration_ms(MotionRole::Normal, MotionPreference::Full),
+            180
+        );
+        assert_eq!(
+            motion_duration_ms(MotionRole::Slow, MotionPreference::Full),
+            260
+        );
+    }
+
+    #[test]
     fn typography_families_and_accessible_scales_are_typed_and_readable() {
         let roles = [
             TypeRole::Caption,
@@ -627,5 +643,106 @@ mod tests {
         assert!(border_width_px(BorderRole::Focus) >= border_width_px(BorderRole::Subtle));
         assert_eq!(focus_treatment().color, ColorRole::Focus);
         assert!(focus_treatment().width_px > 0);
+    }
+
+    #[test]
+    fn focus_treatment_uses_focus_color_two_px_border_and_offset() {
+        let treatment = focus_treatment();
+        assert_eq!(treatment.color, ColorRole::Focus);
+        assert_eq!(treatment.width_px, 2);
+        assert_eq!(treatment.offset_px, 2);
+        assert_eq!(border_width_px(BorderRole::Standard), 1);
+        assert_eq!(border_width_px(BorderRole::Focus), 2);
+    }
+
+    #[test]
+    fn control_size_and_density_tokens_cover_small_and_large() {
+        let small_compact = control_tokens(ControlSize::Small, Density::Compact);
+        assert_eq!(small_compact.min_height_px, 24);
+        assert_eq!(small_compact.inline_padding_px, 4);
+        assert_eq!(small_compact.icon_gap_px, 6);
+
+        let small_comfortable = control_tokens(ControlSize::Small, Density::Comfortable);
+        assert_eq!(small_comfortable.min_height_px, 32);
+        assert_eq!(small_comfortable.inline_padding_px, 8);
+        assert_eq!(small_comfortable.icon_gap_px, 8);
+
+        let large_compact = control_tokens(ControlSize::Large, Density::Compact);
+        assert_eq!(large_compact.min_height_px, 36);
+        assert_eq!(large_compact.inline_padding_px, 12);
+        assert_eq!(large_compact.icon_gap_px, 6);
+
+        let large_comfortable = control_tokens(ControlSize::Large, Density::Comfortable);
+        assert_eq!(large_comfortable.min_height_px, 44);
+        assert_eq!(large_comfortable.inline_padding_px, 16);
+        assert_eq!(large_comfortable.icon_gap_px, 8);
+
+        // The per-density icon gap does not change with the control size.
+        assert_eq!(
+            control_tokens(ControlSize::Small, Density::Compact).icon_gap_px,
+            control_tokens(ControlSize::Large, Density::Compact).icon_gap_px
+        );
+        assert_eq!(
+            control_tokens(ControlSize::Small, Density::Comfortable).icon_gap_px,
+            control_tokens(ControlSize::Large, Density::Comfortable).icon_gap_px
+        );
+    }
+
+    #[test]
+    fn surface_elevation_tokens_cover_flat_raised_and_overlay() {
+        let flat = elevation_tokens(ElevationRole::Flat);
+        assert_eq!(flat.surface, ColorRole::Surface);
+        assert_eq!(flat.border, ColorRole::Border);
+        assert_eq!(flat.shadow_step, 0);
+
+        let raised = elevation_tokens(ElevationRole::Raised);
+        assert_eq!(raised.surface, ColorRole::SurfaceRaised);
+        assert_eq!(raised.border, ColorRole::Border);
+        assert_eq!(raised.shadow_step, 1);
+
+        let overlay = elevation_tokens(ElevationRole::Overlay);
+        assert_eq!(overlay.surface, ColorRole::SurfaceRaised);
+        assert_eq!(overlay.border, ColorRole::BorderStrong);
+        assert_eq!(overlay.shadow_step, 2);
+    }
+
+    #[test]
+    fn label_text_scale_rounds_up_and_preserves_weight_and_family() {
+        let standard = scaled_typography(TypeRole::Label, TextScale::Standard);
+        assert_eq!(standard.size_px, 13);
+        assert_eq!(standard.line_height_px, 19);
+
+        let large = scaled_typography(TypeRole::Label, TextScale::Large);
+        assert_eq!(large.size_px, 17);
+        assert_eq!(large.line_height_px, 24);
+        assert_eq!(large.weight, FontWeight::Medium);
+        assert_eq!(large.family, FontFamily::System);
+
+        let larger = scaled_typography(TypeRole::Label, TextScale::Larger);
+        assert_eq!(larger.size_px, 20);
+        assert_eq!(larger.line_height_px, 29);
+        assert_eq!(larger.weight, FontWeight::Medium);
+        assert_eq!(larger.family, FontFamily::System);
+    }
+
+    #[test]
+    fn color_pixel_packing_is_little_endian_rgba_and_rgb_defaults_alpha() {
+        let packed = Color {
+            red: 0x11,
+            green: 0x22,
+            blue: 0x33,
+            alpha: 0x44,
+        };
+        assert_eq!(packed.to_pixel(), 0x4433_2211);
+        assert_eq!(packed.to_pixel().to_le_bytes(), [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(
+            Color::rgb(0x11, 0x22, 0x33),
+            Color {
+                red: 0x11,
+                green: 0x22,
+                blue: 0x33,
+                alpha: u8::MAX,
+            }
+        );
     }
 }

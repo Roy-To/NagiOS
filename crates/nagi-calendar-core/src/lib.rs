@@ -44,5 +44,6 @@ pub enum Error {
     InvalidStep,
     UnknownAvailability,
     ExternalActionUnavailable,
+    ProductStoreUnavailable,
 }
 pub type Result<T> = std::result::Result<T, Error>;

@@ -2,6 +2,10 @@
 
 use crate::tabs::TabId;
 
+/// What a tab shows before its first page.
+pub(crate) const NEW_TAB_URL: &str = "about:blank";
+pub(crate) const NEW_TAB_TITLE: &str = "New Tab";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NavigationId(pub u64);
 
@@ -45,9 +49,9 @@ pub struct NavigationState {
 impl NavigationState {
     pub(crate) fn new() -> Self {
         Self {
-            current_url: Some("about:blank".to_owned()),
+            current_url: Some(NEW_TAB_URL.to_owned()),
             requested_url: None,
-            title: "New Tab".to_owned(),
+            title: NEW_TAB_TITLE.to_owned(),
             phase: NavigationPhase::Idle,
         }
     }

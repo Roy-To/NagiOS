@@ -14,21 +14,23 @@ pub(super) struct Run<'a> {
     pub separated_by_blank_line: bool,
 }
 
-#[derive(Clone, Copy)]
 struct Marker<'a> {
     digits: &'a str,
-    delimiter: u8,
     text: &'a str,
     canonical_spacing: bool,
 }
 
 fn marker(line: &str) -> Option<Marker<'_>> {
+    // CommonMark allows at most nine digits. The next byte must be a
+    // delimiter, so even a very long numeric paragraph needs only one peek.
+    const MAX_DIGITS: usize = 9;
     let bytes = line.as_bytes();
     let digit_end = bytes
         .iter()
+        .take(MAX_DIGITS)
         .take_while(|byte| byte.is_ascii_digit())
         .count();
-    if !(1..=9).contains(&digit_end) {
+    if digit_end == 0 {
         return None;
     }
 
@@ -52,7 +54,6 @@ fn marker(line: &str) -> Option<Marker<'_>> {
 
     Some(Marker {
         digits: &line[..digit_end],
-        delimiter,
         text,
         canonical_spacing,
     })
@@ -86,13 +87,13 @@ pub(super) fn scan<'a>(
     start: usize,
     max_items: usize,
 ) -> Result<Option<Run<'a>>, Error> {
-    let Some(first) = lines.get(start).and_then(|line| marker(line)) else {
+    if !lines.get(start).is_some_and(|line| starts_marker(line)) {
         return Ok(None);
-    };
+    }
 
     let mut items = Vec::new();
     let mut item_count = 0usize;
-    let mut preserve_literal = first.digits != "1" || !first.canonical_spacing;
+    let mut preserve_literal = false;
     let mut too_many_items = false;
     let mut separated_by_blank_line = false;
     let mut end = start;
@@ -127,17 +128,17 @@ pub(super) fn scan<'a>(
         }
 
         if let Some(found) = marker(lines[cursor]) {
-            let expected = item_count.saturating_add(1).to_string();
-            if found.digits != expected
-                || found.delimiter != b'.'
-                || found.delimiter != first.delimiter
-                || !found.canonical_spacing
+            item_count = item_count.checked_add(1).ok_or(Error::LimitExceeded)?;
+            // The flat model regenerates "1.", "2.", ... without zero padding.
+            if !preserve_literal
+                && (!found.canonical_spacing
+                    || found.digits.starts_with('0')
+                    || found.digits.parse::<usize>() != Ok(item_count))
             {
                 preserve_literal = true;
                 items.clear();
             }
 
-            item_count = item_count.checked_add(1).ok_or(Error::LimitExceeded)?;
             if !preserve_literal {
                 if items.len() >= max_items {
                     too_many_items = true;

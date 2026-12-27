@@ -280,8 +280,7 @@ mod tests {
         assert_eq!(record.state(), InstallState::InstallRequested);
     }
 
-    #[test]
-    fn enforces_install_verification_update_and_removal_states() {
+    fn installed_granite() -> ModelStoreRecord {
         let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
         let mut record = ModelStoreRecord::discovered(granite).unwrap();
         acknowledge_required_terms(&mut record);
@@ -290,7 +289,12 @@ mod tests {
         record.transition(InstallState::Verifying).unwrap();
         record.transition(InstallState::Installed).unwrap();
         assert_eq!(record.installed_version(), Some("4.2"));
+        record
+    }
 
+    #[test]
+    fn enforces_install_verification_update_and_removal_states() {
+        let mut record = installed_granite();
         record.publish_update("4.2.1").unwrap();
         assert_eq!(record.state(), InstallState::UpdateAvailable);
         record.request_install().unwrap();
@@ -298,6 +302,29 @@ mod tests {
         record.transition(InstallState::Verifying).unwrap();
         record.transition(InstallState::Installed).unwrap();
         assert_eq!(record.installed_version(), Some("4.2.1"));
+
+        let reject_update = |record: &mut ModelStoreRecord, version: &str| {
+            let before = record.clone();
+            assert_eq!(
+                record.publish_update(version),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(*record, before);
+        };
+        // The manifest still names 4.2 after the first update.
+        reject_update(&mut record, "4.2.1");
+        reject_update(&mut record, "   ");
+        record.publish_update("4.2.2").unwrap();
+        reject_update(&mut record, "4.2.3");
+        record.request_install().unwrap();
+        record.transition(InstallState::Installing).unwrap();
+        record.transition(InstallState::Verifying).unwrap();
+        reject_update(&mut record, "4.2.3");
+        assert_eq!(record.installed_version(), Some("4.2.1"));
+        assert_eq!(record.update_version(), Some("4.2.2"));
+        record.transition(InstallState::Installed).unwrap();
+        assert_eq!(record.installed_version(), Some("4.2.2"));
+        assert_eq!(record.update_version(), None);
 
         record.set_removal_constraint(RemovalEligibility::InUse);
         assert_eq!(record.request_remove(), Err(StoreError::InUse));
@@ -324,6 +351,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_first_install_can_reset_and_retry_without_losing_acknowledged_terms() {
+        use InstallState::*;
+
+        let model = manifest(include_str!("../tests/fixtures/gemma-3-1b.json"));
+        let mut initial = ModelStoreRecord::discovered(model).unwrap();
+        assert!(!initial.license_acknowledged());
+        acknowledge_required_terms(&mut initial);
+
+        // Fail independently at each stage before a first version is installed.
+        let mut progress = initial.clone();
+        for stage in [InstallRequested, Installing, Verifying] {
+            progress.transition(stage).unwrap();
+            let mut record = progress.clone();
+            record.transition(Failed).unwrap();
+            assert_eq!(record.state(), Failed);
+            assert_eq!(record.installed_version(), None);
+            assert_eq!(record.request_remove(), Err(StoreError::NotInstalled));
+            assert_eq!(
+                record.transition(Installed),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(record.state(), Failed);
+
+            record.transition(NotInstalled).unwrap();
+            assert_eq!(record, initial, "reset after {stage:?}");
+            record.request_install().unwrap();
+            record.transition(Installing).unwrap();
+            record.transition(Verifying).unwrap();
+            record.transition(Installed).unwrap();
+            assert_eq!(record.installed_version(), Some("3"));
+            assert_eq!(record.update_version(), None);
+        }
+    }
+
+    #[test]
     fn does_not_install_manifest_without_an_integrity_digest() {
         let mut qwen =
             ModelManifest::parse_json(include_str!("../tests/fixtures/qwen3-4b.json").as_bytes())
@@ -337,13 +399,7 @@ mod tests {
 
     #[test]
     fn failed_update_keeps_the_installed_version_and_retry_target() {
-        let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
-        let mut record = ModelStoreRecord::discovered(granite).unwrap();
-        acknowledge_required_terms(&mut record);
-        record.request_install().unwrap();
-        record.transition(InstallState::Installing).unwrap();
-        record.transition(InstallState::Verifying).unwrap();
-        record.transition(InstallState::Installed).unwrap();
+        let mut record = installed_granite();
         record.publish_update("4.2.1").unwrap();
         record.request_install().unwrap();
         record.transition(InstallState::Installing).unwrap();
@@ -356,5 +412,28 @@ mod tests {
         );
         record.request_install().unwrap();
         assert_eq!(record.state(), InstallState::InstallRequested);
+    }
+
+    #[test]
+    fn cancelling_removal_after_failed_verification_never_promotes_the_update() {
+        let mut record = installed_granite();
+        record.publish_update("4.2.1").unwrap();
+        record.request_install().unwrap();
+        record.transition(InstallState::Installing).unwrap();
+        record.transition(InstallState::Verifying).unwrap();
+        record.transition(InstallState::Failed).unwrap();
+
+        record.request_remove().unwrap();
+        assert_eq!(record.state(), InstallState::RemovalRequested);
+        record.transition(InstallState::Installed).unwrap();
+        assert_eq!(record.state(), InstallState::Installed);
+        assert_eq!(record.installed_version(), Some("4.2"));
+        assert_eq!(record.update_version(), Some("4.2.1"));
+
+        record.request_remove().unwrap();
+        record.transition(InstallState::NotInstalled).unwrap();
+        assert_eq!(record.installed_version(), None);
+        assert_eq!(record.update_version(), None);
+        assert_eq!(record.request_remove(), Err(StoreError::NotInstalled));
     }
 }

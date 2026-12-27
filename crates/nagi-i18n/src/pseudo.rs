@@ -26,13 +26,20 @@ pub fn pseudo_localize(source: &str) -> Result<String, PseudoLocaleError> {
         match part {
             TemplatePart::Literal(text) => {
                 for character in text.chars() {
-                    match character.to_ascii_lowercase() {
-                        'a' => result.push_str("áa"),
-                        'e' => result.push_str("ée"),
-                        'i' => result.push_str("íi"),
-                        'o' => result.push_str("óo"),
-                        'u' => result.push_str("úu"),
-                        _ => result.push(character),
+                    match character {
+                        // Literal braces arrive unescaped from the template
+                        // parser (`{{` / `}}`), so re-escape them here or a
+                        // later parse would invent an extra argument.
+                        '{' => result.push_str("{{"),
+                        '}' => result.push_str("}}"),
+                        _ => match character.to_ascii_lowercase() {
+                            'a' => result.push_str("áa"),
+                            'e' => result.push_str("ée"),
+                            'i' => result.push_str("íi"),
+                            'o' => result.push_str("óo"),
+                            'u' => result.push_str("úu"),
+                            _ => result.push(character),
+                        },
                     }
                 }
             }
@@ -50,10 +57,27 @@ pub fn pseudo_localize(source: &str) -> Result<String, PseudoLocaleError> {
 #[cfg(test)]
 mod tests {
     use super::pseudo_localize;
+    use crate::template::{parse_template, TemplatePart};
 
     #[test]
     fn expands_literals_without_changing_placeholders() {
         assert_eq!(pseudo_localize("Save {name}").unwrap(), "⟦Sáavée {name}⟧");
         assert!(pseudo_localize("broken {name").is_err());
+    }
+
+    #[test]
+    fn keeps_literal_braces_escaped_so_placeholder_arity_is_preserved() {
+        let pseudo = pseudo_localize("Save {{x}} for {name}").unwrap();
+        assert_eq!(pseudo, "⟦Sáavée {{x}} fóor {name}⟧");
+
+        let parts = parse_template(&pseudo).unwrap();
+        let arguments: Vec<&str> = parts
+            .iter()
+            .filter_map(|part| match part {
+                TemplatePart::Argument(name) => Some(name.as_str()),
+                TemplatePart::Literal(_) => None,
+            })
+            .collect();
+        assert_eq!(arguments, ["name"]);
     }
 }

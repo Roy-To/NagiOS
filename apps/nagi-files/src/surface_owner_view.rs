@@ -1,0 +1,1451 @@
+//! Files view state driven by the exclusively assigned PID 1 connection.
+
+use std::{io, os::unix::net::UnixStream};
+
+use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, VerticalWheel};
+use nagi_ui::{ColorRole, TypeRole};
+
+use crate::key_input::{BrokeredFilesKeyAction, FilesKeyAction, FilesKeys};
+use crate::localization::Locale;
+use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
+use crate::{
+    FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, TrashEntry, ViewLoadState,
+};
+
+use super::InputDisposition;
+
+// The three-pane canvas needs the breadcrumb, pane title and one resource row.
+const MIN_PANE_HEIGHT_WITH_FOCUSED_ROW: i32 = 67;
+const OVERLAY_CAPTION_HEIGHT: i32 = 16;
+const OVERLAY_LINE_HEIGHT: i32 = 12;
+const MAX_TRASH_VISIBLE_LINES: usize = 7;
+const POINTER_ROW_HEIGHT: i32 = 20;
+const POINTER_PREVIOUS_PAGE: u16 = 104;
+const POINTER_NEXT_PAGE: u16 = 109;
+
+pub(super) struct OwnerView {
+    channel: UnixStream,
+    keys: FilesKeys,
+    trash: Vec<TrashEntry>,
+    preview: Vec<String>,
+    rejected: bool,
+    copy_conflict: bool,
+    restore_conflict: bool,
+    has_previous_page: bool,
+    has_next_page: bool,
+    panes_bounds: Option<FilesCanvasRect>,
+    resource_scroll: Option<usize>,
+    wheel: VerticalWheel,
+    pointer_controls: Vec<(u16, FilesCanvasRect)>,
+}
+
+impl OwnerView {
+    pub(super) fn new(channel: UnixStream) -> Self {
+        Self {
+            channel,
+            keys: FilesKeys::for_brokered_view(),
+            trash: Vec::new(),
+            preview: Vec::new(),
+            rejected: false,
+            copy_conflict: false,
+            restore_conflict: false,
+            has_previous_page: false,
+            has_next_page: false,
+            panes_bounds: None,
+            resource_scroll: None,
+            wheel: VerticalWheel::default(),
+            pointer_controls: Vec::new(),
+        }
+    }
+
+    pub(super) fn refresh(&mut self, app: &mut FilesApp, directory: Location) -> io::Result<()> {
+        self.load_page(app, directory, None, None, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn name_input(&self) -> Option<(&str, bool)> {
+        self.keys.name_input()
+    }
+
+    /// Whether this record can change only the open name editor before the
+    /// next frame. Releases are inert here apart from Shift, and neither can
+    /// submit an owner request or close the surface.
+    pub(super) fn accepts_waiting_name_input(&self, input: &SurfaceInputEvent) -> bool {
+        let SurfaceInputKind::Key { code, pressed } = input.kind else {
+            return false;
+        };
+        self.keys.name_input().is_some() && (!pressed || self.keys.only_edits_name(code))
+    }
+
+    fn load_page(
+        &mut self,
+        app: &mut FilesApp,
+        directory: Location,
+        after: Option<crate::owner_channel::PageCursor>,
+        before: Option<crate::owner_channel::PageCursor>,
+        focus_last: Option<bool>,
+    ) -> io::Result<()> {
+        let Reply::Listed {
+            entries,
+            has_previous,
+            has_next,
+        } = self.request(Request::List {
+            directory: directory.as_str().to_owned(),
+            trash: false,
+            after,
+            before,
+        })?
+        else {
+            return Err(unexpected());
+        };
+        let entries = entries
+            .into_iter()
+            .map(|entry| entry.into_file())
+            .collect::<io::Result<Vec<_>>>()?;
+        app.state.navigate_to(directory);
+        self.resource_scroll = None;
+        self.wheel = VerticalWheel::default();
+        app.state.load_state = if entries.is_empty() {
+            ViewLoadState::Empty
+        } else {
+            ViewLoadState::Ready
+        };
+        app.state.entries = entries;
+        if focus_last.is_some() {
+            app.state.clear_selection();
+        }
+        self.has_previous_page = has_previous;
+        self.has_next_page = has_next;
+        if let Some(focus_last) = focus_last {
+            let entry = if focus_last {
+                app.state.entries.last()
+            } else {
+                app.state.entries.first()
+            };
+            if let Some(entry) = entry {
+                app.state
+                    .select(entry.id, false)
+                    .map_err(|_| unexpected())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, request: Request) -> io::Result<Reply> {
+        match exchange(&mut self.channel, &request)? {
+            Reply::Rejected => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            reply => Ok(reply),
+        }
+    }
+
+    pub(super) fn set_panes_bounds(&mut self, bounds: FilesCanvasRect) {
+        self.panes_bounds = Some(bounds);
+    }
+
+    pub(super) fn resource_scroll(&self) -> Option<usize> {
+        self.resource_scroll
+    }
+
+    pub(super) fn pointer_strip_height(&self, width: i32, height: i32) -> i32 {
+        let rows = if self.keys.name_input().is_some() || self.keys.in_trash() {
+            1
+        } else {
+            2
+        };
+        let strip = rows * POINTER_ROW_HEIGHT;
+        if width >= 300 && height - strip >= 110 {
+            strip
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn draw_pointer_controls(
+        &mut self,
+        canvas: &mut impl FilesCanvas,
+        app: &FilesApp,
+        width: i32,
+        height: i32,
+        locale: Locale,
+    ) {
+        self.pointer_controls.clear();
+        let strip = self.pointer_strip_height(width, height);
+        if strip == 0 {
+            return;
+        }
+        let focus_on_screen = self.panes_bounds.is_some_and(|bounds| {
+            crate::canvas::drawn_resources(bounds, &app.state.layout(), self.resource_scroll)
+                .iter()
+                .any(|entry| Some(entry.id) == app.state.focused)
+        });
+        let y = height - strip;
+        canvas.fill_rect(FilesCanvasRect::new(0, y, width, strip), ColorRole::Canvas);
+        if self.keys.name_input().is_some() {
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[
+                    (1, "files.pointer.cancel", true),
+                    (28, "files.pointer.apply", true),
+                ],
+            );
+        } else if self.keys.in_trash() {
+            let populated = !self.trash.is_empty();
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[
+                    (1, "files.pointer.back", true),
+                    (103, "files.pointer.previous_item", populated),
+                    (108, "files.pointer.next_item", populated),
+                    (28, "files.pointer.restore", populated),
+                ],
+            );
+        } else {
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y,
+                locale,
+                &[
+                    (19, "files.pointer.rename", focus_on_screen),
+                    (50, "files.pointer.move", focus_on_screen),
+                    (46, "files.pointer.copy", focus_on_screen),
+                    (32, "files.pointer.duplicate", focus_on_screen),
+                    (111, "files.pointer.trash", focus_on_screen),
+                ],
+            );
+            self.draw_pointer_row(
+                canvas,
+                width,
+                y + POINTER_ROW_HEIGHT,
+                locale,
+                &[
+                    (
+                        POINTER_PREVIOUS_PAGE,
+                        "files.pointer.previous_page",
+                        self.has_previous_page,
+                    ),
+                    (
+                        POINTER_NEXT_PAGE,
+                        "files.pointer.next_page",
+                        self.has_next_page,
+                    ),
+                    (14, "files.pointer.parent", !app.state.location.is_root()),
+                    (28, "files.pointer.open", focus_on_screen),
+                    (49, "files.pointer.new", true),
+                    (20, "files.pointer.bin", true),
+                    (1, "files.pointer.close", true),
+                ],
+            );
+        }
+    }
+
+    fn draw_pointer_row(
+        &mut self,
+        canvas: &mut impl FilesCanvas,
+        width: i32,
+        y: i32,
+        locale: Locale,
+        buttons: &[(u16, &str, bool)],
+    ) {
+        let cell = (width - 12) / buttons.len() as i32;
+        for (i, &(code, key, enabled)) in buttons.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let Some(label) = crate::localization::text(locale, key) else {
+                continue;
+            };
+            let x = 6 + i as i32 * cell;
+            let rect = FilesCanvasRect::new(x, y + 2, cell - 4, POINTER_ROW_HEIGHT - 4);
+            canvas.fill_rect(rect, ColorRole::Surface);
+            canvas.frame_rect(rect, ColorRole::Border);
+            canvas.text(
+                FilesCanvasRect::new(rect.x + 4, rect.y + 2, rect.width - 8, rect.height - 4),
+                label,
+                TypeRole::Caption,
+                ColorRole::TextSecondary,
+            );
+            self.pointer_controls.push((code, rect));
+        }
+    }
+
+    fn scroll_resources(
+        &mut self,
+        app: &FilesApp,
+        event: SurfaceInputEvent,
+        x: u16,
+        y: u16,
+        vertical: i16,
+    ) -> InputDisposition {
+        let bounds = self
+            .panes_bounds
+            .filter(|_| self.keys.name_input().is_none() && !self.keys.in_trash());
+        let Some((bounds, max_scroll)) = bounds.and_then(|bounds| {
+            crate::canvas::resource_wheel_scroll(bounds, x, y, app.state.entries.len())
+                .map(|max_scroll| (bounds, max_scroll))
+        }) else {
+            self.wheel = VerticalWheel::default();
+            return InputDisposition::Unchanged;
+        };
+        let current = self
+            .resource_scroll
+            .unwrap_or_else(|| crate::canvas::focused_resource_scroll(bounds, &app.state.layout()))
+            .min(max_scroll);
+        let next =
+            self.wheel
+                .scroll_position(event.focus_generation, vertical, current, max_scroll);
+        if next == current {
+            return InputDisposition::Unchanged;
+        }
+        self.resource_scroll = Some(next);
+        InputDisposition::StateChanged
+    }
+
+    pub(super) fn on_input(
+        &mut self,
+        app: &mut FilesApp,
+        input: SurfaceInputEvent,
+    ) -> io::Result<InputDisposition> {
+        if let SurfaceInputKind::PointerWheel { x, y, vertical, .. } = input.kind {
+            return Ok(self.scroll_resources(app, input, x, y, vertical));
+        }
+        let kind = match input.kind {
+            SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            } => {
+                let (x, y) = (i32::from(x), i32::from(y));
+                if let Some(&(code, _)) = self.pointer_controls.iter().find(|&&(_, rect)| {
+                    (rect.x..rect.x + rect.width).contains(&x)
+                        && (rect.y..rect.y + rect.height).contains(&y)
+                }) {
+                    match code {
+                        POINTER_PREVIOUS_PAGE => return self.step_owner_page(app, false),
+                        POINTER_NEXT_PAGE => return self.step_owner_page(app, true),
+                        code => SurfaceInputKind::Key {
+                            code,
+                            pressed: true,
+                        },
+                    }
+                } else {
+                    return self.select_pointer_row(app, x, y);
+                }
+            }
+            kind => kind,
+        };
+        if let SurfaceInputKind::Key {
+            code,
+            pressed: true,
+        } = &kind
+        {
+            if self.keys.name_input().is_none() && !self.keys.in_trash() {
+                let focused_row = app
+                    .state
+                    .focused
+                    .and_then(|id| app.state.entries.iter().position(|entry| entry.id == id));
+                if *code == 108
+                    && self.has_next_page
+                    && focused_row == app.state.entries.len().checked_sub(1)
+                {
+                    return self.step_owner_page(app, true);
+                }
+                if *code == 103 && self.has_previous_page && focused_row == Some(0) {
+                    return self.step_owner_page(app, false);
+                }
+            }
+        }
+        let SurfaceInputKind::Key { code, pressed } = kind else {
+            return Ok(InputDisposition::Unchanged);
+        };
+        let input = nagi_abi::InputEvent {
+            event_type: nagi_abi::INPUT_EVENT_KEY,
+            code,
+            value: i32::from(pressed),
+        };
+        let action = self.keys.on_brokered_event(input, &app.state, &self.trash);
+        if matches!(
+            action,
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Ignored)
+        ) {
+            return Ok(InputDisposition::Unchanged);
+        }
+        if matches!(
+            action,
+            BrokeredFilesKeyAction::Shared(FilesKeyAction::Close)
+        ) {
+            return Ok(InputDisposition::Close);
+        }
+        self.resource_scroll = None;
+        self.wheel = VerticalWheel::default();
+        self.preview.clear();
+        self.rejected = false;
+        self.copy_conflict = false;
+        self.restore_conflict = false;
+        if let Err(error) = self.apply(app, action) {
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+            self.rejected = true;
+        }
+        Ok(InputDisposition::StateChanged)
+    }
+
+    fn step_owner_page(
+        &mut self,
+        app: &mut FilesApp,
+        forward: bool,
+    ) -> io::Result<InputDisposition> {
+        let entries = &app.state.entries;
+        let edge = if forward {
+            entries.last()
+        } else {
+            entries.first()
+        };
+        let cursor = edge
+            .map(crate::owner_channel::PageCursor::from_file_entry)
+            .ok_or_else(unexpected)?;
+        let (after, before) = if forward {
+            (Some(cursor), None)
+        } else {
+            (None, Some(cursor))
+        };
+        self.preview.clear();
+        self.rejected = false;
+        self.copy_conflict = false;
+        self.restore_conflict = false;
+        self.load_page(
+            app,
+            app.state.location.clone(),
+            after,
+            before,
+            Some(!forward),
+        )?;
+        Ok(InputDisposition::StateChanged)
+    }
+
+    fn select_pointer_row(
+        &mut self,
+        app: &mut FilesApp,
+        x: i32,
+        y: i32,
+    ) -> io::Result<InputDisposition> {
+        if self.keys.name_input().is_some() || self.keys.in_trash() {
+            return Ok(InputDisposition::Unchanged);
+        }
+        let Some(id) = self.panes_bounds.and_then(|bounds| {
+            crate::canvas::hit_test_scrolled_resource(
+                bounds,
+                &app.state.layout(),
+                x,
+                y,
+                self.resource_scroll,
+            )
+        }) else {
+            return Ok(InputDisposition::Unchanged);
+        };
+        app.state.select(id, false).map_err(|_| unexpected())?;
+        self.preview.clear();
+        self.rejected = false;
+        self.copy_conflict = false;
+        self.restore_conflict = false;
+        self.wheel = VerticalWheel::default();
+        Ok(InputDisposition::StateChanged)
+    }
+
+    fn apply(&mut self, app: &mut FilesApp, action: BrokeredFilesKeyAction) -> io::Result<()> {
+        let duplicate = matches!(&action, BrokeredFilesKeyAction::Duplicate);
+        let focused = app
+            .state
+            .focused
+            .and_then(|id| app.state.entries.iter().find(|entry| entry.id == id));
+        let reference = || {
+            focused
+                .map(|entry| Reference {
+                    location: entry.child_location().as_str().to_owned(),
+                    id: entry.id.to_string(),
+                })
+                .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        let request = match action {
+            BrokeredFilesKeyAction::Duplicate => Request::Duplicate {
+                resource: reference()?,
+            },
+            BrokeredFilesKeyAction::CopyTo(destination) => {
+                let reply = self.request(Request::Copy {
+                    resource: reference()?,
+                    destination: destination.as_str().to_owned(),
+                    name: focused.ok_or_else(unexpected)?.name.as_str().to_owned(),
+                })?;
+                return match reply {
+                    Reply::Changed { .. } => self.refresh(app, app.state.location.clone()),
+                    Reply::Conflict => {
+                        self.copy_conflict = true;
+                        Ok(())
+                    }
+                    _ => Err(unexpected()),
+                };
+            }
+            BrokeredFilesKeyAction::Shared(action) => match action {
+                FilesKeyAction::Ignored | FilesKeyAction::Close | FilesKeyAction::Redraw => {
+                    return Ok(());
+                }
+                FilesKeyAction::Select(id) => {
+                    return app.state.select(id, false).map_err(|_| unexpected());
+                }
+                FilesKeyAction::OpenFolder(location) => return self.refresh(app, location),
+                FilesKeyAction::Parent => {
+                    let parent = app.state.location.parent().unwrap_or_else(Location::root);
+                    return self.refresh(app, parent);
+                }
+                FilesKeyAction::RejectSymlink => {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                FilesKeyAction::OpenFile => {
+                    let Reply::Read { contents } = self.request(Request::Read {
+                        resource: reference()?,
+                    })?
+                    else {
+                        return Err(unexpected());
+                    };
+                    self.preview = String::from_utf8_lossy(&contents)
+                        .lines()
+                        .take(7)
+                        .map(|line| {
+                            line.chars()
+                                .filter(|character| !character.is_control())
+                                .take(100)
+                                .collect()
+                        })
+                        .collect();
+                    return Ok(());
+                }
+                FilesKeyAction::CreateFolder(name) => Request::Create {
+                    parent: app.state.location.as_str().to_owned(),
+                    name: name.as_str().to_owned(),
+                },
+                FilesKeyAction::Rename(name) => Request::Rename {
+                    resource: reference()?,
+                    name: name.as_str().to_owned(),
+                },
+                FilesKeyAction::MoveTo(destination) => Request::Move {
+                    resource: reference()?,
+                    destination: destination.as_str().to_owned(),
+                    name: focused.ok_or_else(unexpected)?.name.as_str().to_owned(),
+                },
+                FilesKeyAction::Trash => Request::Trash {
+                    resource: reference()?,
+                },
+                FilesKeyAction::ShowTrash => return self.refresh_trash(),
+                FilesKeyAction::Restore(id) => {
+                    match self.request(Request::Restore {
+                        trash_id: id.to_string(),
+                        destination: None,
+                        name: None,
+                    })? {
+                        Reply::Changed { .. } => {
+                            let directory = app.state.location.clone();
+                            self.refresh(app, directory)?;
+                            return self.refresh_trash();
+                        }
+                        Reply::RestoreConflict { destination } => {
+                            let item = self
+                                .trash
+                                .iter()
+                                .find(|item| item.id == id)
+                                .ok_or_else(unexpected)?;
+                            let target = destination
+                                .as_deref()
+                                .and_then(|path| Location::parse(path).ok())
+                                .unwrap_or_else(|| item.original_location.clone());
+                            let parent = target.parent().unwrap_or_else(Location::root);
+                            let name = target
+                                .file_name()
+                                .and_then(|name| FileName::parse(name).ok())
+                                .ok_or_else(unexpected)?;
+                            self.keys.begin_restore_as(id, parent, &name);
+                            self.restore_conflict = true;
+                            return Ok(());
+                        }
+                        _ => return Err(unexpected()),
+                    }
+                }
+                FilesKeyAction::RestoreAs(id, destination, name) => {
+                    let reply = self.request(Request::Restore {
+                        trash_id: id.to_string(),
+                        destination: Some(destination.as_str().to_owned()),
+                        name: Some(name.as_str().to_owned()),
+                    })?;
+                    match reply {
+                        Reply::Changed { .. } => {
+                            let directory = app.state.location.clone();
+                            self.refresh(app, directory)?;
+                            return self.refresh_trash();
+                        }
+                        Reply::RestoreConflict { .. } => {
+                            self.keys.begin_restore_as(id, destination, &name);
+                            self.restore_conflict = true;
+                            return Ok(());
+                        }
+                        _ => return Err(unexpected()),
+                    }
+                }
+            },
+        };
+        let duplicate_id = match self.request(request)? {
+            Reply::Changed { entry } if duplicate => {
+                Some(parse_id(&entry.id).ok_or_else(unexpected)?)
+            }
+            Reply::Changed { .. } | Reply::Trashed { .. } => None,
+            Reply::Conflict => {
+                self.copy_conflict = true;
+                return Ok(());
+            }
+            _ => return Err(unexpected()),
+        };
+        self.refresh(app, app.state.location.clone())?;
+        if let Some(id) = duplicate_id {
+            if app.state.entries.iter().any(|entry| entry.id == id) {
+                app.state.select(id, false).map_err(|_| unexpected())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_trash(&mut self) -> io::Result<()> {
+        let Reply::TrashListed { entries } = self.request(Request::List {
+            directory: String::new(),
+            trash: true,
+            after: None,
+            before: None,
+        })?
+        else {
+            return Err(unexpected());
+        };
+        self.trash = entries
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<io::Result<_>>()?;
+        Ok(())
+    }
+
+    /// Draws the bottom overlay and returns its top edge, so the caller can
+    /// keep the panes, and the focused row, above it. Passive overlays yield
+    /// rows before they cover that focused row; an active name editor and the
+    /// selected trash row retain their own visible focus line.
+    pub(super) fn draw_overlay(
+        &self,
+        canvas: &mut impl FilesCanvas,
+        width: i32,
+        height: i32,
+        locale: Locale,
+    ) -> i32 {
+        let active_overlay = self.keys.name_input().is_some() || self.keys.in_trash();
+        let (caption, lines) = if let Some((name, invalid)) = self.keys.name_input() {
+            let caption = if invalid {
+                "files.error.invalid_name"
+            } else if self.restore_conflict {
+                "files.error.conflict"
+            } else if self.keys.choosing_destination() {
+                "files.owner.move_destination"
+            } else if self.keys.choosing_copy_destination() {
+                "files.owner.copy_destination"
+            } else {
+                "files.owner.name"
+            };
+            (caption, vec![name.to_owned()])
+        } else if self.copy_conflict {
+            ("files.error.conflict", Vec::new())
+        } else if self.rejected {
+            ("files.error.permission", Vec::new())
+        } else if self.keys.in_trash() {
+            let selected = self.keys.trash_selection(&self.trash);
+            let focus = self
+                .trash
+                .iter()
+                .position(|entry| Some(entry.id) == selected)
+                .unwrap_or(0);
+            let visible = overlay_line_capacity(height)
+                .clamp(1, MAX_TRASH_VISIBLE_LINES)
+                .min(self.trash.len());
+            let start = focus.saturating_sub(visible.saturating_sub(1));
+            let lines = self
+                .trash
+                .iter()
+                .skip(start)
+                .take(visible)
+                .map(|entry| {
+                    let mark = if Some(entry.id) == selected { ">" } else { " " };
+                    format!("{mark} {}", entry.original_location.as_str())
+                })
+                .collect();
+            ("files.owner.trash", lines)
+        } else if !self.preview.is_empty() {
+            (
+                "files.owner.preview",
+                self.preview
+                    .iter()
+                    .take(overlay_line_capacity(height))
+                    .cloned()
+                    .collect(),
+            )
+        } else if self.has_previous_page || self.has_next_page {
+            ("files.owner.page_navigation", Vec::new())
+        } else {
+            ("files.owner.shortcuts", Vec::new())
+        };
+        let caption = crate::localization::text(locale, caption).unwrap_or_default();
+        let overlay_height = OVERLAY_CAPTION_HEIGHT + OVERLAY_LINE_HEIGHT * lines.len() as i32;
+        if !active_overlay
+            && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
+        {
+            return height;
+        }
+        let top = (height - overlay_height).max(0);
+        canvas.fill_rect(
+            FilesCanvasRect::new(0, top, width, height - top),
+            ColorRole::Canvas,
+        );
+        canvas.text(
+            FilesCanvasRect::new(6, top + 2, width - 12, 12),
+            caption,
+            TypeRole::Caption,
+            ColorRole::TextSecondary,
+        );
+        for (index, line) in lines.iter().enumerate() {
+            canvas.text(
+                FilesCanvasRect::new(6, top + 14 + 12 * index as i32, width - 12, 12),
+                line,
+                TypeRole::Caption,
+                ColorRole::TextSecondary,
+            );
+        }
+        top
+    }
+}
+
+fn overlay_line_capacity(height: i32) -> usize {
+    height
+        .saturating_sub(MIN_PANE_HEIGHT_WITH_FOCUSED_ROW + OVERLAY_CAPTION_HEIGHT)
+        .max(0) as usize
+        / OVERLAY_LINE_HEIGHT as usize
+}
+
+fn unexpected() -> io::Error {
+    io::Error::from(io::ErrorKind::InvalidData)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner_channel::{dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST};
+    use crate::{CapabilityGrant, CapabilityRight, CapabilitySet, FilesService, InMemoryProvider};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::thread;
+
+    #[derive(Default)]
+    struct OverlayCanvas {
+        fills: Vec<FilesCanvasRect>,
+        texts: Vec<String>,
+    }
+
+    impl crate::FilesCanvas for OverlayCanvas {
+        fn fill_rect(&mut self, bounds: FilesCanvasRect, _: ColorRole) {
+            self.fills.push(bounds);
+        }
+
+        fn frame_rect(&mut self, _: FilesCanvasRect, _: ColorRole) {}
+
+        fn text(&mut self, _: FilesCanvasRect, value: &str, _: TypeRole, _: ColorRole) {
+            self.texts.push(value.to_owned());
+        }
+    }
+
+    fn key_input(code: u16) -> SurfaceInputEvent {
+        SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence: u64::from(code),
+            kind: SurfaceInputKind::Key {
+                code,
+                pressed: true,
+            },
+        }
+    }
+
+    #[test]
+    fn primary_press_selects_the_drawn_resource_after_wheel_scroll() {
+        let (stream, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(stream);
+        let mut app = FilesApp::new(Location::root());
+        let mut provider = InMemoryProvider::new();
+        for index in 0..8 {
+            provider
+                .insert_file(&Location::parse(&format!("row-{index}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        app.state.entries = FilesService::new(provider, rights)
+            .list(&Location::root())
+            .unwrap();
+        let original = app.state.entries[0].id;
+        app.state.select(original, false).unwrap();
+        view.set_panes_bounds(FilesCanvasRect::new(0, 0, 320, 110));
+        let click = |button, pressed, x, y| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+            },
+            ..key_input(0)
+        };
+        let wheel = SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerWheel {
+                x: 110,
+                y: 60,
+                horizontal: 0,
+                vertical: -120,
+            },
+            ..key_input(0)
+        };
+        view.on_input(&mut app, wheel).unwrap();
+        for input in [
+            click(2, true, 110, 60),
+            click(1, false, 110, 60),
+            click(1, true, 10, 60),
+        ] {
+            assert_eq!(
+                view.on_input(&mut app, input).unwrap(),
+                InputDisposition::Unchanged
+            );
+        }
+        assert_eq!(app.state.focused, Some(original));
+        let open_label = crate::localization::text(Locale::EnUs, "files.pointer.open").unwrap();
+        let mut canvas = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(!canvas.texts.iter().any(|label| label == open_label));
+        assert_eq!(
+            view.on_input(&mut app, click(1, true, 110, 60)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.focused, Some(app.state.entries[3].id));
+        assert_eq!(view.resource_scroll(), Some(3));
+        view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|label| label == open_label));
+        let mut japanese = OverlayCanvas::default();
+        view.draw_pointer_controls(&mut japanese, &app, 320, 200, Locale::JaJp);
+        for key in [
+            "files.pointer.open",
+            "files.pointer.rename",
+            "files.pointer.move",
+            "files.pointer.copy",
+        ] {
+            assert!(japanese
+                .texts
+                .iter()
+                .any(|caption| Some(caption.as_str())
+                    == crate::localization::text(Locale::JaJp, key)));
+        }
+        let press = |view: &mut OwnerView, app: &mut FilesApp, code| {
+            let button = view
+                .pointer_controls
+                .iter()
+                .find(|(key, _)| *key == code)
+                .unwrap_or_else(|| panic!("missing visible Files control {code}"))
+                .1;
+            view.on_input(app, click(1, true, button.x as u16, button.y as u16))
+                .unwrap()
+        };
+        for (code, name) in [(19, "row-3"), (50, ""), (46, "")] {
+            assert_eq!(
+                press(&mut view, &mut app, code),
+                InputDisposition::StateChanged
+            );
+            assert_eq!(view.name_input(), Some((name, false)));
+            view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+            assert_eq!(
+                press(&mut view, &mut app, 1),
+                InputDisposition::StateChanged
+            );
+            assert!(view.name_input().is_none());
+            view.resource_scroll = Some(3);
+            view.draw_pointer_controls(&mut canvas, &app, 320, 200, Locale::EnUs);
+        }
+        assert!(view.pointer_controls.iter().any(|(code, _)| *code == 32));
+        assert!(view.pointer_controls.iter().any(|(code, _)| *code == 111));
+        let new = view
+            .pointer_controls
+            .iter()
+            .find(|(code, _)| *code == 49)
+            .unwrap()
+            .1;
+        assert_eq!(
+            view.on_input(&mut app, click(1, true, new.x as u16, new.y as u16))
+                .unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.name_input(), Some(("", false)));
+    }
+
+    #[test]
+    fn wheel_scrolls_the_drawn_resources_without_changing_selection() {
+        let (stream, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(stream);
+        let mut app = FilesApp::new(Location::root());
+        let mut provider = InMemoryProvider::new();
+        for index in 0..8 {
+            provider
+                .insert_file(&Location::parse(&format!("row-{index}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        app.state.entries = FilesService::new(provider, rights)
+            .list(&Location::root())
+            .unwrap();
+        let selected = app.state.entries[0].id;
+        app.state.select(selected, false).unwrap();
+        view.panes_bounds = Some(FilesCanvasRect::new(0, 0, 320, 110));
+        let wheel = |x, vertical| SurfaceInputEvent {
+            kind: SurfaceInputKind::PointerWheel {
+                x,
+                y: 60,
+                horizontal: 0,
+                vertical,
+            },
+            ..key_input(0)
+        };
+        assert_eq!(
+            view.on_input(&mut app, wheel(10, -120)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(3));
+        assert_eq!(app.state.focused, Some(selected));
+        let mut canvas = OverlayCanvas::default();
+        crate::canvas::draw_three_pane_at(
+            &mut canvas,
+            view.panes_bounds.unwrap(),
+            &app.state.layout(),
+            "",
+            Locale::EnUs,
+            view.resource_scroll(),
+        );
+        assert!(canvas.texts.iter().any(|text| text.ends_with("row-3")));
+
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(0));
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(3));
+
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -32768)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(5));
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, -60)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, wheel(110, 120)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(view.resource_scroll, Some(2));
+    }
+
+    #[test]
+    fn preview_overlay_leaves_height_for_the_focused_resource_row() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.preview = (0..8).map(|index| format!("preview-{index}")).collect();
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 104, Locale::EnUs);
+
+        assert!(
+            top >= 67,
+            "preview overlay starts at {top}, leaving too little height for a focused row"
+        );
+        assert_eq!(canvas.fills[0].y, top);
+        assert_eq!(
+            canvas
+                .texts
+                .iter()
+                .filter(|line| line.starts_with("preview-"))
+                .count(),
+            1
+        );
+        assert!(canvas.texts.iter().any(|line| line == "preview-0"));
+        assert!(!canvas.texts.iter().any(|line| line == "preview-1"));
+    }
+
+    #[test]
+    fn passive_preview_is_not_drawn_when_it_cannot_preserve_the_focused_row() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.preview = vec!["preview-0".into(), "preview-1".into()];
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 80, Locale::EnUs);
+
+        assert_eq!(top, 80);
+        assert!(canvas.fills.is_empty());
+        assert!(canvas.texts.is_empty());
+    }
+
+    #[test]
+    fn trash_overlay_keeps_the_selected_row_visible_in_a_limited_height() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(request, Request::List { trash: true, .. }));
+            owner
+                .write_all(
+                    &encode_message(&Reply::TrashListed { entries: vec![] }, MAX_REPLY).unwrap(),
+                )
+                .unwrap();
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        assert_eq!(
+            view.on_input(&mut app, key_input(20)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        server.join().unwrap();
+        view.trash = (0..8)
+            .map(|index| TrashEntry {
+                id: crate::ResourceId(index + 1),
+                original_location: Location::parse(&format!("deleted-{index}")).unwrap(),
+                kind: crate::EntryKind::File,
+                size_bytes: Some(1),
+                deleted_at: index as i64,
+            })
+            .collect();
+        for _ in 0..4 {
+            assert_eq!(
+                view.on_input(&mut app, key_input(108)).unwrap(),
+                InputDisposition::StateChanged
+            );
+        }
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 104, Locale::EnUs);
+
+        assert!(top >= MIN_PANE_HEIGHT_WITH_FOCUSED_ROW);
+        assert!(
+            canvas.texts.iter().any(|line| line == "> deleted-4"),
+            "the selected trash row disappeared: {:?}",
+            canvas.texts
+        );
+        assert_eq!(
+            canvas
+                .texts
+                .iter()
+                .filter(|line| line.contains("deleted-"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn active_name_editor_keeps_its_input_line_visible_at_low_height() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        view.keys.begin_restore_as(
+            crate::ResourceId(1),
+            Location::root(),
+            &FileName::parse("restore.txt").unwrap(),
+        );
+        let mut canvas = OverlayCanvas::default();
+
+        let top = view.draw_overlay(&mut canvas, 320, 84, Locale::EnUs);
+
+        assert!(top >= 0);
+        assert!(canvas.texts.iter().any(|line| line == "restore.txt"));
+        assert!(canvas.fills[0].height <= 28);
+    }
+
+    #[test]
+    fn pointer_pages_use_owner_cursors_from_any_visible_row() {
+        let mut provider = InMemoryProvider::new();
+        for index in 0..70 {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..3 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let select_page = |view: &mut OwnerView, app: &mut FilesApp, label: &str, code| {
+            let mut canvas = OverlayCanvas::default();
+            view.draw_pointer_controls(&mut canvas, app, 320, 200, Locale::EnUs);
+            assert!(canvas.texts.contains(&label.to_string()));
+            let target = view
+                .pointer_controls
+                .iter()
+                .find(|(key, _)| *key == code)
+                .unwrap()
+                .1;
+            view.on_input(
+                app,
+                SurfaceInputEvent {
+                    kind: SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed: true,
+                        x: target.x as u16,
+                        y: target.y as u16,
+                    },
+                    ..key_input(0)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            select_page(&mut view, &mut app, "Next", 109),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-064");
+        assert_eq!(
+            app.state.focused,
+            app.state.entries.first().map(|entry| entry.id)
+        );
+        assert_eq!(
+            select_page(&mut view, &mut app, "Prev", 104),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-000");
+        assert_eq!(
+            app.state.focused,
+            app.state.entries.last().map(|entry| entry.id)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn owner_view_loads_directory_pages_on_navigation_and_escape_stops_at_the_current_page() {
+        let mut provider = InMemoryProvider::new();
+        for index in 0..130 {
+            provider
+                .insert_file(&Location::parse(&format!("item-{index:03}")).unwrap(), b"x")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for _ in 0..4 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        assert_eq!(app.state.entries.len(), crate::DIRECTORY_PAGE_SIZE);
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-000");
+
+        let last = app.state.entries.last().unwrap().id;
+        app.state.select(last, false).unwrap();
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-064");
+
+        let last = app.state.entries.last().unwrap().id;
+        app.state.select(last, false).unwrap();
+        assert_eq!(
+            view.on_input(&mut app, key_input(108)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.len(), 2);
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-128");
+        assert!(!view.has_next_page);
+        assert!(view.has_previous_page);
+
+        let first = app.state.entries.first().unwrap().id;
+        app.state.select(first, false).unwrap();
+        assert_eq!(
+            view.on_input(&mut app, key_input(103)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(app.state.entries.first().unwrap().name.as_str(), "item-064");
+        assert_eq!(
+            view.on_input(&mut app, key_input(1)).unwrap(),
+            InputDisposition::Close
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_key_creates_and_focuses_a_copy_through_the_owner_channel() {
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("document.txt").unwrap(), b"body")
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Create,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            let first = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(first, Request::List { trash: false, .. }));
+            let reply = dispatch(&mut service, first);
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+
+            let duplicate = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(duplicate, Request::Duplicate { .. }));
+            let reply = dispatch(&mut service, duplicate);
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+
+            let refresh = read_message(&mut owner, MAX_REQUEST).unwrap();
+            assert!(matches!(refresh, Request::List { trash: false, .. }));
+            let reply = dispatch(&mut service, refresh);
+            owner
+                .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                .unwrap();
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let source = app.state.entries[0].id;
+        app.state.select(source, false).unwrap();
+
+        assert_eq!(
+            view.on_input(&mut app, key_input(32)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        let copy = app
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.name.as_str() == "document copy.txt")
+            .expect("duplicate was not returned to the product view");
+        assert_ne!(copy.id, source);
+        assert_eq!(app.state.focused, Some(copy.id));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn copy_to_a_folder_with_the_same_name_reports_a_conflict_on_the_surface() {
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_folder(&Location::parse("archive").unwrap())
+            .unwrap();
+        provider
+            .insert_file(&Location::parse("document.txt").unwrap(), b"source")
+            .unwrap();
+        provider
+            .insert_file(
+                &Location::parse("archive/document.txt").unwrap(),
+                b"existing",
+            )
+            .unwrap();
+        let rights = CapabilitySet::from_grants(
+            [
+                CapabilityRight::Enumerate,
+                CapabilityRight::Read,
+                CapabilityRight::Create,
+            ]
+            .into_iter()
+            .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for index in 0..2 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                if index == 0 {
+                    assert!(matches!(request, Request::List { trash: false, .. }));
+                } else {
+                    assert!(matches!(
+                        &request,
+                        Request::Copy {
+                            destination,
+                            name,
+                            ..
+                        } if destination == "archive" && name == "document.txt"
+                    ));
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        let source = app
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.name.as_str() == "document.txt")
+            .unwrap()
+            .id;
+        app.state.select(source, false).unwrap();
+
+        view.apply(
+            &mut app,
+            BrokeredFilesKeyAction::CopyTo(Location::parse("archive").unwrap()),
+        )
+        .unwrap();
+        assert!(view.copy_conflict);
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 160, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|line| {
+            line == crate::localization::text(Locale::EnUs, "files.error.conflict").unwrap()
+        }));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn typed_restore_conflict_opens_the_existing_alternate_name_editor() {
+        use crate::FilesystemProvider;
+        use std::fs;
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "nagi-files-owner-restore-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("archive")).unwrap();
+        fs::write(root.join("archive/report.txt"), b"old").unwrap();
+        let mut setup = crate::SandboxProvider::new(&root).unwrap();
+        let trashed = setup
+            .trash(&Location::parse("archive/report.txt").unwrap())
+            .unwrap();
+        drop(setup);
+        fs::remove_dir(root.join("archive")).unwrap();
+        fs::write(root.join("report.txt"), b"current").unwrap();
+        let root = TestDirectory(root);
+        let server_root = root.0.clone();
+        let rights = CapabilitySet::from_grants(
+            [CapabilityRight::Enumerate, CapabilityRight::Restore]
+                .into_iter()
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service =
+                FilesService::new(crate::SandboxProvider::new(server_root).unwrap(), rights);
+            for index in 0..4 {
+                let request = read_message(&mut owner, MAX_REQUEST).unwrap();
+                if index == 3 {
+                    assert!(matches!(
+                        &request,
+                        Request::Restore {
+                            destination: Some(destination),
+                            name: Some(name),
+                            ..
+                        } if destination.is_empty() && name == "report.txt"
+                    ));
+                }
+                let reply = dispatch(&mut service, request);
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.refresh(&mut app, Location::root()).unwrap();
+        assert_eq!(
+            view.on_input(&mut app, key_input(20)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.keys.in_trash());
+        assert_eq!(view.keys.name_input(), Some(("report.txt", false)));
+        assert!(view.restore_conflict);
+        assert_eq!(view.trash[0].id, trashed.id);
+        assert_eq!(
+            view.on_input(&mut app, key_input(28)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.restore_conflict);
+        server.join().unwrap();
+    }
+}

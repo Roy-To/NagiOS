@@ -3,6 +3,7 @@
 pub mod boot;
 pub mod consent;
 pub mod credential;
+pub mod keyboard;
 pub mod launch;
 pub mod login;
 pub mod security;

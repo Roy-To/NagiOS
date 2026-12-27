@@ -20,6 +20,12 @@ pub enum FunctionId {
     Len,
     Trim,
     Concat,
+    Date,
+    Year,
+    Month,
+    Day,
+    Today,
+    Now,
     Ifs,
     RoundUp,
     RoundDown,
@@ -45,6 +51,12 @@ impl FunctionId {
             "LEN" => Ok(Self::Len),
             "TRIM" => Ok(Self::Trim),
             "CONCAT" => Ok(Self::Concat),
+            "DATE" => Ok(Self::Date),
+            "YEAR" => Ok(Self::Year),
+            "MONTH" => Ok(Self::Month),
+            "DAY" => Ok(Self::Day),
+            "TODAY" => Ok(Self::Today),
+            "NOW" => Ok(Self::Now),
             "IFS" => Ok(Self::Ifs),
             "ROUNDUP" => Ok(Self::RoundUp),
             "ROUNDDOWN" => Ok(Self::RoundDown),
@@ -71,6 +83,12 @@ impl FunctionId {
             Self::Len => "LEN",
             Self::Trim => "TRIM",
             Self::Concat => "CONCAT",
+            Self::Date => "DATE",
+            Self::Year => "YEAR",
+            Self::Month => "MONTH",
+            Self::Day => "DAY",
+            Self::Today => "TODAY",
+            Self::Now => "NOW",
             Self::Ifs => "IFS",
             Self::RoundUp => "ROUNDUP",
             Self::RoundDown => "ROUNDDOWN",
@@ -286,6 +304,7 @@ struct Parser {
     pos: usize,
     nodes: Vec<Expr>,
     depths: Vec<usize>,
+    allow_legacy_quoted_names: bool,
 }
 impl Parser {
     fn peek(&self) -> &Token {
@@ -348,7 +367,11 @@ impl Parser {
         if depth >= MAX_AST_DEPTH {
             return Err(CellError::LimitExceeded);
         }
-        match self.take() {
+        let token = match self.take() {
+            Token::Quoted(name) if self.allow_legacy_quoted_names => Token::Word(name),
+            token => token,
+        };
+        match token {
             Token::Number(n) => self.node(Expr::Literal(CellValue::Number(n))),
             Token::Text(s) => self.node(Expr::Literal(CellValue::Text(s))),
             Token::Symbol(c @ ('+' | '-')) => {
@@ -369,14 +392,13 @@ impl Parser {
                 }
                 Ok(i)
             }
-            Token::Word(s) | Token::Quoted(s) => {
-                if self.symbol('!') {
-                    let Token::Word(address) = self.take() else {
-                        return Err(CellError::InvalidReference);
-                    };
-                    let r = Reference::parse(Some(s), &address)?;
-                    return self.reference(r);
-                }
+            Token::Word(sheet) | Token::Quoted(sheet) if self.symbol('!') => {
+                let Token::Word(address) = self.take() else {
+                    return Err(CellError::InvalidReference);
+                };
+                self.reference(Reference::parse(Some(sheet), &address)?)
+            }
+            Token::Word(s) => {
                 if self.symbol('(') {
                     let f = FunctionId::resolve(&s)?;
                     let mut args = Vec::new();
@@ -429,6 +451,18 @@ pub(crate) fn range_size(start: CellAddress, end: CellAddress) -> Result<usize, 
     }
 }
 pub fn parse_formula(text: &str) -> Result<ParsedFormula, CellError> {
+    parse_formula_with_options(text, false)
+}
+
+pub(crate) fn parse_snapshot_formula(text: &str) -> Result<ParsedFormula, CellError> {
+    // Version 1 snapshots may contain names accepted by the earlier parser.
+    parse_formula_with_options(text, true)
+}
+
+fn parse_formula_with_options(
+    text: &str,
+    allow_legacy_quoted_names: bool,
+) -> Result<ParsedFormula, CellError> {
     if text.len() > MAX_FORMULA_BYTES {
         return Err(CellError::LimitExceeded);
     }
@@ -440,6 +474,7 @@ pub fn parse_formula(text: &str) -> Result<ParsedFormula, CellError> {
         pos: 0,
         nodes: Vec::new(),
         depths: Vec::new(),
+        allow_legacy_quoted_names,
     };
     let root = p.expr(1, 0)?;
     if p.peek() != &Token::End {

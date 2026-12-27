@@ -52,6 +52,10 @@ const O_CLOEXEC: c_int = 0x01000000;
 const O_NOFOLLOW: c_int = 0o400000;
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: c_int = 0x00000100;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: c_int = 0o4000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: c_int = 0x0004;
 const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
 const LOCK_UN: c_int = 8;
@@ -103,9 +107,59 @@ impl LinuxInstalledPackagePersistence {
         Ok(Self { root, owner_uid })
     }
 
+    /// Initialize a release app store before its first restore. Hold the
+    /// normal index lock and never replace a missing index in a used store.
+    #[cfg(target_os = "linux")]
+    pub fn initialize_empty_index(&self) -> Result<(), InstalledPackageDigestIndexError> {
+        const STAGING: &str = ".package-index-bootstrap.tmp";
+
+        let _lock = self
+            .lock(LOCK_EX)
+            .map_err(|_| InstalledPackageDigestIndexError::Unavailable)?;
+        let root = std::path::PathBuf::from(format!("/proc/self/fd/{}", self.root.as_raw_fd()));
+        let entries =
+            std::fs::read_dir(&root).map_err(|_| InstalledPackageDigestIndexError::Unavailable)?;
+        let mut staging_found = false;
+        let mut used = false;
+        for entry in entries {
+            let name = entry
+                .map_err(|_| InstalledPackageDigestIndexError::Unavailable)?
+                .file_name();
+            if name == INDEX_NAME {
+                // Restore validates the existing index and referenced blobs.
+                return self
+                    .root
+                    .sync_all()
+                    .map_err(|_| InstalledPackageDigestIndexError::OutcomeUnknown);
+            }
+            staging_found |= name == STAGING;
+            used |= name != LOCK_NAME && name != STAGING;
+        }
+        if used {
+            return Err(InstalledPackageDigestIndexError::Unavailable);
+        }
+        if staging_found {
+            let metadata = std::fs::symlink_metadata(root.join(STAGING))
+                .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+            if !trusted_regular_file(&metadata, self.owner_uid) {
+                return Err(InstalledPackageDigestIndexError::Failed);
+            }
+            // A crash before publishing the first index can leave this
+            // private staging file. No package blob can have been installed.
+            let name = c_string(STAGING).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+            unlink_at(self.root.as_raw_fd(), &name)
+                .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+        }
+        self.publish_index_durably(&encode_snapshot(&[])?, STAGING)
+    }
+
     fn lock(&self, mode: c_int) -> io::Result<AdvisoryLock> {
         let name = c_string(LOCK_NAME)?;
-        let file = self.open_at(&name, 2 | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)?;
+        let file = self.open_at(
+            &name,
+            2 | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0o600,
+        )?;
         let metadata = file.metadata()?;
         if !metadata.file_type().is_file()
             || metadata.uid() != self.owner_uid
@@ -146,7 +200,7 @@ impl LinuxInstalledPackagePersistence {
     ) -> Result<InstalledPackageBlobReadback, InstalledPackageBlobError> {
         let name = c_string(&blob_name(sha256)).map_err(|_| InstalledPackageBlobError::Failed)?;
         let file = self
-            .open_at(&name, O_CLOEXEC | O_NOFOLLOW, 0)
+            .open_at(&name, O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0)
             .map_err(map_blob_io_error)?;
         let metadata = file
             .metadata()
@@ -182,8 +236,15 @@ impl LinuxInstalledPackagePersistence {
     }
 
     fn replace_index_durably(&self, bytes: &[u8]) -> Result<(), InstalledPackageDigestIndexError> {
-        let temp_name = temp_name("index");
-        let temp = c_string(&temp_name).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+        self.publish_index_durably(bytes, &temp_name("index"))
+    }
+
+    fn publish_index_durably(
+        &self,
+        bytes: &[u8],
+        staging: &str,
+    ) -> Result<(), InstalledPackageDigestIndexError> {
+        let temp = c_string(staging).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         let final_name =
             c_string(INDEX_NAME).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         let file = match self.write_temp_and_sync(&temp, bytes) {
@@ -288,7 +349,7 @@ impl InstalledPackageDigestIndex for LinuxInstalledPackagePersistence {
             .map_err(|_| InstalledPackageDigestIndexError::Unavailable)?;
         let name = c_string(INDEX_NAME).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         let file = self
-            .open_at(&name, O_CLOEXEC | O_NOFOLLOW, 0)
+            .open_at(&name, O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0)
             .map_err(|error| {
                 if error.kind() == io::ErrorKind::NotFound {
                     InstalledPackageDigestIndexError::Unavailable

@@ -47,6 +47,12 @@ pub(crate) fn encode(writes: &[StorageWrite]) -> Result<Vec<u8>, StorageError> {
     Ok(bundle)
 }
 
+/// Whether another version of the browser wrote this bundle. Its layout is not
+/// known here, so it cannot be told whether the bundle is damaged.
+pub(crate) fn is_other_version(bundle: &[u8]) -> bool {
+    bundle.len() >= 6 && &bundle[..4] == MAGIC && read_u16(bundle, 4) != VERSION
+}
+
 pub(crate) fn decode(bundle: &[u8]) -> Result<Vec<StorageWrite>, StorageError> {
     if bundle.len() < HEADER_BYTES || bundle.len() > MAX_STORAGE_BUNDLE_BYTES {
         return Err(StorageError::Io);

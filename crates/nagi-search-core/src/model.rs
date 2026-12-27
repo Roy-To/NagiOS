@@ -148,7 +148,9 @@ pub enum SearchCoreError {
     UnknownObject,
     /// The update is older than the applied revision.
     StaleRevision,
-    /// A different payload was submitted with an already applied revision.
+    /// An already applied revision conflicts with the submitted payload or
+    /// with the canonical record. Replay the newer update to recover from a
+    /// canonical write whose ledger update failed.
     RevisionConflict,
     EmptyProviderScope,
     ProviderScopeTooLarge,

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the tokenizer parity corpus and its reference token ids.
 
-Sources (all deterministic): the repository's own en-US / ja-JP localization
-strings, and seeded random strings drawn from many Unicode blocks (CJK,
+Sources (all deterministic): a fixed snapshot of the repository's en-US / ja-JP
+localization strings, and seeded random strings drawn from many Unicode blocks (CJK,
 kana incl. half-width, Hangul, Arabic, Devanagari, Thai, Cyrillic, Latin with
 combining marks, full-width forms, emoji with modifiers/ZWJ, whitespace and
 control characters). Reference ids come from Hugging Face `tokenizers` with the
@@ -17,7 +17,6 @@ import hashlib
 import json
 import os
 import random
-import re
 import sys
 import tomllib
 
@@ -45,33 +44,9 @@ def sha256_file(path):
 
 
 def localization_strings(repo):
-    out = []
-    for rel in ("crates/nagi-i18n/locales/en-US.json", "crates/nagi-i18n/locales/ja-JP.json"):
-        path = os.path.join(repo, rel)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            stack = [data]
-            while stack:
-                item = stack.pop()
-                if isinstance(item, dict):
-                    stack.extend(item.values())
-                elif isinstance(item, list):
-                    stack.extend(item)
-                elif isinstance(item, str):
-                    out.append(item)
-    for rel in ("user/nagi-localization/locales/ja-JP.lang",
-                "user/nagi-localization/locales/en-US.lang",
-                "apps/nagi-files/locales/ja-JP.properties",
-                "user/nagi-notes/locales/ja-JP.properties"):
-        path = os.path.join(repo, rel)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                for line in f:
-                    m = re.match(r"^\s*[^#;=\s][^=]*=\s*(.+?)\s*$", line)
-                    if m:
-                        out.append(m.group(1))
-    return out
+    path = os.path.join(repo, "tests", "m24-embedding", "tokenizer_localization_corpus.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def random_strings(count, seed=24):

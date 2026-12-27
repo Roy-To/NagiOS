@@ -1,10 +1,14 @@
 use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 
 use nagi_model::AppId;
 use nagi_package::{InstalledPackage, PackageManifest, PackageService, MAX_SLOTS};
 
 use crate::actions::{ActionAvailability, CapabilityId, TypedAction};
 use crate::localization::{Locale, LocalizationCatalog};
+
+mod app_search;
+pub use app_search::AppSearchProvider;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IconMetadata {
@@ -92,8 +96,46 @@ impl AppDescriptor {
     }
 }
 
+/// The apps that could be read, for a caller that tells the user when some are
+/// missing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppListing {
+    pub apps: Vec<AppDescriptor>,
+    /// Some apps could not be read, so that an app that is not listed may exist.
+    pub incomplete: bool,
+}
+
 pub trait AppRegistry: Send + Sync {
+    /// Every app, or an error when any of them could not be read.
     fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError>;
+
+    /// What can be read. A registry with one source reads all or nothing.
+    fn available(&self) -> Result<AppListing, RegistryError> {
+        self.list().map(|apps| AppListing {
+            apps,
+            incomplete: false,
+        })
+    }
+}
+
+impl<T: AppRegistry + ?Sized> AppRegistry for &T {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        (**self).list()
+    }
+
+    fn available(&self) -> Result<AppListing, RegistryError> {
+        (**self).available()
+    }
+}
+
+impl<T: AppRegistry + ?Sized> AppRegistry for Arc<T> {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        (**self).list()
+    }
+
+    fn available(&self) -> Result<AppListing, RegistryError> {
+        (**self).available()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -168,37 +210,65 @@ impl<'a> PackageRegistryAdapter<'a> {
 
 impl AppRegistry for PackageRegistryAdapter<'_> {
     fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
-        // PackageService exposes a bounded caller-provided output buffer. A
-        // parsed sentinel initializes it safely; only the returned count is
-        // read, so an empty package slot can never appear in the app list.
-        let sentinel = PackageManifest::parse(
-            b"id=com.nagi.registry-sentinel\nname=Registry Sentinel\nversion=0\nentry=sentinel\nsurfaces=compact\n",
-        )
-        .map_err(|_| RegistryError::BackendUnavailable)?;
-        let placeholder = InstalledPackage {
-            manifest: sentinel,
-            generation: 0,
-        };
-        let mut installed = [placeholder; MAX_SLOTS];
-        let count = self
-            .packages
-            .list(&mut installed)
-            .map_err(|_| RegistryError::BackendUnavailable)?;
-        let mut entries = Vec::with_capacity(count);
-        for package in installed.into_iter().take(count) {
-            entries.push(descriptor_from_manifest(package.manifest)?);
-        }
-        RegistrySnapshot::new(entries)?.list()
+        installed_apps(self.packages)
     }
+}
+
+/// The same view of a Package Service that others install into and remove from
+/// while Home and Search hold the registry. Each call lists what is installed
+/// at that time.
+pub struct SharedPackageRegistry {
+    packages: Arc<RwLock<PackageService>>,
+}
+
+impl SharedPackageRegistry {
+    pub const fn new(packages: Arc<RwLock<PackageService>>) -> Self {
+        Self { packages }
+    }
+}
+
+impl AppRegistry for SharedPackageRegistry {
+    fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+        let packages = self
+            .packages
+            .read()
+            .map_err(|_| RegistryError::BackendUnavailable)?;
+        installed_apps(&packages)
+    }
+}
+
+fn installed_apps(packages: &PackageService) -> Result<Vec<AppDescriptor>, RegistryError> {
+    // PackageService exposes a bounded caller-provided output buffer. A
+    // parsed sentinel initializes it safely; only the returned count is
+    // read, so an empty package slot can never appear in the app list.
+    let sentinel = PackageManifest::parse(
+        b"id=com.nagi.registry-sentinel\nname=Registry Sentinel\nversion=0\nentry=sentinel\nsurfaces=compact\n",
+    )
+    .map_err(|_| RegistryError::BackendUnavailable)?;
+    let placeholder = InstalledPackage {
+        manifest: sentinel,
+        generation: 0,
+    };
+    let mut installed = [placeholder; MAX_SLOTS];
+    let count = packages
+        .list(&mut installed)
+        .map_err(|_| RegistryError::BackendUnavailable)?;
+    let mut entries = Vec::with_capacity(count);
+    for package in installed.into_iter().take(count) {
+        entries.push(descriptor_from_manifest(package.manifest)?);
+    }
+    RegistrySnapshot::new(entries)?.list()
 }
 
 fn descriptor_from_manifest(manifest: PackageManifest) -> Result<AppDescriptor, RegistryError> {
     let id = std::str::from_utf8(manifest.id())
         .map_err(|_| RegistryError::InvalidDescriptor("manifest app ID is not UTF-8"))?;
+    // The Package Service does not require readable text. One such package must
+    // not take every other app out of the list, so its identifier names it.
     let name = std::str::from_utf8(manifest.name())
-        .map_err(|_| RegistryError::InvalidDescriptor("manifest app name is not UTF-8"))?;
-    let _version = std::str::from_utf8(manifest.version())
-        .map_err(|_| RegistryError::InvalidDescriptor("manifest version is not UTF-8"))?;
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(id);
     let glyph = name.chars().next().unwrap_or('?');
     let hash = manifest.app_id().0;
     let color = [
@@ -241,12 +311,25 @@ impl AppRegistry for RegistrySnapshot {
 /// composite validates the merged result so duplicate app identities fail
 /// closed instead of producing ambiguous launch targets.
 pub struct CompositeAppRegistry<'a> {
-    sources: Vec<&'a dyn AppRegistry>,
+    sources: Vec<Box<dyn AppRegistry + 'a>>,
 }
 
 impl<'a> CompositeAppRegistry<'a> {
     pub fn new(sources: Vec<&'a dyn AppRegistry>) -> Self {
-        Self { sources }
+        let boxed = |source| Box::new(source) as Box<dyn AppRegistry + 'a>;
+        Self {
+            sources: sources.into_iter().map(boxed).collect(),
+        }
+    }
+}
+
+impl CompositeAppRegistry<'static> {
+    /// A catalog that owns its sources, as Home and Search providers need.
+    pub fn shared(sources: Vec<Arc<dyn AppRegistry>>) -> Self {
+        let boxed = |source| Box::new(source) as Box<dyn AppRegistry>;
+        Self {
+            sources: sources.into_iter().map(boxed).collect(),
+        }
     }
 }
 
@@ -258,10 +341,45 @@ impl AppRegistry for CompositeAppRegistry<'_> {
         }
         RegistrySnapshot::new(entries)?.list()
     }
+
+    /// Leaves out each source that cannot be read. Two apps with one identity
+    /// still refuse the whole list, and so does having no readable source.
+    fn available(&self) -> Result<AppListing, RegistryError> {
+        let mut entries = Vec::new();
+        let mut incomplete = false;
+        let mut first_error = None;
+        let mut any_read = self.sources.is_empty();
+        for source in &self.sources {
+            let read = source.available().and_then(|listing| {
+                incomplete |= listing.incomplete;
+                RegistrySnapshot::new(listing.apps)
+            });
+            match read {
+                Ok(snapshot) => {
+                    any_read = true;
+                    entries.extend(snapshot.entries);
+                }
+                Err(error @ RegistryError::DuplicateAppId(_)) => return Err(error),
+                Err(error) => {
+                    incomplete = true;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) if !any_read => Err(error),
+            _ => Ok(AppListing {
+                apps: RegistrySnapshot::new(entries)?.entries,
+                incomplete,
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use nagi_model::AppId;
     use nagi_package::{build_xapp, InstallPolicy, PackageService, PackageView, MAX_PACKAGE_BYTES};
 
@@ -326,7 +444,7 @@ mod tests {
     #[test]
     fn package_service_entries_merge_with_first_party_registry_as_unlaunchable_apps() {
         const MANIFEST: &[u8] = b"id=com.example.calendar\nname=Calendar\nversion=1.0\nentry=calendar\nsurfaces=compact\n";
-        let mut package_bytes = [0; MAX_PACKAGE_BYTES];
+        let mut package_bytes = vec![0; MAX_PACKAGE_BYTES];
         let package_len = build_xapp(
             MANIFEST,
             b"package payload",
@@ -382,5 +500,95 @@ mod tests {
             composite.list(),
             Err(RegistryError::DuplicateAppId(_))
         ));
+    }
+
+    /// A source that answers with this error.
+    struct Broken(RegistryError);
+
+    impl AppRegistry for Broken {
+        fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+            Err(self.0.clone())
+        }
+    }
+
+    fn unreadable() -> [Broken; 2] {
+        [
+            Broken(RegistryError::BackendUnavailable),
+            Broken(RegistryError::InvalidDescriptor("expected by this test")),
+        ]
+    }
+
+    fn one_app(id: &[u8]) -> RegistrySnapshot {
+        RegistrySnapshot::new(vec![descriptor(id, 10)]).unwrap()
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_read_takes_only_its_own_apps_away() {
+        let (home, notes) = (one_app(b"com.nagi.home"), one_app(b"org.nagi.notes"));
+        for broken in &unreadable() {
+            // Wherever the broken source stands.
+            for sources in [
+                vec![broken as &dyn AppRegistry, &home, &notes],
+                vec![&home, broken, &notes],
+                vec![&home, &notes, broken],
+            ] {
+                let composite = CompositeAppRegistry::new(sources);
+                let listing = composite.available().unwrap();
+                assert_eq!(listing.apps.len(), 2);
+                assert!(listing.incomplete);
+                // Whoever asks for every app is still told that this failed.
+                assert_eq!(composite.list(), Err(broken.0.clone()));
+            }
+        }
+        let whole = CompositeAppRegistry::new(vec![&home, &notes]);
+        let listing = whole.available().unwrap();
+        assert_eq!(Ok(listing.apps), whole.list());
+        assert!(!listing.incomplete);
+    }
+
+    #[test]
+    fn a_missing_part_is_reported_through_shared_and_nested_registries() {
+        let inner = CompositeAppRegistry::shared(vec![
+            Arc::new(one_app(b"com.nagi.home")),
+            Arc::new(Broken(RegistryError::BackendUnavailable)),
+        ]);
+        let inner: Arc<dyn AppRegistry> = Arc::new(inner);
+        let outer = CompositeAppRegistry::shared(vec![inner, Arc::new(one_app(b"org.nagi.notes"))]);
+        let listing = outer.available().unwrap();
+        assert_eq!(listing.apps.len(), 2);
+        assert!(listing.incomplete);
+    }
+
+    #[test]
+    fn without_any_readable_source_the_list_fails() {
+        let [first, second] = &unreadable();
+        let composite = CompositeAppRegistry::new(vec![first, second]);
+        assert_eq!(composite.available(), Err(first.0.clone()));
+
+        // A source that was read and has no apps is not a failure.
+        let empty = RegistrySnapshot::default();
+        let composite = CompositeAppRegistry::new(vec![first, &empty]);
+        let listing = composite.available().unwrap();
+        assert!(listing.apps.is_empty() && listing.incomplete);
+        let nothing = CompositeAppRegistry::new(Vec::new()).available().unwrap();
+        assert!(nothing.apps.is_empty() && !nothing.incomplete);
+    }
+
+    #[test]
+    fn a_shared_identity_refuses_the_whole_list_also_next_to_a_broken_source() {
+        let [broken, _] = &unreadable();
+        let (first, second) = (one_app(b"com.nagi.home"), one_app(b"com.nagi.home"));
+        let id = AppId::from_identifier(b"com.nagi.home");
+        let twice = Broken(RegistryError::DuplicateAppId(id));
+        for sources in [
+            vec![&first as &dyn AppRegistry, &second],
+            vec![broken, &first, &second],
+            vec![&first, &second, broken],
+            vec![broken, &twice, &one_app(b"org.nagi.notes")],
+        ] {
+            let composite = CompositeAppRegistry::new(sources);
+            let error = Err(RegistryError::DuplicateAppId(id));
+            assert_eq!(composite.available(), error);
+        }
     }
 }

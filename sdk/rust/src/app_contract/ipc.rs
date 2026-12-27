@@ -22,6 +22,10 @@ pub enum MessageKind {
 }
 
 impl MessageKind {
+    fn requires_request_id(self) -> bool {
+        matches!(self, Self::Request | Self::Response)
+    }
+
     fn decode(value: u8) -> Result<Self, AppError> {
         match value {
             1 => Ok(Self::Request),
@@ -63,8 +67,7 @@ impl IpcEnvelope<'_> {
             || self.payload_type.len() > u16::MAX as usize
             || self.payload.len() > MAX_IPC_PAYLOAD_BYTES
             || self.payload.len() > u32::MAX as usize
-            || matches!(self.kind, MessageKind::Request | MessageKind::Response)
-                && self.request_id.is_none()
+            || self.kind.requires_request_id() && self.request_id.is_none()
         {
             return Err(AppError::new(ErrorCode::InvalidIpcMessage));
         }
@@ -163,8 +166,7 @@ impl IpcEnvelope<'_> {
             || flags & FLAG_REQUEST_ID == 0 && request != [0; 16]
             || flags & FLAG_TIMESTAMP == 0 && timestamp != 0
             || flags & FLAG_SEQUENCE == 0 && sequence != 0
-            || matches!(kind, MessageKind::Request | MessageKind::Response)
-                && flags & FLAG_REQUEST_ID == 0
+            || kind.requires_request_id() && flags & FLAG_REQUEST_ID == 0
         {
             return Err(AppError::new(ErrorCode::InvalidIpcMessage));
         }
@@ -286,6 +288,72 @@ mod tests {
         let length = original.encode(&mut bytes).unwrap();
         assert_eq!(IpcEnvelope::decode(&bytes[..length]).unwrap(), original);
         assert_eq!(&bytes[..4], b"NIPC");
+    }
+
+    #[test]
+    fn v1_presence_bits_distinguish_zero_from_absence_for_every_kind() {
+        // Use the v1 wire values independently of the codec's flag constants.
+        for (kind, tag, requires_id) in [
+            (MessageKind::Request, 1, true),
+            (MessageKind::Response, 2, true),
+            (MessageKind::Event, 3, false),
+            (MessageKind::Error, 4, false),
+        ] {
+            for flags in 0u8..16 {
+                let envelope = IpcEnvelope {
+                    kind,
+                    destination: (flags & 1 != 0).then_some(AppId(0)),
+                    request_id: (flags & 2 != 0).then_some(RequestId([0; 16])),
+                    ordering: OrderingMetadata {
+                        timestamp_micros: (flags & 4 != 0).then_some(0),
+                        sequence: (flags & 8 != 0).then_some(0),
+                    },
+                    payload_type: "x@1",
+                    payload: b"",
+                    ..request()
+                };
+                let mut wire = [0u8; 81];
+                wire[..8].copy_from_slice(&[b'N', b'I', b'P', b'C', 1, 0, tag, flags]);
+                wire[8] = 1;
+                wire[24..40].fill(3);
+                wire[72] = 3;
+                wire[78..].copy_from_slice(b"x@1");
+
+                let mut output = [0xa5; 81];
+                if requires_id && flags & 2 == 0 {
+                    let invalid = AppError::new(ErrorCode::InvalidIpcMessage);
+                    assert_eq!(envelope.encode(&mut output), Err(invalid));
+                    assert_eq!(output, [0xa5; 81]);
+                    assert_eq!(IpcEnvelope::decode(&wire), Err(invalid));
+                } else {
+                    assert_eq!(envelope.encode(&mut output), Ok(wire.len()));
+                    assert_eq!(output, wire);
+                    assert_eq!(IpcEnvelope::decode(&wire), Ok(envelope));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_optional_fields_must_have_zero_storage() {
+        // An event may omit every field, including request_id. Leave a nonzero
+        // value behind each cleared bit to isolate the storage check.
+        let event = IpcEnvelope {
+            kind: MessageKind::Event,
+            ..request()
+        };
+        let mut wire = [0; 256];
+        let len = event.encode(&mut wire).unwrap();
+        assert_eq!(IpcEnvelope::decode(&wire[..len]), Ok(event));
+        for flag in [1, 2, 4, 8] {
+            let mut bad = wire;
+            bad[7] &= !flag;
+            assert_eq!(
+                IpcEnvelope::decode(&bad[..len]),
+                Err(AppError::new(ErrorCode::InvalidIpcMessage)),
+                "missing flag {flag}"
+            );
+        }
     }
 
     #[test]

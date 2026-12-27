@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -9,6 +10,10 @@ use nagi_model::{AppId, ObjectId, WorkspaceId};
 
 use crate::actions::{ActionAvailability, CapabilityContext, CapabilityId, TypedAction};
 use crate::localization::Locale;
+
+/// Workers one provider may have running, counting those of older requests that
+/// were given up on but have not ended.
+const MAX_PROVIDER_WORKERS: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ProviderId(String);
@@ -182,6 +187,17 @@ pub enum SearchCategory {
 }
 
 impl SearchCategory {
+    /// Every category, in the order a surface lists them.
+    pub const ALL: [Self; 7] = [
+        Self::Apps,
+        Self::Files,
+        Self::Notes,
+        Self::Activity,
+        Self::Actions,
+        Self::Workspaces,
+        Self::Settings,
+    ];
+
     pub const fn localization_key(self) -> &'static str {
         match self {
             Self::Apps => "search.category.apps",
@@ -246,6 +262,22 @@ pub enum ProviderError {
 pub trait SearchProvider: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
     fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError>;
+
+    /// What the coordinator asks for. A provider that can read a part of its
+    /// content returns that part and says so here.
+    fn answer(&self, query: &SearchQuery) -> Result<ProviderAnswer, ProviderError> {
+        self.search(query).map(|candidates| ProviderAnswer {
+            candidates,
+            missing_key: None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderAnswer {
+    pub candidates: Vec<SearchCandidate>,
+    /// The message that says what is missing, or none for a whole answer.
+    pub missing_key: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,6 +332,10 @@ pub struct ProviderIssue {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProviderIssueKind {
     Failed(ProviderError),
+    /// The provider's results are listed, but it could not read everything.
+    Partial {
+        message_key: &'static str,
+    },
     TimedOut,
     StartFailed,
     PermissionDenied,
@@ -324,11 +360,50 @@ struct ActiveRequest {
     latest: Option<(SearchRequestId, CancellationToken)>,
 }
 
+type WorkerCounts = Arc<Mutex<BTreeMap<ProviderId, usize>>>;
+
+/// One running worker of a provider. The place is free again when this drops.
+struct WorkerSlot {
+    counts: WorkerCounts,
+    provider: ProviderId,
+}
+
+impl WorkerSlot {
+    /// `None` while the provider has [`MAX_PROVIDER_WORKERS`] running.
+    fn take(counts: &WorkerCounts, provider: &ProviderId) -> Option<Self> {
+        let mut running = counts.lock().ok()?;
+        let count = running.entry(provider.clone()).or_default();
+        if *count >= MAX_PROVIDER_WORKERS {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            counts: Arc::clone(counts),
+            provider: provider.clone(),
+        })
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        let Ok(mut running) = self.counts.lock() else {
+            return;
+        };
+        if let Some(count) = running.get_mut(&self.provider) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.provider);
+            }
+        }
+    }
+}
+
 pub struct SearchCoordinator {
     provider_timeout: Duration,
     max_results: usize,
     next_request_id: AtomicU64,
     active: Mutex<ActiveRequest>,
+    workers: WorkerCounts,
 }
 
 impl SearchCoordinator {
@@ -338,6 +413,7 @@ impl SearchCoordinator {
             max_results,
             next_request_id: AtomicU64::new(1),
             active: Mutex::new(ActiveRequest::default()),
+            workers: WorkerCounts::default(),
         }
     }
 
@@ -414,6 +490,13 @@ impl SearchCoordinator {
         let (sender, receiver) = mpsc::channel();
         let mut pending = BTreeMap::<ProviderId, (ProviderDescriptor, CancellationToken)>::new();
         for (provider, descriptor) in eligible {
+            let Some(slot) = WorkerSlot::take(&self.workers, &descriptor.id) else {
+                issues.push(ProviderIssue {
+                    provider_id: descriptor.id,
+                    kind: ProviderIssueKind::StartFailed,
+                });
+                continue;
+            };
             let sender = sender.clone();
             let mut provider_query = query.clone();
             let child_token = query.cancellation.child();
@@ -426,8 +509,12 @@ impl SearchCoordinator {
                 let result = if child_token.is_cancelled() {
                     Err(ProviderError::Cancelled)
                 } else {
-                    provider.search(&provider_query)
+                    // A crash is an answer too: without one the caller would
+                    // wait for the deadline and report a timeout.
+                    catch_unwind(AssertUnwindSafe(|| provider.answer(&provider_query)))
+                        .unwrap_or(Err(ProviderError::Failed))
                 };
+                drop(slot);
                 let _ = sender.send((descriptor, result));
             });
             match spawn {
@@ -459,9 +546,15 @@ impl SearchCoordinator {
             let remaining = deadline.saturating_duration_since(now);
             let wait = remaining.min(Duration::from_millis(10));
             match receiver.recv_timeout(wait) {
-                Ok((descriptor, Ok(results))) => {
+                Ok((descriptor, Ok(answer))) => {
                     pending.remove(&descriptor.id);
-                    for candidate in results {
+                    if let Some(message_key) = answer.missing_key {
+                        issues.push(ProviderIssue {
+                            provider_id: descriptor.id.clone(),
+                            kind: ProviderIssueKind::Partial { message_key },
+                        });
+                    }
+                    for candidate in answer.candidates {
                         if query
                             .capabilities
                             .allows(candidate.visibility_capability.as_ref())
@@ -472,12 +565,13 @@ impl SearchCoordinator {
                 }
                 Ok((descriptor, Err(error))) => {
                     pending.remove(&descriptor.id);
-                    if error != ProviderError::Cancelled {
-                        issues.push(ProviderIssue {
-                            provider_id: descriptor.id,
-                            kind: ProviderIssueKind::Failed(error),
-                        });
-                    }
+                    // `Cancelled` is reported as well. When this request was
+                    // cancelled no response is returned; otherwise the provider
+                    // stopped by itself and its results are missing.
+                    issues.push(ProviderIssue {
+                        provider_id: descriptor.id,
+                        kind: ProviderIssueKind::Failed(error),
+                    });
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -693,7 +787,7 @@ fn relevance(text: &SearchText, query: &str) -> Option<(i32, MatchReason)> {
             Some(title),
             text.subtitle.as_deref().map(normalize_search_text),
             text.content.as_deref().map(normalize_search_text),
-            Some(text.tags.join(" ").to_lowercase()),
+            Some(normalize_search_text(&text.tags.join(" "))),
         ]
         .into_iter()
         .flatten()
@@ -782,12 +876,16 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 fn issue_order(issue: &ProviderIssueKind) -> u8 {
     match issue {
         ProviderIssueKind::Failed(_) => 0,
-        ProviderIssueKind::TimedOut => 1,
-        ProviderIssueKind::StartFailed => 2,
-        ProviderIssueKind::PermissionDenied => 3,
-        ProviderIssueKind::DuplicateProvider => 4,
+        ProviderIssueKind::Partial { .. } => 1,
+        ProviderIssueKind::TimedOut => 2,
+        ProviderIssueKind::StartFailed => 3,
+        ProviderIssueKind::PermissionDenied => 4,
+        ProviderIssueKind::DuplicateProvider => 5,
     }
 }
+
+#[cfg(test)]
+mod problem_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1225,7 +1323,7 @@ mod tests {
                 action: Some(SearchAction {
                     action: TypedAction::OpenObject {
                         object_id: ObjectId(7),
-                        app_id: AppId::from_identifier(b"com.nagi.files"),
+                        app_id: AppId::from_identifier(b"org.nagi.files"),
                     },
                     required_capability: Some(CapabilityId::new("files.open").unwrap()),
                     availability: ActionAvailability::Ready,
