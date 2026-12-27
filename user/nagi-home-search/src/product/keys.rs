@@ -43,16 +43,6 @@ impl Keys {
         )
     }
 
-    pub(super) fn activates(event: &SurfaceInputEvent) -> bool {
-        matches!(
-            event.kind,
-            SurfaceInputKind::Key {
-                code: ENTER | KEYPAD_ENTER,
-                pressed: true
-            }
-        )
-    }
-
     /// What a key press means. Releases, Shift, pointers and other keys give
     /// nothing.
     pub(super) fn press(&mut self, event: &SurfaceInputEvent) -> Option<Press> {
