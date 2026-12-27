@@ -2462,6 +2462,90 @@ fn principal_mapping_fails_closed_and_never_grants_by_identifier_alone() {
 }
 
 #[test]
+fn local_ai_reply_requires_the_original_live_desktop_lease() {
+    use nagi_identity_session::LocalAiRequestSession;
+    use std::{cell::Cell, sync::Arc};
+
+    let (mut service, clock) = new_service(SharedStore::default(), TestCleaner::default());
+    let caller = TestCaller::new("local-ai-origin");
+    let other_caller = TestCaller::new("local-ai-other");
+    recover(&mut service, &caller);
+    let (user, profile) = service
+        .create_local_user(&caller, metadata("User").0, metadata("Home").1)
+        .unwrap();
+    let other_profile = service
+        .create_profile(&caller, user, ProfileMetadata::new("Second", None).unwrap())
+        .unwrap();
+    let session_id = service
+        .login_local(
+            &caller,
+            user,
+            profile,
+            None,
+            nagi_identity_session::IdempotencyKey::new("local-ai-request-origin").unwrap(),
+        )
+        .unwrap();
+    service
+        .login_local(
+            &other_caller,
+            user,
+            other_profile,
+            Some(UnixMillis::new(200)),
+            nagi_identity_session::IdempotencyKey::new("local-ai-request-other").unwrap(),
+        )
+        .unwrap();
+    let lease = Arc::new(
+        service
+            .interactive_session(&caller)
+            .unwrap()
+            .revalidation_handle()
+            .unwrap(),
+    );
+    let other_lease = Arc::new(
+        service
+            .interactive_session(&other_caller)
+            .unwrap()
+            .revalidation_handle()
+            .unwrap(),
+    );
+    let calls = Cell::new(0);
+    let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(1)).unwrap();
+    assert_eq!(
+        request.deliver(&other_lease, || calls.set(99)),
+        Err(ResolutionError::Denied)
+    );
+    assert_eq!(calls.get(), 1);
+
+    let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(2)).unwrap();
+    assert_eq!(
+        request.deliver(&Arc::clone(&lease), || calls.set(3)),
+        Ok(())
+    );
+
+    let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(4)).unwrap();
+    let (expiring, ()) = LocalAiRequestSession::accept(&other_lease, || calls.set(5)).unwrap();
+    assert_eq!(
+        service.end_session(&caller, &session_id),
+        Ok(EndSessionResult::Ended)
+    );
+    assert_eq!(
+        request.deliver(&lease, || calls.set(99)),
+        Err(ResolutionError::Ended)
+    );
+    assert!(matches!(
+        LocalAiRequestSession::accept(&lease, || calls.set(99)),
+        Err(ResolutionError::Ended)
+    ));
+    assert_eq!(calls.get(), 5);
+    clock.set(200);
+    assert_eq!(
+        expiring.deliver(&other_lease, || calls.set(99)),
+        Err(ResolutionError::Expired)
+    );
+    assert_eq!(calls.get(), 5);
+}
+
+#[test]
 fn expiry_is_deterministic_and_stale_sessions_do_not_resolve() {
     let store = SharedStore::default();
     let (mut service, clock) = new_service(store, TestCleaner::default());
