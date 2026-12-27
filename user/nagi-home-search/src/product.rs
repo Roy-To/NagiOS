@@ -264,8 +264,16 @@ fn drive(
     inbox: &mut Inbox,
     mut present: impl FnMut(&SearchImage) -> Result<(), SurfaceClientError>,
 ) -> Result<SessionEnd, SurfaceClientError> {
+    let mut initial_input_truncated = false;
     loop {
         if let Some(image) = session.settle() {
+            if initial_input_truncated {
+                // A dropped navigation key may have changed what an Enter would open.
+                inbox.held.retain(|message| {
+                    !matches!(message, Incoming::Input(Ok(Some(event))) if Keys::activates(event))
+                });
+                initial_input_truncated = false;
+            }
             present(&image)?;
         }
         // Keys act on what the user sees, so they wait for the first picture.
@@ -292,6 +300,7 @@ fn drive(
             // Pointer coordinates cannot refer to a Home row before it is drawn.
             if matches!(event.kind, SurfaceInputKind::Key { .. }) {
                 if inbox.held.len() == MAX_WAITING_INPUTS_PER_FRAME {
+                    initial_input_truncated = true;
                     if let Some(Incoming::Input(Ok(Some(earlier)))) = inbox.held.pop_front() {
                         // Preserve focus and Shift state when discarding an old action.
                         session.keys.press(&earlier);
@@ -891,6 +900,83 @@ mod tests {
         assert_eq!(session.keys.press(&held[0]), Some(Press::Text('A')));
         assert_eq!(session.keys.press(&held[1]), None);
         assert_eq!(session.keys.press(&held[2]), Some(Press::Text('a')));
+    }
+
+    #[test]
+    fn truncated_initial_keys_cannot_activate_a_different_app() {
+        use nagi_home_owner_channel::HomeResult;
+
+        for fresh_enter in [false, true] {
+            let (home, pid_one) = UnixStream::pair().unwrap();
+            let (sender, received) = mpsc::sync_channel(MAX_WAITING_INPUTS_PER_FRAME + 5);
+            let owner = OwnerLink::start(home, Instant::now(), sender.clone()).unwrap();
+            let mut session = Session::new(
+                (640, 480),
+                Locale::EnUs,
+                owner.registry(),
+                Some(owner),
+                CapabilityContext::default(),
+            );
+            let mut inbox = Inbox {
+                received,
+                held: VecDeque::new(),
+            };
+            let send_key = |sequence, code, pressed| {
+                sender
+                    .send(Incoming::Input(Ok(Some(SurfaceInputEvent {
+                        surface_id: 1,
+                        surface_generation: 1,
+                        focus_generation: 1,
+                        sequence,
+                        kind: SurfaceInputKind::Key { code, pressed },
+                    }))))
+                    .unwrap();
+            };
+            let limit = MAX_WAITING_INPUTS_PER_FRAME as u64;
+            send_key(1, 107, true); // End selects the last app when retained.
+            for sequence in 2..limit {
+                send_key(sequence, 30, false);
+            }
+            send_key(limit, 108, true);
+            send_key(limit + 1, 28, true);
+            sender
+                .send(Incoming::Owner(Ok(HomeResult::Apps {
+                    apps: vec![
+                        OwnerApp {
+                            id: "org.nagi.files".to_owned(),
+                            name: "Files".to_owned(),
+                        },
+                        OwnerApp {
+                            id: "org.nagi.notes".to_owned(),
+                            name: "Notes".to_owned(),
+                        },
+                    ],
+                })))
+                .unwrap();
+
+            let mut first_picture = true;
+            let end = drive(&mut session, &mut inbox, |_| {
+                if first_picture {
+                    first_picture = false;
+                    if fresh_enter {
+                        send_key(limit + 2, 96, true);
+                    }
+                    send_key(limit + 3, 1, true);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(end, SessionEnd::Closed);
+            assert_eq!(session.home.frame().rows.len(), 2);
+
+            drop(inbox);
+            drop(pid_one);
+            assert_eq!(
+                session.owner.take().unwrap().finish(),
+                fresh_enter,
+                "only a fresh Enter after the first frame may request a launch"
+            );
+        }
     }
 
     #[test]

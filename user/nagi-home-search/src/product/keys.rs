@@ -4,6 +4,8 @@ use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
 use nagi_ui::interaction::KeyCode;
 
 const BACKSPACE: u16 = 14;
+const ENTER: u16 = 28;
+const KEYPAD_ENTER: u16 = 96;
 const DELETE: u16 = 111;
 const LEFT_SHIFT: u16 = 42;
 const RIGHT_SHIFT: u16 = 54;
@@ -41,6 +43,16 @@ impl Keys {
         )
     }
 
+    pub(super) fn activates(event: &SurfaceInputEvent) -> bool {
+        matches!(
+            event.kind,
+            SurfaceInputKind::Key {
+                code: ENTER | KEYPAD_ENTER,
+                pressed: true
+            }
+        )
+    }
+
     /// What a key press means. Releases, Shift, pointers and other keys give
     /// nothing.
     pub(super) fn press(&mut self, event: &SurfaceInputEvent) -> Option<Press> {
@@ -65,7 +77,7 @@ impl Keys {
             DELETE => Press::Delete,
             1 => Press::Navigation(KeyCode::Escape),
             15 => Press::Navigation(KeyCode::Tab),
-            28 | 96 => Press::Navigation(KeyCode::Enter),
+            ENTER | KEYPAD_ENTER => Press::Navigation(KeyCode::Enter),
             102 => Press::Navigation(KeyCode::Home),
             103 => Press::Navigation(KeyCode::ArrowUp),
             105 => Press::Navigation(KeyCode::ArrowLeft),
