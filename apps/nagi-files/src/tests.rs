@@ -1186,6 +1186,130 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
         .is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn workspace_actions_use_the_same_resource_across_sandbox_rename_and_reopen() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("project.txt").unwrap();
+    fs::write(temp.path().join(source.as_str()), b"kept body").unwrap();
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let open = || {
+        FilesService::new(SandboxProvider::new(temp.path()).unwrap(), full_capabilities())
+            .with_workspace_sink(workspace.clone())
+    };
+    let mut service = open();
+    let original = service.metadata(&source).unwrap();
+    let added = FilesActionApi::execute(
+        &mut service,
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        added,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    let (renamed, _) = service
+        .rename(&original, &FileName::parse("new name.txt").unwrap(), Actor::User)
+        .unwrap();
+    drop(service);
+
+    let mut reopened = open();
+    let current = reopened.metadata(&renamed.child_location()).unwrap();
+    assert_eq!(current.id, original.id);
+    let removed = FilesActionApi::execute(
+        &mut reopened,
+        FilesActionCall::RemoveFromWorkspace {
+            resource: current.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        removed,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert!(references.lock().unwrap().is_empty());
+    assert_eq!(reopened.read_file(&current.child_location()).unwrap(), b"kept body");
+}
+
+#[test]
+fn workspace_actions_reject_a_stale_selection_after_same_name_replacement() {
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let mut service = memory_service().with_workspace_sink(workspace);
+    let location = Location::parse("project.txt").unwrap();
+    let original = service.provider_mut().insert_file(&location, b"original").unwrap();
+    service.add_to_workspace(&original, "project", Actor::User).unwrap();
+    let (trashed, _) = service.trash(&original, Actor::User).unwrap();
+    let replacement = service.provider_mut().insert_file(&location, b"replacement").unwrap();
+
+    for call in [
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "another project".into(),
+        },
+        FilesActionCall::RemoveFromWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+    ] {
+        assert_eq!(
+            FilesActionApi::execute(&mut service, call, Actor::User).unwrap_err().kind,
+            FilesErrorKind::Conflict
+        );
+    }
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, replacement.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"replacement");
+    assert_eq!(service.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
+fn workspace_remove_refusal_is_recorded_and_preserves_the_existing_reference() {
+    struct AddOnly(WorkspaceRecorder);
+
+    impl WorkspaceReferenceSink for AddOnly {
+        fn add_reference(&mut self, workspace: &str, id: crate::ResourceId) -> Result<(), String> {
+            self.0.add_reference(workspace, id)
+        }
+    }
+
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let mut service = memory_service()
+        .with_workspace_sink(AddOnly(workspace))
+        .with_activity_sink(activity);
+    let location = Location::parse("project.txt").unwrap();
+    let entry = service.provider_mut().insert_file(&location, b"content").unwrap();
+    service.add_to_workspace(&entry, "project", Actor::User).unwrap();
+
+    let error = service
+        .remove_from_workspace(&entry, "project", Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::WorkspaceUnavailable);
+    assert_eq!(*references.lock().unwrap(), [("project".into(), entry.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, entry.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"content");
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[1].action_id, "files.remove_from_workspace");
+    assert_eq!(
+        events[1].result,
+        ActivityOutcome::Failed(FilesErrorKind::WorkspaceUnavailable)
+    );
+}
+
 #[test]
 fn workspace_action_reports_missing_provider_without_changing_resource() {
     let mut service = memory_service();
