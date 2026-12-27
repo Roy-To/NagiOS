@@ -122,6 +122,7 @@ struct ScopedProbeProvider {
 // persistence or readback boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FailAfterApplying {
+    Create,
     Copy,
     Rename,
     Move,
@@ -190,7 +191,13 @@ impl FilesystemProvider for ScopedProbeProvider {
         name: &FileName,
     ) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.create_folder(parent, name)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.create_folder(parent, name)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Create) {
+            return Err(crate::FilesError::new(FilesErrorKind::PartialFailure));
+        }
+        Ok(entry)
     }
 
     fn rename(
@@ -315,6 +322,53 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
 
 #[cfg(unix)]
 #[test]
+fn owner_channel_distinguishes_uncertain_create_from_denial_and_conflict() {
+    use crate::owner_channel::{dispatch, Reply, Request};
+
+    let applied = Arc::new(AtomicU64::new(0));
+    let calls = Arc::new(AtomicU64::new(0));
+    let provider = || ScopedProbeProvider {
+        inner: InMemoryProvider::new(),
+        fail_after: Some(FailAfterApplying::Create),
+        applied_mutations: Arc::clone(&applied),
+        mutation_calls: Arc::clone(&calls),
+        ..ScopedProbeProvider::default()
+    };
+    let request = || Request::Create {
+        parent: String::new(),
+        name: "folder".into(),
+    };
+    let mut denied = FilesService::new(provider(), CapabilitySet::from_grants([]));
+    assert!(matches!(dispatch(&mut denied, request()), Reply::Rejected));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let activity = ActivityRecorder::default();
+    let recorded = activity.0.clone();
+    let mut service = FilesService::new(provider(), full_capabilities()).with_activity_sink(activity);
+    let reply = dispatch(&mut service, request());
+    assert!(matches!(&reply, Reply::ReconciliationRequired));
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"result":"reconciliation_required"}"#
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(applied.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        service.list(&Location::root()).unwrap()[0].name.as_str(),
+        "folder"
+    );
+
+    {
+        let events = recorded.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].result, ActivityOutcome::Started);
+    }
+    assert!(matches!(dispatch(&mut service, request()), Reply::Rejected));
+    assert_eq!(applied.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn owner_channel_reconciles_copy_and_duplicate_partial_failure() {
     use crate::owner_channel::{dispatch, Reference, Reply, Request};
 
@@ -334,7 +388,10 @@ fn owner_channel_reconciles_copy_and_duplicate_partial_failure() {
             applied_mutations: Arc::clone(&applied_mutations),
             mutation_calls: Arc::clone(&mutation_calls),
         };
-        let mut service = FilesService::new(provider, full_capabilities());
+        let activity = ActivityRecorder::default();
+        let recorded = activity.0.clone();
+        let mut service =
+            FilesService::new(provider, full_capabilities()).with_activity_sink(activity);
         let resource = Reference {
             location: location.as_str().into(),
             id: source.id.to_string(),
@@ -355,6 +412,14 @@ fn owner_channel_reconciles_copy_and_duplicate_partial_failure() {
         ));
         assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
         assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+
+        {
+            let events = recorded.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].actor, Actor::App);
+            assert_eq!(events[0].result, ActivityOutcome::Started);
+            assert_eq!(events[0].target_resources, [source.id]);
+        }
 
         let entries = service.list(&Location::root()).unwrap();
         assert_eq!(entries.len(), 2);
@@ -1390,7 +1455,10 @@ fn sandbox_agent_duplicate_reports_completion_log_failure_after_a_confirmed_copy
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[0].target_resources.as_slice(), &[source.id]);
     assert_eq!(events[1].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[1].target_resources, operation.affected);
+    assert_eq!(events[1].target_resources.as_slice(), &[copy.id]);
     assert!(events.iter().all(|event| {
         event.transaction_id == operation.transaction_id && event.action_id == "files.duplicate"
     }));
@@ -6080,6 +6148,30 @@ fn existing_file_save_preserves_tags_and_same_root_hard_link_identity() {
         assert_eq!(entry.tags, ["kept"]);
         assert_eq!(reopened.read_file(path, 32).unwrap(), b"short");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_resource_read_requires_the_selected_identity() {
+    let sandbox = TempSandbox::new();
+    let selected = Location::parse("selected.txt").unwrap();
+    let other = Location::parse("other.txt").unwrap();
+    fs::write(sandbox.path().join(selected.as_str()), b"selected").unwrap();
+    fs::write(sandbox.path().join(other.as_str()), b"other").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let id = provider.metadata(&selected).unwrap().id;
+
+    assert_eq!(
+        provider.read_file_for_resource(&selected, id, 32).unwrap(),
+        b"selected"
+    );
+    assert_eq!(
+        provider
+            .read_file_for_resource(&other, id, 32)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::Conflict
+    );
 }
 
 #[test]
