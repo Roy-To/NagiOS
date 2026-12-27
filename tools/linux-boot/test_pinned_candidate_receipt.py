@@ -11,6 +11,7 @@ class PinnedReceiptTests(unittest.TestCase):
     def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
         from copy import deepcopy
         from main_image_evidence import BUNDLE_FILES
+        from package_inventory_observation import BASE_APPS
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             source = "1" * 40
@@ -51,6 +52,29 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(result["release_accepted"])
 
+            path = path / "inventory"
+            path.mkdir()
+            begin(path, source, "2" * 40, 101, 1)
+            inventory = {
+                f"org.nagi.{app}": {"version": "0.1.0", "generation": index,
+                                    "signed_package_sha256": "a" * 64, "executable_sha256": "b" * 64}
+                for index, app in enumerate((*BASE_APPS, "home"), start=1)
+            }
+            for flow in flows.values():
+                flow["package_inventory"] = {
+                    route: {phase: deepcopy(inventory) for phase in ("initial_boot", "same_data_reboot")}
+                    for route in ("keyboard", "pointer")
+                }
+            wrong_route = deepcopy(flows)
+            for snapshot in wrong_route["en"]["package_inventory"]["pointer"].values():
+                snapshot["org.nagi.notes"]["generation"] += 1
+            with self.assertRaisesRegex(ValueError, "inventory differs across"):
+                complete(path, 101, 1, "success", build, wrong_route, pins,
+                         include_home=True, package_inventory=True)
+            result = complete(path, 101, 1, "success", build, flows, pins,
+                              include_home=True, package_inventory=True)
+            self.assertEqual(result["package_inventory"]["ja"]["keyboard"]["initial_boot"], inventory)
+
     def test_opted_in_inventory_rejects_missing_reboot_evidence(self):
         from copy import deepcopy
         from main_image_evidence import BUNDLE_FILES
@@ -76,6 +100,11 @@ class PinnedReceiptTests(unittest.TestCase):
             del missing["ja"]["package_inventory"]["same_data_reboot"]
             with self.assertRaisesRegex(ValueError, "both boots"):
                 complete(path, 111, 1, "success", build, missing, pins, package_inventory=True)
+            wrong_locale = deepcopy(flows)
+            for snapshot in wrong_locale["ja"]["package_inventory"].values():
+                snapshot["org.nagi.notes"]["executable_sha256"] = "c" * 64
+            with self.assertRaisesRegex(ValueError, "inventory differs across"):
+                complete(path, 111, 1, "success", build, wrong_locale, pins, package_inventory=True)
             with self.assertRaisesRegex(ValueError, "both locales"):
                 complete(path, 111, 1, "success", build, flows, pins, package_inventory=True,
                          bootstrap_recovery=True)

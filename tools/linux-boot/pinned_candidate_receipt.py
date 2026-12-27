@@ -85,15 +85,20 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
         receipt["home_close_inputs"] = {locale: result["home_close_inputs"] for locale, result in flows.items()}
     if success and package_inventory:
         observations = {}
+        reference_inventory = None
         for locale, result in flows.items():
             report = result.get("package_inventory")
             if include_home:
                 if not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}:
                     raise ValueError("expected package inventory for both input routes")
-                for readback in report.values():
-                    require_inventory_readback(readback, include_home=True)
-            else:
-                require_inventory_readback(report, include_home=False)
+            readbacks = report.values() if include_home else (report,)
+            for readback in readbacks:
+                require_inventory_readback(readback, include_home=include_home)
+                initial = readback["initial_boot"]
+                if reference_inventory is None:
+                    reference_inventory = initial
+                elif initial != reference_inventory:
+                    raise ValueError("package inventory differs across input routes or locales")
             observations[locale] = report
         receipt["package_inventory"] = observations
         if bootstrap_recovery:
