@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -30,7 +31,7 @@ class AuditChecksTest(unittest.TestCase):
              event: str = EVENT_TITLE, folder: str = FOLDER) -> Path:
         notes = self.root / "profile-notes-v1/profile_x/objects"
         notes.mkdir(parents=True)
-        (notes / "7b40").write_bytes(b"NAGSNP01" + note)
+        (notes / "7b40").write_bytes(note)
         (notes / ".notes-index-initialized-v1").write_bytes(b"\0" * 16)
         calendar = self.root / "profile-calendar-v1/profile_x/objects"
         calendar.mkdir(parents=True)
@@ -62,6 +63,41 @@ class AuditChecksTest(unittest.TestCase):
         self.assertEqual(stored, {"note_title": False, "note_body_edited": True,
                                   "event_title": False, "folder": False, "locale": False})
         self.assertTrue(check_stored_text(root, "ja")["locale"])
+
+    def test_profile_index_uses_record_boundaries_and_note_identity(self) -> None:
+        def record(object_id: int, number: int, title: str, body: str) -> bytes:
+            content = body.encode()
+            text = (
+                "---\nnagi-notes-version: 3\n"
+                f"object-id: {object_id:016x}\ntitle: \"{title}\"\nrevision: {number}\n"
+                f"deleted: false\nbody-byte-length: {len(content)}\n---\n"
+            ).encode() + content
+            return struct.pack(">QQI", object_id, number, len(text)) + text
+
+        body = EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
+        index = (b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 3)
+                 + record(1, 1, NOTE_TITLE, NOTE_BODY)
+                 + record(1, 2, NOTE_TITLE, body)
+                 + record(2, 1, "another note", "different text"))
+        snapshot = b"NAGSNP01" + struct.pack("<QQ", 4, len(index)) + index
+        root = self.data(b"")
+        (root / "profile-notes-v1/profile_x/objects/7b40").write_bytes(snapshot)
+        stored = check_stored_text(root, "en")
+        self.assertTrue(stored["note_title"])
+        self.assertTrue(stored["note_body_edited"])
+
+        file = root / "profile-notes-v1/profile_x/objects/7b40"
+        file.write_bytes(snapshot[:-1])
+        with self.assertRaisesRegex(FlowError, "invalid Notes snapshot envelope"):
+            check_stored_text(root, "en")
+
+        index = (b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 2)
+                 + record(1, 1, NOTE_TITLE, NOTE_BODY)
+                 + record(2, 1, "another note", EDITED_BODY))
+        file.write_bytes(b"NAGSNP01" + struct.pack("<QQ", 2, len(index)) + index)
+        stored = check_stored_text(root, "en")
+        self.assertTrue(stored["note_title"])
+        self.assertFalse(stored["note_body_edited"])
 
     def test_revisions_out_of_order_fail(self) -> None:
         with self.assertRaises(FlowError):
