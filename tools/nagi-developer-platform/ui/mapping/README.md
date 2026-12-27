@@ -132,6 +132,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/nagi-developer-platform/ui/analysis/anal
   過去の候補として残る。変更が意味に無関係でも保守的に要判断になる。
   snapshotは根拠の読取記録であり正式なSDK版契約ではない。
   snapshotの更新はowner調整後に文書・APIと各ルールを再確認してから行う。
+- snapshotの再確認（2026-12-27、main `b5339abb` を統合branchへmergeしたとき）:
+  UIの対応先は main の `user/nagi-ui/src` とし、対応表の更新はNDP担当が決める
+  （PR #246での創設者の回答）。旧base `1999e58b` からの差分を、テストモジュールを除いて読んだ。
+  本体の変更は2点だけだった。1点目は `layout.rs` の `ProgressState`／`progress_percent` で、
+  値が上限を超えると `None` を返すようになった。2点目は、描画補助の `paint_rect_outline`
+  （新しい `outline.rs`）の追加。`ComponentKind`・`LayoutKind`・各Modelは変わらず、
+  `ui-design-system.md` の変更はLinux版への書換えで、部品の語彙は変わらない。
+  GtkProgressBarの「範囲と状態にadapterが必要」（redesign）を含め、どのルールの
+  relation・target・reasonも変えずに、hashを更新して `outline.rs` を列挙に加えた。
 - 列挙範囲の仮定: `enumerate`は`src`配下の`.rs`だけで、`examples/`、`build.rs`、
   `src`外のファイルは対象外。範囲を広げる／狭めるのはsnapshotデータの変更だけで
   行える（UI ownerの要判断）。未列挙ファイルは`sha256=null`、Markdownでは

@@ -7,7 +7,7 @@
   "files": [
     {
       "path": "docs/architecture/ui-design-system.md",
-      "sha256": "2ed2c590e35674d5b72b5f5ae06eae4b3618b3b4c93e89eb42b7a739e2c356bf"
+      "sha256": "be48ce3b6dc5159de465c9030b45e0e558d0b1903f59a661c550ec14d704c33d"
     },
     {
       "path": "user/nagi-ui/Cargo.toml",
@@ -15,39 +15,43 @@
     },
     {
       "path": "user/nagi-ui/src/accessibility.rs",
-      "sha256": "8fe41c76691e064814921be56d0077c5e3318664310633514ad9d4065919ae17"
+      "sha256": "efe32963d100ef1beb760dcd00c8e504b6e18b68593e6767793af06e78b86acb"
     },
     {
       "path": "user/nagi-ui/src/command_palette.rs",
-      "sha256": "d2079298ab3bb76a02984440167e479503b926877f510b0b637430e872e41346"
+      "sha256": "774279c41acbb0c30a16a4332595e4826c73760a807b3700565bdc17c51ef045"
     },
     {
       "path": "user/nagi-ui/src/dialog.rs",
-      "sha256": "1c84122fccc42de8aac15b5189ff7b13514e892e7afee6f4facf781cf3ccc527"
+      "sha256": "b0880855a70b720b5612689b2bbb6b7818bb7de4bcb02e4ff53a0ec44609ced8"
     },
     {
       "path": "user/nagi-ui/src/focus.rs",
-      "sha256": "ade450b8b2fc6d59bd4a585dcdfbf2edc908ef4868bb23640de6726da48f0766"
+      "sha256": "551d0f12820389cd6d17381e1561288c4633bfb97a1f3a954c5282c24ff72992"
     },
     {
       "path": "user/nagi-ui/src/interaction.rs",
-      "sha256": "bb2b568c1a497388ba6eb06bae5b8618726192aa376c2f747d55f286e0eaa48f"
+      "sha256": "aba0f240d287953d01157eff0f4f534691706b49f186a9d74ef7690fc1d12402"
     },
     {
       "path": "user/nagi-ui/src/layout.rs",
-      "sha256": "f0185a0929d8166f6b287b0d069d3035c266138d704f6d8f15ab754bfd0ef856"
+      "sha256": "7fcdb6ac8fd5c45fa303eb4272c9c0396bfb6fb6f40695dcd14bf7ad1d381a5a"
     },
     {
       "path": "user/nagi-ui/src/lib.rs",
-      "sha256": "1671f55a9925b1510555eb2c74deccb36b0c651e895551b0769a276c290d99fa"
+      "sha256": "6c2b016e6f3ae89db92f4b67e92ac8c51e642a75e4b458e16e478925b849c58d"
+    },
+    {
+      "path": "user/nagi-ui/src/outline.rs",
+      "sha256": "10bfcc586f8dadd799d76e12c320b33b28d1825a514778b2b45845a8cc78a1fa"
     },
     {
       "path": "user/nagi-ui/src/text.rs",
-      "sha256": "539fe280b908b95f6b0b5a9dcde296ae6c34551e4fe5d036aa80800f2b39b596"
+      "sha256": "ee931160817a497de8f53364dbdea1296655913820c70298a35e231c5da31f24"
     },
     {
       "path": "user/nagi-ui/src/tokens.rs",
-      "sha256": "a606b037bd046900ff437fe3e30cd9815ef1cb9f67a392aa2152b2e364a399c6"
+      "sha256": "a0c046743f779430979ab39be7ac8bfa8d10426be9b39a8f1f3e4c7067ba27e3"
     }
   ]
 }

@@ -131,8 +131,22 @@ class Level0ContractTests(unittest.TestCase):
         root_fields = re.search(r'ensure_fields\(\s*root,\s*"manifest",\s*&\[(.*?)\],\s*&\[(.*?)\]', loader, re.S)
         self.assertIsNotNone(root_fields)
         self.assertEqual(set(re.findall(r'"(\w+)"', root_fields[2])), set(self.schema["required"]))
-        self.assertIn("AppIdentity::new(identifier, app_version, origin, publisher_id)", loader)
-        self.assertIn("is_compatible_with(SDK_CONTRACT_VERSION)", loader)
+        # The validator builds the identity with `new_detailed` (field-level diagnostics);
+        # the generated source calls `new`, which must delegate to the same checks.
+        self.assertIn("AppIdentity::new_detailed(identifier, app_version, origin, publisher_id)", loader)
+        identity = (REPO_ROOT / reference["repoPath"] / "src/app_contract/identity.rs").read_text()
+        self.assertRegex(identity, r"pub fn new\([^)]*\) -> Result<Self, AppError> \{\s*"
+                                   r"Self::new_detailed\(identifier, version, origin, publisher_id\)"
+                                   r"\.map_err\(AppError::from\)\s*\}")
+        # The SDK version check now lives in the SDK manifest contract, which the
+        # validator runs before accepting the document.
+        self.assertRegex(loader, r"contract\s*\.validate_detailed\(\)")
+        manifest = (REPO_ROOT / reference["repoPath"] / "src/app_contract/manifest.rs").read_text()
+        detailed = re.search(r"pub fn validate_detailed\(&self\) -> Result<\(\), ManifestDiagnostic> \{"
+                             r"(.*?)\n    \}\n", manifest, re.S)
+        self.assertIsNotNone(detailed)
+        self.assertRegex(detailed[1], r"\.is_compatible_with\(SDK_CONTRACT_VERSION\)\s*\{\s*"
+                                      r"return Err\(IncompatibleSdk\(self\.sdk_contract_version\)\);")
 
     def test_source_imports_and_call_exist_in_public_sdk(self):
         source = preview(self.inputs)["src/lib.rs"]
