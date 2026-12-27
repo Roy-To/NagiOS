@@ -158,6 +158,21 @@ mod tests {
     }
 
     #[test]
+    fn refresh_clears_a_dismissed_projection_before_expiry() {
+        let mut slot = HomeNotification::default();
+        let active = projected_notice();
+        assert!(slot.refresh(true, Timestamp(9), || Ok(Some(active.clone()))));
+
+        let dismissed = NotificationUiView {
+            lifecycle: LifecycleState::Dismissed,
+            ..active
+        };
+        assert!(slot.refresh(true, Timestamp(9), || Ok(Some(dismissed.clone()))));
+        assert!(slot.view.is_none());
+        assert!(!slot.refresh(true, Timestamp(9), || Ok(Some(dismissed))));
+    }
+
+    #[test]
     fn paints_only_the_desktop_strip_and_clips_to_complete_glyphs() {
         let mut slot = HomeNotification::default();
         assert!(slot.refresh(true, Timestamp(9), || Ok(Some(projected_notice()))));
