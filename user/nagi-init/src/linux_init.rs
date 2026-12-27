@@ -163,6 +163,15 @@ compile_error!("linux_pid1_safety_smoke cannot be included in release builds");
 compile_error!("linux_pid1_safety_smoke is incompatible with production-session");
 #[cfg(all(linux_pid1_safety_smoke, linux_dev_preview_smoke))]
 compile_error!("PID 1 safety smoke and dev preview smoke must be built separately");
+#[cfg(all(
+    linux_dev_terminal_session_end,
+    not(all(
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))
+))]
+compile_error!("linux_dev_terminal_session_end is only for the release Desktop");
 
 const EX_USAGE: u8 = 64;
 const EX_SOFTWARE: u8 = 70;
