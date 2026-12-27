@@ -10,10 +10,27 @@ on:
       - tools/nagi-developer-platform/**
       - tests/developer-platform/**
       - docs/development/developer-platform/**
-      # Stage 1 runs the real Manifest validator; the NDP-08 tool table cites nagi-cli.
-      - tools/nagi-pkg/**
+      # Files the tests read: task docs, the UI contract and nagi-ui sources
+      # (NDP-07 evidence), SDK docs and headers, and samples.
+      - docs/development/co-developer-starter-kit/**
+      - docs/architecture/**
+      - user/nagi-ui/**
+      - sdk/**
+      - samples/**
+      # Evidence cited by the NDP-08 tool table.
+      - nagi
+      - Cargo.toml
+      - README.md
       - tools/nagi-cli/src/**
-      - sdk/rust/**
+      - tools/nagi-bootstrap/**
+      - tools/linux-boot/**
+      # Stage 1 builds the real Manifest validator; these are its local crates.
+      - tools/nagi-pkg/**
+      - crates/nagi-model/**
+      - user/nagi-package/**
+      - user/nagi-history/**
+      - user/nagi-home-search/**
+      - user/nagi-init-package-provider/**
   push:
     branches: [main, codex/ndp-host-integration-v2]
     paths:
@@ -21,9 +38,27 @@ on:
       - tools/nagi-developer-platform/**
       - tests/developer-platform/**
       - docs/development/developer-platform/**
-      - tools/nagi-pkg/**
+      # Files the tests read: task docs, the UI contract and nagi-ui sources
+      # (NDP-07 evidence), SDK docs and headers, and samples.
+      - docs/development/co-developer-starter-kit/**
+      - docs/architecture/**
+      - user/nagi-ui/**
+      - sdk/**
+      - samples/**
+      # Evidence cited by the NDP-08 tool table.
+      - nagi
+      - Cargo.toml
+      - README.md
       - tools/nagi-cli/src/**
-      - sdk/rust/**
+      - tools/nagi-bootstrap/**
+      - tools/linux-boot/**
+      # Stage 1 builds the real Manifest validator; these are its local crates.
+      - tools/nagi-pkg/**
+      - crates/nagi-model/**
+      - user/nagi-package/**
+      - user/nagi-history/**
+      - user/nagi-home-search/**
+      - user/nagi-init-package-provider/**
   workflow_dispatch:
 
 permissions:
