@@ -1003,6 +1003,8 @@ struct HostWorkerExecution {
 struct HostWorkerSupervisor {
     pending: Mutex<Option<(HostWorkerExecution, Child)>>,
     starts: Arc<AtomicUsize>,
+    reaps: Arc<AtomicUsize>,
+    started: Option<mpsc::Sender<()>>,
 }
 
 impl RegisteredWorkerSupervisor for HostWorkerSupervisor {
@@ -1028,6 +1030,9 @@ impl RegisteredWorkerSupervisor for HostWorkerSupervisor {
         };
         *slot = Some((execution.clone(), child));
         self.starts.fetch_add(1, Ordering::SeqCst);
+        if let Some(started) = &self.started {
+            let _ = started.send(());
+        }
         Ok(execution)
     }
 
@@ -1044,6 +1049,7 @@ impl RegisteredWorkerSupervisor for HostWorkerSupervisor {
         let (owned, child) = slot.take().ok_or(unavailable)?;
         let output = wait_for_host_fixture(child, SAMPLE_WORKER_TIMEOUT, Some(cancellation))
             .map_err(|_| unavailable)?;
+        self.reaps.fetch_add(1, Ordering::SeqCst);
         let exit = match output {
             None => WorkerExit::Cancelled,
             Some(output) if fixture_completed(&output) => WorkerExit::Completed,
@@ -1058,9 +1064,11 @@ impl RegisteredWorkerSupervisor for HostWorkerSupervisor {
     }
 }
 
-#[test]
-fn registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen() {
-    let mut harness = Harness::new();
+fn register_host_worker(
+    harness: &Harness,
+    fixture: &'static str,
+    started: Option<mpsc::Sender<()>>,
+) -> (HandlerRef, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let handler = HandlerRef::new(
         OpaqueRef::new("operations").unwrap(),
         OpaqueRef::new("registered-host-worker").unwrap(),
@@ -1068,19 +1076,29 @@ fn registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen
     )
     .unwrap();
     let starts = Arc::new(AtomicUsize::new(0));
+    let reaps = Arc::new(AtomicUsize::new(0));
     let supervisor = HostWorkerSupervisor {
         pending: Mutex::new(None),
         starts: Arc::clone(&starts),
+        reaps: Arc::clone(&reaps),
+        started,
     };
     harness
         .providers
         .register(Arc::new(RegisteredWorker::new(
             handler.clone(),
-            "sample_job_worker_process",
+            fixture,
             supervisor,
         )))
         .unwrap();
+    (handler, starts, reaps)
+}
 
+#[test]
+fn registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen() {
+    let mut harness = Harness::new();
+    let (handler, starts, reaps) =
+        register_host_worker(&harness, "sample_job_worker_process", None);
     let job = harness.enqueue(JobRequest::new(handler));
     let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
         panic!("registered Host child did not settle");
@@ -1091,6 +1109,45 @@ fn registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen
 
     harness.reopen_scheduler();
     assert_eq!(harness.inspect(&job).state(), &JobState::Succeeded);
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(reaps.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[ignore = "launched by the registered Host cancellation test"]
+fn sample_registered_worker_waits_for_cancellation() {
+    std::thread::sleep(SAMPLE_WORKER_TIMEOUT);
+}
+
+#[test]
+fn cancelling_a_registered_host_worker_reaps_it_before_the_job_settles() {
+    let mut harness = Harness::new();
+    let (started, entered) = mpsc::channel();
+    let (handler, starts, reaps) = register_host_worker(
+        &harness,
+        "sample_registered_worker_waits_for_cancellation",
+        Some(started),
+    );
+    let job = harness.enqueue(JobRequest::new(handler));
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| harness.scheduler.dispatch_one().unwrap());
+        entered.recv_timeout(SAMPLE_WORKER_TIMEOUT).unwrap();
+        assert_eq!(reaps.load(Ordering::SeqCst), 0);
+        let requested = harness.scheduler.cancel(&harness.caller, &job).unwrap();
+        assert_eq!(requested.state(), &JobState::CancelRequested);
+        let DispatchResult::Completed(completed) = runner.join().unwrap() else {
+            panic!("registered Host child did not settle after cancellation");
+        };
+        assert_eq!(completed.id(), &job);
+        assert_eq!(completed.state(), &JobState::Cancelled);
+        assert_eq!(reaps.load(Ordering::SeqCst), 1);
+    });
+    harness.reopen_scheduler();
+    assert_eq!(harness.inspect(&job).state(), &JobState::Cancelled);
     assert_eq!(
         harness.scheduler.dispatch_one().unwrap(),
         DispatchResult::Idle
