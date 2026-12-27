@@ -5,16 +5,28 @@
 pub mod actions;
 pub mod fixtures;
 pub mod home;
+pub mod home_screen;
+#[cfg(all(target_os = "linux", feature = "linux-product-entry"))]
+pub mod inherited;
 pub mod localization;
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub mod product;
 pub mod registry;
+pub mod screen;
 pub mod search;
+pub mod surface;
 
 pub use actions::{ActionAvailability, CapabilityContext, CapabilityId, TypedAction};
 pub use home::{HomeApp, HomeController, HomeDataSource, HomeError, HomeSnapshot};
+pub use home_screen::{HomeFrame, HomeKeyAction, HomePhase, HomeRow, HomeScreen};
 pub use localization::{Locale, LocalizationCatalog};
 pub use registry::{
-    AppAvailability, AppDescriptor, AppRegistry, CompositeAppRegistry, IconMetadata,
+    AppAvailability, AppDescriptor, AppListing, AppRegistry, CompositeAppRegistry, IconMetadata,
     PackageRegistryAdapter, RegistryError, RegistrySnapshot,
+};
+pub use screen::{
+    CategoryTab, OpenRefusal, SearchFrame, SearchIssue, SearchKey, SearchKeyAction, SearchPhase,
+    SearchRow, SearchScreen,
 };
 pub use search::{
     CancellationToken, MatchReason, ProviderDescriptor, ProviderError, ProviderId,

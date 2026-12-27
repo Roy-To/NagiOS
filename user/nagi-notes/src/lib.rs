@@ -12,6 +12,10 @@ mod domain;
 mod identity;
 mod localization;
 mod markdown;
+#[cfg(unix)]
+pub mod owner_channel;
+#[cfg(unix)]
+pub mod product_surface;
 mod references;
 mod search;
 mod session;
@@ -37,7 +41,8 @@ pub use markdown::{export_markdown, import_markdown, MarkdownError, StoredNoteEr
 pub use search::{NotesSearchProvider, SearchError, SearchHit, SearchProvider, SearchRecord};
 pub use session::{Clock, NoteSession, SaveError, SaveStatus, SessionError, SystemClock};
 pub use store::{
-    HostPreviewStore, InMemoryNoteStore, NoteSessionEffectGate, NoteStore, SandboxError,
+    empty_profile_notes_object, HostPreviewStore, InMemoryNoteStore, NoteSessionEffectGate,
+    NoteStore, NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore, SandboxError,
     SessionGateError, SessionGatedNoteStore, StoreError,
 };
 

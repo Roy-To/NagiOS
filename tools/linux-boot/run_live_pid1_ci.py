@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Run a fixed live-test manifest in an isolated TCG guest, fail closed.
+"""Run a fixed live-test manifest in an isolated QEMU guest, fail closed.
 
 Inputs are supplied artifacts, never generated substitutes. --manifest is a JSON
-array of exactly 33 unique Rust test names. The prebuilt PID1 supervisor reads
-/tests.txt and runs /testbin --exact --test-threads=1 NAME, issuing:
+array of exactly 34 unique Rust test names; --exact-test selects one. The prebuilt
+PID1 supervisor reads /tests.txt and runs /testbin --exact --test-threads=1 NAME, issuing:
   LIVE_PID1_CI BEGIN NAME
   [Rust output: exact qualified NAME and test result: ok. 1 passed; ...]
   LIVE_PID1_CI PASS NAME
-After all children exit successfully it prints LIVE_PID1_CI COMPLETE 33 and
+After all children exit successfully it prints LIVE_PID1_CI COMPLETE <count> and
 powers off. The supervisor must mount proc/dev/sys and retain PID1 until then.
 Markers are a test protocol, not authentication or production READY evidence.
 """
@@ -31,7 +31,7 @@ from build_dev_service_cpio import _entry
 from replace_initramfs_init import RepackError, _validate_static_pie
 
 
-COUNT = 33
+COUNT = 34
 NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)+")
 SUMMARY = re.compile(
     r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
@@ -118,6 +118,9 @@ def archive(init: bytes, test: bytes, names: list[str]) -> bytes:
 
 def validate_serial(serial: str, names: list[str]) -> None:
     lines = serial.replace("\r\n", "\n").splitlines()
+    count = len(names)
+    if count not in (1, COUNT):
+        raise ValueError("expected one exact test or the full test manifest")
     index = 0
     active: str | None = None
     child_lines: list[str] = []
@@ -127,13 +130,13 @@ def validate_serial(serial: str, names: list[str]) -> None:
         if "Kernel panic" in line or "test result: FAILED" in line:
             raise ValueError("guest kernel/test failure")
         if line.startswith("LIVE_PID1_CI "):
-            if line == f"LIVE_PID1_CI COMPLETE {COUNT}":
-                if complete or active is not None or index != COUNT:
+            if line == f"LIVE_PID1_CI COMPLETE {count}":
+                if complete or active is not None or index != count:
                     raise ValueError("premature or repeated completion")
                 complete = True
             elif line.startswith("LIVE_PID1_CI BEGIN "):
                 name = line.removeprefix("LIVE_PID1_CI BEGIN ")
-                if complete or active is not None or index >= COUNT or name != names[index]:
+                if complete or active is not None or index >= count or name != names[index]:
                     raise ValueError("unexpected, duplicate, or reordered test start")
                 active = name
                 child_lines = []
@@ -164,7 +167,7 @@ def validate_serial(serial: str, names: list[str]) -> None:
             if not complete:
                 raise ValueError("powerdown before complete test results")
             powerdown = True
-    if not complete or not powerdown or active is not None or index != COUNT:
+    if not complete or not powerdown or active is not None or index != count:
         raise ValueError("guest did not complete all tests and power down")
 
 
@@ -195,17 +198,50 @@ def run_helper(command: list[str], log: Path) -> int:
         return 1 if interrupted else status
 
 
+def run_guest(qemu: str, accel: str, output: Path, timeout: int) -> tuple[int, list[dict]]:
+    # QEMU runs in the output directory; a short relative socket fits Unix's limit.
+    qmp = f"{accel}.sock"
+    helper = Path(__file__).resolve().with_name("run_qemu_child.py")
+    cpu = "host" if accel == "kvm" else "max"
+    command = [sys.executable, str(helper), "--timeout-seconds", str(timeout),
+               "--qmp-socket", qmp, "--qemu-log", str(output / "serial.log"),
+               "--", qemu, "-machine", "q35", "-accel", accel, "-cpu", cpu, "-m", "2048",
+               "-smp", "4", "-nodefaults", "-no-user-config", "-display", "none",
+               "-monitor", "none", "-serial", "stdio", "-nic", "none", "-no-reboot",
+               "-kernel", str(output / "kernel.bzImage"),
+               "-initrd", str(output / "initramfs.cpio"),
+               "-append", "console=ttyS0 rdinit=/init quiet panic=-1",
+               "-qmp", f"unix:{qmp},server=on,wait=off"]
+    status = run_helper(command, output / "supervisor.log")
+    records = [
+        json.loads(line)
+        for line in read_regular(output / "supervisor.log", 1024 * 1024).decode().splitlines()
+        if line.startswith("{")
+    ]
+    return status, records
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("kernel", "test-elf", "init-elf", "manifest", "output-dir"):
+    for name in ("kernel", "test-elf", "init-elf", "output-dir"):
         parser.add_argument("--" + name, required=True, type=Path)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--manifest", type=Path)
+    selection.add_argument("--exact-test")
+    parser.add_argument("--accel", choices=("tcg", "kvm", "auto"), default="tcg")
     parser.add_argument("--timeout-seconds", type=int, default=600)
     args = parser.parse_args()
     output: Path | None = None
     try:
         if not 1 <= args.timeout_seconds <= 600:
             raise ValueError("timeout must be 1..600 seconds")
-        names = read_manifest(args.manifest)
+        if args.manifest is not None:
+            names = read_manifest(args.manifest)
+        else:
+            name = args.exact_test
+            if len(name) > 512 or NAME.fullmatch(name) is None:
+                raise ValueError("expected one qualified exact test name")
+            names = [name]
         init = read_regular(args.init_elf, 32 * 1024 * 1024)
         test = read_regular(args.test_elf, 80 * 1024 * 1024)
         validate_elf(init)
@@ -221,30 +257,35 @@ def main() -> int:
             raise ValueError("qemu-system-x86_64 is required; no fallback")
         parent = args.output_dir.parent.resolve(strict=True)
         destination = parent / args.output_dir.name
-        # Both helper and QEMU use the fresh output directory as cwd. A short
-        # relative socket stays in that directory without Unix path truncation.
-        qmp = Path("qmp.sock")
         destination.mkdir(mode=0o700)  # Never reuse, overwrite, or clean a prior run.
         output = destination
         write_new(output / "kernel.bzImage", kernel)
         write_new(output / "initramfs.cpio", cpio)
         write_new(output / "manifest.json", json.dumps(names, indent=2).encode() + b"\n")
-        helper = Path(__file__).resolve().with_name("run_qemu_child.py")
-        command = [sys.executable, str(helper), "--timeout-seconds", str(args.timeout_seconds),
-                   "--qmp-socket", str(qmp), "--qemu-log", str(output / "serial.log"),
-                   "--", qemu, "-machine", "q35", "-accel", "tcg", "-cpu", "max", "-m", "2048",
-                   "-smp", "4", "-nodefaults", "-no-user-config", "-display", "none",
-                   "-monitor", "none", "-serial", "stdio", "-nic", "none", "-no-reboot",
-                   "-kernel", str(output / "kernel.bzImage"),
-                   "-initrd", str(output / "initramfs.cpio"),
-                   "-append", "console=ttyS0 rdinit=/init quiet panic=-1",
-                   "-qmp", f"unix:{qmp},server=on,wait=off"]
-        status = run_helper(command, output / "supervisor.log")
+        accel = args.accel
+        if accel == "auto":
+            accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+        status, records = run_guest(qemu, accel, output, args.timeout_seconds)
+        if (
+            args.accel == "auto" and accel == "kvm" and status != 0
+            and len(records) == 1 and records[0].get("qemu_exit") == 1
+            and records[0].get("timed_out") is False and records[0].get("cancelled") is False
+        ):
+            serial = read_regular(output / "serial.log", 32 * 1024 * 1024).decode(errors="replace")
+            if (
+                "LIVE_PID1_CI " not in serial
+                and re.search(
+                    r"^qemu-system-x86_64: (?:-accel kvm: )?failed to initialize kvm: .+$",
+                    serial, re.MULTILINE,
+                )
+            ):
+                print("KVM initialization failed; retrying with TCG", flush=True)
+                (output / "serial.log").rename(output / "serial-kvm.log")
+                (output / "supervisor.log").rename(output / "supervisor-kvm.log")
+                accel = "tcg"
+                status, records = run_guest(qemu, accel, output, args.timeout_seconds)
         if status != 0:
             raise ValueError(f"QEMU helper failed with exit {status}")
-        records = [json.loads(line) for line in
-                   read_regular(output / "supervisor.log", 1024 * 1024).decode().splitlines()
-                   if line.startswith("{")]
         if (len(records) != 1 or records[0].get("qemu_exit") != 0
                 or records[0].get("timed_out") is not False
                 or records[0].get("cancelled") is not False):
@@ -252,9 +293,11 @@ def main() -> int:
         validate_serial(read_regular(output / "serial.log", 32 * 1024 * 1024)
                         .decode("utf-8", errors="strict"), names)
         write_new(output / "result.json", json.dumps(
-            {"passed": True, "tests": names, "count": COUNT, "qemu": records[0]},
+            {"passed": True, "tests": names, "count": len(names),
+             "accelerator": accel, "qemu": records[0]},
             indent=2).encode() + b"\n")
-        print(f"LIVE_PID1_CI_HOST PASS {COUNT}")
+        print(f"PID1 QEMU ({accel}, {len(names)} tests): {records[0]['elapsed_seconds']} s")
+        print(f"LIVE_PID1_CI_HOST PASS {len(names)}")
         return 0
     except (OSError, ValueError, RepackError, boot_acceptance.AcceptanceError) as error:
         print(f"live PID1 CI failed: {error}", file=sys.stderr)

@@ -41,6 +41,7 @@ pub struct FilesLayout {
     pub breadcrumbs: Vec<LocationItem>,
     pub resources: Vec<FileEntry>,
     pub selected: BTreeSet<ResourceId>,
+    pub focused: Option<ResourceId>,
     pub inspector: Option<FileEntry>,
     pub inspector_tab: InspectorTab,
 }
@@ -83,6 +84,7 @@ impl FilesViewState {
             breadcrumbs: self.breadcrumbs.clone(),
             resources: self.entries.clone(),
             selected: self.selected.clone(),
+            focused: self.focused,
             inspector: self.inspector_visible.then_some(inspector).flatten(),
             inspector_tab: self.inspector_tab,
         }

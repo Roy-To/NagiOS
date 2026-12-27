@@ -23,6 +23,13 @@ EXPECTED_MARKERS = (
     "SYSTEM_DATA_MOUNT",
 )
 EXPECTED_MARKER_COUNT = 5
+DEVELOPMENT_LOGIN_MARKERS = (
+    "NAGI_DEV_TASK24_C1_SESSION_COMMITTED",
+    "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATION_DENIED",
+    "NAGI_DEV_TASK24_LOGIN_THROTTLE_PERSISTENCE_FAILED",
+    "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATED",
+    "NAGI_DEV_TASK24_C1_INITIAL_SESSION_DENIED",
+)
 VALID_PROFILES = frozenset({"debug", "release"})
 NON_LINKED_TARGET_KINDS = frozenset({"custom-build", "proc-macro"})
 ISOLATED_TARGET_PREFIX = "task24-release-pid1-"
@@ -325,6 +332,15 @@ def validate_marker_counts(counts: Mapping[str, Any], profile: str) -> int:
     if selected_profile == "debug" and not all(counts[marker] > 0 for marker in EXPECTED_MARKERS):
         raise GateError("acceptance ELF is missing a Task24 development marker")
     return sum(counts.values())
+
+
+def validate_login_markers(executable: bytes, profile: str) -> dict[str, int]:
+    selected_profile = validate_profile(profile)
+    counts = {marker: executable.count(marker.encode("ascii")) for marker in DEVELOPMENT_LOGIN_MARKERS}
+    retained = [marker for marker, count in counts.items() if count]
+    if selected_profile == "release" and retained:
+        raise GateError("release ELF retained Task24 Login markers: " + ", ".join(retained))
+    return counts
 
 
 def _main(argv: Sequence[str] | None = None) -> int:

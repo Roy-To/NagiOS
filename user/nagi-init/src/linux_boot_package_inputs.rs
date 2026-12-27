@@ -1,6 +1,7 @@
 //! Read the release boot package store and catalog from the initramfs.
 //! The development boot stage supplies them as inherited FDs 3 and 4.
 
+use super::bounded_package_reader::{read_bounded_package, BoundedPackageReadError};
 #[cfg(all(linux_task24_owner_co_location, not(nagi_release_build)))]
 use nagi_system_service_launch::VerifiedBootReadyPlan;
 use nagi_system_service_launch::{
@@ -191,17 +192,17 @@ impl ArtifactPreflight for LinuxBootArtifactPreflight {
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         )
         .map_err(|_| LaunchPortError::Unavailable)?;
-        let file = File::from(descriptor);
+        let mut file = File::from(descriptor);
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
             return Err(LaunchPortError::Rejected);
         }
-        let mut artifact = Vec::new();
-        file.take((nagi_package::MAX_PACKAGE_BYTES + 1) as u64)
-            .read_to_end(&mut artifact)
-            .map_err(|_| LaunchPortError::Failed)?;
-        if artifact.len() > nagi_package::MAX_PACKAGE_BYTES {
-            return Err(LaunchPortError::Rejected);
-        }
+        let mut artifact = vec![0; nagi_package::MAX_PACKAGE_BYTES];
+        let length =
+            read_bounded_package(&mut file, &mut artifact).map_err(|error| match error {
+                BoundedPackageReadError::Io => LaunchPortError::Failed,
+                BoundedPackageReadError::Oversized => LaunchPortError::Rejected,
+            })?;
+        artifact.truncate(length);
         super::validate_static_x86_64_elf(&artifact).map_err(|_| LaunchPortError::Rejected)?;
         let artifact_digest = format!("{:x}", Sha256::digest(&artifact));
         if artifact_digest != request.expected_sha256() {

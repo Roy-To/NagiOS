@@ -354,6 +354,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-calendar-canvas-adapter"
+version = "0.1.0"
+dependencies = [
+ "nagi-calendar-core",
+ "nagi-ui",
+]
+
+[[package]]
 name = "nagi-calendar-core"
 version = "0.2.0"
 dependencies = [
@@ -366,6 +374,23 @@ version = "0.1.0"
 dependencies = [
  "nagi-calendar-core",
  "nagi-ui",
+]
+
+[[package]]
+name = "nagi-calendar-product"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libnagi",
+ "nagi-calendar-canvas-adapter",
+ "nagi-calendar-core",
+ "nagi-calendar-input-adapter",
+ "nagi-desktop-surface-contract",
+ "nagi-localization",
+ "nagi-persistence-contract",
+ "nagi-ui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -451,6 +476,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-home-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-identity-session"
 version = "0.1.0"
 dependencies = [
@@ -481,6 +514,7 @@ dependencies = [
  "nagi-c2-accepted-connection-proof-contract",
  "nagi-calendar-core",
  "nagi-calendar-input-adapter",
+ "nagi-calendar-product",
  "nagi-clipboard",
  "nagi-data-boot-selection",
  "nagi-desktop-surface-contract",
@@ -489,6 +523,7 @@ dependencies = [
  "nagi-files",
  "nagi-files-c1-session-consumer",
  "nagi-history",
+ "nagi-home-owner-channel",
  "nagi-identity-session",
  "nagi-init-package-provider",
  "nagi-init-service-call",
@@ -499,6 +534,7 @@ dependencies = [
  "nagi-model-manager",
  "nagi-net",
  "nagi-nipc-v1-stream",
+ "nagi-notes",
  "nagi-package",
  "nagi-pal",
  "nagi-peer-authenticated-connection",
@@ -509,6 +545,7 @@ dependencies = [
  "nagi-search",
  "nagi-search-ipc",
  "nagi-service-contract",
+ "nagi-settings-owner-channel",
  "nagi-slot-manifest",
  "nagi-system-principal-contract",
  "nagi-system-service-launch",
@@ -529,6 +566,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "nagi-package",
+ "nagi-sdk",
  "sha2",
 ]
 
@@ -590,6 +628,20 @@ name = "nagi-nipc-v1-stream"
 version = "0.1.0"
 dependencies = [
  "nagi-sdk",
+]
+
+[[package]]
+name = "nagi-notes"
+version = "0.1.0"
+dependencies = [
+ "libnagi",
+ "nagi-abi",
+ "nagi-desktop-surface-contract",
+ "nagi-model",
+ "nagi-ui",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -669,6 +721,14 @@ name = "nagi-service-contract"
 version = "0.1.0"
 dependencies = [
  "nagi-capability",
+]
+
+[[package]]
+name = "nagi-settings-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

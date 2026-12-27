@@ -1,6 +1,11 @@
 //! Bounded pointer hit testing and evdev key translation for Albert chrome.
 
-use crate::ui::{BrowserChromeAction, BrowserChromeView};
+use crate::chrome_surface::{
+    address_field_contains, bookmark_button_x, bookmark_list_button_x, tab_close_contains,
+    TOOLBAR_BUTTON_WIDTH,
+};
+use crate::ime::CaretMove;
+use crate::ui::{BrowserChromeAction, BrowserChromeView, PageBookmark};
 
 pub const CHROME_HEIGHT: u32 = 48;
 
@@ -16,45 +21,54 @@ pub fn chrome_action_at(
     }
 
     if y < 20 {
-        if x >= width.saturating_sub(20) {
+        let layout = crate::chrome_surface::tab_strip_layout(view, width);
+        if x >= layout.add_x {
             return Some(BrowserChromeAction::NewTab);
         }
-        let active_index = view
-            .tabs
-            .iter()
-            .position(|tab| tab.active)
-            .unwrap_or_default();
-        let visible_start = active_index.saturating_sub(2);
-        let visible_end = visible_start.saturating_add(3).min(view.tabs.len());
-        let tab_area_width = width.saturating_sub(56);
-        let tab_width = tab_area_width
-            .saturating_sub(8)
-            .div_euclid(3)
-            .clamp(40, 170);
         return view
             .tabs
             .iter()
-            .skip(visible_start)
-            .take(visible_end.saturating_sub(visible_start))
+            .skip(layout.visible_start)
+            .take(layout.visible_count)
             .enumerate()
             .find_map(|(slot, tab)| {
-                let left = 4 + slot as u32 * (tab_width + 3);
-                (x >= left && x < left.saturating_add(tab_width))
-                    .then_some(BrowserChromeAction::SelectTab(tab.id))
+                let left = 4 + slot as u32 * (layout.tab_width + 3);
+                (x >= left && x < left.saturating_add(layout.tab_width)).then_some(
+                    if tab.active && tab_close_contains(&layout, slot as u32, x, y) {
+                        BrowserChromeAction::CloseTab(tab.id)
+                    } else {
+                        BrowserChromeAction::SelectTab(tab.id)
+                    },
+                )
             });
     }
 
     if (23..43).contains(&y) {
         return match x {
-            0..26 => Some(BrowserChromeAction::Back),
-            26..51 => Some(BrowserChromeAction::Forward),
+            0..26 => view.can_go_back.then_some(BrowserChromeAction::Back),
+            26..51 => view.can_go_forward.then_some(BrowserChromeAction::Forward),
             51..77 => Some(BrowserChromeAction::Reload),
-            79.. => Some(BrowserChromeAction::FocusAddressBar),
-            _ => None,
+            _ if on_button(bookmark_button_x(view, width), x) => match view.page_bookmark {
+                PageBookmark::Unavailable => None,
+                PageBookmark::Absent => Some(BrowserChromeAction::AddBookmark),
+                PageBookmark::Saved(id) => Some(BrowserChromeAction::RemoveBookmark(id)),
+            },
+            _ => address_field_contains(view, width, x, y)
+                .then_some(BrowserChromeAction::FocusAddressBar),
         };
     }
 
     None
+}
+
+/// Whether a press opens the list of saved pages. The host asks this first and
+/// keeps the open list itself, as it does for the file picker.
+pub fn opens_bookmark_list(view: &BrowserChromeView, width: u32, x: u32, y: u32) -> bool {
+    (23..43).contains(&y) && on_button(bookmark_list_button_x(view, width), x)
+}
+
+fn on_button(left: Option<u32>, x: u32) -> bool {
+    left.is_some_and(|left| (left..left + TOOLBAR_BUTTON_WIDTH).contains(&x))
 }
 
 /// Translate the small US-layout evdev subset needed to enter web addresses.
@@ -122,6 +136,30 @@ pub const fn is_control_key(code: u16) -> bool {
     matches!(code, 29 | 97)
 }
 
+/// Action of an evdev key press while the address field has the keyboard.
+/// Clipboard shortcuts are classified separately by [`clipboard_shortcut`].
+pub fn address_key_action(code: u16, control: bool, shifted: bool) -> Option<BrowserChromeAction> {
+    if control {
+        return (code == 30).then_some(BrowserChromeAction::SelectAddressText);
+    }
+    let caret = |movement| BrowserChromeAction::MoveAddressCaret {
+        movement,
+        extend: shifted,
+    };
+    Some(match code {
+        102 => caret(CaretMove::Start),
+        105 => caret(CaretMove::Left),
+        106 => caret(CaretMove::Right),
+        107 => caret(CaretMove::End),
+        111 => BrowserChromeAction::DeleteAddressForward,
+        // The keypad has its own Enter key.
+        28 | 96 => BrowserChromeAction::SubmitAddress,
+        _ if is_backspace_key(code) => BrowserChromeAction::DeleteAddressBackward,
+        _ if is_escape_key(code) => BrowserChromeAction::BlurAddressBar,
+        _ => BrowserChromeAction::InsertAddressText(evdev_character(code, shifted)?.to_string()),
+    })
+}
+
 /// Translate an evdev key press for the input method (US layout). Returns
 /// `None` for modifier keys, which the IME never sees.
 pub fn ime_key(code: u16, control: bool, shifted: bool) -> Option<nagi_ime::ImeKey> {
@@ -171,6 +209,9 @@ pub const fn clipboard_shortcut(code: u16, control: bool) -> Option<ClipboardSho
 }
 
 #[cfg(test)]
+mod address_edit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         chrome_action_at, clipboard_shortcut, evdev_character, is_control_key, BrowserChromeAction,
@@ -215,8 +256,8 @@ mod tests {
         let state = BrowserState::new();
         let view = ui::view(&state);
         assert_eq!(
-            chrome_action_at(&view, 320, 12, 31),
-            Some(BrowserChromeAction::Back)
+            chrome_action_at(&view, 320, 62, 31),
+            Some(BrowserChromeAction::Reload)
         );
         assert_eq!(
             chrome_action_at(&view, 320, 100, 30),
@@ -227,6 +268,64 @@ mod tests {
             Some(BrowserChromeAction::NewTab)
         );
         assert_eq!(chrome_action_at(&view, 320, 100, CHROME_HEIGHT), None);
+    }
+
+    #[test]
+    fn narrow_chrome_keeps_tabs_badge_and_new_tab_disjoint() {
+        let mut view = ui::view(&BrowserState::new());
+        view.tabs = (0..4)
+            .map(|index| crate::ui::TabView {
+                id: TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 3,
+                loading: false,
+            })
+            .collect();
+        view.active_tab = Some(TabId(4));
+
+        // The selected (active) tab stays visible and clickable.
+        assert_eq!(
+            chrome_action_at(&view, 160, 100, 10),
+            Some(crate::ui::BrowserChromeAction::SelectTab(TabId(4)))
+        );
+        // The overflow label region selects no tab underneath it.
+        assert_eq!(chrome_action_at(&view, 160, 113, 10), None);
+        // NewTab keeps its own dedicated region.
+        assert_eq!(
+            chrome_action_at(&view, 160, 150, 10),
+            Some(crate::ui::BrowserChromeAction::NewTab)
+        );
+    }
+
+    #[test]
+    fn narrow_chrome_without_badge_keeps_tabs_selectable_and_new_tab_apart() {
+        let mut view = ui::view(&BrowserState::new());
+        view.tabs = (0..3)
+            .map(|index| crate::ui::TabView {
+                id: TabId(index + 1),
+                title: format!("Tab {index}"),
+                url: String::new(),
+                active: index == 2,
+                loading: false,
+            })
+            .collect();
+        view.active_tab = Some(TabId(3));
+
+        // No tabs are hidden, so no overflow badge is shown. The third tab
+        // keeps its pre-fix clickable range instead of shrinking to make
+        // room for a badge that does not exist.
+        assert_eq!(
+            chrome_action_at(&view, 160, 119, 10),
+            Some(crate::ui::BrowserChromeAction::SelectTab(TabId(3)))
+        );
+        // The gap before New Tab belongs to no tab, and New Tab keeps its
+        // own dedicated region.
+        assert_eq!(chrome_action_at(&view, 160, 135, 10), None);
+        assert_eq!(
+            chrome_action_at(&view, 160, 150, 10),
+            Some(crate::ui::BrowserChromeAction::NewTab)
+        );
     }
 
     #[test]

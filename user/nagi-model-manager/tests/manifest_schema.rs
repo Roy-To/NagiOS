@@ -1,4 +1,4 @@
-use nagi_model_manager::ModelManifest;
+use nagi_model_manager::{ManifestError, ModelManifest};
 use serde_json::Value;
 
 const SCHEMA: &str = include_str!("../../../docs/schemas/nagi-model-manifest-v1.schema.json");
@@ -106,4 +106,37 @@ fn bundled_model_profiles_are_valid_v1_manifest_examples() {
     let source = gemma.source.as_ref().unwrap();
     assert_eq!(source.revision, "f9c28bcd85737ffc5aef028638d3341d49869c27");
     assert_eq!(source.file_name, "gemma-3-1b-it-Q4_K_M.gguf");
+}
+
+#[test]
+fn context_and_resource_requirements_load_typed_values_as_declared() {
+    let mut document: Value =
+        serde_json::from_slice(include_bytes!("fixtures/granite-4.2-3b.json")).unwrap();
+    document["context"] = serde_json::json!({
+        "max_input_tokens": 131_072,
+        "max_output_tokens": 8_192,
+    });
+    document["resources"] = serde_json::json!({
+        "minimum_ram_bytes": 6_442_450_944_u64,
+        "recommended_ram_bytes": null,
+        "minimum_storage_bytes": 0,
+        "minimum_cpu_cores": 8,
+        "gpu_required": false,
+    });
+
+    let manifest = ModelManifest::parse_json(&serde_json::to_vec(&document).unwrap()).unwrap();
+    assert_eq!(manifest.context.max_input_tokens, 131_072);
+    assert_eq!(manifest.context.max_output_tokens, 8_192);
+    assert_eq!(manifest.resources.minimum_ram_bytes, 6_442_450_944);
+    assert_eq!(manifest.resources.recommended_ram_bytes, None);
+    assert_eq!(manifest.resources.minimum_storage_bytes, 0);
+    assert_eq!(manifest.resources.minimum_cpu_cores, 8);
+    assert!(!manifest.resources.gpu_required);
+
+    let mut control = document;
+    control["resources"]["minimum_cpu_cores"] = serde_json::json!(256);
+    assert_eq!(
+        ModelManifest::parse_json(&serde_json::to_vec(&control).unwrap()),
+        Err(ManifestError::MalformedJson)
+    );
 }

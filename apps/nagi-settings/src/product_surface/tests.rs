@@ -1,0 +1,592 @@
+use nagi_localization::Locale;
+use nagi_ui::{ColorRole, ThemeMode, TypeRole};
+
+use super::*;
+use crate::settings_store::{
+    preferences::{PreferencesError, ReadPreferences},
+    runtime::{PasswordResult, PreferencesPersistence},
+};
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DrawCommand {
+    Fill(ProductCanvasRect, ColorRole),
+    Frame(ProductCanvasRect, ColorRole),
+    Text(ProductCanvasRect, String, TypeRole, ColorRole),
+}
+
+#[derive(Default)]
+struct RecordingCanvas {
+    commands: Vec<DrawCommand>,
+}
+
+impl ProductSettingsCanvas for RecordingCanvas {
+    fn fill_rect(&mut self, bounds: ProductCanvasRect, color: ColorRole) {
+        self.commands.push(DrawCommand::Fill(bounds, color));
+    }
+
+    fn frame_rect(&mut self, bounds: ProductCanvasRect, color: ColorRole) {
+        self.commands.push(DrawCommand::Frame(bounds, color));
+    }
+
+    fn text(
+        &mut self,
+        bounds: ProductCanvasRect,
+        value: &str,
+        typography: TypeRole,
+        color: ColorRole,
+    ) {
+        self.commands.push(DrawCommand::Text(
+            bounds,
+            value.to_owned(),
+            typography,
+            color,
+        ));
+    }
+}
+
+fn preferences(locale: Locale, theme: ThemeMode) -> Preferences {
+    Preferences { locale, theme }
+}
+
+fn presentation(
+    locale: Locale,
+    theme: ThemeMode,
+    focus: usize,
+    status: SettingsStatus,
+) -> ProductSettingsPresentation {
+    ProductSettingsPresentation {
+        preferences: preferences(locale, theme),
+        status,
+        notice: None,
+        focus,
+    }
+}
+
+fn draw(state: ProductSettingsPresentation) -> RecordingCanvas {
+    let mut canvas = RecordingCanvas::default();
+    draw_product_settings(&mut canvas, state);
+    canvas
+}
+
+fn text_commands(canvas: &RecordingCanvas) -> Vec<(ProductCanvasRect, &str, ColorRole)> {
+    canvas
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            DrawCommand::Text(bounds, value, _, color) => Some((*bounds, value.as_str(), *color)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn japanese_selected_state_and_focus_are_drawn_with_localized_text() {
+    let canvas = draw(presentation(
+        Locale::JaJp,
+        ThemeMode::Dark,
+        3,
+        SettingsStatus::Idle,
+    ));
+    let texts = text_commands(&canvas);
+
+    assert!(texts.iter().any(|(_, value, _)| *value == "Minagi 設定"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "パスワード設定"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "選択中"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "ライトテーマ"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "ダークテーマ"));
+    assert!(texts.iter().any(|(_, value, _)| *value == "閉じる"));
+    assert!(!texts
+        .iter()
+        .any(|(_, value, _)| matches!(*value, "Light" | "Dark" | "Esc")));
+    for (bounds, value, _) in &texts {
+        assert!(bounds.x >= 0 && bounds.y >= 0);
+        assert!(bounds.x + display_width(value) <= PRODUCT_SETTINGS_WIDTH);
+        assert!(bounds.y + bounds.height <= PRODUCT_SETTINGS_HEIGHT);
+    }
+    assert!(canvas.commands.iter().any(|command| matches!(
+        command,
+        DrawCommand::Frame(bounds, ColorRole::Focus)
+            if bounds.y == ROWS_TOP + 3 * ROW_STEP
+    )));
+}
+
+#[test]
+fn password_change_unavailable_keeps_settings_open_and_renders_reason() {
+    for (locale, expected_reason) in [
+        (
+            Locale::EnUs,
+            "Password cannot be changed from here in this version.",
+        ),
+        (Locale::JaJp, "ここからはまだパスワードを変えられません。"),
+    ] {
+        let mut open = || Ok(UnavailableStore);
+        let mut mirror = |_locale| Ok(());
+        let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+        let runtime = SettingsRuntime {
+            pre_login_locale: locale,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change_password,
+        };
+        let mut settings = ProductSettings::open(runtime);
+
+        for _ in 0..4 {
+            assert!(matches!(
+                settings.handle_input(ProductSettingsInput::FocusNext),
+                ProductSettingsAction::Redraw(_)
+            ));
+        }
+        assert_eq!(settings.presentation().focus(), 4);
+        assert_eq!(
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::PasswordChangeRequested
+        );
+
+        settings.show_password_change_unavailable();
+        assert_eq!(
+            settings.presentation().notice,
+            Some(ProductSettingsNotice::PasswordChangeUnavailable)
+        );
+        let canvas = draw(settings.presentation());
+        let notice_lines: Vec<_> = text_commands(&canvas)
+            .into_iter()
+            .filter(|(_, _, color)| *color == ColorRole::Danger)
+            .collect();
+        assert!(!notice_lines.is_empty());
+        assert_eq!(
+            notice_lines
+                .iter()
+                .map(|(_, value, _)| *value)
+                .collect::<String>(),
+            expected_reason
+        );
+        assert_eq!(
+            notice_lines
+                .iter()
+                .map(|(_, value, _)| *value)
+                .collect::<String>(),
+            text(locale, "settings.password.unavailable")
+        );
+        for (bounds, value, _) in notice_lines {
+            assert!(bounds.y >= STATUS_TOP);
+            assert!(bounds.y + bounds.height <= PRODUCT_SETTINGS_HEIGHT);
+            assert!(display_width(value) <= bounds.width);
+        }
+
+        assert_eq!(
+            settings.handle_input(ProductSettingsInput::FocusNext),
+            ProductSettingsAction::Redraw(settings.preferences())
+        );
+        assert_eq!(settings.presentation().focus(), 5);
+        assert_eq!(settings.presentation().notice, None);
+    }
+}
+
+#[test]
+fn long_english_status_wraps_inside_the_surface_without_overlapping_rows() {
+    let state = presentation(
+        Locale::EnUs,
+        ThemeMode::Light,
+        6,
+        SettingsStatus::LocaleSyncFailed,
+    );
+    let canvas = draw(state);
+    let status_lines: Vec<_> = text_commands(&canvas)
+        .into_iter()
+        .filter(|(_, _, color)| *color == ColorRole::Danger)
+        .collect();
+    let expected = text(Locale::EnUs, "settings.preferences.locale-sync-failed");
+
+    assert!(status_lines.len() >= 2);
+    for (_, line, _) in &status_lines[..status_lines.len() - 1] {
+        assert!(
+            line.ends_with(' '),
+            "an English status must wrap between words: {line}"
+        );
+    }
+    assert_eq!(
+        status_lines
+            .iter()
+            .map(|(_, value, _)| *value)
+            .collect::<String>(),
+        expected
+    );
+    for (bounds, value, _) in &status_lines {
+        assert!(bounds.x + display_width(value) <= PRODUCT_SETTINGS_WIDTH);
+        assert!(bounds.y >= STATUS_TOP);
+    }
+    let focused_row = canvas
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Frame(bounds, ColorRole::Focus) => Some(*bounds),
+            _ => None,
+        })
+        .expect("focused row is drawn");
+    assert!(focused_row.y + focused_row.height <= STATUS_TOP);
+}
+
+#[test]
+fn japanese_long_status_stays_complete_within_the_three_line_area() {
+    let canvas = draw(presentation(
+        Locale::JaJp,
+        ThemeMode::Dark,
+        6,
+        SettingsStatus::LocaleSyncFailed,
+    ));
+    let status_lines: Vec<_> = text_commands(&canvas)
+        .into_iter()
+        .filter(|(_, _, color)| *color == ColorRole::Danger)
+        .collect();
+    let expected = text(Locale::JaJp, "settings.preferences.locale-sync-failed");
+
+    assert!((1..=3).contains(&status_lines.len()));
+    assert_eq!(
+        status_lines
+            .iter()
+            .map(|(_, value, _)| *value)
+            .collect::<String>(),
+        expected
+    );
+    for (bounds, value, _) in status_lines {
+        assert!(bounds.y >= STATUS_TOP);
+        assert!(bounds.y + bounds.height <= PRODUCT_SETTINGS_HEIGHT);
+        assert!(display_width(value) <= bounds.width);
+    }
+}
+
+struct RejectedStore;
+
+impl PreferencesPersistence for RejectedStore {
+    fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        Ok(ReadPreferences::Missing)
+    }
+
+    fn save(
+        &mut self,
+        _preferences: Preferences,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        Err(PreferencesError::Unavailable)
+    }
+}
+
+struct UnavailableStore;
+
+impl PreferencesPersistence for UnavailableStore {
+    fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        Err(PreferencesError::Unavailable)
+    }
+
+    fn save(
+        &mut self,
+        _preferences: Preferences,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        Err(PreferencesError::Unavailable)
+    }
+}
+
+#[test]
+fn keyboard_and_pointer_focus_match_the_drawn_rows_and_keep_session_actions() {
+    let mut open = || Ok(RejectedStore);
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let runtime = SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    };
+    let mut settings = ProductSettings::open(runtime);
+
+    assert_eq!(
+        settings.handle_input(ProductSettingsInput::FocusPrevious),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 6);
+    assert_eq!(
+        settings.handle_input(ProductSettingsInput::FocusNext),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 0);
+    assert_eq!(
+        settings.handle_pointer_motion(ROW_LEFT as u16 + 4, (ROWS_TOP + ROW_STEP) as u16 + 2),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(
+        settings.handle_input(ProductSettingsInput::Activate),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.preferences().locale, Locale::EnUs);
+    assert_eq!(settings.presentation().status, SettingsStatus::SaveFailed);
+    assert_eq!(
+        settings.handle_input(ProductSettingsInput::Cancel),
+        ProductSettingsAction::Close
+    );
+}
+
+struct ReloadRequiredStore {
+    writes: Rc<Cell<usize>>,
+}
+
+impl PreferencesPersistence for ReloadRequiredStore {
+    fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        Err(PreferencesError::Conflict)
+    }
+
+    fn save(
+        &mut self,
+        _preferences: Preferences,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        self.writes.set(self.writes.get() + 1);
+        Err(PreferencesError::Unavailable)
+    }
+}
+
+#[test]
+fn direct_pointer_press_redraws_a_focus_change_while_reload_is_required() {
+    let writes = Rc::new(Cell::new(0));
+    let mut open = || {
+        Ok(ReloadRequiredStore {
+            writes: Rc::clone(&writes),
+        })
+    };
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let runtime = SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    };
+    let mut settings = ProductSettings::open(runtime);
+
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+    assert_eq!(settings.presentation().focus(), 0);
+    let x = (ROW_LEFT + 4) as u16;
+    let y = (ROWS_TOP + ROW_STEP + 2) as u16;
+    assert_eq!(
+        settings.handle_pointer_button(x, y),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+    assert_eq!(writes.get(), 0);
+
+    assert_eq!(
+        settings.handle_pointer_button(x, y),
+        ProductSettingsAction::Ignored
+    );
+    assert_eq!(settings.presentation().focus(), 1);
+    assert_eq!(writes.get(), 0);
+}
+
+#[test]
+fn desktop_primary_press_uses_the_drawn_settings_row_and_preserves_the_action_gate() {
+    use nagi_desktop_surface_contract::SurfaceInputKind;
+
+    let writes = Rc::new(Cell::new(0));
+    let mut open = || {
+        Ok(ReloadRequiredStore {
+            writes: Rc::clone(&writes),
+        })
+    };
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let mut dispatch = |kind| settings.handle_surface_input(&mut keyboard, kind);
+
+    let press = |button, pressed, row| SurfaceInputKind::PointerButton {
+        button,
+        pressed,
+        x: ROW_LEFT as u16 + 4,
+        y: (ROWS_TOP + row * ROW_STEP + 2) as u16,
+    };
+    for event in [press(2, true, 1), press(1, false, 1), press(0x110, true, 1)] {
+        assert_eq!(dispatch(event), ProductSettingsAction::Ignored);
+    }
+    let original = preferences(Locale::EnUs, ThemeMode::Light);
+    assert_eq!(
+        dispatch(press(1, true, 1)),
+        ProductSettingsAction::Redraw(original)
+    );
+    assert_eq!(
+        dispatch(press(1, true, 4)),
+        ProductSettingsAction::PasswordChangeRequested
+    );
+    assert_eq!(dispatch(press(1, true, 6)), ProductSettingsAction::Close);
+    assert_eq!(writes.get(), 0);
+    assert_eq!(settings.presentation().focus(), 6);
+    assert_eq!(
+        settings.presentation().status,
+        SettingsStatus::ReloadRequired
+    );
+}
+
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "m10-desktop"
+))]
+#[test]
+fn initial_frame_uses_desktop_assigned_correlation_id_for_product_pointer_input() {
+    use std::os::unix::net::UnixStream;
+
+    use nagi_desktop_surface_contract::{
+        InputSecurityMode, SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding,
+        SurfaceReady, SurfaceServer,
+    };
+
+    let ready = SurfaceReady {
+        surface_id: 9,
+        surface_generation: 4,
+        max_width: PRODUCT_SETTINGS_WIDTH as u16,
+        max_height: PRODUCT_SETTINGS_HEIGHT as u16,
+    };
+    let config = SurfaceClientConfig {
+        app_id: crate::PRODUCT_SETTINGS_APP_ID,
+        desktop_id: crate::PRODUCT_DESKTOP_APP_ID,
+        correlation_id: ready.correlation_id(),
+    };
+    let binding = SurfaceOwnerBinding::new("settings-session", 44, 5, 9, 4).unwrap();
+    let (app, desktop) = UnixStream::pair().unwrap();
+    let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+    server.initialize().unwrap();
+    server.focus(1).unwrap();
+
+    let mut open = || Ok(RejectedStore);
+    let mut mirror = |_| Ok(());
+    let mut change = |_: &[u8], _: &[u8]| PasswordResult::Unavailable;
+    let mut surface = ProductSettingsClient::connect_from_inherited(
+        SettingsRuntime {
+            pre_login_locale: Locale::EnUs,
+            open: &mut open,
+            mirror_locale: &mut mirror,
+            change_password: &mut change,
+        },
+        app,
+        crate::PRODUCT_SETTINGS_APP_IDENTIFIER,
+    )
+    .unwrap();
+
+    std::thread::scope(|scope| {
+        let frame = scope.spawn(|| {
+            while server.receive_frame().unwrap() != Some(true) {}
+            let frame = server.presented_frame().unwrap();
+            (frame.width, frame.height)
+        });
+        surface.present_frame().unwrap();
+        assert_eq!(frame.join().unwrap(), (ready.max_width, ready.max_height));
+    });
+
+    let close_button = |pressed| SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed,
+        x: (ROW_LEFT + 4) as u16,
+        y: (ROWS_TOP + 6 * ROW_STEP + 2) as u16,
+    };
+    assert!(!server
+        .dispatch_input(InputSecurityMode::Secure, close_button(true))
+        .unwrap());
+    assert!(server
+        .dispatch_input(InputSecurityMode::Ordinary, close_button(false))
+        .unwrap());
+    assert_eq!(
+        surface.receive_input().unwrap(),
+        Some(ProductSettingsAction::Ignored)
+    );
+    assert!(server
+        .dispatch_input(InputSecurityMode::Ordinary, close_button(true))
+        .unwrap());
+    assert_eq!(
+        surface.receive_input().unwrap(),
+        Some(ProductSettingsAction::Close)
+    );
+}
+
+#[test]
+fn shift_tab_moves_focus_backward_and_tracks_both_shift_keys() {
+    let mut keyboard = ProductSettingsKeyboard::default();
+    assert_eq!(
+        keyboard.handle_key(42, true),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(42, false),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, true),
+        ProductSettingsKeyInput::Apply(ProductSettingsInput::FocusNext)
+    );
+
+    for shift in [42, 54] {
+        assert_eq!(
+            keyboard.handle_key(shift, true),
+            ProductSettingsKeyInput::Ignored
+        );
+    }
+    assert_eq!(
+        keyboard.handle_key(42, false),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, true),
+        ProductSettingsKeyInput::Apply(ProductSettingsInput::FocusPrevious)
+    );
+    assert_eq!(
+        keyboard.handle_key(54, false),
+        ProductSettingsKeyInput::Ignored
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, true),
+        ProductSettingsKeyInput::Apply(ProductSettingsInput::FocusNext)
+    );
+    assert_eq!(
+        keyboard.handle_key(INPUT_KEY_TAB, false),
+        ProductSettingsKeyInput::Ignored
+    );
+
+    let mut open = || Ok(RejectedStore);
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let runtime = SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    };
+    let mut settings = ProductSettings::open(runtime);
+    assert_eq!(
+        keyboard.handle_key(42, true),
+        ProductSettingsKeyInput::Ignored
+    );
+    let ProductSettingsKeyInput::Apply(input) = keyboard.handle_key(INPUT_KEY_TAB, true) else {
+        panic!("Shift+Tab must be a focus input");
+    };
+    assert_eq!(
+        settings.handle_input(input),
+        ProductSettingsAction::Redraw(settings.preferences())
+    );
+    assert_eq!(settings.presentation().focus(), 6);
+    let canvas = draw(settings.presentation());
+    assert!(canvas.commands.iter().any(|command| matches!(
+        command,
+        DrawCommand::Frame(bounds, ColorRole::Focus)
+            if bounds.y == ROWS_TOP + 6 * ROW_STEP
+    )));
+}

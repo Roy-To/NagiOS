@@ -3196,11 +3196,10 @@ fn retire_owner_state_until(
                 retire_owner_state_effect_until(state, deadline, poll_interval)?;
                 return Err(c3_journal_io_error(C3SlotJournalError::Unknown));
             }
-            let transition_result = journal.transition_next_until(
+            let transition_result = journal.transition_retired_until(
                 catalog_generation,
                 c3_launch_generation,
                 scope_binding_digest,
-                C3SlotState::ClearedAndAbsent,
                 deadline,
                 || retire_owner_state_effect_until(state, deadline, poll_interval),
             );
@@ -3381,6 +3380,36 @@ fn exact_durable_receipt(
         && receipt.state() == state
 }
 
+/// Lets a caller recognize an unknown journal outcome without reading its
+/// text. Both formats stay the ones a plain string error had.
+struct C3JournalOutcomeUnknown;
+
+impl C3JournalOutcomeUnknown {
+    const MESSAGE: &'static str = "C3 slot journal outcome is unknown; slot reuse is disabled";
+}
+
+impl std::fmt::Display for C3JournalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::fmt::Debug for C3JournalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(Self::MESSAGE, formatter)
+    }
+}
+
+impl std::error::Error for C3JournalOutcomeUnknown {}
+
+/// Whether the saved start records could not be confirmed.
+#[cfg(any(test, nagi_release_build))]
+pub(super) fn is_c3_journal_outcome_unknown(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<C3JournalOutcomeUnknown>())
+}
+
 pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
     let (kind, message) = match error {
         C3SlotJournalError::InvalidInput => (
@@ -3399,12 +3428,31 @@ pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
             io::ErrorKind::AlreadyExists,
             "C3 slot journal rejected an operation replay",
         ),
-        C3SlotJournalError::Unknown => (
-            io::ErrorKind::Other,
-            "C3 slot journal outcome is unknown; slot reuse is disabled",
-        ),
+        C3SlotJournalError::Unknown => {
+            return io::Error::other(C3JournalOutcomeUnknown);
+        }
     };
     io::Error::new(kind, message)
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_unknown_journal_outcome_is_recognized_and_its_text_is_unchanged() {
+    let unknown = c3_journal_io_error(C3SlotJournalError::Unknown);
+    assert!(is_c3_journal_outcome_unknown(&unknown));
+    let plain = io::Error::other(C3JournalOutcomeUnknown::MESSAGE);
+    assert_eq!(unknown.kind(), plain.kind());
+    assert_eq!(unknown.to_string(), plain.to_string());
+    assert_eq!(format!("{unknown:?}"), format!("{plain:?}"));
+    assert!(!is_c3_journal_outcome_unknown(&plain));
+    for error in [
+        C3SlotJournalError::InvalidInput,
+        C3SlotJournalError::RejectedBeforeWrite,
+        C3SlotJournalError::Rejected,
+        C3SlotJournalError::Replay,
+    ] {
+        assert!(!is_c3_journal_outcome_unknown(&c3_journal_io_error(error)));
+    }
 }
 
 fn validate_quiescent_retired_state(state: &OwnerState) -> io::Result<()> {
@@ -4039,6 +4087,33 @@ fn poll_and_record_absence_until(
             }
             _ => None,
         };
+        // Retain the exact observed exit reason even if the subsequent
+        // durable journal transition rejects retirement.
+        #[cfg(nagi_release_build)]
+        if let Some(status) = exact_exit.filter(|_| {
+            observed_launch
+                .as_ref()
+                .is_some_and(|launch| launch.scope.service_id == "nagi.identity")
+        }) {
+            super::log_pid1_stderr(format_args!(
+                "nagi-init: release Identity exit code={:?} signal={:?}",
+                status.exit_code, status.signal
+            ));
+        }
+        if let (Some(launch), Some(status)) = (&observed_launch, exact_exit) {
+            let event = super::linux_service_lifecycle_log::Observation::from_exit(
+                status.exit_code,
+                status.signal,
+            );
+            super::log_pid1_stderr(format_args!(
+                "{}",
+                event.line(
+                    &launch.scope.service_id,
+                    launch.scope.catalog_generation.get(),
+                    launch.scope.c3_launch_generation.get(),
+                )
+            ));
+        }
         record_current_absent_after_reap(state, deadline, observed_launch.as_ref(), exact_exit)?;
     }
     result
@@ -5521,6 +5596,87 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_after_identity_listener_binding_retires_that_launch_once() {
+        let service_id = "system.fixture.identity-listener-cancel";
+        let owner = LinuxC3SystemServiceSlotOwner::new(service_id).unwrap();
+        let _shutdown = OwnerShutdownGuard(&owner);
+        let generation = owner.reserve_launch_generation().unwrap();
+        let scope = FixtureScope::new(
+            service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            generation,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::new(Mutex::new(None));
+        let state = retained_owner_state(service_id);
+        let mut listener = RecordingPendingIdentityListener::with_launch_record_probe(
+            Arc::clone(&events),
+            Arc::clone(&record),
+            Arc::downgrade(&state),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+
+        let cancellation_requested = std::cell::Cell::new(false);
+        let error = unsafe {
+            owner.launch_admitted_with_identity_listener(
+                &scope,
+                &namespace_root_probe_elf(),
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                &mut listener,
+                // Cancel on the first check after the exact child has bound.
+                || {
+                    let bound = !events.lock().unwrap().is_empty();
+                    cancellation_requested.set(bound);
+                    bound
+                },
+            )
+        }
+        .unwrap_err();
+        assert!(
+            cancellation_requested.get(),
+            "launch failed before the fixture requested cancellation: {error}"
+        );
+        // An immediate nonblocking reap can leave the cancelled child in
+        // quarantine. Drive the existing reaper before checking retirement.
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+            let (process_id, token) = {
+                let state = state.lock().unwrap();
+                let [child] = state.lifecycle.quarantine.as_slice() else {
+                    panic!("failed cancellation must retain exactly one child: {error}");
+                };
+                (child.process_id, child.record.as_ref().unwrap().0)
+            };
+            assert_eq!(process_id, events.lock().unwrap()[0].process_id);
+            assert_eq!(token, generation);
+            owner
+                .reap_until_quiescent(Duration::from_secs(2), Duration::from_millis(10))
+                .unwrap();
+        }
+        let record = record.lock().unwrap().take().expect("bound launch record");
+        assert_eq!(record.generation(), generation);
+        assert!(!record.is_live());
+        assert_eq!(owner.active_child_count().unwrap(), 0);
+        assert!(owner.poll().unwrap().is_none());
+        let observed = events.lock().unwrap();
+        let [bound, retired] = observed.as_slice() else {
+            panic!("expected one bind and one retirement: {observed:?}");
+        };
+        assert_eq!(bound.phase, IdentityListenerPhase::BoundBeforeExec);
+        assert_eq!(retired.phase, IdentityListenerPhase::RetiredAfterReap);
+        assert!(bound.exact_spawn && retired.exact_spawn);
+        assert_eq!(bound.process_id, record.process_identity().process_id());
+        assert_eq!(retired.process_id, bound.process_id);
+        assert!(!bound.launch_record_revoked && retired.launch_record_revoked);
+    }
+
+    #[test]
     fn identity_listener_handoff_restarts_same_owner_after_normal_exit() {
         let service_id = "system.fixture.identity-listener-normal-restart";
         let journal_directory = JournalDirectory::new();
@@ -6111,6 +6267,170 @@ mod tests {
             "system.fixture.identity-listener-correlated-sigill",
             true,
         );
+    }
+
+    #[cfg(all(linux_dev_ws10, not(nagi_release_build)))]
+    #[test]
+    fn ws10_stop_reaps_the_exact_owned_identity_child() {
+        let service_id = "system.fixture.identity-ws10-exact-reap";
+        let journal_directory = JournalDirectory::new();
+        let journal_path = journal_directory.journal_path();
+        let owner =
+            LinuxC3SystemServiceSlotOwner::create_with_journal(service_id, &journal_path).unwrap();
+        let _shutdown = OwnerShutdownGuard(&owner);
+        let journal = owner_journal(&owner);
+        let generation = owner.reserve_launch_generation().unwrap();
+        let scope = FixtureScope::new(
+            service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            generation,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let retained_state = retained_owner_state(service_id);
+        let mut pending_listener = RecordingPendingIdentityListener::new(Arc::clone(&events));
+        let image = namespace_root_probe_elf();
+        let proof = unsafe {
+            owner.launch_and_authenticate_admitted_with_identity_listener(
+                &scope,
+                &image,
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                &mut pending_listener,
+                || false,
+            )
+        }
+        .unwrap();
+        let process_identity = proof.process_identity();
+        let process_id = process_identity.process_id();
+        assert!(proof.is_live().unwrap());
+        assert!(!pending_listener.pending);
+
+        let launch_token = {
+            let state = retained_state.lock().unwrap();
+            let token = state
+                .current
+                .expect("the WS-10 fixture child remains the current launch");
+            let entry = super::find_launch(&state.launches, token)
+                .expect("the fixture child has its exact C3 launch record");
+            let bound = entry
+                .identity_listener
+                .as_ref()
+                .expect("C3 retains its listener lease until exact reap");
+            assert_eq!(entry.process_id, process_id);
+            assert_eq!(bound.activation, super::IdentityListenerActivation::Active);
+            assert_eq!(
+                bound.retirement,
+                super::IdentityListenerRetirement::NotAttempted
+            );
+            token
+        };
+
+        let claim =
+            C1RecoveryOperationCorrelation::new(NonZeroU64::new(77).unwrap(), scope.binding);
+        owner
+            .with_durable_live_effect_gate(&scope, &proof, claim, || ())
+            .unwrap();
+        match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.state(), C3SlotState::Live);
+                assert_eq!(row.c1_operation_id(), Some(claim.operation_id()));
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 fixture did not read back its correlated live row")
+            }
+        }
+        let live_journal = std::fs::read(&journal_path).unwrap();
+
+        owner
+            .ws10_kill_and_reap(
+                &scope,
+                &process_identity,
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+            )
+            .unwrap();
+
+        assert!(!proof.is_live().unwrap());
+        let events_after_reap = events.lock().unwrap().clone();
+        assert_eq!(
+            events_after_reap
+                .iter()
+                .map(|event| event.phase)
+                .collect::<Vec<_>>(),
+            vec![
+                IdentityListenerPhase::BoundBeforeExec,
+                IdentityListenerPhase::ActivatedAfterExecAck,
+                IdentityListenerPhase::RetiredAfterReap,
+            ],
+            "the exact listener lease retires once after C3 reaps the child"
+        );
+        assert!(events_after_reap.iter().all(|event| {
+            event.process_id == process_id && event.exact_spawn && event.pidfd_live
+        }));
+        let retired = events_after_reap
+            .last()
+            .expect("the exact listener lease has one retirement event");
+        assert!(retired.launch_record_revoked);
+        {
+            let state = retained_state.lock().unwrap();
+            assert!(state.current.is_none());
+            assert_eq!(state.lifecycle.active_len(), 0);
+            assert!(super::find_launch(&state.launches, launch_token).is_none());
+        }
+
+        let terminal_receipt = match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.service_id(), service_id);
+                assert_eq!(row.catalog_generation(), 1);
+                assert_eq!(row.c3_launch_generation(), generation.get());
+                assert_eq!(row.scope_binding_digest(), &scope.binding);
+                assert_eq!(row.state(), C3SlotState::Quarantined);
+                // The quarantine row leaves the claim in the prior Live row.
+                assert_eq!(row.c1_operation_id(), None);
+                assert!(!row
+                    .launch_evidence()
+                    .is_some_and(|evidence| evidence.is_normal_exit()));
+                (row.durable_revision(), row.operation_id())
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 exact SIGKILL reap did not read back its quarantine row")
+            }
+        };
+        assert!(
+            owner.latest_durable_normal_exit_scope_snapshot().is_err(),
+            "a signalled WS-10 stop must not issue a normal-exit receipt"
+        );
+        let quarantined_journal = std::fs::read(&journal_path).unwrap();
+        assert!(quarantined_journal.len() > live_journal.len());
+        assert!(quarantined_journal.starts_with(&live_journal));
+        assert!(matches!(
+            journal.readback_for_fresh_owner(),
+            Err(super::C3SlotJournalError::Unknown)
+        ));
+
+        assert!(owner.poll().unwrap().is_none());
+        assert_eq!(*events.lock().unwrap(), events_after_reap);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), quarantined_journal);
+        match journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.state(), C3SlotState::Quarantined);
+                assert_eq!(row.c1_operation_id(), None);
+                assert_eq!(
+                    (row.durable_revision(), row.operation_id()),
+                    terminal_receipt,
+                    "repeated polling must not append another terminal row"
+                );
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("WS-10 quarantine disappeared after a repeated poll")
+            }
+        }
+        assert!(owner.latest_durable_normal_exit_scope_snapshot().is_err());
     }
 
     fn assert_sigill_listener_retirement(service_id: &str, correlated: bool) {

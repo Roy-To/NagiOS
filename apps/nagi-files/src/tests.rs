@@ -106,6 +106,7 @@ fn memory_service() -> FilesService<InMemoryProvider, CapabilitySet> {
     FilesService::new(InMemoryProvider::new(), full_capabilities())
 }
 
+#[derive(Default)]
 struct ScopedProbeProvider {
     inner: InMemoryProvider,
     scopes: Arc<AtomicU64>,
@@ -146,6 +147,17 @@ impl FilesystemProvider for ScopedProbeProvider {
     ) -> Result<Vec<u8>, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.read_file(location, max_bytes)
+    }
+
+    fn write_file(
+        &mut self,
+        location: &Location,
+        contents: &[u8],
+    ) -> Result<crate::FileEntry, crate::FilesError> {
+        self.primitive_calls.fetch_add(1, Ordering::Relaxed);
+        // Model a failed fsync after new bytes have become visible.
+        self.inner.write_file(location, contents)?;
+        Err(crate::FilesError::new(FilesErrorKind::PartialFailure).at(location.clone()))
     }
 
     fn create_folder(
@@ -478,6 +490,42 @@ fn memory_copy_cancellation_leaves_no_partial_destination() {
 }
 
 #[test]
+fn copy_rejects_a_destination_inside_the_source_without_creating_a_partial_copy() {
+    let mut service = memory_service();
+    let source = service
+        .provider_mut()
+        .insert_folder(&Location::parse("source").unwrap())
+        .unwrap();
+    let source_destination = Location::parse("source").unwrap();
+    let destination = Location::parse("source/nested").unwrap();
+    service.provider_mut().insert_folder(&destination).unwrap();
+
+    for (destination, name, target) in [
+        (&source_destination, "source", "source/source"),
+        (&destination, "copy", "source/nested/copy"),
+    ] {
+        let error = service
+            .copy(
+                &source,
+                destination,
+                &FileName::parse(name).unwrap(),
+                Actor::User,
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
+        assert_eq!(
+            service
+                .metadata(&Location::parse(target).unwrap())
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::NotFound
+        );
+    }
+}
+
+#[test]
 fn operation_service_enforces_permission_decisions_and_unavailable_provider() {
     let provider = InMemoryProvider::new();
     let mut denied = FilesService::new(provider, CapabilitySet::new());
@@ -639,6 +687,39 @@ fn activity_and_wayback_hooks_receive_transaction_and_truthful_reversibility() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].transaction_id, result.transaction_id);
     assert_eq!(requests[0].reversibility, Reversibility::Reversible);
+}
+
+#[test]
+fn failed_rename_and_uncertain_write_do_not_record_success() {
+    let mut provider = ScopedProbeProvider::default();
+    let source = Location::parse("source.txt").unwrap();
+    let occupied = Location::parse("occupied.txt").unwrap();
+    let entry = provider.inner.insert_file(&source, b"old").unwrap();
+    let other = provider.inner.insert_file(&occupied, b"other").unwrap();
+    let activity = ActivityRecorder::default();
+    let records = activity.0.clone();
+    let mut service = FilesService::new(provider, full_capabilities()).with_activity_sink(activity);
+
+    let rename = service
+        .rename(&entry, &other.name, Actor::User)
+        .unwrap_err();
+    assert_eq!(rename.kind, FilesErrorKind::Conflict);
+    let visible = &service.provider().inner;
+    assert_eq!(visible.read_file(&source, 32).unwrap(), b"old");
+    assert_eq!(visible.read_file(&occupied, 32).unwrap(), b"other");
+
+    let write = service.write_file(&entry, b"new", Actor::User).unwrap_err();
+    assert_eq!(write.kind, FilesErrorKind::PartialFailure);
+    assert_eq!(
+        service.provider().inner.read_file(&source, 32).unwrap(),
+        b"new"
+    );
+    let events = records.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action_id, "files.rename");
+    assert_eq!(events[0].result, ActivityOutcome::Failed(rename.kind));
+    assert_eq!(events[1].action_id, "files.write");
+    assert_eq!(events[1].result, ActivityOutcome::Failed(write.kind));
 }
 
 #[test]
@@ -4145,6 +4226,32 @@ fn search_finds_filename_and_location_metadata_without_reading_content() {
 }
 
 #[test]
+fn search_normalizes_full_width_and_collapsed_whitespace_in_stored_names() {
+    let mut provider = InMemoryProvider::new();
+    provider
+        .insert_file(&Location::parse("ＰＬＡＮ.txt").unwrap(), b"")
+        .unwrap();
+    provider
+        .insert_file(&Location::parse("Quarterly   Plan.txt").unwrap(), b"")
+        .unwrap();
+    let mut service = FilesService::new(provider, full_capabilities());
+
+    let full_width = FilesSearchProvider::default()
+        .search(&mut service, &Location::root(), "plan", 10)
+        .unwrap();
+    let collapsed = FilesSearchProvider::default()
+        .search(&mut service, &Location::root(), "quarterly plan", 10)
+        .unwrap();
+
+    assert!(full_width
+        .iter()
+        .any(|record| record.title == "ＰＬＡＮ.txt"));
+    assert!(collapsed
+        .iter()
+        .any(|record| record.title == "Quarterly   Plan.txt"));
+}
+
+#[test]
 fn search_matches_changed_tags_on_the_selected_refreshed_row_without_indexing_file_contents() {
     let mut service = memory_service();
     let source = service
@@ -4207,6 +4314,28 @@ fn search_matches_changed_tags_on_the_selected_refreshed_row_without_indexing_fi
 fn localization_has_matching_nonempty_english_and_japanese_keys_and_fallback() {
     let english = localization::keys(localization::EN_US);
     let japanese = localization::keys(localization::JA_JP);
+    for key in [
+        "files.pointer.cancel",
+        "files.pointer.apply",
+        "files.pointer.back",
+        "files.pointer.previous_item",
+        "files.pointer.next_item",
+        "files.pointer.restore",
+        "files.pointer.rename",
+        "files.pointer.move",
+        "files.pointer.copy",
+        "files.pointer.duplicate",
+        "files.pointer.trash",
+        "files.pointer.previous_page",
+        "files.pointer.next_page",
+        "files.pointer.parent",
+        "files.pointer.open",
+        "files.pointer.new",
+        "files.pointer.bin",
+        "files.pointer.close",
+    ] {
+        assert!(english.contains(&key), "missing Files pointer label {key}");
+    }
     assert_eq!(english, japanese);
     assert!(english.iter().all(|key| {
         localization::text(Locale::EnUs, key).is_some_and(|value| !value.is_empty())
@@ -4408,6 +4537,87 @@ fn sandbox_copy_nested_rename_move_identity_conflicts_and_descendant_guard() {
         .unwrap_err();
     assert_eq!(error.kind, FilesErrorKind::DestinationInsideSource);
     assert_file_bytes(temp.path().join("conflict.txt"), b"keep");
+
+    #[cfg(unix)]
+    {
+        drop(service);
+        let mut reopened = FilesService::new(
+            SandboxProvider::new(temp.path()).unwrap(),
+            full_capabilities(),
+        );
+        let entry = reopened.metadata(&moved.child_location()).unwrap();
+        assert_eq!(entry.id, copy.id);
+        let nested = Location::parse("destination/renamed/nested/file.txt").unwrap();
+        assert_eq!(reopened.read_file(&nested).unwrap(), b"payload");
+    }
+}
+
+#[test]
+fn sandbox_copy_deep_tree_keeps_file_buffers_off_the_recursion_stack() {
+    let temp = TempSandbox::new();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    let source = provider
+        .create_folder(&Location::root(), &FileName::parse("source").unwrap())
+        .unwrap();
+    fs::write(temp.path().join("source/leaf.txt"), b"deep").unwrap();
+    let mut current = source.child_location();
+    for _ in 0..160 {
+        current = provider
+            .create_folder(&current, &FileName::parse("d").unwrap())
+            .unwrap()
+            .child_location();
+    }
+
+    provider
+        .copy(
+            &source.child_location(),
+            &Location::root(),
+            &FileName::parse("deep-copy").unwrap(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        provider
+            .read_file(
+                &Location::parse("deep-copy/leaf.txt").unwrap(),
+                crate::MAX_PREVIEW_BYTES
+            )
+            .unwrap(),
+        b"deep"
+    );
+
+    let source = provider
+        .metadata(&Location::parse("source").unwrap())
+        .unwrap();
+    let mut service = FilesService::new(provider, full_capabilities());
+    let mut checks = 0;
+    let error = service
+        .copy_cancellable(
+            &source,
+            &Location::root(),
+            &FileName::parse("deep-cancel").unwrap(),
+            Actor::User,
+            &CancellationToken::new(),
+            || {
+                checks += 1;
+                if checks == 100 {
+                    Err(crate::FilesError::new(FilesErrorKind::Cancelled))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+
+    assert_eq!(error.kind, FilesErrorKind::Cancelled);
+    assert_eq!(
+        service
+            .metadata(&Location::parse("deep-cancel").unwrap())
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::NotFound
+    );
 }
 
 #[test]
@@ -4506,6 +4716,9 @@ fn sandbox_copy_cancellation_creates_no_destination() {
         FilesErrorKind::Cancelled
     );
     assert!(!temp.path().join("cancelled-copy").exists());
+    let entries = service.list(&Location::root()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, source.id);
     assert_file_bytes(temp.path().join("source/file.txt"), b"contents");
 }
 
@@ -4624,18 +4837,10 @@ fn sandbox_trash_persists_across_process_reopen_and_restores_resource_identity()
 #[test]
 fn sandbox_reloads_unindexed_trash_and_restores_the_payload() {
     let temp = TempSandbox::new();
-    fs::write(temp.path().join("recover.txt"), b"recover me").unwrap();
     let internal = temp.path().join(".nagi-files");
     fs::create_dir_all(internal.join("trash")).unwrap();
-    let blocked_index = internal.join("trash-index-v1.tmp");
-    fs::create_dir(&blocked_index).unwrap();
-    let mut provider = SandboxProvider::new(temp.path()).unwrap();
-    let error = provider
-        .trash(&Location::parse("recover.txt").unwrap())
-        .unwrap_err();
-    assert_eq!(error.kind, FilesErrorKind::PartialFailure);
-    drop(provider);
-    fs::remove_dir(blocked_index).unwrap();
+    // Model a payload moved by an older writer that did not commit an index.
+    fs::write(internal.join("trash/1-1700000000"), b"recover me").unwrap();
     let index = internal.join("trash-index-v1");
 
     let mut reopened = SandboxProvider::new(temp.path()).unwrap();
@@ -4771,6 +4976,101 @@ fn sandbox_permanent_delete_requires_confirmation_and_removes_trash_data() {
 }
 
 #[test]
+fn sandbox_search_tracks_moved_duplicate_and_confirmed_permanent_delete() {
+    let temp = TempSandbox::new();
+    let source_path = Location::parse("report.txt").unwrap();
+    let destination = Location::parse("archive").unwrap();
+    let hidden = Location::parse("archive/hidden-report.txt").unwrap();
+    fs::create_dir(temp.path().join(destination.as_str())).unwrap();
+    fs::write(temp.path().join(source_path.as_str()), b"original report").unwrap();
+    fs::write(temp.path().join(hidden.as_str()), b"restricted").unwrap();
+
+    let mut capabilities = full_capabilities();
+    capabilities.grant(CapabilityGrant::deny(hidden, CapabilityRight::Read));
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let checkpoints = CheckpointRecorder::default();
+    let requests = checkpoints.0.clone();
+    let mut service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        capabilities.clone(),
+    )
+    .with_activity_sink(activity)
+    .with_checkpoint_hook(checkpoints);
+    let source = service.metadata(&source_path).unwrap();
+    let (duplicate, copied) = service
+        .duplicate(&source, Actor::User, &CancellationToken::new())
+        .unwrap();
+    assert_ne!(duplicate.id, source.id);
+    let (moved, moved_result) = service
+        .move_item(&duplicate, &destination, &duplicate.name, Actor::User)
+        .unwrap();
+    assert_eq!(moved.id, duplicate.id);
+    assert!(matches!(copied.checkpoint, HookStatus::Created(_)));
+    assert!(matches!(moved_result.checkpoint, HookStatus::Created(_)));
+
+    let (trashed, _) = {
+        let search = FilesSearchProvider::default();
+        let results = search
+            .search(&mut service, &destination, "report", 10)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].resource_id, duplicate.id);
+        assert_eq!(results[0].location, moved.child_location());
+        assert_eq!(
+            service.read_file(&results[0].location).unwrap(),
+            b"original report"
+        );
+        service.trash(&moved, Actor::User).unwrap()
+    };
+    let confirmation = service.request_permanent_delete(trashed.id).unwrap();
+    assert_eq!(service.list_trash().unwrap().len(), 1);
+    let deleted = service
+        .confirm_permanent_delete(confirmation, Actor::User)
+        .unwrap();
+    assert_eq!(deleted.reversibility, Reversibility::Irreversible);
+    assert_eq!(deleted.checkpoint, HookStatus::NotApplicable);
+    drop(service);
+
+    let mut reopened = FilesService::new(SandboxProvider::new(temp.path()).unwrap(), capabilities);
+    let results = FilesSearchProvider::default()
+        .search(&mut reopened, &Location::root(), "report", 10)
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].resource_id, source.id);
+    assert_eq!(results[0].location, source_path);
+    assert_eq!(
+        reopened.read_file(&source_path).unwrap(),
+        b"original report"
+    );
+    assert!(reopened.list_trash().unwrap().is_empty());
+
+    let events = events.lock().unwrap();
+    for result in [&copied, &moved_result, &deleted] {
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.transaction_id == result.transaction_id
+                    && event.result == ActivityOutcome::Succeeded
+            })
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].action_id, result.action_id);
+        assert_eq!(
+            matching[0].reversible,
+            result.reversibility == Reversibility::Reversible
+        );
+    }
+    let requests = requests.lock().unwrap();
+    assert!(requests
+        .iter()
+        .any(|request| request.transaction_id == moved_result.transaction_id));
+    assert!(!requests
+        .iter()
+        .any(|request| request.transaction_id == deleted.transaction_id));
+}
+
+#[test]
 fn localization_resources_include_navigation_error_selection_and_conflict_strings() {
     for required in [
         "files.sidebar.home",
@@ -4866,6 +5166,40 @@ fn files_action_catalog_has_stable_ids_rights_and_destructive_risk() {
     );
     assert!(crate::find_action("files.write").unwrap().reversible);
     assert!(crate::find_action("files.unknown").is_none());
+}
+
+#[test]
+fn files_action_catalog_preserves_v1_schema_mapping() {
+    let v1 = [
+        ("files.list", "files.entries.v1"),
+        ("files.search", "files.search_results.v1"),
+        ("files.open", "files.open_result.v1"),
+        ("files.write", "files.resource.v1"),
+        ("files.create_folder", "files.resource.v1"),
+        ("files.copy", "files.resource.v1"),
+        ("files.move", "files.resource.v1"),
+        ("files.rename", "files.resource.v1"),
+        ("files.duplicate", "files.resource.v1"),
+        ("files.delete", "files.trash_entry.v1"),
+        ("files.restore", "files.resource.v1"),
+        ("files.get_metadata", "files.metadata.v1"),
+        ("files.set_tags", "files.metadata.v1"),
+        ("files.add_to_workspace", "files.workspace_reference.v1"),
+        (
+            "files.remove_from_workspace",
+            "files.workspace_reference.v1",
+        ),
+        ("files.delete_permanently", "files.operation_result.v1"),
+    ];
+
+    assert_eq!(crate::FILES_ACTIONS.len(), v1.len());
+    for (id, output_schema) in v1 {
+        let descriptor = crate::find_action(id).expect(id);
+        let input_schema = format!("{id}.v1");
+        assert_eq!(descriptor.input_schema, input_schema, "{id}");
+        assert_eq!(descriptor.output_schema, output_schema, "{id}");
+        assert!(crate::find_action(&input_schema).is_none(), "{id}");
+    }
 }
 
 #[test]
@@ -4999,6 +5333,35 @@ fn sandbox_trash_handle_fails_closed_if_internal_store_is_moved_outside_root() {
         .unwrap()
         .next()
         .is_some());
+}
+
+#[test]
+fn sandbox_rejects_duplicate_resource_ids_in_trash_index() {
+    let temp = TempSandbox::new();
+    let mut provider = SandboxProvider::new(temp.path()).unwrap();
+    for name in ["first.txt", "second.txt"] {
+        fs::write(temp.path().join(name), name).unwrap();
+        provider.trash(&Location::parse(name).unwrap()).unwrap();
+    }
+    drop(provider);
+
+    let index = temp.path().join(".nagi-files/trash-index-v1");
+    let contents = fs::read_to_string(&index).unwrap();
+    let rows: Vec<_> = contents.lines().collect();
+    assert_eq!(rows.len(), 2);
+    let (first_id, _) = rows[0].split_once('\t').unwrap();
+    let (second_id, second_fields) = rows[1].split_once('\t').unwrap();
+    assert_ne!(first_id, second_id);
+    fs::write(
+        &index,
+        format!("{}\n{first_id}\t{second_fields}\n", rows[0]),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        SandboxProvider::new(temp.path()),
+        Err(error) if error.kind == FilesErrorKind::CorruptMetadata
+    ));
 }
 
 #[test]

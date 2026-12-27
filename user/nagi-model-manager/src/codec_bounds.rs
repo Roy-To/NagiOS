@@ -296,6 +296,48 @@ mod tests {
         assert_eq!(ModelManifest::parse_json(&bytes), Ok(m));
     }
     #[test]
+    fn manifest_budget_counts_json_escapes_at_the_exact_byte_limit() {
+        let mut manifest =
+            ModelManifest::parse_json(include_bytes!("../tests/fixtures/granite-4.2-3b.json"))
+                .unwrap();
+        manifest.display_name = "日本語 \"model\"x".into();
+        // Spread the padding over valid notice references (at most 4096 bytes each).
+        let count = MAX_MODEL_MANIFEST_BYTES.div_ceil(4096);
+        manifest.license.notices = (0..count)
+            .map(|i| crate::NoticeRequirement {
+                notice_id: alloc::format!("notice.{i}"),
+                reference: "x".into(),
+                required: true,
+            })
+            .collect();
+        let remaining = MAX_MODEL_MANIFEST_BYTES - serde_json::to_vec(&manifest).unwrap().len();
+        for (i, notice) in manifest.license.notices.iter_mut().enumerate() {
+            let padding = remaining / count + usize::from(i < remaining % count);
+            notice.reference.push_str(&"x".repeat(padding));
+        }
+        let encoded = encode_manifest_json(&manifest).unwrap();
+        assert_eq!(encoded.len(), MAX_MODEL_MANIFEST_BYTES);
+        assert_eq!(ModelManifest::parse_json(&encoded).unwrap(), manifest);
+
+        // Replacing one ASCII byte with a backslash adds one byte only in JSON.
+        manifest.display_name.pop();
+        manifest.display_name.push('\\');
+        manifest.validate().unwrap();
+        let oversized = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(oversized.len(), MAX_MODEL_MANIFEST_BYTES + 1);
+        assert!(manifest
+            .serialize(Counter(&mut Budget { used: 0 }))
+            .is_err());
+        assert_eq!(
+            encode_manifest_json(&manifest).err(),
+            Some(ReceiptError::Capacity)
+        );
+        assert_eq!(
+            ModelManifest::parse_json(&oversized).err(),
+            Some(crate::ManifestError::TooLarge)
+        );
+    }
+    #[test]
     fn oversized_valid_collection_is_rejected_before_encoding_allocation() {
         let mut m =
             ModelManifest::parse_json(include_bytes!("../tests/fixtures/granite-4.2-3b.json"))

@@ -65,7 +65,7 @@ pub(super) mod linux_c1_boot_recovery;
 pub(super) struct LinuxBootServiceOwner {
     c3: LinuxC3SystemServiceSlotOwner,
     metadata: SystemServiceLaunchMetadata,
-    reservation_attempted: bool,
+    boot_reservation: super::linux_service_lifecycle_log::BootLaunchReservation,
     #[cfg(not(linux_dev_preview_smoke))]
     _task24_data_journal: Option<Task24C3DataJournalDirectory>,
     // Capture the prior boot's proof while the journal still describes that
@@ -126,6 +126,20 @@ impl SystemServiceLaunchLifecycle for LinuxBootServiceLifecycle {
     fn process_identity(&self) -> Option<SpawnedProcessIdentity> {
         self.process.clone()
     }
+}
+
+pub(super) fn log_service_observation(
+    admission: &SystemServiceRecoveryAdmission,
+    observation: super::linux_service_lifecycle_log::Observation,
+) {
+    super::log_pid1_stderr(format_args!(
+        "{}",
+        observation.line(
+            admission.service_id().as_str(),
+            admission.catalog_generation().get(),
+            admission.c3_launch_generation().get(),
+        )
+    ));
 }
 
 impl LinuxBootServiceOwner {
@@ -226,7 +240,7 @@ impl LinuxBootServiceOwner {
         Ok(Self {
             c3,
             metadata,
-            reservation_attempted: false,
+            boot_reservation: Default::default(),
             #[cfg(not(linux_dev_preview_smoke))]
             _task24_data_journal: task24_data_journal,
             #[cfg(linux_boot_identity_runtime)]
@@ -337,6 +351,10 @@ impl LinuxBootServiceOwner {
         if admission.runtime_slot_binding() != &lifecycle.slot || lifecycle.process.is_some() {
             return Err(LaunchPortError::Rejected);
         }
+        log_service_observation(
+            admission,
+            super::linux_service_lifecycle_log::Observation::Starting,
+        );
         // SAFETY: the immutable executable is bound to this admission.
         // The Identity adapter is the C2 owner of the matching pending listener.
         let proof = unsafe {
@@ -424,11 +442,10 @@ impl SystemServiceLaunchOwner for LinuxBootServiceOwner {
         // This boot owner opens a durably absent slot and makes one launch.
         if metadata != &self.metadata
             || metadata.transition() != GenerationTransition::Initial
-            || self.reservation_attempted
+            || !self.boot_reservation.try_reserve()
         {
             return Err(ReservationError::Rejected);
         }
-        self.reservation_attempted = true;
         let generation = self.c3.reserve_launch_generation().map_err(|error| {
             if error.kind() == io::ErrorKind::PermissionDenied {
                 ReservationError::Rejected
@@ -793,18 +810,29 @@ fn finish_without_c1(
     lifecycle: LinuxBootServiceLifecycle,
     proof: Option<&SystemServiceEndpointOwnerProof>,
 ) -> io::Result<()> {
-    match owner.finish_exact(admission, lifecycle, proof) {
-        LifecycleFinish::StoppedAndRevoked => Ok(()),
-        LifecycleFinish::Quarantined => Err(io::Error::other("exact C3 launch quarantined")),
-        LifecycleFinish::Unresolved(_) => {
-            owner
-                .persist_recovery_quarantine(admission)
-                .map_err(|error| {
-                    io::Error::other(format!("C3 quarantine unresolved: {error:?}"))
-                })?;
-            Err(io::Error::other("exact C3 launch quarantined"))
-        }
-    }
+    use super::linux_service_lifecycle_log::Observation;
+
+    let (observation, result) = match owner.finish_exact(admission, lifecycle, proof) {
+        LifecycleFinish::StoppedAndRevoked => (Observation::Retired, Ok(())),
+        LifecycleFinish::Quarantined => (
+            Observation::Quarantined,
+            Err(io::Error::other("exact C3 launch quarantined")),
+        ),
+        LifecycleFinish::Unresolved(_) => match owner.persist_recovery_quarantine(admission) {
+            Ok(()) => (
+                Observation::Quarantined,
+                Err(io::Error::other("exact C3 launch quarantined")),
+            ),
+            Err(error) => (
+                Observation::RetirementUnresolved,
+                Err(io::Error::other(format!(
+                    "C3 quarantine unresolved: {error:?}"
+                ))),
+            ),
+        },
+    };
+    log_service_observation(admission, observation);
+    result
 }
 
 /// Run the real C3 handoff through endpoint authentication.

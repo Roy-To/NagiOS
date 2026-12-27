@@ -36,7 +36,7 @@ fn fixture_signing_key() -> SigningKey {
 }
 
 fn signed_package(manifest: &[u8], executable: &[u8], key: &SigningKey) -> Vec<u8> {
-    let mut bytes = [0; MAX_PACKAGE_BYTES];
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
     let placeholder = [0; SIGNATURE_BYTES];
     let length = build_xapp(
         manifest,
@@ -54,7 +54,7 @@ fn signed_package(manifest: &[u8], executable: &[u8], key: &SigningKey) -> Vec<u
 }
 
 fn unsigned_package(manifest: &[u8], executable: &[u8]) -> Vec<u8> {
-    let mut bytes = [0; MAX_PACKAGE_BYTES];
+    let mut bytes = vec![0; MAX_PACKAGE_BYTES];
     let length = build_xapp(manifest, executable, b"", b"", b"", b"", &mut bytes)
         .expect("build unsigned test package");
     bytes[..length].to_vec()
@@ -257,10 +257,11 @@ fn expected_identity_substitute_is_rejected_and_entry_substitute_is_fenced_by_le
     );
     assert_eq!(owner_inventory_snapshot(&owner, &valid), baseline);
 
-    let snapshot = owner
-        .capture(&other_entry, PACKAGE_ID)
-        .expect("capture authenticates identity but has no expected-entry argument");
-    assert_eq!(snapshot.generation(), 1);
+    assert_eq!(
+        owner.capture(&other_entry, PACKAGE_ID),
+        Err(PackageServiceSessionOwnerError::InstalledPackageBytesMismatch),
+        "capture binds to the exact installed package bytes before dispatch"
+    );
 
     let installed_snapshot = owner
         .capture(&valid, PACKAGE_ID)
@@ -281,10 +282,5 @@ fn expected_identity_substitute_is_rejected_and_entry_substitute_is_fenced_by_le
     );
     drop(lease);
 
-    assert_eq!(
-        owner.lease_for_dispatch(&snapshot).err(),
-        Some(PackageServiceSessionOwnerError::ManifestChanged),
-        "full-manifest comparison rejects an entry substitution before dispatch"
-    );
     assert_eq!(owner_inventory_snapshot(&owner, &valid), baseline);
 }

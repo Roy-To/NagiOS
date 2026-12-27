@@ -423,6 +423,7 @@ pub(crate) struct AuthorizedNotesAttachment {
     pub(crate) authorizer: NotesProfileRootAuthorizer,
     #[cfg(nagi_release_build)]
     authorizer: NotesProfileRootAuthorizer,
+    snapshot_storage: std::sync::Mutex<ProfileSnapshotStorage>,
     revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
 }
 
@@ -430,6 +431,17 @@ pub(crate) struct AuthorizedNotesAttachment {
 impl AuthorizedNotesAttachment {
     pub(crate) fn notes_object_id(&self) -> nagi_model::ObjectId {
         self.bundle.notes_object_id()
+    }
+
+    /// Retain the exact C1 Session revalidation authority for one Notes child.
+    /// The child receives only the broker channel; this guard stays in PID 1
+    /// until exact reap and is checked before each broker operation.
+    pub(crate) fn broker_session_guard(&self) -> AuthorizedAppStorageSessionGuard {
+        AuthorizedAppStorageSessionGuard {
+            revalidation: Some(std::sync::Arc::clone(&self.revalidation)),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        }
     }
 
     /// Run one bounded Notes object operation under the exact C1 Session and
@@ -441,6 +453,28 @@ impl AuthorizedNotesAttachment {
     ) -> Result<R, ProfileVolumeNotesOwnerError> {
         self.revalidation
             .with_live_session_effect(|| self.bundle.with_notes_object(io_budget, operation))
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
+
+    /// Run one read or conditional replacement on the single owner-reserved
+    /// Notes ObjectId. The fixed-object SnapshotStorage view supports only
+    /// read and compare-and-replace; each request enters this exact C1 Session
+    /// effect and the matching Volume Manager attachment lifecycle.
+    pub(crate) fn with_notes_snapshot_storage<R>(
+        &self,
+        operation: impl FnOnce(
+            nagi_model::ObjectId,
+            &mut dyn SnapshotStorage<Error = SingleObjectSnapshotStorageError<SnapshotStorageError>>,
+        ) -> R,
+    ) -> Result<R, ProfileVolumeNotesOwnerError> {
+        self.revalidation
+            .with_live_session_effect(|| {
+                let mut storage = self
+                    .snapshot_storage
+                    .lock()
+                    .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+                storage.with_active_snapshot(operation)
+            })
             .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
     }
 }
@@ -764,6 +798,23 @@ pub(crate) struct AuthorizedAppStorageSessionGuard {
 }
 
 impl AuthorizedAppStorageSessionGuard {
+    /// For an app that has no storage. The guard opens nothing; it only says
+    /// whether the C1 Session is still live.
+    #[cfg(all(
+        nagi_release_build,
+        feature = "linux-home-app",
+        linux_task24_initial_login_runtime
+    ))]
+    pub(crate) fn without_storage(
+        revalidation: std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    ) -> Self {
+        Self {
+            revalidation: Some(revalidation),
+            #[cfg(test)]
+            allow_unbound_for_test: false,
+        }
+    }
+
     pub(crate) fn with_live_session_effect<R>(
         &self,
         effect: impl FnOnce() -> R,
@@ -863,6 +914,7 @@ impl AppStorageOwners {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let user = self.attach_session_profile(caller, identity, AppStorageKind::Notes)?;
         let bundle = self.issue_bundle()?;
+        let snapshot_storage = ProfileSnapshotStorage::open_notes(self.issue_bundle()?)?;
         Ok(AuthorizedNotesAttachment {
             bundle,
             authorizer: NotesProfileRootAuthorizer {
@@ -872,6 +924,7 @@ impl AppStorageOwners {
                 profile: identity.profile_id().clone(),
                 user,
             },
+            snapshot_storage: std::sync::Mutex::new(snapshot_storage),
             revalidation: std::sync::Arc::clone(revalidation),
         })
     }

@@ -1,0 +1,127 @@
+"""Record the identity and outcome of one pinned development guest run."""
+import argparse
+import json
+from pathlib import Path
+import re
+
+from main_image_evidence import BUNDLE_FILES, evidence, require_guest_check
+
+ARTIFACTS = {*BUNDLE_FILES, "init"}
+OUTCOMES = ("success", "failed")
+COMMIT_ID = re.compile("[0-9a-f]{40}")
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def write(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
+def begin(directory, candidate, workflow, run, attempt):
+    if any(not COMMIT_ID.fullmatch(sha) for sha in (candidate, workflow)):
+        raise ValueError("expected full Git commit IDs")
+    if run < 1 or attempt < 1:
+        raise ValueError("expected a positive run ID and attempt")
+    receipt = {"source": candidate, "workflow_source": workflow,
+               "run_id": run, "run_attempt": attempt, "state": "started"}
+    write(directory / "started.json", receipt)
+    return receipt
+
+
+def complete(directory, run, attempt, outcome, build, flows, pins):
+    if outcome not in OUTCOMES:
+        raise ValueError("expected a terminal run outcome")
+    start = read(directory / "started.json")
+    if (not isinstance(start, dict) or start.get("state") != "started"
+            or any(not isinstance(start.get(key), str) or not COMMIT_ID.fullmatch(start[key])
+                   for key in ("source", "workflow_source"))
+            or any(type(start.get(key)) is not int or start[key] < 1
+                   for key in ("run_id", "run_attempt"))):
+        raise ValueError("invalid start receipt")
+    if (start["run_id"], start["run_attempt"]) != (run, attempt):
+        raise ValueError("attempt differs from start receipt")
+    verified = (
+        build.get("source") == start["source"]
+        and set(pins) == ARTIFACTS
+        and all(re.fullmatch("[0-9a-f]{64}", value) and build.get(name) == value
+                for name, value in pins.items())
+    )
+    success = outcome == "success"
+    if success and (not verified or set(flows) != {"en", "ja"}):
+        raise ValueError("successful run lacks matching bundle or guest evidence")
+
+    identity = {"source": start["source"], "artifacts": pins}
+    outcomes = dict.fromkeys(flows, False)
+    if verified:
+        for locale, result in flows.items():
+            try:
+                if locale not in ("en", "ja") or not isinstance(result, dict) or result.get("locale") != locale:
+                    raise ValueError(f"guest evidence locale mismatch: {locale}")
+                require_guest_check(result, identity)
+                outcomes[locale] = True
+            except ValueError:
+                if success:
+                    raise
+    receipt = {**start, "state": "completed", "outcome": outcome,
+               "scope": "development_guest" if success else "incomplete",
+               "artifacts": pins if verified else {}, "guest_flows": outcomes,
+               "release_accepted": False}
+    write(directory / "completed.json", receipt)
+    return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    start = sub.add_parser("begin")
+    start.add_argument("directory", type=Path)
+    start.add_argument("candidate")
+    start.add_argument("workflow")
+    finish = sub.add_parser("complete")
+    finish.add_argument("directory", type=Path)
+    finish.add_argument("--outcome", choices=OUTCOMES, required=True)
+    finish.add_argument("--bundle", type=Path, required=True)
+    finish.add_argument("--flows", type=Path, required=True)
+    verify = sub.add_parser("verify")
+    verify.add_argument("bundle", type=Path)
+    verify.add_argument("candidate")
+    for command in (start, finish):
+        command.add_argument("run", type=int)
+        command.add_argument("attempt", type=int)
+
+    args = parser.parse_args()
+    if args.command == "begin":
+        begin(args.directory, args.candidate, args.workflow, args.run, args.attempt)
+    elif args.command == "verify":
+        print(json.dumps(evidence(args.bundle, args.candidate), sort_keys=True))
+    else:
+        build = {}
+        pins = {}
+        if args.outcome == "success":
+            build = read(args.bundle / "build.json")
+            candidate = read(args.directory / "started.json")["source"]
+            pins = evidence(args.bundle, candidate)["artifacts"]
+        flows = {}
+        for locale in ("en", "ja"):
+            result = args.flows / locale / "result.json"
+            try:
+                flows[locale] = read(result)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                if args.outcome == "success":
+                    raise
+                flows[locale] = None
+        print(json.dumps(
+            complete(args.directory, args.run, args.attempt, args.outcome,
+                     build, flows, pins),
+            sort_keys=True,
+        ))
+
+
+if __name__ == "__main__":
+    main()

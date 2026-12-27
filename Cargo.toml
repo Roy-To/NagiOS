@@ -6,6 +6,8 @@ members = [
     "crates/nagi-abi",
     "crates/nagi-model",
     "crates/nagi-account-credential",
+    "crates/nagi-settings-owner-channel",
+    "crates/nagi-home-owner-channel",
     "crates/nagi-i18n",
     "crates/nagi-action-ipc",
     "crates/nagi-search-ipc",
@@ -45,6 +47,7 @@ exclude = [
     "crates/nagi-calendar-input-adapter",
     "crates/nagi-identity-session",
     "crates/nagi-init-spawn-contract",
+    "crates/nagi-peer-authenticated-connection",
     "crates/nagi-system-principal-contract",
     "crates/nagi-system-service-launch",
     "crates/nagi-service-contract",
@@ -53,6 +56,7 @@ exclude = [
     "crates/nagi-desktop-surface-contract",
     "crates/nagi-profile-volume-owner",
     "crates/nagi-persistence-contract",
+    "user/nagi-calendar",
     # This standalone app workspace is a path dependency of the Notes codec.
     "apps/nagi-files",
     # Linux host tests use sibling manifests over the product sources.

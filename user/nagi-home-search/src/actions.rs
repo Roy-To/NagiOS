@@ -52,6 +52,10 @@ impl CapabilityContext {
         capability.is_none_or(|capability| self.granted.contains(capability))
     }
 
+    pub(crate) fn grant_visible(&mut self, capability: CapabilityId) {
+        self.granted.insert(capability);
+    }
+
     pub fn grants(&self) -> impl Iterator<Item = &CapabilityId> {
         self.granted.iter()
     }
@@ -82,6 +86,17 @@ pub enum ActionAvailability {
 impl ActionAvailability {
     pub fn is_enabled(&self) -> bool {
         matches!(self, Self::Ready | Self::HostPreviewOnly)
+    }
+
+    pub const fn localization_key(&self) -> &'static str {
+        match self {
+            Self::Ready => "availability.available",
+            Self::HostPreviewOnly => "availability.host_preview",
+            Self::ComingSoon { .. } => "availability.coming_soon",
+            Self::Unavailable { .. } => "availability.unavailable",
+            Self::PermissionRequired { .. } => "availability.permission_required",
+            Self::Unlaunchable { .. } => "availability.unlaunchable",
+        }
     }
 }
 

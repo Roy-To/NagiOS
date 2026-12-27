@@ -1,0 +1,16 @@
+[package]
+name = "nagi-main-boot-image"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host helper for the scheduled main-branch QEMU boot check. It never reads a
+# private key: it writes signing preimages and checks the signed results.
+[workspace]
+
+[dependencies]
+nagi-init-package-provider = { path = "../../../user/nagi-init-package-provider" }
+nagi-package = { path = "../../../user/nagi-package" }
+nagi-system-service-launch = { path = "../../../crates/nagi-system-service-launch" }
+serde_json = "1"
+sha2 = "0.10.9"

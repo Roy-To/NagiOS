@@ -174,21 +174,100 @@ const LOGIN_PACKAGE_PIN: &str =
     include_str!(concat!(env!("OUT_DIR"), "/linux-dev-login-package-sha256"));
 
 #[cfg(nagi_release_build)]
-pub(super) fn admit_release_login_package(
-    owner: &mut PackageServiceSessionOwner<'_>,
-    product_key: &[u8; 32],
+const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
+    (
+        "login.xapp",
+        include_bytes!("../manifests/org.nagi.login.manifest"),
+    ),
+    (
+        "notes.xapp",
+        include_bytes!("../manifests/org.nagi.notes.manifest"),
+    ),
+    (
+        "files.xapp",
+        concat!(
+            include_str!("../../nagi-isolated-app/manifests/org.nagi.files.manifest"),
+            "entry=files.elf\n"
+        )
+        .as_bytes(),
+    ),
+    (
+        "settings.xapp",
+        include_bytes!("../../../apps/nagi-settings/manifests/org.nagi.settings.manifest"),
+    ),
+    (
+        "calendar.xapp",
+        include_bytes!("../manifests/org.nagi.calendar.manifest"),
+    ),
+];
+
+#[cfg(nagi_release_build)]
+pub(super) fn restore_release_system_packages<'key>(
+    product_key: &'key [u8; 32],
     system: &std::fs::File,
     root: &std::fs::File,
-    owner_uid: u32,
-    installed: &super::LinuxInstalledPackagePersistence,
-) -> Result<(), BackendError> {
+) -> Result<
+    (
+        PackageServiceSessionOwner<'key>,
+        super::LinuxInstalledPackagePersistence,
+    ),
+    BackendError,
+> {
     use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+
+    let open_store = || {
+        let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
+        super::LinuxInstalledPackagePersistence::from_trusted_directory(directory, 0)
+            .map_err(|_| BackendError::Unavailable)
+    };
+    let policy = nagi_package::InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = open_store()?;
+    persistence
+        .initialize_empty_index()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(product_key),
+        policy,
+        &persistence,
+        &persistence,
+    )
+    .map_err(|_| BackendError::IdentityRejected)?;
+
+    // Verify the full release set before changing the installed inventory.
+    // A previously installed package is reusable only if its bytes match.
+    let mut pending = Vec::new();
+    for (filename, manifest) in RELEASE_SYSTEM_PACKAGES {
+        let bytes = read_release_system_package(system, filename)?;
+        let expected = verify_release_system_package(&bytes, product_key, manifest)?;
+        match owner.read_installed_system_service_package(expected.id(), &persistence) {
+            Ok(current) if current == bytes => {}
+            Err(PackageServiceSessionOwnerError::NotInstalled) => pending.push(bytes),
+            _ => return Err(BackendError::IdentityRejected),
+        }
+    }
+
+    for bytes in pending {
+        owner
+            .install_with_persistent_storage(&bytes, policy, &mut open_store()?, &mut open_store()?)
+            .map_err(|_| BackendError::IdentityRejected)?;
+    }
+    Ok((owner, persistence))
+}
+
+#[cfg(nagi_release_build)]
+fn read_release_system_package(
+    system: &std::fs::File,
+    filename: &str,
+) -> Result<Vec<u8>, BackendError> {
     use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
     use std::io::Read;
 
     let file = openat2(
         system,
-        "login.xapp",
+        filename,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
@@ -202,48 +281,23 @@ pub(super) fn admit_release_login_package(
     {
         return Err(BackendError::IdentityRejected);
     }
-    let limit = nagi_package::MAX_PACKAGE_BYTES;
     let mut bytes = Vec::new();
-    file.take((limit + 1) as u64)
+    file.take((nagi_package::MAX_PACKAGE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| BackendError::Unavailable)?;
-    verify_release_login_package(&bytes, product_key)?;
-
-    match owner.read_installed_system_service_package(LOGIN_PACKAGE_ID, installed) {
-        Ok(current) if current == bytes => Ok(()),
-        Err(PackageServiceSessionOwnerError::NotInstalled) => {
-            let open_store = || {
-                let directory = root.try_clone().map_err(|_| BackendError::Unavailable)?;
-                super::LinuxInstalledPackagePersistence::from_trusted_directory(
-                    directory, owner_uid,
-                )
-                .map_err(|_| BackendError::Unavailable)
-            };
-            owner
-                .install_with_persistent_storage(
-                    &bytes,
-                    nagi_package::InstallPolicy {
-                        developer_mode: false,
-                        require_signature: true,
-                    },
-                    &mut open_store()?,
-                    &mut open_store()?,
-                )
-                .map_err(|_| BackendError::IdentityRejected)?;
-            Ok(())
-        }
-        _ => Err(BackendError::IdentityRejected),
-    }
+    Ok(bytes)
 }
 
 #[cfg(nagi_release_build)]
-fn verify_release_login_package(bytes: &[u8], product_key: &[u8; 32]) -> Result<(), BackendError> {
+fn verify_release_system_package(
+    bytes: &[u8],
+    product_key: &[u8; 32],
+    manifest: &[u8],
+) -> Result<nagi_package::PackageManifest, BackendError> {
     let package =
         nagi_package::PackageView::parse(bytes).map_err(|_| BackendError::IdentityRejected)?;
-    let expected = nagi_package::PackageManifest::parse(include_bytes!(
-        "../manifests/org.nagi.login.manifest"
-    ))
-    .map_err(|_| BackendError::IdentityRejected)?;
+    let expected = nagi_package::PackageManifest::parse(manifest)
+        .map_err(|_| BackendError::IdentityRejected)?;
     if !package.is_signed_by(product_key)
         || package.manifest() != expected
         || !package.resources().is_empty()
@@ -253,7 +307,7 @@ fn verify_release_login_package(bytes: &[u8], product_key: &[u8; 32]) -> Result<
     }
     super::ExecutablePayload::from_package_executable(package.executable())
         .map_err(|_| BackendError::IdentityRejected)?;
-    Ok(())
+    Ok(expected)
 }
 
 /// A boot-selected Login package with its exact installed generation retained.
@@ -430,6 +484,16 @@ impl<R: LaunchRecordView> ExactChildLaunchLease<R> for Task24EndpointLaunchLease
 pub(super) type LoginLease = Task24EndpointLaunchLease<LaunchRecord>;
 pub(super) type LoginLifecycle =
     ProcessLifecycle<LinuxProcessOs, ServiceId, LaunchRecord, LoginLease>;
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+pub(super) type BootIdentityHandshakes<'a> =
+    pid1_live_peer_supplier::Pid1CompletedServiceHandshakeOwner<
+        'a,
+        PidfdProcessInstanceAuthority<LinuxPidfdKernel>,
+    >;
 
 pub(super) struct BootLoginRun {
     pub(super) directory: Pid1LivePeerDirectory<LaunchRecord>,
@@ -825,8 +889,10 @@ pub(super) type BootLoginIssuer<'boot> = C1InitialLoginAuthority<
 #[cfg(all(
     nagi_release_build,
     linux_task24_initial_login_runtime,
-    linux_boot_owner_registration
+    linux_boot_owner_registration,
+    feature = "system-service-readiness"
 ))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_release_login(
     boot: &AuthenticatedBootService<'_>,
     mut recovered: super::linux_c3_boot_launch::linux_c1_boot_recovery::SelectedBootIdentityRuntime<
@@ -835,9 +901,11 @@ pub(super) fn run_release_login(
     >,
     package: &VerifiedLoginChild<'_>,
     run: &BootLoginRun,
+    identity_handshakes: &BootIdentityHandshakes<'_>,
     identity_listener: &identity_listener::PendingIdentityListener,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -852,10 +920,10 @@ pub(super) fn run_release_login(
     let name = recovered
         .release_owner_login_name(&mut console)
         .map_err(|_| BackendError::Unavailable)?;
-    let locale = recovered.system_locale();
+    let mut locale = recovered.system_locale();
     let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
-    console
-        .present_unlock(&unlock)
+    // Failing earlier than this leaves the reason for the caller to show.
+    super::linux_startup_stop::hand_over_display(startup_stop, || console.present_unlock(&unlock))
         .map_err(|_| BackendError::Unavailable)?;
     let consent = console
         .consent_connection()
@@ -892,8 +960,20 @@ pub(super) fn run_release_login(
         let input = console
             .read_unlock(&mut unlock, || boot.poll_task24_required_identity_exit())
             .map_err(|_| BackendError::Unavailable)?;
-        if !matches!(boot.poll_task24_required_identity_exit(), Ok(false)) {
-            return Err(BackendError::Revoked);
+        match boot.poll_task24_required_identity_exit() {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(super::linux_release_desktop::release_login_revoked(
+                    "unlock",
+                    "identity_exited",
+                ))
+            }
+            Err(_) => {
+                return Err(super::linux_release_desktop::release_login_revoked(
+                    "unlock",
+                    "identity_monitor",
+                ))
+            }
         }
         let UnlockInputOutcome::Submitted(submission) = input else {
             // read_unlock has already erased the password and repainted the form.
@@ -917,6 +997,14 @@ pub(super) fn run_release_login(
         ) {
             Ok(attached) => {
                 let desktop = (|| {
+                    let mut login_live =
+                        super::task24_login_cancellation::ReleaseLoginChildLiveness::new();
+                    if !login_live.observe(|| attached.child.is_current()) {
+                        return Err(super::linux_release_desktop::release_login_revoked(
+                            "after_session_commit",
+                            "login_child",
+                        ));
+                    }
                     authority
                         .reset_login_failures()
                         .map_err(|_| BackendError::Unavailable)?;
@@ -925,10 +1013,20 @@ pub(super) fn run_release_login(
                             &authority,
                             attached.lease,
                             run,
+                            identity_handshakes,
                             identity_listener,
                             || {
-                                super::publish_lifecycle_ready(&mut lifecycle_ready)
-                                    .map_err(|_| PeerDenial::Unavailable)
+                                // The Identity handshake can outlive Login. Check the
+                                // retained pidfd inside the final readiness callback,
+                                // without re-entering lifecycle or Supervisor gates.
+                                login_live.publish_if_live(
+                                    || attached.child.pidfd_is_live(),
+                                    PeerDenial::NotLive,
+                                    || {
+                                        super::publish_lifecycle_ready(&mut lifecycle_ready)
+                                            .map_err(|_| PeerDenial::Unavailable)
+                                    },
+                                )
                             },
                         )
                         .map_err(|error| {
@@ -938,8 +1036,12 @@ pub(super) fn run_release_login(
                             BackendError::IdentityRejected
                         })?;
                     }
-                    let mut login_live =
-                        super::task24_login_cancellation::ReleaseLoginChildLiveness::new();
+                    if !login_live.observe(|| attached.child.is_current()) {
+                        return Err(super::linux_release_desktop::release_login_revoked(
+                            "after_identity_ready",
+                            "login_child",
+                        ));
+                    }
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -951,7 +1053,8 @@ pub(super) fn run_release_login(
                         locale,
                         || {
                             login_live.observe(|| {
-                                lifecycle.active_len() == 1
+                                attached.child.is_current()
+                                    && lifecycle.active_len() == 1
                                     && matches!(
                                         lifecycle.poll_with_launch_lease(
                                             revoke_login_record,
@@ -963,22 +1066,43 @@ pub(super) fn run_release_login(
                         },
                     )
                 })();
-                // Only a neutral frame may be published outside a live lease.
-                super::linux_release_desktop::clear_surface_view(&mut console);
+                // Clear immediately, then retry after exact child cleanup if
+                // the output path reported that neither a neutral frame nor a
+                // hardware blank was confirmed. Unlock stays closed until a
+                // safe display state is confirmed.
+                let mut display_cleared =
+                    super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
                 let _ = lifecycle.shutdown_with_launch_lease(revoke_login_record, |lease, _| {
                     owners.retire(lease)
                 });
+                let mut next_display_retry = Instant::now();
                 let cleaned = matches!(
                     super::task24_login_cancellation::wait_for_release_child_cleanup(|| {
+                        if !display_cleared && Instant::now() >= next_display_retry {
+                            display_cleared =
+                                super::linux_release_desktop::clear_surface_view(&mut console)
+                                    .is_ok();
+                            next_display_retry = Instant::now() + Duration::from_millis(250);
+                        }
                         poll_login_cleanup(&mut lifecycle, &owners)
                     }),
                     LoginCleanupWait::Complete
                 );
+                if !display_cleared {
+                    display_cleared =
+                        super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
+                }
+                if !display_cleared {
+                    super::log_pid1_stderr(format_args!(
+                        "nagi-init: release display could not be cleared; unlock remains closed"
+                    ));
+                }
                 let end = match &desktop {
                     Ok(_) => ReleaseSessionEnd::UserLogout,
                     Err(_) => ReleaseSessionEnd::Revoked,
                 };
                 if cleaned
+                    && display_cleared
                     && authority
                         .finish_release_session(attached.lease, end)
                         .is_ok()
@@ -996,6 +1120,8 @@ pub(super) fn run_release_login(
                                 .checked_add(1)
                                 .ok_or(BackendError::Unavailable)?;
                             drop(attached);
+                            // Settings may have changed it during this Session.
+                            locale = authority.system_locale().unwrap_or(locale);
                             unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
                             unlock.resume_throttle(
                                 authority
@@ -1013,6 +1139,14 @@ pub(super) fn run_release_login(
                 }
                 super::wait_in_pid1(move || {
                     let _retained = (&attached, &authority, &lifecycle);
+                    if !display_cleared {
+                        display_cleared =
+                            super::linux_release_desktop::clear_surface_view(&mut console).is_ok();
+                        if !display_cleared {
+                            std::thread::park_timeout(Duration::from_millis(250));
+                            return;
+                        }
+                    }
                     super::wait_for_pid1_os_event();
                 });
             }
@@ -1602,10 +1736,42 @@ pub(super) fn run_owner_login(
     })
 }
 
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+struct RetainedLoginChild {
+    pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
+    record: LaunchRecord,
+}
+
+#[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
+impl RetainedLoginChild {
+    fn pidfd_is_live(&self) -> bool {
+        if self.pidfd.process_id() != self.record.process_id {
+            return false;
+        }
+        let Ok(fd) = self.pidfd.as_raw_fd() else {
+            return false;
+        };
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the retained pidfd stays open for this nonblocking poll.
+        unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+    }
+
+    fn is_current(&self) -> bool {
+        crate::supervisor::resolve(self.record.process_id) == Some(self.record)
+            && self.pidfd_is_live()
+    }
+}
+
 #[cfg(linux_task24_initial_login_runtime)]
 pub(super) struct AttachedLogin {
     lease: SessionLease,
     control: std::os::unix::net::UnixStream,
+    #[cfg(nagi_release_build)]
+    child: RetainedLoginChild,
 }
 
 #[cfg(all(linux_task24_initial_login_runtime, not(nagi_release_build)))]
@@ -1749,6 +1915,8 @@ pub(super) fn start_verified_login(
     deadline: Instant,
 ) -> Result<AttachedLogin, PeerDenial> {
     let mut input_channel = None;
+    #[cfg(nagi_release_build)]
+    let mut retained_child = None;
     let result = C2InitialLogin {
         directory: &owners.run.directory,
         start_login_child: Some(|deadline| {
@@ -1758,7 +1926,14 @@ pub(super) fn start_verified_login(
                 package,
                 route,
                 owners,
-                |channel| {
+                |channel, _pidfd, _record| {
+                    #[cfg(nagi_release_build)]
+                    {
+                        retained_child = Some(RetainedLoginChild {
+                            pidfd: _pidfd,
+                            record: _record,
+                        });
+                    }
                     let stream = input_channel.insert(channel);
                     use super::linux_owner_registration_console::UnlockSubmissionError;
                     submit(stream).map_err(|error| match error {
@@ -1781,6 +1956,8 @@ pub(super) fn start_verified_login(
         Ok(session) => Ok(AttachedLogin {
             lease: session,
             control: input_channel.ok_or(PeerDenial::RequestOutcomeUnknown)?,
+            #[cfg(nagi_release_build)]
+            child: retained_child.ok_or(PeerDenial::RequestOutcomeUnknown)?,
         }),
         Err(error) => {
             // Preserve the admission failure even if bounded cleanup has
@@ -1915,7 +2092,11 @@ fn start_and_borrow<'slot>(
     package: &VerifiedLoginChild<'_>,
     route: &BootInitialLoginRoute,
     owners: &EndpointOwners<'_>,
-    receive_control: impl FnOnce(std::os::unix::net::UnixStream) -> Result<(), LoginStartError>,
+    receive_control: impl FnOnce(
+        std::os::unix::net::UnixStream,
+        nagi_init_spawn_contract::SpawnedProcessPidfd,
+        LaunchRecord,
+    ) -> Result<(), LoginStartError>,
     deadline: Instant,
 ) -> Result<&'slot LoginLease, LoginStartError> {
     let release_wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -2088,7 +2269,7 @@ fn start_and_borrow<'slot>(
     }
     #[cfg(not(nagi_release_build))]
     super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_CHILD_BROKER_CONNECTED"));
-    receive_control(channel)?;
+    receive_control(channel, owner_channel.pidfd, record)?;
     lifecycle
         .borrow_current_launch_lease(&proof, record)
         .map_err(LoginStartError::from)

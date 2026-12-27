@@ -143,4 +143,5 @@ fn crc32c(payload: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "codec/tests.rs"]
 mod tests;

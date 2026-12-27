@@ -277,7 +277,7 @@ fn glyph(byte: u8) -> Option<[u8; 7]> {
 mod tests {
     use super::{
         advance_for_char, draw_utf8, glyph_for_char, Glyph, JAPANESE_CELL_WIDTH,
-        JAPANESE_GLYPH_WIDTH,
+        JAPANESE_GLYPH_WIDTH, LATIN_CELL_WIDTH, LATIN_GLYPH_WIDTH,
     };
     use libnagi::{SURFACE_HEIGHT, SURFACE_WIDTH};
 
@@ -420,54 +420,137 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_kana_have_their_wide_stroke_at_the_top() {
+        // Ignore padding. Only ウ has a short vertical stroke above the bar.
+        for (kana, expected) in [('フ', 0), ('ウ', 1), ('ワ', 0)] {
+            let mut surface = vec![0; SURFACE_WIDTH as usize * SURFACE_HEIGHT as usize];
+            let mut bytes = [0; 4];
+            draw_utf8(
+                &mut surface,
+                0,
+                0,
+                kana.encode_utf8(&mut bytes).as_bytes(),
+                INK,
+            );
+            let bar = surface
+                .chunks_exact(SURFACE_WIDTH as usize)
+                .take(9)
+                .map(|row| row[..9].iter().filter(|&&pixel| pixel == INK).count())
+                .filter(|&width| width > 0)
+                .position(|width| width >= 7);
+            assert_eq!(bar, Some(expected), "wide stroke in {kana}");
+        }
+    }
+
+    /// The rows of one character as `draw_utf8` puts them on the screen.
+    fn drawn_latin(character: char) -> [u8; 7] {
+        let mut surface = vec![0; SURFACE_WIDTH as usize * SURFACE_HEIGHT as usize];
+        let mut bytes = [0; 4];
+        let text = character.encode_utf8(&mut bytes).as_bytes();
+        assert_eq!(draw_utf8(&mut surface, 0, 0, text, INK), LATIN_CELL_WIDTH);
+        core::array::from_fn(|row| {
+            (0..LATIN_GLYPH_WIDTH as usize).fold(0, |bits, column| {
+                let ink = surface[row * SURFACE_WIDTH as usize + column] == INK;
+                bits << 1 | u8::from(ink)
+            })
+        })
+    }
+
+    #[test]
+    fn letters_and_digits_from_the_fallback_table_are_upright() {
+        for (character, picture) in [
+            (
+                'v',
+                [
+                    "......", "......", "......", "#..#..", "#.#...", ".##...", ".##...",
+                ],
+            ),
+            (
+                '7',
+                [
+                    "......", "......", "####..", "..#...", "..#...", ".#....", ".#....",
+                ],
+            ),
+        ] {
+            let drawn = drawn_latin(character).map(|row| {
+                (0..LATIN_GLYPH_WIDTH)
+                    .map(|column| match row >> (LATIN_GLYPH_WIDTH - 1 - column) & 1 {
+                        0 => '.',
+                        _ => '#',
+                    })
+                    .collect::<String>()
+            });
+            assert_eq!(drawn, picture, "{character}");
+        }
+    }
+
+    #[test]
+    fn fallback_characters_stand_on_the_line_of_the_other_letters() {
+        // The hand-made letters end in the last row; so do these.
+        for character in "aenou0123456789jqv".chars() {
+            assert_ne!(drawn_latin(character)[6], 0, "{character}");
+        }
+        // Small letters stay below the top of the capitals and the digits.
+        for character in "aenouv".chars() {
+            assert_eq!(drawn_latin(character)[0], 0, "{character}");
+        }
+        // Marks that sit low, and marks that sit high.
+        for (low, high) in [(',', '\''), (',', '"'), (',', '^'), (';', '`')] {
+            let (low, high) = (drawn_latin(low), drawn_latin(high));
+            let first = |rows: [u8; 7]| rows.iter().position(|row| *row != 0);
+            assert!(first(low) > first(high));
+        }
+    }
+
+    #[test]
     fn representative_japanese_glyphs_match_noto_rasters() {
         let samples: [(char, [u16; 9]); 8] = [
             (
                 '日',
                 [
-                    0x0fe, 0x082, 0x082, 0x0fe, 0x082, 0x082, 0x0fe, 0x000, 0x000,
+                    0x000, 0x000, 0x0fe, 0x082, 0x082, 0x0fe, 0x082, 0x082, 0x0fe,
                 ],
             ),
             (
                 '本',
                 [
-                    0x010, 0x1ff, 0x054, 0x038, 0x038, 0x0fe, 0x010, 0x010, 0x000,
+                    0x000, 0x010, 0x010, 0x0fe, 0x038, 0x038, 0x054, 0x1ff, 0x010,
                 ],
             ),
             (
                 '語',
                 [
-                    0x0f2, 0x0f2, 0x0de, 0x0ff, 0x0ca, 0x1fe, 0x0de, 0x000, 0x000,
+                    0x000, 0x000, 0x0de, 0x1fe, 0x0ca, 0x0ff, 0x0de, 0x0f2, 0x0f2,
                 ],
             ),
             (
                 '設',
                 [
-                    0x0ee, 0x0ec, 0x0da, 0x0fe, 0x0f3, 0x1f5, 0x0dc, 0x000, 0x000,
+                    0x000, 0x000, 0x0dc, 0x1f5, 0x0f3, 0x0fe, 0x0da, 0x0ec, 0x0ee,
                 ],
             ),
             (
                 '定',
                 [
-                    0x0b0, 0x0d0, 0x05c, 0x010, 0x07e, 0x082, 0x0fe, 0x010, 0x000,
+                    0x000, 0x010, 0x0fe, 0x082, 0x07e, 0x010, 0x05c, 0x0d0, 0x0b0,
                 ],
             ),
             (
                 '選',
                 [
-                    0x0e2, 0x0b6, 0x0fe, 0x1be, 0x036, 0x03e, 0x0be, 0x000, 0x000,
+                    0x000, 0x000, 0x0be, 0x03e, 0x036, 0x1be, 0x0fe, 0x0b6, 0x0e2,
                 ],
             ),
             (
                 '択',
                 [
-                    0x062, 0x054, 0x1d4, 0x07e, 0x052, 0x1f2, 0x05e, 0x000, 0x000,
+                    0x000, 0x000, 0x05e, 0x1f2, 0x052, 0x07e, 0x1d4, 0x054, 0x062,
                 ],
             ),
             (
                 '中',
                 [
-                    0x010, 0x010, 0x0fe, 0x092, 0x092, 0x0fe, 0x010, 0x010, 0x000,
+                    0x000, 0x010, 0x010, 0x0fe, 0x092, 0x092, 0x0fe, 0x010, 0x010,
                 ],
             ),
         ];

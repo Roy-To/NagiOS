@@ -1,13 +1,19 @@
 use crate::{
     Actor, CancellationToken, CapabilityAuthorizer, CapabilityRequest, CapabilityRight,
     ConfirmationChallenge, EntryKind, FileEntry, FileName, FilesError, FilesErrorKind,
-    FilesOperationScopeToken, FilesystemProvider, Location, OperationIntent, OperationKind,
-    PermissionDecision, ProviderAvailability, ResourceId, Reversibility, TransactionId, TrashEntry,
+    FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection, ListingPage,
+    Location, OperationIntent, OperationKind, PermissionDecision, ProviderAvailability, ResourceId,
+    Reversibility, TransactionId, TrashEntry,
 };
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+struct CopyControl<'a> {
+    cancellation: &'a CancellationToken,
+    check_active: &'a mut dyn FnMut() -> Result<(), FilesError>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActivityEvent {
@@ -224,6 +230,32 @@ where
         self.with_operation(|service| service.list(location))
     }
 
+    /// Lists one bounded page. Every page repeats the ordinary Enumerate
+    /// authorization and remains inside the provider's operation scope.
+    pub fn list_page(
+        &mut self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+    ) -> Result<ListingPage, FilesError> {
+        self.with_operation(|service| service.list_page(location, cursor, direction))
+    }
+
+    /// Lists one page and checks the exact owner channel during a streamed
+    /// provider scan. The callback remains inside the ordinary authorized
+    /// provider operation scope.
+    pub fn list_page_cancellable(
+        &mut self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.with_operation(|service| {
+            service.list_page_cancellable(location, cursor, direction, &mut check_active)
+        })
+    }
+
     pub fn metadata(&mut self, location: &Location) -> Result<FileEntry, FilesError> {
         self.with_operation(|service| service.metadata(location))
     }
@@ -309,6 +341,27 @@ where
         self.with_operation(|service| service.copy(source, destination, name, actor, cancellation))
     }
 
+    pub(crate) fn copy_cancellable(
+        &mut self,
+        source: &FileEntry,
+        destination: &Location,
+        name: &FileName,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        self.with_operation(|service| {
+            service.copy_cancellable(
+                source,
+                destination,
+                name,
+                actor,
+                cancellation,
+                &mut check_active,
+            )
+        })
+    }
+
     pub fn move_item(
         &mut self,
         source: &FileEntry,
@@ -326,6 +379,18 @@ where
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.with_operation(|service| service.duplicate(source, actor, cancellation))
+    }
+
+    pub(crate) fn duplicate_cancellable(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        self.with_operation(|service| {
+            service.duplicate_cancellable(source, actor, cancellation, &mut check_active)
+        })
     }
 
     pub fn trash(
@@ -388,6 +453,40 @@ where
         self.ensure_available()?;
         self.authorize(CapabilityRight::Enumerate, location)?;
         self.provider.list(location)
+    }
+
+    fn list_page(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+    ) -> Result<ListingPage, FilesError> {
+        self.ensure_available()?;
+        self.authorize(CapabilityRight::Enumerate, location)?;
+        self.provider.list_page(
+            location,
+            cursor,
+            direction,
+            crate::backend::DIRECTORY_PAGE_SIZE,
+        )
+    }
+
+    fn list_page_cancellable(
+        &self,
+        location: &Location,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.ensure_available()?;
+        self.authorize(CapabilityRight::Enumerate, location)?;
+        self.provider.list_page_cancellable(
+            location,
+            cursor,
+            direction,
+            crate::backend::DIRECTORY_PAGE_SIZE,
+            check_active,
+        )
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
@@ -685,13 +784,41 @@ where
         actor: Actor,
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut check_active = || Ok(());
+        let mut control = CopyControl {
+            cancellation,
+            check_active: &mut check_active,
+        };
         self.copy_with_kind(
             source,
             destination,
             name,
             OperationKind::Copy,
             actor,
+            &mut control,
+        )
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &FileEntry,
+        destination: &Location,
+        name: &FileName,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut control = CopyControl {
             cancellation,
+            check_active,
+        };
+        self.copy_with_kind(
+            source,
+            destination,
+            name,
+            OperationKind::Copy,
+            actor,
+            &mut control,
         )
     }
 
@@ -702,7 +829,7 @@ where
         name: &FileName,
         kind: OperationKind,
         actor: Actor,
-        cancellation: &CancellationToken,
+        control: &mut CopyControl<'_>,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.ensure_available()?;
         let source_location = source.child_location();
@@ -710,6 +837,9 @@ where
         self.provider.verify_resource(source.id, &source_location)?;
         self.authorize(CapabilityRight::Create, destination)?;
         let target = destination.join(name);
+        if target != source_location && target.is_within(&source_location) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+        }
         let mut intent = OperationIntent::new(kind, actor);
         intent.source = Some(source_location.clone());
         intent.destination = Some(target);
@@ -720,10 +850,13 @@ where
         ]);
         self.begin_agent_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
-        match self
-            .provider
-            .copy(&source_location, destination, name, cancellation)
-        {
+        match self.provider.copy_cancellable(
+            &source_location,
+            destination,
+            name,
+            control.cancellation,
+            control.check_active,
+        ) {
             Ok(entry) => {
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
@@ -776,8 +909,38 @@ where
         actor: Actor,
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut check_active = || Ok(());
+        let mut control = CopyControl {
+            cancellation,
+            check_active: &mut check_active,
+        };
+        self.duplicate_with_control(source, actor, &mut control)
+    }
+
+    fn duplicate_cancellable(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut control = CopyControl {
+            cancellation,
+            check_active,
+        };
+        self.duplicate_with_control(source, actor, &mut control)
+    }
+
+    fn duplicate_with_control(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        control: &mut CopyControl<'_>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        (control.check_active)()?;
         let parent = source.location.clone();
         let entries = self.list(&parent)?;
+        (control.check_active)()?;
         let duplicate_name = available_copy_name(&source.name, &entries)?;
         self.copy_with_kind(
             source,
@@ -785,7 +948,7 @@ where
             &duplicate_name,
             OperationKind::Duplicate,
             actor,
-            cancellation,
+            control,
         )
     }
 

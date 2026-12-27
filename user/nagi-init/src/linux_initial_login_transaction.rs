@@ -342,7 +342,10 @@ where
                 request_key,
             )
             .map_err(|error| deny_initial_session("commit", error))?;
+        #[cfg(not(nagi_release_build))]
         super::super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_C1_SESSION_COMMITTED"));
+        #[cfg(nagi_release_build)]
+        super::super::log_pid1_stderr(format_args!("nagi-init: release Login session committed"));
         let caller = issued.caller();
         if !caller.matches_kernel_connection(self.peer, self.stream) {
             return Err(PeerDenial::StalePeer);
@@ -439,9 +442,14 @@ where
                         request.account_name().as_bytes(),
                         request.secret().as_bytes(),
                     )
-                    .inspect_err(|error| {
+                    .inspect_err(|_error| {
+                        #[cfg(not(nagi_release_build))]
                         super::super::log_pid1_stderr(format_args!(
-                            "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATION_DENIED ({error:?})"
+                            "NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATION_DENIED ({_error:?})"
+                        ));
+                        #[cfg(nagi_release_build)]
+                        super::super::log_pid1_stderr(format_args!(
+                            "nagi-init: release Login authentication denied"
                         ));
                     })
             },
@@ -452,13 +460,21 @@ where
             LoginAttemptError::Throttled => PeerDenial::AccountThrottled,
             LoginAttemptError::Verification(error) => account_denial(error),
             LoginAttemptError::PersistenceUnavailable => {
+                #[cfg(not(nagi_release_build))]
                 super::super::log_pid1_stderr(format_args!(
                     "NAGI_DEV_TASK24_LOGIN_THROTTLE_PERSISTENCE_FAILED"
+                ));
+                #[cfg(nagi_release_build)]
+                super::super::log_pid1_stderr(format_args!(
+                    "nagi-init: release Login throttle persistence unavailable"
                 ));
                 PeerDenial::Unavailable
             }
         })?;
+    #[cfg(not(nagi_release_build))]
     super::super::log_pid1_stderr(format_args!("NAGI_DEV_TASK24_ACCOUNT_AUTHENTICATED"));
+    #[cfg(nagi_release_build)]
+    super::super::log_pid1_stderr(format_args!("nagi-init: release Login authenticated"));
     let pending = stage_initial_interactive_session_from_c2_owner_checked_peer(
         &owner.identity,
         verifier,
@@ -513,20 +529,27 @@ mod tests {
     }
 }
 
-fn deny_initial_session(stage: &str, error: C1InitialInteractiveSessionError) -> PeerDenial {
-    use C1InitialInteractiveSessionError::*;
-    let reason = match error {
-        Account(_) => "account-binding".to_owned(),
-        Peer(_) => "peer".to_owned(),
-        ConnectionProofMismatch => "connection-proof-mismatch".to_owned(),
-        IdentityIssuerMismatch => "issuer-mismatch".to_owned(),
-        InvalidIdentityMapping => "invalid-identity-mapping".to_owned(),
-        InvalidTransactionState => "invalid-transaction-state".to_owned(),
-        Identity(ref error) => format!("{error:?}"),
-        Interactive(ref error) => format!("{error:?}"),
-    };
+fn deny_initial_session(stage: &str, _error: C1InitialInteractiveSessionError) -> PeerDenial {
+    #[cfg(not(nagi_release_build))]
+    {
+        use C1InitialInteractiveSessionError::*;
+        let reason = match _error {
+            Account(_) => "account-binding".to_owned(),
+            Peer(_) => "peer".to_owned(),
+            ConnectionProofMismatch => "connection-proof-mismatch".to_owned(),
+            IdentityIssuerMismatch => "issuer-mismatch".to_owned(),
+            InvalidIdentityMapping => "invalid-identity-mapping".to_owned(),
+            InvalidTransactionState => "invalid-transaction-state".to_owned(),
+            Identity(ref error) => format!("{error:?}"),
+            Interactive(ref error) => format!("{error:?}"),
+        };
+        super::super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_TASK24_C1_INITIAL_SESSION_DENIED stage={stage} reason={reason}"
+        ));
+    }
+    #[cfg(nagi_release_build)]
     super::super::log_pid1_stderr(format_args!(
-        "NAGI_DEV_TASK24_C1_INITIAL_SESSION_DENIED stage={stage} reason={reason}"
+        "nagi-init: release Login session rejected stage={stage}"
     ));
     PeerDenial::Unavailable
 }

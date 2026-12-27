@@ -586,10 +586,21 @@ mod tests {
     }
 
     #[test]
-    fn fd_store_rejects_lossy_blocks_before_creating_note_entries() {
+    fn fd_store_roundtrips_empty_paragraph_and_rejects_lossy_blocks() {
         let root = TempRoot::new();
+        let empty_id = ObjectId(0x4e41_4749_00b3_0000);
+        let empty_store = store(&root);
+        let mut empty_note = rich_note(empty_id, "empty paragraph");
+        empty_note.blocks[0].kind = BlockKind::Paragraph(String::new());
+
+        let saved = empty_store
+            .commit(&empty_note, 0)
+            .expect("an empty paragraph remains representable in the stored codec");
+        assert_eq!(saved.revision, 1);
+        assert_eq!(store(&root).load(empty_id).unwrap(), Some(saved));
+        assert!(root.0.join(format!("{:016x}", empty_id.0)).exists());
+
         let cases = [
-            BlockKind::Paragraph(String::new()),
             BlockKind::Paragraph("# heading".to_owned()),
             BlockKind::Table {
                 rows: vec![vec!["a|b".to_owned()]],
@@ -597,7 +608,7 @@ mod tests {
         ];
 
         for (offset, kind) in cases.into_iter().enumerate() {
-            let id = ObjectId(0x4e41_4749_00b3_0000 + offset as u64);
+            let id = ObjectId(0x4e41_4749_00b3_0001 + offset as u64);
             let store = store(&root);
             let mut note = rich_note(id, "lossy candidate");
             note.blocks[0].kind = kind;

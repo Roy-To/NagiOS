@@ -144,13 +144,25 @@ impl NotesActionPolicy for SelectivePolicy {
 struct FailingOnceStore {
     inner: InMemoryNoteStore,
     failures: AtomicUsize,
+    commit_attempts: AtomicUsize,
+    fail_after_apply: bool,
 }
 
 impl FailingOnceStore {
     fn new() -> Self {
+        Self::with_failure_mode(false)
+    }
+
+    fn after_apply_once() -> Self {
+        Self::with_failure_mode(true)
+    }
+
+    fn with_failure_mode(fail_after_apply: bool) -> Self {
         Self {
             inner: InMemoryNoteStore::new(),
             failures: AtomicUsize::new(1),
+            commit_attempts: AtomicUsize::new(0),
+            fail_after_apply,
         }
     }
 }
@@ -177,16 +189,22 @@ impl NoteStore for FailingOnceStore {
         note: &NoteDocument,
         expected_revision: u64,
     ) -> Result<NoteDocument, StoreError> {
-        if self
+        self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+        let should_fail = self
             .failures
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(1)
             })
-            .is_ok()
-        {
+            .is_ok();
+        if should_fail && !self.fail_after_apply {
             return Err(StoreError::Io("injected one-time write failure".to_owned()));
         }
-        self.inner.commit(note, expected_revision)
+        let saved = self.inner.commit(note, expected_revision)?;
+        if should_fail {
+            // The effect applied, but the caller cannot know whether it did.
+            return Err(StoreError::Io("write outcome unknown".to_owned()));
+        }
+        Ok(saved)
     }
 }
 
@@ -236,6 +254,69 @@ impl NoteStore for BlockingStore {
             }
             self.release.lock().unwrap().recv().unwrap();
         }
+        self.inner.commit(note, expected_revision)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VanishMode {
+    Missing,
+    Deleted,
+}
+
+struct VanishingStore {
+    inner: InMemoryNoteStore,
+    vanish_on_load: Mutex<Option<(ObjectId, VanishMode)>>,
+}
+
+impl VanishingStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryNoteStore::new(),
+            vanish_on_load: Mutex::new(None),
+        }
+    }
+
+    fn vanish_during_read(&self, id: ObjectId, mode: VanishMode) {
+        *self.vanish_on_load.lock().unwrap() = Some((id, mode));
+    }
+}
+
+impl NoteStore for VanishingStore {
+    fn list(&self, include_deleted: bool) -> Result<Vec<nagi_notes::NoteSummary>, StoreError> {
+        self.inner.list(include_deleted)
+    }
+
+    fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+        if let Some((target, mode)) = *self.vanish_on_load.lock().unwrap() {
+            if id == target {
+                return match mode {
+                    VanishMode::Missing => Ok(None),
+                    VanishMode::Deleted => self.inner.load(id).map(|note| {
+                        note.map(|mut note| {
+                            note.deleted = true;
+                            note
+                        })
+                    }),
+                };
+            }
+        }
+        self.inner.load(id)
+    }
+
+    fn load_revision(
+        &self,
+        id: ObjectId,
+        revision: u64,
+    ) -> Result<Option<NoteDocument>, StoreError> {
+        self.inner.load_revision(id, revision)
+    }
+
+    fn commit(
+        &self,
+        note: &NoteDocument,
+        expected_revision: u64,
+    ) -> Result<NoteDocument, StoreError> {
         self.inner.commit(note, expected_revision)
     }
 }
@@ -350,6 +431,44 @@ fn failed_save_keeps_dirty_content_and_retry_persists_it() {
     assert_eq!(saved.revision, 1);
     assert!(!session.is_dirty());
     assert_eq!(saved.title, "retry me");
+}
+
+#[test]
+fn unknown_commit_result_keeps_draft_dirty_without_automatic_retry() {
+    let store = Arc::new(FailingOnceStore::after_apply_once());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("unknown commit result").unwrap();
+    let id = session.note().id;
+
+    assert!(session.flush().is_err());
+    assert!(session.is_dirty());
+    assert!(matches!(
+        session.status(),
+        nagi_notes::SaveStatus::Failed(error)
+            if error.source == StoreError::Io("write outcome unknown".to_owned())
+    ));
+    assert_eq!(session.note().title, "unknown commit result");
+    assert_eq!(session.note().revision, 0);
+
+    let applied = store
+        .load(id)
+        .unwrap()
+        .expect("commit applied before reply loss");
+    assert_eq!(applied.revision, 1);
+    assert_eq!(applied.title, "unknown commit result");
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 1);
+
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 1);
+    assert!(session.is_dirty());
+    assert!(matches!(
+        session.status(),
+        nagi_notes::SaveStatus::Failed(_)
+    ));
 }
 
 #[test]
@@ -632,6 +751,174 @@ fn search_provider_emits_note_and_block_metadata_without_owning_an_index() {
 }
 
 #[test]
+fn search_provider_normalizes_stored_full_width_text() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("ＰＬＡＮ").unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    let hits = provider.search("plan").unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].object_id, session.note().id);
+    assert_eq!(hits[0].block_id, None);
+}
+
+#[test]
+fn search_provider_matches_terms_put_in_different_fields_and_blocks() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("会議メモ").unwrap();
+    for text in ["予算 ガイド", "来週まで"] {
+        session
+            .append_block(Block::new(
+                app.new_block_id(),
+                BlockKind::Paragraph(text.to_owned()),
+            ))
+            .unwrap();
+    }
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    for query in ["会議 予算", "予算 来週"] {
+        let hits = provider.search(query).unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].block_id, None, "{query}");
+        for term in query.split_whitespace() {
+            assert!(
+                hits[0].snippet.contains(term),
+                "{query}: {}",
+                hits[0].snippet
+            );
+        }
+    }
+    assert!(provider.search("会議 存在しない").unwrap().is_empty());
+}
+
+#[test]
+fn search_provider_skips_a_note_that_disappears_or_is_deleted_after_listing() {
+    for mode in [VanishMode::Missing, VanishMode::Deleted] {
+        for app_bound in [false, true] {
+            let store = Arc::new(VanishingStore::new());
+            let app = Arc::new(make_app(
+                store.clone(),
+                Arc::new(RecordingActivity::default()),
+                Duration::from_secs(30),
+            ));
+            let create = |title: &str| {
+                let session = app.create_note(title).unwrap();
+                let id = session.note().id;
+                session
+                    .append_block(Block::new(
+                        app.new_block_id(),
+                        BlockKind::Paragraph("needle".to_owned()),
+                    ))
+                    .unwrap();
+                session.flush().unwrap();
+                app.close_note(id).unwrap();
+                id
+            };
+            let disappearing = create("disappearing note");
+            let available = create("available note");
+            store.vanish_during_read(disappearing, mode);
+            let provider = if app_bound {
+                NotesSearchProvider::for_app(app)
+            } else {
+                NotesSearchProvider::new(store)
+            };
+
+            let records = provider.records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].object_id, available);
+            let hits = provider.search("needle").unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].object_id, available);
+        }
+    }
+}
+
+#[test]
+fn search_provider_skips_a_note_busy_while_it_closes() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let store = Arc::new(BlockingStore::new(entered_tx, release_rx));
+    store.should_block.store(false, Ordering::SeqCst);
+    let app = Arc::new(make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let closing = app.create_note("closing note").unwrap();
+    let closing_id = closing.note().id;
+    let block_id = app.new_block_id();
+    closing
+        .append_block(Block::new(
+            block_id,
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    closing.flush().unwrap();
+    let available = app.create_note("available note").unwrap();
+    let available_id = available.note().id;
+    available
+        .append_block(Block::new(
+            app.new_block_id(),
+            BlockKind::Paragraph("needle".to_owned()),
+        ))
+        .unwrap();
+    available.flush().unwrap();
+
+    closing
+        .update_block(block_id, BlockKind::Paragraph("changed needle".to_owned()))
+        .unwrap();
+    store.should_block.store(true, Ordering::SeqCst);
+    let closing_app = Arc::clone(&app);
+    let close_thread = thread::spawn(move || closing_app.close_note(closing_id));
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let provider = NotesSearchProvider::for_app(app);
+    let hits = provider.search("needle").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].object_id, available_id);
+
+    release_tx.send(()).unwrap();
+    close_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn search_provider_snippet_keeps_separated_terms_after_a_long_prefix() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("long paragraph").unwrap();
+    let text = format!("{}alpha{}beta", "前".repeat(200), "間".repeat(200));
+    session
+        .append_block(Block::new(app.new_block_id(), BlockKind::Paragraph(text)))
+        .unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    let hits = provider.search("alpha beta").unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains("alpha"));
+    assert!(hits[0].snippet.contains("beta"));
+    assert!(hits[0].snippet.chars().count() <= 160);
+}
+
+#[test]
 fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = Arc::new(make_app(
@@ -726,6 +1013,14 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
         "日本語と emoji 🌊"
     );
     assert_eq!(store.load(rev1.id).unwrap().unwrap().blocks[0].id, block_id);
+    let stored = fs::read_to_string(
+        sandbox
+            .path()
+            .join(format!("{:016x}", rev1.id.0))
+            .join("rev-00000000000000000001.md"),
+    )
+    .unwrap();
+    assert!(stored.starts_with("---\nnagi-notes-version: 1\n"));
 }
 
 #[test]
@@ -1045,6 +1340,132 @@ fn reference_actions_reject_unsafe_urls_and_non_reference_blocks() {
 }
 
 #[test]
+fn received_reference_titles_stay_safe_while_their_addresses_round_trip() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let session = app.create_note("received references").unwrap();
+    let web_url = "https://example.invalid/original?x=1&y=2";
+    let albert_url = "https://example.invalid/design#notes";
+    app.add_web_reference(
+        &session,
+        "News\n[source](https://other.invalid/redirect)",
+        web_url,
+    )
+    .unwrap();
+    app.add_albert_reference(
+        &session,
+        AlbertReference {
+            page_id: ObjectId(0xabc),
+            title: "Albert\r\n[source](https://other.invalid/redirect)".to_owned(),
+            url: albert_url.to_owned(),
+            selection: None,
+        },
+    )
+    .unwrap();
+    let note_id = session.flush().unwrap().id;
+    let exported = app.export_note(note_id).unwrap();
+    app.close_note(note_id).unwrap();
+
+    let reopened = app.open_note(note_id).unwrap();
+    let reopened_note = reopened.note();
+    let references = reopened_note
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::WebReference { title, url } => Some(("web", title.as_str(), url.as_str())),
+            BlockKind::AlbertReference(reference) => {
+                Some(("albert", reference.title.as_str(), reference.url.as_str()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        references,
+        [
+            (
+                "web",
+                "News (source)(https://other.invalid/redirect)",
+                web_url,
+            ),
+            (
+                "albert",
+                "Albert (source)(https://other.invalid/redirect)",
+                albert_url,
+            ),
+        ]
+    );
+    app.close_note(note_id).unwrap();
+
+    let imported = nagi_notes::import_markdown(
+        ObjectId(73),
+        &exported,
+        &SequenceIds::new(1_000),
+        Timestamp(1),
+    );
+    let addresses = imported
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::WebReference { url, .. } => Some(url.as_str()),
+            BlockKind::AlbertReference(reference) => Some(reference.url.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(addresses, [web_url, albert_url]);
+}
+
+#[test]
+fn reference_actions_sanitize_link_text_before_storage() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = Arc::new(make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let note = app
+        .create_note("action references")
+        .unwrap()
+        .flush()
+        .unwrap();
+    let executor = NotesActionExecutor::new(
+        app,
+        Arc::new(NotesSearchProvider::new(store)),
+        Arc::new(SelectivePolicy {
+            denied_note: None,
+            deny_writes: false,
+        }),
+    );
+    let result = executor.execute(
+        ActionPrincipal::User,
+        NotesAction::AddReference {
+            note_id: note.id,
+            block: Block::new(
+                ObjectId(905),
+                BlockKind::WebReference {
+                    title: "Action\t[source](https://other.invalid/redirect)".to_owned(),
+                    url: "https://example.invalid/action".to_owned(),
+                },
+            ),
+        },
+    );
+    let ActionResult::Document(document) = result.unwrap() else {
+        panic!("adding a reference must return the edited document");
+    };
+    assert_eq!(
+        document.blocks[0].kind,
+        BlockKind::WebReference {
+            title: "Action (source)(https://other.invalid/redirect)".to_owned(),
+            url: "https://example.invalid/action".to_owned(),
+        }
+    );
+}
+
+#[test]
 fn open_dirty_documents_are_visible_to_list_get_and_export() {
     let app = make_app(
         Arc::new(InMemoryNoteStore::new()),
@@ -1083,6 +1504,77 @@ fn quick_note_capture_creates_a_real_persistable_document() {
     assert_eq!(session.note().search_text(), "captured from quick entry");
     assert_eq!(session.note().workspace_id, Some(WorkspaceId(22)));
     assert_eq!(session.flush().unwrap().revision, 1);
+}
+
+#[test]
+fn albert_reference_roundtrips_through_public_action_and_fresh_host_view() {
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let producer = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let note_id = producer
+        .create_note("cross-app reference")
+        .unwrap()
+        .flush()
+        .unwrap()
+        .id;
+    producer.close_note(note_id).unwrap();
+    drop(producer);
+
+    let consumer = Arc::new(make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    ));
+    let executor = NotesActionExecutor::new(
+        consumer,
+        Arc::new(NotesSearchProvider::new(store.clone())),
+        Arc::new(SelectivePolicy {
+            denied_note: None,
+            deny_writes: false,
+        }),
+    );
+    let page_id = ObjectId(0xabc);
+    let block_id = ObjectId(0xdef);
+    let reference = AlbertReference {
+        page_id,
+        title: "Design page".to_owned(),
+        url: "https://example.invalid/design?part=2".to_owned(),
+        selection: Some("first line\nsecond line".to_owned()),
+    };
+    let result = executor
+        .execute(
+            ActionPrincipal::User,
+            NotesAction::AddReference {
+                note_id,
+                block: Block::new(block_id, BlockKind::AlbertReference(reference.clone())),
+            },
+        )
+        .unwrap();
+    let ActionResult::Document(document) = result else {
+        panic!("adding an Albert reference must return the edited document");
+    };
+    assert_eq!(
+        document.blocks[0],
+        Block::new(block_id, BlockKind::AlbertReference(reference.clone()))
+    );
+    assert_ne!(page_id, note_id);
+    assert_ne!(page_id, block_id);
+    drop(executor);
+
+    let restarted = make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let reopened = restarted.open_note(note_id).unwrap();
+    assert_eq!(
+        reopened.note().blocks[0],
+        Block::new(block_id, BlockKind::AlbertReference(reference))
+    );
 }
 
 #[test]

@@ -178,4 +178,5 @@ impl SettingsSnapshotScope for crate::profile_volume_notes_owner::AuthorizedProf
 }
 
 #[cfg(test)]
+#[path = "preferences/tests.rs"]
 mod tests;

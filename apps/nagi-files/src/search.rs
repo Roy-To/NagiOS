@@ -36,7 +36,7 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        let query = query.trim().to_lowercase();
+        let query = normalize_search_text(query);
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -62,12 +62,12 @@ impl FilesSearchProvider {
             };
             for entry in entries {
                 let child = entry.child_location();
-                if (entry.name.as_str().to_lowercase().contains(&query)
-                    || child.as_str().to_lowercase().contains(&query)
+                if (normalize_search_text(entry.name.as_str()).contains(&query)
+                    || normalize_search_text(child.as_str()).contains(&query)
                     || entry
                         .tags
                         .iter()
-                        .any(|tag| tag.to_lowercase().contains(&query)))
+                        .any(|tag| normalize_search_text(tag).contains(&query)))
                     && entry.kind != EntryKind::Symlink
                 {
                     match service.metadata(&child) {
@@ -98,14 +98,47 @@ impl FilesSearchProvider {
             }
         }
         records.sort_by(|left, right| {
-            let left_exact = left.title.to_lowercase() == query;
-            let right_exact = right.title.to_lowercase() == query;
+            let left_exact = normalize_search_text(&left.title) == query;
+            let right_exact = normalize_search_text(&right.title) == query;
             right_exact
                 .cmp(&left_exact)
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| {
+                    normalize_search_text(&left.title).cmp(&normalize_search_text(&right.title))
+                })
                 .then_with(|| left.location.cmp(&right.location))
         });
         records.truncate(limit);
         Ok(records)
     }
+}
+
+/// Match the shared Search query canonical form without retaining normalized
+/// user text. Japanese and all other non-ASCII-width scripts remain intact.
+fn normalize_search_text(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut prior_space = true;
+    for character in value.chars() {
+        let character = if character == '\u{3000}' {
+            ' '
+        } else if ('\u{ff01}'..='\u{ff5e}').contains(&character) {
+            char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+        } else {
+            character
+        };
+        if character.is_whitespace() {
+            if !prior_space {
+                normalized.push(' ');
+            }
+            prior_space = true;
+        } else {
+            for folded in character.to_lowercase() {
+                normalized.push(folded);
+            }
+            prior_space = false;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    normalized
 }

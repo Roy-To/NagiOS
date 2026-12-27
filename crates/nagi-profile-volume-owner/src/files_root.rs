@@ -76,6 +76,17 @@ impl FilesRootView<'_> {
         self.read_directory(relative)
     }
 
+    /// Visits immediate child entries without retaining the complete listing.
+    /// The callback runs while this view is borrowed from its owner scope; no
+    /// directory descriptor or iterator escapes the callback.
+    pub fn visit_directory(
+        &self,
+        relative: &Path,
+        visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        linux_data::visit_files_directory(self.directory, relative, visitor)
+    }
+
     /// Read metadata without following the final symlink.
     pub fn symlink_metadata(&self, relative: &Path) -> io::Result<FilesRootMetadata> {
         linux_data::files_symlink_metadata(self.directory, relative)
@@ -351,4 +362,67 @@ fn with_open_file<R>(
 
 fn is_root_path(relative: &Path) -> bool {
     relative.as_os_str().is_empty() || relative == Path::new(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            loop {
+                let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("nagi-files-root-visit-{}-{id}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create test directory: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn visit_directory_streams_entries_and_stops_when_the_callback_cancels() {
+        let directory = TestDir::new();
+        for index in 0..150 {
+            fs::write(directory.0.join(format!("item-{index:03}")), b"x").unwrap();
+        }
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+
+        let mut total = 0;
+        view.visit_directory(Path::new(""), |_| {
+            total += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(total, 150);
+
+        let mut cancelled_after = 0;
+        let result = view.visit_directory(Path::new(""), |_| {
+            cancelled_after += 1;
+            if cancelled_after == 7 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(cancelled_after, 7);
+    }
 }

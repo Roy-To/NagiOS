@@ -23,12 +23,14 @@ const LOCK_FILE: &str = ".nagi-data-snapshot-store.lock";
 const TAINT_FILE: &str = ".nagi-data-snapshot-store.tainted";
 const PRIVATE_FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 const FILE_MAGIC: &[u8; 8] = b"NAGSNP01";
+const FILE_MAGIC_PREFIX: &[u8] = b"NAGSNP";
 const HEADER_LEN: u64 = 24;
 const TEMP_OPEN_ATTEMPTS: usize = 16;
 
 /// Candidate limit follows the existing service request/response payload cap.
 /// It is not a new limit in the shared `SnapshotStorage` contract.
 pub const MAX_SNAPSHOT_BYTES: usize = MAX_SERVICE_PAYLOAD_BYTES;
+pub const MAX_NOTES_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 static NEXT_SNAPSHOT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -56,6 +58,8 @@ pub struct DirectoryFdSnapshotStorage {
     lock_file: File,
     lock_identity: EntryIdentity,
     fenced: bool,
+    max_snapshot_bytes: usize,
+    notes_compatible: bool,
     #[cfg(test)]
     fail_next_publish_before_rename: bool,
     #[cfg(test)]
@@ -64,6 +68,22 @@ pub struct DirectoryFdSnapshotStorage {
 
 impl DirectoryFdSnapshotStorage {
     pub fn new(root: File) -> Result<Self, SnapshotStorageError> {
+        Self::new_with_options(root, MAX_SNAPSHOT_BYTES, false)
+    }
+
+    /// Open the Notes object namespace while accepting its existing raw index
+    /// format as revision 1. New replacements use the same durable envelope
+    /// as other snapshots, so the reserved ObjectId and payload bytes survive
+    /// migration without resetting subsequent revisions.
+    pub(crate) fn new_notes_compatible(root: File) -> Result<Self, SnapshotStorageError> {
+        Self::new_with_options(root, MAX_NOTES_SNAPSHOT_BYTES, true)
+    }
+
+    fn new_with_options(
+        root: File,
+        max_snapshot_bytes: usize,
+        notes_compatible: bool,
+    ) -> Result<Self, SnapshotStorageError> {
         ensure_close_on_exec(&root)?;
         let root_identity = capture_root_identity(&root)?;
         reject_path_only_root(&root)?;
@@ -80,6 +100,8 @@ impl DirectoryFdSnapshotStorage {
             lock_file,
             lock_identity,
             fenced: false,
+            max_snapshot_bytes,
+            notes_compatible,
             #[cfg(test)]
             fail_next_publish_before_rename: false,
             #[cfg(test)]
@@ -105,7 +127,13 @@ impl SnapshotStorage for DirectoryFdSnapshotStorage {
         let _directory_lock =
             lock_root(&self.root, &self.root_identity, FlockOperation::LockShared)?;
         self.validate_namespace()?;
-        read_snapshot(&self.root, &self.root_identity, key)
+        read_snapshot(
+            &self.root,
+            &self.root_identity,
+            key,
+            self.max_snapshot_bytes,
+            self.notes_compatible,
+        )
     }
 
     fn compare_and_replace(
@@ -138,7 +166,13 @@ impl SnapshotStorage for DirectoryFdSnapshotStorage {
             return ConditionalWriteOutcome::NotApplied { error };
         }
 
-        let current = match read_snapshot(&self.root, &self.root_identity, key) {
+        let current = match read_snapshot(
+            &self.root,
+            &self.root_identity,
+            key,
+            self.max_snapshot_bytes,
+            self.notes_compatible,
+        ) {
             Ok(current) => current,
             Err(error) => return ConditionalWriteOutcome::NotApplied { error },
         };
@@ -160,6 +194,8 @@ impl SnapshotStorage for DirectoryFdSnapshotStorage {
                 key,
                 new_revision,
                 bytes,
+                self.max_snapshot_bytes,
+                self.notes_compatible,
                 || {
                     self.validate_namespace()?;
                     if fail_before_publish {
@@ -177,6 +213,8 @@ impl SnapshotStorage for DirectoryFdSnapshotStorage {
             key,
             new_revision,
             bytes,
+            self.max_snapshot_bytes,
+            self.notes_compatible,
             || self.validate_namespace(),
         );
         match write_result {
@@ -408,9 +446,11 @@ fn read_snapshot(
     root: &File,
     root_identity: &RootIdentity,
     key: ObjectId,
+    max_snapshot_bytes: usize,
+    notes_compatible: bool,
 ) -> Result<Option<Snapshot>, SnapshotStorageError> {
     require_root_identity(root, root_identity)?;
-    let name = snapshot_name(key);
+    let name = snapshot_file_name(key, notes_compatible);
     let fd = match open_beneath(
         root,
         name.as_str(),
@@ -427,21 +467,52 @@ fn read_snapshot(
         .metadata()
         .map_err(|_| SnapshotStorageError::Unavailable)?
         .len();
-    if total_len < HEADER_LEN {
-        return Err(SnapshotStorageError::InvalidSnapshot);
-    }
-    if total_len > HEADER_LEN + MAX_SNAPSHOT_BYTES as u64 {
+    if total_len > HEADER_LEN + max_snapshot_bytes as u64 {
         return Err(SnapshotStorageError::SnapshotTooLarge);
     }
-
-    let mut header = [0u8; HEADER_LEN as usize];
     let mut reader = file.take(total_len);
+    let mut encoded = Vec::new();
+    let encoded_len = usize::try_from(total_len).map_err(|_| SnapshotStorageError::Unavailable)?;
+    encoded
+        .try_reserve_exact(encoded_len)
+        .map_err(|_| SnapshotStorageError::Unavailable)?;
     reader
-        .read_exact(&mut header)
-        .map_err(|_| SnapshotStorageError::InvalidSnapshot)?;
-    if &header[..FILE_MAGIC.len()] != FILE_MAGIC {
+        .read_to_end(&mut encoded)
+        .map_err(|_| SnapshotStorageError::Unavailable)?;
+    if encoded.len() != encoded_len {
         return Err(SnapshotStorageError::InvalidSnapshot);
     }
+    decode_snapshot_record(encoded, max_snapshot_bytes, notes_compatible).map(Some)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn decode_notes_record(encoded: Vec<u8>) -> Result<Vec<u8>, SnapshotStorageError> {
+    decode_snapshot_record(encoded, MAX_NOTES_SNAPSHOT_BYTES, true).map(|snapshot| snapshot.bytes)
+}
+
+fn decode_snapshot_record(
+    mut encoded: Vec<u8>,
+    max_snapshot_bytes: usize,
+    notes_compatible: bool,
+) -> Result<Snapshot, SnapshotStorageError> {
+    let total_len = u64::try_from(encoded.len()).map_err(|_| SnapshotStorageError::Unavailable)?;
+    if !encoded.starts_with(FILE_MAGIC) {
+        if !notes_compatible {
+            return Err(SnapshotStorageError::InvalidSnapshot);
+        }
+        if encoded.starts_with(FILE_MAGIC_PREFIX) {
+            return Err(SnapshotStorageError::InvalidSnapshot);
+        }
+        if encoded.len() > max_snapshot_bytes {
+            return Err(SnapshotStorageError::SnapshotTooLarge);
+        }
+        let revision = Revision::new(1).ok_or(SnapshotStorageError::InvalidSnapshot)?;
+        return Ok(Snapshot::new(revision, encoded));
+    }
+    if encoded.len() < HEADER_LEN as usize {
+        return Err(SnapshotStorageError::InvalidSnapshot);
+    }
+    let header = &encoded[..HEADER_LEN as usize];
     let revision_raw = u64::from_le_bytes(
         header[8..16]
             .try_into()
@@ -453,7 +524,7 @@ fn read_snapshot(
             .try_into()
             .map_err(|_| SnapshotStorageError::InvalidSnapshot)?,
     );
-    if payload_len > MAX_SNAPSHOT_BYTES as u64 {
+    if payload_len > max_snapshot_bytes as u64 {
         return Err(SnapshotStorageError::SnapshotTooLarge);
     }
     if payload_len.checked_add(HEADER_LEN) != Some(total_len) {
@@ -461,17 +532,11 @@ fn read_snapshot(
     }
     let payload_len_usize =
         usize::try_from(payload_len).map_err(|_| SnapshotStorageError::Unavailable)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(payload_len_usize)
-        .map_err(|_| SnapshotStorageError::Unavailable)?;
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|_| SnapshotStorageError::Unavailable)?;
+    let bytes = encoded.split_off(HEADER_LEN as usize);
     if bytes.len() != payload_len_usize {
         return Err(SnapshotStorageError::InvalidSnapshot);
     }
-    Ok(Some(Snapshot::new(revision, bytes)))
+    Ok(Snapshot::new(revision, bytes))
 }
 
 enum SnapshotWriteFailure {
@@ -491,9 +556,11 @@ fn write_snapshot(
     key: ObjectId,
     revision: Revision,
     bytes: &[u8],
+    max_snapshot_bytes: usize,
+    notes_compatible: bool,
     before_publish: impl FnOnce() -> Result<(), SnapshotStorageError>,
 ) -> Result<(), SnapshotWriteFailure> {
-    if bytes.len() > MAX_SNAPSHOT_BYTES {
+    if bytes.len() > max_snapshot_bytes {
         return Err(SnapshotStorageError::SnapshotTooLarge.into());
     }
     require_root_identity(root, root_identity)?;
@@ -541,7 +608,7 @@ fn write_snapshot(
         return Err(error.into());
     }
 
-    let final_name = snapshot_name(key);
+    let final_name = snapshot_file_name(key, notes_compatible);
     if let Err(error) = require_root_identity(root, root_identity) {
         cleanup(root, &temporary_name);
         return Err(error.into());
@@ -650,6 +717,14 @@ fn validate_publish_target(
 
 fn snapshot_name(key: ObjectId) -> String {
     format!("snapshot-{:016x}", key.0)
+}
+
+fn snapshot_file_name(key: ObjectId, notes_compatible: bool) -> String {
+    if notes_compatible {
+        format!("{:016x}", key.0)
+    } else {
+        snapshot_name(key)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1117,6 +1192,100 @@ mod tests {
         assert_eq!(
             reopened_snapshot,
             Some(Snapshot::new(second_revision, payload.to_vec()))
+        );
+    }
+
+    #[test]
+    fn notes_legacy_payload_reads_as_revision_one_and_migrates_without_changing_bytes() {
+        let directory = TestDirectory::new(0o700);
+        let key = ObjectId(0x4e4f_5445);
+        let legacy = b"NAGI-PROFILE-NOTES\0\x01legacy-index";
+        let legacy_path = directory.path.join(format!("{:016x}", key.0));
+        fs::write(&legacy_path, legacy).expect("write legacy Notes bytes");
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600))
+            .expect("protect legacy Notes object");
+        let non_notes_path = directory.path.join(snapshot_name(key));
+        fs::write(&non_notes_path, legacy).expect("write unrelated raw snapshot fixture");
+        fs::set_permissions(&non_notes_path, fs::Permissions::from_mode(0o600))
+            .expect("protect unrelated fixture");
+        let truncated_header_path = directory.path.join(format!("{:016x}", key.0 + 1));
+        fs::write(&truncated_header_path, FILE_MAGIC_PREFIX)
+            .expect("write truncated Notes envelope fixture");
+        fs::set_permissions(&truncated_header_path, fs::Permissions::from_mode(0o600))
+            .expect("protect truncated fixture");
+
+        let ordinary = DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap();
+        assert_eq!(
+            ordinary.read(key),
+            Err(SnapshotStorageError::InvalidSnapshot),
+            "ordinary snapshot stores must not reinterpret arbitrary raw files"
+        );
+
+        let mut notes =
+            DirectoryFdSnapshotStorage::new_notes_compatible(directory.duplicate_root()).unwrap();
+        assert_eq!(
+            notes.read(ObjectId(key.0 + 1)),
+            Err(SnapshotStorageError::InvalidSnapshot),
+            "a truncated new envelope must not fall back to legacy raw bytes"
+        );
+        let observed = notes.read(key).unwrap().unwrap();
+        assert_eq!(observed.revision.get(), 1);
+        assert_eq!(observed.bytes, legacy);
+        assert_eq!(
+            notes.compare_and_replace(key, Some(observed.revision), b"updated-index"),
+            ConditionalWriteOutcome::Applied {
+                revision: Revision::new(2).unwrap()
+            }
+        );
+        drop(notes);
+
+        let reopened =
+            DirectoryFdSnapshotStorage::new_notes_compatible(directory.duplicate_root()).unwrap();
+        assert_eq!(
+            reopened.read(key),
+            Ok(Some(Snapshot::new(
+                Revision::new(2).unwrap(),
+                b"updated-index".to_vec()
+            )))
+        );
+    }
+
+    #[test]
+    fn notes_snapshot_publish_sync_failure_stays_unknown_until_readback() {
+        let directory = TestDirectory::new(0o700);
+        let key = ObjectId(0x4e4f_5445);
+        let legacy = b"NAGI-PROFILE-NOTES\0\x01legacy-index";
+        let legacy_path = directory.path.join(format!("{:016x}", key.0));
+        fs::write(&legacy_path, legacy).expect("write legacy Notes bytes");
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600))
+            .expect("protect legacy Notes object");
+
+        let mut store =
+            DirectoryFdSnapshotStorage::new_notes_compatible(directory.duplicate_root()).unwrap();
+        let prior = store.read(key).unwrap().unwrap();
+        store.inject_next_directory_sync_failure_after_publish();
+        assert_eq!(
+            store.compare_and_replace(key, Some(prior.revision), b"published-but-unknown"),
+            ConditionalWriteOutcome::OutcomeUnknown {
+                error: SnapshotStorageError::Unavailable
+            }
+        );
+        assert_eq!(
+            store.compare_and_replace(key, Some(prior.revision), b"must-not-retry"),
+            ConditionalWriteOutcome::NotApplied {
+                error: SnapshotStorageError::Unavailable
+            }
+        );
+        drop(store);
+
+        let reopened =
+            DirectoryFdSnapshotStorage::new_notes_compatible(directory.duplicate_root()).unwrap();
+        assert_eq!(
+            reopened.read(key),
+            Ok(Some(Snapshot::new(
+                Revision::new(2).unwrap(),
+                b"published-but-unknown".to_vec()
+            )))
         );
     }
 

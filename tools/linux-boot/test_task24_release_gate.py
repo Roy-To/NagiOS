@@ -8,6 +8,8 @@ from pathlib import Path
 
 from task24_release_gate import (
     EXPECTED_MARKERS,
+    DEVELOPMENT_LOGIN_MARKERS,
+    validate_login_markers,
     EXPECTED_MARKER_COUNT,
     GateError,
     check_rustflags,
@@ -288,6 +290,21 @@ class Task24ReleaseGateTests(unittest.TestCase):
 
         with self.assertRaisesRegex(GateError, "unexpected files"):
             validate_output_files(output_dir, ["build-receipt.json"])
+
+
+class DevelopmentLoginMarkerTests(unittest.TestCase):
+    def test_release_auth_diagnostics_allow_product_events(self):
+        released = b"nagi-init: release Login authenticated\0nagi-init: release Login session committed"
+        self.assertEqual(validate_login_markers(released, "release"),
+                         dict.fromkeys(DEVELOPMENT_LOGIN_MARKERS, 0))
+
+    def test_each_development_auth_marker_fails_the_release_gate(self):
+        for marker in DEVELOPMENT_LOGIN_MARKERS:
+            with self.subTest(marker=marker):
+                data = b"\0" + marker.encode("ascii") + b"\0"
+                with self.assertRaisesRegex(GateError, marker):
+                    validate_login_markers(data, "release")
+                self.assertEqual(validate_login_markers(data, "debug")[marker], 1)
 
 
 if __name__ == "__main__":

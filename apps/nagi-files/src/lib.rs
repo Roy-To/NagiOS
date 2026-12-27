@@ -32,7 +32,10 @@ mod ui;
 
 pub use action_api::{FilesActionApi, FilesActionCall, FilesActionResponse};
 pub use actions::{find_action, ActionDescriptor, ActionRisk, FILES_ACTIONS};
-pub use backend::{FilesOperationScopeToken, FilesystemProvider, ProviderAvailability};
+pub use backend::{
+    FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection, ListingPage,
+    ProviderAvailability, DIRECTORY_PAGE_SIZE,
+};
 pub use canvas::{draw_three_pane, FilesCanvas, FilesCanvasRect};
 pub use capability::{CapabilityAuthorizer, CapabilityGrant, CapabilitySet};
 pub use component::FilesComponent;

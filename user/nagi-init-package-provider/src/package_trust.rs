@@ -11,6 +11,7 @@ use nagi_package::{
     InstallPolicy, InstalledPackage, PackageError, PackageManifest, PackageService, PackageView,
     MAX_PACKAGE_BYTES, MAX_SLOTS,
 };
+use nagi_sdk::app_contract::{AppManifestContract, ManifestDiagnostic};
 use sha2::{Digest, Sha256};
 
 /// An authoritative inventory read can be unavailable or internally invalid.
@@ -440,6 +441,17 @@ pub enum PackageServiceSessionOwnerError {
     PackageBlobReadbackMismatch,
 }
 
+/// A rejected SDK sidecar never contributes to installed authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdkManifestInstallError {
+    Package(PackageServiceSessionOwnerError),
+    InvalidManifest(ManifestDiagnostic),
+    IdentifierMismatch,
+    VersionMismatch,
+    EntrypointMismatch,
+    CapabilitiesMismatch,
+}
+
 #[must_use = "retain the snapshot and validate it through its owning session before use"]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnedPackageInventorySnapshot {
@@ -637,6 +649,62 @@ impl<'key> PackageServiceSessionOwner<'key> {
         let report = self.install(bytes, policy)?;
         self.replace_and_readback_digest_index(index)?;
         Ok(report)
+    }
+
+    /// Install a signed package accompanied by a decoded public SDK manifest.
+    /// Only the signed package is persisted and used as launch authority.
+    /// The sidecar's display-only fields are neither copied nor trusted here.
+    pub fn install_with_sdk_manifest(
+        &mut self,
+        bytes: &[u8],
+        sdk: &AppManifestContract<'_>,
+        policy: InstallPolicy,
+        blobs: &mut dyn InstalledPackageBlobStore,
+        index: &mut dyn InstalledPackageDigestIndex,
+    ) -> Result<nagi_package::InstallReport, SdkManifestInstallError> {
+        use SdkManifestInstallError as Error;
+
+        self.ensure_not_quarantined().map_err(Error::Package)?;
+        let trusted_key = self.trusted_key.ok_or(Error::Package(
+            PackageServiceSessionOwnerError::TrustUnavailable,
+        ))?;
+        let package = PackageView::parse(bytes)
+            .map_err(|error| Error::Package(PackageServiceSessionOwnerError::Package(error)))?;
+        if !package.is_signed_by(trusted_key) {
+            let error = if package.signature().is_empty() {
+                PackageError::SignatureRequired
+            } else {
+                PackageError::InvalidSignature
+            };
+            return Err(Error::Package(PackageServiceSessionOwnerError::Package(
+                error,
+            )));
+        }
+
+        sdk.validate_detailed().map_err(Error::InvalidManifest)?;
+        let signed = package.manifest();
+        if sdk.identity.identifier().as_bytes() != signed.id() {
+            return Err(Error::IdentifierMismatch);
+        }
+        if sdk.identity.version().as_bytes() != signed.version() {
+            return Err(Error::VersionMismatch);
+        }
+        if sdk.entrypoint.target.as_bytes() != signed.entry() {
+            return Err(Error::EntrypointMismatch);
+        }
+        let requested = sdk.requested_capabilities;
+        if signed.grants().count() != requested.len()
+            || !signed.grants().all(|id| {
+                requested
+                    .iter()
+                    .any(|capability| capability.id.as_bytes() == id)
+            })
+        {
+            return Err(Error::CapabilitiesMismatch);
+        }
+
+        self.install_with_persistent_storage(bytes, policy, blobs, index)
+            .map_err(Error::Package)
     }
 
     /// Production install order: authenticate first, persist and read back the
@@ -1240,5 +1308,231 @@ mod unit_tests {
             Err(PackageServiceSessionOwnerError::DigestIndexReadbackMismatch)
         );
         assert!(owner.is_quarantined());
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod index_recovery_tests {
+    use super::*;
+    use crate::linux_package_persistence::LinuxInstalledPackagePersistence;
+    use ed25519_dalek::{Signer, SigningKey};
+    use nagi_package::{build_xapp, SIGNATURE_BYTES};
+    use std::{format, fs, os::unix::fs::MetadataExt, path::PathBuf};
+
+    const APP_ID: &[u8] = b"org.nagi.recovery-fixture";
+    const PEER_ID: &[u8] = b"org.nagi.recovery-peer";
+    const POLICY: InstallPolicy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+
+    struct StoreFixture(PathBuf);
+
+    impl StoreFixture {
+        fn new(scenario: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nagi-index-recovery-{scenario}-{}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn open(&self) -> LinuxInstalledPackagePersistence {
+            let root = fs::File::open(&self.0).unwrap();
+            let uid = root.metadata().unwrap().uid();
+            LinuxInstalledPackagePersistence::from_trusted_directory(root, uid).unwrap()
+        }
+    }
+
+    impl Drop for StoreFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct InterruptedIndex {
+        persistence: LinuxInstalledPackagePersistence,
+        commit_before_interrupt: bool,
+    }
+
+    impl durable_storage_sealed::DigestIndex for InterruptedIndex {}
+
+    impl InstalledPackageDigestIndex for InterruptedIndex {
+        fn replace_snapshot(
+            &mut self,
+            records: &[InstalledPackageDigestRecord],
+        ) -> Result<InstalledPackageDigestIndexCommit, InstalledPackageDigestIndexError> {
+            if self.commit_before_interrupt {
+                self.persistence.replace_snapshot(records)?;
+            }
+            Err(InstalledPackageDigestIndexError::OutcomeUnknown)
+        }
+
+        fn read_snapshot(
+            &self,
+            output: &mut [Option<InstalledPackageDigestRecord>],
+        ) -> Result<InstalledPackageDigestIndexReadback, InstalledPackageDigestIndexError> {
+            self.persistence.read_snapshot(output)
+        }
+    }
+
+    fn signed_fixture(key: &SigningKey, id: &[u8], version: &str) -> Vec<u8> {
+        let id = core::str::from_utf8(id).unwrap();
+        let manifest = format!(
+            "id={id}\nname=Fixture\nversion={version}\nentry=fixture.elf\nsurfaces=compact\n"
+        );
+        let mut bytes = vec![0; 4096];
+        let size = build_xapp(
+            manifest.as_bytes(),
+            version.as_bytes(),
+            b"",
+            b"",
+            b"",
+            &[0; SIGNATURE_BYTES],
+            &mut bytes,
+        )
+        .unwrap();
+        let signed_len = size - SIGNATURE_BYTES;
+        let signature = key.sign(&bytes[..signed_len]).to_bytes();
+        bytes[signed_len..size].copy_from_slice(&signature);
+        bytes.truncate(size);
+        bytes
+    }
+
+    #[test]
+    fn interrupted_index_replace_without_a_commit_restores_the_old_signed_package() {
+        assert_index_recovery("before-commit", false);
+    }
+
+    #[test]
+    fn interrupted_index_replace_after_commit_restores_the_new_signed_package() {
+        assert_index_recovery("after-commit", true);
+    }
+
+    fn assert_index_recovery(scenario: &str, commit_before_interrupt: bool) {
+        let store = StoreFixture::new(scenario);
+        let key = SigningKey::from_bytes(&[0x31; 32]);
+        let public = key.verifying_key().to_bytes();
+        let before = signed_fixture(&key, APP_ID, "1.0.0");
+        let candidate = signed_fixture(&key, APP_ID, "2.0.0");
+        let peer = signed_fixture(&key, PEER_ID, "1.0.0");
+        let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
+        owner
+            .install_with_persistent_storage(&before, POLICY, &mut store.open(), &mut store.open())
+            .unwrap();
+        owner
+            .install_with_persistent_storage(&peer, POLICY, &mut store.open(), &mut store.open())
+            .unwrap();
+        let old_peer_snapshot = owner.capture_for_system_service(&peer, PEER_ID).unwrap();
+        owner
+            .lease_for_system_service_dispatch(&old_peer_snapshot)
+            .unwrap();
+
+        let mut interrupted = InterruptedIndex {
+            persistence: store.open(),
+            commit_before_interrupt,
+        };
+        assert_eq!(
+            owner
+                .install_with_persistent_storage(
+                    &candidate,
+                    POLICY,
+                    &mut store.open(),
+                    &mut interrupted
+                )
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::DigestIndexOutcomeUnknown
+        );
+        assert!(owner.is_quarantined());
+        assert_eq!(
+            owner.read_installed_system_service_package(APP_ID, &store.open()),
+            Err(PackageServiceSessionOwnerError::Quarantined)
+        );
+        assert!(matches!(
+            owner.lease_for_system_service_dispatch(&old_peer_snapshot),
+            Err(PackageServiceSessionOwnerError::PackageDigestUnavailable)
+        ));
+        drop(owner);
+
+        let persistence = store.open();
+        let mut restored = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            POLICY,
+            &persistence,
+            &persistence,
+        )
+        .unwrap();
+        let bytes = restored
+            .read_installed_system_service_package(APP_ID, &persistence)
+            .unwrap();
+        let (expected_bytes, other_bytes, generation) = if commit_before_interrupt {
+            (&candidate, &before, 3)
+        } else {
+            (&before, &candidate, 1)
+        };
+        assert_eq!(&bytes, expected_bytes);
+        let snapshot = restored.capture_for_system_service(&bytes, APP_ID).unwrap();
+        assert_eq!(snapshot.generation(), generation);
+        assert_eq!(
+            restored
+                .read_installed_system_service_package(PEER_ID, &persistence)
+                .unwrap(),
+            peer
+        );
+        assert!(matches!(
+            restored.lease_for_system_service_dispatch(&old_peer_snapshot),
+            Err(PackageServiceSessionOwnerError::OwnerMismatch)
+        ));
+        let peer_snapshot = restored.capture_for_system_service(&peer, PEER_ID).unwrap();
+        assert_eq!(peer_snapshot.generation(), 2);
+        restored
+            .lease_for_system_service_dispatch(&peer_snapshot)
+            .unwrap();
+        assert_eq!(
+            restored
+                .capture_for_system_service(other_bytes, APP_ID)
+                .unwrap_err(),
+            PackageServiceSessionOwnerError::InstalledPackageBytesMismatch
+        );
+
+        if !commit_before_interrupt {
+            restored
+                .install_with_persistent_storage(
+                    &candidate,
+                    POLICY,
+                    &mut store.open(),
+                    &mut store.open(),
+                )
+                .unwrap();
+        }
+
+        let peer_update = signed_fixture(&key, PEER_ID, "2.0.0");
+        restored
+            .install_with_persistent_storage(
+                &peer_update,
+                POLICY,
+                &mut store.open(),
+                &mut store.open(),
+            )
+            .unwrap();
+        drop(restored);
+        let persistence = store.open();
+        let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&public),
+            POLICY,
+            &persistence,
+            &persistence,
+        )
+        .unwrap();
+        for (id, expected_bytes, generation) in [(APP_ID, candidate, 3), (PEER_ID, peer_update, 4)]
+        {
+            let bytes = reopened
+                .read_installed_system_service_package(id, &persistence)
+                .unwrap();
+            assert_eq!(bytes, expected_bytes);
+            let snapshot = reopened.capture_for_system_service(&bytes, id).unwrap();
+            assert_eq!(snapshot.generation(), generation);
+        }
     }
 }

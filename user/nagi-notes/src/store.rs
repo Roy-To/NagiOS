@@ -11,14 +11,24 @@ use nagi_model::ObjectId;
 
 use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::{HostObjectIdSource, ObjectIdSource};
-use crate::markdown::{decode_stored, encode_stored, MarkdownError};
+use crate::markdown::{decode_stored_v1, encode_stored_checked, encode_stored_v1, MarkdownError};
 
 const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+#[path = "store/profile_object.rs"]
+mod profile_object;
+pub use profile_object::{
+    empty_profile_notes_object, NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore,
+};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreError {
     Io(String),
+    Unavailable,
+    SnapshotConflict { current_revision: Option<u64> },
+    SnapshotNotApplied,
+    OutcomeUnknown,
     Corrupt(String),
     RevisionConflict { expected: u64, actual: u64 },
     RevisionOverflow,
@@ -31,6 +41,13 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(message) => write!(f, "storage I/O failed: {message}"),
+            Self::Unavailable => f.write_str("Notes storage is unavailable"),
+            Self::SnapshotConflict { current_revision } => match current_revision {
+                Some(revision) => write!(f, "Notes snapshot changed to revision {revision}"),
+                None => f.write_str("Notes snapshot is no longer present"),
+            },
+            Self::SnapshotNotApplied => f.write_str("Notes snapshot replacement was not applied"),
+            Self::OutcomeUnknown => f.write_str("Notes snapshot replacement outcome is unknown"),
             Self::Corrupt(message) => write!(f, "stored note is invalid: {message}"),
             Self::RevisionConflict { expected, actual } => {
                 write!(f, "revision conflict: expected {expected}, found {actual}")
@@ -247,7 +264,7 @@ impl NoteStore for InMemoryNoteStore {
             .ok_or(StoreError::RevisionOverflow)?;
         let mut saved = note.clone();
         saved.revision = revision;
-        if encode_stored(&saved).len() > MAX_STORED_NOTE_BYTES {
+        if encode_stored_v1(&saved).len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
         }
         versions.push(saved.clone());
@@ -369,7 +386,7 @@ impl HostPreviewStore {
             return Err(StoreError::Corrupt("note exceeds 16 MiB".to_owned()));
         }
         let input = fs::read_to_string(path).map_err(|error| StoreError::Io(error.to_string()))?;
-        let parsed = decode_stored(&input, self.ids.as_ref())
+        let parsed = decode_stored_v1(&input, self.ids.as_ref())
             .map_err(|error| StoreError::Corrupt(error.to_string()))?;
         if parsed.id != id || parsed.revision != revision {
             return Err(StoreError::Corrupt(
@@ -395,7 +412,7 @@ impl HostPreviewStore {
             .ok_or_else(|| StoreError::Io("failed to create note directory".to_owned()))?;
         let mut saved = note.clone();
         saved.revision = revision;
-        let contents = encode_stored(&saved);
+        let contents = encode_stored_v1(&saved);
         if contents.len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
         }
@@ -516,6 +533,16 @@ impl NoteStore for HostPreviewStore {
         saved.revision = revision;
         Ok(saved)
     }
+}
+
+/// The profile store's form of one revision, refused if it would not read back
+/// the same or is larger than one saved note may be.
+pub(crate) fn encode_note_record(note: &NoteDocument) -> Result<String, StoreError> {
+    let encoded = encode_stored_checked(note).map_err(StoreError::InvalidDocument)?;
+    if encoded.len() > MAX_STORED_NOTE_BYTES {
+        return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
+    }
+    Ok(encoded)
 }
 
 fn validate_candidate(note: &NoteDocument, expected_revision: u64) -> Result<(), StoreError> {

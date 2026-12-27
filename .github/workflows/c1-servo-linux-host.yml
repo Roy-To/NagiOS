@@ -1,0 +1,98 @@
+name: Servo S-1 Linux Host probe
+
+on:
+  pull_request:
+    paths:
+      - tools/servo/**
+      - user/nagi-servo-embed-probe/**
+      - .github/workflows/c1-servo-linux-host.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: servo-s1-linux-host-measurement-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  servo-linux-gnu:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Identify runner and prepare GNU-only native inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -Pk "$RUNNER_TEMP"
+          uname -sm
+          lscpu
+          sudo apt-get update
+          native=(
+            clang libclang-dev llvm cmake g++ gperf pkg-config libasound2-dev
+            libdbus-1-dev libegl-dev libgl-dev libgl1-mesa-dri libglib2.0-dev
+            libfontconfig1-dev libfreetype-dev libharfbuzz-dev libudev-dev libunwind-dev
+            libvulkan1 libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+            libxkbcommon-dev libxmu-dev m4 zlib1g-dev strace time xvfb xauth
+          )
+          sudo apt-get install --no-install-recommends -y "${native[@]}"
+          llvm-objdump --version
+          dpkg-query -W -f='${Package}=${Version}\n' "${native[@]}" libc6 libc6-dev
+          python3 -B -m unittest discover -s tools/servo -p test_trace_summary.py
+          source tools/servo/source.env
+          rustup toolchain install "$SERVO_RUST" --profile minimal
+          df -Pk "$RUNNER_TEMP"
+          echo 'musl not built on this runner: target-native C/C++ sysroot, graphics/windowing, font and device libraries, and a verified SpiderMonkey build are not supplied.'
+      - name: Build the fixed upstream Servo GNU reference
+        timeout-minutes: 85
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          if ! tools/servo/build-linux.sh "$work" x86_64-unknown-linux-gnu; then
+            find "$work" -maxdepth 1 -name 'build-*.log' -exec tail -n 80 {} \;
+            exit 1
+          fi
+      - name: Measure the local fixture using CPU rendering
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          report="$RUNNER_TEMP/servo-s1-report"
+          if ! xvfb-run -a tools/servo/measure-linux.sh \
+            "$work/target/x86_64-unknown-linux-gnu/release/servoshell" "$report"; then
+            for log in "$report/servo.log" "$report/trace-servo.log"; do
+              if [[ -f "$log" ]]; then tail -n 80 "$log"; fi
+            done
+            exit 1
+          fi
+          cat "$report"/{size.txt,time.txt,memory.txt,inputs.sha256,frame.sha256}
+          cat "$report/elf.txt"
+          python3 -B tools/servo/trace_summary.py "$report/trace.txt"
+          df -Pk "$RUNNER_TEMP"
+      - name: Render a fixture from a loopback-only HTTPS server
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          report="$RUNNER_TEMP/servo-s1-https"
+          python3 -B -m unittest discover -s tools/servo -p test_local_https.py
+          sudo --preserve-env=RUNNER_TEMP unshare --net bash -euc '
+            ip link set lo up
+            exec runuser -u "$1" -- xvfb-run -a tools/servo/probe-local-https.sh "$2" "$3"
+          ' _ "$(id -un)" "$work/target/x86_64-unknown-linux-gnu/release/servoshell" "$report"
+      - name: Verify an embedded CPU frame in memory
+        if: hashFiles('user/nagi-servo-embed-probe/Cargo.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/servo-s1"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/tools/servo/run-embed-linux.sh"
+          if ! tools/servo/build-linux.sh \
+            "$work" x86_64-unknown-linux-gnu embed-probe; then
+            find "$work" -maxdepth 1 -name 'build-*.log' -exec tail -n 80 {} \;
+            exit 1
+          fi

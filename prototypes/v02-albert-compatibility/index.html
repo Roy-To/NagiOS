@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Albert compatibility fixture</title>
+<style>
+  main { display: grid; grid-template-columns: minmax(0, 40rem); gap: 1rem; }
+  :focus-visible { outline: 3px solid #005eda; }
+</style>
+<main>
+  <h1>Albert compatibility fixture</h1>
+  <p>日本語 IME で「日本語入力」と入力し、候補を確定してから Tab で確認ボタンに移動してください。</p>
+  <form>
+    <label for="phrase">確認用テキスト</label>
+    <input id="phrase" type="text" autocomplete="off">
+    <button>確認</button>
+  </form>
+  <pre id="result" aria-live="polite"></pre>
+</main>
+<script>
+  const fixture = "albert-compatibility-v1";
+  const phrase = document.querySelector("#phrase");
+  const result = document.querySelector("#result");
+  const expected = "日本語入力";
+  let compositionStarts = 0;
+  let compositionEnds = 0;
+  let committedText = "";
+  let transferredText = false;
+  let composing = false;
+  let submitted = false;
+  let stored = false;
+
+  function matchesImeCommit() {
+    return committedText === expected && phrase.value === expected &&
+      !transferredText && compositionStarts === compositionEnds;
+  }
+
+  function showResult() {
+    result.textContent = JSON.stringify({
+      fixture,
+      grid: getComputedStyle(document.querySelector("main")).display === "grid",
+      secureContext: window.isSecureContext,
+      compositionStarts,
+      compositionEnds,
+      submitted,
+      exactCommit: submitted && phrase.value === expected,
+      imeCommitMatched: submitted && matchesImeCommit(),
+      restoredAfterReload: stored
+    }, null, 2);
+  }
+
+  function resetSubmittedInput() {
+    if (!submitted) return;
+    submitted = false;
+    compositionStarts = 0;
+    compositionEnds = 0;
+    committedText = "";
+    transferredText = false;
+    try {
+      sessionStorage.removeItem(fixture);
+    } catch {}
+    showResult();
+  }
+
+  try {
+    const navigation = performance.getEntriesByType("navigation")[0];
+    stored = navigation?.type === "reload" &&
+      sessionStorage.getItem(fixture) === "passed";
+    sessionStorage.removeItem(fixture);
+  } catch {}
+
+  phrase.addEventListener("compositionstart", () => {
+    resetSubmittedInput();
+    compositionStarts += 1;
+    composing = true;
+  });
+  phrase.addEventListener("compositionend", event => {
+    compositionEnds += 1;
+    if (composing) committedText += event.data;
+    composing = false;
+  });
+  phrase.addEventListener("input", resetSubmittedInput);
+  for (const eventName of ["paste", "drop"]) {
+    phrase.addEventListener(eventName, () => {
+      resetSubmittedInput();
+      transferredText = true;
+    });
+  }
+  document.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (composing) return;
+    submitted = true;
+    try {
+      sessionStorage.removeItem(fixture);
+      if (matchesImeCommit()) {
+        sessionStorage.setItem(fixture, "passed");
+      }
+    } catch {}
+    showResult();
+  });
+  showResult();
+</script>

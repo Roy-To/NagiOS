@@ -18,6 +18,7 @@ use serde::Serialize;
 
 const HTML: &str = include_str!("../../preview/index.html");
 const CSS: &str = include_str!("../../preview/app.css");
+const ASK_JS: &str = include_str!("../../preview/ask.js");
 const JS: &str = include_str!("../../preview/app.js");
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
 
@@ -106,6 +107,10 @@ fn handle_connection(mut stream: TcpStream, controller: Arc<HomeController>) {
             respond(&mut stream, 200, "text/css; charset=utf-8", CSS);
             return;
         }
+        ("GET", "/ask.js") => {
+            respond(&mut stream, 200, "text/javascript; charset=utf-8", ASK_JS);
+            return;
+        }
         ("GET", "/app.js") => {
             respond(&mut stream, 200, "text/javascript; charset=utf-8", JS);
             return;
@@ -178,7 +183,9 @@ struct HomePayload {
     strings: BTreeMap<&'static str, String>,
     current_workspace: Option<WorkspacePayload>,
     continuations: Vec<ContinuationPayload>,
+    workspace_unavailable: bool,
     apps: Vec<AppPayload>,
+    apps_incomplete: bool,
     quick_actions: Vec<QuickActionPayload>,
     source_is_fixture: bool,
 }
@@ -346,7 +353,9 @@ fn home_payload(snapshot: HomeSnapshot, locale: Locale) -> HomePayload {
         strings: catalog.all_strings(locale),
         current_workspace,
         continuations,
+        workspace_unavailable: snapshot.workspace_unavailable,
         apps,
+        apps_incomplete: snapshot.apps_incomplete,
         quick_actions,
         source_is_fixture: snapshot.source_is_fixture,
     }
@@ -426,6 +435,7 @@ fn search_payload(response: SearchResponse, locale: Locale) -> SearchPayload {
         .map(|issue| {
             let (kind, message_key) = match issue.kind {
                 ProviderIssueKind::Failed(_) => ("failed", "search.provider_failed"),
+                ProviderIssueKind::Partial { message_key } => ("partial", message_key),
                 ProviderIssueKind::TimedOut => ("timed_out", "search.provider_timeout"),
                 ProviderIssueKind::StartFailed => ("start_failed", "search.provider_failed"),
                 ProviderIssueKind::PermissionDenied => {
@@ -529,15 +539,7 @@ fn availability_label(
     availability: &ActionAvailability,
     locale: Locale,
 ) -> String {
-    let key = match availability {
-        ActionAvailability::Ready => "availability.available",
-        ActionAvailability::HostPreviewOnly => "availability.host_preview",
-        ActionAvailability::ComingSoon { .. } => "availability.coming_soon",
-        ActionAvailability::Unavailable { .. } => "availability.unavailable",
-        ActionAvailability::PermissionRequired { .. } => "availability.permission_required",
-        ActionAvailability::Unlaunchable { .. } => "availability.unlaunchable",
-    };
-    catalog.resolve(key, locale)
+    catalog.resolve(availability.localization_key(), locale)
 }
 
 fn json_response<T: Serialize>(value: &T) -> (u16, String) {

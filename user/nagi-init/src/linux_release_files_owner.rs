@@ -71,8 +71,20 @@ fn serve(
         )?;
         // The provider itself enters the same C1 effect gate for each
         // operation. Do not nest that gate around a provider callback.
+        let mut last_listing_poll = Instant::now();
+        let mut check_listing = || {
+            if stopped.load(Ordering::Acquire) {
+                return Err(revoked());
+            }
+            if last_listing_poll.elapsed() >= POLL_SLICE {
+                child_is_live(child)?;
+                channel_is_live(channel)?;
+                last_listing_poll = Instant::now();
+            }
+            Ok(())
+        };
         let reply = wire::complete_request(request, check_child, |request| {
-            wire::dispatch(&mut service, request)
+            wire::dispatch_with_check(&mut service, request, &mut check_listing)
         })?;
         let frame = wire::encode_message(&reply, wire::MAX_REPLY)
             .or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
@@ -118,6 +130,23 @@ fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
     } else {
         Err(revoked())
     }
+}
+
+fn channel_is_live(channel: &UnixStream) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: channel.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: the channel remains owned for the duration of this zero-time poll.
+    let result = unsafe { libc::poll(&mut fd, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+    }
+    Ok(())
 }
 
 fn wait_socket(channel: &UnixStream, child: &SpawnedProcessPidfd, event: i16) -> io::Result<bool> {
@@ -185,5 +214,21 @@ impl Read for RequestReader<'_> {
                 result => return result,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_channel_close_is_detected_without_waiting_for_another_request() {
+        let (channel, peer) = UnixStream::pair().unwrap();
+        channel_is_live(&channel).unwrap();
+        drop(peer);
+        assert_eq!(
+            channel_is_live(&channel).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

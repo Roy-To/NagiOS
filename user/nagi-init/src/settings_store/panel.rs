@@ -142,7 +142,7 @@ impl SettingsPanel {
         painter.text(
             8,
             6,
-            label("desktop.settings.title"),
+            label("settings.app.title"),
             pixel(ColorRole::TextPrimary),
         );
 
@@ -198,4 +198,5 @@ fn row_at(x: u16, y: u16) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "panel/tests.rs"]
 mod tests;

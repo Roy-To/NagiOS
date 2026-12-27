@@ -1,5 +1,7 @@
+use nagi_package::{PackageView, MAX_PACKAGE_BYTES};
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -77,6 +79,9 @@ fn main() {
         for entry in fs::read_dir(&packages).expect("read acceptance package directory") {
             let path = entry.expect("package entry").path();
             println!("cargo:rerun-if-changed={}", path.display());
+            if path.extension().and_then(|extension| extension.to_str()) == Some("xapp") {
+                validate_package_file(&path);
+            }
         }
     }
     if env::var_os("CARGO_FEATURE_M19_FILES_SEARCH_PRODUCTION").is_some() {
@@ -90,6 +95,7 @@ fn main() {
                 package.display()
             );
         }
+        validate_package_file(&package);
     }
     println!("cargo:rerun-if-env-changed=NAGI_TARGET_CLANG");
     println!("cargo:rerun-if-env-changed=NAGI_MESA_BUILD");
@@ -137,10 +143,9 @@ fn main() {
             .map(PathBuf::from)
             .expect("M16 requires NAGI_M16_PACKAGE from the package service build");
         println!("cargo:rerun-if-changed={}", package.display());
-        let bytes = fs::read(&package).expect("read M16 package artifact");
-        if bytes.is_empty() || bytes.len() > 8192 {
-            panic!("M16 package artifact is empty or oversized");
-        }
+        let bytes = read_bounded_file(&package, MAX_PACKAGE_BYTES)
+            .expect("read bounded M16 package artifact");
+        PackageView::parse(&bytes).expect("M16 package artifact must be a valid XAPP v1 package");
         fs::write(package_output, bytes).expect("stage M16 package artifact");
     } else {
         fs::write(package_output, []).expect("write empty M16 package placeholder");
@@ -925,6 +930,37 @@ fn main() {
             println!("cargo:rustc-link-arg-bin=nagi-init={}", output.display());
         }
     }
+}
+
+fn validate_package_file(path: &std::path::Path) {
+    let bytes = read_bounded_file(path, MAX_PACKAGE_BYTES)
+        .unwrap_or_else(|error| panic!("read bounded XAPP {}: {error}", path.display()));
+    PackageView::parse(&bytes)
+        .unwrap_or_else(|error| panic!("invalid XAPP {}: {error:?}", path.display()));
+}
+
+fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = vec![0; limit];
+    let mut length = 0;
+    while length < limit {
+        let count = file.read(&mut bytes[length..])?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    if length == limit {
+        let mut extra = [0; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input exceeds its byte limit",
+            ));
+        }
+    }
+    bytes.truncate(length);
+    Ok(bytes)
 }
 
 /// Generate `system_fonts.rs`: the pinned fonts from `./nagi fetch`

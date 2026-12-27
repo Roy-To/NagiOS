@@ -167,13 +167,7 @@ impl PasswordPanel {
 }
 
 fn key_byte(code: u16) -> Option<u8> {
-    match code {
-        2..=12 => Some(b"1234567890-"[(code - 2) as usize]),
-        16..=25 => Some(b"qwertyuiop"[(code - 16) as usize]),
-        30..=38 => Some(b"asdfghjkl"[(code - 30) as usize]),
-        44..=50 => Some(b"zxcvbnm"[(code - 44) as usize]),
-        _ => None,
-    }
+    libnagi::keyboard::key_char(code)
 }
 
 #[cfg(test)]

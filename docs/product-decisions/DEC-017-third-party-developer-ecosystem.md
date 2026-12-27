@@ -242,6 +242,18 @@ Bの公開SDK・ユーザー主導・検証の境界を保ちながら、SDK／A
 - **0.3:** Personal Agentが第三者を含むアプリの公開Actionと正規に連携できることを目標とする。権限・安全境界はDEC-001および各Public contractに従う。
 - **1.0:** 公開開発者環境と配布基盤を製品目標とする。具体的な公開範囲、カタログの運用、日程、Acceptanceは別途定める。
 
+## 2026-12-02 — 0.1 XAPP v1 package-size bound
+
+**CONFIRMED for the existing 0.1 XAPP v1 implementation:** the maximum
+serialized package size, including its header, payload sections, and
+signature, is 1,048,576 bytes. The builder, parser, verifier, and bounded
+package readers use one shared limit. Oversized inputs are rejected before
+signature verification, with no more than the limit allocated for the input.
+The XAPP v1 wire layout and signature/trust behavior are unchanged. Earlier
+0.1 readers are not required to accept packages above the previous 65,536-byte
+limit. This does not set a memory-capacity or Target-acceptance guarantee and
+does not settle the format of future Package implementations.
+
 ## PDF Reader / Editorとの整合（2026-11-16）
 
 [DEC-061](DEC-061-first-party-pdf-reader-editor.md)により、純正アプリ拡充の一環としてPDF Reader兼Editorを採用する。通常の閲覧・編集はAI非必須とし、純正・第三者共通のPublic APIで連携する。Acrobat完全互換、全機能初期実装、具体的な技術・提供版は確定しない。 具体的な連携契約・適用版はPROVISIONAL。

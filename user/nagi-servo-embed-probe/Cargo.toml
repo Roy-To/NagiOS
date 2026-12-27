@@ -1,0 +1,11 @@
+[package]
+name = "nagi-servo-embed-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dpi = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+servo = { workspace = true, default-features = false, features = ["bundled"] }
+url = { workspace = true }

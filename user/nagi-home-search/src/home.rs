@@ -71,7 +71,12 @@ pub struct HomeApp {
 pub struct HomeSnapshot {
     pub current_workspace: Option<WorkspaceReference>,
     pub continuations: Vec<ContinuationReference>,
+    /// The workspace and the continuations could not be read, so that both are
+    /// unknown rather than absent. The apps come from another source.
+    pub workspace_unavailable: bool,
     pub apps: Vec<HomeApp>,
+    /// Some apps could not be read, so `apps` may lack installed ones.
+    pub apps_incomplete: bool,
     pub quick_actions: Vec<HomeQuickAction>,
     pub search_action: TypedAction,
     pub intent_action: TypedAction,
@@ -106,15 +111,16 @@ impl HomeController {
         }
     }
 
+    /// Fails only when no apps can be listed. Without the workspace, the
+    /// apps can still be started and searched.
     pub fn snapshot(
         &self,
         locale: Locale,
         capabilities: CapabilityContext,
     ) -> Result<HomeSnapshot, HomeError> {
-        let data = self
-            .data_source
-            .snapshot(&capabilities)
-            .map_err(|_| HomeError::DataSourceUnavailable)?;
+        let data = self.data_source.snapshot(&capabilities);
+        let workspace_unavailable = data.is_err();
+        let data = data.unwrap_or_default();
         let current_workspace = data
             .current_workspace
             .filter(|workspace| capabilities.allows(workspace.visibility_capability.as_ref()));
@@ -134,10 +140,9 @@ impl HomeController {
                 item
             })
             .collect();
-        let apps = self
-            .app_registry
-            .list()
-            .map_err(HomeError::Registry)?
+        let listing = self.app_registry.available().map_err(HomeError::Registry)?;
+        let apps = listing
+            .apps
             .into_iter()
             .map(|descriptor| {
                 let action_availability =
@@ -181,7 +186,12 @@ impl HomeController {
                     }
                 } else {
                     ActionAvailability::Unavailable {
-                        reason_key: "home.no_workspace".to_owned(),
+                        reason_key: if workspace_unavailable {
+                            "home.workspace_unavailable"
+                        } else {
+                            "home.no_workspace"
+                        }
+                        .to_owned(),
                     }
                 },
             },
@@ -197,7 +207,9 @@ impl HomeController {
         Ok(HomeSnapshot {
             current_workspace,
             continuations,
+            workspace_unavailable,
             apps,
+            apps_incomplete: listing.incomplete,
             quick_actions,
             search_action: TypedAction::OpenSearch,
             intent_action: TypedAction::OpenIntentEntry,
@@ -232,11 +244,18 @@ mod tests {
 
     use nagi_model::{AppId, WorkspaceId};
 
-    use crate::fixtures::{demo_app_registry, demo_home_source, demo_search_providers};
-    use crate::search::{SearchContext, SearchCoordinator, SearchQuery, SearchRequestId};
+    use crate::fixtures::{
+        demo_app_registry, demo_home_source, demo_search_providers,
+        demo_search_providers_for_registry, FixtureHomeSource,
+    };
+    use crate::registry::{AppDescriptor, AppRegistry, RegistryError};
+    use crate::search::{
+        ProviderDescriptor, ProviderError, ProviderId, ProviderIssueKind, SearchCandidate,
+        SearchContext, SearchCoordinator, SearchProvider, SearchQuery, SearchRequestId,
+    };
     use crate::{CapabilityContext, CapabilityId};
 
-    use super::HomeController;
+    use super::{HomeController, HomeError};
 
     fn controller() -> HomeController {
         let providers = demo_search_providers();
@@ -260,6 +279,94 @@ mod tests {
         );
         assert_eq!(snapshot.apps.len(), 8);
         assert!(snapshot.source_is_fixture);
+    }
+
+    fn home_with(source: FixtureHomeSource, registry: Arc<dyn AppRegistry>) -> HomeController {
+        HomeController::new(
+            registry,
+            Arc::new(source),
+            Arc::new(SearchCoordinator::new(Duration::from_millis(100), 200)),
+            Vec::new(),
+            true,
+        )
+    }
+
+    #[test]
+    fn apps_are_listed_as_before_when_the_workspace_cannot_be_read() {
+        // With and without the right to start apps.
+        for capabilities in [
+            crate::fixtures::demo_capabilities(),
+            CapabilityContext::default(),
+        ] {
+            let read = |source| {
+                home_with(source, Arc::new(demo_app_registry()))
+                    .snapshot(crate::Locale::JaJp, capabilities.clone())
+                    .unwrap()
+            };
+            let expected = read(FixtureHomeSource::new(super::HomeData::default()));
+            let actual = read(FixtureHomeSource::failing());
+            assert_eq!(actual.apps.len(), 8);
+            assert_eq!(actual.apps, expected.apps);
+            assert_eq!(actual.search_action, crate::TypedAction::OpenSearch);
+            assert!(actual.current_workspace.is_none() && actual.continuations.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_read_is_not_reported_as_absent() {
+        for (source, unavailable, reason) in [
+            (
+                FixtureHomeSource::failing(),
+                true,
+                "home.workspace_unavailable",
+            ),
+            (
+                FixtureHomeSource::new(super::HomeData::default()),
+                false,
+                "home.no_workspace",
+            ),
+        ] {
+            let snapshot = home_with(source, Arc::new(demo_app_registry()))
+                .snapshot(crate::Locale::EnUs, crate::fixtures::demo_capabilities())
+                .unwrap();
+            assert_eq!(snapshot.workspace_unavailable, unavailable);
+            let open = &snapshot.quick_actions[0];
+            assert_eq!(open.localization_key, "home.open_workspace");
+            assert_eq!(open.action, None);
+            assert_eq!(
+                open.availability,
+                crate::ActionAvailability::Unavailable {
+                    reason_key: reason.to_owned()
+                }
+            );
+        }
+        // One the user may not see is not named as a failure either.
+        let hidden = controller()
+            .snapshot(crate::Locale::EnUs, CapabilityContext::default())
+            .unwrap();
+        assert!(hidden.current_workspace.is_none() && !hidden.workspace_unavailable);
+    }
+
+    struct FailingRegistry;
+
+    impl AppRegistry for FailingRegistry {
+        fn list(&self) -> Result<Vec<AppDescriptor>, RegistryError> {
+            Err(RegistryError::BackendUnavailable)
+        }
+    }
+
+    #[test]
+    fn a_failed_app_list_is_reported_whether_or_not_the_workspace_was_read() {
+        for source in [
+            FixtureHomeSource::failing(),
+            FixtureHomeSource::new(super::HomeData::default()),
+        ] {
+            assert_eq!(
+                home_with(source, Arc::new(FailingRegistry))
+                    .snapshot(crate::Locale::EnUs, crate::fixtures::demo_capabilities()),
+                Err(HomeError::Registry(RegistryError::BackendUnavailable))
+            );
+        }
     }
 
     #[test]
@@ -298,6 +405,58 @@ mod tests {
             .any(|result| result.title.contains("東京")));
     }
 
+    struct DisabledAiSearchProvider;
+
+    impl SearchProvider for DisabledAiSearchProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: ProviderId::new("ai.semantic").unwrap(),
+                priority: 0,
+                required_capability: None,
+            }
+        }
+
+        fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+            Err(ProviderError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn home_lexical_search_works_when_the_ai_provider_is_disabled() {
+        let registry: Arc<dyn AppRegistry> = Arc::new(demo_app_registry());
+        let mut providers = demo_search_providers_for_registry(Arc::clone(&registry));
+        providers.push(Arc::new(DisabledAiSearchProvider));
+        let home = HomeController::new(
+            registry,
+            Arc::new(demo_home_source()),
+            Arc::new(SearchCoordinator::new(Duration::from_millis(100), 200)),
+            providers,
+            true,
+        );
+        let request = SearchQuery::new(
+            "東京",
+            SearchRequestId(2),
+            SearchContext {
+                current_workspace: Some(WorkspaceId(42)),
+                current_app: Some(AppId::from_identifier(b"com.nagi.home")),
+                now_unix_seconds: 1_800_000_000,
+            },
+            crate::fixtures::demo_capabilities(),
+            crate::Locale::JaJp,
+        );
+
+        let results = home.search(request).unwrap();
+
+        assert!(results
+            .results
+            .iter()
+            .any(|result| result.title.contains("東京")));
+        assert!(results.provider_issues.iter().any(|issue| {
+            issue.provider_id.as_str() == "ai.semantic"
+                && issue.kind == ProviderIssueKind::Failed(ProviderError::Unavailable)
+        }));
+    }
+
     #[test]
     fn home_drops_workspace_and_continuation_metadata_without_visibility_rights() {
         let private = CapabilityId::new("workspaces.private.read").unwrap();
@@ -312,7 +471,7 @@ mod tests {
             }),
             continuations: vec![super::ContinuationReference {
                 object_id: nagi_model::ObjectId(99),
-                app_id: AppId::from_identifier(b"com.nagi.notes"),
+                app_id: AppId::from_identifier(b"org.nagi.notes"),
                 title: "Secret note title".to_owned(),
                 subtitle: None,
                 workspace_id: Some(WorkspaceId(99)),
