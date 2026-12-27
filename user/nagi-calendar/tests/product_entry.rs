@@ -124,11 +124,23 @@ fn unavailable_product_store_fails_closed_before_any_calendar_state_is_claimed()
 }
 
 #[test]
-fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
-    use nagi_desktop_surface_contract::{SurfaceClientConfig, SurfaceOwnerBinding, SurfaceServer};
+fn inherited_surface_shows_unavailable_storage_and_accepts_its_close_button() {
+    use nagi_desktop_surface_contract::{
+        InputSecurityMode, SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding,
+        SurfaceServer,
+    };
     use nagi_localization::Locale;
+    use std::io::{ErrorKind, Read};
+    use std::time::Duration;
 
     let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+    app_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut close_observer = desktop_stream.try_clone().unwrap();
+    close_observer
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
     let ready = nagi_desktop_surface_contract::SurfaceReady {
         surface_id: 19,
         surface_generation: 7,
@@ -143,6 +155,7 @@ fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
     };
     let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
     server.initialize().unwrap();
+    server.focus(1).unwrap();
 
     let mut runtime = CalendarProductRuntime::from_inherited_stream(app_stream).unwrap();
     assert_eq!(runtime.surface_ready(), ready);
@@ -151,10 +164,49 @@ fn inherited_desktop_surface_is_server_assigned_and_keeps_store_unavailable() {
     let server_worker = std::thread::spawn(move || {
         let mut server = server;
         while server.receive_frame().unwrap() != Some(true) {}
-        server.presented_frame().unwrap().clone()
+        let frame = server.presented_frame().unwrap().clone();
+        let mut send_pointer = |button, pressed, x, y| {
+            assert!(server
+                .dispatch_input(
+                    InputSecurityMode::Ordinary,
+                    SurfaceInputKind::PointerButton {
+                        button,
+                        pressed,
+                        x,
+                        y
+                    },
+                )
+                .unwrap());
+        };
+        let mut buffer = [0];
+        for (button, pressed, x, y) in [
+            (2, true, 240, 185),
+            (1, false, 240, 185),
+            (1, true, 12, 185),
+        ] {
+            send_pointer(button, pressed, x, y);
+            let observed = close_observer.read(&mut buffer);
+            assert!(
+                matches!(observed, Err(ref error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+                "invalid pointer input changed the channel state: {observed:?}"
+            );
+        }
+        send_pointer(1, true, 240, 185);
+        close_observer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(close_observer.read(&mut buffer).unwrap(), 0);
+        frame
     });
     assert_eq!(runtime.present_unavailable_screen(Locale::JaJp).unwrap(), 1);
+    runtime.wait_until_closed().unwrap();
     let frame = server_worker.join().unwrap();
+    let border = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Border);
+    let border_offset = (182 * 320 + 236) * 4;
+    assert_eq!(
+        &frame.pixels[border_offset..border_offset + 4],
+        &[border.red, border.green, border.blue, border.alpha]
+    );
     assert_eq!((frame.width, frame.height), (320, 200));
     assert_eq!(frame.pixels.len(), 320 * 200 * 4);
 }

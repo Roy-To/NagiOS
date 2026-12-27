@@ -150,6 +150,39 @@ fn pointer_rows_match_the_visible_slice_and_exclude_the_list_border() {
 }
 
 #[test]
+fn a_pointer_cannot_open_a_row_whose_title_does_not_fit() {
+    let (snapshot, events) = stored(1, "");
+    for height in [100, 20] {
+        let view = draw((34, height), Locale::EnUs, &events);
+        assert!(!view.shows_selection);
+        assert!(
+            view.pointer_rows.is_empty(),
+            "unnamed row is actionable at {height}px"
+        );
+    }
+    let real_click = SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed: true,
+        x: 10,
+        y: 6,
+    };
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (34, 20),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let _ = next_frame(&[]);
+        },
+        &[real_click, escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
 fn primary_click_opens_the_event_whose_title_is_drawn() {
     let (snapshot, events) = stored(3, "");
     let (owner, ended) = run_product_with_inputs(
@@ -317,4 +350,169 @@ fn agenda_pointer_footer_draws_catalog_labels_in_both_languages() {
             assert!(pointer_contains(target, x as u16, y as u16));
         }
     }
+}
+
+#[test]
+fn narrow_calendar_keeps_a_safe_pointer_exit_in_each_view() {
+    use crate::initial_screen::{pointer_bar, pointer_content};
+
+    let ready = SurfaceReady {
+        surface_id: 1,
+        surface_generation: 1,
+        max_width: 260,
+        max_height: 200,
+    };
+    let content = pointer_content(ready).expect("a compact footer can fit");
+    for (choices, expected) in [
+        (
+            [
+                (105, "calendar.pointer.previous_day"),
+                (106, "calendar.pointer.next_day"),
+                (49, "calendar.pointer.new"),
+                (1, "calendar.pointer.close"),
+            ],
+            1,
+        ),
+        (
+            [
+                (1, "calendar.pointer.cancel"),
+                (108, "calendar.pointer.next_field"),
+                (103, "calendar.pointer.previous_field"),
+                (28, "calendar.pointer.save"),
+            ],
+            1,
+        ),
+        (
+            [
+                (0, "calendar.pointer.keep"),
+                (0, ""),
+                (0, ""),
+                (1, "calendar.pointer.discard"),
+            ],
+            0,
+        ),
+    ] {
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut frame = InitialFrame {
+                width: content.max_width,
+                height: content.max_height,
+                rgba8: vec![
+                    0;
+                    usize::from(content.max_width) * usize::from(content.max_height) * 4
+                ],
+            };
+            let targets = pointer_bar(&mut frame, locale, &choices);
+            let [(code, bounds)] = targets.as_slice() else {
+                panic!("the compact footer should expose one safe control");
+            };
+            assert_eq!(*code, expected);
+            assert_eq!(frame.height, ready.max_height);
+            let label = choices
+                .iter()
+                .find(|&&(code, _)| code == expected)
+                .unwrap()
+                .1;
+            let (x, y) = find(&frame, text(locale, label), ColorRole::TextSecondary).unwrap();
+            assert!(pointer_contains(*bounds, x as u16, y as u16));
+        }
+    }
+}
+
+#[test]
+fn narrow_agenda_scrolls_to_a_hidden_row_and_closes_with_the_pointer() {
+    let (snapshot, events) = stored(2, "");
+    let close = text(Locale::EnUs, "calendar.pointer.close");
+    let (owner, ended) = run_product_with_inputs(
+        (260, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let initial = next_frame(&[]);
+            assert!(find(&initial, &events[1].draft.title, ColorRole::TextPrimary).is_none());
+            let (x, y) = find(&initial, &events[0].draft.title, ColorRole::TextPrimary).unwrap();
+            let scrolled = next_frame(&[SurfaceInputKind::PointerWheel {
+                x: x as u16,
+                y: y as u16,
+                horizontal: 0,
+                vertical: -120,
+            }]);
+            assert_selected_row_visible(&scrolled, &events[1], "compact agenda scroll");
+            assert!(find(&scrolled, close, ColorRole::TextSecondary).is_some());
+        },
+        &[SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 18,
+            y: 190,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
+fn editor_pointer_targets_use_the_fields_drawn_at_each_surface_size() {
+    use crate::initial_screen::event_editor_view;
+
+    let editor = editor("Plan1", 3);
+    for locale in LOCALES {
+        for height in [200, 112, 20] {
+            let view = event_editor_view(ready(320, height), locale, &editor, true, None);
+            assert!(view.pointer_fields.iter().any(|&(index, _)| index == 3));
+            for &(index, rect) in &view.pointer_fields {
+                let label = text(locale, LABELS[index]);
+                let (x, y) = find(&view.frame, label, ColorRole::TextSecondary).unwrap();
+                assert!(pointer_contains(rect, x as u16, y as u16));
+                assert!(!pointer_contains(rect, (rect.x - 1) as u16, y as u16));
+            }
+        }
+        let question = event_editor_view(
+            ready(320, 200),
+            locale,
+            &editor,
+            true,
+            Some(EditorError::DiscardAsked),
+        );
+        assert!(question.pointer_fields.is_empty());
+        let tiny = event_editor_view(ready(34, 20), locale, &editor, true, None);
+        assert!(tiny.pointer_fields.is_empty());
+    }
+}
+
+#[test]
+fn primary_pointer_press_focuses_the_drawn_calendar_editor_field() {
+    let (snapshot, _) = stored(0, "");
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let press = |x, y, button, pressed| SurfaceInputKind::PointerButton {
+        button,
+        pressed,
+        x: x as u16,
+        y: y as u16,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let new = text(Locale::EnUs, "calendar.pointer.new");
+            let (x, y) = find(&agenda, new, ColorRole::TextSecondary).unwrap();
+            let form = next_frame(&[press(x, y, 1, true)]);
+            let label = text(Locale::EnUs, LABELS[3]);
+            let (x, y) = find(&form, label, ColorRole::TextSecondary).unwrap();
+            assert_ne!(pixel(&form, 8, y), Some(rgba(ColorRole::Border)));
+            let focused = next_frame(&[
+                press(x, y, 1, false),
+                press(x, y, 2, true),
+                press(x, y, 1, true),
+            ]);
+            let (_, y) = find(&focused, label, ColorRole::TextSecondary).unwrap();
+            assert_eq!(pixel(&focused, 8, y), Some(rgba(ColorRole::Border)));
+            let _ = next_frame(&[escape]);
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
 }
