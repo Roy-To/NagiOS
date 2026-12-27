@@ -48,6 +48,8 @@ DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
 POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
 NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
 HOME_FOOTER_BORDER = bytes((207, 219, 220))  # Home uses the light UI palette.
+# Desktop may reserve 24 pixels below the Home child for notifications.
+HOME_SURFACE_HEIGHTS = (200, 176)
 APP_INPUT_CAPTURES = {
     "calendar": ("calendar-empty", "calendar-saved", "calendar-closed"),
     "files": ("files", "files-created", "files-closed"),
@@ -305,17 +307,18 @@ def home_footer_point(frame: bytes) -> tuple[int, int]:
     pixel = l9_surface_pixels(frame)
     targets = []
     if pixel is not None:
-        first = None
-        # The final footer button starts 16px from the bottom. Check both
-        # horizontal borders so a single stray border row cannot be clicked.
-        for x in range(320):
-            border = pixel(x, 184) == pixel(x, 196) == HOME_FOOTER_BORDER
-            if border and first is None:
-                first = x
-            elif not border and first is not None:
-                if x - first >= 12:
-                    targets.append(((first + x) // 2, 190))
-                first = None
+        for height in HOME_SURFACE_HEIGHTS:
+            first = None
+            # The final footer button starts 16px from the child bottom. Both
+            # horizontal borders must match at the same candidate height.
+            for x in range(321):
+                border = x < 320 and pixel(x, height - 16) == pixel(x, height - 4) == HOME_FOOTER_BORDER
+                if border and first is None:
+                    first = x
+                elif not border and first is not None:
+                    if x - first >= 12:
+                        targets.append(((first + x) // 2, height - 10))
+                    first = None
     if len(targets) != 1:
         raise FlowError("expected exactly one complete Home or Search footer button")
     return targets[0]

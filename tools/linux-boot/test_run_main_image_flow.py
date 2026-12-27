@@ -327,6 +327,25 @@ class HomeInputTests(unittest.TestCase):
         with self.assertRaisesRegex(flow.FlowError, "exactly one"):
             flow.home_footer_point(ppm())
 
+    def test_footer_finds_the_short_home_surface_and_rejects_both_heights(self):
+        width = 320
+        frame = bytearray(width * 200 * 3)
+        border = flow.HOME_FOOTER_BORDER
+
+        def add_button(top):
+            for y in (top, top + 12):
+                start = (y * width + 104) * 3
+                frame[start:start + 30 * 3] = border * 30
+
+        def ppm():
+            return b"P6\n320 200\n255\n" + frame
+
+        add_button(160)
+        self.assertEqual(flow.home_footer_point(ppm()), (119, 166))
+        add_button(184)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one"):
+            flow.home_footer_point(ppm())
+
     def test_home_pointer_uses_the_drawn_controls_to_visit_and_leave_search(self):
         guest = Mock(run=Path("fixture"))
         guest.home_footer.side_effect = [(108, 190), (128, 190)]
