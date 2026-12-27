@@ -62,6 +62,27 @@ class SameBootEvidenceTests(unittest.TestCase):
                 run.start.assert_called_once_with(1)
                 guest.stop.assert_called_once()
 
+    def test_descriptor_counts_distinguish_a_transient_from_persistent_growth(self):
+        for late, expected in (
+            ([31, 32, 31, 31], True),
+            ([31, 31, 31, 32], False),
+            ([31, 31, 32, 32], False),
+            ([32, 32, 32, 31], False),
+        ):
+            with self.subTest(late=late):
+                run = LongRun(Path("unused"), Path("unused"), "en", 11)
+                guest = Mock(last=b"desktop")
+                guest.settle.side_effect = [b"app", b"desktop"] * 12
+                run.start = Mock(return_value=(guest, {}))
+                counts = [31] * 9 + late
+                with patch("run_main_image_longrun.qemu_resources",
+                           side_effect=[(100, count) for count in counts]):
+                    run.same_boot_part()
+                self.assertIs(run.checks["host QEMU descriptors return to their baseline"],
+                              expected)
+                self.assertEqual([sample["open_fds"] for sample in run.same_boot_samples],
+                                 counts)
+
     def test_growth_in_one_process_is_reported_separately(self):
         run = LongRun(Path("unused"), Path("unused"), "en", 11)
         guest = Mock(last=b"desktop")

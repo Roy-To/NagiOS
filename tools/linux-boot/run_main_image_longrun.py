@@ -365,9 +365,12 @@ class LongRun:
             statistics.median(sample["rss_kib"] for sample in late)
             <= 1.25 * statistics.median(sample["rss_kib"] for sample in early)
         )
+        descriptor_baseline = statistics.median(sample["open_fds"] for sample in early)
+        late_descriptors = [sample["open_fds"] for sample in late]
+        # Allow an isolated excursion only if the count returns to baseline.
         self.checks["host QEMU descriptors return to their baseline"] = (
-            max(sample["open_fds"] for sample in late)
-            <= max(sample["open_fds"] for sample in early)
+            sum(count > descriptor_baseline for count in late_descriptors) <= 1
+            and late_descriptors[-1] <= descriptor_baseline
         )
 
     def run(self, expected_source: str, *, measure_same_boot: bool = False) -> dict:
