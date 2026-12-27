@@ -5,8 +5,8 @@ use nagi_installer::{
 };
 use nagi_sdk::app_contract::{
     AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion, ContractVersion,
-    DisplayName, EntrypointKind, StateCompatibility, APP_MANIFEST_SCHEMA_VERSION, EN_US,
-    SDK_CONTRACT_VERSION,
+    DisplayName, EntrypointKind, ManifestDiagnostic, StateCompatibility,
+    APP_MANIFEST_SCHEMA_VERSION, EN_US, SDK_CONTRACT_VERSION,
 };
 use std::{
     fs,
@@ -94,26 +94,20 @@ fn assert_active(installer: &Installer, version: &str) {
 }
 
 #[test]
-fn oversized_core_components_fail_at_sdk_and_fake_metadata_boundaries() {
+fn oversized_core_components_share_the_sdk_and_metadata_version_diagnostic() {
     for version in [
         "18446744073709551616.0.0",
         "0.18446744073709551616.0",
         "0.0.18446744073709551616",
     ] {
-        let manifest = manifest(version);
-        assert!(
-            manifest.validate().is_ok(),
-            "SDK syntax fixture must be valid"
-        );
-        assert_eq!(
-            AppSdkManifestAdapter.adapt(&manifest).unwrap_err().kind(),
-            ErrorKind::InvalidMetadata
-        );
+        let reason =
+            AppIdentity::new_detailed(APP, version, AppOrigin::ThirdParty, None).unwrap_err();
+        assert_eq!(reason, ManifestDiagnostic::InvalidVersion);
         let projected = FakeAdapter.adapt(version).unwrap();
-        assert_eq!(
-            projected.validate().unwrap_err().kind(),
-            ErrorKind::InvalidMetadata
-        );
+        assert!(matches!(
+            projected.validate(),
+            Err(InstallerError::InvalidMetadata(message)) if message == reason.to_string()
+        ));
         assert_eq!(
             package(version).unwrap_err().kind(),
             ErrorKind::InvalidMetadata
