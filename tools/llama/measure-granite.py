@@ -11,6 +11,7 @@ import re
 import socket
 from statistics import median
 import subprocess
+import tempfile
 import time
 import tomllib
 from urllib.error import URLError
@@ -48,16 +49,20 @@ def fetch_model(cache, model):
         return target
 
     url = f'{model["repository"]}/resolve/{model["revision"]}/{model["file_name"]}'
-    partial = target.with_suffix(".gguf.part")
-    with urlopen(url, timeout=90) as source, partial.open("wb") as destination:
-        remaining = model["size_bytes"]
-        while chunk := source.read(1024 * 1024):
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise ValueError("Granite download exceeds the model lock size")
-            destination.write(chunk)
-    verify_model(partial, model)
-    partial.replace(target)
+    with tempfile.TemporaryDirectory(dir=cache, prefix=".granite-download-") as staging:
+        partial = Path(staging) / target.name
+        with urlopen(url, timeout=90) as source, partial.open("xb") as destination:
+            remaining = model["size_bytes"]
+            while chunk := source.read(1024 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Granite download exceeds the model lock size")
+                destination.write(chunk)
+        verify_model(partial, model)
+        try:
+            os.link(partial, target)
+        except FileExistsError:
+            verify_model(target, model)
     return target
 
 
@@ -71,16 +76,20 @@ def response(url, payload=None, timeout=120):
 
 def wait_ready(url, process):
     deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         if process.poll() is not None:
-            raise RuntimeError(f"llama-server exited before ready ({process.returncode})")
+            break
         try:
-            with response(url + "/health", timeout=1) as stream:
+            with response(url + "/health", timeout=min(1, remaining)) as stream:
                 if json.load(stream).get("status") == "ok":
-                    return
+                    if process.poll() is None and time.monotonic() < deadline:
+                        return
+                    break
         except (URLError, TimeoutError):
             pass
         time.sleep(0.05)
+    if process.returncode is not None:
+        raise RuntimeError(f"llama-server exited before ready ({process.returncode})")
     raise TimeoutError("llama-server did not become ready")
 
 
@@ -99,18 +108,34 @@ def completion(url, prompt, output_limit=64):
             if payload == b"[DONE]":
                 break
             message = json.loads(payload)
-            if first is None and message.get("content"):
+            if timings is not None or not isinstance(message, dict):
+                raise RuntimeError("invalid completion event")
+            content = message.get("content", "")
+            stop = message.get("stop", False)
+            if not isinstance(content, str) or type(stop) is not bool:
+                raise RuntimeError("invalid completion event")
+            if first is None and content:
                 first = time.monotonic() - started
-            if message.get("stop"):
+            if stop:
                 timings = message.get("timings")
-    if first is None or not timings or timings.get("predicted_n", 0) < 1:
+                if first is None or not isinstance(timings, dict):
+                    raise RuntimeError("invalid completion event")
+    if timings is None:
         raise RuntimeError("completion did not contain text and final token measurements")
+    input_tokens = timings.get("prompt_n")
+    output_tokens = timings.get("predicted_n")
+    if (type(input_tokens) is not int or input_tokens < 1
+            or type(output_tokens) is not int or not 1 <= output_tokens <= output_limit):
+        raise RuntimeError("invalid completion token counts")
+    rate = timings.get("predicted_per_second")
+    if type(rate) not in (int, float) or not 0 < rate < float("inf"):
+        raise RuntimeError("invalid completion token rate")
     return {
         "first_text_seconds": round(first, 4),
         "completion_seconds": round(time.monotonic() - started, 4),
-        "input_tokens": timings["prompt_n"],
-        "output_tokens": timings["predicted_n"],
-        "output_tokens_per_second": timings["predicted_per_second"],
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "output_tokens_per_second": rate,
     }
 
 
@@ -143,7 +168,12 @@ def memory_status(pid):
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
         key, _, values = line.partition(":")
         if key in requested:
-            result[key] = int(values.split()[0])
+            match = re.fullmatch(r"([0-9]+)\s+kB", values.strip())
+            if match is None or key in result:
+                raise RuntimeError(f"invalid process memory sample for {key}")
+            result[key] = int(match[1])
+    if requested != result.keys():
+        raise RuntimeError("invalid process memory sample: missing RSS fields")
     return result
 
 
@@ -165,7 +195,7 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, e
         "--n-gpu-layers", "0", "--threads", str(threads), "--ctx-size", "1024",
         "--parallel", "1", "--no-webui", "--no-warmup", "--log-verbosity", "4", *engine_args,
     ]
-    with (cache / "llama-server.log").open("wb") as log:
+    with (cache / "llama-server.log").open("xb") as log:
         started = time.monotonic()
         process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -176,7 +206,10 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, e
             for label, question in prompts:
                 template_request = {"messages": [{"role": "user", "content": question}]}
                 with response(url + "/apply-template", template_request) as stream:
-                    prompt = json.load(stream)["prompt"]
+                    template = json.load(stream)
+                prompt = template.get("prompt") if isinstance(template, dict) else None
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise RuntimeError("invalid templated prompt from llama-server")
                 metrics = completion(url, prompt, output_limit)
                 metrics.update(prompt=label, sequence=len(results) + 1)
                 results.append(metrics)
@@ -218,6 +251,15 @@ def gguf_metadata(log):
 def measure_matrix(configs, model, cache):
     cases = {key: [] for key in configs}
     metadata = {}
+    directories = {
+        (profile, threads, repeat): cache / f"{profile}-{threads}-{repeat + 1}"
+        for profile, threads in configs
+        for repeat in range(3)
+    }
+    for directory in directories.values():
+        log = directory / "llama-server.log"
+        if os.path.lexists(log):
+            raise FileExistsError(f"measurement log already exists: {log}")
     for repeat in range(3):
         # Alternate case order and prompt order on the same runner.
         order = list(cases)
@@ -225,15 +267,16 @@ def measure_matrix(configs, model, cache):
             order.reverse()
         for profile, threads in order:
             prompts = LENGTH_PROMPTS if repeat % 2 == 0 else LENGTH_PROMPTS[::-1]
-            trial = cache / f"{profile}-{threads}-{repeat + 1}"
+            trial = directories[profile, threads, repeat]
             trial.mkdir(exist_ok=True)
             server, engine_args = configs[profile, threads]
             result = measure(server, model, trial, threads, prompts, 16, engine_args)
             log = (trial / "llama-server.log").read_text(errors="replace")
             result["weight_buffers_mib"] = weight_buffers(log)
+            current_metadata = gguf_metadata(log)
+            if metadata.setdefault(profile, current_metadata) != current_metadata:
+                raise RuntimeError(f"inconsistent GGUF loader metadata for {profile}")
             cases[profile, threads].append(result)
-            if profile not in metadata:
-                metadata[profile] = gguf_metadata(log)
     matrix = []
     for (profile, threads), trials in cases.items():
         line = {
@@ -267,36 +310,55 @@ def main():
     parser.add_argument("--avx2-server", type=Path, help="include verified AVX2 executable in the matrix")
     parser.add_argument("--model", type=Path, help="use a local model that matches the lock")
     args = parser.parse_args()
+    if args.avx2_server and not args.matrix:
+        parser.error("--avx2-server requires --matrix")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("measurements require an x86_64 Linux host")
+
+    def executable(path, argument):
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved.is_file() and os.access(resolved, os.X_OK):
+                return resolved
+        except (OSError, RuntimeError):
+            pass
+        parser.error(f"{argument} must name a regular executable")
+
+    server = executable(args.server, "--server")
+    avx2_server = executable(args.avx2_server, "--avx2-server") if args.avx2_server else None
+    machine_info = machine()
+    if (args.compare_repack or avx2_server is not None) and not AVX2_FLAGS.issubset(
+        machine_info["cpu_flags"]
+    ):
+        parser.error("runner lacks required AVX2 profile flags")
+    servers = {"baseline": server}
+    if avx2_server is not None:
+        servers["avx2"] = avx2_server
+    executables = {
+        profile: {"bytes": path.stat().st_size, "sha256": digest(path)}
+        for profile, path in servers.items()
+    }
+    baseline = executables["baseline"]
+    if avx2_server is not None and executables["avx2"]["sha256"] == baseline["sha256"]:
+        parser.error("the baseline and AVX2 profiles require different executables")
+
     lock_path = Path(__file__).resolve().parents[2] / "third_party/models.lock"
     with lock_path.open("rb") as lock:
         model = tomllib.load(lock)["models"]["granite_4_2_3b"]
     args.cache.mkdir(parents=True, exist_ok=True)
     model_file = args.model or fetch_model(args.cache, model)
     verify_model(model_file, model)
-    server = args.server.resolve(strict=True)
     report = {
-        "machine": machine(), "context_tokens": 1024,
-        "server_bytes": server.stat().st_size, "server_sha256": digest(server),
+        "machine": machine_info, "context_tokens": 1024,
+        "server_bytes": baseline["bytes"], "server_sha256": baseline["sha256"],
         "model_revision": model["revision"], "model_sha256": model["sha256"],
     }
-    if args.avx2_server and not args.matrix:
-        parser.error("--avx2-server requires --matrix")
     if args.compare_repack:
-        if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
-            parser.error("runner lacks required AVX2 profile flags")
         configs = {(mode, 4): (server, (flag,)) for mode, flag in (
             ("repack", "--repack"), ("no-repack", "--no-repack"))}
         report.update(measure_matrix(configs, model_file.resolve(), args.cache))
     elif args.matrix:
-        servers = {"baseline": server}
-        if args.avx2_server:
-            if not AVX2_FLAGS.issubset(report["machine"]["cpu_flags"]):
-                parser.error("runner lacks required AVX2 profile flags")
-            servers["avx2"] = args.avx2_server.resolve(strict=True)
-        report["executables"] = {profile: {"bytes": path.stat().st_size, "sha256": digest(path)}
-                                 for profile, path in servers.items()}
+        report["executables"] = executables
         configs = {(profile, threads): (binary, ()) for profile, binary in servers.items()
                    for threads in (2, 4)}
         report.update(measure_matrix(configs, model_file.resolve(), args.cache))
