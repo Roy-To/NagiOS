@@ -84,3 +84,4 @@ Stage 1 adapter 11件・正規tool 7件成功。Stage 2/3は未実行を返す�
 - 11-28 NDP-A025: テスト停止の最有力原因はhostの蓋閉じスリープ（PROVISIONAL）。runnerテスト成功。レビューなし（runner判断で公開、PR #308。訂正: NDP-A025b）
 - 11-28 NDP-A025b: hostスリープの調査記録とレビュー表記を訂正し、評価テスト82件成功（PR #309、runnerテスト成功、codexレビューPASS）
 - 11-28 NDP-09t: NDP-09状態をPARTIALに更新し実績・根拠を追記（PROVISIONAL）（PR #312、runnerテスト成功、claude-opusレビューPASS）
+- 12-27 NDP-A027: 4文書の状態・根拠を同期し、拡張したevaluationテスト139件が成功（PR #1361、runnerテスト成功、claudeレビューPASS）
