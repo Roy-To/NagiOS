@@ -938,13 +938,6 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
-        let now = self.clock.now();
-        if record.expired_at(now)
-            || !record.visible_at(now)
-            || record.lifecycle == LifecycleState::Dismissed
-        {
-            return Err(NotificationError::Expired);
-        }
         let capability = self.adapters.authorize(
             caller,
             &profile,
@@ -961,6 +954,13 @@ where
                 1,
             );
             return Err(NotificationError::PermissionDenied);
+        }
+        let now = self.clock.now();
+        if record.expired_at(now)
+            || !record.visible_at(now)
+            || record.lifecycle == LifecycleState::Dismissed
+        {
+            return Err(NotificationError::Expired);
         }
         let source_attribution = self.redact_content(
             caller,

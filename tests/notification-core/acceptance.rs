@@ -4084,11 +4084,21 @@ fn m14_record_operations_authorize_before_checking_visibility() {
     shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(200)));
     let id = publish(&mut service, "A", plain_request("scheduled fixture"));
     let before = store.snapshot("A").unwrap();
+    let viewer = caller("A");
+    let locale = locale();
+    assert_eq!(
+        service.ui_view(&viewer, id, &locale),
+        Err(NotificationError::Expired)
+    );
     let mut denied = caller("A");
     denied.allow_record_operations = false;
 
     for time in [199, 200] {
         clock.set(time);
+        assert_eq!(
+            service.ui_view(&denied, id, &locale),
+            Err(NotificationError::PermissionDenied)
+        );
         assert_eq!(
             service.export(&denied, id),
             Err(NotificationError::PermissionDenied)
@@ -4102,6 +4112,7 @@ fn m14_record_operations_authorize_before_checking_visibility() {
         }
         assert_eq!(store.snapshot("A"), Some(before.clone()));
     }
+    assert_eq!(service.ui_view(&viewer, id, &locale).unwrap().id, id);
 }
 
 #[test]
