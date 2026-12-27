@@ -482,16 +482,17 @@ mod tests {
             .validate()
             .is_err());
         }
-        assert!(CapabilityScope::NetworkOrigin {
-            origin: "https://example.com:443".into()
+        for origin in [
+            "https://example.com:443",
+            "http://192.0.2.1:8080",
+            "https://[2001:db8::1]:443",
+        ] {
+            assert!(CapabilityScope::NetworkOrigin {
+                origin: origin.into()
+            }
+            .validate()
+            .is_ok());
         }
-        .validate()
-        .is_ok());
-        assert!(CapabilityScope::NetworkOrigin {
-            origin: "https://[2001:db8::1]:443".into()
-        }
-        .validate()
-        .is_ok());
         for origin in [
             "https://[2001:DB8::1]",
             "https://[2001:0db8::1]",
