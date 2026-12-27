@@ -1,0 +1,45 @@
+name: Terminal host tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/nagi-terminal-host.yml
+      - rust-toolchain.toml
+      - user/nagi-localization/**
+      - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-terminal/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/nagi-terminal-host.yml
+      - rust-toolchain.toml
+      - user/nagi-localization/**
+      - user/nagi-init/src/font_japanese_generated.rs
+      - user/nagi-terminal/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nagi-terminal-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nagi-terminal-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned host toolchain
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        run: rustup run nightly-2025-08-01 cargo fmt --manifest-path user/nagi-terminal/Cargo.toml --check
+      - name: Run clippy
+        run: >-
+          rustup run nightly-2025-08-01 cargo clippy --locked --all-targets
+          --manifest-path user/nagi-terminal/Cargo.toml -- -D warnings
+      - name: Run host tests
+        run: rustup run nightly-2025-08-01 cargo test --locked --all-targets --manifest-path user/nagi-terminal/Cargo.toml

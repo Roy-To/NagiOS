@@ -76,7 +76,10 @@ pub(crate) struct SettingsSurface<'a, S: PreferencesPersistence> {
 
 impl<'a, S: PreferencesPersistence> SettingsSurface<'a, S> {
     pub(crate) fn open(runtime: SettingsRuntime<'a, S>) -> Self {
-        let session = SettingsSession::open(runtime);
+        // Keep the Desktop language for an unavailable owner. The session
+        // remains read-only until a successful reload.
+        let locale = runtime.pre_login_locale;
+        let session = SettingsSession::open_with_unavailable_locale(runtime, locale);
         let panel = session.panel();
         Self { session, panel }
     }
@@ -136,7 +139,9 @@ impl<'a, S: PreferencesPersistence> SettingsSurface<'a, S> {
                 let action = self.panel.on_primary_pointer_button(x, y);
                 self.apply_panel_action(action)
             }
-            SurfaceInputKind::PointerButton { .. } => SettingsSurfaceAction::Ignored,
+            SurfaceInputKind::PointerButton { .. } | SurfaceInputKind::PointerWheel { .. } => {
+                SettingsSurfaceAction::Ignored
+            }
         }
     }
 

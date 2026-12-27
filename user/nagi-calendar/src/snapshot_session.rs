@@ -257,6 +257,13 @@ impl<I: CalendarSnapshotProvider, C: RealtimeSource> CalendarSession<I, C> {
         &self.calendar
     }
 
+    /// Whether writes wait for a reload: the last one met another revision, or
+    /// it is unknown whether it was applied.
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn needs_reload(&self) -> bool {
+        self.write_blocked
+    }
+
     pub fn events(&self) -> nagi_calendar_core::Result<Vec<Event>> {
         self.adapter.list(&self.calendar, CAPACITY)
     }

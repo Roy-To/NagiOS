@@ -1,0 +1,36 @@
+name: Files app context contract on Linux Host
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/files-app-context-linux-host.yml'
+      - 'crates/nagi-app-context-contract/**'
+
+permissions:
+  contents: read
+
+jobs:
+  app-context-contract:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check logical continuity and fresh context access on Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            restart_restores_the_logical_session_without_restoring_live_context
+            acquisition_rechecks_permissions_and_discloses_only_requested_fields
+          )
+          for selector in "${tests[@]}"; do
+            result=$(cargo test --locked --manifest-path crates/nagi-app-context-contract/Cargo.toml \
+              --test context -- "$selector" --exact)
+            printf '%s\n' "$result"
+            grep -Fq '1 passed; 0 failed' <<< "$result"
+          done

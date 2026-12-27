@@ -5,10 +5,16 @@ use crate::{
     Location, OperationIntent, OperationKind, PermissionDecision, ProviderAvailability, ResourceId,
     Reversibility, TransactionId, TrashEntry,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_CONFIRMATIONS: usize = 1024;
+
+struct CopyControl<'a> {
+    cancellation: &'a CancellationToken,
+    check_active: &'a mut dyn FnMut() -> Result<(), FilesError>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActivityEvent {
@@ -336,6 +342,27 @@ where
         self.with_operation(|service| service.copy(source, destination, name, actor, cancellation))
     }
 
+    pub(crate) fn copy_cancellable(
+        &mut self,
+        source: &FileEntry,
+        destination: &Location,
+        name: &FileName,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        self.with_operation(|service| {
+            service.copy_cancellable(
+                source,
+                destination,
+                name,
+                actor,
+                cancellation,
+                &mut check_active,
+            )
+        })
+    }
+
     pub fn move_item(
         &mut self,
         source: &FileEntry,
@@ -353,6 +380,18 @@ where
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.with_operation(|service| service.duplicate(source, actor, cancellation))
+    }
+
+    pub(crate) fn duplicate_cancellable(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        self.with_operation(|service| {
+            service.duplicate_cancellable(source, actor, cancellation, &mut check_active)
+        })
     }
 
     pub fn trash(
@@ -746,13 +785,41 @@ where
         actor: Actor,
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut check_active = || Ok(());
+        let mut control = CopyControl {
+            cancellation,
+            check_active: &mut check_active,
+        };
         self.copy_with_kind(
             source,
             destination,
             name,
             OperationKind::Copy,
             actor,
+            &mut control,
+        )
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &FileEntry,
+        destination: &Location,
+        name: &FileName,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut control = CopyControl {
             cancellation,
+            check_active,
+        };
+        self.copy_with_kind(
+            source,
+            destination,
+            name,
+            OperationKind::Copy,
+            actor,
+            &mut control,
         )
     }
 
@@ -763,7 +830,7 @@ where
         name: &FileName,
         kind: OperationKind,
         actor: Actor,
-        cancellation: &CancellationToken,
+        control: &mut CopyControl<'_>,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.ensure_available()?;
         let source_location = source.child_location();
@@ -771,6 +838,9 @@ where
         self.provider.verify_resource(source.id, &source_location)?;
         self.authorize(CapabilityRight::Create, destination)?;
         let target = destination.join(name);
+        if target != source_location && target.is_within(&source_location) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+        }
         let mut intent = OperationIntent::new(kind, actor);
         intent.source = Some(source_location.clone());
         intent.destination = Some(target);
@@ -781,10 +851,13 @@ where
         ]);
         self.begin_agent_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
-        match self
-            .provider
-            .copy(&source_location, destination, name, cancellation)
-        {
+        match self.provider.copy_cancellable(
+            &source_location,
+            destination,
+            name,
+            control.cancellation,
+            control.check_active,
+        ) {
             Ok(entry) => {
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
@@ -837,8 +910,38 @@ where
         actor: Actor,
         cancellation: &CancellationToken,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut check_active = || Ok(());
+        let mut control = CopyControl {
+            cancellation,
+            check_active: &mut check_active,
+        };
+        self.duplicate_with_control(source, actor, &mut control)
+    }
+
+    fn duplicate_cancellable(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        let mut control = CopyControl {
+            cancellation,
+            check_active,
+        };
+        self.duplicate_with_control(source, actor, &mut control)
+    }
+
+    fn duplicate_with_control(
+        &mut self,
+        source: &FileEntry,
+        actor: Actor,
+        control: &mut CopyControl<'_>,
+    ) -> Result<(FileEntry, OperationResult), FilesError> {
+        (control.check_active)()?;
         let parent = source.location.clone();
         let entries = self.list(&parent)?;
+        (control.check_active)()?;
         let duplicate_name = available_copy_name(&source.name, &entries)?;
         self.copy_with_kind(
             source,
@@ -846,7 +949,7 @@ where
             &duplicate_name,
             OperationKind::Duplicate,
             actor,
-            cancellation,
+            control,
         )
     }
 
@@ -935,14 +1038,23 @@ where
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.restore_to(trash_id, &destination) {
             Ok(entry) => {
+                self.retire_delete_confirmations(trash_id);
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
             }
             Err(error) => {
+                if error.kind == FilesErrorKind::PartialFailure {
+                    self.retire_delete_confirmations(trash_id);
+                }
                 self.failure(&intent, &error);
                 Err(error)
             }
         }
+    }
+
+    fn retire_delete_confirmations(&mut self, trash_id: ResourceId) {
+        self.pending_confirmations
+            .retain(|_, pending| pending.trash_id != trash_id);
     }
 
     fn request_permanent_delete(
@@ -960,6 +1072,11 @@ where
         let transaction_id = TransactionId::new();
         let nonce = *self.next_confirmation;
         *self.next_confirmation = self.next_confirmation.wrapping_add(1).max(1);
+        if self.pending_confirmations.len() >= MAX_PENDING_CONFIRMATIONS {
+            if let Some(oldest) = self.pending_confirmations.keys().min().copied() {
+                self.pending_confirmations.remove(&oldest);
+            }
+        }
         self.pending_confirmations.insert(
             nonce,
             PendingConfirmation {
@@ -1013,8 +1130,14 @@ where
         self.begin_agent_operation(&intent)?;
         let checkpoint = HookStatus::NotApplicable;
         match self.provider.permanently_delete(pending.trash_id) {
-            Ok(()) => Ok(self.success(&intent, vec![item.id], checkpoint)),
+            Ok(()) => {
+                self.retire_delete_confirmations(pending.trash_id);
+                Ok(self.success(&intent, vec![item.id], checkpoint))
+            }
             Err(error) => {
+                if error.kind == FilesErrorKind::PartialFailure {
+                    self.retire_delete_confirmations(pending.trash_id);
+                }
                 self.failure(&intent, &error);
                 Err(error)
             }
@@ -1197,16 +1320,227 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
         Some(extension) => FileName::parse(&format!("{base} {suffix}.{extension}")),
         None => FileName::parse(&format!("{base} {suffix}")),
     };
-    for index in 1..=1000 {
-        let suffix = if index == 1 {
-            "copy".to_owned()
-        } else {
-            format!("copy {index}")
-        };
-        let name = make_name(&suffix)?;
-        if !entries.iter().any(|entry| entry.name == name) {
+    let first = make_name("copy")?;
+    if !entries.iter().any(|entry| entry.name == first) {
+        return Ok(first);
+    }
+    let occupied: HashSet<&str> = entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| name.strip_prefix(base).is_some_and(|rest| rest.starts_with(" copy ")))
+        .collect();
+    for index in 2..=1000 {
+        let name = make_name(&format!("copy {index}"))?;
+        if !occupied.contains(name.as_str()) {
             return Ok(name);
         }
     }
     Err(FilesError::new(FilesErrorKind::Conflict))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
+
+    fn trash_confirmation_fixture() -> (FilesService<InMemoryProvider, CapabilitySet>, TrashEntry) {
+        let mut service = FilesService::new(
+            InMemoryProvider::new(),
+            CapabilitySet::from_grants(
+                [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
+            ),
+        );
+        let source = service
+            .provider_mut()
+            .insert_file(&Location::parse("report.txt").unwrap(), b"report")
+            .unwrap();
+        let (trashed, _) = service.trash(&source, Actor::User).unwrap();
+        (service, trashed)
+    }
+
+    #[test]
+    fn permanent_delete_rechecks_permission_after_confirmation_is_requested() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let challenge = service.request_permanent_delete(trashed.id).unwrap();
+        let allowed = service.authorizer.clone();
+        service.authorizer.grant(CapabilityGrant::deny(
+            trashed.original_location.clone(),
+            CapabilityRight::PermanentDelete,
+        ));
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge.clone(), Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed.clone()]);
+
+        service.authorizer = allowed;
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        let fresh = service.request_permanent_delete(trashed.id).unwrap();
+        service.confirm_permanent_delete(fresh, Actor::User).unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_previous_delete_confirmation_cannot_delete_a_retrashed_resource() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let previous = service.request_permanent_delete(trashed.id).unwrap();
+        let (restored, _) = service.restore(trashed.id, Actor::User).unwrap();
+        let (retrashed, _) = service.trash(&restored, Actor::User).unwrap();
+        assert_eq!(retrashed.id, trashed.id);
+
+        assert_eq!(
+            service
+                .confirm_permanent_delete(previous, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![retrashed.clone()]);
+        let (restored_again, _) = service.restore(retrashed.id, Actor::User).unwrap();
+        assert_eq!(restored_again.id, restored.id);
+        assert_eq!(
+            service.provider().read_file(&restored_again.child_location(), 32).unwrap(),
+            b"report"
+        );
+    }
+
+    #[test]
+    fn unavailable_provider_keeps_trash_until_the_user_confirms_again() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let challenge = service.request_permanent_delete(trashed.id).unwrap();
+        service.provider_mut().set_unavailable("offline");
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge.clone(), Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+
+        service.provider_mut().set_available();
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
+        service
+            .confirm_permanent_delete(challenge.clone(), Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(
+            service
+                .confirm_permanent_delete(challenge, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+    }
+
+    #[test]
+    fn restoring_a_file_retires_its_pending_delete_confirmations() {
+        let mut service = FilesService::new(
+            InMemoryProvider::new(),
+            CapabilitySet::from_grants(
+                [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
+            ),
+        );
+        let original = Location::parse("restore.txt").unwrap();
+        let source = service.provider_mut().insert_file(&original, b"restore").unwrap();
+        let other = service
+            .provider_mut()
+            .insert_file(&Location::parse("other.txt").unwrap(), b"other")
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let (other_trash, _) = service.trash(&other, Actor::User).unwrap();
+        service.request_permanent_delete(trash.id).unwrap();
+        service.request_permanent_delete(trash.id).unwrap();
+        service.request_permanent_delete(other_trash.id).unwrap();
+
+        let replacement = service
+            .provider_mut()
+            .insert_file(&original, b"replacement")
+            .unwrap();
+        assert_eq!(
+            service.restore(trash.id, Actor::User).unwrap_err().kind,
+            FilesErrorKind::Conflict
+        );
+        assert_eq!(service.pending_confirmations.len(), 3);
+        assert_eq!(service.provider.metadata(&original).unwrap().id, replacement.id);
+        service
+            .provider_mut()
+            .rename(&original, &FileName::parse("replacement.txt").unwrap())
+            .unwrap();
+
+        let (restored, _) = service.restore(trash.id, Actor::User).unwrap();
+        assert_eq!(restored.id, source.id);
+        assert_eq!(restored.child_location(), original);
+        assert_eq!(service.pending_confirmations.len(), 1);
+        assert_eq!(
+            service.pending_confirmations.values().next().unwrap().trash_id,
+            other_trash.id
+        );
+    }
+
+    #[test]
+    fn pending_permanent_delete_confirmations_are_bounded() {
+        let mut service = FilesService::new(
+            InMemoryProvider::new(),
+            CapabilitySet::from_grants([
+                CapabilityGrant::allow(Location::root(), CapabilityRight::Delete),
+                CapabilityGrant::allow(Location::root(), CapabilityRight::PermanentDelete),
+            ]),
+        );
+        let source = service
+            .provider_mut()
+            .insert_file(&Location::parse("old.txt").unwrap(), b"old")
+            .unwrap();
+        let (trash, _) = service.trash(&source, Actor::User).unwrap();
+        let other_source = service
+            .provider_mut()
+            .insert_file(&Location::parse("other.txt").unwrap(), b"other")
+            .unwrap();
+        let (other_trash, _) = service.trash(&other_source, Actor::User).unwrap();
+        let first = service.request_permanent_delete(other_trash.id).unwrap();
+        let mut latest = None;
+        for _ in 1..=MAX_PENDING_CONFIRMATIONS {
+            latest = Some(service.request_permanent_delete(trash.id).unwrap());
+        }
+
+        assert_eq!(
+            service.pending_confirmations.len(),
+            MAX_PENDING_CONFIRMATIONS
+        );
+        assert_eq!(
+            service
+                .confirm_permanent_delete(first, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        service.request_permanent_delete(other_trash.id).unwrap();
+        let current = latest.unwrap();
+        service
+            .confirm_permanent_delete(current.clone(), Actor::User)
+            .unwrap();
+        assert_eq!(
+            service
+                .confirm_permanent_delete(current, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.pending_confirmations.len(), 1);
+        assert_eq!(
+            service.pending_confirmations.values().next().unwrap().trash_id,
+            other_trash.id
+        );
+        assert_eq!(service.provider.list_trash().unwrap(), vec![other_trash]);
+    }
 }

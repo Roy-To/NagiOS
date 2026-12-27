@@ -231,4 +231,47 @@ mod tests {
         let length = encode_result(&full, &mut buffer).unwrap();
         assert!(length <= MAX_CHANNEL_INLINE_PAYLOAD);
     }
+
+    #[test]
+    fn intent_rejects_every_invalid_length_and_encoding_shape() {
+        let mut buffer = [0_u8; MAX_CHANNEL_INLINE_PAYLOAD];
+        let largest = core::str::from_utf8(&[b'x'; MAX_INTENT_BYTES]).unwrap();
+        let length = encode_intent(largest, &mut buffer).unwrap();
+        assert_eq!(length, MAX_CHANNEL_INLINE_PAYLOAD);
+        assert_eq!(decode_intent(&buffer[..length]), Ok(largest));
+
+        assert_eq!(decode_intent(&[255]), Err(WireError::TooLong));
+        assert_eq!(
+            decode_intent(&[MAX_INTENT_BYTES as u8 + 1, b'x']),
+            Err(WireError::TooLong)
+        );
+        assert_eq!(decode_intent(&[0, b'x']), Err(WireError::EmptyIntent));
+        assert_eq!(decode_intent(&[2, b'x']), Err(WireError::Truncated));
+        assert_eq!(decode_intent(&[2, 0xc3, 0x28]), Err(WireError::InvalidUtf8));
+    }
+
+    #[test]
+    fn result_rejects_unknown_status_invalid_counts_and_trailing_bytes() {
+        assert_eq!(decode_result(&[]), Err(WireError::Truncated));
+        assert_eq!(decode_result(&[0]), Err(WireError::Truncated));
+        assert_eq!(decode_result(&[5, 0]), Err(WireError::InvalidStatus));
+        assert_eq!(decode_result(&[1, 0, 0]), Err(WireError::TrailingBytes));
+        assert_eq!(
+            decode_result(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(WireError::InvalidStatus)
+        );
+        assert_eq!(
+            decode_result(&[0, MAX_RESULT_OBJECTS as u8 + 1]),
+            Err(WireError::InvalidStatus)
+        );
+        assert_eq!(decode_result(&[0, 1, 0]), Err(WireError::Truncated));
+
+        let mut oversized = ActionResult::status_only(ActionStatus::Succeeded);
+        oversized.count = MAX_RESULT_OBJECTS + 1;
+        let mut buffer = [0_u8; MAX_CHANNEL_INLINE_PAYLOAD];
+        assert_eq!(
+            encode_result(&oversized, &mut buffer),
+            Err(WireError::InvalidStatus)
+        );
+    }
 }

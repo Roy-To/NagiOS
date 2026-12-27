@@ -96,7 +96,9 @@ mod guest {
     use url::Url;
 
     use super::{tls_verified, Ordering, HTTPS_PAGES, SERVO_CONFIG_DIR, VERIFIED_HOST_MASK};
-    use crate::assistant_context::{page_snapshot, ContextSharingPolicy, NAGI_BAR_APP_ID};
+    use crate::assistant_context::{
+        read_current_page, ContextSharingPolicy, PageReading, PageSource, NAGI_BAR_APP_ID,
+    };
     use crate::browser_state::{BrowserState, NavigationEventResult};
     use crate::chrome_surface::{FilePickerView, PAGE_TOP};
     use crate::clipboard::{
@@ -108,12 +110,12 @@ mod guest {
         picker_title, FilePickerState, PickerEntry, PickerKey, PickerOutcome, PICKER_DIRECTORY,
     };
     use crate::input::{
-        chrome_action_at, clipboard_shortcut, evdev_character, ime_key, is_backspace_key,
-        is_control_key, is_enter_key, is_escape_key, is_shift_key, ClipboardShortcut,
+        address_key_action, chrome_action_at, clipboard_shortcut, evdev_character, ime_key,
+        is_control_key, is_shift_key, ClipboardShortcut,
     };
     use crate::nagi_storage::GuestBrowserStorage;
     use crate::permission_prompt::{
-        self, PermissionPromptAction, PermissionPromptLabels, PermissionPromptView,
+        self, PermissionPromptFocus, PermissionPromptLabels, PermissionPromptView, PromptKeyOutcome,
     };
     use crate::permissions::{
         PermissionBrokerState, PermissionKind, PermissionRequestId, UserDecision,
@@ -235,15 +237,28 @@ mod guest {
             })
         }
 
+        /// Passes on what the user chose in the prompt.
         fn resolve_permission(&self, decision: UserDecision) -> bool {
+            self.finish_permission(decision, true)
+        }
+
+        /// Denies a request whose prompt could not be shown or was not
+        /// answered. The site may ask again.
+        fn deny_unanswered_permission(&self) -> bool {
+            self.finish_permission(UserDecision::Deny, false)
+        }
+
+        fn finish_permission(&self, decision: UserDecision, answered: bool) -> bool {
             let Some(pending) = self.pending_permission.borrow_mut().take() else {
                 return false;
             };
-            let recorded = self
-                .permission_broker
-                .borrow_mut()
-                .respond(pending.id, decision)
-                .is_ok();
+            let mut broker = self.permission_broker.borrow_mut();
+            let recorded = if answered {
+                broker.respond(pending.id, decision).is_ok()
+            } else {
+                broker.deny_unanswered(pending.id).is_ok()
+            };
+            drop(broker);
             if recorded && decision == UserDecision::Allow {
                 pending.request.allow();
                 report_permission_decision(UserDecision::Allow);
@@ -525,7 +540,7 @@ mod guest {
         }
 
         fn notify_url_changed(&self, _webview: WebView, url: Url) {
-            report_url(b"Nagi M18 browser URL changed to=", &url);
+            report_url("Nagi M18 browser URL changed to=", &url);
             self.reported_url.replace(Some(url.clone()));
             self.signal.wake();
         }
@@ -562,10 +577,7 @@ mod guest {
                 }
             };
             if self.pending_permission.borrow().is_some() {
-                let _ = self
-                    .permission_broker
-                    .borrow_mut()
-                    .respond(id, UserDecision::Deny);
+                let _ = self.permission_broker.borrow_mut().deny_unanswered(id);
                 request.deny();
                 report_permission_decision(UserDecision::Deny);
                 return;
@@ -729,12 +741,9 @@ mod guest {
         url.scheme() == "https" && url.host_str() == Some(expected_host)
     }
 
-    fn report_url(prefix: &[u8], url: &Url) {
-        let url_bytes = url.as_str().as_bytes();
-        let displayed_url = &url_bytes[..url_bytes.len().min(180)];
-        let _ = libnagi::console_write(prefix);
-        let _ = libnagi::console_write(displayed_url);
-        let _ = libnagi::console_write(b"\r\n");
+    fn report_url(prefix: &str, url: &Url) {
+        let line = crate::browser_state::address_log_line(prefix, url.as_str());
+        let _ = libnagi::console_write(line.as_bytes());
     }
 
     fn servo_point(x: u32, y: u32) -> servo::WebViewPoint {
@@ -774,7 +783,7 @@ mod guest {
                 services
                     .gestures
                     .forget_scope(tab_gesture_scope(request.tab_id));
-                report_url(b"Nagi M18 browser requesting URL=", &url);
+                report_url("Nagi M18 browser requesting URL=", &url);
                 runtime.webview.load(url);
                 let _ = libnagi::console_write(
                     b"Nagi M18 browser navigation request queued for Servo\r\n",
@@ -940,7 +949,7 @@ mod guest {
                 &title,
                 libnagi::time_ticks(),
             ) {
-                report_url(b"Nagi M18 browser content navigation recorded url=", &url);
+                report_url("Nagi M18 browser content navigation recorded url=", &url);
             }
         }
     }
@@ -1049,10 +1058,8 @@ mod guest {
                     address_bar_clipboard(browser_state, services, shortcut);
                     return None;
                 }
-                if modifiers.control {
-                    return None;
-                }
-                if is_enter_key(code) {
+                let action = address_key_action(code, modifiers.control, modifiers.shift)?;
+                if action == BrowserChromeAction::SubmitAddress {
                     return dispatch_chrome_action(
                         servo,
                         context,
@@ -1061,28 +1068,10 @@ mod guest {
                         runtimes,
                         permission_locale,
                         services,
-                        BrowserChromeAction::SubmitAddress,
+                        action,
                     );
                 }
-                if is_backspace_key(code) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::DeleteAddressBackward,
-                        libnagi::time_ticks(),
-                    );
-                } else if is_escape_key(code) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::BlurAddressBar,
-                        libnagi::time_ticks(),
-                    );
-                } else if let Some(character) = evdev_character(code, modifiers.shift) {
-                    let _ = ui::dispatch(
-                        browser_state,
-                        BrowserChromeAction::InsertAddressText(character.to_string()),
-                        libnagi::time_ticks(),
-                    );
-                }
+                let _ = ui::dispatch(browser_state, action, libnagi::time_ticks());
                 None
             }
             BrowserInput::Key { code, pressed } => {
@@ -1222,13 +1211,13 @@ mod guest {
         let mut chrome = services.chrome.borrow_mut();
         match shortcut {
             ClipboardShortcut::Copy | ClipboardShortcut::Cut => {
-                let text = browser_state.address_bar().text();
+                let text = browser_state.address_bar().clipboard_text();
                 if chrome.copy(&mut runtime, &context, &text).is_ok()
                     && shortcut == ClipboardShortcut::Cut
                 {
                     let _ = ui::dispatch(
                         browser_state,
-                        BrowserChromeAction::SetAddressText(String::new()),
+                        BrowserChromeAction::CutAddressText,
                         libnagi::time_ticks(),
                     );
                 }
@@ -1318,7 +1307,7 @@ mod guest {
         webview: &WebView,
         surface: &mut NagiSurface,
         browser_state: &BrowserState,
-        prompt: Option<(&str, PermissionKind, Locale)>,
+        prompt: Option<(&str, PermissionKind, Locale, PermissionPromptFocus)>,
         picker: Option<&crate::chrome_surface::FilePickerView<'_>>,
     ) -> bool {
         webview.paint();
@@ -1350,13 +1339,13 @@ mod guest {
         {
             return false;
         }
-        if let Some((origin, kind, locale)) = prompt {
-            let displayed_origin = permission_prompt::bounded_origin(origin);
+        if let Some((origin, kind, locale, focus)) = prompt {
             let feature = PermissionPromptLabels::feature_name(locale, kind);
             let view = PermissionPromptView {
-                origin: &displayed_origin,
+                origin,
                 feature,
                 labels: PermissionPromptLabels::for_locale(locale),
+                focused: focus.focused(),
             };
             if crate::chrome_surface::render_permission_prompt(
                 &mut frame,
@@ -1405,14 +1394,16 @@ mod guest {
         false
     }
 
+    /// Returns whether the focus moved, so the prompt must be drawn again.
     fn route_permission_prompt_input(
         input_capability: u64,
         bridge: &mut InputBridge,
         delegate: &AcceptanceDelegate,
-    ) {
+        focus: &mut PermissionPromptFocus,
+    ) -> bool {
         let mut event = libnagi::InputEvent::default();
         if !libnagi::input_read(input_capability, &mut event) {
-            return;
+            return false;
         }
         match bridge.translate(event) {
             Some(BrowserInput::MouseButton {
@@ -1424,14 +1415,16 @@ mod guest {
                     delegate.resolve_permission(action.decision());
                 }
             }
-            Some(BrowserInput::Key {
-                code,
-                pressed: true,
-            }) if is_escape_key(code) => {
-                delegate.resolve_permission(PermissionPromptAction::Cancel.decision());
-            }
+            Some(BrowserInput::Key { code, pressed }) => match focus.handle_key(code, pressed) {
+                PromptKeyOutcome::Chosen(action) => {
+                    delegate.resolve_permission(action.decision());
+                }
+                PromptKeyOutcome::FocusMoved => return true,
+                PromptKeyOutcome::Ignored => {}
+            },
             _ => {}
         }
+        false
     }
 
     fn wait_for_verified_page(
@@ -1449,6 +1442,7 @@ mod guest {
         let deadline = libnagi::time_ticks().saturating_add(PAGE_TIMEOUT_TICKS);
         let mut diagnostic_turns_remaining = if index > 0 { 64 } else { 0 };
         let mut visible_permission: Option<(TabId, PermissionRequestId)> = None;
+        let mut prompt_focus = PermissionPromptFocus::default();
         loop {
             let trace_turn = diagnostic_turns_remaining > 0;
             if trace_turn {
@@ -1479,8 +1473,9 @@ mod guest {
             if let Some((tab_id, delegate, id, origin, kind, requested_at)) = pending_permission {
                 let permission_key = (tab_id, id);
                 if visible_permission != Some(permission_key) {
+                    prompt_focus = PermissionPromptFocus::default();
                     if input_capability == 0 {
-                        delegate.resolve_permission(UserDecision::Deny);
+                        delegate.deny_unanswered_permission();
                         let _ = libnagi::console_write(
                             b"Nagi M18 site permission input unavailable; denied\r\n",
                         );
@@ -1489,36 +1484,51 @@ mod guest {
                         &runtime.webview,
                         surface,
                         browser_state,
-                        Some((&origin, kind, delegate.permission_locale)),
+                        Some((&origin, kind, delegate.permission_locale, prompt_focus)),
                         None,
                     ) {
-                        delegate.resolve_permission(UserDecision::Deny);
+                        delegate.deny_unanswered_permission();
                         let _ = libnagi::console_write(
                             b"Nagi M18 site permission prompt unavailable; denied\r\n",
                         );
                     } else {
                         visible_permission = Some(permission_key);
                         if !drain_permission_input(input_capability, input_bridge) {
-                            delegate.resolve_permission(UserDecision::Deny);
+                            delegate.deny_unanswered_permission();
                             let _ = libnagi::console_write(
                                 b"Nagi M18 site permission input unavailable; denied\r\n",
                             );
                         }
                     }
                 } else if input_capability == 0 {
-                    delegate.resolve_permission(UserDecision::Deny);
+                    delegate.deny_unanswered_permission();
                     let _ = libnagi::console_write(
                         b"Nagi M18 site permission input unavailable; denied\r\n",
                     );
                 } else if libnagi::time_ticks().saturating_sub(requested_at)
                     >= PERMISSION_PROMPT_TIMEOUT_TICKS
                 {
-                    delegate.resolve_permission(UserDecision::Deny);
+                    delegate.deny_unanswered_permission();
                     let _ = libnagi::console_write(
                         b"Nagi M18 site permission prompt timed out; denied\r\n",
                     );
-                } else {
-                    route_permission_prompt_input(input_capability, input_bridge, delegate);
+                } else if route_permission_prompt_input(
+                    input_capability,
+                    input_bridge,
+                    delegate,
+                    &mut prompt_focus,
+                ) && !present_browser_surface(
+                    context,
+                    &runtime.webview,
+                    surface,
+                    browser_state,
+                    Some((&origin, kind, delegate.permission_locale, prompt_focus)),
+                    None,
+                ) {
+                    delegate.deny_unanswered_permission();
+                    let _ = libnagi::console_write(
+                        b"Nagi M18 site permission prompt unavailable; denied\r\n",
+                    );
                 }
             } else if visible_permission.take().is_some()
                 && !present_browser_surface(
@@ -1544,11 +1554,7 @@ mod guest {
                     fail(b"completed page has no URL");
                 };
                 if !accepted_host(&url, expected_host) {
-                    let url_bytes = url.as_str().as_bytes();
-                    let displayed_url = &url_bytes[..url_bytes.len().min(180)];
-                    let _ = libnagi::console_write(b"Nagi M18 browser observed URL=");
-                    let _ = libnagi::console_write(displayed_url);
-                    let _ = libnagi::console_write(b"\r\n");
+                    report_url("Nagi M18 browser observed URL=", &url);
                     fail(b"HTTPS navigation ended at an unexpected host");
                 }
                 if tls_verified(index) {
@@ -1558,7 +1564,7 @@ mod guest {
 
             if libnagi::time_ticks() >= deadline {
                 for candidate in runtimes {
-                    candidate.delegate.resolve_permission(UserDecision::Deny);
+                    candidate.delegate.deny_unanswered_permission();
                 }
                 let _ = libnagi::console_write(if runtime.delegate.navigation_started() {
                     b"Nagi M18 browser timeout navigation_started=true\r\n"
@@ -1576,7 +1582,7 @@ mod guest {
                     b"Nagi M18 browser timeout tls_verified=false\r\n"
                 });
                 if let Some(url) = runtime.webview.url() {
-                    report_url(b"Nagi M18 browser timeout current_url=", &url);
+                    report_url("Nagi M18 browser timeout current_url=", &url);
                 }
                 fail(b"HTTPS page or certificate validation timed out");
             }
@@ -2130,8 +2136,8 @@ mod guest {
                         }) => {
                             let (x, y) = input_bridge.position();
                             crate::file_picker::PickerLayout::new(WIDTH, HEIGHT)
-                                .and_then(|layout| layout.row_at(x, y))
-                                .map(|row| state.choose(row))
+                                .and_then(|layout| state.entry_at(&layout, x, y))
+                                .map(|index| state.choose(index))
                         }
                         _ => None,
                     }
@@ -2145,7 +2151,7 @@ mod guest {
                             request.submit();
                             chosen = true;
                             report_url(
-                                b"Nagi M18 upload file chosen path=",
+                                "Nagi M18 upload file chosen path=",
                                 &Url::parse(&format!("file://{path}"))
                                     .expect("picker paths are absolute"),
                             );
@@ -2345,25 +2351,52 @@ mod guest {
         );
         let deadline = libnagi::time_ticks().saturating_add(PAGE_TIMEOUT_TICKS);
         let mut prompt_shown = false;
+        let mut visible_request: Option<PermissionRequestId> = None;
+        let mut prompt_focus = PermissionPromptFocus::default();
         loop {
             servo.spin_event_loop();
             pump_frame(runtime);
-            if let Some((_, origin, kind, _)) = runtime.delegate.pending_permission_info() {
-                if !prompt_shown {
-                    if !present_browser_surface(
+            if let Some((id, origin, kind, _)) = runtime.delegate.pending_permission_info() {
+                let new_request = visible_request != Some(id);
+                let focus_moved = if new_request {
+                    prompt_focus = PermissionPromptFocus::default();
+                    false
+                } else {
+                    route_permission_prompt_input(
+                        input_capability,
+                        input_bridge,
+                        &runtime.delegate,
+                        &mut prompt_focus,
+                    )
+                };
+                if (new_request || focus_moved)
+                    && !present_browser_surface(
                         context,
                         &runtime.webview,
                         surface,
                         browser_state,
-                        Some((&origin, kind, runtime.delegate.permission_locale)),
+                        Some((
+                            &origin,
+                            kind,
+                            runtime.delegate.permission_locale,
+                            prompt_focus,
+                        )),
                         None,
-                    ) {
-                        fail(b"permission prompt presentation failed");
+                    )
+                {
+                    fail(b"permission prompt presentation failed");
+                }
+                if new_request {
+                    // Input from before this prompt appeared cannot answer it.
+                    if !drain_permission_input(input_capability, input_bridge) {
+                        fail(b"permission prompt input unavailable");
                     }
+                    visible_request = Some(id);
+                }
+                if !prompt_shown {
                     prompt_shown = true;
                     let _ = libnagi::console_write(b"Nagi M18 permission prompt READY\r\n");
                 }
-                route_permission_prompt_input(input_capability, input_bridge, &runtime.delegate);
             }
             match runtime.webview.page_title().as_deref() {
                 Some("nagi-permission:granted") if prompt_shown => break,
@@ -2373,7 +2406,7 @@ mod guest {
                 _ => {}
             }
             if libnagi::time_ticks() >= deadline {
-                runtime.delegate.resolve_permission(UserDecision::Deny);
+                runtime.delegate.deny_unanswered_permission();
                 fail(b"permission prompt acceptance timed out");
             }
             yield_guest_workers(signal);
@@ -2388,27 +2421,33 @@ mod guest {
         }
     }
 
-    /// Evaluate `script` in the page and return its string result.
-    fn evaluate_page_string(
+    /// Evaluate `script` once in the page and return the four values of its
+    /// result, with `None` for every non-string.
+    fn evaluate_page_strings(
         servo: &Servo,
         signal: &Arc<EventLoopSignal>,
         webview: &WebView,
         script: &str,
-    ) -> Option<String> {
-        let result: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
+    ) -> Option<[Option<String>; 4]> {
+        let result: Rc<RefCell<Option<Option<[Option<String>; 4]>>>> = Rc::new(RefCell::new(None));
         let sink = result.clone();
         webview.evaluate_javascript(script, move |value| {
-            let text = match value {
-                Ok(servo::JSValue::String(text)) => Some(text),
+            let values = match value {
+                Ok(servo::JSValue::Array(values)) => <[servo::JSValue; 4]>::try_from(values).ok(),
                 _ => None,
             };
-            sink.replace(Some(text));
+            sink.replace(Some(values.map(|values| {
+                values.map(|value| match value {
+                    servo::JSValue::String(text) => Some(text),
+                    _ => None,
+                })
+            })));
         });
         let deadline = libnagi::time_ticks().saturating_add(SETTLE_FRAME_TICKS);
         loop {
             servo.spin_event_loop();
-            if let Some(text) = result.borrow_mut().take() {
-                return text;
+            if let Some(values) = result.borrow_mut().take() {
+                return values;
             }
             if libnagi::time_ticks() >= deadline {
                 return None;
@@ -2431,44 +2470,39 @@ mod guest {
             &mut self,
             request: nagi_ai::BrowserContextRequest,
         ) -> Result<Option<nagi_ai::BrowserPageSnapshot>, nagi_ai::BrowserContextApiError> {
-            self.policy.check(request.caller())?;
-            let webview = &self.runtime.webview;
-            let Some(url) = webview.url() else {
-                return Ok(None);
+            let mut page = LivePage {
+                servo: self.servo,
+                signal: self.signal,
+                runtime: self.runtime,
             };
-            let selected = if request.includes_selected_text() {
-                evaluate_page_string(
-                    self.servo,
-                    self.signal,
-                    webview,
-                    "String(window.getSelection ? window.getSelection() : '')",
-                )
-            } else {
-                None
-            };
-            let visible = if request.includes_visible_text() {
-                let text = evaluate_page_string(
-                    self.servo,
-                    self.signal,
-                    webview,
-                    "document.body ? document.body.innerText : ''",
-                );
-                if text.is_none() {
-                    return Err(nagi_ai::BrowserContextApiError::Unavailable);
-                }
-                text
-            } else {
-                None
-            };
-            Ok(Some(page_snapshot(
-                self.runtime.id.0,
-                Some(url.to_string()),
-                webview.page_title(),
-                selected,
-                visible,
-                request.includes_selected_text(),
-                request.includes_visible_text(),
-            )))
+            read_current_page(&self.policy, request, &mut page)
+        }
+    }
+
+    /// The active WebView as the page the public API reads.
+    struct LivePage<'a> {
+        servo: &'a Servo,
+        signal: &'a Arc<EventLoopSignal>,
+        runtime: &'a TabRuntime,
+    }
+
+    impl PageSource for LivePage<'_> {
+        fn tab_id(&self) -> u64 {
+            self.runtime.id.0
+        }
+
+        fn url(&mut self) -> Option<String> {
+            self.runtime.webview.url().map(|url| url.to_string())
+        }
+
+        fn read(&mut self, include_selected: bool, include_visible: bool) -> Option<PageReading> {
+            evaluate_page_strings(
+                self.servo,
+                self.signal,
+                &self.runtime.webview,
+                &PageReading::script(include_selected, include_visible),
+            )
+            .map(PageReading::from_script_result)
         }
     }
 

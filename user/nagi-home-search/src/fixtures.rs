@@ -9,7 +9,7 @@ use crate::actions::{ActionAvailability, CapabilityContext, CapabilityId, TypedA
 use crate::home::{ContinuationReference, HomeData, HomeDataSource, HomeError, WorkspaceReference};
 use crate::localization::{Locale, LocalizationCatalog};
 use crate::registry::{
-    AppAvailability, AppDescriptor, AppRegistry, IconMetadata, RegistryError, RegistrySnapshot,
+    AppAvailability, AppDescriptor, AppRegistry, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
 use crate::search::{
     normalize_search_text, ProviderDescriptor, ProviderError, ProviderId, SearchAction,
@@ -31,7 +31,7 @@ pub fn demo_app_registry() -> RegistrySnapshot {
             },
         ),
         app(
-            "com.nagi.files",
+            "org.nagi.files",
             "app.files",
             'F',
             [67, 160, 71],
@@ -39,7 +39,7 @@ pub fn demo_app_registry() -> RegistrySnapshot {
             AppAvailability::ComingSoon,
         ),
         app(
-            "com.nagi.notes",
+            "org.nagi.notes",
             "app.notes",
             'N',
             [245, 176, 65],
@@ -168,7 +168,7 @@ pub fn demo_home_source() -> FixtureHomeSource {
         continuations: vec![
             ContinuationReference {
                 object_id: ObjectId(1001),
-                app_id: AppId::from_identifier(b"com.nagi.notes"),
+                app_id: AppId::from_identifier(b"org.nagi.notes"),
                 title: "Home 検索設計メモ".to_owned(),
                 subtitle: Some("Provider contract and keyboard flow".to_owned()),
                 workspace_id: Some(WorkspaceId(42)),
@@ -181,7 +181,7 @@ pub fn demo_home_source() -> FixtureHomeSource {
             },
             ContinuationReference {
                 object_id: ObjectId(1002),
-                app_id: AppId::from_identifier(b"com.nagi.files"),
+                app_id: AppId::from_identifier(b"org.nagi.files"),
                 title: "Search Workstream.md".to_owned(),
                 subtitle: Some("Mock file · project notes".to_owned()),
                 workspace_id: Some(WorkspaceId(42)),
@@ -226,9 +226,8 @@ pub fn demo_search_providers() -> Vec<Arc<dyn SearchProvider>> {
 pub fn demo_search_providers_for_registry(
     registry: Arc<dyn AppRegistry>,
 ) -> Vec<Arc<dyn SearchProvider>> {
-    let catalog = LocalizationCatalog;
     vec![
-        Arc::new(AppSearchProvider { registry, catalog }),
+        Arc::new(AppSearchProvider::new(registry, true)),
         fixture_provider(
             "files",
             20,
@@ -244,7 +243,7 @@ pub fn demo_search_providers_for_registry(
                     Some("files.metadata.read"),
                     TypedAction::OpenObject {
                         object_id: ObjectId(1002),
-                        app_id: AppId::from_identifier(b"com.nagi.files"),
+                        app_id: AppId::from_identifier(b"org.nagi.files"),
                     },
                     Some("files.open"),
                     ActionAvailability::ComingSoon {
@@ -263,7 +262,7 @@ pub fn demo_search_providers_for_registry(
                     Some("files.metadata.read"),
                     TypedAction::OpenObject {
                         object_id: ObjectId(1003),
-                        app_id: AppId::from_identifier(b"com.nagi.files"),
+                        app_id: AppId::from_identifier(b"org.nagi.files"),
                     },
                     Some("files.open"),
                     ActionAvailability::ComingSoon {
@@ -289,7 +288,7 @@ pub fn demo_search_providers_for_registry(
                     Some("notes.metadata.read"),
                     TypedAction::OpenObject {
                         object_id: ObjectId(1001),
-                        app_id: AppId::from_identifier(b"com.nagi.notes"),
+                        app_id: AppId::from_identifier(b"org.nagi.notes"),
                     },
                     Some("notes.open"),
                     ActionAvailability::ComingSoon {
@@ -308,7 +307,7 @@ pub fn demo_search_providers_for_registry(
                     Some("notes.private.read"),
                     TypedAction::OpenObject {
                         object_id: ObjectId(1004),
-                        app_id: AppId::from_identifier(b"com.nagi.notes"),
+                        app_id: AppId::from_identifier(b"org.nagi.notes"),
                     },
                     Some("notes.open"),
                     ActionAvailability::ComingSoon {
@@ -402,58 +401,6 @@ pub fn create_preview_controller() -> Arc<HomeController> {
     ))
 }
 
-pub struct AppSearchProvider {
-    registry: Arc<dyn AppRegistry>,
-    catalog: LocalizationCatalog,
-}
-
-impl SearchProvider for AppSearchProvider {
-    fn descriptor(&self) -> ProviderDescriptor {
-        ProviderDescriptor {
-            id: ProviderId::new("apps").expect("static provider id is valid"),
-            priority: 30,
-            required_capability: Some(
-                CapabilityId::new("apps.discover").expect("static capability is valid"),
-            ),
-        }
-    }
-
-    fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
-        if query.cancellation.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        let entries = self.registry.list().map_err(|error| match error {
-            RegistryError::BackendUnavailable => ProviderError::Unavailable,
-            RegistryError::DuplicateAppId(_) | RegistryError::InvalidDescriptor(_) => {
-                ProviderError::InvalidData
-            }
-        })?;
-        Ok(entries
-            .into_iter()
-            .map(|app| SearchCandidate {
-                identity: SearchIdentity::App(app.app_id),
-                category: SearchCategory::Apps,
-                text: SearchText {
-                    title: app.display_name(&self.catalog, query.locale),
-                    subtitle: Some(app.description(&self.catalog, query.locale)),
-                    content: None,
-                    tags: Vec::new(),
-                },
-                modified_at_unix_seconds: None,
-                workspace_ids: Vec::new(),
-                visibility_capability: None,
-                action: Some(SearchAction {
-                    action: app.launch_action,
-                    required_capability: app.launch_capability.clone(),
-                    availability: app.availability.action_state(),
-                }),
-                preview: None,
-                is_fixture: true,
-            })
-            .collect())
-    }
-}
-
 struct FixtureSearchProvider {
     descriptor: ProviderDescriptor,
     candidates: Vec<SearchCandidate>,
@@ -539,6 +486,7 @@ pub fn normalize_fixture(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::home::HomeDataSource;
     use crate::localization::{Locale, LocalizationCatalog};
     use crate::registry::{AppAvailability, AppRegistry};
     use crate::search::{SearchContext, SearchCoordinator, SearchQuery};
@@ -557,6 +505,80 @@ mod tests {
         assert!(matches!(apps[1].availability, AppAvailability::ComingSoon));
         assert!(apps[6].availability.is_launchable());
         assert!(apps[7].availability.is_launchable());
+    }
+
+    #[test]
+    fn preview_registry_registers_notes_and_files_under_product_ids() {
+        let registry = fixtures::demo_app_registry();
+        let apps = registry.list().unwrap();
+
+        for expected in [b"org.nagi.files".as_slice(), b"org.nagi.notes".as_slice()] {
+            let expected = nagi_model::AppId::from_identifier(expected);
+            assert!(
+                apps.iter().any(|app| app.app_id == expected),
+                "preview registry is missing {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_home_continuations_reference_product_ids() {
+        let source = fixtures::demo_home_source();
+        let snapshot = source.snapshot(&fixtures::demo_capabilities()).unwrap();
+        let ids = snapshot
+            .continuations
+            .iter()
+            .map(|continuation| continuation.app_id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            ids,
+            [
+                nagi_model::AppId::from_identifier(b"org.nagi.notes"),
+                nagi_model::AppId::from_identifier(b"org.nagi.files"),
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_search_open_actions_reference_product_ids() {
+        let providers = fixtures::demo_search_providers();
+        let service = SearchCoordinator::new(Duration::from_millis(100), 40);
+
+        for (request_id, query, expected_object, expected_app) in [
+            (
+                10,
+                "Workstream",
+                nagi_model::ObjectId(1002),
+                nagi_model::AppId::from_identifier(b"org.nagi.files"),
+            ),
+            (
+                11,
+                "検索設計",
+                nagi_model::ObjectId(1001),
+                nagi_model::AppId::from_identifier(b"org.nagi.notes"),
+            ),
+        ] {
+            let response = service
+                .search(
+                    SearchQuery::new(
+                        query,
+                        SearchRequestId(request_id),
+                        SearchContext::default(),
+                        fixtures::demo_capabilities(),
+                        Locale::JaJp,
+                    ),
+                    &providers,
+                )
+                .unwrap();
+            assert!(response.results.iter().any(|result| {
+                result.action
+                    == Some(crate::TypedAction::OpenObject {
+                        object_id: expected_object,
+                        app_id: expected_app,
+                    })
+            }));
+        }
     }
 
     #[test]
@@ -591,7 +613,7 @@ mod tests {
         );
         assert_eq!(
             LocalizationCatalog.resolve("availability.coming_soon", Locale::JaJp),
-            "開発予定"
+            "対応予定"
         );
     }
 
@@ -605,13 +627,13 @@ mod tests {
                 2,
                 "Workstream",
                 nagi_model::ObjectId(1002),
-                nagi_model::AppId::from_identifier(b"com.nagi.files"),
+                nagi_model::AppId::from_identifier(b"org.nagi.files"),
             ),
             (
                 3,
                 "検索設計",
                 nagi_model::ObjectId(1001),
-                nagi_model::AppId::from_identifier(b"com.nagi.notes"),
+                nagi_model::AppId::from_identifier(b"org.nagi.notes"),
             ),
         ] {
             let response = service

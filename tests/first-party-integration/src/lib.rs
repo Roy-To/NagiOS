@@ -1,7 +1,7 @@
 //! Real package-to-package adapters for the explicitly host-only first-party
 //! integration preview. Nothing in this module is a Nagi target service.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nagi_files::{
     ActivityEvent as FilesActivityEvent, ActivityOutcome as FilesActivityOutcome,
     ActivitySink as FilesActivitySink, Actor as FilesActor, CapabilityAuthorizer, CapabilityGrant,
-    CapabilityRight, CapabilitySet, CheckpointHook, CheckpointSnapshot, FilesSearchProvider,
-    FilesService, FilesystemProvider, InMemoryProvider, Location, OperationResult, ResourceId,
-    SearchRecord as FilesSearchRecord, WaybackCheckpointRequest,
+    CapabilityRight, CapabilitySet, CheckpointHook, CheckpointSnapshot, EntryKind, FileEntry,
+    FilesError, FilesErrorKind, FilesSearchProvider, FilesService, FilesystemProvider,
+    InMemoryProvider, Location, OperationResult, ResourceId, SearchRecord as FilesSearchRecord,
+    WaybackCheckpointRequest,
 };
 use nagi_history::activity::{
     ActionKind, ActivityAccessPolicy, ActivityDraft, ActivityEvent, ActivityLedger, ActivityQuery,
@@ -27,7 +28,7 @@ use nagi_history::{ActivityContext, AppSessionId, NodeId, SurfaceId};
 use nagi_home_search::actions::ActionAvailability;
 use nagi_home_search::home::HomeData;
 use nagi_home_search::registry::{
-    AppAvailability, AppDescriptor, AppRegistry, IconMetadata, RegistrySnapshot,
+    AppAvailability, AppDescriptor, AppRegistry, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
 use nagi_home_search::search::{
     ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate, SearchCategory,
@@ -40,12 +41,15 @@ use nagi_home_search::{
 use nagi_model::{AppId, ObjectId, TransactionId, WorkspaceId};
 use nagi_notes::{
     ActionPolicyError, ActionPrincipal, ActivityEvent as NotesActivityEvent,
-    ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink,
-    NoteStore, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider,
+    ActivityKind as NotesActivityKind, ActivityOrigin, ActivitySink as NotesActivitySink, AppError,
+    NoteStore, NotesActionKind, NotesActionPolicy, NotesApp, NotesSearchProvider, OpenDocument,
     SearchProvider as NotesSearchProviderContract,
 };
 
-pub const FILES_APP_ID: AppId = AppId::from_identifier(b"com.nagi.files");
+pub const FILES_APP_ID: AppId = AppId::from_identifier(b"org.nagi.files");
+// FilesService preserves its established Activity identity. Search uses the
+// package manifest identity, while history must retain the producer's value.
+const FILES_SERVICE_APP_ID: AppId = AppId::from_identifier(b"com.nagi.files");
 pub const NOTES_METADATA_CAPABILITY: &str = "notes.metadata.read";
 pub const NOTES_SEARCH_CAPABILITY: &str = "notes.search";
 pub const NOTES_OPEN_CAPABILITY: &str = "notes.open";
@@ -58,7 +62,9 @@ pub const WAYBACK_SEARCH_CAPABILITY: &str = "wayback.search";
 pub const WAYBACK_READ_CAPABILITY: &str = "wayback.read";
 
 const HOST_OBJECT_PREFIX: u64 = 0xf000_0000_0000_0000;
+const HOST_SEARCH_RESULT_LIMIT: usize = 100;
 const PREVIEW_USER: Actor = Actor::new(ActorId(1), ActorKind::User);
+const NOTE_ACTIVITY_TRANSACTION_NAMESPACE: u64 = 1 << 63;
 
 /// A single host-preview allocator is shared by Notes and Files so their
 /// canonical ObjectIds remain globally distinct inside this in-memory run.
@@ -158,6 +164,8 @@ struct HostHistoryState {
     file_snapshot_groups: HashMap<u64, Vec<HostFileSnapshot>>,
     file_snapshot_transactions: HashMap<u64, SnapshotBackendRef>,
     file_checkpoint_transactions: HashMap<u64, CheckpointId>,
+    note_activity_transactions: HashMap<(u64, u64), TransactionId>,
+    next_transaction_id: u64,
     next_snapshot_ref: u64,
 }
 
@@ -185,6 +193,8 @@ impl HostHistory {
                 file_snapshot_groups: HashMap::new(),
                 file_snapshot_transactions: HashMap::new(),
                 file_checkpoint_transactions: HashMap::new(),
+                note_activity_transactions: HashMap::new(),
+                next_transaction_id: 1,
                 next_snapshot_ref: 1,
             })),
             note_store,
@@ -325,6 +335,41 @@ impl HostHistory {
             if state.next_snapshot_ref == 0 || state.next_snapshot_ref == u64::MAX {
                 return Err("Wayback snapshot reference space exhausted".to_owned());
             }
+        } else if !state.activity.can_append() {
+            return Err("host preview Activity capacity exhausted".to_owned());
+        }
+        let transaction = if event.revision != 0
+            && matches!(
+                event.kind,
+                NotesActivityKind::Created
+                    | NotesActivityKind::Edited
+                    | NotesActivityKind::Renamed
+                    | NotesActivityKind::Saved
+            ) {
+            match state.note_activity_transactions.get(&revision_key).copied() {
+                Some(transaction) => Some(transaction),
+                None => {
+                    if state.next_transaction_id >= NOTE_ACTIVITY_TRANSACTION_NAMESPACE {
+                        return Err("host preview Activity transaction space exhausted".to_owned());
+                    }
+                    let transaction = TransactionId(
+                        NOTE_ACTIVITY_TRANSACTION_NAMESPACE | state.next_transaction_id,
+                    );
+                    state.next_transaction_id += 1;
+                    state
+                        .note_activity_transactions
+                        .insert(revision_key, transaction);
+                    Some(transaction)
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(transaction) = transaction {
+            draft = draft.with_transaction(transaction);
+        }
+
+        if new_revision {
             let backend_ref = SnapshotBackendRef(state.next_snapshot_ref);
             let prior = state.latest_note_revision.get(&event.object_id.0).copied();
             let parent = prior
@@ -399,7 +444,7 @@ impl HostHistory {
         }
         let timestamp = Timestamp::new(event.timestamp_epoch_seconds, 0)
             .map_err(|error| format!("invalid Files Activity timestamp: {error:?}"))?;
-        let context = preview_context(FILES_APP_ID, None);
+        let context = preview_context(FILES_SERVICE_APP_ID, None);
         let (action, result) = match &event.result {
             FilesActivityOutcome::Started => {
                 (files_action_kind(event.action_id), EventResult::Pending)
@@ -479,7 +524,7 @@ impl HostHistory {
             resolved.push((snapshot, resolver.resolve(snapshot.resource_id)?));
         }
         let timestamp = system_timestamp()?;
-        let context = preview_context(FILES_APP_ID, None);
+        let context = preview_context(FILES_SERVICE_APP_ID, None);
         let transaction = TransactionId(request.transaction_id.0);
         let mut state = self
             .state
@@ -644,13 +689,16 @@ impl NotesActionPolicy for HostUserNotesPolicy {
 
 pub struct NotesSearchAdapter {
     provider: NotesSearchProvider,
+    app: Arc<NotesApp>,
     policy: Arc<dyn NotesActionPolicy>,
 }
 
 impl NotesSearchAdapter {
     pub fn new(app: Arc<NotesApp>, policy: Arc<dyn NotesActionPolicy>) -> Self {
+        let provider = NotesSearchProvider::for_app(Arc::clone(&app));
         Self {
-            provider: NotesSearchProvider::for_app(app),
+            provider,
+            app,
             policy,
         }
     }
@@ -671,8 +719,10 @@ impl SearchProvider for NotesSearchAdapter {
         }
         let hits = self
             .provider
-            .search(&query.raw_query)
+            .search(&query.normalized_query)
             .map_err(|_| ProviderError::Failed)?;
+        let mut loaded_notes = HashMap::new();
+        let mut unavailable_notes = HashSet::new();
         let mut results = Vec::new();
         for hit in hits {
             match self.policy.authorize(
@@ -686,6 +736,34 @@ impl SearchProvider for NotesSearchAdapter {
                     return Err(ProviderError::Unavailable);
                 }
             }
+            if unavailable_notes.contains(&hit.object_id) {
+                continue;
+            }
+            let note = if let Some(note) = loaded_notes.get(&hit.object_id) {
+                note
+            } else {
+                match self.app.get_note(hit.object_id) {
+                    Ok(note) if note.deleted => {
+                        unavailable_notes.insert(hit.object_id);
+                        continue;
+                    }
+                    Ok(note) => loaded_notes.entry(hit.object_id).or_insert(note),
+                    Err(
+                        AppError::DocumentBusy(_) | AppError::NotFound(_) | AppError::Deleted(_),
+                    ) => {
+                        unavailable_notes.insert(hit.object_id);
+                        continue;
+                    }
+                    Err(_) => return Err(ProviderError::Failed),
+                }
+            };
+            let content = match hit.block_id {
+                Some(block_id) => match note.block(block_id) {
+                    Some(block) => block.search_text(),
+                    None => continue,
+                },
+                None => notes_search_text(note),
+            };
             let open_capability = capability(NOTES_OPEN_CAPABILITY);
             let availability = if query.capabilities.allows(Some(&open_capability)) {
                 ActionAvailability::HostPreviewOnly
@@ -700,7 +778,7 @@ impl SearchProvider for NotesSearchAdapter {
                 text: SearchText {
                     title: hit.title,
                     subtitle: hit.tags.first().cloned(),
-                    content: Some(hit.snippet.clone()),
+                    content: Some(content),
                     tags: hit.tags,
                 },
                 modified_at_unix_seconds: Some(hit.modified_at.0 / 1_000),
@@ -709,17 +787,27 @@ impl SearchProvider for NotesSearchAdapter {
                 action: Some(SearchAction {
                     action: TypedAction::OpenObject {
                         object_id: hit.object_id,
-                        app_id: nagi_notes::APP_ID,
+                        app_id: nagi_notes::surface::PRODUCT_NOTES_APP_ID,
                     },
                     required_capability: Some(open_capability),
                     availability,
                 }),
-                preview: None,
+                preview: Some(hit.snippet),
                 is_fixture: false,
             });
         }
         Ok(results)
     }
+}
+
+fn notes_search_text(note: &nagi_notes::NoteDocument) -> String {
+    let body = note.search_text();
+    let tags = note.tags.join(" ");
+    [note.title.as_str(), tags.as_str(), body.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub struct FilesSearchAdapter<P, A> {
@@ -761,13 +849,19 @@ where
         if query.cancellation.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let service = self
+        let mut service = self
             .service
             .lock()
             .map_err(|_| ProviderError::Unavailable)?;
         let records = self
             .provider
-            .search(&*service, &self.start, &query.raw_query, 64)
+            .search(
+                &mut *service,
+                &self.start,
+                &query.normalized_query,
+                // Rank every visible Files match before applying the shared result limit.
+                usize::MAX,
+            )
             .map_err(|error| match error.kind {
                 nagi_files::FilesErrorKind::PermissionDenied
                 | nagi_files::FilesErrorKind::PermissionRequired
@@ -1049,20 +1143,26 @@ impl IntegratedHost {
             Arc::new(ActivitySearchAdapter::new(history.clone()));
         let wayback_provider: Arc<dyn SearchProvider> =
             Arc::new(WaybackSearchAdapter::new(history.clone()));
+        let registry: Arc<dyn AppRegistry> = Arc::new(
+            first_party_registry()
+                .map_err(|error| format!("invalid first-party registry: {error:?}"))?,
+        );
+        let apps_provider: Arc<dyn SearchProvider> =
+            Arc::new(AppSearchProvider::new(Arc::clone(&registry), false));
         let providers = vec![
+            apps_provider,
             notes_provider,
             files_provider,
             activity_provider,
             wayback_provider,
         ];
-        let registry: Arc<dyn AppRegistry> = Arc::new(
-            first_party_registry()
-                .map_err(|error| format!("invalid first-party registry: {error:?}"))?,
-        );
         let home = HomeController::new(
             registry,
             Arc::new(EmptyHomeSource),
-            Arc::new(SearchCoordinator::new(Duration::from_millis(500), 100)),
+            Arc::new(SearchCoordinator::new(
+                Duration::from_millis(500),
+                HOST_SEARCH_RESULT_LIMIT,
+            )),
             providers,
             false,
         );
@@ -1093,6 +1193,59 @@ impl IntegratedHost {
             .map_err(|error| format!("Search failed: {error:?}"))
     }
 
+    /// Opens the object named by a typed Search action through the owning app's
+    /// existing entry point. Permission is checked again here because a result
+    /// may be older than the current grants.
+    pub fn open(
+        &self,
+        action: &TypedAction,
+        capabilities: &CapabilityContext,
+    ) -> Result<OpenedObject, OpenObjectError> {
+        let TypedAction::OpenObject { object_id, app_id } = action else {
+            return Err(OpenObjectError::UnsupportedAction);
+        };
+        let require = |name: &str| {
+            if capabilities.allows(Some(&capability(name))) {
+                Ok(())
+            } else {
+                Err(OpenObjectError::PermissionDenied)
+            }
+        };
+        if *app_id == nagi_notes::surface::PRODUCT_NOTES_APP_ID {
+            require(NOTES_OPEN_CAPABILITY)?;
+            HostUserNotesPolicy
+                .authorize(
+                    ActionPrincipal::User,
+                    NotesActionKind::Open,
+                    Some(*object_id),
+                )
+                .map_err(|_| OpenObjectError::PermissionDenied)?;
+            self.notes
+                .open_note_by(ActivityOrigin::User, *object_id)
+                .map(OpenedObject::Note)
+                .map_err(|error| match error {
+                    AppError::NotFound(_) | AppError::Deleted(_) => OpenObjectError::NotFound,
+                    _ => OpenObjectError::Failed,
+                })
+        } else if *app_id == FILES_APP_ID {
+            require(FILES_OPEN_CAPABILITY)?;
+            let resource_id = self
+                .files_objects
+                .resource_id(*object_id)
+                .map_err(|_| OpenObjectError::Failed)?
+                .ok_or(OpenObjectError::NotFound)?;
+            let mut files = self.files.lock().map_err(|_| OpenObjectError::Failed)?;
+            let entry = find_file(&mut files, resource_id)?;
+            if entry.kind == EntryKind::Folder {
+                return Ok(OpenedObject::Folder(entry));
+            }
+            let (contents, _) = files.open_file(&entry, FilesActor::User)?;
+            Ok(OpenedObject::File { entry, contents })
+        } else {
+            Err(OpenObjectError::UnsupportedAction)
+        }
+    }
+
     pub fn home_apps(&self, locale: Locale) -> Result<Vec<String>, HomeError> {
         let snapshot = self.home.snapshot(locale, host_preview_capabilities())?;
         Ok(snapshot
@@ -1106,6 +1259,59 @@ impl IntegratedHost {
     }
 }
 
+pub enum OpenedObject {
+    Note(OpenDocument),
+    File { entry: FileEntry, contents: Vec<u8> },
+    Folder(FileEntry),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenObjectError {
+    UnsupportedAction,
+    PermissionDenied,
+    NotFound,
+    Failed,
+}
+
+impl From<FilesError> for OpenObjectError {
+    fn from(error: FilesError) -> Self {
+        match error.kind {
+            FilesErrorKind::PermissionDenied
+            | FilesErrorKind::PermissionRequired
+            | FilesErrorKind::CapabilityUnavailable => Self::PermissionDenied,
+            FilesErrorKind::NotFound => Self::NotFound,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Finds a file by identity, not by the name or place Search last saw, so a
+/// rename or a new file under the old name cannot redirect Open. Folders the
+/// user cannot list are skipped, exactly as Search skips them.
+fn find_file<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    files: &mut FilesService<P, A>,
+    resource_id: ResourceId,
+) -> Result<FileEntry, OpenObjectError> {
+    let max_depth = FilesSearchProvider::default().max_depth;
+    let mut pending = vec![(Location::root(), 0)];
+    while let Some((location, depth)) = pending.pop() {
+        let entries = match files.list(&location).map_err(OpenObjectError::from) {
+            Ok(entries) => entries,
+            Err(OpenObjectError::PermissionDenied) => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            if entry.id == resource_id {
+                return Ok(entry);
+            }
+            if entry.kind == EntryKind::Folder && depth < max_depth {
+                pending.push((entry.child_location(), depth + 1));
+            }
+        }
+    }
+    Err(OpenObjectError::NotFound)
+}
+
 struct EmptyHomeSource;
 
 impl HomeDataSource for EmptyHomeSource {
@@ -1117,7 +1323,7 @@ impl HomeDataSource for EmptyHomeSource {
 pub fn first_party_registry() -> Result<RegistrySnapshot, nagi_home_search::RegistryError> {
     let entries = [
         app_descriptor(
-            nagi_notes::APP_ID,
+            nagi_notes::surface::PRODUCT_NOTES_APP_ID,
             "app.notes",
             "notes",
             'N',
@@ -1169,6 +1375,7 @@ fn app_descriptor(
 pub fn host_preview_capabilities() -> CapabilityContext {
     CapabilityContext::from_visible_grants(
         [
+            "apps.discover",
             "apps.launch",
             NOTES_SEARCH_CAPABILITY,
             NOTES_METADATA_CAPABILITY,
@@ -1319,5 +1526,7 @@ pub fn operation_completed(result: &OperationResult) -> bool {
     result.activity == nagi_files::HookStatus::Recorded
 }
 
+#[cfg(test)]
+mod search_screen_tests;
 #[cfg(test)]
 mod tests;

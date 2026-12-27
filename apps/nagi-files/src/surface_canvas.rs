@@ -105,39 +105,15 @@ impl FilesCanvas for FilesSurfaceCanvas {
     }
 
     fn frame_rect(&mut self, bounds: FilesCanvasRect, role: ColorRole) {
-        if bounds.width <= 0 || bounds.height <= 0 {
-            return;
-        }
-        self.fill_rect(
-            FilesCanvasRect::new(bounds.x, bounds.y, bounds.width, 1),
-            role,
+        nagi_ui::outline::paint_rect_outline(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            |x, y, width, height| {
+                self.fill_rect(FilesCanvasRect::new(x, y, width, height), role);
+            },
         );
-        if bounds.height > 1 {
-            self.fill_rect(
-                FilesCanvasRect::new(
-                    bounds.x,
-                    bounds.y.saturating_add(bounds.height).saturating_sub(1),
-                    bounds.width,
-                    1,
-                ),
-                role,
-            );
-        }
-        self.fill_rect(
-            FilesCanvasRect::new(bounds.x, bounds.y, 1, bounds.height),
-            role,
-        );
-        if bounds.width > 1 {
-            self.fill_rect(
-                FilesCanvasRect::new(
-                    bounds.x.saturating_add(bounds.width).saturating_sub(1),
-                    bounds.y,
-                    1,
-                    bounds.height,
-                ),
-                role,
-            );
-        }
     }
 
     fn text(
@@ -154,7 +130,8 @@ impl FilesCanvas for FilesSurfaceCanvas {
         let scale = if tokens.size_px >= 20 { 2 } else { 1 };
         let mut cursor_x = bounds.x;
         let rgba = rgba(role);
-        for character in value.chars() {
+        let (shown, ellipsis) = fit_line(value, bounds.width / scale);
+        for character in shown.chars().chain(ellipsis) {
             let glyph = glyph(character);
             if cursor_x >= bounds.x.saturating_add(bounds.width) {
                 break;
@@ -173,6 +150,32 @@ impl FilesRgba8Canvas for FilesSurfaceCanvas {
     fn rgba8_pixels(&self) -> &[u8] {
         &self.pixels
     }
+}
+
+const ELLIPSIS: char = '\u{2026}';
+
+/// Returns the part of `value` that fits `max_width` unscaled pixels, and the
+/// ellipsis to draw after it when the line had to be shortened. A box too
+/// narrow for an ellipsis keeps only the complete glyphs that fit.
+fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
+    let ellipsis_width = i32::from(glyph(ELLIPSIS).width);
+    let mut used = 0;
+    let mut shortened = 0;
+    for (index, character) in value.char_indices() {
+        if used + ellipsis_width <= max_width {
+            shortened = index;
+        }
+        let glyph = glyph(character);
+        if used + i32::from(glyph.width) > max_width {
+            return if ellipsis_width <= max_width {
+                (&value[..shortened], Some(ELLIPSIS))
+            } else {
+                (&value[..index], None)
+            };
+        }
+        used += i32::from(glyph.advance);
+    }
+    (value, None)
 }
 
 #[derive(Clone, Copy)]
@@ -224,9 +227,106 @@ fn rgba(role: ColorRole) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::FilesSurfaceCanvas;
-    use crate::{FilesCanvas, FilesCanvasRect, FilesRgba8Canvas};
+    use super::{fit_line, FilesSurfaceCanvas};
+    use crate::{
+        draw_three_pane, localization::Locale, EntryAvailability, EntryKind, FileEntry, FileName,
+        FilesCanvas, FilesCanvasRect, FilesRgba8Canvas, FilesViewState, Location, ResourceId,
+    };
     use nagi_ui::{ColorRole, TypeRole};
+
+    const SHELL_WIDTH: u16 = nagi_abi::SURFACE_WIDTH as u16;
+    const SHELL_HEIGHT: u16 = nagi_abi::SURFACE_HEIGHT as u16;
+
+    mod focus_outline {
+        include!("../../../tests/fixtures/focus_outline.rs");
+    }
+
+    #[test]
+    fn narrow_text_bounds_draw_only_whole_glyphs() {
+        for (width, value, expected) in [(6, "AB", ""), (8, "AB", "A"), (7, "A", "A")] {
+            assert_eq!(fit_line(value, width), (expected, None));
+            let render = |text| {
+                let mut canvas = FilesSurfaceCanvas::for_assignment(16, 12).unwrap();
+                canvas.text(
+                    FilesCanvasRect::new(1, 1, width, 9),
+                    text,
+                    TypeRole::Caption,
+                    ColorRole::TextPrimary,
+                );
+                canvas
+            };
+            assert_eq!(
+                render(value).rgba8_pixels(),
+                render(expected).rgba8_pixels()
+            );
+        }
+    }
+
+    #[test]
+    fn files_painter_matches_the_shared_focus_outline_reference() {
+        assert_eq!(u32::from(SHELL_WIDTH), focus_outline::SURFACE_WIDTH);
+        assert_eq!(u32::from(SHELL_HEIGHT), focus_outline::SURFACE_HEIGHT);
+        let (width, height) = (i32::from(SHELL_WIDTH), i32::from(SHELL_HEIGHT));
+        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, ColorRole::Focus)
+            .to_pixel()
+            .to_le_bytes();
+        for spec @ (x, y, w, h) in focus_outline::cases(width, height) {
+            let mut app = FilesSurfaceCanvas::for_assignment(SHELL_WIDTH, SHELL_HEIGHT).unwrap();
+            app.frame_rect(FilesCanvasRect::new(x, y, w, h), ColorRole::Focus);
+            for (actual, expected) in app
+                .rgba8_pixels()
+                .chunks_exact(4)
+                .zip(focus_outline::mask(width, height, spec))
+            {
+                assert_eq!(
+                    actual,
+                    if expected { focus } else { [0; 4] },
+                    "Files outline {spec:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn files_selection_moves_the_same_focus_outline_to_the_selected_row() {
+        let mut state = FilesViewState::new(Location::root());
+        state.entries = [(1, "First"), (2, "Second")]
+            .into_iter()
+            .map(|(id, name)| FileEntry {
+                id: ResourceId(id),
+                name: FileName::parse(name).unwrap(),
+                location: Location::root(),
+                kind: EntryKind::File,
+                size_bytes: Some(1),
+                created_at: None,
+                modified_at: None,
+                tags: Vec::new(),
+                availability: EntryAvailability::Available,
+            })
+            .collect();
+        let focus = nagi_ui::color(nagi_ui::ThemeMode::Light, ColorRole::Focus).to_pixel();
+        let bounds = FilesCanvasRect::new(0, 0, i32::from(SHELL_WIDTH), i32::from(SHELL_HEIGHT));
+
+        for (selection, row) in [(None, None), (Some(1), Some(44)), (Some(2), Some(62))] {
+            if let Some(selection) = selection {
+                state.select(ResourceId(selection), false).unwrap();
+            }
+            let mut app = FilesSurfaceCanvas::for_assignment(SHELL_WIDTH, SHELL_HEIGHT).unwrap();
+            draw_three_pane(&mut app, bounds, &state.layout(), "", Locale::EnUs);
+            let expected = focus_outline::mask(
+                bounds.width,
+                bounds.height,
+                (90, row.unwrap_or(0), 126, row.map_or(0, |_| 18)),
+            );
+            assert!(
+                app.rgba8_pixels()
+                    .chunks_exact(4)
+                    .zip(expected)
+                    .all(|(actual, expected)| (actual == focus.to_le_bytes()) == expected),
+                "unexpected focus pixels for row {selection:?}"
+            );
+        }
+    }
 
     #[test]
     fn japanese_text_renders_inside_its_clipped_rect() {
@@ -249,5 +349,165 @@ mod tests {
         });
         assert!(inside_has_ink);
         assert!(!outside_has_ink);
+    }
+
+    #[test]
+    fn text_wider_than_its_box_ends_with_an_ellipsis_in_both_languages() {
+        // Forty pixels hold four Japanese cells or five ASCII cells.
+        for (value, shown) in [
+            ("保存した書類", "保存し…"),
+            ("quarterly-plan.md", "quar…"),
+            ("保存した", "保存した"),
+            ("notes", "notes"),
+        ] {
+            assert_eq!(rendered(value), rendered_unclipped(shown), "{value}");
+        }
+    }
+
+    #[test]
+    fn rendered_breadcrumb_keeps_the_tail_of_a_long_current_name() {
+        for (locale, location, suffix) in [
+            (
+                Locale::EnUs,
+                "archive/2031/planning/reports/quarterly-operations-review/final-report.txt",
+                "final-report.txt",
+            ),
+            (
+                Locale::JaJp,
+                "資料/2031/計画/報告/四半期運営レビューと将来計画/最終報告書",
+                "最終報告書",
+            ),
+        ] {
+            let state = FilesViewState::new(Location::parse(location).unwrap());
+            let fitted = crate::canvas::breadcrumb_text(&state.layout(), locale, 310);
+            assert!(fitted.ends_with(suffix), "{fitted}");
+            assert_eq!(fit_line(&fitted, 310), (fitted.as_str(), None));
+            let mut actual = FilesSurfaceCanvas::for_assignment(320, 200).unwrap();
+            draw_three_pane(
+                &mut actual,
+                FilesCanvasRect::new(0, 0, 320, 200),
+                &state.layout(),
+                "",
+                locale,
+            );
+
+            let reference_width: i32 = suffix
+                .chars()
+                .map(|character| if character.is_ascii() { 7 } else { 10 })
+                .sum();
+            let mut reference = FilesSurfaceCanvas::for_assignment(320, 22).unwrap();
+            reference.fill_rect(
+                FilesCanvasRect::new(0, 0, reference_width, 22),
+                ColorRole::Canvas,
+            );
+            reference.text(
+                FilesCanvasRect::new(0, 2, reference_width, 20),
+                suffix,
+                TypeRole::Caption,
+                ColorRole::TextSecondary,
+            );
+
+            let matches = (5..=315 - reference_width).any(|x| {
+                (2..22).all(|y| {
+                    (0..reference_width).all(|dx| {
+                        let actual_offset = (y * 320 + x + dx) as usize * 4;
+                        let reference_offset = (y * 320 + dx) as usize * 4;
+                        actual.rgba8_pixels()[actual_offset..actual_offset + 4]
+                            == reference.rgba8_pixels()[reference_offset..reference_offset + 4]
+                    })
+                })
+            });
+            assert!(matches, "the rendered breadcrumb must end in {suffix}");
+        }
+    }
+
+    #[test]
+    fn rendered_inspector_location_keeps_its_terminal_text_at_standard_and_narrow_widths() {
+        for (locale, location, terminal, terminal_width) in [
+            (
+                Locale::EnUs,
+                "archive/2031/planning/reports/final-report.txt",
+                "t.txt",
+                35_i32,
+            ),
+            (
+                Locale::JaJp,
+                "資料/2031/計画/報告/四半期運営レビューと将来計画/最終報告書",
+                "報告書",
+                30_i32,
+            ),
+        ] {
+            for (width, value_x, value_width) in [(240, 173, 56), (320, 232, 81)] {
+                let id = ResourceId(75);
+                let mut state = FilesViewState::new(Location::root());
+                state.entries.push(FileEntry {
+                    id,
+                    name: FileName::parse("final-report.txt").unwrap(),
+                    location: Location::parse(location).unwrap(),
+                    kind: EntryKind::File,
+                    size_bytes: Some(42),
+                    created_at: None,
+                    modified_at: None,
+                    tags: Vec::new(),
+                    availability: EntryAvailability::Available,
+                });
+                state.select(id, false).unwrap();
+                let mut actual = FilesSurfaceCanvas::for_assignment(width, 200).unwrap();
+                draw_three_pane(
+                    &mut actual,
+                    FilesCanvasRect::new(0, 0, i32::from(width), 200),
+                    &state.layout(),
+                    "",
+                    locale,
+                );
+
+                let mut reference =
+                    FilesSurfaceCanvas::for_assignment(terminal_width as u16, 18).unwrap();
+                reference.fill_rect(
+                    FilesCanvasRect::new(0, 0, terminal_width, 18),
+                    ColorRole::Surface,
+                );
+                reference.text(
+                    FilesCanvasRect::new(0, 0, terminal_width, 18),
+                    terminal,
+                    TypeRole::Caption,
+                    ColorRole::TextPrimary,
+                );
+
+                let matches = (value_x..=value_x + value_width - terminal_width).any(|x| {
+                    (156..174).all(|y| {
+                        (0..terminal_width).all(|dx| {
+                            let actual_offset = (y * i32::from(width) + x + dx) as usize * 4;
+                            let reference_offset = ((y - 156) * terminal_width + dx) as usize * 4;
+                            actual.rgba8_pixels()[actual_offset..actual_offset + 4]
+                                == reference.rgba8_pixels()[reference_offset..reference_offset + 4]
+                        })
+                    })
+                });
+                assert!(
+                    matches,
+                    "{locale:?} inspector location must render {terminal} at width {width}"
+                );
+            }
+        }
+    }
+
+    fn rendered(value: &str) -> Vec<u8> {
+        paint(value, 40)
+    }
+
+    fn rendered_unclipped(value: &str) -> Vec<u8> {
+        paint(value, 100)
+    }
+
+    fn paint(value: &str, width: i32) -> Vec<u8> {
+        let mut canvas = FilesSurfaceCanvas::for_assignment(100, 12).unwrap();
+        canvas.text(
+            FilesCanvasRect::new(0, 0, width, 12),
+            value,
+            TypeRole::Caption,
+            ColorRole::TextPrimary,
+        );
+        canvas.rgba8_pixels().to_vec()
     }
 }

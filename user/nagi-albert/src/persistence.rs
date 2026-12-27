@@ -49,6 +49,12 @@ pub enum StorageError {
 pub trait BrowserStorage {
     fn read_record(&mut self, record: StorageRecord) -> Result<Option<Vec<u8>>, StorageError>;
 
+    /// Whether `write_batch` can hold this record set, checked without writing.
+    /// Adapters with a size limit below the per-record limit override this.
+    fn fits(&self, _writes: &[StorageWrite]) -> bool {
+        true
+    }
+
     /// Implementations should commit the record set atomically.
     fn write_batch(&mut self, writes: &[StorageWrite]) -> Result<(), StorageError>;
 }

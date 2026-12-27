@@ -4,11 +4,11 @@ use std::collections::HashSet;
 
 use crate::address_bar::normalize_address;
 use crate::bookmarks::{Bookmark, BookmarkId, BookmarkStore, MAX_BOOKMARKS};
-use crate::browser_state::BrowserState;
+use crate::browser_state::{BrowserState, BrowserStateError};
 use crate::clipboard::BrowserClipboard;
 use crate::downloads::DownloadsState;
 use crate::history::{HistoryEntry, HistoryEntryId, MAX_HISTORY_ENTRIES, MAX_HISTORY_TITLE_BYTES};
-use crate::navigation::NavigationRequest;
+use crate::navigation::{NavigationRequest, NEW_TAB_TITLE, NEW_TAB_URL};
 use crate::permissions::PermissionBrokerState;
 use crate::persistence::{
     decode_record, decode_record_version, encode_record, encode_record_version, BrowserStorage,
@@ -16,6 +16,7 @@ use crate::persistence::{
     MAX_RECORD_BYTES,
 };
 use crate::tabs::{Tab, TabId, MAX_TABS};
+use crate::ui::{self, BrowserChromeAction, BrowserChromeOutcome};
 use crate::uploads::UploadsState;
 
 const MAX_SESSION_HISTORY_REFERENCES: usize = 200;
@@ -60,24 +61,140 @@ struct PersistedSession {
     tabs: Vec<PersistedTab>,
 }
 
+impl PersistedSession {
+    /// The one blank tab of a new browser, without a history namespace.
+    fn new_tab() -> Self {
+        let id = TabId(1);
+        Self {
+            active_tab_id: id,
+            history_namespace_id: 0,
+            tabs: vec![PersistedTab {
+                id,
+                current_url: Some(NEW_TAB_URL.to_owned()),
+                title: NEW_TAB_TITLE.to_owned(),
+                history_ids: Vec::new(),
+                history_cursor: None,
+            }],
+        }
+    }
+}
+
+/// Saves tabs, history, and bookmarks as one batch. When the full history does
+/// not fit the storage, visits are left out so that the rest is still saved.
+///
+/// The newest visit is always kept: its ID is what stops a restored browser
+/// from issuing an already published visit ID again (ADR 0067). The visit each
+/// tab is showing comes next, active tab first, so that Back and Forward still
+/// work from it. The remaining space goes to the most recent visits.
 pub fn save(browser: &BrowserState, storage: &mut impl BrowserStorage) -> Result<(), StorageError> {
-    let session = encode_session(browser).map_err(|_| StorageError::Capacity)?;
-    let history = encode_history(browser.history()).map_err(|_| StorageError::Capacity)?;
+    let writes = largest_fitting_batch(browser, storage)?;
+    storage.write_batch(&writes)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SavedActionError {
+    /// The browser refused the action.
+    Refused(BrowserStateError),
+    /// The bookmarks could not be stored and are as they were before.
+    NotSaved(StorageError),
+}
+
+/// [`ui::dispatch`] for a host that offers bookmarks: adding or removing one
+/// only counts once it is stored. The bookmarks share their storage with the
+/// tabs and the history, so a page within the bookmark limit may still not fit.
+pub fn dispatch_and_save_bookmarks(
+    browser: &mut BrowserState,
+    storage: &mut impl BrowserStorage,
+    action: BrowserChromeAction,
+    now: u64,
+) -> Result<BrowserChromeOutcome, SavedActionError> {
+    let before = matches!(
+        action,
+        BrowserChromeAction::AddBookmark | BrowserChromeAction::RemoveBookmark(_)
+    )
+    .then(|| browser.bookmarks.clone());
+    let outcome = ui::dispatch(browser, action, now).map_err(SavedActionError::Refused)?;
+    if let Some(before) = before {
+        if let Err(error) = save(browser, storage) {
+            browser.bookmarks = before;
+            return Err(SavedActionError::NotSaved(error));
+        }
+    }
+    Ok(outcome)
+}
+
+fn largest_fitting_batch(
+    browser: &BrowserState,
+    storage: &impl BrowserStorage,
+) -> Result<[StorageWrite; 3], StorageError> {
+    let history = browser.history();
     let bookmarks = encode_bookmarks(browser.bookmarks()).map_err(|_| StorageError::Capacity)?;
-    storage.write_batch(&[
-        StorageWrite {
-            record: StorageRecord::Session,
-            bytes: session,
-        },
-        StorageWrite {
-            record: StorageRecord::History,
-            bytes: history,
-        },
-        StorageWrite {
-            record: StorageRecord::Bookmarks,
-            bytes: bookmarks,
-        },
-    ])
+    let batch = |entries: &[HistoryEntry]| {
+        let writes = [
+            StorageWrite {
+                record: StorageRecord::Session,
+                bytes: encode_session_with_history(browser, entries).ok()?,
+            },
+            StorageWrite {
+                record: StorageRecord::History,
+                bytes: encode_history(entries).ok()?,
+            },
+            StorageWrite {
+                record: StorageRecord::Bookmarks,
+                bytes: bookmarks.clone(),
+            },
+        ];
+        storage.fits(&writes).then_some(writes)
+    };
+    if let Some(writes) = batch(history) {
+        return Ok(writes);
+    }
+
+    let newest = history.last().ok_or(StorageError::Capacity)?;
+    // Keeps the stored order: `recent` newest visits plus the `pinned` ones.
+    let select = |pinned: &HashSet<HistoryEntryId>, recent: usize| {
+        let first_recent = history.len() - recent;
+        history
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| *index >= first_recent || pinned.contains(&entry.id))
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut pinned = HashSet::from([newest.id]);
+    let mut largest = batch(&select(&pinned, 1)).ok_or(StorageError::Capacity)?;
+    let is_active = |tab: &&Tab| Some(tab.id) == browser.active_tab_id;
+    let active_first = browser
+        .tabs
+        .iter()
+        .filter(is_active)
+        .chain(browser.tabs.iter().filter(|tab| !is_active(tab)));
+    for tab in active_first {
+        let Some(shown) = tab.history_cursor.and_then(|at| tab.history_ids.get(at)) else {
+            continue;
+        };
+        if pinned.insert(*shown) {
+            match batch(&select(&pinned, 1)) {
+                Some(writes) => largest = writes,
+                None => {
+                    pinned.remove(shown);
+                }
+            }
+        }
+    }
+
+    let (mut fitting, mut too_large) = (1, history.len());
+    while too_large - fitting > 1 {
+        let middle = fitting + (too_large - fitting) / 2;
+        match batch(&select(&pinned, middle)) {
+            Some(writes) => {
+                largest = writes;
+                fitting = middle;
+            }
+            None => too_large = middle,
+        }
+    }
+    Ok(largest)
 }
 
 pub fn restore(storage: &mut impl BrowserStorage) -> RestoredBrowser {
@@ -109,31 +226,30 @@ pub fn restore_bytes(
     bookmarks: Option<&[u8]>,
 ) -> RestoredBrowser {
     let mut warnings = Vec::new();
-    let Some(session) = session else {
-        warnings.push(RestoreWarning::MissingSession);
-        let mut restored = fresh();
-        restored.warnings = warnings;
-        return restored;
-    };
-    let mut persisted = match decode_session(session) {
-        Ok(session) => session,
-        Err(error) => {
+    // Without a readable session the browser starts with one new tab, but the
+    // other records are still used: the host saves soon after start, so what
+    // is dropped here is erased.
+    let mut persisted = match session.map(decode_session) {
+        Some(Ok(session)) => session,
+        Some(Err(error)) => {
             warnings.push(RestoreWarning::CorruptSession(error));
-            let mut restored = fresh();
-            restored.warnings = warnings;
-            return restored;
+            PersistedSession::new_tab()
+        }
+        None => {
+            warnings.push(RestoreWarning::MissingSession);
+            PersistedSession::new_tab()
         }
     };
-    let history_entries = match history {
-        Some(bytes) => match decode_history(bytes) {
-            Ok(entries) => entries,
-            Err(error) => {
-                warnings.push(RestoreWarning::CorruptHistory(error));
-                Vec::new()
-            }
-        },
-        None => {
-            warnings.push(RestoreWarning::MissingHistory);
+    let history_entries = match history.map(decode_history) {
+        Some(Ok(entries)) => entries,
+        lost => {
+            warnings.push(match lost {
+                Some(Err(error)) => RestoreWarning::CorruptHistory(error),
+                _ => RestoreWarning::MissingHistory,
+            });
+            // Visit IDs start over, so the profile needs a new namespace to
+            // not issue a published visit identity again (ADR 0067).
+            persisted.history_namespace_id = 0;
             Vec::new()
         }
     };
@@ -153,22 +269,10 @@ pub fn restore_bytes(
     let available: HashSet<_> = history_entries.iter().map(|entry| entry.id).collect();
     let mut references_cleared = false;
     for tab in &mut persisted.tabs {
-        let old_len = tab.history_ids.len();
-        let old_cursor = tab.history_cursor;
-        let mut kept = Vec::with_capacity(old_len);
-        let mut new_cursor = None;
-        for (index, id) in tab.history_ids.iter().enumerate() {
-            if available.contains(id) {
-                kept.push(*id);
-                if old_cursor.is_some_and(|cursor| index <= cursor) {
-                    new_cursor = Some(kept.len() - 1);
-                }
-            } else {
-                references_cleared = true;
-            }
-        }
+        let (kept, cursor) = available_references(&tab.history_ids, tab.history_cursor, &available);
+        references_cleared |= kept.len() != tab.history_ids.len();
         tab.history_ids = kept;
-        tab.history_cursor = new_cursor;
+        tab.history_cursor = cursor;
     }
     if references_cleared {
         warnings.push(RestoreWarning::HistoryReferencesCleared);
@@ -214,7 +318,36 @@ pub fn restore_bytes(
     }
 }
 
+/// Keeps a tab's references to available visits. The cursor stays on its visit,
+/// or moves to the nearest earlier one that is still available.
+fn available_references(
+    ids: &[HistoryEntryId],
+    cursor: Option<usize>,
+    available: &HashSet<HistoryEntryId>,
+) -> (Vec<HistoryEntryId>, Option<usize>) {
+    let mut kept = Vec::with_capacity(ids.len());
+    let mut kept_cursor = None;
+    for (index, id) in ids.iter().enumerate() {
+        if available.contains(id) {
+            kept.push(*id);
+            if cursor.is_some_and(|cursor| index <= cursor) {
+                kept_cursor = Some(kept.len() - 1);
+            }
+        }
+    }
+    (kept, kept_cursor)
+}
+
 pub fn encode_session(browser: &BrowserState) -> Result<Vec<u8>, CodecError> {
+    encode_session_with_history(browser, browser.history())
+}
+
+/// Encodes the tabs with references to `history` only.
+fn encode_session_with_history(
+    browser: &BrowserState,
+    history: &[HistoryEntry],
+) -> Result<Vec<u8>, CodecError> {
+    let available: HashSet<_> = history.iter().map(|entry| entry.id).collect();
     let Some(active_tab_id) = browser.active_tab_id else {
         return Err(CodecError::InvalidValue);
     };
@@ -227,22 +360,47 @@ pub fn encode_session(browser: &BrowserState) -> Result<Vec<u8>, CodecError> {
     payload.u16(browser.tabs.len() as u16);
     for tab in &browser.tabs {
         payload.u64(tab.id.0);
-        payload.optional_string(tab.navigation.current_url())?;
-        payload.string(tab.navigation.title())?;
-        if tab.history_ids.len() > MAX_SESSION_HISTORY_REFERENCES {
+        let (url, title) = storable_page(browser, tab);
+        payload.optional_string(url)?;
+        payload.string(title)?;
+        let (mut history_ids, history_cursor) =
+            available_references(&tab.history_ids, tab.history_cursor, &available);
+        if tab.history_cursor.is_some() && history_cursor.is_none() {
+            // The shown page and all before it were left out. The format cannot
+            // place the tab before the pages left, so they are not offered.
+            history_ids.clear();
+        }
+        if history_ids.len() > MAX_SESSION_HISTORY_REFERENCES {
             return Err(CodecError::TooLarge);
         }
-        payload.u16(tab.history_ids.len() as u16);
-        for id in &tab.history_ids {
+        payload.u16(history_ids.len() as u16);
+        for id in &history_ids {
             payload.u64(id.0);
         }
-        match tab.history_cursor {
+        match history_cursor {
             Some(cursor) if cursor <= u16::MAX as usize => payload.u16(cursor as u16),
             None => payload.u16(u16::MAX),
             Some(_) => return Err(CodecError::TooLarge),
         }
     }
     encode_record_version(RecordKind::Session, payload.finish(), 2)
+}
+
+/// The URL and title to save for a tab. A page without a visit, such as
+/// `data:`, may be rejected by restoring, or be taken there for the visit at
+/// the tab's Back and Forward position. That visit is saved instead, or a new
+/// tab when there is none.
+fn storable_page<'a>(browser: &'a BrowserState, tab: &'a Tab) -> (Option<&'a str>, &'a str) {
+    let shown = tab.navigation.current_url();
+    if !tab.shows_unrecorded_page && shown.is_none_or(is_storable_url) {
+        return (shown, tab.navigation.title());
+    }
+    tab.history_cursor
+        .and_then(|at| tab.history_ids.get(at))
+        .and_then(|id| browser.history().iter().find(|entry| entry.id == *id))
+        .map_or((Some(NEW_TAB_URL), NEW_TAB_TITLE), |entry| {
+            (Some(&entry.url), &entry.title)
+        })
 }
 
 pub fn encode_history(entries: &[HistoryEntry]) -> Result<Vec<u8>, CodecError> {
@@ -384,10 +542,9 @@ fn decode_bookmarks(bytes: &[u8]) -> Result<Vec<Bookmark>, CodecError> {
         }
         let title = bounded_title(decoder.string()?);
         let created_at = decoder.u64()?;
-        let updated_at = decoder.u64()?;
-        if updated_at < created_at {
-            return Err(CodecError::InvalidValue);
-        }
+        // Ticks start over with each boot, and earlier versions stored the
+        // later boot's smaller tick.
+        let updated_at = decoder.u64()?.max(created_at);
         entries.push(Bookmark {
             id,
             url,
@@ -405,11 +562,14 @@ fn validate_optional_url(url: Option<String>) -> Result<Option<String>, CodecErr
 }
 
 fn validate_url(url: String) -> Result<String, CodecError> {
-    let normalized = normalize_address(&url).map_err(|_| CodecError::InvalidValue)?;
-    if normalized != url {
+    if !is_storable_url(&url) {
         return Err(CodecError::InvalidValue);
     }
     Ok(url)
+}
+
+fn is_storable_url(url: &str) -> bool {
+    normalize_address(url).is_ok_and(|normalized| normalized == url)
 }
 
 fn bounded_title(title: String) -> String {
@@ -427,6 +587,9 @@ fn fresh() -> RestoredBrowser {
         warnings: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -641,6 +804,22 @@ mod tests {
             .warnings
             .contains(&RestoreWarning::HistoryReferencesCleared));
         assert!(!restored.browser.active_tab().unwrap().can_go_back());
+    }
+
+    #[test]
+    fn a_saved_unknown_position_never_offers_forward() {
+        // Earlier versions could save references without a cursor.
+        let mut browser = populated_browser();
+        browser.tabs[0].history_cursor = None;
+        let session = encode_session(&browser).unwrap();
+        let history = encode_history(browser.history()).unwrap();
+        let bookmarks = encode_bookmarks(browser.bookmarks()).unwrap();
+        let mut restored = restore_bytes(Some(&session), Some(&history), Some(&bookmarks)).browser;
+        let tab = restored.active_tab_id().unwrap();
+        assert_eq!(restored.tab(tab).unwrap().history_ids.len(), 2);
+        assert!(!restored.can_go_back(tab));
+        assert!(!restored.can_go_forward(tab));
+        assert!(restored.go_forward(tab).is_err());
     }
 
     #[test]

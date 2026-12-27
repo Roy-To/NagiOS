@@ -1,3 +1,4 @@
+use crate::functions::boolean;
 use crate::*;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -37,15 +38,6 @@ fn number(v: CellValue) -> Result<f64, CellError> {
         CellValue::Number(n) => Ok(n),
         CellValue::Empty => Ok(0.0),
         CellValue::Boolean(b) => Ok(if b { 1.0 } else { 0.0 }),
-        CellValue::Error(e) => Err(e),
-        _ => Err(CellError::ValueError),
-    }
-}
-fn boolean(v: CellValue) -> Result<bool, CellError> {
-    match v {
-        CellValue::Boolean(b) => Ok(b),
-        CellValue::Empty => Ok(false),
-        CellValue::Number(n) => Ok(n != 0.0),
         CellValue::Error(e) => Err(e),
         _ => Err(CellError::ValueError),
     }
@@ -90,28 +82,13 @@ impl Formula {
     fn eval(&self, i: usize, book: &Workbook) -> Result<Value, CellError> {
         let v = match &self.ast.nodes[i] {
             Expr::Literal(v) => v.clone(),
-            Expr::Reference(_) | Expr::Range(_, _) => {
+            Expr::Reference(_) => {
                 let b = &self.bindings[&i];
-                if book.sheet(b.sheet).is_none() {
-                    return Err(CellError::InvalidReference);
-                }
-                if matches!(&self.ast.nodes[i], Expr::Reference(_)) {
-                    book.get_cell(CellKey::new(b.sheet, b.start))?.clone()
-                } else {
-                    let mut values = Vec::new();
-                    for row in b.start.row()..=b.end.row() {
-                        for column in b.start.column()..=b.end.column() {
-                            values.push(
-                                book.get_cell(CellKey::new(
-                                    b.sheet,
-                                    CellAddress::new(row, column)?,
-                                ))?
-                                .clone(),
-                            );
-                        }
-                    }
-                    return Ok(Value::Range(values));
-                }
+                book.get_cell(CellKey::new(b.sheet, b.start))?.clone()
+            }
+            Expr::Range(_, _) => {
+                let b = &self.bindings[&i];
+                return book.get_range(b.sheet, b.start, b.end).map(Value::Range);
             }
             Expr::Unary(op, a) => {
                 let n = number(self.scalar(*a, book)?)?;
@@ -161,11 +138,12 @@ impl Formula {
     fn call(&self, f: FunctionId, args: &[usize], book: &Workbook) -> Result<CellValue, CellError> {
         use FunctionId::*;
         let valid = match f {
+            Today | Now => args.is_empty(),
             If => args.len() == 3,
             IfError | Round | RoundUp | RoundDown | Left | Right => args.len() == 2,
             Ifs => true,
-            Mid => args.len() == 3,
-            Not | Len | Trim => args.len() == 1,
+            Mid | Date => args.len() == 3,
+            Not | Len | Trim | Year | Month | Day => args.len() == 1,
             _ => !args.is_empty(),
         };
         if !valid {
@@ -182,6 +160,26 @@ impl Formula {
                 Err(_) => self.scalar(args[1], book),
             },
             Not => Ok(CellValue::Boolean(!boolean(self.scalar(args[0], book)?)?)),
+            Now => Ok(CellValue::DateTime(book.clock_millis()?)),
+            Today => i32::try_from(functions::dates::utc_day(book.clock_millis()?))
+                .map(CellValue::Date)
+                .map_err(|_| CellError::NumericError),
+            Date => functions::dates::date(
+                self.scalar(args[0], book)?,
+                self.scalar(args[1], book)?,
+                self.scalar(args[2], book)?,
+            ),
+            Year | Month | Day => {
+                let (year, month, day) = functions::dates::parts(self.scalar(args[0], book)?)?;
+                let part = if f == Year {
+                    year
+                } else if f == Month {
+                    month
+                } else {
+                    day
+                };
+                Ok(CellValue::Number(part as f64))
+            }
             And | Or => {
                 for &arg in args {
                     for value in self.eval(arg, book)?.values() {
@@ -229,21 +227,24 @@ impl Formula {
                         s.split_whitespace().collect::<Vec<_>>().join(" "),
                     ));
                 }
-                let chars: Vec<char> = s.chars().collect();
                 let n = count(self.scalar(args[1], book)?)?;
-                let (start, len) = match f {
-                    Left => (0, n),
-                    Right => (chars.len().saturating_sub(n), n),
+                let result = match f {
+                    Left => s.chars().take(n).collect(),
+                    Right => {
+                        // End of the scalar just before the requested suffix.
+                        let start = s
+                            .char_indices()
+                            .nth_back(n)
+                            .map_or(0, |(i, c)| i + c.len_utf8());
+                        s[start..].to_owned()
+                    }
                     _ => {
-                        if n == 0 {
-                            return Err(CellError::ValueError);
-                        }
-                        (n - 1, count(self.scalar(args[2], book)?)?)
+                        let start = n.checked_sub(1).ok_or(CellError::ValueError)?;
+                        let len = count(self.scalar(args[2], book)?)?;
+                        s.chars().skip(start).take(len).collect()
                     }
                 };
-                Ok(CellValue::Text(
-                    chars.iter().skip(start).take(len).collect(),
-                ))
+                Ok(CellValue::Text(result))
             }
             Concat => {
                 let mut s = String::new();
@@ -265,7 +266,15 @@ impl Formula {
                 let mut min = f64::INFINITY;
                 let mut max = f64::NEG_INFINITY;
                 for &arg in args {
-                    for v in self.eval(arg, book)?.values() {
+                    // Inline calculations can fail before yielding a CellValue.
+                    // Apply the same aggregate policy as for stored errors,
+                    // while keeping unresolved sheet bindings visible.
+                    let argument = match self.eval(arg, book) {
+                        Ok(value) => value,
+                        Err(error @ CellError::InvalidReference) => return Err(error),
+                        Err(error) => Value::Scalar(CellValue::Error(error)),
+                    };
+                    for v in argument.values() {
                         if !matches!(v, CellValue::Empty) {
                             occupied += 1;
                         }

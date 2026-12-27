@@ -1726,6 +1726,60 @@ DF-01 host foundation is already expected to be reusable rather than rewritten.
 - model runtime cannot invoke privileged actions directly;
 - OS remains usable when model runtime is absent or unloaded.
 
+#### M16 measured-memory admission host contract
+
+The OS Resource Manager owns the current OS memory measurement, pending
+admission reservations, and the foreground reserve. It must measure again at
+the start of each admission, rather than reusing an age-cached threshold. A
+memory measurement reports the amount that can currently be allocated, with
+resident models and current foreground use already reflected. Returning an
+unknown measurement is distinct from returning zero.
+
+The Resource Manager subtracts its pending reservations and foreground reserve
+from that measurement before passing a budget to the Model Manager. The result
+is clamped to zero when those deductions exceed the measurement. Resident
+models and current foreground use must not be subtracted a second time. A
+model's manifest minimum is compared with the passed budget but is not deducted
+until the model is actually resident. After allocation, the next OS measurement
+already contains the model, so the pending reservation is released exactly
+once. A cancelled or failed load releases it without adding it to the measured
+use.
+
+The shared Host contract uses these names and meanings:
+
+- `MeasuredMemory::Available { available_bytes }` is an OS measurement after
+  pending reservations and the foreground reserve have been removed;
+  `MeasuredMemory::Unavailable` means no reliable measurement is available.
+- `MeasuredResourceBudget` carries that memory result together with storage,
+  CPU, and GPU availability supplied by the Resource Manager.
+- `MemoryMeasurement::currently_available_bytes()` is the trusted measurement
+  boundary. `None` means unavailable, never zero or sufficient.
+- `MemoryAdmissionAccount` owns the pending reservations and injected
+  foreground reserve. `MemoryReservation` must be committed after actual page
+  allocation or cancelled before allocation; either path releases the pending
+  amount once.
+- `MemoryAdmissionError::Insufficient { required_bytes, available_bytes }` means
+  a non-unknown measurement was below the model's minimum.
+  `MemoryAdmissionError::Unavailable` means admission could not be decided
+  because the memory measurement was unavailable.
+
+The Model Manager keeps the meaning of `ResourceBudget` and the existing
+`ModelServiceError::ResourceLimit` unchanged. The additive measured-budget
+entry point compares a known memory result with the manifest minimum: equality
+is admitted and one byte less is refused before artifact I/O or backend load.
+A known failure of another resource continues to use `ResourceLimit` and takes
+precedence over an unknown memory measurement. Unknown memory never unloads a
+resident model and never reports measured insufficiency; it refuses admission
+until a fresh measurement is supplied. A known pressure result may use the
+existing safe unload path, and recovery permits a later admission.
+
+The foreground reserve has no product default in this contract. Tests inject a
+synthetic value. Product policy selection and connection to a UI or running
+service wait for the 8 GB QEMU measurements and are outside this Host contract.
+The requesting UI later maps `Insufficient` and `Unavailable` to distinct
+shared localized messages; it must not infer memory pressure from a generic
+resource denial.
+
 ### Primary workstreams
 
 - `model-runtime`

@@ -185,6 +185,15 @@ impl NoteStore for OwnerChannelNoteStore {
     }
 }
 
+/// Size of the longest request that commits this stored document. Quoting makes
+/// it larger than the document, so a note can reach this limit first.
+pub(crate) fn commit_frame_length(document: String) -> io::Result<usize> {
+    message_frame_length(&Request::Commit {
+        expected_revision: u64::MAX,
+        document,
+    })
+}
+
 /// Execute exactly one request. The caller owns the C1 gate around this
 /// dispatch; each NoteStore method performs one complete storage operation.
 pub fn dispatch(store: &impl NoteStore, request: Request) -> Reply {
@@ -329,18 +338,23 @@ fn write_message<T: Serialize>(
     writer.write_all(&encode_message(message, maximum)?)
 }
 
-fn encode_message<T: Serialize>(message: &T, maximum: usize) -> io::Result<Vec<u8>> {
+fn message_frame_length<T: Serialize>(message: &T) -> io::Result<usize> {
     let mut counter = CountingWriter::default();
     serde_json::to_writer(&mut counter, message).map_err(|_| invalid_frame())?;
-    let frame_length = counter.bytes.checked_add(4).ok_or_else(invalid_frame)?;
-    if counter.bytes == 0 || frame_length > maximum || counter.bytes > u32::MAX as usize {
+    counter.bytes.checked_add(4).ok_or_else(invalid_frame)
+}
+
+fn encode_message<T: Serialize>(message: &T, maximum: usize) -> io::Result<Vec<u8>> {
+    let frame_length = message_frame_length(message)?;
+    let message_length = frame_length - 4;
+    if message_length == 0 || frame_length > maximum || message_length > u32::MAX as usize {
         return Err(invalid_frame());
     }
     let mut frame = Vec::new();
     frame
         .try_reserve_exact(frame_length)
         .map_err(|_| invalid_frame())?;
-    frame.extend_from_slice(&(counter.bytes as u32).to_be_bytes());
+    frame.extend_from_slice(&(message_length as u32).to_be_bytes());
     serde_json::to_writer(&mut frame, message).map_err(|_| invalid_frame())?;
     Ok(frame)
 }
@@ -824,6 +838,30 @@ mod tests {
 
     #[test]
     fn owner_channel_rejects_oversized_request_and_reply_headers_before_body_read() {
+        let request = Request::List {
+            include_deleted: false,
+        };
+        let frame = encode_message(&request, MAX_REQUEST).unwrap();
+        assert!(matches!(
+            read_request(&mut frame.as_slice()).unwrap(),
+            Request::List {
+                include_deleted: false
+            }
+        ));
+        for end in 0..frame.len() {
+            assert_eq!(
+                read_request(&mut &frame[..end]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+                "prefix length {end}"
+            );
+        }
+        let wrong_type = serde_json::json!({"operation": "list", "include_deleted": "false"});
+        let frame = encode_message(&wrong_type, MAX_REQUEST).unwrap();
+        assert_eq!(
+            read_request(&mut frame.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
         let request_header = ((MAX_REQUEST - 3) as u32).to_be_bytes();
         let mut request_header = &request_header[..];
         assert_eq!(

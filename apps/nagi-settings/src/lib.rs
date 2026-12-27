@@ -1,10 +1,17 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "linux")]
 #[path = "../../../user/nagi-init/src/font.rs"]
 #[allow(dead_code)]
 mod font;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod owner_channel;
+#[allow(dead_code)]
+mod product_surface;
 #[allow(dead_code)]
 mod settings_store;
+#[cfg(target_os = "linux")]
 #[path = "../../../user/nagi-init/src/ui.rs"]
 #[allow(dead_code)]
 mod ui;
@@ -15,11 +22,7 @@ use nagi_desktop_surface_contract::DESKTOP_SURFACE_APP_ID;
 use nagi_localization::Locale;
 use nagi_sdk::AppId;
 
-use settings_store::{
-    preferences::PreferencesError,
-    runtime::{PasswordResult, PreferencesPersistence, SettingsRuntime},
-    surface::{SettingsSurfaceAction, SettingsSurfaceClient},
-};
+use settings_store::{preferences::PreferencesError, runtime::PreferencesPersistence};
 
 /// Fixed product identity signed into `org.nagi.settings.manifest`.
 const PRODUCT_SETTINGS_APP_IDENTIFIER: &[u8] = b"org.nagi.settings";
@@ -29,41 +32,97 @@ pub const PRODUCT_SETTINGS_APP_ID: AppId = AppId::from_identifier(PRODUCT_SETTIN
 /// channel owner; this value is routing metadata and grants no authority.
 pub const PRODUCT_DESKTOP_APP_ID: AppId = DESKTOP_SURFACE_APP_ID;
 
-struct UnavailableSettingsProvider;
+#[allow(dead_code)]
+enum ProductSettingsProvider {
+    Unavailable,
+    OwnerChannel(owner_channel::OwnerChannelSettingsProvider),
+}
 
-impl PreferencesPersistence for UnavailableSettingsProvider {
+impl PreferencesPersistence for ProductSettingsProvider {
     fn reload(&mut self) -> Result<settings_store::preferences::ReadPreferences, PreferencesError> {
-        Err(PreferencesError::Unavailable)
+        match self {
+            Self::Unavailable => Err(PreferencesError::Unavailable),
+            Self::OwnerChannel(provider) => provider.reload(),
+        }
     }
 
     fn save(
         &mut self,
-        _preferences: settings_store::preferences::Preferences,
+        preferences: settings_store::preferences::Preferences,
     ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
-        Err(PreferencesError::Unavailable)
+        match self {
+            Self::Unavailable => Err(PreferencesError::Unavailable),
+            Self::OwnerChannel(provider) => provider.save(preferences),
+        }
     }
+}
+
+/// Parse optional display metadata supplied by the Desktop.
+#[cfg(unix)]
+#[allow(dead_code)]
+fn product_locale_from_args(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Locale, String> {
+    use std::ffi::OsStr;
+
+    let mut arguments = arguments.into_iter();
+    let Some(option) = arguments.next() else {
+        // Preserve the current first-party default when no C3 locale is wired.
+        return Ok(Locale::EnUs);
+    };
+    if option.as_os_str() != OsStr::new("--locale") {
+        return Err("unexpected Settings product argument".into());
+    }
+    let value = arguments
+        .next()
+        .ok_or_else(|| "--locale requires en-US or ja-JP".to_string())?;
+    if arguments.next().is_some() {
+        return Err("unexpected Settings product argument".into());
+    }
+    let value = value
+        .to_str()
+        .ok_or_else(|| "--locale requires en-US or ja-JP".to_string())?;
+    Locale::parse(value).ok_or_else(|| "--locale requires en-US or ja-JP".into())
 }
 
 /// Product process entry. C3 supplies the connected C2 surface on inherited
 /// FD 3. Until C1 supplies the Settings root and same-live-Session callbacks,
 /// the visible panel is read/write unavailable: no path, raw FD, environment
 /// value, development Session, or libnagi Session is used as a fallback.
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "m10-desktop"
+))]
 pub fn run_product() -> Result<(), String> {
+    let locale = product_locale_from_args(std::env::args_os().skip(1))?;
     let stream = take_inherited_surface_stream(3).map_err(|error| error.to_string())?;
-    let mut open = || Ok(UnavailableSettingsProvider);
-    let mut mirror_locale = |_locale| {
-        Err(io::Error::new(
+    let owner_client = take_optional_inherited_owner_stream(4)
+        .map_err(|error| error.to_string())?
+        .map(owner_channel::shared_client);
+    let open_client = owner_client.clone();
+    let mut open = move || {
+        Ok(match open_client.as_ref() {
+            Some(client) => ProductSettingsProvider::OwnerChannel(
+                owner_channel::OwnerChannelSettingsProvider::new(client.clone()),
+            ),
+            None => ProductSettingsProvider::Unavailable,
+        })
+    };
+    let mut mirror_locale = move |locale| match owner_client.as_ref() {
+        Some(client) => owner_channel::mirror_locale(client, locale),
+        None => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "C1 Settings locale callback is not installed",
-        ))
+        )),
     };
-    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
-    // En-US is only the established Settings UI fallback after an unavailable
-    // owner read. The panel exposes ReloadRequired and never treats it as a
-    // saved choice or writes it to system-locale.v1.
-    let runtime = SettingsRuntime {
-        pre_login_locale: Locale::EnUs,
+    let mut change_password =
+        |_current: &[u8], _next: &[u8]| settings_store::runtime::PasswordResult::Unavailable;
+    // C3's canonical --locale is display input only. Without it, preserve the
+    // established En-US fallback; neither value creates a Settings write path.
+    let runtime = settings_store::runtime::SettingsRuntime {
+        pre_login_locale: locale,
         open: &mut open,
         mirror_locale: &mut mirror_locale,
         change_password: &mut change_password,
@@ -71,15 +130,20 @@ pub fn run_product() -> Result<(), String> {
     run_with_settings_runtime(stream, runtime)
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "m10-desktop"
+))]
 fn run_with_settings_runtime<S>(
     stream: UnixStream,
-    runtime: SettingsRuntime<'_, S>,
+    runtime: settings_store::runtime::SettingsRuntime<'_, S>,
 ) -> Result<(), String>
 where
     S: PreferencesPersistence,
 {
-    let mut surface = SettingsSurfaceClient::connect_from_inherited(
+    let mut surface = product_surface::ProductSettingsClient::connect_from_inherited(
         runtime,
         stream,
         PRODUCT_SETTINGS_APP_IDENTIFIER,
@@ -94,25 +158,30 @@ where
             .receive_input()
             .map_err(|error| format!("Settings input failed: {error:?}"))?
         {
-            None | Some(SettingsSurfaceAction::Close) => return Ok(()),
-            Some(SettingsSurfaceAction::Redraw(_)) => {
+            None | Some(product_surface::ProductSettingsAction::Close) => return Ok(()),
+            Some(product_surface::ProductSettingsAction::Redraw(_)) => {
                 surface
                     .present_frame()
                     .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
-            Some(SettingsSurfaceAction::PasswordChangeRequested) => {
-                // The C2 surface has no secure/text input event. Keep the
-                // credential form and verifier entirely on the C1 path.
-                return Err("C1 secure password-change route is not installed".into());
+            Some(product_surface::ProductSettingsAction::PasswordChangeRequested) => {
+                // The C2 surface has no secure text-input event. Keep the
+                // verifier off this path and explain the limitation in place
+                // instead of closing the Settings process.
+                surface.show_password_change_unavailable();
+                surface
+                    .present_frame()
+                    .map_err(|error| format!("Settings frame failed: {error:?}"))?;
             }
-            Some(SettingsSurfaceAction::Ignored) => {}
+            Some(product_surface::ProductSettingsAction::Ignored) => {}
         }
     }
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn take_inherited_surface_stream(fd: RawFd) -> io::Result<UnixStream> {
-    validate_connected_unix_stream(fd)?;
+    validate_connected_unix_stream_named(fd, "C3 surface descriptor")?;
     // SAFETY: validation above established that `fd` is an open, connected
     // AF_UNIX SOCK_STREAM supplied as the C3 inherited surface descriptor.
     // Ownership is transferred to the returned UnixStream exactly once.
@@ -120,7 +189,13 @@ fn take_inherited_surface_stream(fd: RawFd) -> io::Result<UnixStream> {
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
+    validate_connected_unix_stream_named(fd, "C3 surface descriptor")
+}
+
+#[cfg(unix)]
+fn validate_connected_unix_stream_named(fd: RawFd, descriptor: &str) -> io::Result<()> {
     let mut socket_type: libc::c_int = 0;
     let mut option_length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
     // SAFETY: `fd` is borrowed only for the duration of the syscall and both
@@ -140,7 +215,7 @@ fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
     if socket_type != libc::SOCK_STREAM {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "C3 surface descriptor is not a stream socket",
+            format!("{descriptor} is not a stream socket"),
         ));
     }
 
@@ -161,27 +236,44 @@ fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
     if peer.ss_family != libc::AF_UNIX as libc::sa_family_t {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "C3 surface descriptor is not AF_UNIX",
+            format!("{descriptor} is not AF_UNIX"),
         ));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn take_optional_inherited_owner_stream(fd: RawFd) -> io::Result<Option<UnixStream>> {
+    match validate_connected_unix_stream_named(fd, "C3 Settings owner descriptor") {
+        Ok(()) => {
+            // SAFETY: validation established that FD 4 is an open, connected
+            // AF_UNIX stream supplied exclusively for this Settings child.
+            Ok(Some(unsafe {
+                <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd)
+            }))
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{cell::Cell, os::fd::AsRawFd, os::unix::net::UnixStream, rc::Rc};
 
+    use crate::product_surface::{ProductSettings, ProductSettingsAction, ProductSettingsInput};
     use crate::settings_store::{
         preferences::{Preferences, PreferencesError, ReadPreferences},
         runtime::{PasswordResult, PreferencesPersistence, SettingsRuntime},
-        surface::{SettingsSurface, SettingsSurfaceAction, SettingsSurfaceInput},
     };
     use nagi_localization::Locale;
     use nagi_persistence_contract::Revision;
 
     use super::{
-        validate_connected_unix_stream, DESKTOP_SURFACE_APP_ID, PRODUCT_DESKTOP_APP_ID,
-        PRODUCT_SETTINGS_APP_ID,
+        product_locale_from_args, take_optional_inherited_owner_stream,
+        validate_connected_unix_stream, ProductSettingsProvider, DESKTOP_SURFACE_APP_ID,
+        PRODUCT_DESKTOP_APP_ID, PRODUCT_SETTINGS_APP_ID,
     };
 
     struct RejectedProvider {
@@ -212,6 +304,42 @@ mod tests {
         assert_eq!(manifest.grants().count(), 0);
         assert_eq!(PRODUCT_SETTINGS_APP_ID.0, manifest.app_id().0);
         assert_eq!(PRODUCT_DESKTOP_APP_ID, DESKTOP_SURFACE_APP_ID);
+    }
+
+    #[test]
+    fn product_locale_argument_accepts_only_canonical_system_locales() {
+        use std::ffi::OsString;
+
+        for (arguments, expected) in [
+            (&[][..], Ok(Locale::EnUs)),
+            (&["--locale", "en-US"][..], Ok(Locale::EnUs)),
+            (&["--locale", "ja-JP"][..], Ok(Locale::JaJp)),
+            (&["--locale"][..], Err("--locale requires en-US or ja-JP")),
+            (
+                &["--locale", "ja"][..],
+                Err("--locale requires en-US or ja-JP"),
+            ),
+            (
+                &["--locale", "fr-FR"][..],
+                Err("--locale requires en-US or ja-JP"),
+            ),
+            (
+                &["--locale", "ja-JP", "extra"][..],
+                Err("unexpected Settings product argument"),
+            ),
+            (
+                &["--unknown"][..],
+                Err("unexpected Settings product argument"),
+            ),
+        ] {
+            let result = product_locale_from_args(arguments.iter().copied().map(OsString::from));
+            match expected {
+                Ok(locale) => assert_eq!(result, Ok(locale)),
+                Err(message) => {
+                    assert_eq!(result.as_ref().err().map(String::as_str), Some(message))
+                }
+            }
+        }
     }
 
     #[test]
@@ -252,37 +380,85 @@ mod tests {
             }
         };
         let runtime = SettingsRuntime {
-            pre_login_locale: Locale::EnUs,
+            pre_login_locale: product_locale_from_args(std::iter::empty()).unwrap(),
             open: &mut open,
             mirror_locale: &mut mirror_locale,
             change_password: &mut change_password,
         };
 
-        let mut surface = SettingsSurface::open(runtime);
-        assert_eq!(surface.preferences().locale, Locale::EnUs);
+        let mut settings = ProductSettings::open(runtime);
+        assert_eq!(settings.preferences().locale, Locale::EnUs);
         assert_eq!(opens.get(), 1);
         assert_eq!(reads.get(), 1);
 
         assert!(matches!(
-            surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
-            SettingsSurfaceAction::Redraw(_)
+            settings.handle_input(ProductSettingsInput::FocusNext),
+            ProductSettingsAction::Redraw(_)
         ));
-        assert!(matches!(
-            surface.handle_focused_input(SettingsSurfaceInput::Activate),
-            SettingsSurfaceAction::Redraw(_)
-        ));
-        assert_eq!(surface.preferences().locale, Locale::EnUs);
-        assert!(matches!(
-            surface.handle_focused_input(SettingsSurfaceInput::FocusNext),
-            SettingsSurfaceAction::Redraw(_)
-        ));
+        // ReloadRequired blocks language changes but leaves the C1 request available.
         assert_eq!(
-            surface.handle_focused_input(SettingsSurfaceInput::Activate),
-            SettingsSurfaceAction::PasswordChangeRequested
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::Ignored
+        );
+        assert_eq!(settings.preferences().locale, Locale::EnUs);
+        // Japanese -> Light -> Dark -> Password.
+        for _ in 0..3 {
+            assert!(matches!(
+                settings.handle_input(ProductSettingsInput::FocusNext),
+                ProductSettingsAction::Redraw(_)
+            ));
+        }
+        assert_eq!(
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::PasswordChangeRequested
         );
         assert_eq!(writes.get(), 0);
         assert_eq!(locale_mirrors.get(), 0);
         assert_eq!(password_calls.get(), 0);
+    }
+
+    #[test]
+    fn canonical_product_locale_is_displayed_when_owner_read_is_unavailable() {
+        use std::ffi::OsString;
+
+        let reads = Rc::new(Cell::new(0));
+        let writes = Rc::new(Cell::new(0));
+        let mut open = {
+            let reads = Rc::clone(&reads);
+            let writes = Rc::clone(&writes);
+            move || {
+                Ok(RejectedProvider {
+                    reads: Rc::clone(&reads),
+                    writes: Rc::clone(&writes),
+                })
+            }
+        };
+        let mut mirror_locale = |_locale| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "C1 unavailable",
+            ))
+        };
+        let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+        let locale =
+            product_locale_from_args([OsString::from("--locale"), OsString::from("ja-JP")])
+                .unwrap();
+        let runtime = SettingsRuntime {
+            pre_login_locale: locale,
+            open: &mut open,
+            mirror_locale: &mut mirror_locale,
+            change_password: &mut change_password,
+        };
+
+        let mut settings = ProductSettings::open(runtime);
+        assert_eq!(settings.preferences().locale, Locale::JaJp);
+        assert_eq!(
+            settings.handle_input(ProductSettingsInput::Activate),
+            ProductSettingsAction::Ignored
+        );
+        assert_eq!(settings.preferences().locale, Locale::JaJp);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(writes.get(), 0);
     }
 
     #[test]
@@ -292,5 +468,21 @@ mod tests {
 
         let file = std::fs::File::open("/dev/null").expect("null device");
         assert!(validate_connected_unix_stream(file.as_raw_fd()).is_err());
+        assert!(take_optional_inherited_owner_stream(i32::MAX)
+            .expect("absent owner descriptor")
+            .is_none());
+    }
+
+    #[test]
+    fn missing_owner_channel_keeps_product_settings_persistence_unavailable() {
+        let mut provider = ProductSettingsProvider::Unavailable;
+        assert_eq!(provider.reload(), Err(PreferencesError::Unavailable));
+        assert_eq!(
+            provider.save(Preferences {
+                locale: Locale::EnUs,
+                theme: nagi_ui::ThemeMode::Light,
+            }),
+            Err(PreferencesError::Unavailable)
+        );
     }
 }

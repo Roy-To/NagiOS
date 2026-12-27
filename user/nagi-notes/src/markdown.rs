@@ -116,10 +116,19 @@ pub(crate) fn encode_stored_checked(note: &NoteDocument) -> Result<String, &'sta
     Ok(encoded)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many stored notes this thread has decoded, so a test can bound the
+    /// work of one storage operation without measuring time.
+    pub(crate) static STORED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn decode_stored(
     input: &str,
     ids: &dyn ObjectIdSource,
 ) -> Result<NoteDocument, MarkdownError> {
+    #[cfg(test)]
+    STORED_DECODES.set(STORED_DECODES.get() + 1);
     let (metadata, body) = split_front_matter(input)?;
     let fields = parse_fields(metadata)?;
     let version = fields
@@ -731,13 +740,13 @@ fn render_block(output: &mut String, block: &BlockKind) {
             }
             output.push('\n');
             output.push_str(text);
-            if !text.ends_with('\n') {
-                output.push('\n');
-            }
+            // Also after a line break, which is then a blank line of the text.
+            output.push('\n');
             output.push_str(&marker);
         }
         BlockKind::Quote(text) => {
-            for (index, line) in text.lines().enumerate() {
+            // `split` keeps blank lines at the end, which `lines` drops.
+            for (index, line) in text.split('\n').enumerate() {
                 if index > 0 {
                     output.push('\n');
                 }
@@ -799,7 +808,7 @@ fn render_block(output: &mut String, block: &BlockKind) {
             }
         }
         BlockKind::Callout { kind, text } => {
-            let mut lines = text.lines();
+            let mut lines = text.split('\n');
             output.push_str("> [!");
             output.push_str(kind);
             output.push_str("] ");
@@ -917,7 +926,7 @@ fn parse_blocks(markdown: &str, ids: &dyn ObjectIdSource) -> Vec<Block> {
         } else if line.trim_start().starts_with('>') {
             let mut quote_lines = Vec::new();
             while index < lines.len() && lines[index].trim_start().starts_with('>') {
-                let trimmed = lines[index].trim_start();
+                let trimmed = lines[index].trim_end_matches('\r').trim_start();
                 let quoted = trimmed
                     .strip_prefix('>')
                     .unwrap_or_default()
@@ -927,15 +936,8 @@ fn parse_blocks(markdown: &str, ids: &dyn ObjectIdSource) -> Vec<Block> {
                 index += 1;
             }
             let text = quote_lines.join("\n");
-            if let Some((kind, first)) = parse_callout_header(&text) {
-                let rest = text.find('\n').map(|offset| &text[offset + 1..]);
-                BlockKind::Callout {
-                    kind,
-                    text: match rest {
-                        Some(rest) if !rest.is_empty() => format!("{first}\n{rest}"),
-                        _ => first,
-                    },
-                }
+            if let Some((kind, text)) = parse_callout(&text) {
+                BlockKind::Callout { kind, text }
             } else {
                 BlockKind::Quote(text)
             }
@@ -1046,13 +1048,26 @@ fn is_table_start(lines: &[&str], index: usize) -> bool {
         })
 }
 
+/// Splits a row at each `|`, except those that `render_table_row` marked as text
+/// with a backslash. It marks nothing else, so other backslashes stay.
 fn parse_table_row(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(|cell| cell.replace("\\|", "|").trim().to_owned())
-        .collect()
+    let mut cells = vec![String::new()];
+    for character in line.trim().trim_start_matches('|').chars() {
+        let cell = cells.last_mut().expect("a row has a cell");
+        if character != '|' {
+            cell.push(character);
+        } else if cell.ends_with('\\') {
+            cell.pop();
+            cell.push('|');
+        } else {
+            cells.push(String::new());
+        }
+    }
+    // The bars that close the row start no cells.
+    while cells.len() > 1 && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
+    cells.iter().map(|cell| cell.trim().to_owned()).collect()
 }
 
 fn image_reference(line: &str) -> Option<(String, String)> {
@@ -1072,12 +1087,19 @@ fn markdown_link(line: &str) -> Option<(String, String)> {
     Some((link[..end].to_owned(), target.to_owned()))
 }
 
-fn parse_callout_header(text: &str) -> Option<(String, String)> {
-    let header = text.strip_prefix("[!")?;
-    let end = header.find(']')?;
-    let kind = header[..end].to_owned();
-    let first = header[end + 1..].trim_start().to_owned();
-    Some((kind, first))
+/// The kind and text of a quote whose first line starts with `[!kind]`.
+fn parse_callout(text: &str) -> Option<(String, String)> {
+    let (first, rest) = match text.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (text, None),
+    };
+    let (kind, first) = first.strip_prefix("[!")?.split_once(']')?;
+    let mut text = first.trim_start().to_owned();
+    if let Some(rest) = rest {
+        text.push('\n');
+        text.push_str(rest);
+    }
+    Some((kind.to_owned(), text))
 }
 
 #[derive(Clone, Debug)]

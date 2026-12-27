@@ -1,5 +1,12 @@
 #![no_std]
 
+pub mod memory_admission;
+
+pub use memory_admission::{
+    MeasuredMemory, MeasuredResourceBudget, MemoryAdmissionAccount, MemoryAdmissionError,
+    MemoryMeasurement, MemoryReservation,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UserId(pub u64);
 

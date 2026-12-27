@@ -34,10 +34,14 @@ pub struct Localizer {
 
 impl Localizer {
     pub fn new(locale: Locale) -> Self {
+        Self::from_catalogs(locale, EN_US, JA_JP)
+    }
+
+    fn from_catalogs(locale: Locale, en_us: &'static str, ja_jp: &'static str) -> Self {
         Self {
             locale,
-            en_us: parse_catalog(EN_US),
-            ja_jp: parse_catalog(JA_JP),
+            en_us: parse_catalog(en_us),
+            ja_jp: parse_catalog(ja_jp),
         }
     }
 
@@ -96,21 +100,62 @@ impl Localizer {
             "error.invalid_command",
             "error.preview_storage",
             "error.title_required",
+            "product.pointer_prev",
+            "product.pointer_next",
+            "product.pointer_new",
+            "product.pointer_title",
+            "product.pointer_body",
+            "product.pointer_delete",
+            "product.pointer_trash",
+            "product.pointer_close",
+            "product.pointer_save",
+            "product.pointer_cancel",
+            "product.pointer_back",
+            "product.pointer_restore",
+            "product.pointer_confirm",
+            "product.pointer_discard",
+            "product.pointer_keep",
+            "product.pointer_paragraph",
             "product.surface_title",
             "product.storage_notice",
             "product.storage_detail",
             "product.empty_notice",
             "product.empty_detail",
             "product.empty_hint",
+            "product.new_note_hint",
+            "product.scroll_hint",
             "product.new_note_position",
+            "product.unreadable_notice",
             "product.read_only_notice",
             "product.read_only_detail",
             "product.note_position",
+            "product.untitled",
+            "product.editing_notice",
+            "product.editing_detail",
             "product.editing_body_notice",
             "product.selection_hint",
+            "product.editing_hint",
             "product.save_rejected",
+            "product.save_unconfirmed_reopen",
+            "product.save_unsupported",
+            "product.input_full",
             "product.save_hint",
+            "product.editing_save_hint",
+            "product.next_paragraph_hint",
+            "product.cancel_hint",
+            "product.discard_confirm",
             "product.close_hint",
+            "product.delete_hint",
+            "product.delete_confirm",
+            "product.delete_rejected",
+            "product.trash_hint",
+            "product.trash_notice",
+            "product.trash_empty_notice",
+            "product.trash_back_hint",
+            "product.restore_hint",
+            "product.restore_rejected",
+            "product.title_field",
+            "product.body_field",
         ]
     }
 
@@ -136,6 +181,47 @@ fn parse_catalog(input: &'static str) -> BTreeMap<&'static str, &'static str> {
             }
             line.split_once('=')
                 .map(|(key, value)| (key.trim(), value.trim()))
+                // A blank value counts as missing, so lookup falls back to en-US.
+                .filter(|(_, value)| !value.is_empty())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_blank_translation_falls_back_to_english() {
+        let localizer =
+            Localizer::from_catalogs(Locale::JaJp, "a=Alpha\nb=Beta\nc=Gamma", "a=アルファ\nb= ");
+        assert_eq!(localizer.text("a"), "アルファ");
+        assert_eq!(localizer.text("b"), "Beta");
+        assert_eq!(localizer.text("c"), "Gamma");
+        assert_eq!(localizer.text("d"), "表示できません");
+    }
+
+    #[test]
+    fn both_catalogs_define_the_same_keys_and_require_every_product_key() {
+        let english = parse_catalog(EN_US);
+        let japanese = parse_catalog(JA_JP);
+        assert!(english.keys().eq(japanese.keys()));
+        for key in english.keys().filter(|key| key.starts_with("product.")) {
+            assert!(Localizer::required_keys().contains(key), "{key}");
+        }
+    }
+
+    /// The Desktop names the app on its tile, before Notes is opened.
+    #[test]
+    fn japanese_uses_the_name_that_the_desktop_shows() {
+        let desktop = parse_catalog(include_str!("../../nagi-localization/locales/ja-JP.lang"));
+        let name = desktop["desktop.notes.title"];
+        let japanese = parse_catalog(JA_JP);
+        for key in ["product.surface_title", "product.note_position"] {
+            assert!(japanese[key].ends_with(name), "{key}: {}", japanese[key]);
+        }
+        for (key, value) in japanese {
+            assert!(!value.contains("ノート"), "{key}: {value}");
+        }
+    }
 }

@@ -89,4 +89,20 @@ mod tests {
         assert_eq!(ink_pixels(&[], 0, 0, 96), 0);
         assert_eq!(ink_pixels(&[0; 8], 4, 4, 96), 0);
     }
+
+    #[test]
+    fn rgb_distance_threshold_counts_only_pixels_above_it_and_ignores_alpha() {
+        let background = [200, 200, 200];
+        assert_eq!(ink_pixels(&frame(8, 8, background), 8, 8, 96), 0);
+
+        let mut bytes = frame(8, 8, background);
+        // Same RGB with a different alpha contributes no RGB distance.
+        bytes[0..4].copy_from_slice(&[200, 200, 200, 128]);
+        // Summed RGB distance is exactly the threshold: not ink.
+        bytes[4..8].copy_from_slice(&[248, 248, 200, 255]);
+        // One above the threshold: ink.
+        bytes[8..12].copy_from_slice(&[249, 248, 200, 255]);
+
+        assert_eq!(ink_pixels(&bytes, 8, 8, 96), 1);
+    }
 }

@@ -137,8 +137,13 @@ Failures/cancellation discard all output and unload, while pressure/session
 handlers can explicitly release the model. The service does not claim an
 installed package, persist acknowledgement, or implement multi-model routing.
 
-The guest adapter is a separate `nagi-init` leaf which accepts the OS-owned
-desktop's live authenticated Session and read-only Model Store capability. It
+The guest adapter is a separate `nagi-init` leaf (`model_service.rs`). It is
+compiled only for the frozen own-kernel target (`target_os = "nagi"`); local
+AI is outside the Linux 0.1 scope
+([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)),
+and a Linux adapter belongs to later local AI work. The own-kernel adapter
+accepts the OS-owned desktop's live authenticated Session and read-only
+Model Store capability. It
 rejects other/locked sessions and request-supplied external caller identity.
 External app grants/IPC, isolated AI process activation, shared linking and
 normal desktop integration remain separate ownership boundaries. The original

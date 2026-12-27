@@ -61,8 +61,43 @@ impl SnapshotBackend for MemorySnapshotBackend {
         if slot.fail_writes {
             return Err(BackendError::Io);
         }
-        slot.snapshot = Some(snapshot.to_vec());
+        let bytes = slot.snapshot.get_or_insert_with(Vec::new);
+        bytes.clear();
+        bytes.extend_from_slice(snapshot);
         slot.writes += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacements_reuse_capacity_and_failed_writes_keep_the_last_snapshot() {
+        let mut writer = MemorySnapshotBackend::new();
+        let mut reader = writer.clone();
+        assert_eq!(reader.load_snapshot(), Ok(None));
+        writer.write_snapshot(&[1; 128]).unwrap();
+        let capacity = reader.slot.borrow().snapshot.as_ref().unwrap().capacity();
+
+        writer.write_snapshot(&[2, 3]).unwrap();
+        assert_eq!(reader.load_snapshot(), Ok(Some(Vec::from([2, 3]))));
+        assert_eq!(
+            reader.slot.borrow().snapshot.as_ref().unwrap().capacity(),
+            capacity
+        );
+
+        reader.set_fail_writes(true);
+        assert_eq!(writer.write_snapshot(&[4]), Err(BackendError::Io));
+        assert_eq!(reader.load_snapshot(), Ok(Some(Vec::from([2, 3]))));
+        assert_eq!(reader.writes(), 2);
+
+        reader.set_fail_writes(false);
+        writer.write_snapshot(&[]).unwrap();
+        assert_eq!(reader.load_snapshot(), Ok(Some(Vec::new())));
+        writer.write_snapshot(&[5; 128]).unwrap();
+        assert_eq!(reader.load_snapshot(), Ok(Some(Vec::from([5; 128]))));
+        assert_eq!(reader.writes(), 4);
     }
 }

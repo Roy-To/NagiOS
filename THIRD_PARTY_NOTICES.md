@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Nagi OS fetches, vendors, or builds against third-party components. This file
+Minagi fetches, vendors, or builds against third-party components. This file
 is a release-preparation inventory, not a replacement for the license and
 notice files distributed by each upstream project. The authoritative Nagi
 source pins and patch boundaries are recorded in
@@ -16,6 +16,10 @@ The inventory uses these inclusion classifications:
   metadata are tracked here; upstream source is fetched at build time.
 - **D — lockfile/transitive dependency:** identified from `Cargo.lock` but not
   separately represented in `third_party/sources.lock`.
+
+These A–D letters describe source-inventory categories. They are not the
+confirmed Linux 0.1 publication scope “B” in DEC-123, and do not identify what
+is included in a particular image.
 
 The [Apache-2.0 readiness review](docs/oss/apache-2.0-readiness.md), based on
 main `379d19e` and reviewed on 2026-10-11, records proposed Nagi-owned license
@@ -60,7 +64,7 @@ as missing license metadata rather than assigned an unverified value.
 records the model repository's MIT declaration at immutable revision
 `5359861c739e955e79d9a303bcbc70fb988958b1`. Model
 bytes are not fetched by `./nagi fetch`, stored in the source checkout, or
-included in a Nagi image by this metadata-only step. The Model Store uses the
+included in a Minagi image by this metadata-only step. The Model Store uses the
 opaque artifact ID in the lock; it must verify the size and SHA-256 before a
 STT backend can load the bytes. Keep model licensing distinct from the
 whisper.cpp source license and review both before redistribution.
@@ -97,15 +101,227 @@ fixture-only/placeholder records and is not synchronized with these exact
 artifact pins. Reconcile it with actual image inclusion before a release
 SBOM; do not infer bundled weights or authoritative terms from fixtures.
 
+## Mozc OSS Japanese conversion dictionary
+
+Mozc OSS dictionary data is pinned to upstream tag `2.29.5160.102`,
+commit [`f14a3f49cb56adb4386cb264133a01b32929dfb7`](https://github.com/google/mozc/commit/f14a3f49cb56adb4386cb264133a01b32929dfb7).
+The [source inventory](third_party/mozc-oss-dictionary.lock) records the archive
+hash and each file in the upstream OSS dictionary directory, with its terms
+and version reference. The dictionary data is staged for evaluation outside
+the tracked tree. This pin does not activate a conversion engine or change
+which files the release image includes.
+
+### Mozc upstream BSD-3-Clause license
+
+```text
+Copyright 2010-2018, Google Inc.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+  * Redistributions in binary form must reproduce the above
+    copyright notice, this list of conditions and the following disclaimer
+    in the documentation and/or other materials provided with the
+    distribution.
+  * Neither the name of Google Inc. nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+---
+
+Files: src/data/dictionary*
+
+Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+and Technology.  All Rights Reserved.
+
+Use, reproduction, and distribution of this software is permitted.
+Any copy of this software, whether in its original form or modified,
+must include both the above copyright notice and the following
+paragraphs.
+
+Nara Institute of Science and Technology (NAIST),
+the copyright holders, disclaims all warranties with regard to this
+software, including all implied warranties of merchantability and
+fitness, in no event shall NAIST be liable for
+any special, indirect or consequential damages or any damages
+whatsoever resulting from loss of use, data or profits, whether in an
+action of contract, negligence or other tortuous action, arising out
+of or in connection with the use or performance of this software.
+
+A large portion of the dictionary entries
+originate from ICOT Free Software.  The following conditions for ICOT
+Free Software applies to the current dictionary as well.
+
+Each User may also freely distribute the Program, whether in its
+original form or modified, to any third party or parties, PROVIDED
+that the provisions of Section 3 ("NO WARRANTY") will ALWAYS appear
+on, or be attached to, the Program, which is distributed substantially
+in the same form as set out herein and that such intended
+distribution, if actually made, will neither violate or otherwise
+contravene any of the laws and regulations of the countries having
+jurisdiction over the User or the intended distribution itself.
+
+NO WARRANTY
+
+The program was produced on an experimental basis in the course of the
+research and development conducted during the project and is provided
+to users as so produced on an experimental basis.  Accordingly, the
+program is provided without any warranty whatsoever, whether express,
+implied, statutory or otherwise.  The term "warranty" used herein
+includes, but is not limited to, any warranty of the quality,
+performance, merchantability and fitness for a particular purpose of
+the program and the nonexistence of any infringement or violation of
+any right of any third party.
+
+Each user of the program will agree and understand, and be deemed to
+have agreed and understood, that there is no warranty whatsoever for
+the program and, accordingly, the entire risk arising from or
+otherwise connected with the program is assumed by the user.
+
+Therefore, neither ICOT, the copyright holder, or any other
+organization that participated in or was otherwise related to the
+development of the program and their respective officials, directors,
+officers and other employees shall be held liable for any and all
+damages, including, without limitation, general, special, incidental
+and consequential damages, arising out of or otherwise in connection
+with the use or inability to use the program or any product, material
+or result produced or otherwise obtained by using the program,
+regardless of whether they have been advised of, or otherwise had
+knowledge of, the possibility of such damages at any time during the
+project or thereafter.  Each user will be deemed to have agreed to the
+foregoing by his or her commencement of use of the program.  The term
+"use" as used herein includes, but is not limited to, the use,
+modification, copying and distribution of the program and the
+production of secondary products from the program.
+
+In the case where the program, whether in its original form or
+modified, was distributed or delivered to or received by a user from
+any person, organization or entity other than ICOT, unless it makes or
+grants independently of ICOT any specific warranty to the user in
+writing, such person, organization or entity, will also be exempted
+from and not be held liable to the user for any such damages as noted
+above as far as the program is concerned.
+
+---
+
+Files: src/data/dictionary*
+
+Public Domain Dataです。使用・変更・配布に関しては一切の制限をつけません。
+商品などに組み込むことも自由に行なってください。すでにいくつかの辞書には沖縄辞書が採用されています。
+勝手ながら、沖縄辞書に寄贈された辞書も in the Public Domain' 扱いとさせていただきます。
+```
+
+### IPAdic, ICOT, and Okinawa dictionary terms
+
+From the upstream OSS dictionary README at the pinned commit.
+
+```text
+IPAdic is licensed as follows:
+
+Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+and Technology.  All Rights Reserved.
+
+Use, reproduction, and distribution of this software is permitted.
+Any copy of this software, whether in its original form or modified,
+must include both the above copyright notice and the following
+paragraphs.
+
+Nara Institute of Science and Technology (NAIST),
+the copyright holders, disclaims all warranties with regard to this
+software, including all implied warranties of merchantability and
+fitness, in no event shall NAIST be liable for
+any special, indirect or consequential damages or any damages
+whatsoever resulting from loss of use, data or profits, whether in an
+action of contract, negligence or other tortuous action, arising out
+of or in connection with the use or performance of this software.
+
+A large portion of the dictionary entries
+originate from ICOT Free Software.  The following conditions for ICOT
+Free Software applies to the current dictionary as well.
+
+Each User may also freely distribute the Program, whether in its
+original form or modified, to any third party or parties, PROVIDED
+that the provisions of Section 3 ("NO WARRANTY") will ALWAYS appear
+on, or be attached to, the Program, which is distributed substantially
+in the same form as set out herein and that such intended
+distribution, if actually made, will neither violate or otherwise
+contravene any of the laws and regulations of the countries having
+jurisdiction over the User or the intended distribution itself.
+
+NO WARRANTY
+
+The program was produced on an experimental basis in the course of the
+research and development conducted during the project and is provided
+to users as so produced on an experimental basis.  Accordingly, the
+program is provided without any warranty whatsoever, whether express,
+implied, statutory or otherwise.  The term "warranty" used herein
+includes, but is not limited to, any warranty of the quality,
+performance, merchantability and fitness for a particular purpose of
+the program and the nonexistence of any infringement or violation of
+any right of any third party.
+
+Each user of the program will agree and understand, and be deemed to
+have agreed and understood, that there is no warranty whatsoever for
+the program and, accordingly, the entire risk arising from or
+otherwise connected with the program is assumed by the user.
+
+Therefore, neither ICOT, the copyright holder, or any other
+organization that participated in or was otherwise related to the
+development of the program and their respective officials, directors,
+officers and other employees shall be held liable for any and all
+damages, including, without limitation, general, special, incidental
+and consequential damages, arising out of or otherwise in connection
+with the use or inability to use the program or any product, material
+or result produced or otherwise obtained by using the program,
+regardless of whether they have been advised of, or otherwise had
+knowledge of, the possibility of such damages at any time during the
+project or thereafter.  Each user will be deemed to have agreed to the
+foregoing by his or her commencement of use of the program.  The term
+"use" as used herein includes, but is not limited to, the use,
+modification, copying and distribution of the program and the
+production of secondary products from the program.
+
+In the case where the program, whether in its original form or
+modified, was distributed or delivered to or received by a user from
+any person, organization or entity other than ICOT, unless it makes or
+grants independently of ICOT any specific warranty to the user in
+writing, such person, organization or entity, will also be exempted
+from and not be held liable to the user for any such damages as noted
+above as far as the program is concerned.
+
+-------------------------------------------------------------------------------
+Okinawa dictionary is licensed as follows
+
+Public Domain Dataです。使用・変更・配布に関しては一切の制限をつけません。
+商品などに組み込むことも自由に行なってください。すでにいくつかの辞書には沖縄辞書が採用されています。
+勝手ながら、沖縄辞書に寄贈された辞書も in the Public Domain' 扱いとさせていただきます。
+```
+
 ## Imported subcomponent license exceptions
 
-The relibc import contains OpenLibm, whose
-[license inventory](third_party/relibc/openlibm/LICENSE.md) includes MIT,
-BSD, ISC, Sun attribution and LGPL tests. Tracked
-`third_party/relibc/openlibm/test/test-double.c` and `test-float.c` carry
-LGPL-2.1-or-later headers. Confirm the full LGPL license text and source
-redistribution obligations; check actual binary inclusion separately.
-The parent relibc MIT declaration does not replace these terms.
+A prior revision of this notice described an OpenLibm license inventory under
+`third_party/relibc`. That path, including its cited license inventory and test
+files, is absent from this tracked snapshot. Treat the earlier details as
+historical, not as evidence of current source or scope B image inclusion.
+Re-verify the exact upstream source and notice obligations if a later build
+includes it; a parent relibc MIT declaration does not override separate
+third-party terms.
 
 `freetype-sys`'s MIT wrapper declaration does not cover its bundled
 FreeType/libpng source. A hash-verified 0.23.0 archive review found FreeType's
@@ -142,7 +358,7 @@ must continue to be reviewed together when the dependency graph changes.
 `cargo metadata --locked --format-version 1` and reports that all 673 external
 packages in the current Cargo graph declare a license expression (41 distinct
 expressions). This graph includes dev and target-specific packages and is not a
-bill of materials for the Nagi image. The command uses Cargo's locked graph and does not change
+bill of materials for the Minagi image. The command uses Cargo's locked graph and does not change
 `Cargo.lock`; it may contact the configured registry if a package is not cached.
 This checks publisher-supplied package metadata only. It does not inspect
 license text, validate the declarations, enumerate all bundled native source,
@@ -150,7 +366,7 @@ or establish binary redistribution permission.
 
 ## Bundled system fonts
 
-`third_party/fonts.lock` pins the fonts compiled into the Servo-enabled Nagi
+`third_party/fonts.lock` pins the fonts compiled into the Servo-enabled Minagi
 init image and published read-only under `/system/fonts/` (ADR 0055).
 `./nagi fetch` downloads them into the ignored `out/cache/fonts/` cache and
 rejects any file whose size or SHA-256 differs from the lock. The OFL license
@@ -192,7 +408,7 @@ the embedded bitmap glyph provenance follow-up are documented in the
 
 This public-snapshot preparation covers the tracked source tree, its exact
 source and patch metadata, and the Nagi-owned integration boundaries. It does
-not claim that a compiled Nagi image or installer is ready for redistribution.
+not claim that a compiled Minagi image or installer is ready for redistribution.
 Generated Servo, Mesa, Surfman, Rust std, and related sources are fetched at
 build time from the pins recorded in `third_party/sources.lock` and are not
 silently treated as part of this tracked snapshot.
@@ -202,6 +418,48 @@ re-run the complete dependency and asset notice review, include all required
 license texts and attribution, and resolve the Rust std, Mesa component,
 native-source, and asset follow-ups above.
 
-The license for Nagi OS itself has not been selected. Nothing in this file
-grants a license for Nagi OS or permission to redistribute a third-party
-component beyond its own applicable terms.
+## Minagi 0.1 Developer Preview for x86-64 QEMU
+
+Package `minagi-0.1-developer-preview-x86_64-712d904b` uses build source
+[`712d904b12cf95da424331487779d1fa15979eea`](https://github.com/Roy-To/NagiOS/commit/712d904b12cf95da424331487779d1fa15979eea).
+Look under `v0.1.0` on [GitHub Releases](https://github.com/Roy-To/NagiOS/releases)
+for the boot files, kernel source, configuration and `SHA256SUMS`.
+The source archives GitHub generates from this repository do not contain
+the Linux source archive.
+
+### Linux 6.18.65
+
+The x86-64 kernel uses the [upstream source archive](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.65.tar.xz)
+with no downstream patches. The release specifies the following files
+alongside `kernel.json`. For upstream terms, see `COPYING` and
+`LICENSES/` in the Linux source. See the [kernel build inputs](tools/linux-boot/kernel-pins/linux-6.18.65/manifest.json)
+and [configuration](tools/linux-boot/kernel-pins/linux-6.18.65/x86_64.config)
+for the repository records.
+
+| File | Contents | SHA-256 |
+| --- | --- | --- |
+| `linux-6.18.65.tar.xz` | Unmodified Linux source | `c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d` |
+| `linux-6.18.65.config` | Kernel build configuration | `7f91cc433a619aeb90ad3314f1cd7be5a29c3c6ba7e4dd21022f9e944cc5ef12` |
+| `kernel.bzImage` | Bootable kernel | `e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e` |
+
+### Host and guest components
+
+The direct Linux boot command in `BOOT.md` uses host QEMU. The package
+includes no QEMU, OVMF or other firmware. The OVMF entries in
+[`nagi.toml`](nagi.toml) describe the development environment.
+
+| Area | Evidence | Remaining checks |
+| --- | --- | --- |
+| Application and native dependencies | [`third_party/sources.lock`](third_party/sources.lock) currently pins smoltcp 0.12.0 with declared `0BSD` metadata and whisper.cpp with declared `MIT` metadata. The broader Cargo lockfile inventory above includes development and target-specific packages and is not an image BOM. | Neither source pin proves that the component is linked into the scope B image. Derive the exact target dependency graph and native inputs from the fixed release build, then verify required license and notice files. |
+| Fonts | [`third_party/fonts.lock`](third_party/fonts.lock) describes Noto fonts and OFL-1.1 texts for a Servo-enabled init image. Servo browsing is outside the confirmed 0.1 scope B. | Do not count these fonts as scope B payload unless the final image manifest or extracted image proves their inclusion. If included, preserve the exact font files and OFL texts. |
+| Noto-derived embedded glyph data | `user/nagi-init/src/font_japanese_generated.rs` is generated by `tools/fonts/generate_native_bitmap_font.swift` from Noto Sans JP Regular pinned in [`third_party/fonts.lock`](third_party/fonts.lock), revision `f8d157532fbfaeda587e826d4cd5b21a49186f7c`, source SHA-256 `dff723ba59d57d136764a04b9b2d03205544f7cd785a711442d6d2d085ac5073`; the generated table is linked from `user/nagi-init/src/font.rs` for Japanese UI catalogs and Calendar date/time examples. | Source font license: SIL Open Font License 1.1 ([pinned upstream license](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/LICENSE)). This table is generated bitmap data, not the original OTF; verify final release artifact contents and included notices against the build manifest. |
+| Other embedded glyph data | `user/nagi-init/src/font.rs` retains the separate `NAGI_FONT_GLYPHS` table; [`LICENSE_SCOPE.md`](LICENSE_SCOPE.md) excludes this file from the new Nagi source grant. | The separate table's provenance and applicable terms remain unresolved; do not infer them from the Noto attribution. |
+
+The existing source-pin and Cargo metadata tables remain useful review inputs,
+but they must not be read as a complete scope B binary notice. Before a release,
+replace the unknowns above with artifact-backed component names, versions or
+revisions, hashes, applicable license texts, and source/attribution locations.
+The MPL-2.0 source grant is defined by [`LICENSE_SCOPE.md`](LICENSE_SCOPE.md);
+it does not relicense Linux, firmware, or other third-party components. This
+notice grants no additional rights and does not certify a complete image for
+redistribution.

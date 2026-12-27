@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     CapabilityAuthorizer, EntryKind, FilesError, FilesErrorKind, FilesService, FilesystemProvider,
     Location, ResourceId,
@@ -36,7 +38,7 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        let query = query.trim().to_lowercase();
+        let query = normalize_search_text(query);
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -58,16 +60,27 @@ impl FilesSearchProvider {
                     // reveal that their names or children exist.
                     continue;
                 }
+                Err(error)
+                    if depth > 0
+                        && matches!(
+                            error.kind,
+                            FilesErrorKind::NotFound
+                                | FilesErrorKind::NotDirectory
+                                | FilesErrorKind::SymlinkNotAllowed
+                        ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             for entry in entries {
                 let child = entry.child_location();
-                if (entry.name.as_str().to_lowercase().contains(&query)
-                    || child.as_str().to_lowercase().contains(&query)
+                if (normalize_search_text(entry.name.as_str()).contains(query.as_ref())
+                    || normalize_search_text(child.as_str()).contains(query.as_ref())
                     || entry
                         .tags
                         .iter()
-                        .any(|tag| tag.to_lowercase().contains(&query)))
+                        .any(|tag| normalize_search_text(tag).contains(query.as_ref())))
                     && entry.kind != EntryKind::Symlink
                 {
                     match service.metadata(&child) {
@@ -87,6 +100,7 @@ impl FilesSearchProvider {
                                     | FilesErrorKind::PermissionRequired
                                     | FilesErrorKind::CapabilityUnavailable
                                     | FilesErrorKind::NotFound
+                                    | FilesErrorKind::NotDirectory
                                     | FilesErrorKind::SymlinkNotAllowed
                             ) => {}
                         Err(error) => return Err(error),
@@ -98,14 +112,72 @@ impl FilesSearchProvider {
             }
         }
         records.sort_by(|left, right| {
-            let left_exact = left.title.to_lowercase() == query;
-            let right_exact = right.title.to_lowercase() == query;
+            let left_exact = normalize_search_text(&left.title) == query;
+            let right_exact = normalize_search_text(&right.title) == query;
             right_exact
                 .cmp(&left_exact)
-                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| {
+                    normalize_search_text(&left.title).cmp(&normalize_search_text(&right.title))
+                })
                 .then_with(|| left.location.cmp(&right.location))
         });
         records.truncate(limit);
         Ok(records)
+    }
+}
+
+/// Match the shared Search query canonical form without retaining normalized
+/// user text. Japanese and all other non-ASCII-width scripts remain intact.
+fn normalize_search_text(value: &str) -> Cow<'_, str> {
+    if value
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && !byte.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(value);
+    }
+
+    let mut normalized = String::with_capacity(value.len());
+    let mut prior_space = true;
+    for character in value.chars() {
+        let character = if character == '\u{3000}' {
+            ' '
+        } else if ('\u{ff01}'..='\u{ff5e}').contains(&character) {
+            char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+        } else {
+            character
+        };
+        if character.is_whitespace() {
+            if !prior_space {
+                normalized.push(' ');
+            }
+            prior_space = true;
+        } else {
+            for folded in character.to_lowercase() {
+                normalized.push(folded);
+            }
+            prior_space = false;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    Cow::Owned(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_search_text;
+
+    #[test]
+    fn search_normalization_reuses_simple_ascii_and_preserves_unicode_rules() {
+        let simple = String::from("archive/plan.txt");
+        let normalized = normalize_search_text(&simple);
+        assert_eq!(normalized, simple);
+        assert_eq!(normalized.as_bytes().as_ptr(), simple.as_bytes().as_ptr());
+        assert_eq!(
+            normalize_search_text("　ＰＬＡＮ\tメモ / ÉTÉ  "),
+            "plan メモ / été"
+        );
+        assert_eq!(normalize_search_text("a\u{000b}b"), "a b");
     }
 }

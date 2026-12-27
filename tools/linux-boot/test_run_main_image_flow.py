@@ -1,0 +1,335 @@
+"""Host checks for development image input sequences without booting a guest."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, call, patch
+
+import run_main_image_flow as flow
+from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
+
+
+class PointerLaunchTests(unittest.TestCase):
+    def test_relative_input_reaches_home_from_any_desktop_corner(self):
+        guest = object.__new__(flow.Guest)
+        guest.socket = Path("fixture.qmp")
+        with patch.object(flow, "qmp_command") as qmp, patch.object(flow.time, "sleep"):
+            guest.move_pointer(*flow.DESKTOP_TILES["home"])
+            guest.click_pointer()
+        events = [event for invocation in qmp.call_args_list
+                  for event in invocation.kwargs["arguments"]["events"]]
+        for invocation in qmp.call_args_list:
+            self.assertEqual(invocation.args, (guest.socket, "input-send-event", 5))
+        for x, y in ((0, 0), (319, 0), (319, 199), (0, 199)):
+            for event in events[:-2]:
+                self.assertEqual(event["type"], "rel")
+                axis, delta = event["data"]["axis"], event["data"]["value"]
+                self.assertLessEqual(abs(delta), 100)
+                if axis == "x":
+                    x = max(0, min(319, x + delta))
+                else:
+                    y = max(0, min(199, y + delta))
+            self.assertEqual((x, y), flow.DESKTOP_TILES["home"])
+        for invocation, down in zip(qmp.call_args_list[-2:], (True, False)):
+            self.assertEqual(invocation.kwargs["arguments"]["events"],
+                             [{"type": "btn", "data": {"button": "left", "down": down}}])
+
+    def test_pointer_launch_compares_with_the_focused_desktop_before_clicking(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"app frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        self.assertEqual(
+            runner.opened_app(guest, "files", "files", "Files opened", advance=True),
+            b"app frame",
+        )
+        self.assertEqual(guest.mock_calls, [
+            call.keys("tab"),
+            call.pause(),
+            call.move_pointer(*flow.DESKTOP_TILES["files"]),
+            call.settle(Path("fixture/pending.png"), require_stable=True, accept_unchanged=True),
+            call.click_pointer(),
+            call.settle(Path("report/01-files.png"), require_stable=True),
+        ])
+
+    def test_failed_pointer_baseline_does_not_click_or_fall_back_to_enter(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.side_effect = flow.FlowError("Desktop did not settle")
+        runner = flow.Flow(Path("bundle"), Path("report"), "en", pointer_launch=True)
+        with self.assertRaisesRegex(flow.FlowError, "Desktop did not settle"):
+            runner.opened_app(guest, "home", "home", "Home opened")
+        guest.click_pointer.assert_not_called()
+        guest.keys.assert_not_called()
+
+    def test_keyboard_launch_remains_the_default(self):
+        guest = Mock()
+        runner = flow.Flow(Path("bundle"), Path("report"), "en")
+        runner.open_app(guest, "calendar", advance=True)
+        self.assertEqual(guest.mock_calls, [call.keys("tab"), call.pause(), call.keys("ret")])
+
+
+    def test_settings_pointer_path_selects_dark_and_closes_without_keyboard(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        runner.exercise_settings(guest)
+        baseline = call.settle(Path("fixture/pending.png"),
+                               require_stable=True, accept_unchanged=True)
+        self.assertEqual(guest.mock_calls, [
+            call.move_pointer(12, 86), baseline, call.click_pointer(),
+            call.settle(Path("report/01-settings-dark.png"), require_stable=True),
+            call.move_pointer(12, 146), baseline, call.click_pointer(),
+            call.settle(Path("report/02-settings-closed.png"), require_stable=True),
+        ])
+
+    def test_settings_keyboard_path_keeps_its_previous_actions(self):
+        guest = Mock()
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "en")
+        runner.exercise_settings(guest)
+        self.assertEqual(guest.mock_calls, [
+            call.keys("down", "down", "down", "ret"),
+            call.settle(Path("report/01-settings-dark.png"), require_stable=False),
+            call.keys("esc"), call.pause(),
+        ])
+
+    def test_calendar_pointer_path_opens_editor_saves_goes_back_and_closes(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        runner.exercise_calendar(guest)
+        runner.close_to_desktop(guest, "calendar")
+        baseline = call.settle(Path("fixture/pending.png"),
+                               require_stable=True, accept_unchanged=True)
+        self.assertEqual(guest.mock_calls, [
+            call.move_pointer(198, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/01-calendar-editor.png"), require_stable=True),
+            call.type(flow.EVENT_TITLE),
+            call.settle(Path("report/02-calendar-new.png"), require_stable=True),
+            call.move_pointer(274, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/03-calendar-saved.png"), require_stable=True),
+            call.move_pointer(46, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/04-calendar-agenda.png"), require_stable=True),
+            call.move_pointer(274, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/05-calendar-closed.png"), require_stable=True),
+        ])
+
+    def test_files_pointer_path_creates_a_folder_and_closes(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        runner.exercise_files(guest)
+        runner.close_to_desktop(guest, "files")
+        baseline = call.settle(Path("fixture/pending.png"),
+                               require_stable=True, accept_unchanged=True)
+        self.assertEqual(guest.mock_calls, [
+            call.move_pointer(202, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/01-files-folder-form.png"), require_stable=True),
+            call.type(flow.FOLDER),
+            call.settle(Path("report/02-files-folder-name.png"), require_stable=True),
+            call.move_pointer(235, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/03-files-created.png"), require_stable=True),
+            call.move_pointer(290, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/04-files-closed.png"), require_stable=True),
+        ])
+
+    def test_notes_pointer_path_saves_title_and_body_and_closes_in_both_locales(self):
+        for locale, close_x in (("en", 225), ("ja", 195)):
+            with self.subTest(locale=locale):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"guest frame"
+                runner = flow.Flow(Path("bundle"), Path("report"), locale, pointer_launch=True)
+                runner.exercise_notes(guest)
+                runner.close_to_desktop(guest, "notes")
+                baseline = call.settle(Path("fixture/pending.png"),
+                                       require_stable=True, accept_unchanged=True)
+                self.assertEqual(guest.mock_calls, [
+                    call.move_pointer(40, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/01-notes-title-form.png"), require_stable=True),
+                    call.type(flow.NOTE_TITLE),
+                    call.settle(Path("report/02-notes-title.png"), require_stable=True),
+                    call.move_pointer(40, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/03-notes-title-saved.png"), require_stable=True),
+                    call.move_pointer(105, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/04-notes-body-form.png"), require_stable=True),
+                    call.type(flow.NOTE_BODY),
+                    call.settle(Path("report/05-notes-body.png"), require_stable=True),
+                    call.move_pointer(40, 6), baseline, call.click_pointer(),
+                    call.settle(Path("report/06-notes-saved.png"), require_stable=True),
+                    call.move_pointer(close_x, 55), baseline, call.click_pointer(),
+                    call.settle(Path("report/07-notes-closed.png"), require_stable=True),
+                ])
+
+
+class BothInputsTests(unittest.TestCase):
+    def run_pair(self, pointer_result, *, include_home=False):
+        source = "a" * 40
+        artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
+        criteria = {name: True for name in REQUIRED_CRITERIA}
+        keyboard = {"scope": "development_guest", "locale": "ja", "passed": True,
+                    "launch_input": "keyboard", "source": source,
+                    "artifacts": artifacts, "criteria": criteria}
+        if include_home:
+            keyboard["home_search_observed"] = True
+            keyboard["home_close_input"] = "escape"
+            keyboard["app_inputs"] = {
+                app: {"opened": True, "acted": True, "returned": True}
+                for app in INPUT_ACCEPTANCE_APPS
+            }
+        pointer = {**keyboard, "launch_input": "pointer", **pointer_result}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            with patch.object(flow.Flow, "run", autospec=True, side_effect=[keyboard, pointer]) as run:
+                result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home)
+                self.assertEqual([(c.args[0].output.name, c.args[0].pointer_launch)
+                                  for c in run.call_args_list],
+                                 [("keyboard", False), ("pointer", True)])
+            self.assertTrue((output / "keyboard").is_dir())
+            self.assertTrue((output / "pointer").is_dir())
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+        return result
+
+    def test_five_app_runner_writes_a_receipt_accepted_by_the_fixed_bundle_verifier(self):
+        result = self.run_pair({}, include_home=True)
+        identity = {"source": "a" * 40, "artifacts": {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}}
+        require_input_acceptance(result, identity)
+        self.assertEqual(set(result["criteria"]), set(INPUT_ACCEPTANCE_APPS))
+        self.assertEqual(result["home_close_inputs"], {"keyboard": "escape", "pointer": "escape"})
+
+    def test_five_app_runner_rejects_a_missing_pointer_action(self):
+        app_inputs = {app: {"opened": True, "acted": True, "returned": True}
+                      for app in INPUT_ACCEPTANCE_APPS}
+        app_inputs["settings"]["acted"] = False
+        result = self.run_pair({"app_inputs": app_inputs}, include_home=True)
+        self.assertFalse(result["passed"])
+        self.assertIn("settings", result["routes"]["pointer"]["error"])
+
+    def test_five_app_runner_rejects_an_unobserved_home_close(self):
+        result = self.run_pair({"home_close_input": None}, include_home=True)
+        self.assertFalse(result["passed"])
+        self.assertIn("Home close", result["routes"]["pointer"]["error"])
+
+    def test_five_app_capture_rejects_a_repeated_frame_and_an_early_return(self):
+        captures = [
+            {"screen": "01-settings.png", "sha256": "a" * 64},
+            {"screen": "02-settings-dark.png", "sha256": "a" * 64},
+            {"screen": "03-settings-closed.png", "sha256": "b" * 64},
+        ]
+        observed = flow.app_input_observations(captures)
+        self.assertEqual(observed["settings"], {"opened": True, "acted": False, "returned": False})
+        captures[1]["sha256"] = "c" * 64
+        self.assertEqual(flow.app_input_observations(captures)["settings"],
+                         {"opened": True, "acted": True, "returned": True})
+        captures[1], captures[2] = captures[2], captures[1]
+        self.assertFalse(flow.app_input_observations(captures)["settings"]["returned"])
+
+    def test_pair_passes_only_with_two_successful_routes_on_one_bundle(self):
+        result = self.run_pair({})
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["scope"], "development_guest_input_pair")
+        self.assertEqual(set(result["routes"]), {"keyboard", "pointer"})
+
+    def test_pair_rejects_different_artifacts_missing_checks_and_wrong_route(self):
+        for bad in ({"artifacts": {}}, {"criteria": {}}, {"launch_input": "keyboard"},
+                    {"locale": "en"}, {"scope": "input_acceptance_preflight"}, {"passed": False}):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.run_pair(bad)["passed"])
+
+
+class HomeInputTests(unittest.TestCase):
+    def test_footer_uses_the_centered_rendered_button_and_refuses_ambiguous_targets(self):
+        width, height = 640, 480
+        pixel = flow.HOME_FOOTER_BORDER
+        frame = bytearray(width * height * 3)
+
+        def rectangle(left, right):
+            for y in (184, 196):
+                start = ((140 + y) * width + 160 + left) * 3
+                frame[start:start + (right - left) * 3] = pixel * (right - left)
+
+        def ppm():
+            return b"P6\n640 480\n255\n" + frame
+
+        with self.assertRaisesRegex(flow.FlowError, "exactly one"):
+            flow.home_footer_point(ppm())
+        rectangle(110, 144)
+        self.assertEqual(flow.home_footer_point(ppm()), (127, 190))
+        rectangle(180, 216)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one"):
+            flow.home_footer_point(ppm())
+
+    def test_home_pointer_uses_the_drawn_controls_to_visit_and_leave_search(self):
+        guest = Mock(run=Path("fixture"))
+        guest.home_footer.side_effect = [(108, 190), (128, 190)]
+        guest.settle.side_effect = [b"home", b"search", b"search", b"home", b"desktop"]
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True, include_home=True)
+        with patch.object(runner, "opened_app", return_value=b"home") as opened:
+            runner.exercise_home(guest)
+        opened.assert_called_once_with(guest, "home", "home", "Home opened", advance=True,
+                                      require_stable=True)
+        self.assertEqual(guest.move_pointer.call_args_list, [call(108, 190), call(128, 190)])
+        self.assertEqual(guest.click_pointer.call_count, 2)
+        self.assertEqual(guest.keys.call_args_list, [call("esc")])
+        self.assertTrue(runner.home_search_observed)
+        self.assertEqual(runner.home_close_input, "escape")
+
+    def test_home_keyboard_returns_from_search_before_closing_home(self):
+        guest = Mock(run=Path("fixture"))
+        guest.home_footer.side_effect = [(108, 190), (128, 190)]
+        guest.settle.side_effect = [b"search", b"home", b"desktop"]
+        runner = flow.Flow(Path("bundle"), Path("report"), "en", include_home=True)
+        with patch.object(runner, "opened_app", return_value=b"home"):
+            runner.exercise_home(guest)
+        self.assertEqual(guest.keys.call_args_list, [call("tab"), call("esc"), call("esc")])
+        guest.click_pointer.assert_not_called()
+        self.assertTrue(runner.home_search_observed)
+        self.assertEqual(runner.home_close_input, "escape")
+
+    def test_home_mode_preflights_before_starting_a_guest(self):
+        with tempfile.TemporaryDirectory() as output:
+            runner = flow.Flow(Path("bundle"), Path(output), "ja", include_home=True)
+            with patch.object(flow, "input_acceptance_preflight",
+                              side_effect=ValueError("missing Home package")) as preflight, \
+                 patch.object(flow, "Guest") as guest:
+                result = runner.run()
+            preflight.assert_called_once()
+            guest.assert_not_called()
+            self.assertFalse(result["passed"])
+            self.assertIn("missing Home package", result["error"])
+
+
+class SettingsInputEvidenceTests(unittest.TestCase):
+    def test_settings_dark_requires_both_the_dark_canvas_and_selected_row(self):
+        width, height = 320, 200
+        frame = bytearray(bytes((243, 247, 247)) * width * height)
+        header = b"P6\n320 200\n255\n"
+
+        def set_pixel(x, y, color):
+            offset = (y * width + x) * 3
+            frame[offset:offset + 3] = bytes(color)
+
+        set_pixel(10, 88, (199, 229, 224))
+        self.assertFalse(flow.is_dark_settings_frame(header + frame))
+        set_pixel(4, 100, (17, 25, 36))
+        set_pixel(315, 4, (11, 17, 26))
+        self.assertFalse(flow.is_dark_settings_frame(header + frame))
+        set_pixel(10, 88, (37, 83, 76))
+        self.assertTrue(flow.is_dark_settings_frame(header + frame))
+        self.assertFalse(flow.is_dark_settings_frame(b"invalid frame"))
+
+    def test_five_app_settings_checks_theme_after_input_before_recording(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"frame"
+                runner = flow.Flow(Path("bundle"), Path("report"), "en",
+                                   pointer_launch=pointer, include_home=True)
+                runner.exercise_settings(guest)
+                actions = guest.mock_calls
+                theme_check = actions.index(call.wait_for_dark_settings())
+                input_call = call.click_pointer() if pointer else call.keys("down", "down", "down", "ret")
+                self.assertLess(actions.index(input_call), theme_check)
+                capture = next(index for index, item in enumerate(actions)
+                               if item.args and isinstance(item.args[0], Path)
+                               and item.args[0].name.endswith("settings-dark.png"))
+                self.assertLess(theme_check, capture)

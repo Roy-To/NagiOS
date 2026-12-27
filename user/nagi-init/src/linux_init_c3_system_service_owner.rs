@@ -3196,11 +3196,10 @@ fn retire_owner_state_until(
                 retire_owner_state_effect_until(state, deadline, poll_interval)?;
                 return Err(c3_journal_io_error(C3SlotJournalError::Unknown));
             }
-            let transition_result = journal.transition_next_until(
+            let transition_result = journal.transition_retired_until(
                 catalog_generation,
                 c3_launch_generation,
                 scope_binding_digest,
-                C3SlotState::ClearedAndAbsent,
                 deadline,
                 || retire_owner_state_effect_until(state, deadline, poll_interval),
             );
@@ -3381,6 +3380,36 @@ fn exact_durable_receipt(
         && receipt.state() == state
 }
 
+/// Lets a caller recognize an unknown journal outcome without reading its
+/// text. Both formats stay the ones a plain string error had.
+struct C3JournalOutcomeUnknown;
+
+impl C3JournalOutcomeUnknown {
+    const MESSAGE: &'static str = "C3 slot journal outcome is unknown; slot reuse is disabled";
+}
+
+impl std::fmt::Display for C3JournalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::fmt::Debug for C3JournalOutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(Self::MESSAGE, formatter)
+    }
+}
+
+impl std::error::Error for C3JournalOutcomeUnknown {}
+
+/// Whether the saved start records could not be confirmed.
+#[cfg(any(test, nagi_release_build))]
+pub(super) fn is_c3_journal_outcome_unknown(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<C3JournalOutcomeUnknown>())
+}
+
 pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
     let (kind, message) = match error {
         C3SlotJournalError::InvalidInput => (
@@ -3399,12 +3428,31 @@ pub(super) fn c3_journal_io_error(error: C3SlotJournalError) -> io::Error {
             io::ErrorKind::AlreadyExists,
             "C3 slot journal rejected an operation replay",
         ),
-        C3SlotJournalError::Unknown => (
-            io::ErrorKind::Other,
-            "C3 slot journal outcome is unknown; slot reuse is disabled",
-        ),
+        C3SlotJournalError::Unknown => {
+            return io::Error::other(C3JournalOutcomeUnknown);
+        }
     };
     io::Error::new(kind, message)
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_unknown_journal_outcome_is_recognized_and_its_text_is_unchanged() {
+    let unknown = c3_journal_io_error(C3SlotJournalError::Unknown);
+    assert!(is_c3_journal_outcome_unknown(&unknown));
+    let plain = io::Error::other(C3JournalOutcomeUnknown::MESSAGE);
+    assert_eq!(unknown.kind(), plain.kind());
+    assert_eq!(unknown.to_string(), plain.to_string());
+    assert_eq!(format!("{unknown:?}"), format!("{plain:?}"));
+    assert!(!is_c3_journal_outcome_unknown(&plain));
+    for error in [
+        C3SlotJournalError::InvalidInput,
+        C3SlotJournalError::RejectedBeforeWrite,
+        C3SlotJournalError::Rejected,
+        C3SlotJournalError::Replay,
+    ] {
+        assert!(!is_c3_journal_outcome_unknown(&c3_journal_io_error(error)));
+    }
 }
 
 fn validate_quiescent_retired_state(state: &OwnerState) -> io::Result<()> {
@@ -4050,6 +4098,20 @@ fn poll_and_record_absence_until(
             super::log_pid1_stderr(format_args!(
                 "nagi-init: release Identity exit code={:?} signal={:?}",
                 status.exit_code, status.signal
+            ));
+        }
+        if let (Some(launch), Some(status)) = (&observed_launch, exact_exit) {
+            let event = super::linux_service_lifecycle_log::Observation::from_exit(
+                status.exit_code,
+                status.signal,
+            );
+            super::log_pid1_stderr(format_args!(
+                "{}",
+                event.line(
+                    &launch.scope.service_id,
+                    launch.scope.catalog_generation.get(),
+                    launch.scope.c3_launch_generation.get(),
+                )
             ));
         }
         record_current_absent_after_reap(state, deadline, observed_launch.as_ref(), exact_exit)?;
@@ -5531,6 +5593,87 @@ mod tests {
             super::find_launch(&state.launches, launch_token).is_none(),
             "exact reap retires the C3-held listener lease and prunes its launch"
         );
+    }
+
+    #[test]
+    fn cancellation_after_identity_listener_binding_retires_that_launch_once() {
+        let service_id = "system.fixture.identity-listener-cancel";
+        let owner = LinuxC3SystemServiceSlotOwner::new(service_id).unwrap();
+        let _shutdown = OwnerShutdownGuard(&owner);
+        let generation = owner.reserve_launch_generation().unwrap();
+        let scope = FixtureScope::new(
+            service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            generation,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::new(Mutex::new(None));
+        let state = retained_owner_state(service_id);
+        let mut listener = RecordingPendingIdentityListener::with_launch_record_probe(
+            Arc::clone(&events),
+            Arc::clone(&record),
+            Arc::downgrade(&state),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+
+        let cancellation_requested = std::cell::Cell::new(false);
+        let error = unsafe {
+            owner.launch_admitted_with_identity_listener(
+                &scope,
+                &namespace_root_probe_elf(),
+                &[],
+                true,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                &mut listener,
+                // Cancel on the first check after the exact child has bound.
+                || {
+                    let bound = !events.lock().unwrap().is_empty();
+                    cancellation_requested.set(bound);
+                    bound
+                },
+            )
+        }
+        .unwrap_err();
+        assert!(
+            cancellation_requested.get(),
+            "launch failed before the fixture requested cancellation: {error}"
+        );
+        // An immediate nonblocking reap can leave the cancelled child in
+        // quarantine. Drive the existing reaper before checking retirement.
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+            let (process_id, token) = {
+                let state = state.lock().unwrap();
+                let [child] = state.lifecycle.quarantine.as_slice() else {
+                    panic!("failed cancellation must retain exactly one child: {error}");
+                };
+                (child.process_id, child.record.as_ref().unwrap().0)
+            };
+            assert_eq!(process_id, events.lock().unwrap()[0].process_id);
+            assert_eq!(token, generation);
+            owner
+                .reap_until_quiescent(Duration::from_secs(2), Duration::from_millis(10))
+                .unwrap();
+        }
+        let record = record.lock().unwrap().take().expect("bound launch record");
+        assert_eq!(record.generation(), generation);
+        assert!(!record.is_live());
+        assert_eq!(owner.active_child_count().unwrap(), 0);
+        assert!(owner.poll().unwrap().is_none());
+        let observed = events.lock().unwrap();
+        let [bound, retired] = observed.as_slice() else {
+            panic!("expected one bind and one retirement: {observed:?}");
+        };
+        assert_eq!(bound.phase, IdentityListenerPhase::BoundBeforeExec);
+        assert_eq!(retired.phase, IdentityListenerPhase::RetiredAfterReap);
+        assert!(bound.exact_spawn && retired.exact_spawn);
+        assert_eq!(bound.process_id, record.process_identity().process_id());
+        assert_eq!(retired.process_id, bound.process_id);
+        assert!(!bound.launch_record_revoked && retired.launch_record_revoked);
     }
 
     #[test]

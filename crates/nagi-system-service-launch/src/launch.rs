@@ -1842,10 +1842,14 @@ mod tests {
     }
 
     fn fixture_package_with_key(executable: &[u8], key: &SigningKey) -> Vec<u8> {
+        signed_package_fixture(FIXTURE_MANIFEST, executable, key)
+    }
+
+    fn signed_package_fixture(manifest: &[u8], executable: &[u8], key: &SigningKey) -> Vec<u8> {
         let placeholder = [0; SIGNATURE_BYTES];
         let mut bytes = vec![0; MAX_PACKAGE_BYTES];
         let length = build_xapp(
-            FIXTURE_MANIFEST,
+            manifest,
             executable,
             b"",
             b"",
@@ -3102,6 +3106,8 @@ mod tests {
 
     #[test]
     fn boot_launch_uses_the_installed_package_from_the_reopened_store() {
+        use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+
         let _guard = recovery_state_test_guard();
         let executable = b"fixture system service executable";
         let bytes = fixture_package(executable);
@@ -3117,23 +3123,162 @@ mod tests {
         PackageServiceSessionOwner::new(Some(&TRUSTED_SIGNING_PUBLIC_KEY), PackageService::new())
             .install_with_persistent_storage(&bytes, policy, &mut blobs, persistence.index_mut())
             .unwrap();
+        let blob_path = persistence
+            .path
+            .join(format!("package-{}.xapp", digest_hex(&bytes)));
         drop(bytes);
         drop(blobs);
+        drop(persistence.index.take());
 
         let blobs = LinuxInstalledPackagePersistence::from_trusted_directory(
             File::open(&persistence.path).unwrap(),
             owner_uid,
         )
         .unwrap();
+        let index_path = persistence.path.join("package-digest-index.v1");
+        let held_index = persistence.path.join("fixture-index-copy");
+        fs::rename(&index_path, &held_index).unwrap();
+        let incomplete = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&TRUSTED_SIGNING_PUBLIC_KEY),
+            policy,
+            &blobs,
+            &blobs,
+        );
+        assert_eq!(
+            incomplete.err(),
+            Some(PackageServiceSessionOwnerError::DigestIndexUnavailable)
+        );
+        assert!(!index_path.exists());
+        fs::rename(&held_index, &index_path).unwrap();
         let package_owner = PackageServiceSessionOwner::restore_from_persistent_storage(
             Some(&TRUSTED_SIGNING_PUBLIC_KEY),
             policy,
             &blobs,
-            persistence.index(),
+            &blobs,
         )
         .unwrap();
         let (mut catalog, mut preflight, mut owner, mut identity) = launch_ports();
         let digest = digest_hex(executable);
+        preflight.report = report_for_digest(&digest);
+        let descriptor = descriptor_with_digest(&digest);
+        let held_blob = persistence.path.join("fixture-blob-copy");
+        fs::rename(&blob_path, &held_blob).unwrap();
+        let unavailable = launch_identity_service_from_store(
+            &descriptor,
+            &blobs,
+            &package_owner,
+            &mut catalog,
+            &mut preflight,
+            &mut owner,
+            &mut identity,
+        );
+        assert_eq!(
+            unavailable.err(),
+            Some(LaunchError::PackageBinding(PackageBindingError::Owner(
+                PackageServiceSessionOwnerError::PackageBlobUnavailable
+            )))
+        );
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(identity.calls.load(Ordering::SeqCst), 0);
+        fs::rename(&held_blob, &blob_path).unwrap();
+
+        let result = launch_identity_service_from_store(
+            &descriptor,
+            &blobs,
+            &package_owner,
+            &mut catalog,
+            &mut preflight,
+            &mut owner,
+            &mut identity,
+        );
+        assert_eq!(
+            result.err(),
+            Some(LaunchError::ProcessOwner(LaunchPortError::Unavailable))
+        );
+        assert_eq!(owner.launched_executable.as_deref(), Some(&executable[..]));
+    }
+
+    #[test]
+    fn boot_launch_uses_the_updated_generation_after_reopening_the_store() {
+        use nagi_init_package_provider::package_trust::PackageServiceSessionOwnerError;
+
+        let _guard = recovery_state_test_guard();
+        let mut persistence = TestPackagePersistence::new();
+        let updated_executable = b"updated fixture system service executable";
+        let updated_manifest =
+            b"id=org.nagi.fixture\nname=Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\n";
+        let updated_package = signed_package_fixture(
+            updated_manifest,
+            updated_executable,
+            &SigningKey::from_bytes(&TEST_SIGNING_SEED),
+        );
+        let original_executable = b"previous fixture system service executable";
+        let original_package = fixture_package(original_executable);
+        let policy = InstallPolicy {
+            developer_mode: false,
+            require_signature: true,
+        };
+        drop(persistence.index.take());
+        let owner_uid = fs::metadata(&persistence.path).unwrap().uid();
+        let open_store = || {
+            LinuxInstalledPackagePersistence::from_trusted_directory(
+                File::open(&persistence.path).unwrap(),
+                owner_uid,
+            )
+            .unwrap()
+        };
+        let mut blobs = open_store();
+        let mut index = open_store();
+        let mut install_owner = PackageServiceSessionOwner::new(
+            Some(&TRUSTED_SIGNING_PUBLIC_KEY),
+            PackageService::new(),
+        );
+        assert!(
+            !install_owner
+                .install_with_persistent_storage(&original_package, policy, &mut blobs, &mut index)
+                .unwrap()
+                .replaced
+        );
+        assert!(
+            install_owner
+                .install_with_persistent_storage(&updated_package, policy, &mut blobs, &mut index)
+                .unwrap()
+                .replaced
+        );
+        drop(install_owner);
+        drop(blobs);
+        drop(index);
+
+        let blobs = open_store();
+        let mut package_owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&TRUSTED_SIGNING_PUBLIC_KEY),
+            policy,
+            &blobs,
+            &blobs,
+        )
+        .unwrap();
+        let (mut catalog, mut preflight, mut owner, mut identity) = launch_ports();
+        let old_digest = digest_hex(original_executable);
+        preflight.report = report_for_digest(&old_digest);
+        let previous = launch_identity_service_from_store(
+            &descriptor_with_digest(&old_digest),
+            &blobs,
+            &package_owner,
+            &mut catalog,
+            &mut preflight,
+            &mut owner,
+            &mut identity,
+        );
+        assert_eq!(
+            previous.err(),
+            Some(LaunchError::PackageBinding(
+                PackageBindingError::ExecutableDigestMismatch
+            ))
+        );
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(identity.calls.load(Ordering::SeqCst), 0);
+
+        let digest = digest_hex(updated_executable);
         preflight.report = report_for_digest(&digest);
         let result = launch_identity_service_from_store(
             &descriptor_with_digest(&digest),
@@ -3148,7 +3293,49 @@ mod tests {
             result.err(),
             Some(LaunchError::ProcessOwner(LaunchPortError::Unavailable))
         );
-        assert_eq!(owner.launched_executable.as_deref(), Some(&executable[..]));
+        assert_eq!(
+            owner.launched_executable.as_deref(),
+            Some(&updated_executable[..])
+        );
+
+        let app_id = AppId::from_identifier(b"org.nagi.fixture");
+        package_owner
+            .remove_with_digest_index(app_id, &mut open_store())
+            .unwrap();
+        drop(package_owner);
+        drop(blobs);
+        let retained_blob = persistence
+            .path
+            .join(format!("package-{}.xapp", digest_hex(&updated_package)));
+        assert_eq!(fs::read(retained_blob).unwrap(), updated_package);
+
+        let blobs = open_store();
+        let package_owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+            Some(&TRUSTED_SIGNING_PUBLIC_KEY),
+            policy,
+            &blobs,
+            &blobs,
+        )
+        .unwrap();
+        let (mut catalog, mut preflight, mut owner, mut identity) = launch_ports();
+        preflight.report = report_for_digest(&digest);
+        let removed = launch_identity_service_from_store(
+            &descriptor_with_digest(&digest),
+            &blobs,
+            &package_owner,
+            &mut catalog,
+            &mut preflight,
+            &mut owner,
+            &mut identity,
+        );
+        assert_eq!(
+            removed.err(),
+            Some(LaunchError::PackageBinding(PackageBindingError::Owner(
+                PackageServiceSessionOwnerError::NotInstalled
+            )))
+        );
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(identity.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -929,3 +929,370 @@ fn refuses_duplicate_inventory_identity() {
         PackageProviderError::InventoryCorrupt
     );
 }
+
+#[test]
+fn sdk_manifest_must_match_signed_install_fields_before_the_store_changes() {
+    use nagi_init_package_provider::package_trust::SdkManifestInstallError as Error;
+    use nagi_sdk::app_contract::{
+        AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion,
+        BackgroundServiceDeclaration, CapabilityRequest, DisplayName, EntrypointKind,
+        IntentDeclaration, ManifestDiagnostic, ResourceReference, StateCompatibility,
+        APP_MANIFEST_SCHEMA_VERSION, EN_US, SDK_CONTRACT_VERSION,
+    };
+
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trust = key.verifying_key().to_bytes();
+    let package = signed_package(
+        b"id=org.nagi.fixture\nname=Fixture\nversion=1.0.0\nentry=fixture.elf\nsurfaces=compact\ngrant=files.search\ngrant=storage.read\n",
+        &key,
+    );
+    let persistence = TestPackagePersistence::new();
+    let mut blobs = persistence.open_adapter();
+    let mut index = persistence.open_adapter();
+    let mut owner = PackageServiceSessionOwner::new(Some(&trust), PackageService::new());
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let sdk = AppManifestContract {
+        schema_version: APP_MANIFEST_SCHEMA_VERSION,
+        sdk_contract_version: SDK_CONTRACT_VERSION,
+        identity: AppIdentity::new("org.nagi.fixture", "1.0.0", AppOrigin::ThirdParty, None)
+            .unwrap(),
+        display_name: DisplayName {
+            en_us: "Unsigned display metadata",
+            ja_jp: None,
+        },
+        supported_locales: &[EN_US],
+        icon: None,
+        entrypoint: AppEntrypoint {
+            kind: EntrypointKind::Native,
+            target: "fixture.elf",
+        },
+        resources: &[],
+        intents: &[],
+        requested_capabilities: &[
+            CapabilityRequest {
+                id: "storage.read",
+                purpose_key: None,
+            },
+            CapabilityRequest {
+                id: "files.search",
+                purpose_key: None,
+            },
+        ],
+        background_services: &[],
+        state: StateCompatibility {
+            current: AppStateVersion(1),
+            minimum_readable: AppStateVersion(1),
+        },
+    };
+
+    let invalid_services = [BackgroundServiceDeclaration {
+        id: "fixture.worker",
+        entrypoint: "worker.elf",
+        activation: "unspecified",
+    }];
+    for (candidate, diagnostic) in [
+        (
+            AppManifestContract {
+                entrypoint: AppEntrypoint {
+                    target: "../fixture.elf",
+                    ..sdk.entrypoint
+                },
+                ..sdk
+            },
+            ManifestDiagnostic::InvalidTarget,
+        ),
+        (
+            AppManifestContract {
+                state: StateCompatibility {
+                    minimum_readable: AppStateVersion(2),
+                    ..sdk.state
+                },
+                ..sdk
+            },
+            ManifestDiagnostic::UnreadableCurrentVersion,
+        ),
+        (
+            AppManifestContract {
+                background_services: &invalid_services,
+                ..sdk
+            },
+            ManifestDiagnostic::InvalidActivation(0),
+        ),
+    ] {
+        assert_eq!(candidate.validate_detailed(), Err(diagnostic));
+        assert_eq!(
+            owner
+                .install_with_sdk_manifest(&package, &candidate, policy, &mut blobs, &mut index)
+                .unwrap_err(),
+            Error::InvalidManifest(diagnostic)
+        );
+        assert_eq!(fs::read_dir(&persistence.path).unwrap().count(), 0);
+    }
+
+    let different_grants = [
+        CapabilityRequest {
+            id: "storage.read",
+            purpose_key: None,
+        },
+        CapabilityRequest {
+            id: "files.move",
+            purpose_key: None,
+        },
+    ];
+    for (candidate, expected) in [
+        (
+            AppManifestContract {
+                identity: AppIdentity::new("org.nagi.other", "1.0.0", AppOrigin::ThirdParty, None)
+                    .unwrap(),
+                ..sdk
+            },
+            Error::IdentifierMismatch,
+        ),
+        (
+            AppManifestContract {
+                identity: AppIdentity::new(
+                    "org.nagi.fixture",
+                    "2.0.0",
+                    AppOrigin::ThirdParty,
+                    None,
+                )
+                .unwrap(),
+                ..sdk
+            },
+            Error::VersionMismatch,
+        ),
+        (
+            AppManifestContract {
+                entrypoint: AppEntrypoint {
+                    target: "other.elf",
+                    ..sdk.entrypoint
+                },
+                ..sdk
+            },
+            Error::EntrypointMismatch,
+        ),
+        (
+            AppManifestContract {
+                requested_capabilities: &sdk.requested_capabilities[..1],
+                ..sdk
+            },
+            Error::CapabilitiesMismatch,
+        ),
+        (
+            AppManifestContract {
+                requested_capabilities: &different_grants,
+                ..sdk
+            },
+            Error::CapabilitiesMismatch,
+        ),
+    ] {
+        assert_eq!(
+            owner
+                .install_with_sdk_manifest(&package, &candidate, policy, &mut blobs, &mut index)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(fs::read_dir(&persistence.path).unwrap().count(), 0);
+    }
+
+    owner
+        .install_with_sdk_manifest(&package, &sdk, policy, &mut blobs, &mut index)
+        .unwrap();
+    let installed = owner
+        .capture_for_system_service(&package, b"org.nagi.fixture")
+        .unwrap();
+    assert_eq!(
+        installed.manifest_id(),
+        sdk.identity.identifier().as_bytes()
+    );
+    assert_eq!(installed.app_id(), sdk.identity.app_id());
+    assert_eq!(
+        *installed.signed_package_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&package))
+    );
+    let baseline_files = fs::read_dir(&persistence.path).unwrap().count();
+    let (baseline_index, baseline_records) = durable_index_snapshot(&persistence);
+    let upgrade = signed_package(
+        b"id=org.nagi.fixture\nname=Updated Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\ngrant=files.search\ngrant=storage.read\n",
+        &key,
+    );
+    let upgrade_sdk = AppManifestContract {
+        identity: AppIdentity::new("org.nagi.fixture", "2.0.0", AppOrigin::ThirdParty, None)
+            .unwrap(),
+        state: StateCompatibility {
+            current: AppStateVersion(7),
+            minimum_readable: AppStateVersion(7),
+        },
+        ..sdk
+    };
+    let duplicate_resources = [
+        ResourceReference {
+            id: "fixture.help",
+            uri: "appres://help/index.html",
+            media_type: Some("text/html"),
+        },
+        ResourceReference {
+            id: "fixture.help",
+            uri: "appres://help/other.html",
+            media_type: Some("text/html"),
+        },
+    ];
+    let shown_intent = IntentDeclaration {
+        id: "fixture.show-help",
+        version: 1,
+        payload_type: "fixture.help-reference@1",
+        route_id: Some("help"),
+    };
+    let duplicate_intents = [
+        shown_intent,
+        IntentDeclaration {
+            route_id: Some("other-help"),
+            ..shown_intent
+        },
+    ];
+    let duplicate_grants = [sdk.requested_capabilities[0]; 2];
+    let missing_service_entrypoint = [BackgroundServiceDeclaration {
+        id: "fixture.worker",
+        entrypoint: "",
+        activation: "on-demand",
+    }];
+    for (invalid_upgrade, diagnostic) in [
+        (
+            AppManifestContract {
+                intents: &duplicate_intents,
+                ..upgrade_sdk
+            },
+            ManifestDiagnostic::DuplicateIntent(1),
+        ),
+        (
+            AppManifestContract {
+                resources: &duplicate_resources,
+                ..upgrade_sdk
+            },
+            ManifestDiagnostic::DuplicateResource(1),
+        ),
+        (
+            AppManifestContract {
+                background_services: &missing_service_entrypoint,
+                ..upgrade_sdk
+            },
+            ManifestDiagnostic::InvalidServiceEntrypoint(0),
+        ),
+        (
+            AppManifestContract {
+                requested_capabilities: &duplicate_grants,
+                ..upgrade_sdk
+            },
+            ManifestDiagnostic::DuplicateCapability(1),
+        ),
+        (
+            AppManifestContract {
+                background_services: &invalid_services,
+                ..upgrade_sdk
+            },
+            ManifestDiagnostic::InvalidActivation(0),
+        ),
+        (
+            AppManifestContract {
+                state: StateCompatibility {
+                    minimum_readable: AppStateVersion(8),
+                    ..upgrade_sdk.state
+                },
+                ..upgrade_sdk
+            },
+            ManifestDiagnostic::UnreadableCurrentVersion,
+        ),
+    ] {
+        assert_eq!(invalid_upgrade.validate_detailed(), Err(diagnostic));
+        assert_eq!(
+            owner
+                .install_with_sdk_manifest(
+                    &upgrade,
+                    &invalid_upgrade,
+                    policy,
+                    &mut blobs,
+                    &mut index
+                )
+                .unwrap_err(),
+            Error::InvalidManifest(diagnostic)
+        );
+        assert_eq!(
+            fs::read_dir(&persistence.path).unwrap().count(),
+            baseline_files
+        );
+        assert_eq!(
+            owner
+                .read_installed_system_service_package(b"org.nagi.fixture", &blobs)
+                .unwrap(),
+            package
+        );
+        assert_rejected_install_preserves_baseline(
+            &owner,
+            &persistence,
+            &package,
+            installed,
+            &baseline_index,
+            &baseline_records,
+        );
+    }
+
+    let distinct_resources = [
+        duplicate_resources[0],
+        ResourceReference {
+            id: "fixture.other-help",
+            ..duplicate_resources[1]
+        },
+    ];
+    let distinct_intents = [
+        duplicate_intents[0],
+        IntentDeclaration {
+            id: "fixture.show-other-help",
+            ..duplicate_intents[1]
+        },
+    ];
+    let display_metadata = AppManifestContract {
+        resources: &distinct_resources,
+        intents: &distinct_intents,
+        ..upgrade_sdk
+    };
+    assert_eq!(display_metadata.validate_detailed(), Ok(()));
+    owner
+        .install_with_sdk_manifest(&upgrade, &display_metadata, policy, &mut blobs, &mut index)
+        .unwrap();
+    assert_eq!(display_metadata.resources, &distinct_resources);
+    assert_eq!(display_metadata.intents, &distinct_intents);
+    drop((owner, blobs, index));
+
+    let store = persistence.open_adapter();
+    let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trust),
+        policy,
+        &store,
+        &store,
+    )
+    .unwrap();
+    let current_bytes = reopened
+        .read_installed_system_service_package(b"org.nagi.fixture", &store)
+        .unwrap();
+    assert_eq!(current_bytes, upgrade);
+    let current = reopened
+        .capture_for_system_service(&current_bytes, b"org.nagi.fixture")
+        .unwrap();
+    assert_eq!(current.generation(), installed.generation() + 1);
+    reopened
+        .lease_for_system_service_dispatch(&current)
+        .unwrap();
+    let manifest = PackageView::parse(&current_bytes).unwrap().manifest();
+    assert_eq!(manifest.name(), b"Updated Fixture");
+    assert_eq!(
+        manifest.version(),
+        upgrade_sdk.identity.version().as_bytes()
+    );
+    assert_eq!(manifest.entry(), upgrade_sdk.entrypoint.target.as_bytes());
+    assert!(manifest
+        .grants()
+        .eq([&b"files.search"[..], &b"storage.read"[..]]));
+}

@@ -4,7 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::ser::SerializeStruct;
+use serde::ser::{Error as _, SerializeStruct};
 use serde::{Deserialize, Serialize};
 
 pub const DIAGNOSTIC_EVENT_SCHEMA_VERSION: u32 = 1;
@@ -234,12 +234,16 @@ impl Serialize for SafeDiagnosticEvent {
     where
         S: serde::Serializer,
     {
+        validate_safe_event(self).map_err(S::Error::custom)?;
         let fields = self
             .fields
             .iter()
             .map(|field| SafeDiagnosticField {
                 key: field.key.clone(),
-                value: safe_classified_value(&field.key, &field.value, field.privacy),
+                value: bounded_text(
+                    &safe_classified_value(&field.key, &field.value, field.privacy),
+                    MAX_FIELD_VALUE_BYTES,
+                ),
                 privacy: field.privacy,
             })
             .collect::<Vec<_>>();
@@ -249,14 +253,24 @@ impl Serialize for SafeDiagnosticEvent {
             .map(|cause| SafeErrorCause {
                 class: cause.class,
                 code: cause.code.clone(),
-                safe_message: redact_inline_secrets(&cause.safe_message),
+                safe_message: bounded_text(
+                    &redact_inline_secrets(&cause.safe_message),
+                    MAX_MESSAGE_BYTES,
+                ),
             })
             .collect::<Vec<_>>();
-        let message_template = redact_inline_secrets(&self.message_template);
+        let message_template = bounded_text(
+            &redact_inline_secrets(&self.message_template),
+            MAX_MESSAGE_BYTES,
+        );
+        let source = self.source.as_ref().map(|source| SafeSourceLocation {
+            file: bounded_text(&source.file, MAX_IDENTIFIER_BYTES * 4),
+            line: source.line,
+        });
         let recovery_hint = self
             .recovery_hint
             .as_ref()
-            .map(|hint| redact_inline_secrets(hint));
+            .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES));
         let mut state = serializer.serialize_struct("SafeDiagnosticEvent", 12)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("timestamp_unix_ms", &self.timestamp_unix_ms)?;
@@ -266,7 +280,7 @@ impl Serialize for SafeDiagnosticEvent {
         state.serialize_field("message_template", &message_template)?;
         state.serialize_field("operation_id", &self.operation_id)?;
         state.serialize_field("error_class", &self.error_class)?;
-        state.serialize_field("source", &self.source)?;
+        state.serialize_field("source", &source)?;
         state.serialize_field("fields", &fields)?;
         state.serialize_field("error_chain", &error_chain)?;
         state.serialize_field("recovery_hint", &recovery_hint)?;
@@ -469,10 +483,10 @@ impl DiagnosticEvent {
             severity: record.severity,
             subsystem: record.subsystem,
             event_code: record.event_code,
-            message_template: redact_inline_secrets(&bounded_text(
-                &record.message_template,
+            message_template: bounded_text(
+                &redact_inline_secrets(&bounded_text(&record.message_template, MAX_MESSAGE_BYTES)),
                 MAX_MESSAGE_BYTES,
-            )),
+            ),
             operation_id: record.operation_id,
             error_class: record.error_class,
             source: record.source.map(|source| SourceLocation {
@@ -484,10 +498,13 @@ impl DiagnosticEvent {
                 .into_iter()
                 .map(|field| DiagnosticField {
                     key: bounded_text(&field.key, MAX_IDENTIFIER_BYTES),
-                    value: safe_classified_value(
-                        &field.key,
-                        &bounded_text(&field.value, MAX_FIELD_VALUE_BYTES),
-                        field.privacy,
+                    value: bounded_text(
+                        &safe_classified_value(
+                            &field.key,
+                            &bounded_text(&field.value, MAX_FIELD_VALUE_BYTES),
+                            field.privacy,
+                        ),
+                        MAX_FIELD_VALUE_BYTES,
                     ),
                     privacy: field.privacy,
                 })
@@ -498,15 +515,21 @@ impl DiagnosticEvent {
                 .map(|cause| ErrorCause {
                     class: cause.class,
                     code: bounded_text(&cause.code, MAX_IDENTIFIER_BYTES),
-                    safe_message: redact_inline_secrets(&bounded_text(
-                        &cause.safe_message,
+                    safe_message: bounded_text(
+                        &redact_inline_secrets(&bounded_text(
+                            &cause.safe_message,
+                            MAX_MESSAGE_BYTES,
+                        )),
                         MAX_MESSAGE_BYTES,
-                    )),
+                    ),
                 })
                 .collect(),
-            recovery_hint: record
-                .recovery_hint
-                .map(|hint| redact_inline_secrets(&bounded_text(&hint, MAX_MESSAGE_BYTES))),
+            recovery_hint: record.recovery_hint.map(|hint| {
+                bounded_text(
+                    &redact_inline_secrets(&bounded_text(&hint, MAX_MESSAGE_BYTES)),
+                    MAX_MESSAGE_BYTES,
+                )
+            }),
         })
     }
 
@@ -543,10 +566,16 @@ impl DiagnosticEvent {
             schema_version: DIAGNOSTIC_EVENT_SCHEMA_VERSION,
             timestamp_unix_ms: self.timestamp_unix_ms,
             severity: self.severity,
-            subsystem: self.subsystem.clone(),
-            event_code: self.event_code.clone(),
-            message_template: redact_inline_secrets(&self.message_template),
-            operation_id: self.operation_id.clone(),
+            subsystem: bounded_text(&self.subsystem, MAX_IDENTIFIER_BYTES),
+            event_code: bounded_text(&self.event_code, MAX_IDENTIFIER_BYTES),
+            message_template: bounded_text(
+                &redact_inline_secrets(&self.message_template),
+                MAX_MESSAGE_BYTES,
+            ),
+            operation_id: self
+                .operation_id
+                .as_deref()
+                .map(|operation_id| bounded_text(operation_id, MAX_IDENTIFIER_BYTES)),
             error_class: self.error_class,
             source: self.source.as_ref().map(|source| SafeSourceLocation {
                 file: bounded_text(&source.file, MAX_IDENTIFIER_BYTES * 4),
@@ -555,25 +584,30 @@ impl DiagnosticEvent {
             fields: self
                 .fields
                 .iter()
+                .take(MAX_FIELD_COUNT)
                 .map(|field| SafeDiagnosticField {
-                    key: field.key.clone(),
-                    value: safe_field_value(field),
+                    key: bounded_text(&field.key, MAX_IDENTIFIER_BYTES),
+                    value: bounded_text(&safe_field_value(field), MAX_FIELD_VALUE_BYTES),
                     privacy: field.privacy,
                 })
                 .collect(),
             error_chain: self
                 .error_chain
                 .iter()
+                .take(MAX_ERROR_CHAIN)
                 .map(|cause| SafeErrorCause {
                     class: cause.class,
-                    code: cause.code.clone(),
-                    safe_message: redact_inline_secrets(&cause.safe_message),
+                    code: bounded_text(&cause.code, MAX_IDENTIFIER_BYTES),
+                    safe_message: bounded_text(
+                        &redact_inline_secrets(&cause.safe_message),
+                        MAX_MESSAGE_BYTES,
+                    ),
                 })
                 .collect(),
             recovery_hint: self
                 .recovery_hint
                 .as_ref()
-                .map(|hint| redact_inline_secrets(hint)),
+                .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES)),
         }
     }
 }
@@ -589,16 +623,25 @@ fn sanitized_event(event: &SafeDiagnosticEvent) -> SafeDiagnosticEvent {
         severity: event.severity,
         subsystem: event.subsystem.clone(),
         event_code: event.event_code.clone(),
-        message_template: redact_inline_secrets(&event.message_template),
+        message_template: bounded_text(
+            &redact_inline_secrets(&event.message_template),
+            MAX_MESSAGE_BYTES,
+        ),
         operation_id: event.operation_id.clone(),
         error_class: event.error_class,
-        source: event.source.clone(),
+        source: event.source.as_ref().map(|source| SafeSourceLocation {
+            file: bounded_text(&source.file, MAX_IDENTIFIER_BYTES * 4),
+            line: source.line,
+        }),
         fields: event
             .fields
             .iter()
             .map(|field| SafeDiagnosticField {
                 key: field.key.clone(),
-                value: safe_classified_value(&field.key, &field.value, field.privacy),
+                value: bounded_text(
+                    &safe_classified_value(&field.key, &field.value, field.privacy),
+                    MAX_FIELD_VALUE_BYTES,
+                ),
                 privacy: field.privacy,
             })
             .collect(),
@@ -608,13 +651,16 @@ fn sanitized_event(event: &SafeDiagnosticEvent) -> SafeDiagnosticEvent {
             .map(|cause| SafeErrorCause {
                 class: cause.class,
                 code: cause.code.clone(),
-                safe_message: redact_inline_secrets(&cause.safe_message),
+                safe_message: bounded_text(
+                    &redact_inline_secrets(&cause.safe_message),
+                    MAX_MESSAGE_BYTES,
+                ),
             })
             .collect(),
         recovery_hint: event
             .recovery_hint
             .as_ref()
-            .map(|hint| redact_inline_secrets(hint)),
+            .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES)),
     }
 }
 
@@ -1589,6 +1635,19 @@ fn validate_identifier(value: &str, uppercase: bool, label: &str) -> Result<(), 
     Ok(())
 }
 
+fn validate_character_limit(
+    value: &str,
+    max_characters: usize,
+    label: &str,
+) -> Result<(), DiagnosticError> {
+    if value.chars().count() > max_characters {
+        return Err(DiagnosticError(format!(
+            "{label} exceeds its schema character limit"
+        )));
+    }
+    Ok(())
+}
+
 fn bounded_text(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_owned();
@@ -1636,9 +1695,9 @@ impl<W: Write> DiagnosticSink for HumanReadableSink<W> {
     }
 }
 
-/// Writes events through [`DiagnosticEvent::to_json`] and its bounded text
-/// redaction rules. This does not certify arbitrary raw logs or unsupported
-/// formats as safe.
+/// Writes one compact event object per line through the bounded safe event view
+/// and its redaction rules. This does not certify arbitrary raw logs or
+/// unsupported formats as safe.
 pub struct JsonLinesSink<W: Write> {
     writer: W,
 }
@@ -1655,7 +1714,7 @@ impl<W: Write> JsonLinesSink<W> {
 
 impl<W: Write> DiagnosticSink for JsonLinesSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
-        let json = event.to_json().map_err(io::Error::other)?;
+        let json = serde_json::to_string(&event.safe_view()).map_err(io::Error::other)?;
         writeln!(self.writer, "{json}")
     }
 }
@@ -1742,12 +1801,16 @@ impl Serialize for VerificationCheckResult {
     where
         S: serde::Serializer,
     {
-        let title = redact_inline_secrets(&self.title);
+        validate_verification_check(self).map_err(S::Error::custom)?;
+        let title = bounded_text(
+            &redact_inline_secrets(&self.title),
+            MAX_IDENTIFIER_BYTES * 2,
+        );
         let summary = redact_inline_secrets(&self.summary);
         let evidence = self
             .evidence
             .iter()
-            .map(|item| redact_inline_secrets(item))
+            .map(|item| bounded_text(&redact_inline_secrets(item), MAX_FIELD_VALUE_BYTES))
             .collect::<Vec<_>>();
         let mut state = serializer.serialize_struct("VerificationCheckResult", 8)?;
         state.serialize_field("id", &self.id)?;
@@ -1823,20 +1886,36 @@ impl VerificationCheckResult {
         })
     }
 
+    fn sanitized(&self) -> Self {
+        Self::new(CheckResultDraft {
+            id: self.id.clone(),
+            scope: self.scope.clone(),
+            title: self.title.clone(),
+            status: self.status,
+            evidence_kind: self.evidence_kind,
+            failure_class: self.failure_class,
+            summary: self.summary.clone(),
+            evidence: self.evidence.clone(),
+        })
+    }
+
     fn new(draft: CheckResultDraft) -> Self {
         Self {
             id: draft.id,
             scope: draft.scope,
-            title: redact_inline_secrets(&bounded_text(&draft.title, MAX_IDENTIFIER_BYTES * 2)),
+            title: bounded_text(
+                &redact_inline_secrets(&draft.title),
+                MAX_IDENTIFIER_BYTES * 2,
+            ),
             status: draft.status,
             evidence_kind: draft.evidence_kind,
             failure_class: draft.failure_class,
-            summary: redact_inline_secrets(&bounded_text(&draft.summary, MAX_MESSAGE_BYTES)),
+            summary: bounded_text(&redact_inline_secrets(&draft.summary), MAX_MESSAGE_BYTES),
             evidence: draft
                 .evidence
                 .into_iter()
                 .take(MAX_FIELD_COUNT)
-                .map(|item| redact_inline_secrets(&bounded_text(&item, MAX_FIELD_VALUE_BYTES)))
+                .map(|item| bounded_text(&redact_inline_secrets(&item), MAX_FIELD_VALUE_BYTES))
                 .collect(),
         }
     }
@@ -1851,6 +1930,97 @@ struct CheckResultDraft {
     failure_class: Option<FailureClass>,
     summary: String,
     evidence: Vec<String>,
+}
+
+fn validate_safe_event(event: &SafeDiagnosticEvent) -> Result<(), DiagnosticError> {
+    if event.schema_version != DIAGNOSTIC_EVENT_SCHEMA_VERSION {
+        return Err(DiagnosticError(format!(
+            "unsupported safe diagnostic event schema version {}",
+            event.schema_version
+        )));
+    }
+    validate_identifier(&event.subsystem, false, "subsystem")?;
+    validate_identifier(&event.event_code, true, "event code")?;
+    if let Some(operation_id) = &event.operation_id {
+        validate_identifier(operation_id, false, "operation id")?;
+    }
+    validate_character_limit(
+        &event.message_template,
+        MAX_MESSAGE_BYTES,
+        "diagnostic message",
+    )?;
+    if let Some(source) = &event.source {
+        validate_character_limit(
+            &source.file,
+            MAX_IDENTIFIER_BYTES * 4,
+            "diagnostic source path",
+        )?;
+    }
+    if event.fields.len() > MAX_FIELD_COUNT || event.error_chain.len() > MAX_ERROR_CHAIN {
+        return Err(DiagnosticError(
+            "diagnostic event exceeds the bounded field or error-chain limit".into(),
+        ));
+    }
+    let mut field_keys = BTreeSet::new();
+    for field in &event.fields {
+        validate_identifier(&field.key, false, "field key")?;
+        validate_character_limit(
+            &field.value,
+            MAX_FIELD_VALUE_BYTES,
+            "diagnostic field value",
+        )?;
+        if !field_keys.insert(field.key.as_str()) {
+            return Err(DiagnosticError(format!(
+                "duplicate diagnostic field key `{}`",
+                field.key
+            )));
+        }
+    }
+    for cause in &event.error_chain {
+        validate_identifier(&cause.code, true, "error cause code")?;
+        validate_character_limit(
+            &cause.safe_message,
+            MAX_MESSAGE_BYTES,
+            "diagnostic error cause message",
+        )?;
+    }
+    if let Some(hint) = &event.recovery_hint {
+        validate_character_limit(hint, MAX_MESSAGE_BYTES, "diagnostic recovery hint")?;
+    }
+    Ok(())
+}
+
+fn validate_verification_check(check: &VerificationCheckResult) -> Result<(), DiagnosticError> {
+    validate_identifier(&check.id, false, "check id")?;
+    validate_identifier(&check.scope, false, "check scope")?;
+    if check.title.is_empty() {
+        return Err(DiagnosticError(
+            "verification check title must not be empty".into(),
+        ));
+    }
+    validate_character_limit(
+        &check.title,
+        MAX_IDENTIFIER_BYTES * 2,
+        "verification check title",
+    )?;
+    validate_character_limit(
+        &check.summary,
+        MAX_MESSAGE_BYTES,
+        "verification check summary",
+    )?;
+    if check.evidence.len() > MAX_FIELD_COUNT {
+        return Err(DiagnosticError(
+            "verification check evidence exceeds its item limit".into(),
+        ));
+    }
+    for item in &check.evidence {
+        validate_character_limit(
+            item,
+            MAX_FIELD_VALUE_BYTES,
+            "verification check evidence item",
+        )?;
+    }
+    Ok(())
 }
 
 /// A structured verification report. Human and JSON outputs use the same
@@ -1918,8 +2088,7 @@ impl VerificationReport {
         }
         let mut ids = BTreeSet::new();
         for check in &self.checks {
-            validate_identifier(&check.id, false, "check id")?;
-            validate_identifier(&check.scope, false, "check scope")?;
+            validate_verification_check(check)?;
             if !ids.insert(check.id.as_str()) {
                 return Err(DiagnosticError(format!(
                     "duplicate verification check id `{}`",
@@ -1965,9 +2134,14 @@ impl VerificationReport {
     /// match hides the bounded free-text tail; unrelated JSON members do not
     /// trigger that rule. Unsupported raw formats are not certified safe.
     pub fn from_json(input: &str) -> Result<Self, DiagnosticError> {
-        let report: Self = serde_json::from_str(input)
+        let mut report: Self = serde_json::from_str(input)
             .map_err(|error| DiagnosticError(format!("parse verification report: {error}")))?;
         report.validate()?;
+        report.checks = report
+            .checks
+            .iter()
+            .map(VerificationCheckResult::sanitized)
+            .collect();
         Ok(report)
     }
 
@@ -2173,7 +2347,7 @@ where
 {
     value
         .as_deref()
-        .map(redact_inline_secrets)
+        .map(|hint| bounded_text(&redact_inline_secrets(hint), MAX_MESSAGE_BYTES))
         .serialize(serializer)
 }
 
@@ -2189,17 +2363,22 @@ impl CrashRecord {
         if let Some(build_id) = &self.build_id {
             validate_identifier(build_id, false, "crash build id")?;
         }
-        if self.fatal_event.severity != Severity::Fatal
-            || self.fatal_event.schema_version != DIAGNOSTIC_EVENT_SCHEMA_VERSION
-            || self.recent_context.len() > MAX_FIELD_COUNT
-            || self
-                .recent_context
-                .iter()
-                .any(|event| event.schema_version != DIAGNOSTIC_EVENT_SCHEMA_VERSION)
-        {
+        if self.fatal_event.severity != Severity::Fatal {
             return Err(DiagnosticError(
-                "crash record has invalid fatal event or context".into(),
+                "crash record requires a FATAL event".into(),
             ));
+        }
+        validate_safe_event(&self.fatal_event)?;
+        if self.recent_context.len() > MAX_FIELD_COUNT {
+            return Err(DiagnosticError(
+                "crash record recent context exceeds its item limit".into(),
+            ));
+        }
+        for event in &self.recent_context {
+            validate_safe_event(event)?;
+        }
+        if let Some(hint) = &self.recovery_hint {
+            validate_character_limit(hint, MAX_MESSAGE_BYTES, "crash recovery hint")?;
         }
         Ok(())
     }
@@ -2212,7 +2391,7 @@ impl CrashRecord {
         safe.recovery_hint = safe
             .recovery_hint
             .take()
-            .map(|hint| redact_inline_secrets(&hint));
+            .map(|hint| bounded_text(&redact_inline_secrets(&hint), MAX_MESSAGE_BYTES));
         serde_json::to_string_pretty(&safe)
             .map_err(|error| DiagnosticError(format!("serialize crash record: {error}")))
     }
@@ -2227,10 +2406,12 @@ impl CrashRecord {
         let mut record: Self = serde_json::from_str(input)
             .map_err(|error| DiagnosticError(format!("parse crash record: {error}")))?;
         record.validate()?;
+        record.fatal_event = sanitized_event(&record.fatal_event);
+        record.recent_context = record.recent_context.iter().map(sanitized_event).collect();
         record.recovery_hint = record
             .recovery_hint
             .take()
-            .map(|hint| redact_inline_secrets(&hint));
+            .map(|hint| bounded_text(&redact_inline_secrets(&hint), MAX_MESSAGE_BYTES));
         Ok(record)
     }
 
@@ -2352,18 +2533,14 @@ impl DiagnosticsBundle {
                 self.schema_version
             )));
         }
+        if self.host_os.is_empty() || self.host_arch.is_empty() {
+            return Err(DiagnosticError(
+                "diagnostics bundle requires non-empty host identity".into(),
+            ));
+        }
         self.verification.validate()?;
         for event in &self.events {
-            if event.schema_version != DIAGNOSTIC_EVENT_SCHEMA_VERSION
-                || event.fields.len() > MAX_FIELD_COUNT
-                || event.error_chain.len() > MAX_ERROR_CHAIN
-            {
-                return Err(DiagnosticError(
-                    "diagnostics bundle contains an invalid or oversized event".into(),
-                ));
-            }
-            validate_identifier(&event.subsystem, false, "subsystem")?;
-            validate_identifier(&event.event_code, true, "event code")?;
+            validate_safe_event(event)?;
         }
         Ok(())
     }
@@ -2385,8 +2562,8 @@ impl DiagnosticsBundle {
     pub fn from_json(input: &str) -> Result<Self, DiagnosticError> {
         let mut bundle: Self = serde_json::from_str(input)
             .map_err(|error| DiagnosticError(format!("parse diagnostics bundle: {error}")))?;
-        bundle.events = bundle.events.iter().map(sanitized_event).collect();
         bundle.validate()?;
+        bundle.events = bundle.events.iter().map(sanitized_event).collect();
         Ok(bundle)
     }
 
@@ -4066,6 +4243,464 @@ mod tests {
         assert_eq!(records[0].recent_context[0].timestamp_unix_ms, 1);
         assert_eq!(records[0].recent_context[1].timestamp_unix_ms, 2);
         assert_eq!(records[0].schema_version, DIAGNOSTIC_BUNDLE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn json_lines_sink_writes_one_bounded_redacted_record_per_event() {
+        let secret = "json-lines-synthetic-secret";
+        let event = DiagnosticEvent::new(
+            Severity::Error,
+            "network",
+            "NETWORK.AUTH_FAILED",
+            format!("Authorization: Bearer {secret}\nrequest failed"),
+        )
+        .unwrap();
+        let mut sink = JsonLinesSink::new(Vec::new());
+
+        sink.write_event(&event).unwrap();
+
+        let output = String::from_utf8(sink.into_inner()).unwrap();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(output.ends_with('\n'));
+        let line = output.trim_end_matches('\n');
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["event_code"], "NETWORK.AUTH_FAILED");
+        assert!(!output.contains(secret));
+    }
+
+    #[test]
+    fn diagnostic_record_validators_reject_schema_oversize_values() {
+        fn valid_bundle() -> DiagnosticsBundle {
+            let event =
+                DiagnosticEvent::new(Severity::Info, "diagnostics", "DIAGNOSTICS.TEST", "bounded")
+                    .unwrap()
+                    .with_source("tools/nagi-cli/src/diagnostics.rs", 1)
+                    .with_field("value", "bounded", PrivacyClass::Public)
+                    .unwrap();
+            DiagnosticsBundle {
+                schema_version: DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+                generated_at_unix_ms: 1,
+                source_commit: None,
+                host_os: "linux".into(),
+                host_arch: "x86_64".into(),
+                verification: VerificationReport::new(
+                    vec![VerificationCheckResult::pass(
+                        "check",
+                        "diagnostics",
+                        "check title",
+                        EvidenceKind::Host,
+                        "check summary",
+                        vec!["check evidence".into()],
+                    )],
+                    None,
+                    None,
+                    1,
+                ),
+                events: vec![event.safe_view()],
+            }
+        }
+
+        let oversized = |limit: usize| "x".repeat(limit + 1);
+        let mut rejected_cases = Vec::new();
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].message_template = oversized(MAX_MESSAGE_BYTES);
+        rejected_cases.push(("event message", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].fields = (0..=MAX_FIELD_COUNT)
+            .map(|index| SafeDiagnosticField {
+                key: format!("field-{index}"),
+                value: "value".into(),
+                privacy: PrivacyClass::Public,
+            })
+            .collect();
+        rejected_cases.push(("event field count", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].operation_id = Some(oversized(MAX_IDENTIFIER_BYTES));
+        rejected_cases.push(("operation id", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].source.as_mut().unwrap().file = oversized(MAX_IDENTIFIER_BYTES * 4);
+        rejected_cases.push(("source path", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].fields[0].value = oversized(MAX_FIELD_VALUE_BYTES);
+        rejected_cases.push(("field value", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].error_chain = (0..=MAX_ERROR_CHAIN)
+            .map(|index| SafeErrorCause {
+                class: FailureClass::Runtime,
+                code: format!("ERROR.{index}"),
+                safe_message: "failure".into(),
+            })
+            .collect();
+        rejected_cases.push(("error-chain count", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.events[0].recovery_hint = Some(oversized(MAX_MESSAGE_BYTES));
+        rejected_cases.push(("recovery hint", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.verification.checks[0].title = oversized(MAX_IDENTIFIER_BYTES * 2);
+        rejected_cases.push(("verification title", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.verification.checks[0].summary = oversized(MAX_MESSAGE_BYTES);
+        rejected_cases.push(("verification summary", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.verification.checks[0].evidence = (0..=MAX_FIELD_COUNT)
+            .map(|index| format!("evidence-{index}"))
+            .collect();
+        rejected_cases.push(("verification evidence count", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.verification.checks[0].evidence[0] = oversized(MAX_FIELD_VALUE_BYTES);
+        rejected_cases.push(("verification evidence value", bundle));
+
+        let mut bundle = valid_bundle();
+        bundle.host_os.clear();
+        rejected_cases.push(("empty host name", bundle));
+
+        let accepted = rejected_cases
+            .into_iter()
+            .filter_map(|(label, bundle)| bundle.validate().is_ok().then_some(label))
+            .collect::<Vec<_>>();
+        assert!(
+            accepted.is_empty(),
+            "diagnostic validators accepted schema-invalid values: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn verification_report_text_limits_follow_schema_characters() {
+        fn report_json(title: &str, summary: &str, evidence: &str) -> String {
+            serde_json::json!({
+                "schema_version": VERIFICATION_REPORT_SCHEMA_VERSION,
+                "generated_at_unix_ms": 1,
+                "source_commit": null,
+                "requested_scope": null,
+                "outcome": "PASS",
+                "checks": [{
+                    "id": "unicode-limits",
+                    "scope": "diagnostics",
+                    "title": title,
+                    "status": "PASS",
+                    "evidence_kind": "HOST",
+                    "failure_class": null,
+                    "summary": summary,
+                    "evidence": [evidence]
+                }]
+            })
+            .to_string()
+        }
+
+        let japanese_title = "日".repeat(MAX_IDENTIFIER_BYTES * 2);
+        let english_title = "x".repeat(MAX_IDENTIFIER_BYTES * 2);
+        let japanese_summary = "検".repeat(MAX_MESSAGE_BYTES);
+        let japanese_evidence = "証".repeat(MAX_FIELD_VALUE_BYTES);
+        for title in [&japanese_title, &english_title] {
+            let report = VerificationReport::from_json(&report_json(
+                title,
+                &japanese_summary,
+                &japanese_evidence,
+            ))
+            .unwrap();
+            let output: serde_json::Value =
+                serde_json::from_str(&report.to_json().unwrap()).unwrap();
+            let serialized_title = output["checks"][0]["title"].as_str().unwrap();
+            assert!(!serialized_title.is_empty());
+            assert!(
+                serialized_title.len() <= MAX_IDENTIFIER_BYTES * 2,
+                "safe output must retain its byte bound"
+            );
+            assert!(
+                serialized_title.chars().count() <= MAX_IDENTIFIER_BYTES * 2,
+                "safe output must also satisfy the schema character bound"
+            );
+            assert!(output["checks"][0]["summary"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+            assert!(
+                output["checks"][0]["evidence"][0].as_str().unwrap().len() <= MAX_FIELD_VALUE_BYTES
+            );
+        }
+
+        let mut direct = VerificationCheckResult::pass(
+            "unicode-limits",
+            "diagnostics",
+            "title",
+            EvidenceKind::Host,
+            "summary",
+            vec!["evidence".into()],
+        );
+        direct.title = japanese_title;
+        direct.summary = japanese_summary.clone();
+        direct.evidence = vec![japanese_evidence.clone()];
+        let serialized = serde_json::to_value(&direct).unwrap();
+        assert!(serialized["title"].as_str().unwrap().len() <= MAX_IDENTIFIER_BYTES * 2);
+        assert!(serialized["summary"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+        assert!(serialized["evidence"][0].as_str().unwrap().len() <= MAX_FIELD_VALUE_BYTES);
+
+        assert!(VerificationReport::from_json(&report_json(
+            "",
+            &japanese_summary,
+            &japanese_evidence
+        ))
+        .is_err());
+        assert!(VerificationReport::from_json(&report_json(
+            &"日".repeat(MAX_IDENTIFIER_BYTES * 2 + 1),
+            &japanese_summary,
+            &japanese_evidence,
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn diagnostic_event_text_limits_follow_schema_characters() {
+        let max_message = "日".repeat(MAX_MESSAGE_BYTES);
+        let raw = serde_json::json!({
+            "schema_version": DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+            "generated_at_unix_ms": 1,
+            "source_commit": null,
+            "host_os": "linux",
+            "host_arch": "x86_64",
+            "verification": {
+                "schema_version": VERIFICATION_REPORT_SCHEMA_VERSION,
+                "generated_at_unix_ms": 1,
+                "source_commit": null,
+                "requested_scope": null,
+                "outcome": "NOT_RUN",
+                "checks": []
+            },
+            "events": [{
+                "schema_version": DIAGNOSTIC_EVENT_SCHEMA_VERSION,
+                "timestamp_unix_ms": 1,
+                "severity": "INFO",
+                "subsystem": "diagnostics",
+                "event_code": "DIAGNOSTICS.UNICODE",
+                "message_template": max_message,
+                "operation_id": null,
+                "error_class": null,
+                "source": null,
+                "fields": [{
+                    "key": "value",
+                    "value": max_message,
+                    "privacy": "PUBLIC"
+                }],
+                "error_chain": [{
+                    "class": "RUNTIME",
+                    "code": "ERROR.UNICODE",
+                    "safe_message": max_message
+                }],
+                "recovery_hint": max_message
+            }]
+        });
+
+        let bundle = DiagnosticsBundle::from_json(&raw.to_string()).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&bundle.to_json().unwrap()).unwrap();
+        assert!(
+            output["events"][0]["message_template"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_MESSAGE_BYTES
+        );
+        assert!(
+            output["events"][0]["fields"][0]["value"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_FIELD_VALUE_BYTES
+        );
+        assert!(
+            output["events"][0]["error_chain"][0]["safe_message"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= MAX_MESSAGE_BYTES
+        );
+        assert!(output["events"][0]["recovery_hint"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+
+        let mut oversized = raw.clone();
+        oversized["events"][0]["message_template"] =
+            serde_json::Value::String("日".repeat(MAX_MESSAGE_BYTES + 1));
+        assert!(DiagnosticsBundle::from_json(&oversized.to_string()).is_err());
+
+        let crash = serde_json::json!({
+            "schema_version": DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+            "timestamp_unix_ms": 1,
+            "component": "kernel",
+            "build_id": null,
+            "fatal_event": {
+                "schema_version": DIAGNOSTIC_EVENT_SCHEMA_VERSION,
+                "timestamp_unix_ms": 1,
+                "severity": "FATAL",
+                "subsystem": "kernel",
+                "event_code": "KERNEL.PANIC",
+                "message_template": "panic",
+                "operation_id": null,
+                "error_class": null,
+                "source": null,
+                "fields": [],
+                "error_chain": [],
+                "recovery_hint": null
+            },
+            "recent_context": [],
+            "recovery_hint": max_message
+        });
+        let crash = CrashRecord::from_json(&crash.to_string()).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&crash.to_json().unwrap()).unwrap();
+        assert!(output["recovery_hint"].as_str().unwrap().len() <= MAX_MESSAGE_BYTES);
+
+        let mut raw_crash = serde_json::to_value(&crash).unwrap();
+        raw_crash["recovery_hint"] = serde_json::Value::String("日".repeat(MAX_MESSAGE_BYTES + 1));
+        assert!(CrashRecord::from_json(&raw_crash.to_string()).is_err());
+    }
+
+    #[test]
+    fn diagnostics_bundle_from_json_rejects_oversize_before_scrubbing() {
+        let event =
+            DiagnosticEvent::new(Severity::Info, "diagnostics", "DIAGNOSTICS.TEST", "bounded")
+                .unwrap();
+        let bundle = DiagnosticsBundle {
+            schema_version: DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+            generated_at_unix_ms: 1,
+            source_commit: None,
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+            verification: VerificationReport::new(Vec::new(), None, None, 1),
+            events: vec![event.safe_view()],
+        };
+        let mut raw = serde_json::to_value(bundle).unwrap();
+        raw["events"][0]["message_template"] = serde_json::Value::String(format!(
+            "Authorization: Bearer synthetic-secret {}",
+            "x".repeat(MAX_MESSAGE_BYTES)
+        ));
+        let raw = serde_json::to_string(&raw).unwrap();
+
+        let error = DiagnosticsBundle::from_json(&raw).unwrap_err();
+        assert!(error.to_string().contains("character limit"), "{error}");
+    }
+
+    #[test]
+    fn crash_record_validation_enforces_event_and_recovery_bounds() {
+        let fatal = DiagnosticEvent::new(Severity::Fatal, "kernel", "KERNEL.PANIC", "panic")
+            .unwrap()
+            .safe_view();
+        let base = CrashRecord {
+            schema_version: DIAGNOSTIC_BUNDLE_SCHEMA_VERSION,
+            timestamp_unix_ms: 1,
+            component: "kernel".into(),
+            build_id: Some("build-1".into()),
+            fatal_event: fatal,
+            recent_context: Vec::new(),
+            recovery_hint: None,
+        };
+        let mut records = Vec::new();
+
+        let mut record = base.clone();
+        record.fatal_event.message_template = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        records.push(("fatal message", record));
+
+        let mut record = base.clone();
+        record.recent_context.push(base.fatal_event.clone());
+        record.recent_context[0].fields = (0..=MAX_FIELD_COUNT)
+            .map(|index| SafeDiagnosticField {
+                key: format!("field-{index}"),
+                value: "value".into(),
+                privacy: PrivacyClass::Public,
+            })
+            .collect();
+        records.push(("context field count", record));
+
+        let mut record = base;
+        record.recovery_hint = Some("x".repeat(MAX_MESSAGE_BYTES + 1));
+        records.push(("recovery hint", record));
+
+        let accepted = records
+            .into_iter()
+            .filter_map(|(label, record)| record.validate().is_ok().then_some(label))
+            .collect::<Vec<_>>();
+        assert!(
+            accepted.is_empty(),
+            "crash validation accepted schema-invalid values: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn safe_record_serializers_reject_invalid_values_before_writing() {
+        let base = DiagnosticEvent::new(Severity::Error, "network", "NETWORK.AUTH_FAILED", "ok")
+            .unwrap()
+            .safe_view();
+        let duplicate_fields = SafeDiagnosticField {
+            key: "duplicate".into(),
+            value: "first".into(),
+            privacy: PrivacyClass::Public,
+        };
+        let mut invalid_events = Vec::new();
+
+        let mut event = base.clone();
+        event.subsystem = "S".repeat(MAX_IDENTIFIER_BYTES + 1);
+        invalid_events.push(event);
+
+        let mut event = base.clone();
+        event.message_template = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        invalid_events.push(event);
+
+        let mut event = base.clone();
+        event.fields = vec![duplicate_fields.clone(), duplicate_fields];
+        invalid_events.push(event);
+
+        let mut event = base;
+        event.fields = vec![SafeDiagnosticField {
+            key: "k".repeat(MAX_IDENTIFIER_BYTES + 1),
+            value: "value".into(),
+            privacy: PrivacyClass::Public,
+        }];
+        invalid_events.push(event);
+
+        for event in invalid_events {
+            let mut output = Vec::new();
+            assert!(serde_json::to_writer(&mut output, &event).is_err());
+            assert!(output.is_empty());
+        }
+
+        let mut check = VerificationCheckResult::pass(
+            "check",
+            "diagnostics",
+            "title",
+            EvidenceKind::Host,
+            "summary",
+            Vec::new(),
+        );
+        check.id = "I".repeat(MAX_IDENTIFIER_BYTES + 1);
+        let mut output = Vec::new();
+        assert!(serde_json::to_writer(&mut output, &check).is_err());
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn json_lines_sink_propagates_writer_failures_without_panicking() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic failure",
+                ))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event").unwrap();
+        let mut sink = JsonLinesSink::new(FailingWriter);
+        let error = sink.write_event(&event).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

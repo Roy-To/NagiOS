@@ -1,5 +1,14 @@
 # Rust standard source preparation
 
+> **Status: own-kernel record.** This helper prepared patched Rust standard
+> library sources for `build-std` builds of the frozen own-kernel target
+> ([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)).
+> Current `main` has no `prepare_nagi_rust_std_source` implementation; only an
+> uncompiled test file remains at `tools/nagi-cli/src/rust_std_source/tests.rs`.
+> Linux builds use the `x86_64-unknown-linux-musl` target (for example,
+> `tools/linux-boot/build_task24_acceptance_elf.sh`). The text below describes
+> the helper as it was.
+
 `prepare_nagi_rust_std_source` prepares the installed, pinned Rust sources
 for Nagi's `build-std` invocations. M17, M18, M19 and the shared browser-init
 build helper still invoke it before their existing Cargo builds.

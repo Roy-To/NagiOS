@@ -161,27 +161,26 @@ numbers, percentages, USD/JPY display, and a small symbol-based unit set; it
 does not provide timezone conversion, currency conversion, CLDR-wide data, or
 linguistic sorting. No process-global host locale or timezone is consulted.
 
-The existing M10 Japanese UTF-8 rendering/input path is compatible with this
-architecture, but it is not by itself the shared localization framework.
-The guest `user/nagi-localization` no-std library now embeds an initial shared `en-US` and
-`ja-JP` catalog, parses the two canonical locale codes, resolves stable keys,
-and falls back to English without exposing unknown keys. The M10 desktop uses
-that catalog for its Settings overlay and four panel titles. The selected
-System language (`en-US` or `ja-JP`) is stored as a strict UTF-8 value in the
-User Data VFS file `system-language` and is loaded before the next Desktop's
-first frame. Missing or invalid values use `en-US`; an invalid UTF-8 value or
-unsupported language tag is never applied. `./nagi m29` verifies that the
-Japanese preference survives a guest restart. This is still not a persistent
-language settings service or cross-process propagation, and does not couple
-the System language to region formats, input language/keyboard, or Albert's
-conversation language. First-party UI coverage remains partial. The fixed M10
-Desktop acceptance surface has a limited keyboard focus path: Tab cycles
-through the Settings button and the Calculator, Notes, Files, and Terminal
-panels; Enter/Space activates the focused control. The Settings overlay also
-lets Tab and Up/Down move between locale choices, Enter/Space select a choice,
-and Escape close the overlay. An amber focus indicator marks the focused
-control. This covers only those fixed acceptance panels and the Settings
-overlay; it does not provide a system-wide focus service, a general
-application launcher, an accessibility tree, or assistive-technology support.
-Focused host tests cover catalog keys, UTF-8 Japanese, locale validation, safe
+The `user/nagi-localization` no-std library embeds an initial shared `en-US`
+and `ja-JP` catalog, parses the two canonical locale codes, resolves stable
+keys, and falls back to English without exposing unknown keys. On the Linux
+edition, PID 1 (`user/nagi-init`) and Calendar depend on it. Focused host
+tests cover catalog keys, UTF-8 Japanese, locale validation, safe
 missing-key behavior, and fallback behavior.
+
+In Linux 0.1, the user chooses the display language (English or 日本語)
+during initial setup, and the desktop and Settings show the chosen
+language. Settings cannot save or reload a language change in 0.1, and
+Japanese IME input is not available; IME is planned for 0.2 together with
+Wayland-style text input. See the
+[0.1 release notes](../releases/linux-0.1-preview.en.md). This is not a
+persistent language settings service or cross-process propagation, and it
+does not couple the System language to region formats, input
+language/keyboard, or Albert's conversation language.
+
+**Own-kernel record.** The frozen own-kernel M10 desktop stored the System
+language in the User Data VFS file `system-language`, verified it across a
+guest restart with `./nagi m29`, and had a fixed acceptance focus path
+(Settings button and the Calculator, Notes, Files, and Terminal panels).
+Those results are not Linux acceptance evidence
+([DEC-123](../product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)).

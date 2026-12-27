@@ -36,8 +36,12 @@ or locale policy. User text must carry an explicit sensitivity classification.
   bounded defer rule; it never becomes implicit permit.
 - Action descriptors contain a validated stable action ID, optional localized
   label, and bounded typed parameters. They contain no executable code or
-  authority. Activation revalidates the source and capability before checking
-  provider availability; the notification service does not execute the action.
+  authority. Activation revalidates the source and the caller's current Read
+  and ResolveAction capability before checking provider availability; the
+  notification service does not execute the action. A missing Read is recorded
+  as `CapabilityDenied` and returns `NotFound`, the same reply as an absent
+  record. A missing ResolveAction is recorded as `ActionDenied` and returns
+  `PermissionDenied` after the caller's Read check succeeds.
 
 ## Persistence and privacy
 
@@ -55,7 +59,10 @@ failure does not change notification results. The service attempts at most 128
 diagnostic events per 1,000 monotonic milliseconds, exposes a dropped-event
 count, and emits a rate-limit summary when the next window opens.
 
-Corrupt or unsupported snapshots enter a read-only recovery state. Only an
+Corrupt or unsupported snapshots enter a read-only recovery state. A restored
+or migrated snapshot that still holds a non-public value in plain form breaks
+the persistence redaction rule and is treated as corrupt; it is never served or
+committed. Only an
 explicit migration adapter can move an older snapshot to the current schema.
 The in-memory implementation and mock adapters are for contract tests only.
 

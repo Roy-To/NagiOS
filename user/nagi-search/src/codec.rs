@@ -28,32 +28,34 @@ pub(crate) fn encode(state: &StoreState) -> Result<Vec<u8>, MetadataStoreError> 
     {
         return Err(MetadataStoreError::Capacity);
     }
-    let mut payload = Vec::new();
-    write_u32(&mut payload, state.records.len())?;
-    for record in state.records.values() {
-        write_record(&mut payload, record)?;
-    }
-    write_u32(&mut payload, state.relations.len())?;
-    for relation in &state.relations {
-        write_u64(&mut payload, relation.source.0);
-        payload.push(relation.kind as u8);
-        write_u64(&mut payload, relation.target.0);
-        payload.push(relation.provenance as u8);
-    }
-    write_u32(&mut payload, state.workspaces.len())?;
-    for workspace in state.workspaces.values() {
-        write_workspace(&mut payload, workspace)?;
-    }
-
-    if payload.len().saturating_add(HEADER_BYTES) > MAX_SNAPSHOT_BYTES {
-        return Err(MetadataStoreError::Capacity);
-    }
-    let mut output = Vec::with_capacity(HEADER_BYTES + payload.len());
+    let mut output = Vec::with_capacity(HEADER_BYTES);
     output.extend_from_slice(MAGIC);
     output.extend_from_slice(&CURRENT_STORE_VERSION.to_le_bytes());
-    output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    output.extend_from_slice(&checksum(&payload).to_le_bytes());
-    output.extend_from_slice(&payload);
+    output.resize(HEADER_BYTES, 0);
+
+    write_u32(&mut output, state.records.len())?;
+    for record in state.records.values() {
+        write_record(&mut output, record)?;
+    }
+    write_u32(&mut output, state.relations.len())?;
+    for relation in &state.relations {
+        write_u64(&mut output, relation.source.0);
+        output.push(relation.kind as u8);
+        write_u64(&mut output, relation.target.0);
+        output.push(relation.provenance as u8);
+    }
+    write_u32(&mut output, state.workspaces.len())?;
+    for workspace in state.workspaces.values() {
+        write_workspace(&mut output, workspace)?;
+    }
+
+    if output.len() > MAX_SNAPSHOT_BYTES {
+        return Err(MetadataStoreError::Capacity);
+    }
+    let length = (output.len() - HEADER_BYTES) as u32;
+    let digest = checksum(&output[HEADER_BYTES..]);
+    output[10..14].copy_from_slice(&length.to_le_bytes());
+    output[14..22].copy_from_slice(&digest.to_le_bytes());
     Ok(output)
 }
 
@@ -463,6 +465,56 @@ impl<'a> Reader<'a> {
             0 => Ok(None),
             1 => Ok(Some(self.i64()?)),
             _ => Err(MetadataStoreError::CorruptSnapshot),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_reject_references_to_missing_or_tombstoned_records() {
+        let mut state = StoreState::default();
+        let source = ObjectId(1);
+        let target = ObjectId(2);
+        let member = ObjectId(3);
+        for id in [source, target, member] {
+            state
+                .records
+                .insert(id, MetadataRecord::new(id, ObjectKind::File, "active"));
+        }
+        state.relations.insert(Relation {
+            source,
+            kind: RelationKind::References,
+            target,
+            provenance: RelationProvenance::User,
+        });
+        let mut workspace = Workspace::new(WorkspaceId(7), "project");
+        workspace.objects.push(member);
+        state.workspaces.insert(workspace.workspace_id, workspace);
+
+        // A tombstone without any incoming or outgoing references is valid.
+        let mut deleted = MetadataRecord::new(ObjectId(4), ObjectKind::File, "deleted");
+        deleted.tombstoned_at = Some(10);
+        state.records.insert(deleted.object_id, deleted);
+        assert_eq!(decode(&encode(&state).unwrap()).unwrap(), state);
+
+        // Each ID has just one reference. Re-encode so the checksum stays valid.
+        for id in [source, target, member] {
+            let mut broken = state.clone();
+            broken.records.get_mut(&id).unwrap().tombstoned_at = Some(10);
+            assert_eq!(
+                decode(&encode(&broken).unwrap()),
+                Err(MetadataStoreError::CorruptSnapshot),
+                "tombstoned {id:?}"
+            );
+            broken.records.remove(&id);
+            assert_eq!(
+                decode(&encode(&broken).unwrap()),
+                Err(MetadataStoreError::CorruptSnapshot),
+                "missing {id:?}"
+            );
         }
     }
 }

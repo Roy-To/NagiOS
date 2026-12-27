@@ -479,3 +479,23 @@ fn validate_attributes(attributes: &BTreeMap<String, String>) -> Result<(), Mode
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SearchTimeRange;
+
+    #[test]
+    fn one_sided_time_ranges_include_boundaries_and_exclude_just_outside() {
+        let lower_only = SearchTimeRange::new(Some(100), None);
+        assert!(lower_only.contains(Some(100)));
+        assert!(lower_only.contains(Some(101)));
+        assert!(!lower_only.contains(Some(99)));
+        assert!(!lower_only.contains(None));
+
+        let upper_only = SearchTimeRange::new(None, Some(100));
+        assert!(upper_only.contains(Some(100)));
+        assert!(upper_only.contains(Some(99)));
+        assert!(!upper_only.contains(Some(101)));
+        assert!(!upper_only.contains(None));
+    }
+}

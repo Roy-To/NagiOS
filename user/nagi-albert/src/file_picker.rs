@@ -87,6 +87,12 @@ impl FilePickerState {
         (!self.entries.is_empty()).then_some(self.selected)
     }
 
+    /// The entry drawn under a press, if any.
+    pub fn entry_at(&self, layout: &PickerLayout, x: u32, y: u32) -> Option<usize> {
+        let index = layout.first_entry(self.selected()) + layout.row_at(x, y)?;
+        (index < self.entries.len()).then_some(index)
+    }
+
     pub fn handle_key(&mut self, key: PickerKey) -> PickerOutcome {
         match key {
             PickerKey::Up => {
@@ -147,13 +153,25 @@ impl PickerLayout {
         })
     }
 
-    /// The row index under a click, if any.
-    pub fn row_at(&self, x: u32, y: u32) -> Option<usize> {
+    /// Rows that fit in the card completely. Only these are drawn.
+    pub(crate) fn visible_rows(&self) -> usize {
+        ((self.card_y + self.card_height - self.rows_y) / PICKER_ROW_HEIGHT) as usize
+    }
+
+    /// The entry in the first row. The list scrolls just far enough to show
+    /// the selected entry.
+    pub(crate) fn first_entry(&self, selected: Option<usize>) -> usize {
+        selected.map_or(0, |index| (index + 1).saturating_sub(self.visible_rows()))
+    }
+
+    /// The drawn row under a click, if any. [`FilePickerState::entry_at`]
+    /// tells which entry that row shows.
+    fn row_at(&self, x: u32, y: u32) -> Option<usize> {
         if x < self.card_x || x >= self.card_x + self.card_width || y < self.rows_y {
             return None;
         }
         let row = ((y - self.rows_y) / PICKER_ROW_HEIGHT) as usize;
-        (y < self.card_y + self.card_height).then_some(row)
+        (row < self.visible_rows()).then_some(row)
     }
 }
 

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import socket
 import tempfile
 import time
@@ -174,7 +175,10 @@ class AutomaticRfbTests(unittest.TestCase):
         ])
         self.assertEqual(driver.summary()["post_action_display_content"], "NOT_VERIFIED")
 
-    @unittest.skipUnless(Path("/usr/sbin/lsof").is_file(), "local lsof is unavailable")
+    @unittest.skipUnless(
+        shutil.which("lsof") or Path("/usr/sbin/lsof").is_file(),
+        "local lsof is unavailable",
+    )
     def test_lsof_verifies_actual_ipv4_listener(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
             server.bind(("127.0.0.1", 0))

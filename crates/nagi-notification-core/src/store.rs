@@ -98,10 +98,41 @@ impl<S> NotificationRecord<S> {
         }
     }
 
+    /// True when every non-public value is already redacted, as the
+    /// persistence boundary requires. A restored or migrated record that
+    /// fails this check was not written by this service's publish path.
+    pub(crate) fn respects_storage_redaction(&self) -> bool {
+        content_is_storage_safe(self.source.attribution())
+            && content_is_storage_safe(&self.title)
+            && content_is_storage_safe(&self.body)
+            && self.actions.iter().all(|action| {
+                action.label().is_none_or(message_is_storage_safe)
+                    && action.parameters().iter().all(|parameter| {
+                        parameter.sensitivity() == Sensitivity::Public
+                            || parameter.value() == &ActionValue::Redacted
+                    })
+            })
+    }
+
     pub(crate) fn expired_at(&self, now: Timestamp) -> bool {
         self.expires_at.is_some_and(|expiry| now >= expiry)
             || matches!(self.delivery, DeliveryState::Suppressed { retain_until } if now >= retain_until)
     }
+}
+
+fn content_is_storage_safe(content: &NotificationContent) -> bool {
+    match content {
+        NotificationContent::Localized(message) => message_is_storage_safe(message),
+        NotificationContent::UserText { sensitivity, .. } => *sensitivity == Sensitivity::Public,
+        NotificationContent::Redacted => true,
+    }
+}
+
+fn message_is_storage_safe(message: &LocalizedMessage) -> bool {
+    message.arguments().iter().all(|argument| {
+        argument.sensitivity() == Sensitivity::Public
+            || argument.value() == &ArgumentValue::Redacted
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

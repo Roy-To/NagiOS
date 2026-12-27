@@ -1,7 +1,8 @@
 use crate::{
-    Actor, CancellationToken, CapabilityAuthorizer, ConfirmationChallenge, FileEntry, FileName,
-    FilesError, FilesSearchProvider, FilesService, FilesystemProvider, Location, OperationResult,
-    ResourceId, SearchRecord, Tag, TrashEntry, WorkspaceReferenceResult,
+    find_action, ActionDescriptor, ActionRisk, Actor, CancellationToken, CapabilityAuthorizer,
+    ConfirmationChallenge, FileEntry, FileName, FilesError, FilesErrorKind, FilesSearchProvider,
+    FilesService, FilesystemProvider, Location, OperationResult, ResourceId, SearchRecord, Tag,
+    TrashEntry, WorkspaceReferenceResult,
 };
 
 /// Typed, local Action API for the Files action catalog. A production Action
@@ -109,6 +110,10 @@ impl FilesActionApi {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        let descriptor = descriptor_for_call(&call)
+            .ok_or_else(|| FilesError::new(FilesErrorKind::UnsupportedEntry))?;
+        ensure_action_risk_can_dispatch(descriptor.risk)?;
+
         match call {
             FilesActionCall::List { location } => {
                 service.list(&location).map(FilesActionResponse::Listed)
@@ -231,5 +236,63 @@ impl FilesActionApi {
                 .confirm_permanent_delete(challenge, actor)
                 .map(FilesActionResponse::Operation),
         }
+    }
+}
+
+fn descriptor_for_call(call: &FilesActionCall) -> Option<&'static ActionDescriptor> {
+    let action_id = match call {
+        FilesActionCall::List { .. } => "files.list",
+        FilesActionCall::Search { .. } => "files.search",
+        FilesActionCall::Open { .. } => "files.open",
+        FilesActionCall::Write { .. } => "files.write",
+        FilesActionCall::CreateFolder { .. } => "files.create_folder",
+        FilesActionCall::Copy { .. } => "files.copy",
+        FilesActionCall::Move { .. } => "files.move",
+        FilesActionCall::Rename { .. } => "files.rename",
+        FilesActionCall::Duplicate { .. } => "files.duplicate",
+        FilesActionCall::Delete { .. } => "files.delete",
+        FilesActionCall::Restore { .. } => "files.restore",
+        FilesActionCall::GetMetadata { .. } => "files.get_metadata",
+        FilesActionCall::SetTags { .. } => "files.set_tags",
+        FilesActionCall::AddToWorkspace { .. } => "files.add_to_workspace",
+        FilesActionCall::RemoveFromWorkspace { .. } => "files.remove_from_workspace",
+        FilesActionCall::RequestPermanentDelete { .. }
+        | FilesActionCall::ConfirmPermanentDelete { .. } => "files.delete_permanently",
+    };
+    find_action(action_id)
+}
+
+fn ensure_action_risk_can_dispatch(risk: ActionRisk) -> Result<(), FilesError> {
+    match risk {
+        ActionRisk::Unknown => Err(FilesError::new(FilesErrorKind::ConfirmationRequired)),
+        ActionRisk::Read | ActionRisk::Modify | ActionRisk::Destructive => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_action_risk_can_dispatch;
+    use crate::{find_action, ActionRisk, FilesErrorKind, FILES_ACTIONS};
+
+    #[test]
+    fn unknown_action_risk_requires_confirmation_before_dispatch() {
+        assert_eq!(
+            ensure_action_risk_can_dispatch(ActionRisk::Unknown)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ConfirmationRequired
+        );
+        assert!(ensure_action_risk_can_dispatch(ActionRisk::Read).is_ok());
+        assert!(ensure_action_risk_can_dispatch(ActionRisk::Modify).is_ok());
+        assert!(ensure_action_risk_can_dispatch(ActionRisk::Destructive).is_ok());
+    }
+
+    #[test]
+    fn every_catalogued_action_has_an_explicit_dispatch_risk() {
+        assert!(FILES_ACTIONS
+            .iter()
+            .all(|action| !matches!(action.risk, ActionRisk::Unknown)));
+        assert!(find_action("files.delete_permanently")
+            .is_some_and(|action| action.risk == ActionRisk::Destructive));
     }
 }

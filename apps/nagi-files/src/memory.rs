@@ -18,7 +18,6 @@ struct Node {
 
 struct TrashedSubtree {
     entry: TrashEntry,
-    original: Location,
     nodes: Vec<(Location, Node)>,
 }
 
@@ -166,6 +165,65 @@ impl InMemoryProvider {
             .map(|(_, node)| node.bytes.len() as u64)
             .sum()
     }
+
+    fn copy_checked(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        let mut poll = || {
+            check_active()?;
+            if cancellation.is_cancelled() {
+                return Err(FilesError::new(FilesErrorKind::Cancelled));
+            }
+            Ok(())
+        };
+        poll()?;
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
+        }
+        self.require_folder(destination)?;
+        let target = destination.join(name);
+        if self.nodes.contains_key(&target) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(target));
+        }
+        let source_paths = self.subtree_paths(source)?;
+        if target.is_within(source) {
+            return Err(FilesError::new(FilesErrorKind::DestinationInsideSource).at(target));
+        }
+        let mut additions = Vec::new();
+        for old_path in source_paths {
+            poll()?;
+            let node = self
+                .nodes
+                .get(&old_path)
+                .expect("enumerated node exists")
+                .clone();
+            let suffix = old_path
+                .as_str()
+                .strip_prefix(source.as_str())
+                .expect("subtree path prefix");
+            let new_path = Location::parse(&format!("{}{}", target.as_str(), suffix))?;
+            let id = self.allocate_id();
+            additions.push((
+                new_path,
+                Node {
+                    id,
+                    tags: Vec::new(),
+                    ..node
+                },
+            ));
+        }
+        poll()?;
+        let root_entry_path = target.clone();
+        for (path, node) in additions {
+            self.nodes.insert(path, node);
+        }
+        self.to_entry(&root_entry_path, name)
+    }
 }
 
 impl Default for InMemoryProvider {
@@ -199,16 +257,7 @@ impl FilesystemProvider for InMemoryProvider {
                 availability: EntryAvailability::Available,
             });
         }
-        entries.sort_by(|left, right| {
-            (left.kind != EntryKind::Folder)
-                .cmp(&(right.kind != EntryKind::Folder))
-                .then_with(|| {
-                    left.name
-                        .as_str()
-                        .to_lowercase()
-                        .cmp(&right.name.as_str().to_lowercase())
-                })
-        });
+        crate::backend::sort_directory_entries(&mut entries);
         Ok(entries)
     }
 
@@ -310,42 +359,18 @@ impl FilesystemProvider for InMemoryProvider {
         name: &FileName,
         cancellation: &CancellationToken,
     ) -> Result<FileEntry, FilesError> {
-        self.require_folder(destination)?;
-        let target = destination.join(name);
-        if self.nodes.contains_key(&target) {
-            return Err(FilesError::new(FilesErrorKind::Conflict).at(target));
-        }
-        let source_paths = self.subtree_paths(source)?;
-        let mut additions = Vec::new();
-        for old_path in source_paths {
-            if cancellation.is_cancelled() {
-                return Err(FilesError::new(FilesErrorKind::Cancelled));
-            }
-            let node = self
-                .nodes
-                .get(&old_path)
-                .expect("enumerated node exists")
-                .clone();
-            let suffix = old_path
-                .as_str()
-                .strip_prefix(source.as_str())
-                .expect("subtree path prefix");
-            let new_path = Location::parse(&format!("{}{}", target.as_str(), suffix))?;
-            let id = self.allocate_id();
-            additions.push((
-                new_path,
-                Node {
-                    id,
-                    tags: Vec::new(),
-                    ..node
-                },
-            ));
-        }
-        let root_entry_path = target.clone();
-        for (path, node) in additions {
-            self.nodes.insert(path, node);
-        }
-        self.to_entry(&root_entry_path, name)
+        self.copy_checked(source, destination, name, cancellation, || Ok(()))
+    }
+
+    fn copy_cancellable(
+        &mut self,
+        source: &Location,
+        destination: &Location,
+        name: &FileName,
+        cancellation: &CancellationToken,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<FileEntry, FilesError> {
+        self.copy_checked(source, destination, name, cancellation, check_active)
     }
 
     fn move_item(
@@ -354,6 +379,9 @@ impl FilesystemProvider for InMemoryProvider {
         destination: &Location,
         name: &FileName,
     ) -> Result<FileEntry, FilesError> {
+        if source.is_root() {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(source.clone()));
+        }
         self.require_folder(destination)?;
         let target = destination.join(name);
         if self.nodes.contains_key(&target) {
@@ -396,7 +424,6 @@ impl FilesystemProvider for InMemoryProvider {
             id,
             TrashedSubtree {
                 entry: entry.clone(),
-                original: source.clone(),
                 nodes,
             },
         );
@@ -408,24 +435,60 @@ impl FilesystemProvider for InMemoryProvider {
     }
 
     fn restore(&mut self, id: ResourceId) -> Result<FileEntry, FilesError> {
+        let item = &self
+            .trash
+            .get(&id)
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+            .entry;
+        let destination = self.restore_destination(item)?;
+        self.restore_to(id, &destination)
+    }
+
+    fn restore_destination(&self, item: &TrashEntry) -> Result<Location, FilesError> {
+        let original = &item.original_location;
+        let parent = original
+            .parent()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        match self.require_folder(&parent) {
+            Ok(()) => Ok(original.clone()),
+            Err(error) if error.kind == FilesErrorKind::NotFound => {
+                Ok(Location::root().join(&Self::resolve_name(original)?))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn restore_to(
+        &mut self,
+        id: ResourceId,
+        destination: &Location,
+    ) -> Result<FileEntry, FilesError> {
         let trashed = self
             .trash
             .get(&id)
             .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
-        let parent = trashed
-            .original
+        let parent = destination
             .parent()
             .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
         self.require_folder(&parent)?;
-        if self.nodes.contains_key(&trashed.original) {
-            return Err(FilesError::new(FilesErrorKind::Conflict).at(trashed.original.clone()));
+        if self.nodes.contains_key(destination) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(destination.clone()));
         }
+        let name = Self::resolve_name(destination)?;
+        let original = trashed.entry.original_location.as_str();
+        let paths = trashed
+            .nodes
+            .iter()
+            .map(|(path, _)| {
+                let suffix = path.as_str().strip_prefix(original).expect("subtree prefix");
+                Location::parse(&format!("{}{suffix}", destination.as_str()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let trashed = self.trash.remove(&id).expect("checked");
-        let name = Self::resolve_name(&trashed.original)?;
-        for (path, node) in trashed.nodes {
+        for (path, (_, node)) in paths.into_iter().zip(trashed.nodes) {
             self.nodes.insert(path, node);
         }
-        self.to_entry(&trashed.original, &name)
+        self.to_entry(destination, &name)
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {

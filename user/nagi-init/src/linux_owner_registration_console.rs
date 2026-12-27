@@ -612,7 +612,10 @@ pub(super) struct ConsoleKey {
 
 #[cfg(nagi_release_build)]
 pub(super) enum DesktopInput {
+    /// No record was waiting.
     Idle,
+    /// A record that is not a key edge was consumed; more may be waiting.
+    Other,
     Key(InputEvent),
     SyncLost,
 }
@@ -627,6 +630,43 @@ impl std::fmt::Display for KeyboardEventsLost {
 }
 
 impl std::error::Error for KeyboardEventsLost {}
+
+/// The reason PID 1 stopped, drawn once. It never opens the keyboard, so no
+/// input can reach it. Dropping it gives the display back to the kernel text.
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_identity_runtime,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+pub(super) struct StartupStopScreen {
+    _display_vt_mode: registration_vt_mode::DisplayVtModeLease,
+    _framebuffer: Framebuffer,
+}
+
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_identity_runtime,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "system-service-readiness"
+))]
+impl StartupStopScreen {
+    pub(super) fn show(stop: super::linux_startup_stop::StartupStop) -> io::Result<Self> {
+        let mut framebuffer = Framebuffer::open()?;
+        let display_vt_mode = registration_vt_mode::DisplayVtModeLease::enter_graphics()?;
+        let mut pixels = vec![0; (SURFACE_WIDTH * SURFACE_HEIGHT) as usize];
+        stop.render(&mut crate::ui::Painter::new(&mut pixels));
+        framebuffer.present(&pixels)?;
+        Ok(Self {
+            _display_vt_mode: display_vt_mode,
+            _framebuffer: framebuffer,
+        })
+    }
+}
 
 pub(super) struct BootOwnerConsole {
     // Drop this first so the prior VT mode is restored while the framebuffer
@@ -936,6 +976,16 @@ impl BootOwnerConsole {
         &mut self,
         timeout: std::time::Duration,
     ) -> io::Result<Option<ConsoleKey>> {
+        if self.poll_keyboard(timeout)? {
+            self.read_key_event()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether a keyboard record can be read without blocking.
+    #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
+    fn poll_keyboard(&self, timeout: std::time::Duration) -> io::Result<bool> {
         const POLLIN: i16 = 0x001;
         let mut descriptor = PollFd {
             fd: self.keyboard.as_raw_fd(),
@@ -949,18 +999,18 @@ impl BootOwnerConsole {
         if result < 0 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(None)
+                Ok(false)
             } else {
                 Err(error)
             };
         }
         if result == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         if descriptor.returned != POLLIN {
             return Err(io::Error::other("keyboard poll returned an invalid event"));
         }
-        self.read_key_event()
+        Ok(true)
     }
 
     #[cfg(all(
@@ -972,9 +1022,12 @@ impl BootOwnerConsole {
         &mut self,
         timeout: std::time::Duration,
     ) -> io::Result<DesktopInput> {
-        match self.next_console_key_timeout(timeout) {
+        if !self.poll_keyboard(timeout)? {
+            return Ok(DesktopInput::Idle);
+        }
+        match self.read_key_event() {
             Ok(Some(key)) => Ok(DesktopInput::Key(key.event)),
-            Ok(None) => Ok(DesktopInput::Idle),
+            Ok(None) => Ok(DesktopInput::Other),
             Err(error)
                 if error
                     .get_ref()
@@ -993,7 +1046,7 @@ impl BootOwnerConsole {
         mut report_stage: impl FnMut(&'static str),
     ) -> Result<(), RegistrationConsoleError<E>>
     where
-        SaveAccount: FnOnce(AccountRecord) -> Result<(), E>,
+        SaveAccount: FnOnce(AccountRecord, nagi_localization::Locale) -> Result<(), E>,
     {
         use RegistrationConsoleError::*;
         #[cfg(nagi_release_build)]
@@ -1528,13 +1581,15 @@ mod tests {
         let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
         let locale = nagi_localization::Locale::EnUs;
         let submitted = Cell::new(false);
-        let screen = LinuxOwnerRegistration::new(locale, |record: AccountRecord| {
-            assert!(!submitted.replace(true));
-            assert_eq!(record.name(), b"b");
-            assert!(record.credential.verify(b"bbbb"));
-            Ok::<_, ()>(())
-        });
-        let mut blank = LinuxOwnerRegistration::new(locale, |_| Ok::<_, ()>(()));
+        let screen =
+            LinuxOwnerRegistration::new(locale, |record: AccountRecord, selected_locale| {
+                assert!(!submitted.replace(true));
+                assert_eq!(record.name(), b"b");
+                assert!(record.credential.verify(b"bbbb"));
+                assert_eq!(selected_locale, locale);
+                Ok::<_, ()>(())
+            });
+        let mut blank = LinuxOwnerRegistration::new(locale, |_, _| Ok::<_, ()>(()));
         blank.handle_event(InputEvent {
             event_type: libnagi::INPUT_EVENT_KEY,
             code: enter,
@@ -1579,10 +1634,12 @@ mod tests {
     fn registration_language_diagnostic_reports_a_failed_draw() {
         let mut console = registration_test_console(File::open("/dev/null").unwrap());
         let mut stages = Vec::new();
-        let screen =
-            LinuxOwnerRegistration::new(nagi_localization::Locale::EnUs, |_| -> Result<(), ()> {
+        let screen = LinuxOwnerRegistration::new(
+            nagi_localization::Locale::EnUs,
+            |_, _| -> Result<(), ()> {
                 panic!("language selection must not submit registration");
-            });
+            },
+        );
         let down = libnagi::INPUT_KEY_DOWN;
         let enter = libnagi::INPUT_KEY_ENTER;
         let mut keys = [down, down, enter].into_iter();

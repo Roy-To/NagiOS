@@ -28,6 +28,10 @@ The command only validates metadata. It never launches the declared entrypoint.
 `nagi-pkg` rejects manifests larger than 1 MiB, malformed JSON, unknown
 unscoped properties, unsafe package-relative entrypoints, unsupported versions,
 duplicate declarations, and invalid locale/resource/route metadata.
+See the [full diagnostic catalog](MANIFEST_DIAGNOSTICS.md) for messages and
+fixes. Use `AppIdentity::new_detailed` and `AppManifestContract::validate_detailed`
+to inspect a failure in Rust. The existing `new` and `validate` entry points
+use the same rules and retain the v1 wire codes. No manifest migration is required.
 
 For independent JSON Schema Draft 2020-12 validation of the examples:
 
@@ -37,8 +41,10 @@ python3 -m venv /tmp/nagi-app-sdk-schema
 /tmp/nagi-app-sdk-schema/bin/python tools/nagi-pkg/schema_validation/validate_fixtures.py
 ```
 
-The four examples are SDK-owned fixtures only. They do not copy or alter Albert,
-Files, Notes, Search, or Activity app source.
+The schema check covers four SDK-owned fixtures and the standalone
+[Hello Nagi sample](../../../samples/hello-nagi/manifest.json). The fixtures
+contain metadata only. See the [host build steps](../../README.md#build-and-package-the-sample)
+to stage and validate the sample with its portable payload.
 
 ## Manifest v1
 
@@ -186,6 +192,13 @@ invalid resolver result. It does not create policy, issue handles, widen rights,
 or assume app owner authority. The lifecycle only reaches `Ready` after a
 resolved or empty request set is reported.
 
+When the signed installer receives a decoded SDK sidecar, it checks its
+identifier, version, entrypoint target, and declared capabilities against
+the authenticated XAPP manifest before writing to the package store. The
+signed manifest remains the source for Home and Supervisor launch and
+authority decisions. SDK-only metadata may be used as untrusted display
+data. Including the SDK JSON in the signed package is a 0.3 candidate.
+
 ## Independent version policy
 
 These numbers have separate purposes and migration rules:
@@ -195,12 +208,36 @@ These numbers have separate purposes and migration rules:
 | Manifest schema | Exact supported shape `1`; unsupported shape fails closed. Additions use the namespaced `extensions` object. |
 | Manifest semantic validation | `nagi-pkg manifest validate` runs typed semantic checks after JSON parsing. The JSON Schema handles structural constraints; duplicate declaration IDs and `minimumReadableVersion <= currentVersion` are additionally enforced by the semantic validator because portable JSON Schema cannot express these checks. |
 | SDK contract | Same major; requested minor must be no greater than host minor. Breaking APIs increment major. |
-| IPC protocol | Exact protocol `1`; transport adapters negotiate/support a version explicitly and return mismatch otherwise. |
+| IPC protocol | The SDK envelope and NIPC stream adapter check exact protocol `1`. A registered service independently advertises the contract versions it supports. |
 | App state | Per-app `currentVersion` and `minimumReadableVersion`; migrate only readable older state and never silently downgrade future or corrupt state. |
 
 Changing one version does not implicitly change the others. A contract change
 requires a version/migration note, fixtures, negative cases, and consumer
 compatibility tests before integration.
+
+See the [Package and SDK contract version inventory](../../../docs/0.2/PACKAGE_SDK_CONTRACT_VERSIONS.md)
+for the current revisions of the SDK, package formats, and installer records.
+
+## Installer and runtime consumers
+
+The public Rust SDK type `AppManifestContract` is the source for manifest
+validation and for projections used by the installer, Home, and the
+supervisor. A consumer that needs a manifest field should take it from that
+validated contract instead of interpreting the public JSON independently.
+The shared SDK diagnostic identifies the invalid field. Each entry point can
+add its own path or operation context to the diagnostic.
+
+The current installer projects the canonical identifier, app version, schema
+version, entrypoint target, and requested capability IDs. A persisted
+installer record alone cannot recover the entrypoint kind, localized display
+names, or other declarations. Pass consumer-specific fields from the
+validated contract when the consumer needs them.
+
+The signed XAPP and on-disk inventory formats are separate contracts. The
+installed package owner verifies the XAPP signature and matches its identifier,
+version, entrypoint target, and grant IDs to the supplied SDK manifest. Home
+and launch inspection currently read the installed signed generation. A
+manifest staged alongside the XAPP has no signed provenance of its own.
 
 ## Runtime adapter points
 

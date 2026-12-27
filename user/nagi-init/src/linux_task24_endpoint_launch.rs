@@ -174,7 +174,7 @@ const LOGIN_PACKAGE_PIN: &str =
     include_str!(concat!(env!("OUT_DIR"), "/linux-dev-login-package-sha256"));
 
 #[cfg(nagi_release_build)]
-const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
+const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
     (
         "login.xapp",
         include_bytes!("../manifests/org.nagi.login.manifest"),
@@ -198,6 +198,11 @@ const RELEASE_SYSTEM_PACKAGES: [(&str, &[u8]); 5] = [
     (
         "calendar.xapp",
         include_bytes!("../manifests/org.nagi.calendar.manifest"),
+    ),
+    #[cfg(all(nagi_dev_home_input_acceptance, feature = "linux-home-app"))]
+    (
+        "home.xapp",
+        include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
 ];
 
@@ -239,7 +244,7 @@ pub(super) fn restore_release_system_packages<'key>(
     // Verify the full release set before changing the installed inventory.
     // A previously installed package is reusable only if its bytes match.
     let mut pending = Vec::new();
-    for (filename, manifest) in RELEASE_SYSTEM_PACKAGES {
+    for &(filename, manifest) in RELEASE_SYSTEM_PACKAGES {
         let bytes = read_release_system_package(system, filename)?;
         let expected = verify_release_system_package(&bytes, product_key, manifest)?;
         match owner.read_installed_system_service_package(expected.id(), &persistence) {
@@ -905,6 +910,7 @@ pub(super) fn run_release_login(
     identity_listener: &identity_listener::PendingIdentityListener,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -919,10 +925,10 @@ pub(super) fn run_release_login(
     let name = recovered
         .release_owner_login_name(&mut console)
         .map_err(|_| BackendError::Unavailable)?;
-    let locale = recovered.system_locale();
+    let mut locale = recovered.system_locale();
     let mut unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
-    console
-        .present_unlock(&unlock)
+    // Failing earlier than this leaves the reason for the caller to show.
+    super::linux_startup_stop::hand_over_display(startup_stop, || console.present_unlock(&unlock))
         .map_err(|_| BackendError::Unavailable)?;
     let consent = console
         .consent_connection()
@@ -1119,6 +1125,8 @@ pub(super) fn run_release_login(
                                 .checked_add(1)
                                 .ok_or(BackendError::Unavailable)?;
                             drop(attached);
+                            // Settings may have changed it during this Session.
+                            locale = authority.system_locale().unwrap_or(locale);
                             unlock = crate::login_screen::LinuxOwnerUnlock::new(&name, locale);
                             unlock.resume_throttle(
                                 authority

@@ -238,3 +238,38 @@ impl JobDiagnosticSink for BoundedJobEventRecorder {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorder_evicts_oldest_events_at_capacity_bounds() {
+        for (requested, capacity) in [(0, 1), (2, 2), (usize::MAX, MAX_RECORDED_JOB_EVENTS)] {
+            let recorder = BoundedJobEventRecorder::new(requested);
+            let event = |index: usize| {
+                JobDiagnosticEvent::new(
+                    TimestampMillis(index as u64),
+                    JobEventCode::Started,
+                    JobDiagnosticDetails::default(),
+                )
+            };
+            let assert_window = |first| {
+                let events = recorder.snapshot();
+                assert_eq!(events.len(), capacity, "requested capacity {requested}");
+                for (offset, actual) in events.iter().enumerate() {
+                    assert_eq!(actual, &event(first + offset));
+                }
+            };
+
+            for index in 0..capacity {
+                recorder.record(event(index)).unwrap();
+            }
+            assert_window(0);
+            recorder.record(event(capacity)).unwrap();
+            assert_window(1);
+            recorder.record(event(capacity + 1)).unwrap();
+            assert_window(2);
+        }
+    }
+}

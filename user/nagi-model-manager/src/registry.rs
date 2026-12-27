@@ -657,6 +657,49 @@ mod tests {
     }
 
     #[test]
+    fn role_policy_rejects_nonadjacent_duplicates_and_clears_stale_defaults() {
+        let standard = RoleDefault {
+            role: RoleId::new("standard").unwrap(),
+            model_id: ModelId::new("model.standard").unwrap(),
+        };
+        let lite = RoleDefault {
+            role: RoleId::new("lite").unwrap(),
+            model_id: ModelId::new("model.lite").unwrap(),
+        };
+        let conflict = RoleDefault {
+            role: standard.role.clone(),
+            model_id: ModelId::new("model.other").unwrap(),
+        };
+        assert_eq!(
+            RoleDefaultPolicy::new(vec![standard.clone(), lite.clone(), conflict]),
+            Err(RolePolicyError::DuplicateRole)
+        );
+
+        let policy = RoleDefaultPolicy::new(vec![standard.clone(), lite.clone()]).unwrap();
+        let unknown = RoleId::new("standard.extra").unwrap();
+        assert_eq!(
+            policy.default_model_for(&standard.role),
+            Some(&standard.model_id)
+        );
+        assert_eq!(policy.default_model_for(&lite.role), Some(&lite.model_id));
+        assert_eq!(policy.default_model_for(&unknown), None);
+
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let mut selection = request(&capability);
+        selection.preferred_model_id = Some(&lite.model_id);
+        selection.role = Some(&standard.role);
+        let selection = selection.use_role_policy(&policy);
+        assert_eq!(selection.role_default_model_id, Some(&standard.model_id));
+        for role in [Some(&unknown), None] {
+            let mut changed = selection.clone();
+            changed.role = role;
+            let changed = changed.use_role_policy(&policy);
+            assert_eq!(changed.role_default_model_id, None);
+            assert_eq!(changed.preferred_model_id, Some(&lite.model_id));
+        }
+    }
+
+    #[test]
     fn selection_preference_role_default_and_fallback_are_deterministic() {
         let fixtures = [
             include_str!("../tests/fixtures/qwen3-4b.json"),
@@ -863,6 +906,49 @@ mod tests {
     }
 
     #[test]
+    fn failed_preferred_model_rejoins_selection_only_after_reload_is_ready() {
+        use LifecycleState::{Busy, Failed, Loading, Ready};
+
+        let mut registry = ModelRegistry::new();
+        let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
+        let qwen = manifest(include_str!("../tests/fixtures/qwen3-4b.json"));
+        let preferred = qwen.model_id.clone();
+        let alternate = granite.model_id.clone();
+        for model in [granite, qwen] {
+            assert_eq!(
+                registry.discover(model, &PresentArtifact, &[backend()], budget(), "x86_64"),
+                Ok(AvailabilityState::Available)
+            );
+        }
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let mut selection = request(&capability);
+        selection.preferred_model_id = Some(&preferred);
+        for state in [Loading, Ready] {
+            registry.transition_lifecycle(&preferred, state).unwrap();
+        }
+        let original = registry.select(&selection).unwrap();
+        assert_eq!(original.selected, preferred);
+        assert_eq!(original.fallbacks, core::slice::from_ref(&alternate));
+
+        registry.transition_lifecycle(&preferred, Busy).unwrap();
+        registry.transition_lifecycle(&preferred, Failed).unwrap();
+        assert_eq!(
+            registry.transition_lifecycle(&preferred, Ready),
+            Err(RegistryError::InvalidLifecycleTransition)
+        );
+        assert_eq!(registry.get(&preferred).unwrap().lifecycle, Failed);
+        let degraded = SelectionPlan {
+            selected: alternate,
+            fallbacks: Vec::new(),
+        };
+        assert_eq!(registry.select(&selection).unwrap(), degraded);
+        registry.transition_lifecycle(&preferred, Loading).unwrap();
+        assert_eq!(registry.select(&selection).unwrap(), degraded);
+        registry.transition_lifecycle(&preferred, Ready).unwrap();
+        assert_eq!(registry.select(&selection).unwrap(), original);
+    }
+
+    #[test]
     fn unregisters_inactive_entries_and_allows_the_model_id_to_be_registered_again() {
         let mut registry = ModelRegistry::new();
         let model = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
@@ -909,6 +995,50 @@ mod tests {
             registry.unregister(&id).unwrap().lifecycle,
             LifecycleState::Disabled
         );
+    }
+
+    #[test]
+    fn model_list_preserves_discovery_order_availability_and_stable_removal() {
+        let mut registry = ModelRegistry::new();
+        let granite = manifest(include_str!("../tests/fixtures/granite-4.2-3b.json"));
+        let qwen = manifest(include_str!("../tests/fixtures/qwen3-4b.json"));
+        let gemma = manifest(include_str!("../tests/fixtures/gemma-3-1b.json"));
+        let granite_id = granite.model_id.clone();
+        let qwen_id = qwen.model_id.clone();
+        let gemma_id = gemma.model_id.clone();
+
+        assert_eq!(
+            registry.discover(granite, &MissingArtifact, &[backend()], budget(), "x86_64",),
+            Ok(AvailabilityState::MissingArtifact)
+        );
+        assert_eq!(
+            registry.discover(qwen, &PresentArtifact, &[backend()], budget(), "x86_64",),
+            Ok(AvailabilityState::Available)
+        );
+        assert_eq!(
+            registry.discover(gemma, &PresentArtifact, &[backend()], budget(), "x86_64",),
+            Ok(AvailabilityState::Available)
+        );
+
+        assert_eq!(registry.entries().len(), 3);
+        assert_eq!(registry.entries()[0].manifest.model_id, granite_id);
+        assert_eq!(
+            registry.entries()[0].availability,
+            AvailabilityState::MissingArtifact
+        );
+        assert_eq!(registry.entries()[1].manifest.model_id, qwen_id);
+        assert_eq!(registry.entries()[2].manifest.model_id, gemma_id);
+        assert_eq!(
+            registry.get(&granite_id).unwrap().availability,
+            AvailabilityState::MissingArtifact
+        );
+
+        let removed = registry.unregister(&qwen_id).unwrap();
+        assert_eq!(removed.manifest.model_id, qwen_id);
+        assert!(registry.get(&qwen_id).is_none());
+        assert_eq!(registry.entries().len(), 2);
+        assert_eq!(registry.entries()[0].manifest.model_id, granite_id);
+        assert_eq!(registry.entries()[1].manifest.model_id, gemma_id);
     }
 
     #[test]

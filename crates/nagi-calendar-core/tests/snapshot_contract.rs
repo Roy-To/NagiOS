@@ -63,6 +63,86 @@ fn ncs1_roundtrip_preserves_deleted_ids_for_the_restarted_allocator() {
 }
 
 #[test]
+fn ncs1_generated_schedules_roundtrip_through_a_fresh_store() {
+    // Fixed seed so a failing case can be replayed without a random source.
+    let mut seed = 0x4e43_5331_u64;
+    let mut sample = |limit: i64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((seed >> 1) as i64) % limit
+    };
+    for case in 0..64 {
+        let mut source = store(20);
+        let calendar = source.create_calendar("予定", None).unwrap();
+        let start = LocalDateTime::from_naive_micros(sample(60_000 * DAY) - 30_000 * DAY).unwrap();
+        let end = start.checked_add(1 + sample(3 * DAY)).unwrap();
+        let schedules = [
+            Schedule::Instant(
+                Interval::new(Instant(start.naive_micros()), Instant(end.naive_micros())).unwrap(),
+            ),
+            Schedule::Floating { start, end },
+            Schedule::Zoned {
+                start,
+                end,
+                zone: ZoneId::new("fixture/zone").unwrap(),
+                start_choice: ResolveChoice::Earlier,
+                end_choice: ResolveChoice::Later,
+                duration_mode: if case % 2 == 0 {
+                    DurationMode::Wall
+                } else {
+                    DurationMode::Elapsed
+                },
+            },
+            Schedule::AllDay {
+                start: start.date(),
+                end_exclusive: start.date().add_days(1 + sample(14)).unwrap(),
+            },
+        ];
+        for (index, schedule) in schedules.into_iter().enumerate() {
+            let title = format!("会議 {case}/{index}");
+            source
+                .create(EventDraft::new(calendar.id.clone(), title, schedule))
+                .unwrap();
+        }
+
+        let original = source.snapshot();
+        let bytes = original.to_bytes().unwrap();
+        let decoded = StoreSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, original, "decode case {case}");
+        let mut restored = store(20);
+        restored.restore_snapshot(decoded).unwrap();
+        let saved = restored.snapshot();
+        assert_eq!(saved, original, "restore case {case}");
+        assert_eq!(saved.to_bytes().unwrap(), bytes, "encode case {case}");
+    }
+}
+
+#[test]
+fn ncs1_rejects_truncation_and_single_bit_corruption() {
+    let mut bytes = populated().snapshot().to_bytes().unwrap();
+    for len in 0..bytes.len() {
+        assert_eq!(
+            StoreSnapshot::from_bytes(&bytes[..len]),
+            Err(Error::InvalidSnapshot),
+            "prefix length {len}"
+        );
+    }
+    for offset in 0..bytes.len() {
+        // The four bytes after the NCS1 magic encode the format version.
+        let expected = if (4..8).contains(&offset) {
+            Error::UnsupportedSnapshotVersion
+        } else {
+            Error::InvalidSnapshot
+        };
+        for bit in 0..8 {
+            bytes[offset] ^= 1 << bit;
+            let result = StoreSnapshot::from_bytes(&bytes);
+            bytes[offset] ^= 1 << bit;
+            assert_eq!(result, Err(expected.clone()), "byte {offset}, bit {bit}");
+        }
+    }
+}
+
+#[test]
 fn rejects_unknown_versions_without_mutation() {
     for version in [0, SNAPSHOT_VERSION + 1, u32::MAX] {
         let mut snapshot = populated().snapshot();
@@ -388,6 +468,7 @@ fn rejects_invalid_schedule_and_exception_even_in_later_record() {
         start: date,
         end_exclusive: date,
     };
+    assert_eq!(snapshot.to_bytes(), Err(Error::InvalidRange));
     reject_unchanged(snapshot, Error::InvalidRange);
     let mut snapshot = original;
     snapshot.events[1]
