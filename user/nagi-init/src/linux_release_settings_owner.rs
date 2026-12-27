@@ -184,9 +184,9 @@ fn replace_snapshot(
                     current_revision: current_revision.map(Revision::get),
                 };
             }
-            if !current.is_some_and(|snapshot| {
-                codec::only_profile_choice_changed(&snapshot.bytes, &decoded)
-            }) {
+            if !current
+                .is_some_and(|snapshot| only_profile_choice_changed(&snapshot.bytes, &decoded))
+            {
                 return SettingsOwnerWriteOutcome::Rejected;
             }
         }
@@ -211,6 +211,29 @@ fn replace_snapshot(
     } else {
         SettingsOwnerWriteOutcome::NotApplied
     })
+}
+
+/// The owner permits a legacy invalid display field to survive a Profile
+/// choice update only when everything except that one choice is unchanged.
+fn only_profile_choice_changed(current: &[u8], replacement: &codec::DecodedSettings<'_>) -> bool {
+    let Ok(current) = codec::decode(current) else {
+        return false;
+    };
+    let Ok(mut saved) =
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(current.payload)
+    else {
+        return false;
+    };
+    let Ok(mut next) =
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(replacement.payload)
+    else {
+        return false;
+    };
+    let notifications_changed =
+        saved.remove(codec::NOTIFICATIONS_ENABLED) != next.remove(codec::NOTIFICATIONS_ENABLED);
+    let model_changed =
+        saved.remove(codec::MODEL_PREFERENCE) != next.remove(codec::MODEL_PREFERENCE);
+    notifications_changed != model_changed && saved == next
 }
 
 /// The locale in the stored snapshot, never one that the app claims.
