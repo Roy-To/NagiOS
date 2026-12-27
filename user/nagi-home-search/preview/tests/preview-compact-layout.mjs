@@ -20,6 +20,21 @@ async function waitFor(check, description) {
   assert.fail(description);
 }
 
+async function stopBrowser(browser, exited) {
+  const exitWithin = (milliseconds) => Promise.race([
+    exited.then(() => true),
+    delay(milliseconds, false, { ref: false }),
+  ]);
+  browser.kill();
+  if (await exitWithin(2000)) return;
+
+  browser.kill("SIGKILL");
+  if (await exitWithin(5000)) return;
+
+  browser.unref();
+  assert.fail("The preview browser did not exit after SIGKILL.");
+}
+
 async function openBrowser(t) {
   const profile = await mkdtemp(join(tmpdir(), "nagi-home-preview-"));
   const browser = spawn(browserPath, [
@@ -38,8 +53,7 @@ async function openBrowser(t) {
   let socket;
   t.after(async () => {
     socket?.close();
-    browser.kill();
-    await exited;
+    await stopBrowser(browser, exited);
     await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
