@@ -1,0 +1,40 @@
+name: M21 external SDK Linux Host
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/m21-sdk-linux-host.yml
+      - tests/m21-sdk-host/**
+      - sdk/rust/**
+      - tools/nagi-installer/**
+      - user/libnagi/**
+      - crates/nagi-model/**
+      - crates/nagi-abi/**
+      - crates/nagi-account-credential/**
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the sample outside the repository using only the SDK
+        run: |
+          project="$(mktemp -d "$RUNNER_TEMP/m21-sdk.XXXXXXXX")"
+          cargo init --name hello-nagi-host --edition 2021 --vcs none "$project"
+          cp tests/m21-sdk-host/sample.rs "$project/src/main.rs"
+          cargo add --offline --manifest-path "$project/Cargo.toml" --path "$GITHUB_WORKSPACE/sdk/rust"
+          cargo build --locked --offline --manifest-path "$project/Cargo.toml" --target-dir "$project/target"
+          echo "M21_SAMPLE=$project/target/debug/hello-nagi-host" >> "$GITHUB_ENV"
+      - name: Install the native sample and verify live Host session grants
+        run: |
+          cargo run --locked --manifest-path tests/m21-sdk-host/Cargo.toml --             "$M21_SAMPLE" "$RUNNER_TEMP/m21-installed"
