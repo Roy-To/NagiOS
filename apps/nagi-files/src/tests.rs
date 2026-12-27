@@ -304,6 +304,7 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
     assert_eq!(primitive_calls.load(Ordering::Relaxed), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn owner_channel_reports_trash_partial_failure_without_rejecting_or_retrying() {
     let mut inner = InMemoryProvider::new();
@@ -345,6 +346,7 @@ fn owner_channel_reports_trash_partial_failure_without_rejecting_or_retrying() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn owner_channel_reports_rename_provider_failure_after_apply_for_reconciliation() {
     let mut inner = InMemoryProvider::new();
@@ -387,6 +389,7 @@ fn owner_channel_reports_rename_provider_failure_after_apply_for_reconciliation(
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn owner_channel_reports_move_provider_failure_after_apply_for_reconciliation() {
     let mut inner = InMemoryProvider::new();
@@ -430,6 +433,7 @@ fn owner_channel_reports_move_provider_failure_after_apply_for_reconciliation() 
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn owner_channel_reports_restore_partial_failure_without_rejecting_or_retrying() {
     let mut inner = InMemoryProvider::new();
