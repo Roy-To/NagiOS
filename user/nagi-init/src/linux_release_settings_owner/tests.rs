@@ -262,19 +262,6 @@ fn a_child_saves_and_reads_back_its_settings() {
 }
 
 #[test]
-fn a_write_with_an_unknown_outcome_does_not_enter_the_confirmed_queue() {
-    let scope = Scope::new(None).fail(Fault::Unknown);
-    let mut served = serve_scope(&scope);
-    let replacement = first(Locale::JaJp, ThemeMode::Dark);
-    assert_eq!(
-        served.ask(&replace(None, &replacement)),
-        outcome(SettingsOwnerWriteOutcome::OutcomeUnknown)
-    );
-    assert!(served.committed.try_recv().is_err());
-    assert_eq!(scope.current().unwrap().bytes, replacement);
-}
-
-#[test]
 fn invalid_replacements_never_reach_storage() {
     let first = first(Locale::JaJp, ThemeMode::Dark);
     let second = encode_replacement(Some(&first), Locale::EnUs, ThemeMode::Dark)
@@ -407,6 +394,17 @@ fn write_results_keep_their_meaning() {
         assert_eq!(replace_snapshot(&mut scope, Some(1), &next), expected);
         assert_eq!(scope.writes(), writes);
     }
+
+    // A write can be visible on readback without being safe to publish as confirmed.
+    let unknown = Scope::new(Some(snapshot(1, old.clone()))).fail(Fault::Unknown);
+    let mut served = serve_scope(&unknown);
+    assert_eq!(
+        served.ask(&replace(Some(1), &next)),
+        outcome(SettingsOwnerWriteOutcome::OutcomeUnknown)
+    );
+    assert!(served.committed.try_recv().is_err());
+    assert_eq!(unknown.current().unwrap().bytes, next);
+    served.close();
 
     // Another writer got there first.
     let mut scope = Scope::new(Some(snapshot(3, old.clone())));
