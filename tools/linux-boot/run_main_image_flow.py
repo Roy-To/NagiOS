@@ -321,8 +321,10 @@ def scrub_secret(directory: Path, secret: str) -> list[str]:
 
 class Flow:
     def __init__(self, bundle: Path, output: Path, locale: str, *,
-                 pointer_launch: bool = False, include_home: bool = False) -> None:
+                 pointer_launch: bool = False, include_home: bool = False,
+                 source: str | None = None) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
+        self.source = source
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
@@ -569,7 +571,7 @@ class Flow:
         return persisted
 
     def run(self) -> dict:
-        expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+        expected_source = self.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
             text=True).strip()
         run = self.output / "run"
@@ -638,7 +640,8 @@ class Flow:
         return result
 
 
-def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bool = False) -> dict:
+def run_both_inputs(bundle: Path, output: Path, locale: str, *,
+                    include_home: bool = False, source: str | None = None) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     identity = {}
@@ -648,7 +651,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *, include_home: bo
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
         observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
-                        include_home=include_home).run()
+                        include_home=include_home, source=source).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -693,6 +696,7 @@ def main() -> None:
     parser.add_argument("bundle", type=Path)
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
+    parser.add_argument("--source", help="expected bundle source commit for a pinned run")
     input_mode = parser.add_mutually_exclusive_group()
     input_mode.add_argument("--pointer-launch", action="store_true",
                             help="use the pointer for Desktop tiles and supported app controls")
@@ -704,11 +708,12 @@ def main() -> None:
     args.output.mkdir(mode=0o700)
     bundle, output = args.bundle.resolve(), args.output.resolve()
     if args.both_inputs:
-        result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home)
+        result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home,
+                                 source=args.source)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
         result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
-                      include_home=args.include_home).run()
+                      include_home=args.include_home, source=args.source).run()
         print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
