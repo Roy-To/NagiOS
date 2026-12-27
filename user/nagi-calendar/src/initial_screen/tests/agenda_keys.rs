@@ -219,21 +219,27 @@ fn primary_click_opens_the_event_whose_title_is_drawn() {
     assert_eq!(owner.writes, 0);
 }
 
+fn click(frame: &InitialFrame, key: &str) -> SurfaceInputKind {
+    let label = text(Locale::EnUs, key);
+    let height = super::super::POINTER_BAR_HEIGHT;
+    let top = frame.height - height;
+    let toolbar = InitialFrame {
+        width: frame.width,
+        height,
+        rgba8: frame.rgba8[usize::from(top) * usize::from(frame.width) * 4..].to_vec(),
+    };
+    let (x, y) = find(&toolbar, label, ColorRole::TextSecondary)
+        .unwrap_or_else(|| panic!("missing Calendar pointer button {label}"));
+    SurfaceInputKind::PointerButton {
+        button: 1,
+        pressed: true,
+        x: x as u16,
+        y: top + y as u16,
+    }
+}
+
 #[test]
 fn calendar_buttons_confirm_delete_and_keep_unsaved_editor_text() {
-    fn click(frame: &InitialFrame, key: &str) -> SurfaceInputKind {
-        let label = text(Locale::EnUs, key);
-        let (x, y) = find(frame, label, ColorRole::TextSecondary)
-            .filter(|&(_, y)| y >= 180)
-            .unwrap_or_else(|| panic!("missing Calendar pointer button {label}"));
-        SurfaceInputKind::PointerButton {
-            button: 1,
-            pressed: true,
-            x: x as u16,
-            y: y as u16,
-        }
-    }
-
     let (snapshot, _) = stored(1, "");
     let (owner, ended) = run_product_with_inputs(
         (320, 200),
@@ -281,15 +287,217 @@ fn calendar_buttons_confirm_delete_and_keep_unsaved_editor_text() {
 }
 
 #[test]
+fn calendar_save_button_keeps_the_editor_open_until_the_title_is_valid() {
+    let (snapshot, _) = stored(0, "");
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let form = next_frame(&[click(&agenda, "calendar.pointer.new")]);
+            let invalid = next_frame(&[click(&form, "calendar.pointer.save")]);
+            let message = text(Locale::EnUs, "calendar.title_required");
+            assert!(find(&invalid, message, ColorRole::TextSecondary).is_some());
+
+            let typed = next_frame(&[SurfaceInputKind::Key {
+                code: 30,
+                pressed: true,
+            }]);
+            assert!(find(&typed, message, ColorRole::TextSecondary).is_none());
+            let detail = next_frame(&[click(&typed, "calendar.pointer.save")]);
+            assert!(find(&detail, "a", ColorRole::TextPrimary).is_some());
+            let agenda = next_frame(&[click(&detail, "calendar.pointer.back")]);
+            assert!(find(&agenda, "a", ColorRole::TextPrimary).is_some());
+        },
+        &[SurfaceInputKind::Key {
+            code: 1,
+            pressed: true,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 1);
+    let saved =
+        nagi_calendar_core::snapshot::StoreSnapshot::from_bytes(&owner.snapshot.bytes).unwrap();
+    let [event] = saved.events.as_slice() else {
+        panic!("only the validated Calendar event should have been saved");
+    };
+    assert_eq!(event.draft.title, "a");
+}
+
+#[test]
+fn calendar_pointer_can_retry_an_owner_refusal_without_creating_a_second_event() {
+    let (snapshot, events) = stored(1, "unchanged description");
+    let original = &events[0];
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::failing(snapshot, &[WriteFailure::NotApplied]),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let (x, y) = find(&agenda, &original.draft.title, ColorRole::TextPrimary).unwrap();
+            let detail = next_frame(&[SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: x as u16,
+                y: y as u16,
+            }]);
+            next_frame(&[click(&detail, "calendar.pointer.edit")]);
+            let typed = next_frame(&[SurfaceInputKind::Key {
+                code: 30,
+                pressed: true,
+            }]);
+            let refused = next_frame(&[click(&typed, "calendar.pointer.save")]);
+            assert!(find(&refused, "Synthetic 1a", ColorRole::TextPrimary).is_some());
+            let message = text(Locale::EnUs, "calendar.save_failed");
+            assert!(find(&refused, message, ColorRole::TextSecondary).is_some());
+
+            let saved = next_frame(&[click(&refused, "calendar.pointer.save")]);
+            assert!(find(&saved, "Synthetic 1a", ColorRole::TextPrimary).is_some());
+            assert!(find(&saved, message, ColorRole::TextSecondary).is_none());
+            next_frame(&[click(&saved, "calendar.pointer.back")]);
+        },
+        &[SurfaceInputKind::Key {
+            code: 1,
+            pressed: true,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 2);
+    let persisted =
+        nagi_calendar_core::snapshot::StoreSnapshot::from_bytes(&owner.snapshot.bytes).unwrap();
+    let [event] = persisted.events.as_slice() else {
+        panic!("retrying an edit must not create another event");
+    };
+    assert_eq!(event.id, original.id);
+    assert_eq!(event.draft.title, "Synthetic 1a");
+    assert_eq!(event.draft.description, original.draft.description);
+}
+
+#[test]
+fn calendar_pointer_save_does_not_retry_after_the_owner_loses_its_reply() {
+    let (snapshot, events) = stored(1, "original description");
+    let original = &events[0];
+    let (owner, ended) = run_product_with_final_inputs(
+        (320, 200),
+        MemoryOwner::failing(snapshot, &[WriteFailure::Unknown]),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let (x, y) = find(&agenda, &original.draft.title, ColorRole::TextPrimary).unwrap();
+            let detail = next_frame(&[SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: x as u16,
+                y: y as u16,
+            }]);
+            next_frame(&[click(&detail, "calendar.pointer.edit")]);
+            let form = next_frame(&[SurfaceInputKind::Key {
+                code: 30,
+                pressed: true,
+            }]);
+            assert!(find(&form, "Synthetic 1a", ColorRole::TextPrimary).is_some());
+            vec![click(&form, "calendar.pointer.save")]
+        },
+    );
+    assert!(ended.is_err());
+    assert_eq!(owner.writes, 1);
+    let persisted =
+        nagi_calendar_core::snapshot::StoreSnapshot::from_bytes(&owner.snapshot.bytes).unwrap();
+    let [event] = persisted.events.as_slice() else {
+        panic!("one confirmed owner revision must be present");
+    };
+    assert_eq!(event.id, original.id);
+    assert_eq!(event.revision, original.revision.next().unwrap());
+    assert_eq!(event.draft.title, "Synthetic 1a");
+    assert_eq!(event.draft.description, original.draft.description);
+}
+
+#[test]
+fn calendar_pointer_delete_requires_a_new_confirmation_after_an_owner_refusal() {
+    let (snapshot, events) = stored(2, "");
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::failing(snapshot, &[WriteFailure::NotApplied]),
+        |next_frame| {
+            let first_event = |frame: &InitialFrame| {
+                let (x, y) = find(frame, &events[0].draft.title, ColorRole::TextPrimary).unwrap();
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: x as u16,
+                    y: y as u16,
+                }
+            };
+            let agenda = next_frame(&[]);
+            let detail = next_frame(&[first_event(&agenda)]);
+            let question = next_frame(&[click(&detail, "calendar.pointer.delete")]);
+            let confirm = click(&question, "calendar.pointer.confirm_delete");
+            let failed = next_frame(&[confirm]);
+            assert!(find(
+                &failed,
+                text(Locale::EnUs, "calendar.save_failed"),
+                ColorRole::TextSecondary,
+            )
+            .is_some());
+            let agenda = next_frame(&[confirm, click(&failed, "calendar.pointer.back")]);
+            let detail = next_frame(&[first_event(&agenda)]);
+            let question = next_frame(&[click(&detail, "calendar.pointer.delete")]);
+            let agenda = next_frame(&[click(&question, "calendar.pointer.confirm_delete")]);
+            assert!(find(&agenda, &events[0].draft.title, ColorRole::TextPrimary).is_none());
+            assert!(find(&agenda, &events[1].draft.title, ColorRole::TextPrimary).is_some());
+        },
+        &[SurfaceInputKind::Key {
+            code: 1,
+            pressed: true,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 2);
+    let persisted =
+        nagi_calendar_core::snapshot::StoreSnapshot::from_bytes(&owner.snapshot.bytes).unwrap();
+    assert_eq!(persisted.events, [events[1].clone()]);
+}
+
+#[test]
+fn agenda_day_buttons_round_trip_without_changing_the_owner_snapshot() {
+    let (snapshot, _) = stored(2, "");
+    let bytes = snapshot.bytes.clone();
+    let (owner, ended) = run_product_with_inputs(
+        (280, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let first = next_frame(&[]);
+            let next_day = next_frame(&[click(&first, "calendar.pointer.next_day")]);
+            assert_ne!(next_day.rgba8, first.rgba8);
+            let back = next_frame(&[click(&next_day, "calendar.pointer.previous_day")]);
+            assert_eq!(back.rgba8, first.rgba8);
+
+            let previous_day = next_frame(&[click(&back, "calendar.pointer.previous_day")]);
+            assert_ne!(previous_day.rgba8, next_day.rgba8);
+            assert_ne!(previous_day.rgba8, first.rgba8);
+            let back = next_frame(&[click(&previous_day, "calendar.pointer.next_day")]);
+            assert_eq!(back.rgba8, first.rgba8);
+        },
+        &[SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 230,
+            y: 187,
+        }],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+    assert!(owner.snapshot.bytes == bytes);
+}
+
+#[test]
 fn wheel_moves_the_visible_agenda_and_detail_without_writing() {
     let (snapshot, events) = stored(5, &"agenda details ".repeat(50));
     let initial_title = &events[0].draft.title;
     let next_title = &events[3].draft.title;
-    let wheel = |x, y| SurfaceInputKind::PointerWheel {
+    let wheel = |x, y, vertical| SurfaceInputKind::PointerWheel {
         x,
         y,
         horizontal: 0,
-        vertical: -120,
+        vertical,
     };
     let escape = SurfaceInputKind::Key {
         code: 1,
@@ -301,7 +509,13 @@ fn wheel_moves_the_visible_agenda_and_detail_without_writing() {
         |next_frame| {
             let start = next_frame(&[]);
             let (x, y) = find(&start, initial_title, ColorRole::TextPrimary).unwrap();
-            let scrolled = next_frame(&[wheel(0, 0), wheel(x as u16, y as u16)]);
+            let (x, y) = (x as u16, y as u16);
+            let scrolled = next_frame(&[
+                wheel(0, 0, -120),
+                wheel(x, y, -60),
+                SurfaceInputKind::PointerMotion { x: x + 1, y },
+                wheel(x + 1, y, -60),
+            ]);
             assert_selected_row_visible(&scrolled, &events[3], "one notch moves three rows");
             let (x, y) = find(&scrolled, next_title, ColorRole::TextPrimary).unwrap();
             let detail = next_frame(&[SurfaceInputKind::PointerButton {
@@ -310,9 +524,157 @@ fn wheel_moves_the_visible_agenda_and_detail_without_writing() {
                 x: x as u16,
                 y: y as u16,
             }]);
-            let later = next_frame(&[wheel(80, 90)]);
+            let later = next_frame(&[
+                wheel(80, 90, -60),
+                SurfaceInputKind::PointerMotion { x: 81, y: 90 },
+                wheel(81, 90, -60),
+            ]);
             assert_ne!(detail.rgba8, later.rgba8);
             assert_eq!(next_frame(&[escape]).rgba8, scrolled.rgba8);
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
+fn calendar_pointer_wheel_does_not_carry_between_the_agenda_and_event_detail() {
+    let (snapshot, events) = stored(5, &"calendar details ".repeat(50));
+    let bytes = snapshot.bytes.clone();
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let (x, y) = find(&agenda, &events[0].draft.title, ColorRole::TextPrimary).unwrap();
+            let partial = |x, y| SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal: 0,
+                vertical: -60,
+            };
+            let detail = next_frame(&[
+                partial(x as u16, y as u16),
+                SurfaceInputKind::PointerButton {
+                    button: 1,
+                    pressed: true,
+                    x: x as u16,
+                    y: y as u16,
+                },
+            ]);
+            let returned = next_frame(&[partial(80, 90), click(&detail, "calendar.pointer.back")]);
+            assert_eq!(returned.rgba8, agenda.rgba8);
+            let selected = next_frame(&[
+                partial(x as u16, y as u16),
+                SurfaceInputKind::Key {
+                    code: 108,
+                    pressed: true,
+                },
+            ]);
+            assert_selected_row_visible(&selected, &events[1], "only the Down key moves one row");
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+    assert_eq!(owner.snapshot.bytes, bytes);
+}
+
+#[test]
+fn agenda_drops_a_partial_wheel_notch_when_the_pointer_leaves_its_rows() {
+    let (snapshot, events) = stored(5, "");
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let first = next_frame(&[]);
+            let (x, y) = find(&first, &events[0].draft.title, ColorRole::TextPrimary).unwrap();
+            let (x, y) = (x as u16, y as u16);
+            let partial = SurfaceInputKind::PointerWheel {
+                x,
+                y,
+                horizontal: 0,
+                vertical: -60,
+            };
+            let second = next_frame(&[
+                partial,
+                SurfaceInputKind::PointerMotion { x: 0, y },
+                SurfaceInputKind::PointerMotion { x, y },
+                partial,
+                SurfaceInputKind::Key {
+                    code: 108,
+                    pressed: true,
+                },
+            ]);
+            assert_selected_row_visible(
+                &second,
+                &events[1],
+                "only the Down key should move selection",
+            );
+        },
+        &[escape],
+    );
+    ended.unwrap();
+    assert_eq!(owner.writes, 0);
+}
+
+#[test]
+fn calendar_detail_drops_the_partial_wheel_notch_when_entering_the_toolbar() {
+    let description = (0..50)
+        .map(|index| format!("Calendar detail row {index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (snapshot, events) = stored(1, &description);
+    let escape = SurfaceInputKind::Key {
+        code: 1,
+        pressed: true,
+    };
+    let (owner, ended) = run_product_with_inputs(
+        (320, 200),
+        MemoryOwner::new(snapshot),
+        |next_frame| {
+            let agenda = next_frame(&[]);
+            let (x, y) = find(&agenda, &events[0].draft.title, ColorRole::TextPrimary).unwrap();
+            let detail = next_frame(&[SurfaceInputKind::PointerButton {
+                button: 1,
+                pressed: true,
+                x: x as u16,
+                y: y as u16,
+            }]);
+            let wheel = |vertical| SurfaceInputKind::PointerWheel {
+                x: 80,
+                y: 90,
+                horizontal: 0,
+                vertical,
+            };
+            let two_notches = next_frame(&[wheel(-240)]);
+            assert_ne!(two_notches.rgba8, detail.rgba8);
+            assert_eq!(next_frame(&[wheel(240)]).rgba8, detail.rgba8);
+
+            // An accidental notch would send a different detail frame before
+            // the expected two-notch frame, or advance the final frame past it.
+            let after_toolbar = next_frame(&[
+                wheel(-60),
+                SurfaceInputKind::PointerMotion { x: 80, y: 187 },
+                SurfaceInputKind::PointerMotion { x: 80, y: 90 },
+                wheel(-60),
+                wheel(-240),
+            ]);
+            assert!(
+                after_toolbar.rgba8 == two_notches.rgba8,
+                "leaving the detail must discard the pending half notch",
+            );
+            let returned = next_frame(&[click(&after_toolbar, "calendar.pointer.back")]);
+            assert_eq!(returned.rgba8, agenda.rgba8);
         },
         &[escape],
     );
