@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use nagi_files::localization::{self, Locale};
 use nagi_files::{
-    Actor, CancellationToken, CapabilityGrant, CapabilityRight, CapabilitySet, FileName, FilesApp,
-    FilesError, FilesErrorKind, FilesSearchProvider, FilesService, Location, SandboxProvider,
-    preview_cli, render_three_pane,
+    preview_cli, render_three_pane, Actor, CancellationToken, CapabilityGrant, CapabilityRight,
+    CapabilitySet, FileName, FilesApp, FilesError, FilesErrorKind, FilesSearchProvider,
+    FilesService, Location, LocationItem, SandboxProvider,
 };
 
 fn main() {
@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
     let search = FilesSearchProvider::default();
 
     println!(
-        "{} — sandbox: {} (host preview; Nagi target integration: not run)",
+        "{} - sandbox: {} (host preview; Nagi target integration: not run)",
         localization::text(locale, "files.title").unwrap_or("Files"),
         service.provider().sandbox_root().map_or_else(
             || "authorized directory FD".to_owned(),
@@ -170,23 +170,34 @@ fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
 }
 
 fn render(app: &FilesApp, locale: Locale) {
-    let layout = app.state.layout();
-    let here = app
-        .state
-        .breadcrumbs
-        .iter()
-        .map(|item| item.label.as_str())
-        .collect::<Vec<_>>()
-        .join(" / ");
+    let here = render_breadcrumbs(&app.state.breadcrumbs, locale);
     println!("\n{here}");
-    println!(
-        "{}",
-        render_three_pane(
-            &layout,
-            localization::text(locale, "files.empty").unwrap_or("This folder is empty."),
-            locale
-        )
-    );
+    println!("{}", render_listing(app, locale));
+}
+
+fn render_listing(app: &FilesApp, locale: Locale) -> String {
+    let layout = app.state.layout();
+    let message = match app.state.load_state {
+        nagi_files::ViewLoadState::Error(kind) => localized_error(locale, &FilesError::new(kind)),
+        _ => localization::text(locale, "files.empty")
+            .unwrap_or("This folder is empty.")
+            .to_owned(),
+    };
+    render_three_pane(&layout, &message, locale)
+}
+
+fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
+    items
+        .iter()
+        .map(|item| {
+            if item.location.is_root() {
+                localization::text(locale, "files.sidebar.home").unwrap_or(&item.label)
+            } else {
+                item.label.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 fn print_help() {
@@ -446,7 +457,7 @@ fn print_search<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuth
             record.kind,
             record
                 .size_bytes
-                .map_or("—".to_owned(), |n| format!("{n} B"))
+                .map_or("-".to_owned(), |n| format!("{n} B"))
         );
     }
     Ok(())
@@ -514,9 +525,31 @@ mod tests {
             app.state.load_state,
             ViewLoadState::Error(FilesErrorKind::PartialFailure)
         );
+        let failed_listing = render_listing(&app, Locale::EnUs);
+        let error = FilesError::new(FilesErrorKind::PartialFailure);
+        assert!(failed_listing.contains(&localized_error(Locale::EnUs, &error)));
+        assert!(!failed_listing.contains("This folder is empty."));
 
         app.refresh(&mut service).unwrap();
+        assert!(render_listing(&app, Locale::EnUs).contains("report.txt"));
         assert_eq!(app.state.entries[0].id, entry.id);
         assert_eq!(app.state.focused, None);
+    }
+
+    #[test]
+    fn render_breadcrumbs_localizes_japanese_root() {
+        let items = [
+            LocationItem {
+                label: "Home".to_owned(),
+                location: Location::root(),
+            },
+            LocationItem {
+                label: "保存資料".to_owned(),
+                location: Location::parse("保存資料").unwrap(),
+            },
+        ];
+
+        assert_eq!(render_breadcrumbs(&items, Locale::JaJp), "ホーム / 保存資料");
+        assert_eq!(render_breadcrumbs(&items, Locale::EnUs), "Home / 保存資料");
     }
 }

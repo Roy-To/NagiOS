@@ -561,6 +561,33 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_loading_tab_retires_only_that_tabs_request_and_scroll() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("request https://example.test/ja").unwrap();
+        let first = preview.state.active_tab_id().unwrap();
+        preview.command("key ctrl 20").unwrap();
+        let closing = preview.state.active_tab_id().unwrap();
+        assert_ne!(closing, first);
+        preview.command("address https://example.test/ja").unwrap();
+        preview.command("wheel -120").unwrap();
+        preview.command("request https://example.test/en").unwrap();
+        assert_eq!(preview.scroll(), 1);
+        assert!(preview.pending.contains_key(&closing));
+
+        preview.dispatch(Action::CloseTab(closing)).unwrap();
+        assert_eq!(preview.state.active_tab_id(), Some(first));
+        assert!(!preview.pending.contains_key(&closing));
+        assert!(!preview.engines.contains_key(&closing));
+        assert!(preview.pending.contains_key(&first));
+        assert_eq!(preview.url(), FIRST_PAGE);
+
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.url(), SECOND_PAGE);
+        assert!(preview.pending.is_empty());
+    }
+
+    #[test]
     fn wheel_keeps_half_notches_inside_a_page_or_list_and_reverses_at_the_edges() {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
@@ -673,7 +700,12 @@ mod tests {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
         let page = preview.frame().unwrap();
-        for command in ["key shift 28", "key shift 96", "key ctrl 28", "key ctrl shift 96"] {
+        for command in [
+            "key shift 28",
+            "key shift 96",
+            "key ctrl 28",
+            "key ctrl shift 96",
+        ] {
             preview.command(command).unwrap();
             assert_eq!(preview.url(), FIRST_PAGE, "{command}");
             assert_eq!(preview.frame().unwrap(), page);
@@ -726,6 +758,28 @@ mod tests {
         preview.key(15, true, true).unwrap();
         preview.click(42, 93).unwrap();
         assert_eq!(preview.url(), FIRST_PAGE);
+    }
+
+    #[test]
+    fn clicking_the_first_visible_history_row_uses_the_scrolled_offset() {
+        let mut preview = Preview::new();
+        for page in 1..=8 {
+            preview
+                .command(&format!("address https://example.test/{page}"))
+                .unwrap();
+        }
+        preview.command("click 24 177").unwrap();
+        preview.command("wheel -720").unwrap();
+
+        let frame = preview.frame().unwrap();
+        let selected_row_pixel = 150 * STRIDE + 295 * 4;
+        assert_eq!(
+            &frame[selected_row_pixel..selected_row_pixel + 4],
+            &[192, 223, 220, 255]
+        );
+        preview.command("click 42 93").unwrap();
+        assert_eq!(preview.url(), "https://example.test/6");
+        assert!(preview.panel.is_none());
     }
 
     #[test]

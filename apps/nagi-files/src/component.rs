@@ -55,13 +55,17 @@ where
     }
 
     pub fn navigate(&mut self, location: Location) -> Result<(), FilesError> {
-        self.last_feedback_error = None;
-        self.app.navigate(&mut self.service, location)
+        self.app.state.navigate_to(location);
+        self.refresh()
     }
 
     pub fn navigate_parent(&mut self) -> Result<bool, FilesError> {
-        self.last_feedback_error = None;
-        self.app.navigate_parent(&mut self.service)
+        let Some(parent) = self.app.state.parent_location() else {
+            self.last_feedback_error = None;
+            return Ok(false);
+        };
+        self.navigate(parent)?;
+        Ok(true)
     }
 
     /// Creates a folder through FilesService. If creation succeeds but the
@@ -405,6 +409,11 @@ where
         locale: Locale,
     ) {
         let content_bounds = self.content_bounds(bounds);
+        let empty_message = if matches!(self.app.state.load_state, crate::ViewLoadState::Error(_)) {
+            ""
+        } else {
+            empty_message
+        };
         draw_three_pane(
             canvas,
             content_bounds,

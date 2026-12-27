@@ -295,11 +295,11 @@ fn draw_lines(
 ) -> i32 {
     let room = ((bottom - y) / LINE_PITCH).max(0) as usize;
     for (index, line) in lines.iter().take(room).enumerate() {
-        if index + 1 == room && lines.len() > room {
+        if index + 1 == room && lines.len() > room && width >= width_of("...") {
             let line = format!("{}...", fitting_start(line, width - width_of("...")));
             canvas.text(MARGIN, y, &line, role);
         } else {
-            canvas.text(MARGIN, y, line, role);
+            canvas.text(MARGIN, y, fitting_start(line, width), role);
         }
         y += LINE_PITCH;
     }
@@ -374,17 +374,17 @@ fn row_text_width(width: i32) -> i32 {
 }
 
 fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
-    if row.selected {
+    let (x, room) = (MARGIN + 5, row_text_width(width));
+    let title = visible_title(row.title, room);
+    if row.selected && title.is_some() {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
     }
-    let (x, room) = (MARGIN + 5, row_text_width(width));
     let title_role = if row.enabled {
         ColorRole::TextPrimary
     } else {
         ColorRole::TextSecondary
     };
-    let title = visible_title(row.title, room);
     if let Some(title) = &title {
         canvas.text(x, y + 3, title, title_role);
     }
@@ -418,7 +418,7 @@ fn wrap(value: &str, width: i32) -> Vec<String> {
 /// Put as many keys on a line as fit, without breaking one of them.
 fn wrap_keys(keys: &[String], width: i32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for key in keys {
+    for key in keys.iter().filter(|key| width_of(key) <= width) {
         match lines.last_mut() {
             Some(line) if width_of(line) + width_of("  ") + width_of(key) <= width => {
                 line.push_str("  ");
@@ -445,7 +445,11 @@ fn shortened(value: &str, width: i32) -> String {
     if width_of(value) <= width {
         return value.to_owned();
     }
-    format!("{}...", fitting_start(value, width - width_of("...")))
+    let ellipsis_width = width_of("...");
+    if width < ellipsis_width {
+        return fitting_start(value, width).to_owned();
+    }
+    format!("{}...", fitting_start(value, width - ellipsis_width))
 }
 
 fn width_of(value: &str) -> i32 {

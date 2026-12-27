@@ -113,6 +113,24 @@ impl FilesCanvas for FilesCanvasCapture {
 }
 
 #[test]
+fn host_preview_search_displays_unknown_size_with_a_supported_placeholder() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("report-folder")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"body").unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate",
+        b"search report\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("Minagi Files - sandbox:"), "{stdout}");
+    assert!(stdout.contains("report-folder  (Folder, -)"), "{stdout}");
+    assert!(stdout.contains("report.txt  (File, 4 B)"), "{stdout}");
+}
+
+#[test]
 fn host_preview_saves_and_reopens_the_focused_file_in_one_session() {
     const FILE_NAME: &str = "draft.txt";
     const ORIGINAL: &str = "original body\n";
@@ -525,4 +543,21 @@ fn host_preview_clears_moved_selection_after_nested_parent_return() {
         .join(CHILD)
         .join(SIBLING_NAME)
         .is_file());
+}
+
+#[test]
+fn host_preview_displays_empty_only_after_a_successful_directory_read() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("available")).unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "enumerate",
+        b"cd missing\nup\ncd available\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let (_, after_missing) = stdout.split_once("Home / missing").unwrap();
+    let (failed, after_available) = after_missing.split_once("Home / available").unwrap();
+    assert!(!failed.contains("This folder is empty."), "{failed}");
+    assert!(after_available.contains("This folder is empty."), "{after_available}");
 }
