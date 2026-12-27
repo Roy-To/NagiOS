@@ -110,3 +110,22 @@ class PointerLaunchTests(unittest.TestCase):
             call.move_pointer(274, 190), baseline, call.click_pointer(),
             call.settle(Path("report/05-calendar-closed.png"), require_stable=True),
         ])
+
+    def test_files_pointer_path_creates_a_folder_and_closes(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        runner.exercise_files(guest)
+        runner.close_to_desktop(guest, "files")
+        baseline = call.settle(Path("fixture/pending.png"),
+                               require_stable=True, accept_unchanged=True)
+        self.assertEqual(guest.mock_calls, [
+            call.move_pointer(202, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/01-files-folder-form.png"), require_stable=True),
+            call.type(flow.FOLDER),
+            call.settle(Path("report/02-files-folder-name.png"), require_stable=True),
+            call.move_pointer(235, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/03-files-created.png"), require_stable=True),
+            call.move_pointer(290, 190), baseline, call.click_pointer(),
+            call.settle(Path("report/04-files-closed.png"), require_stable=True),
+        ])

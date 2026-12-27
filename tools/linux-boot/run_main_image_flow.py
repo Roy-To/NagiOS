@@ -36,6 +36,8 @@ FAILURE_MARKERS = ("Kernel panic - not syncing:", "nagi-init: startup failed")
 # Release Desktop tile centers, in the guest's 320 × 200 logical surface.
 DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
                  "settings": (264, 59), "home": (56, 139)}
+# Close controls in the Calendar and Files bottom rows at 320 × 200.
+POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
 
 
 class FlowError(RuntimeError):
@@ -316,11 +318,7 @@ class Flow:
         self.reopen(guest, "calendar")
 
         self.opened["files"] = self.opened_app(guest, "files", "files", "Files opened", advance=True)
-        guest.keys("n")
-        guest.pause()
-        guest.type(FOLDER)
-        guest.keys("ret")
-        self.shot(guest, "files-created", "Files item created")
+        self.exercise_files(guest)
         self.reopen(guest, "files")
 
         self.opened_app(guest, "settings", "settings", "Settings opened", advance=True)
@@ -354,6 +352,23 @@ class Flow:
             guest.keys("esc")
             guest.pause()
 
+    def exercise_files(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # The normal bottom row has seven slots, with New in the fifth.
+            self.click_after_stable_frame(guest, (202, 190))
+            self.shot(guest, "files-folder-form", "Files new folder opened by pointer", require_stable=True)
+        else:
+            guest.keys("n")
+            guest.pause()
+        guest.type(FOLDER)
+        if self.pointer_launch:
+            self.shot(guest, "files-folder-name", "Files folder name typed", require_stable=True)
+            # The name form has two slots; Apply occupies the right slot.
+            self.click_after_stable_frame(guest, (235, 190))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "files-created", "Files item created", require_stable=self.pointer_launch)
+
     def exercise_settings(self, guest: Guest) -> None:
         if self.pointer_launch:
             # Product Settings rows have a top of 24 and a 20-pixel pitch.
@@ -369,12 +384,12 @@ class Flow:
         guest.pause()
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
-        pointer_close = self.pointer_launch and app == "calendar"
-        if pointer_close:
-            self.click_after_stable_frame(guest, (274, 190))
-        else:
+        close_point = POINTER_CLOSE.get(app) if self.pointer_launch else None
+        if close_point is None:
             guest.keys("esc")
-        self.shot(guest, f"{app}-closed", f"{app} closed", require_stable=pointer_close)
+        else:
+            self.click_after_stable_frame(guest, close_point)
+        self.shot(guest, f"{app}-closed", f"{app} closed", require_stable=close_point is not None)
 
     def reopen(self, guest: Guest, app: str) -> None:
         self.close_to_desktop(guest, app)
@@ -473,7 +488,7 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--pointer-launch", action="store_true",
-                        help="click Desktop tiles and Calendar and Settings controls")
+                        help="use the pointer for Desktop tiles and supported app controls")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
     result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale,
