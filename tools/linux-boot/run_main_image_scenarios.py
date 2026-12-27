@@ -7,6 +7,8 @@ key presses, keeps a PNG of every stage and then reads the Data image itself
 on-disk text is what the user typed.
 
 Scenarios:
+  files-move  duplicate a folder, then move the copy and verify its inode on
+              the same Data disk after reopening the app.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -54,7 +56,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from main_image_data import DataError, DataView, read_data, repairs
+from main_image_data import DataError, DataView, read_data, read_files_inodes, repairs
 from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
@@ -180,8 +182,93 @@ class Scenario:
         guest.type(new)
 
 
+def files_move(s: Scenario) -> dict[str, bool]:
+    source = "z-m23-source"
+    copy = f"{source} copy"
+    parent = "a-m23-destination"
+    moved = f"{parent}/{copy}"
+
+    def open_files(guest: Guest) -> None:
+        guest.keys("ret")  # Notes
+        s.shot(guest, "notes", "Notes opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar", "Calendar opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files", "Files opened")
+
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        open_files(guest)
+        for name in (parent, source):
+            guest.keys("n")
+            guest.pause()
+            guest.type(name)
+            guest.keys("ret")
+            guest.pause()
+        guest.keys("end")
+        guest.pause()
+        guest.keys("d")
+        s.shot(guest, "files-duplicate", "Folder duplicated with the Files shortcut")
+    finally:
+        guest.stop()
+
+    before = read_files_inodes(s.data, (parent,))
+    if source not in before or copy not in before or before[source] == before[copy] or moved in before:
+        return {"M23.01 duplicate materialized as a separate directory": False}
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-after-duplicate")
+        open_files(guest)
+        guest.keys("end")  # The copy sorts last in the fresh root listing.
+        guest.pause()
+        guest.keys("m")
+        guest.pause()
+        guest.type(parent)
+        guest.keys("ret")
+        s.shot(guest, "files-move", "Duplicate moved to the destination folder")
+        guest.keys("home")
+        guest.pause()
+        guest.keys("ret")
+        s.shot(guest, "files-move-reopen", "Destination folder reopened")
+    finally:
+        guest.stop()
+
+    after = read_files_inodes(s.data, (parent,))
+    return {
+        "M23.01 duplicate materialized as a separate directory": True,
+        "M23.01 move changes the directory location": (
+            copy not in after and moved in after and after.get(source) == before[source]
+        ),
+        "M23.03 same-volume move retains the owner inode": (
+            copy not in after and after.get(moved) == before[copy]
+        ),
+    }
+
+
 def edits(s: Scenario) -> dict[str, bool]:
     checks: dict[str, bool] = {}
+    original_record: tuple[str, int, tuple[str | None, ...]] | None = None
+
+    def observe_original_note(view: DataView) -> bool:
+        nonlocal original_record
+        original = view.note("draft title")
+        if original is None or original.deleted or original.body != "first body":
+            return False
+        object_id = next(key for key, note in view.notes.items() if note is original)
+        revisions = tuple(view.history.get(object_id, ()))
+        digests = tuple(note.stored_record_sha256 for note in revisions)
+        if not digests or None in digests or digests[-1] != original.stored_record_sha256:
+            return False
+        original_record = (object_id, original.revision, digests)
+        return True
+
     guest = s.boot()
     try:
         s.register(guest)
@@ -207,6 +294,7 @@ def edits(s: Scenario) -> dict[str, bool]:
         guest.type("first body")
         guest.keys("ret")
         guest.pause()
+        s.peek("original note saved before the edit", observe_original_note)
         guest.keys("ret")  # edit the title
         guest.pause()
         s.replace(guest, "draft title", "Edited title")
@@ -350,11 +438,24 @@ def edits(s: Scenario) -> dict[str, bool]:
 
     view = read_data(s.data)
     edited = view.note("Edited title")
+    revisions_unchanged = False
+    if original_record is not None and edited is not None:
+        object_id, original_revision, old_digests = original_record
+        saved_revisions = view.history.get(object_id, [])
+        revisions_unchanged = (
+            view.notes.get(object_id) is edited and not edited.deleted
+            and edited.revision > original_revision
+            and edited.stored_record_sha256 is not None and bool(saved_revisions)
+            and saved_revisions[-1].stored_record_sha256 == edited.stored_record_sha256
+            and tuple(note.stored_record_sha256 for note in saved_revisions[:len(old_digests)])
+            == old_digests
+        )
     restored = view.note("restore note")
     gone = view.note("gone note")
     checks.update({
         "note title and body edited": edited is not None and edited.body == "edited body"
         and not edited.deleted and view.note("draft title") is None,
+        "original note revisions unchanged after edit and reboot": revisions_unchanged,
         # A restore counts only if Data showed the move to the trash first.
         "restored note kept": restored is not None and not restored.deleted
         and any(note.deleted for note in view.revisions("restore note"))
@@ -1026,7 +1127,7 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
 INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
-    "edits": edits, "power-cut": power_cut, "data-full": data_full,
+    "files-move": files_move, "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
 }
 
@@ -1038,6 +1139,7 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
     s = Scenario(bundle, output, locale, run=private_run)
     result: dict = {"scope": "development_guest", "scenario": name,
                     "locale": locale, "steps": s.steps,
+                    "release_accepted": False,
                     "note": "Scheduled check of main. Not 0.2 release acceptance."}
     try:
         result.update(evidence(bundle, expected_source))
@@ -1091,9 +1193,10 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
+    parser.add_argument("--source", help="expected bundle source commit for a pinned run")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
-    expected_source = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+    expected_source = args.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
     ).strip()
     result = run_scenario(

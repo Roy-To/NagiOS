@@ -2,13 +2,12 @@ name: Files M28 real AI four-app measurement
 
 on:
   pull_request:
+    # Shared boot helpers also support ordinary development checks without a model.
+    # Only changes to the dedicated measurement harness should start this job.
     paths:
-      - '.github/workflows/files-m28-real-ai.yml'
       - 'tools/linux-boot/m28_real_ai*'
       - 'tools/linux-boot/run_m28_real_ai.py'
       - 'tools/linux-boot/test_*m28*'
-      - 'tools/linux-boot/run_main_image_baseline.py'
-      - 'tools/linux-boot/run_main_image_flow.py'
 
 permissions:
   contents: read

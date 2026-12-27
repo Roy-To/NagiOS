@@ -56,6 +56,22 @@ def main() -> None:
                     f"FAIL schema did not reject a line ending at version: {version + line_ending!r}"
                 )
 
+    maximum = 2**64 - 1
+    # Compare each core component with the SDK's inclusive range. Large
+    # numeric prerelease and build identifiers retain their SemVer meaning.
+    boundaries = (0, 10**19 - 1, 10**19, maximum - 1, maximum, maximum + 1, 10**20)
+    for index in range(3):
+        for number in boundaries:
+            parts = ["1", "2", "3"]
+            parts[index] = str(number)
+            version = ".".join(parts) + f"-{maximum + 1}+build.{maximum + 1}"
+            document = dict(example, version=version)
+            errors = list(validator.iter_errors(document))
+            if (not errors) != (number <= maximum) or any(
+                tuple(error.path) != ("version",) for error in errors
+            ):
+                raise SystemExit(f"FAIL schema disagrees with the SDK version range: {version}")
+
     for uri in (
         "appres://icon.svg",
         "appres://.icon.svg",

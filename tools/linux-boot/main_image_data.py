@@ -223,6 +223,8 @@ class Note:
     body: str
     deleted: bool
     revision: int
+    # Use explicitly for revision preservation; ordinary comparisons use the visible note.
+    stored_record_sha256: str | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -257,7 +259,7 @@ class DataView:
         return title in calendar_titles(self.calendar)
 
 
-def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, bytes], bytes]] | None:
+def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, bytes], bytes, str]] | None:
     """Read the length-framed revision history from the profile index."""
     payload = memoryview(store)
     if store.startswith(SNAPSHOT_MAGIC):
@@ -332,7 +334,7 @@ def _profile_note_history(store: bytes) -> list[tuple[int, int, dict[bytes, byte
         actual = tuple(fields.get(field) for field in (b"object-id", b"revision", b"body-byte-length"))
         if actual != expected or b"title" not in fields or fields.get(b"deleted") not in (b"true", b"false"):
             raise DataError("profile Notes record metadata disagrees with its payload")
-        history.append((object_id, revision, fields, body))
+        history.append((object_id, revision, fields, body, hashlib.sha256(record).hexdigest()))
         previous_id, previous_revision = object_id, revision
     if offset != len(payload):
         raise DataError("profile Notes index has trailing bytes")
@@ -344,7 +346,7 @@ def profile_note_records(store: bytes) -> list[tuple[bytes, bytes]] | None:
     history = _profile_note_history(store)
     if history is None:
         return None
-    latest = {object_id: (fields, body) for object_id, _, fields, body in history}
+    latest = {object_id: (fields, body) for object_id, _, fields, body, _ in history}
     return [(fields[b"title"], body) for fields, body in latest.values()
             if fields[b"deleted"] == b"false"]
 
@@ -363,7 +365,8 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
             body=BLOCK_ID.sub("", body.decode()).strip("\n"),
             deleted=fields[b"deleted"] == b"true",
             revision=revision,
-        )) for object_id, revision, fields, body in history]
+            stored_record_sha256=digest,
+        )) for object_id, revision, fields, body, digest in history]
 
     records = []
     for match in NOTES_HEADER.finditer(payload):
@@ -400,6 +403,45 @@ def read_data(image: Path) -> DataView:
         except (subprocess.CalledProcessError, UnicodeDecodeError, KeyError, ValueError) as error:
             # A copy taken while the guest writes can hold a half-written record.
             raise DataError(f"could not read the saved data: {error}") from error
+
+
+def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
+    """Read ext4 directory inodes from a repaired copy of a single-profile fixture."""
+    with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
+        scratch = Path(directory) / "data.raw"
+        shutil.copyfile(image, scratch)
+        fsck = subprocess.run(["e2fsck", "-fy", str(scratch)], capture_output=True, text=True)
+        if fsck.returncode > 1 or repairs(fsck.stdout):
+            raise DataError("Files inode readback requires an undamaged ext4 image")
+
+        def directories(path: str) -> dict[str, int]:
+            listing = subprocess.run(
+                ["debugfs", "-R", f"ls -p {path}", str(scratch)],
+                check=True, capture_output=True, text=True,
+            )
+            if not listing.stdout.startswith("/"):
+                raise DataError("could not list Files fixture directory")
+            result = {}
+            for line in listing.stdout.splitlines():
+                entry = re.fullmatch(r"/([1-9][0-9]*)/04[0-7]{4}/[0-9]+/[0-9]+/([^/]+)//", line)
+                if entry and entry[2] not in (".", "..", ".nagi-files"):
+                    result[entry[2]] = int(entry[1])
+            return result
+
+        profiles = directories("/profile-files-v1")
+        if len(profiles) != 1:
+            raise DataError("Files inode readback requires exactly one development profile")
+        profile = next(iter(profiles))
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
+            raise DataError("unexpected Files fixture profile name")
+        root = f"/profile-files-v1/{profile}/root"
+        result = directories(root)
+        for parent in parents:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
+                raise DataError("missing Files fixture parent")
+            result.update({f"{parent}/{name}": inode
+                           for name, inode in directories(f"{root}/{parent}").items()})
+        return result
 
 
 def repairs(report: str) -> list[str]:
