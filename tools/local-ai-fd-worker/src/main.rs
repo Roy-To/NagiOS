@@ -101,8 +101,8 @@ fn send_terminal(
     state: &mut Lifecycle,
     id: u64,
     reply: Terminal,
+    now: Instant,
 ) -> Result<(), FrameError> {
-    let now = Instant::now();
     if !state.approve(id, reply, now) {
         return Err(FrameError::Invalid);
     }
@@ -116,11 +116,57 @@ fn send_terminal(
     sent
 }
 
+fn observe_deadline(
+    state: &mut Lifecycle,
+    id: u64,
+    now: Instant,
+) -> Result<Option<Failure>, FrameError> {
+    match state.expire(now) {
+        Some(Stop::WorkDeadline(active)) if active == id => Ok(Some(Failure::Deadline)),
+        Some(_) => Err(FrameError::Io(io::ErrorKind::TimedOut.into())),
+        None => Ok(None),
+    }
+}
+
+fn finish_work(
+    stream: &UnixStream,
+    state: &mut Lifecycle,
+    id: u64,
+    cancelling: Option<Failure>,
+    result: Result<String, Failure>,
+    now: Instant,
+) -> Result<(), FrameError> {
+    let reason = observe_deadline(state, id, now)?.or(cancelling);
+    if let Some(reason) = reason {
+        if !state.confirm_stopped(id, now) {
+            return Err(FrameError::Io(io::ErrorKind::TimedOut.into()));
+        }
+        return send(
+            stream,
+            id,
+            Message::Terminal(Terminal::Failed(reason)),
+            now + SEND_BUDGET,
+        );
+    }
+
+    let reply = match result {
+        Ok(answer) => Terminal::Answer(answer),
+        Err(reason) => Terminal::Failed(reason),
+    };
+    send_terminal(stream, state, id, reply, now)
+}
+
 fn serve(
     stream: &UnixStream,
     incoming: &mpsc::Receiver<Incoming>,
     model: File,
     size: u64,
+    start_engine: impl Fn(
+        File,
+        u64,
+        String,
+        Arc<AtomicBool>,
+    ) -> thread::JoinHandle<Result<String, Failure>>,
 ) -> Result<(), FrameError> {
     let mut state = Lifecycle::default();
     loop {
@@ -144,24 +190,25 @@ fn serve(
             Message::Stage(Stage::LoadingModel),
             deadline.min(Instant::now() + SEND_BUDGET),
         )?;
-        let work = thread::spawn(move || native::infer(file, size, prompt, &worker_cancel));
+        let work = start_engine(file, size, prompt, worker_cancel);
         let mut cancelling = None;
         loop {
+            let command = incoming.recv_timeout(POLL);
             let now = Instant::now();
-            match state.expire(now) {
-                Some(Stop::WorkDeadline(active)) if active == id => {
+            match observe_deadline(&mut state, id, now) {
+                Ok(Some(reason)) => {
                     cancel.store(true, Ordering::Release);
-                    cancelling = Some(Failure::Deadline);
+                    cancelling = Some(reason);
                 }
-                Some(_) => {
+                Ok(None) => {}
+                Err(error) => {
                     cancel.store(true, Ordering::Release);
-                    return Err(FrameError::Io(io::ErrorKind::TimedOut.into()));
+                    return Err(error);
                 }
-                None => {}
             }
-            match incoming.recv_timeout(POLL) {
+            match command {
                 Ok(Ok(Some((incoming_id, Message::Client(Client::Cancel))))) => {
-                    if state.cancel(incoming_id, Instant::now()).is_some() {
+                    if state.cancel(incoming_id, now).is_some() {
                         cancel.store(true, Ordering::Release);
                         cancelling = Some(Failure::Cancelled);
                     }
@@ -182,27 +229,6 @@ fn serve(
                         return Err(error);
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) if work.is_finished() => {
-                    let result = work.join().map_err(|_| FrameError::Invalid)?;
-                    if let Some(reason) = cancelling {
-                        if !state.confirm_stopped(id, Instant::now()) {
-                            return Err(FrameError::Io(io::ErrorKind::TimedOut.into()));
-                        }
-                        send(
-                            stream,
-                            id,
-                            Message::Terminal(Terminal::Failed(reason)),
-                            Instant::now() + SEND_BUDGET,
-                        )?;
-                    } else {
-                        let reply = match result {
-                            Ok(answer) => Terminal::Answer(answer),
-                            Err(reason) => Terminal::Failed(reason),
-                        };
-                        send_terminal(stream, &mut state, id, reply)?;
-                    }
-                    break;
-                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     state.revoke();
@@ -217,6 +243,11 @@ fn serve(
                     cancel.store(true, Ordering::Release);
                     return Err(error);
                 }
+            }
+            if work.is_finished() {
+                let result = work.join().map_err(|_| FrameError::Invalid)?;
+                finish_work(stream, &mut state, id, cancelling, result, Instant::now())?;
+                break;
             }
         }
     }
@@ -233,7 +264,9 @@ fn run() -> Result<(), FrameError> {
             break;
         }
     });
-    let result = serve(&stream, &recv, model, size);
+    let result = serve(&stream, &recv, model, size, |file, size, prompt, cancel| {
+        thread::spawn(move || native::infer(file, size, prompt, &cancel))
+    });
     let _ = stream.shutdown(Shutdown::Both);
     drop(recv);
     reader.join().map_err(|_| FrameError::Invalid)?;
@@ -254,6 +287,73 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn queued_input_does_not_delay_a_completed_request() {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let (send, recv) = mpsc::channel();
+        for (id, request) in [
+            (1, Client::Start("first".into())),
+            (99, Client::Cancel),
+            (2, Client::Start("second".into())),
+        ] {
+            send.send(Ok(Some((id, Message::Client(request))))).unwrap();
+        }
+        send.send(Ok(None)).unwrap();
+        let model = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let size = model.metadata().unwrap().len();
+        serve(&server, &recv, model, size, |_, _, prompt, _| {
+            let work = thread::spawn(move || Ok(prompt));
+            while !work.is_finished() {
+                thread::yield_now();
+            }
+            work
+        })
+        .unwrap();
+
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            Some((1, Message::Stage(Stage::LoadingModel)))
+        ));
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            Some((1, Message::Terminal(Terminal::Answer(answer)))) if answer == "first"
+        ));
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            Some((2, Message::Stage(Stage::LoadingModel)))
+        ));
+    }
+
+    #[test]
+    fn completion_at_the_work_deadline_returns_deadline_and_allows_a_retry() {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let now = Instant::now();
+        let mut state = Lifecycle::default();
+        assert_eq!(state.start(1, now), Admission::Accepted);
+        finish_work(&server, &mut state, 1, None, Ok("late".into()), now).unwrap();
+
+        assert_eq!(
+            state.start(2, now + Duration::from_secs(1)),
+            Admission::Accepted
+        );
+        finish_work(&server, &mut state, 2, None, Ok("retry".into()), now).unwrap();
+
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            Some((1, Message::Terminal(Terminal::Failed(Failure::Deadline))))
+        ));
+        assert!(matches!(
+            read_frame(&mut peer).unwrap(),
+            Some((2, Message::Terminal(Terminal::Answer(answer)))) if answer == "retry"
+        ));
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn a_partial_reply_cannot_resume_after_its_deadline() {
