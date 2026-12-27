@@ -1390,7 +1390,10 @@ fn sandbox_agent_duplicate_reports_completion_log_failure_after_a_confirmed_copy
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].result, ActivityOutcome::Started);
+    assert_eq!(events[0].target_resources.as_slice(), &[source.id]);
     assert_eq!(events[1].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[1].target_resources, operation.affected);
+    assert_eq!(events[1].target_resources.as_slice(), &[copy.id]);
     assert!(events.iter().all(|event| {
         event.transaction_id == operation.transaction_id && event.action_id == "files.duplicate"
     }));

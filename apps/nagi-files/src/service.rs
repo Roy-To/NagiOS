@@ -733,7 +733,6 @@ where
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.create_folder(parent, name) {
             Ok(entry) => {
-                intent.affected.push(entry.id);
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
             }
@@ -1245,7 +1244,7 @@ where
         if intent.actor != Actor::Agent {
             return Ok(());
         }
-        match self.record_activity(intent, ActivityOutcome::Started) {
+        match self.record_activity(intent, &intent.affected, ActivityOutcome::Started) {
             HookStatus::Recorded => Ok(()),
             HookStatus::Unavailable => Err(FilesError::new(FilesErrorKind::ActivityUnavailable)),
             HookStatus::Failed(_) => Err(FilesError::new(FilesErrorKind::ActivityFailure)),
@@ -1259,7 +1258,7 @@ where
         affected: Vec<ResourceId>,
         checkpoint: HookStatus,
     ) -> OperationResult {
-        let activity = self.record_activity(intent, ActivityOutcome::Succeeded);
+        let activity = self.record_activity(intent, &affected, ActivityOutcome::Succeeded);
         OperationResult {
             transaction_id: intent.transaction_id,
             action_id: intent.kind.action_id(),
@@ -1272,12 +1271,17 @@ where
     }
 
     fn failure(&mut self, intent: &OperationIntent, error: &FilesError) {
-        let _ = self.record_activity(intent, ActivityOutcome::Failed(error.kind));
+        let _ = self.record_activity(
+            intent,
+            &intent.affected,
+            ActivityOutcome::Failed(error.kind),
+        );
     }
 
     fn record_activity(
         &mut self,
         intent: &OperationIntent,
+        target_resources: &[ResourceId],
         outcome: ActivityOutcome,
     ) -> HookStatus {
         let Some(sink) = self.activity.as_mut() else {
@@ -1290,7 +1294,7 @@ where
             action_id: intent.kind.action_id(),
             source: intent.source.clone(),
             destination: intent.destination.clone(),
-            target_resources: intent.affected.clone(),
+            target_resources: target_resources.to_vec(),
             timestamp_epoch_seconds: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64),
