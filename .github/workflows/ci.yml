@@ -274,6 +274,7 @@ jobs:
           files_owner_cargo=$(command -v cargo)
           test_names=(
             owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes
+            owner_scoped_copy_and_duplicate_require_reconciliation_after_readback_failure
             owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity
             owner_scoped_search_filters_denied_matches_without_indexing_payload
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
