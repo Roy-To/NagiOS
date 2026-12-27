@@ -800,31 +800,21 @@ fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
 
     let host = IntegratedHost::new().unwrap();
     let note = create_note(&host, "Activity target note", "opened from Activity");
-    let event = {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let state = host.history.state.lock().unwrap();
-            let event = state
-                .activity
-                .query_visible(
-                    ActivityQuery::default(),
-                    crate::PREVIEW_USER,
-                    &PreviewActivityPolicy,
-                )
-                .find(|event| event.targets().any(|target| target == note.id))
-                .cloned();
-            drop(state);
-            if let Some(event) = event {
-                break event;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "created note Activity event was not recorded"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-    };
     host.notes.close_note(note.id).unwrap();
+    let event = host
+        .history
+        .state
+        .lock()
+        .unwrap()
+        .activity
+        .query_visible(
+            ActivityQuery::default().target(note.id),
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+        )
+        .find(|event| event.action() == ActionKind::ObjectCreated)
+        .cloned()
+        .expect("created note Activity event was not recorded");
 
     let ledger = SnapshotLedger(event.clone());
     let mut opener = RealNotesOpener {
@@ -867,6 +857,44 @@ fn activity_target_opens_the_real_notes_resource_after_policy_checks() {
         Err(TargetOpenError::Denied(FailureCode::PermissionDenied))
     );
     assert!(denied.opened.is_none());
+
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert_ne!(other_user, crate::PREVIEW_USER);
+    let absent = EventId::new(event.id().get() + 1).unwrap();
+    for event_id in [event.id(), absent] {
+        assert_eq!(
+            open_event_target(
+                &ledger,
+                event_id,
+                0,
+                other_user,
+                &PreviewActivityPolicy,
+                &AllowOnlyNote(note.id),
+                &mut denied,
+            ),
+            Err(TargetOpenError::EventUnavailable)
+        );
+        assert!(denied.opened.is_none());
+    }
+
+    host.notes.delete_note(note.id).unwrap();
+    let mut deleted = RealNotesOpener {
+        notes: &host.notes,
+        opened: None,
+    };
+    assert_eq!(
+        open_event_target(
+            &ledger,
+            event.id(),
+            0,
+            crate::PREVIEW_USER,
+            &PreviewActivityPolicy,
+            &AllowOnlyNote(note.id),
+            &mut deleted,
+        ),
+        Err(TargetOpenError::Denied(FailureCode::MissingObject))
+    );
+    assert!(deleted.opened.is_none());
 }
 
 #[test]

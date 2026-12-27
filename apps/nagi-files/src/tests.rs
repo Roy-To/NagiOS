@@ -1198,6 +1198,130 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
         .is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn workspace_actions_use_the_same_resource_across_sandbox_rename_and_reopen() {
+    let temp = TempSandbox::new();
+    let source = Location::parse("project.txt").unwrap();
+    fs::write(temp.path().join(source.as_str()), b"kept body").unwrap();
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let open = || {
+        FilesService::new(SandboxProvider::new(temp.path()).unwrap(), full_capabilities())
+            .with_workspace_sink(workspace.clone())
+    };
+    let mut service = open();
+    let original = service.metadata(&source).unwrap();
+    let added = FilesActionApi::execute(
+        &mut service,
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        added,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    let (renamed, _) = service
+        .rename(&original, &FileName::parse("new name.txt").unwrap(), Actor::User)
+        .unwrap();
+    drop(service);
+
+    let mut reopened = open();
+    let current = reopened.metadata(&renamed.child_location()).unwrap();
+    assert_eq!(current.id, original.id);
+    let removed = FilesActionApi::execute(
+        &mut reopened,
+        FilesActionCall::RemoveFromWorkspace {
+            resource: current.clone(),
+            workspace_id: "project".into(),
+        },
+        Actor::User,
+    )
+    .unwrap();
+    assert!(matches!(
+        removed,
+        FilesActionResponse::WorkspaceReference(result) if result.reference == HookStatus::Recorded
+    ));
+    assert!(references.lock().unwrap().is_empty());
+    assert_eq!(reopened.read_file(&current.child_location()).unwrap(), b"kept body");
+}
+
+#[test]
+fn workspace_actions_reject_a_stale_selection_after_same_name_replacement() {
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let mut service = memory_service().with_workspace_sink(workspace);
+    let location = Location::parse("project.txt").unwrap();
+    let original = service.provider_mut().insert_file(&location, b"original").unwrap();
+    service.add_to_workspace(&original, "project", Actor::User).unwrap();
+    let (trashed, _) = service.trash(&original, Actor::User).unwrap();
+    let replacement = service.provider_mut().insert_file(&location, b"replacement").unwrap();
+
+    for call in [
+        FilesActionCall::AddToWorkspace {
+            resource: original.clone(),
+            workspace_id: "another project".into(),
+        },
+        FilesActionCall::RemoveFromWorkspace {
+            resource: original.clone(),
+            workspace_id: "project".into(),
+        },
+    ] {
+        assert_eq!(
+            FilesActionApi::execute(&mut service, call, Actor::User).unwrap_err().kind,
+            FilesErrorKind::Conflict
+        );
+    }
+    assert_eq!(*references.lock().unwrap(), [("project".into(), original.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, replacement.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"replacement");
+    assert_eq!(service.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
+fn workspace_remove_refusal_is_recorded_and_preserves_the_existing_reference() {
+    struct AddOnly(WorkspaceRecorder);
+
+    impl WorkspaceReferenceSink for AddOnly {
+        fn add_reference(&mut self, workspace: &str, id: crate::ResourceId) -> Result<(), String> {
+            self.0.add_reference(workspace, id)
+        }
+    }
+
+    let workspace = WorkspaceRecorder::default();
+    let references = workspace.0.clone();
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let mut service = memory_service()
+        .with_workspace_sink(AddOnly(workspace))
+        .with_activity_sink(activity);
+    let location = Location::parse("project.txt").unwrap();
+    let entry = service.provider_mut().insert_file(&location, b"content").unwrap();
+    service.add_to_workspace(&entry, "project", Actor::User).unwrap();
+
+    let error = service
+        .remove_from_workspace(&entry, "project", Actor::User)
+        .unwrap_err();
+    assert_eq!(error.kind, FilesErrorKind::WorkspaceUnavailable);
+    assert_eq!(*references.lock().unwrap(), [("project".into(), entry.id)]);
+    assert_eq!(service.metadata(&location).unwrap().id, entry.id);
+    assert_eq!(service.read_file(&location).unwrap(), b"content");
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].result, ActivityOutcome::Succeeded);
+    assert_eq!(events[1].action_id, "files.remove_from_workspace");
+    assert_eq!(
+        events[1].result,
+        ActivityOutcome::Failed(FilesErrorKind::WorkspaceUnavailable)
+    );
+}
+
 #[test]
 fn workspace_action_reports_missing_provider_without_changing_resource() {
     let mut service = memory_service();
@@ -2006,6 +2130,74 @@ fn files_component_refresh_shows_external_entry_and_keeps_selection_inspector() 
         .iter()
         .any(|text| text.contains("c-current.txt")));
     assert!(canvas.texts.iter().any(|text| text == "a-first.txt"));
+}
+
+#[test]
+fn files_component_displays_failed_navigation_until_a_successful_read() {
+    let temp = TempSandbox::new();
+    fs::create_dir(temp.path().join("available")).unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::root());
+    let missing = Location::parse("missing").unwrap();
+    let failure = component.navigate(missing).unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::NotFound);
+    let mut canvas = FilesComponentCanvas::default();
+    let bounds = FilesCanvasRect::new(0, 0, 640, 360);
+    let error = localization::error_message(Locale::EnUs, &failure);
+    component.draw(&mut canvas, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(canvas.texts.contains(&error));
+    assert!(!canvas.texts.iter().any(|text| text == "This folder is empty."));
+
+    component.clear_selection();
+    let mut after_clear = FilesComponentCanvas::default();
+    component.draw(&mut after_clear, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(after_clear.texts.contains(&error));
+    assert!(!after_clear.texts.iter().any(|text| text == "This folder is empty."));
+
+    assert!(component.navigate_parent().unwrap());
+    let mut recovered = FilesComponentCanvas::default();
+    component.draw(
+        &mut recovered,
+        bounds,
+        "This folder is empty.",
+        Locale::EnUs,
+    );
+    assert!(!recovered.texts.contains(&error));
+    assert_eq!(component.state().entries[0].name.as_str(), "available");
+    component
+        .navigate(Location::parse("available").unwrap())
+        .unwrap();
+    let mut empty = FilesComponentCanvas::default();
+    component.draw(&mut empty, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(empty.texts.iter().any(|text| text == "This folder is empty."));
+}
+
+#[test]
+fn files_component_displays_failure_returning_to_a_removed_parent() {
+    let temp = TempSandbox::new();
+    fs::create_dir_all(temp.path().join("parent/child")).unwrap();
+    let service = FilesService::new(
+        SandboxProvider::new(temp.path()).unwrap(),
+        full_capabilities(),
+    );
+    let mut component = FilesComponent::new(service, Location::parse("parent/child").unwrap());
+    component.refresh().unwrap();
+    fs::remove_dir(temp.path().join("parent/child")).unwrap();
+    fs::remove_dir(temp.path().join("parent")).unwrap();
+    let failure = component.navigate_parent().unwrap_err();
+    assert_eq!(failure.kind, FilesErrorKind::NotFound);
+    let mut canvas = FilesComponentCanvas::default();
+    component.draw(
+        &mut canvas,
+        FilesCanvasRect::new(0, 0, 640, 360),
+        "This folder is empty.",
+        Locale::JaJp,
+    );
+    let error = localization::error_message(Locale::JaJp, &failure);
+    assert!(canvas.texts.contains(&error));
 }
 
 #[test]
