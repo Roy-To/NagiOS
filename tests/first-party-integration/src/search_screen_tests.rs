@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use nagi_files::{Actor as FilesActor, FileName, Location};
-use nagi_home_search::search::{SearchCandidate, SearchCoordinator};
+use nagi_home_search::search::{SearchCandidate, SearchCoordinator, SearchIdentity};
 use nagi_home_search::surface::draw;
 use nagi_home_search::{
     CapabilityContext, HomeController, Locale, ProviderDescriptor, ProviderError, SearchCategory,
@@ -13,6 +13,9 @@ use nagi_home_search::{
     SearchQuery, SearchScreen, TypedAction,
 };
 use nagi_model::{AppId, ObjectId};
+use nagi_notes::{
+    ActionPolicyError, ActionPrincipal, Block, BlockKind, NotesActionKind, NotesActionPolicy,
+};
 use nagi_ui::interaction::KeyCode;
 
 use crate::{
@@ -51,6 +54,62 @@ fn seed_file(host: &IntegratedHost, path: &str, bytes: &[u8]) {
 fn seed_note(host: &IntegratedHost, title: &str) -> ObjectId {
     let note = host.notes.create_note(title).unwrap();
     note.flush().unwrap().id
+}
+
+struct DenyAllNotes;
+
+impl NotesActionPolicy for DenyAllNotes {
+    fn authorize(
+        &self,
+        _principal: ActionPrincipal,
+        _action: NotesActionKind,
+        _object_id: Option<ObjectId>,
+    ) -> Result<(), ActionPolicyError> {
+        Err(ActionPolicyError::Denied)
+    }
+}
+
+#[test]
+fn denied_notes_never_return_title_tag_or_body_search_text() {
+    let host = IntegratedHost::new().unwrap();
+    let session = host.notes.create_note("Restricted title").unwrap();
+    let note_id = session.note().id;
+    session
+        .append_block(Block::new(
+            host.notes.new_block_id(),
+            BlockKind::Paragraph("private body text".to_owned()),
+        ))
+        .unwrap();
+    session.set_tags(vec!["classified-tag".to_owned()]).unwrap();
+    session.flush().unwrap();
+    host.notes.close_note(note_id).unwrap();
+
+    let allowed = NotesSearchAdapter::new(
+        Arc::clone(&host.notes),
+        Arc::new(crate::HostUserNotesPolicy),
+    );
+    let denied = NotesSearchAdapter::new(Arc::clone(&host.notes), Arc::new(DenyAllNotes));
+    for query in ["Restricted", "classified-tag", "private body"] {
+        let request = SearchQuery::new(
+            query,
+            host.home.allocate_search_request_id(),
+            SearchContext::default(),
+            host_preview_capabilities(),
+            Locale::EnUs,
+        );
+        assert!(
+            allowed
+                .search(&request)
+                .unwrap()
+                .iter()
+                .any(|hit| hit.identity == SearchIdentity::Object(note_id)),
+            "allowed note did not match query {query:?}"
+        );
+        assert!(
+            denied.search(&request).unwrap().is_empty(),
+            "denied note leaked through query {query:?}"
+        );
+    }
 }
 
 #[test]

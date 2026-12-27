@@ -32,10 +32,12 @@ pub fn resolve_capabilities(
     app_id: AppId,
     requested: &[CapabilityRequest<'_>],
 ) -> Result<CapabilityDecision, AppError> {
-    if requested
-        .iter()
-        .any(|request| !valid_capability_id(request.id))
-    {
+    if requested.iter().any(|request| {
+        !valid_capability_id(request.id)
+            || request
+                .purpose_key
+                .is_some_and(|key| !super::manifest::valid_symbol(key))
+    }) {
         return Err(AppError::new(ErrorCode::InvalidManifest));
     }
     if requested.is_empty() {
@@ -143,6 +145,25 @@ mod tests {
                 ),
                 Err(AppError::new(ErrorCode::InvalidManifest)),
                 "accepted non-canonical capability ID {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_request_rejects_malformed_purpose_key() {
+        for purpose_key in ["", "files read", "Files.read_purpose", "-files"] {
+            let requests = [CapabilityRequest {
+                id: "storage.read",
+                purpose_key: Some(purpose_key),
+            }];
+            assert_eq!(
+                resolve_capabilities(
+                    &mut Resolver(CapabilityDecision::Resolved),
+                    AppId(42),
+                    &requests
+                ),
+                Err(AppError::new(ErrorCode::InvalidManifest)),
+                "accepted malformed purpose key {purpose_key:?}"
             );
         }
     }

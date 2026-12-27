@@ -244,15 +244,13 @@ impl NoteStore for InMemoryNoteStore {
             .notes
             .lock()
             .map_err(|_| StoreError::Io("in-memory store lock poisoned".to_owned()))?;
-        let versions = notes.entry(note.id.0).or_default();
-        let actual = versions.last().map(|current| current.revision).unwrap_or(0);
+        let current = notes.get(&note.id.0).and_then(|versions| versions.last());
+        let actual = current.map(|saved| saved.revision).unwrap_or(0);
         if actual != expected_revision {
-            if actual == expected_revision.saturating_add(1)
-                && versions
-                    .last()
-                    .is_some_and(|current| same_candidate(current, note))
-            {
-                return Ok(versions.last().cloned().expect("checked above"));
+            if let Some(saved) = current {
+                if actual == expected_revision.saturating_add(1) && same_candidate(saved, note) {
+                    return Ok(saved.clone());
+                }
             }
             return Err(StoreError::RevisionConflict {
                 expected: expected_revision,
@@ -267,7 +265,7 @@ impl NoteStore for InMemoryNoteStore {
         if encode_stored_v1(&saved).len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
         }
-        versions.push(saved.clone());
+        notes.entry(note.id.0).or_default().push(saved.clone());
         Ok(saved)
     }
 }
@@ -407,15 +405,15 @@ impl HostPreviewStore {
     }
 
     fn write_revision(&self, note: &NoteDocument, revision: u64) -> Result<(), StoreError> {
-        let directory = self
-            .note_dir(note.id, true)?
-            .ok_or_else(|| StoreError::Io("failed to create note directory".to_owned()))?;
         let mut saved = note.clone();
         saved.revision = revision;
         let contents = encode_stored_v1(&saved);
         if contents.len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
         }
+        let directory = self
+            .note_dir(note.id, true)?
+            .ok_or_else(|| StoreError::Io("failed to create note directory".to_owned()))?;
         let final_path = directory.join(format!("rev-{revision:020}.md"));
         if final_path.exists() {
             return Err(StoreError::RevisionConflict {
@@ -632,5 +630,41 @@ impl From<SandboxError> for StoreError {
 impl From<MarkdownError> for StoreError {
     fn from(error: MarkdownError) -> Self {
         StoreError::Corrupt(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{Block, BlockKind, Timestamp};
+
+    #[test]
+    fn rejected_memory_saves_do_not_register_missing_notes() {
+        let store = InMemoryNoteStore::new();
+        let mut stale = NoteDocument::new(ObjectId(81), "stale", Timestamp(1));
+        stale.revision = 1;
+        let mut oversized = NoteDocument::new(ObjectId(82), "draft", Timestamp(1));
+        oversized.blocks.push(Block::new(
+            ObjectId(83),
+            BlockKind::Paragraph("x".repeat(MAX_STORED_NOTE_BYTES)),
+        ));
+
+        assert!(matches!(
+            store.commit(&stale, 1),
+            Err(StoreError::RevisionConflict {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            store.commit(&oversized, 0),
+            Err(StoreError::InvalidDocument("note exceeds 16 MiB"))
+        ));
+        assert!(store.notes.lock().unwrap().is_empty());
+
+        oversized.blocks[0].kind = BlockKind::Paragraph("saved body".to_owned());
+        let saved = store.commit(&oversized, 0).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(store.load_revision(saved.id, 1).unwrap(), Some(saved));
     }
 }

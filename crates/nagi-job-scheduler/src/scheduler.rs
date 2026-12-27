@@ -3,10 +3,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::authorization::{AuthorizationError, CallerRef, JobAction, JobAuthorization};
+use crate::authorization::{
+    AuthorizationError, AuthorizationErrorCode, CallerRef, JobAction, JobAuthorization,
+};
 use crate::diagnostics::{
     JobDiagnosticDetails, JobDiagnosticEvent, JobDiagnosticSink, JobEventCode, JobEventReason,
-    ProgressError, ProgressSummary,
+    ProgressError, ProgressSummary, MAX_RECORDED_JOB_EVENTS,
 };
 use crate::model::{
     CheckpointRef, ConstraintError, DependencyFailurePolicy, DurationMillis, ExecutionCondition,
@@ -892,17 +894,23 @@ impl Scheduler {
     }
 
     /// Returns records the adapter explicitly authorizes for inspection.
-    /// Denied owners are omitted; store failures remain errors.
+    /// Denied owners are omitted. Store and authorization failures are returned.
     pub fn list_visible(&self, caller: &CallerRef) -> Result<Vec<JobRecord>, SchedulerError> {
         let records = self.store.list().map_err(SchedulerError::Store)?;
-        Ok(records
-            .into_iter()
-            .filter(|record| {
-                self.authorization
-                    .authorize_user(caller, record.owner(), JobAction::List, Some(record.id()))
-                    .is_ok()
-            })
-            .collect())
+        let mut visible = Vec::new();
+        for record in records {
+            match self.authorization.authorize_user(
+                caller,
+                record.owner(),
+                JobAction::List,
+                Some(record.id()),
+            ) {
+                Ok(()) => visible.push(record),
+                Err(error) if error.code() == AuthorizationErrorCode::Denied => {}
+                Err(error) => return Err(SchedulerError::Authorization(error)),
+            }
+        }
+        Ok(visible)
     }
 
     pub fn cancel(&self, caller: &CallerRef, id: &JobId) -> Result<JobRecord, SchedulerError> {
@@ -1519,14 +1527,17 @@ impl Scheduler {
         if !record.has_execution_capacity() {
             return Ok(Some(JobState::RecoveryRequired(JobFailureCode::Permanent)));
         }
-        if self
+        match self
             .authorization
             .authorize_handler(record.owner(), record.handler())
-            .is_err()
         {
-            return Ok(Some(JobState::RecoveryRequired(
-                JobFailureCode::PermissionDenied,
-            )));
+            Ok(()) => {}
+            Err(error) if error.code() == AuthorizationErrorCode::Denied => {
+                return Ok(Some(JobState::RecoveryRequired(
+                    JobFailureCode::PermissionDenied,
+                )));
+            }
+            Err(error) => return Err(SchedulerError::Authorization(error)),
         }
         Ok(None)
     }
@@ -1538,12 +1549,15 @@ impl Scheduler {
         if !record.has_execution_capacity() {
             return Ok(JobState::RecoveryRequired(JobFailureCode::Permanent));
         }
-        if self
+        match self
             .authorization
             .authorize_handler(record.owner(), record.handler())
-            .is_err()
         {
-            return Ok(JobState::RecoveryRequired(JobFailureCode::PermissionDenied));
+            Ok(()) => {}
+            Err(error) if error.code() == AuthorizationErrorCode::Denied => {
+                return Ok(JobState::RecoveryRequired(JobFailureCode::PermissionDenied));
+            }
+            Err(error) => return Err(SchedulerError::Authorization(error)),
         }
         if !provider.supports_pause() {
             return Ok(JobState::RecoveryRequired(JobFailureCode::Permanent));
@@ -2232,12 +2246,15 @@ impl Scheduler {
     }
 
     fn enqueue_diagnostic(&self, event: JobDiagnosticEvent) {
-        self.diagnostic_dispatch
+        let mut state = self
+            .diagnostic_dispatch
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .push_back(event);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Preserve the accepted FIFO when a slow sink fills the queue.
+        if state.pending.len() < MAX_RECORDED_JOB_EVENTS {
+            state.pending.push_back(event);
+        }
     }
 
     fn drain_diagnostics(&self) {
