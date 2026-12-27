@@ -418,3 +418,47 @@ fn a_gap_in_storage_revisions_requires_a_fresh_profile_snapshot() {
         Ok(Changes::Resnapshot(_))
     ));
 }
+
+#[test]
+fn consecutive_confirmed_saves_replay_in_owner_order_after_one_authorized_read() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(10).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let before = watch.snapshot().unwrap();
+    let mut commits = Vec::new();
+    for choice in [
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        ProfileChoiceUpdate::Notifications(false),
+    ] {
+        let revision = watch
+            .store
+            .save_profile_choice(Locale::EnUs, choice)
+            .unwrap();
+        let snapshot = watch.store.scope.storage.snapshot.as_ref().unwrap();
+        commits
+            .push(ConfirmedSettingsCommit::from_applied(revision.get(), &snapshot.bytes).unwrap());
+    }
+    watch.store.scope.denied = true;
+    assert_eq!(
+        watch.refresh_confirmed(&commits),
+        Err(PreferencesError::Unavailable)
+    );
+    assert_eq!(watch.changes.snapshot(), before);
+    watch.store.scope.denied = false;
+    watch.refresh_confirmed(&commits).unwrap();
+    let Changes::Events(events) = watch.changes_since(before.cursor).unwrap() else {
+        panic!("a complete confirmed sequence should replay each effective change");
+    };
+    assert_eq!(
+        events.iter().map(|event| event.update).collect::<Vec<_>>(),
+        [
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite),
+            Update::Notifications(false),
+        ]
+    );
+}

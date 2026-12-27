@@ -139,6 +139,7 @@ struct Served {
     worker: Worker,
     app: UnixStream,
     mirrors: Receiver<LocaleMirrorRequest>,
+    committed: Receiver<ConfirmedSettingsCommit>,
     session: Session,
     /// Writing here makes the child's descriptor readable, as an exit does.
     child: UnixStream,
@@ -150,11 +151,13 @@ fn serve_scope(scope: &Scope) -> Served {
     let (child, child_fd) = UnixStream::pair().unwrap();
     let session = Session::default();
     let (mirrors, requests) = sync_channel(1);
+    let (publisher, committed) = sync_channel(2);
     let Ok(worker) = Worker::start(
         SettingsOwner {
             scope: Mutex::new(scope.clone()),
             session: session.clone(),
             mirrors,
+            publisher,
         },
         channel,
         move |owner, socket, stopped| {
@@ -167,6 +170,7 @@ fn serve_scope(scope: &Scope) -> Served {
         worker,
         app,
         mirrors: requests,
+        committed,
         session,
         child,
     }
@@ -231,6 +235,18 @@ fn a_child_saves_and_reads_back_its_settings() {
         served.ask(&replace(Some(1), &english)),
         outcome(SettingsOwnerWriteOutcome::Applied { revision: 2 })
     );
+    let (_, third) = encode_replacement(Some(&english), Locale::EnUs, ThemeMode::Light).unwrap();
+    assert_eq!(
+        served.ask(&replace(Some(2), &third)),
+        outcome(SettingsOwnerWriteOutcome::Applied { revision: 3 })
+    );
+    assert_eq!(
+        served.committed.try_iter().collect::<Vec<_>>(),
+        [
+            ConfirmedSettingsCommit::from_applied(1, &japanese).unwrap(),
+            ConfirmedSettingsCommit::from_applied(2, &english).unwrap(),
+        ]
+    );
     served.close();
 
     let mut reopened = serve_scope(&scope);
@@ -238,11 +254,24 @@ fn a_child_saves_and_reads_back_its_settings() {
         reopened.ask(&SettingsOwnerRequest::Read),
         SettingsOwnerReply::Snapshot {
             snapshot: Some(WireSnapshot {
-                revision: 2,
-                bytes: english,
+                revision: 3,
+                bytes: third,
             })
         }
     );
+}
+
+#[test]
+fn a_write_with_an_unknown_outcome_does_not_enter_the_confirmed_queue() {
+    let scope = Scope::new(None).fail(Fault::Unknown);
+    let mut served = serve_scope(&scope);
+    let replacement = first(Locale::JaJp, ThemeMode::Dark);
+    assert_eq!(
+        served.ask(&replace(None, &replacement)),
+        outcome(SettingsOwnerWriteOutcome::OutcomeUnknown)
+    );
+    assert!(served.committed.try_recv().is_err());
+    assert_eq!(scope.current().unwrap().bytes, replacement);
 }
 
 #[test]
