@@ -3,7 +3,8 @@
 use super::{
     AppStorageKind, FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, CALENDAR_APP_GID,
     CALENDAR_APP_ID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
-    SETTINGS_APP_ID, SETTINGS_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
+    SETTINGS_APP_ID, SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_ID, TERMINAL_APP_UID,
+    USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 use nagi_model::{ObjectId, UserId};
 use rustix::fs::{
@@ -39,6 +40,7 @@ fn storage_layout(kind: AppStorageKind) -> (&'static str, &'static str) {
         AppStorageKind::Notes => ("profile-notes-v1", "NAGI-NOTES-PROFILE-2"),
         AppStorageKind::Settings => ("profile-settings-v1", "NAGI-SETTINGS-PROFILE-1"),
         AppStorageKind::Calendar => ("profile-calendar-v1", "NAGI-CALENDAR-PROFILE-1"),
+        AppStorageKind::Terminal => ("profile-terminal-v1", "NAGI-TERMINAL-PROFILE-1"),
         AppStorageKind::UserFiles => ("profile-files-v1", "NAGI-FILES-PROFILE-1"),
     }
 }
@@ -155,7 +157,7 @@ pub(super) fn reserve(
             NOTES_APP_UID,
             NOTES_APP_GID,
         )?),
-        AppStorageKind::Settings | AppStorageKind::Calendar => {
+        AppStorageKind::Settings | AppStorageKind::Calendar | AppStorageKind::Terminal => {
             Some(reserve_profile_app_process_root(
                 &profile_root,
                 ProfileAppRootRequest {
@@ -217,6 +219,13 @@ fn profile_app_process_binding(kind: AppStorageKind) -> io::Result<ProfileAppRoo
             uid: CALENDAR_APP_UID,
             gid: CALENDAR_APP_GID,
             app_id: CALENDAR_APP_ID,
+        }),
+        // The number is the record layout, which Settings and Calendar share.
+        AppStorageKind::Terminal => Ok(ProfileAppRootPolicy {
+            heading: "NAGI-TERMINAL-APP-ROOT-2",
+            uid: TERMINAL_APP_UID,
+            gid: TERMINAL_APP_GID,
+            app_id: TERMINAL_APP_ID,
         }),
         _ => Err(io::ErrorKind::InvalidInput.into()),
     }
@@ -454,7 +463,7 @@ fn resume_empty_profile_app_root(parent: &impl AsFd, uid: u32, gid: u32) -> io::
     Ok(root)
 }
 
-/// Reserve an app-owned Settings or Calendar directory. The intent is synced
+/// Reserve an app-owned Settings, Calendar or Terminal directory. The intent is synced
 /// before root creation, so only a matching owner-only record can resume an
 /// interrupted first reservation. A root without a trusted record is rejected.
 fn reserve_profile_app_process_root(
@@ -2038,6 +2047,51 @@ mod tests {
             "the live mount ID must still match during same-boot access"
         );
 
+        // Terminal storage is added next to the areas that already exist.
+        let (_, terminal_object, _, terminal_root) =
+            reserve_kind(AppStorageKind::Terminal).unwrap();
+        let terminal_root = File::from(terminal_root.unwrap());
+        let terminal_metadata = terminal_root.metadata().unwrap();
+        assert_eq!(terminal_metadata.uid(), TERMINAL_APP_UID);
+        assert_eq!(terminal_metadata.gid(), TERMINAL_APP_GID);
+        assert_eq!(terminal_metadata.mode() & 0o777, 0o700);
+        let terminal_profile = path.join("profile-terminal-v1/profile_apps");
+        let terminal_marker = terminal_profile.join("app-root.v2");
+        let terminal_record = fs::read_to_string(&terminal_marker).unwrap();
+        assert_eq!(
+            terminal_record,
+            format!(
+                "NAGI-TERMINAL-APP-ROOT-2\n{:016x}\n{profile}\n{principal}\norg.nagi.terminal\n0000fff8\n0000fff8\n{:016x}\n{:016x}\n{}\n",
+                user.0,
+                terminal_object.0,
+                terminal_metadata.ino(),
+                lowercase_hex(&selected_data_identity),
+            )
+        );
+        fs::write(terminal_profile.join("app-root/kept"), b"kept").unwrap();
+        drop(terminal_root);
+        let (_, _, _, reopened) = reserve_kind(AppStorageKind::Terminal).unwrap();
+        assert_eq!(
+            File::from(reopened.unwrap()).metadata().unwrap().ino(),
+            terminal_metadata.ino()
+        );
+        assert_eq!(
+            fs::read(terminal_profile.join("app-root/kept")).unwrap(),
+            b"kept"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_marker).unwrap(),
+            settings_record
+        );
+        assert_eq!(
+            fs::read_to_string(&calendar_marker).unwrap(),
+            calendar_record
+        );
+        // Terminal never had a v1 record, so one is not migrated.
+        fs::rename(&terminal_marker, terminal_profile.join("app-root.v1")).unwrap();
+        assert!(reserve_kind(AppStorageKind::Terminal).is_err());
+        assert!(!terminal_marker.exists());
+
         // A v1 record's device number is a boot-local mount detail. The same
         // stable Data identity and root inode permit one-way migration to v2.
         let legacy_device = settings_metadata.dev().wrapping_add(1);
@@ -2675,6 +2729,7 @@ mod tests {
             (Notes, "profile-notes-v1", "NAGI-NOTES-PROFILE-2"),
             (Settings, "profile-settings-v1", "NAGI-SETTINGS-PROFILE-1"),
             (Calendar, "profile-calendar-v1", "NAGI-CALENDAR-PROFILE-1"),
+            (Terminal, "profile-terminal-v1", "NAGI-TERMINAL-PROFILE-1"),
         ];
         for (kind, directory, heading) in layouts {
             assert_eq!(storage_layout(kind), (directory, heading));
