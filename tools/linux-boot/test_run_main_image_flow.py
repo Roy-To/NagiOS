@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
-from main_image_data import DataError, ProfileSettings, profile_settings_from_tree
+from main_image_data import DataError, ProfileSettings, SettingsReadback, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
 
 
@@ -459,6 +459,35 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 self.assertEqual(saved.choices, reopened.choices)
                 with self.assertRaisesRegex(flow.FlowError, "owner binding changed"):
                     flow.profile_settings_receipt(saved, reopened, "ja")
+
+    def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "data-template.raw"
+            template.write_bytes(b"synthetic development Data")
+            source = "a" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)
+            pins["data-template.raw"] = flow.hashlib.sha256(template.read_bytes()).hexdigest()
+            identity = {"source": source, "artifacts": pins}
+            report = flow.Flow(root, root / "result", "ja", source=source, profile_settings=True)
+            readback = SettingsReadback(ProfileSettings(3, "ja-JP", True, "standard", "dark"),
+                                        (b"fixture owner binding",))
+            persisted = {"notes": True, "calendar": True, "files": True}
+
+            def replace_after_read(data):
+                replacement = data.with_name("replacement.raw")
+                replacement.write_bytes(data.read_bytes())
+                replacement.replace(data)
+                return persisted
+
+            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest"), \
+                 patch.object(report, "first_boot"), patch.object(report, "second_boot", return_value=persisted), \
+                 patch.object(flow, "read_profile_settings", return_value=readback), \
+                 patch.object(flow, "saved_text", side_effect=replace_after_read):
+                result = report.run()
+            self.assertFalse(result["passed"])
+            self.assertIn("original Data copy was replaced", result["error"])
+            self.assertNotIn("profile_settings", result)
 
     def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
         with tempfile.TemporaryDirectory() as directory:

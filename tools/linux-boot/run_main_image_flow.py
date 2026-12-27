@@ -711,6 +711,7 @@ class Flow:
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         data_identity = None
+        data_handle = None
         boot_media = {}
         try:
             if self.include_home:
@@ -721,10 +722,12 @@ class Flow:
             result.update(identity)
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
-            with data.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if self.inventory_inputs is not None or self.profile_settings:
-                    data_identity = os.fstat(stream.fileno())
+            # Keep the original open so its inode cannot be recycled while
+            # the guest and the stopped-image readers use its path.
+            data_handle = data.open("rb")
+            digest = hashlib.file_digest(data_handle, "sha256").hexdigest()
+            if self.inventory_inputs is not None or self.profile_settings:
+                data_identity = os.fstat(data_handle.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
             if self.bootstrap_recovery:
@@ -770,9 +773,6 @@ class Flow:
                         if serial.is_file() else None
                     )
             result["identity_lifecycle"] = lifecycle
-            if self.profile_settings:
-                saved, reopened = settings_readbacks
-                result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
             if self.inventory_inputs is not None:
                 require_inventory_readback(inventory, include_home=self.include_home)
                 result["package_inventory"] = inventory
@@ -794,11 +794,18 @@ class Flow:
                 **{f"stored_{name}": value for name, value in result["saved_text"].items()},
             }
             require_guest_check({**result, "passed": True}, identity)
+            if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                raise DataError("the original Data copy was replaced")
+            if self.profile_settings:
+                saved, reopened = settings_readbacks
+                result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
             result["passed"] = True
         except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
+            if data_handle is not None:
+                data_handle.close()
             (run / "data.raw").unlink(missing_ok=True)
             (run / "pending.png").unlink(missing_ok=True)
             (run / "serial.log").unlink(missing_ok=True)
