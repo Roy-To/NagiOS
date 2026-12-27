@@ -118,10 +118,11 @@ struct ScopedProbeProvider {
     mutation_calls: Arc<AtomicU64>,
 }
 
-// Inject a failure after the in-memory rename has applied, matching an index
-// persistence error at the provider boundary.
+// Inject a failure after an in-memory mutation has applied, as at a failed
+// persistence or readback boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FailAfterApplying {
+    Copy,
     Rename,
     Move,
     Trash,
@@ -215,7 +216,15 @@ impl FilesystemProvider for ScopedProbeProvider {
         cancellation: &CancellationToken,
     ) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.copy(source, destination, name, cancellation)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.copy(source, destination, name, cancellation)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Copy) {
+            return Err(
+                crate::FilesError::new(FilesErrorKind::PartialFailure).at(entry.child_location())
+            );
+        }
+        Ok(entry)
     }
 
     fn move_item(
@@ -302,6 +311,57 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
 
     assert_eq!(scopes.load(Ordering::Relaxed), 1);
     assert_eq!(primitive_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn owner_channel_reconciles_copy_and_duplicate_partial_failure() {
+    use crate::owner_channel::{dispatch, Reference, Reply, Request};
+
+    for duplicate in [false, true] {
+        let mut inner = InMemoryProvider::new();
+        let location = Location::parse("document.txt").unwrap();
+        let source = inner.insert_file(&location, b"kept").unwrap();
+        let applied_mutations = Arc::new(AtomicU64::new(0));
+        let mutation_calls = Arc::new(AtomicU64::new(0));
+        let provider = ScopedProbeProvider {
+            inner,
+            list_error: None,
+            metadata_error: None,
+            scopes: Arc::new(AtomicU64::new(0)),
+            primitive_calls: Arc::new(AtomicU64::new(0)),
+            fail_after: Some(FailAfterApplying::Copy),
+            applied_mutations: Arc::clone(&applied_mutations),
+            mutation_calls: Arc::clone(&mutation_calls),
+        };
+        let mut service = FilesService::new(provider, full_capabilities());
+        let resource = Reference {
+            location: location.as_str().into(),
+            id: source.id.to_string(),
+        };
+        let request = if duplicate {
+            Request::Duplicate { resource }
+        } else {
+            Request::Copy {
+                resource,
+                destination: String::new(),
+                name: "copied.txt".into(),
+            }
+        };
+
+        assert!(matches!(
+            dispatch(&mut service, request),
+            Reply::ReconciliationRequired
+        ));
+        assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+
+        let entries = service.list(&Location::root()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.id == source.id));
+        for entry in &entries {
+            assert_eq!(service.open_file(entry, Actor::App).unwrap().0, b"kept");
+        }
+    }
 }
 
 #[test]
