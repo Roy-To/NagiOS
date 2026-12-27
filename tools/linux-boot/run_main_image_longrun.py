@@ -28,6 +28,12 @@ last five is more than 1.5 times the first five plus half a second (a
 slowdown), or memory grows by more than 25%. With fewer, result.json says
 the trend was not judged.
 
+The optional same-boot phase repeats the Desktop activation and return input without
+signing out, and samples host QEMU RSS and open file descriptors after
+each return to the same Desktop. This measures a host process trend under the
+development workload. The intervening screen, guest process resources, and
+the full M28 load remain unverified.
+
 This takes long, so it runs only from a manually started workflow. It is a
 check of main, not 0.2 release acceptance.
 """
@@ -87,8 +93,23 @@ def calendar_title(snapshot: bytes, start: bytes) -> str | None:
 
 def rss_kib(guest: Guest) -> int:
     status = Path(f"/proc/{guest.process.pid}/status").read_text()
-    return next(int(line.split()[1]) for line in status.splitlines()
-                if line.startswith("VmRSS:"))
+    for line in status.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0] == "VmRSS:" and fields[2] == "kB":
+            value = int(fields[1])
+            if value > 0:
+                return value
+    raise ValueError("missing or invalid host QEMU resident memory")
+
+
+def qemu_resources(guest: Guest) -> tuple[int, int]:
+    if guest.process.poll() is not None:
+        raise FlowError("QEMU stopped before a resource sample")
+    rss = rss_kib(guest)
+    descriptors = sum(1 for _ in Path(f"/proc/{guest.process.pid}/fd").iterdir())
+    if guest.process.poll() is not None or not descriptors:
+        raise FlowError("QEMU did not have a live descriptor sample")
+    return rss, descriptors
 
 
 def first_change(guest: Guest, key: str, scratch: Path, timeout: float = 30.0) -> float:
@@ -117,6 +138,7 @@ class LongRun:
         self.sizes: dict[str, object] = {}
         self.repairs: dict[str, list[str]] = {}  # e2fsck repairs, by when
         self.unlock_screen = b""
+        self.same_boot_samples: list[dict[str, int]] = []
 
     def start(self, cycle: int) -> tuple[Guest, dict]:
         s = self.s
@@ -138,7 +160,7 @@ class LongRun:
             timing["unlock to desktop"] = wait_timed(guest, DESKTOP_READY, unlock, 120)
             guest.settle(s.run / "pending.png")
             timing["qemu rss mib at desktop"] = round(rss_kib(guest) / 1024, 1)
-        except (FlowError, OSError, RuntimeError, TimeoutError) as startup_error:
+        except (FlowError, OSError, RuntimeError, TimeoutError, ValueError) as startup_error:
             try:
                 guest.stop()
             except (OSError, RuntimeError, TimeoutError) as cleanup_error:
@@ -313,11 +335,46 @@ class LongRun:
             self.checks[f"{key} does not grow with use"] = last <= limit
         return report
 
-    def run(self, expected_source: str) -> dict:
+    def same_boot_part(self) -> None:
+        guest, _ = self.start(self.s.boots + 1)
+        scratch = self.s.run / "pending.png"
+        try:
+            desktop = guest.last
+            if not desktop:
+                raise FlowError("missing opening Desktop frame")
+            for cycle in range(13):
+                if cycle > 0:
+                    guest.keys("ret")
+                    if guest.settle(scratch, require_stable=True) == desktop:
+                        raise FlowError("activation did not change the Desktop frame")
+                    guest.keys("esc")
+                    if guest.settle(scratch, require_stable=True) != desktop:
+                        raise FlowError("the round trip did not return to the opening Desktop")
+                rss, descriptors = qemu_resources(guest)
+                self.same_boot_samples.append({
+                    "cycle": cycle, "rss_kib": rss, "open_fds": descriptors,
+                })
+        finally:
+            guest.stop()
+
+        # The first three app returns let the caches and display warm up.
+        # Compare non-overlapping windows from the same QEMU child.
+        early = self.same_boot_samples[4:8]
+        late = self.same_boot_samples[9:13]
+        self.checks["host QEMU RSS is bounded within one boot"] = (
+            statistics.median(sample["rss_kib"] for sample in late)
+            <= 1.25 * statistics.median(sample["rss_kib"] for sample in early)
+        )
+        self.checks["host QEMU descriptors return to their baseline"] = (
+            max(sample["open_fds"] for sample in late)
+            <= max(sample["open_fds"] for sample in early)
+        )
+
+    def run(self, expected_source: str, *, measure_same_boot: bool = False) -> dict:
         s = self.s
         s.run.mkdir(mode=0o700, parents=True)
         result: dict = {"scope": "development_guest", "locale": s.locale,
-                        "cycles": self.cycles,
+                        "cycles": self.cycles, "release_accepted": False,
                         "note": "Check of main. Not 0.2 release acceptance."}
         try:
             result.update(evidence(s.bundle, expected_source))
@@ -332,6 +389,8 @@ class LongRun:
             self.checks["signed out in every cycle"] = all(
                 timing["signed out"] for timing in self.timings)
             self.sizes_part()
+            if measure_same_boot:
+                self.same_boot_part()
             self.checks["no file system damage"] = not self.repairs
             result["trends"] = self.trends()
             result["passed"] = all(self.checks.values())
@@ -343,6 +402,9 @@ class LongRun:
                           e2fsck_repairs=self.repairs,
                           steps=s.steps, memory_note="QEMU process RSS on the host, "
                           "not the guest's own memory use")
+            if measure_same_boot:
+                result["same_boot_host_qemu_samples"] = self.same_boot_samples
+                result["same_boot_workload"] = "desktop_activation_and_return"
             for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
                 (s.run / leftover).unlink(missing_ok=True)
             for log in s.run.glob("serial-boot*.log"):
@@ -361,6 +423,8 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--cycles", type=int, default=30)
+    parser.add_argument("--measure-same-boot", action="store_true",
+                        help="measure host QEMU once per Desktop activation and return in one boot")
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error("--cycles must be at least 1")
@@ -370,7 +434,7 @@ def main() -> None:
         text=True,
     ).strip()
     result = LongRun(args.bundle.resolve(), args.output.resolve(), args.locale, args.cycles).run(
-        expected_source
+        expected_source, measure_same_boot=args.measure_same_boot
     )
     print(json.dumps({key: result.get(key) for key in ("locale", "cycles", "passed", "error",
                                                        "trends", "sizes")}))
