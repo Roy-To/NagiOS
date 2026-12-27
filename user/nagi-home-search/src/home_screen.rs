@@ -263,7 +263,9 @@ impl HomeScreen {
             keys.push(text("home.key_reload"));
         }
         // An arrow does nothing on the only row, once chosen, unless it clears a refusal.
-        if rows.len() > 1 || (rows.len() == 1 && (chosen.is_none() || self.refused)) {
+        if rows.len() > 1
+            || (rows.len() == 1 && (chosen.is_none() || self.refused || self.open_refused))
+        {
             keys.push(text("search.key_select"));
         }
         if chosen.is_some_and(|row| row.can_launch) {

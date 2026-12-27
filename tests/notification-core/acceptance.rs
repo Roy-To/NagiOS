@@ -98,6 +98,7 @@ fn malformed_action_descriptors_are_rejected_before_publish() {
 #[derive(Clone)]
 struct TestCaller {
     profile: String,
+    allow_record_operations: bool,
 }
 
 #[derive(Clone)]
@@ -227,13 +228,15 @@ impl NotificationAdapters for MockAdapters {
 
     fn authorize(
         &mut self,
-        _caller: &Self::Caller,
+        caller: &Self::Caller,
         _profile: &Self::Profile,
-        _source: Option<&VerifiedSource<Self::Source>>,
+        source: Option<&VerifiedSource<Self::Source>>,
         operation: NotificationOperation,
     ) -> CapabilityDecision {
         let state = self.0 .0.borrow();
-        if state.denied.contains(&operation) {
+        if state.denied.contains(&operation)
+            || (source.is_some() && !caller.allow_record_operations)
+        {
             CapabilityDecision::deny()
         } else {
             CapabilityDecision {
@@ -559,6 +562,7 @@ fn service_with_ids(
 fn caller(profile: &str) -> TestCaller {
     TestCaller {
         profile: profile.into(),
+        allow_record_operations: true,
     }
 }
 
@@ -4016,6 +4020,99 @@ fn acknowledge_retries_from_the_last_snapshot_after_reopen() {
     assert_eq!(shared.0.borrow().action_provider_calls, 0);
     assert_eq!(after_restart.snapshot("A"), Some(acknowledged));
     assert_eq!(after_restart.commit_attempts.get(), 0);
+}
+
+#[test]
+fn m14_export_requires_notification_visibility() {
+    for decision in [
+        PolicyDecision::DeferUntil(Timestamp(200)),
+        PolicyDecision::SuppressWithRetention(Timestamp(200)),
+    ] {
+        let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+        shared.0.borrow_mut().policy = Ok(decision);
+        let viewer = caller("A");
+        let id = publish(&mut service, "A", plain_request("scheduled fixture"));
+        assert_eq!(service.export(&viewer, id), Err(NotificationError::Expired));
+
+        clock.set(200);
+        if decision == PolicyDecision::DeferUntil(Timestamp(200)) {
+            assert_eq!(service.export(&viewer, id).unwrap().id, id);
+        } else {
+            assert_eq!(service.export(&viewer, id), Err(NotificationError::Expired));
+        }
+    }
+}
+
+#[test]
+fn m14_state_changes_require_notification_visibility() {
+    for decision in [
+        PolicyDecision::DeferUntil(Timestamp(200)),
+        PolicyDecision::SuppressWithRetention(Timestamp(200)),
+    ] {
+        let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
+        shared.0.borrow_mut().policy = Ok(decision);
+        let viewer = caller("A");
+        let id = publish(&mut service, "A", plain_request("scheduled fixture"));
+        let before = store.snapshot("A").unwrap();
+
+        assert_eq!(
+            service.mark_read(&viewer, id),
+            Err(NotificationError::Expired)
+        );
+        assert_eq!(
+            service.acknowledge(&viewer, id),
+            Err(NotificationError::Expired)
+        );
+        assert_eq!(
+            service.dismiss(&viewer, id),
+            Err(NotificationError::Expired)
+        );
+        assert_eq!(store.snapshot("A"), Some(before));
+
+        if decision == PolicyDecision::DeferUntil(Timestamp(200)) {
+            clock.set(200);
+            assert!(service.mark_read(&viewer, id).is_ok());
+            assert!(service.acknowledge(&viewer, id).is_ok());
+            assert!(service.dismiss(&viewer, id).is_ok());
+        }
+    }
+}
+
+#[test]
+fn m14_record_operations_authorize_before_checking_visibility() {
+    let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(200)));
+    let id = publish(&mut service, "A", plain_request("scheduled fixture"));
+    let before = store.snapshot("A").unwrap();
+    let viewer = caller("A");
+    let locale = locale();
+    assert_eq!(
+        service.ui_view(&viewer, id, &locale),
+        Err(NotificationError::Expired)
+    );
+    let mut denied = caller("A");
+    denied.allow_record_operations = false;
+
+    for time in [199, 200] {
+        clock.set(time);
+        assert_eq!(
+            service.ui_view(&denied, id, &locale),
+            Err(NotificationError::PermissionDenied)
+        );
+        assert_eq!(
+            service.export(&denied, id),
+            Err(NotificationError::PermissionDenied)
+        );
+        for result in [
+            service.mark_read(&denied, id),
+            service.acknowledge(&denied, id),
+            service.dismiss(&denied, id),
+        ] {
+            assert_eq!(result, Err(NotificationError::PermissionDenied));
+        }
+        assert_eq!(store.snapshot("A"), Some(before.clone()));
+    }
+    assert_eq!(service.ui_view(&viewer, id, &locale).unwrap().id, id);
 }
 
 #[test]

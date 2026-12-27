@@ -426,7 +426,10 @@ fn run_call_worker(
         }
         Ok(CallReply::Error { envelope, details }) => {
             if envelope.kind != MessageKind::Error
-                || !mapped.matches_reply_ids(&envelope)
+                || envelope.correlation_id != mapped.correlation_id
+                || envelope
+                    .request_id
+                    .is_some_and(|reply_id| reply_id != mapped.request_id)
                 || !mapped.matches_reply_route(&envelope)
                 || details.correlation_id != mapped.correlation_id
             {
@@ -750,6 +753,59 @@ mod tests {
         );
         assert_eq!(response.metadata().operation_id(), request.operation_id());
         response
+    }
+
+    #[test]
+    fn error_reply_can_omit_request_id_but_cannot_change_it() {
+        for (reply_id, expected) in [
+            (None, IpcErrorCode::PermissionDenied),
+            (
+                Some(NipcRequestId([0x99; 16])),
+                IpcErrorCode::TransportFailure,
+            ),
+        ] {
+            let (client_stream, mut peer_stream) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                let frame = receive(&mut peer_stream).unwrap().unwrap();
+                let request = IpcEnvelope::decode(&frame).unwrap();
+                let mut payload = [0_u8; 64];
+                let len = ErrorEnvelope {
+                    correlation_id: request.correlation_id,
+                    code: NipcErrorCode::PermissionDenied,
+                    retryable: false,
+                    message_key: None,
+                }
+                .encode(&mut payload)
+                .unwrap();
+                let reply = IpcEnvelope {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    source: request.destination.unwrap(),
+                    destination: Some(request.source),
+                    kind: MessageKind::Error,
+                    correlation_id: request.correlation_id,
+                    request_id: reply_id,
+                    ordering: request.ordering,
+                    payload_type: "candidate.echo.error@1",
+                    payload: &payload[..len],
+                };
+                send(&mut peer_stream, &reply).unwrap();
+            });
+            let (transport, _) = transport(
+                client_stream,
+                Duration::from_secs(2),
+                ExplicitTestMapping { reject: false },
+            );
+            let client = ServiceClient::new(Arc::new(transport));
+            let request = svc_request(53, b"permission denied");
+            let response = poll_ready(client.call_with_deadline(
+                request.clone(),
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(2),
+            ));
+            peer.join().unwrap();
+            assert_eq!(response.metadata().request_id(), request.request_id());
+            assert_eq!(response.result().unwrap_err().code(), expected);
+        }
     }
 
     #[test]

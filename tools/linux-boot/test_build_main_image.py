@@ -308,24 +308,56 @@ class DataTests(unittest.TestCase):
         self.assertEqual(data.repairs(report),
                          ["Entry 'x' in / (2) has deleted/unused inode 13. Clear? yes"])
 
-    def test_event_count_reads_past_the_calendars(self):
+    @staticmethod
+    def calendar_snapshot(title=b"Quick event!", description=b"project review",
+                          interval=(0, 1), weekdays=()):
         def text(value):
             return struct.pack("<I", len(value)) + value
-        payload = (struct.pack("<I", 2) + text(b"c1") + text(b"Mine") + b"\x01"
-                   + struct.pack("<Q", 7) + b"\x01" + struct.pack("<Q", 9)
-                   + text(b"c2") + text(b"Work") + b"\x00" + struct.pack("<I", 3))
-        view = data.DataView(calendar=b"NAGSNP01" + bytes(16) + b"NCS1" + bytes(16) + payload)
-        self.assertEqual(view.event_count(), 3)
+
+        recurrence = (b"\1\1" + struct.pack("<I", len(weekdays)) + bytes(weekdays)
+                      + struct.pack("<IBI", 1, 0, 2)) if weekdays else b"\0"
+        payload = (
+            struct.pack("<I", 1) + text(b"c1") + text(b"Mine") + b"\x01"
+            + struct.pack("<Q", 7) + b"\x01" + struct.pack("<Q", 9)
+            + struct.pack("<I", 1) + text(b"e1") + struct.pack("<Qqq", 1, 0, 0)
+            + text(b"c1") + text(title) + text(description) + text(b"")
+            + b"\0" + struct.pack("<I", 0) + b"\0" + struct.pack("<qq", *interval)
+            + recurrence + bytes(20) + b"\0\x01\0"
+            + struct.pack("<I", 1) + text(b"c1") + struct.pack("<I", 1) + text(b"e1")
+        )
+        checksum = 0xcbf29ce484222325
+        for byte in payload:
+            checksum = ((checksum ^ byte) * 0x100000001b3) & ((1 << 64) - 1)
+        snapshot = b"NCS1" + struct.pack("<IIQ", 1, len(payload), checksum) + payload
+        return b"NAGSNP01" + struct.pack("<QQ", 2, len(snapshot)) + snapshot
+
+    def test_event_evidence_reads_titles_not_descriptions(self):
+        view = data.DataView(calendar=self.calendar_snapshot())
+        self.assertEqual(view.event_count(), 1)
         self.assertEqual(data.DataView().event_count(), 0)
+        self.assertEqual(view.event_titles("Quick"), ["Quick event!"])
+        self.assertTrue(view.event("Quick event!"))
+        self.assertFalse(view.event("project review"))
+        self.assertEqual(view.event_titles("project"), [])
 
-    def test_event_titles_by_their_start(self):
-        view = data.DataView(calendar=b"\x0a\x00\x00\x00Quick eventxx\x0b\x00\x00\x00Quick event!")
-        self.assertEqual(view.event_titles("Quick"), ["Quick even", "Quick event"])
+    def test_event_evidence_rejects_invalid_schedule_with_valid_checksum(self):
+        weekly = data.DataView(calendar=self.calendar_snapshot(weekdays=(1, 4)))
+        self.assertTrue(weekly.event("Quick event!"))
+        for options in (
+            {"interval": (2, 1)},
+            {"interval": (1, 1)},
+            {"interval": (-(1 << 63), 1)},
+            {"weekdays": (1, 1)},
+        ):
+            with self.subTest(options=options), self.assertRaises(data.DataError):
+                data.DataView(calendar=self.calendar_snapshot(**options)).event("Quick event!")
 
-    def test_event_needs_the_length_prefixed_title(self):
-        view = data.DataView(calendar=b"\x0e\x00\x00\x00project review\x00")
-        self.assertTrue(view.event("project review"))
-        self.assertFalse(view.event("project"))
+    def test_event_evidence_rejects_a_damaged_snapshot(self):
+        intact = self.calendar_snapshot()
+        for bad in (intact[:-1], intact[:-1] + bytes([intact[-1] ^ 1])):
+            with self.assertRaises(data.DataError):
+                data.DataView(calendar=bad).event_count()
+
 
 
 def subject_spki(raw: bytes) -> bytes:
