@@ -4,8 +4,8 @@ use nagi_model::ObjectId;
 use nagi_persistence_contract::{ConditionalWriteOutcome, SnapshotStorage};
 
 use crate::{
-    CorruptionCode, NotificationSnapshot, PersistenceError, StoreLoad,
-    NOTIFICATION_STORE_SCHEMA_VERSION,
+    CorruptionCode, NotificationPersistence, NotificationSnapshot, PersistenceError, StoreLoad,
+    StoreQuota, StoreUsage, ValidationError, NOTIFICATION_STORE_SCHEMA_VERSION,
 };
 
 /// Access to a single owner-reserved notification object. The caller supplies
@@ -50,6 +50,17 @@ impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
         decode: impl FnOnce(&[u8]) -> Result<NotificationSnapshot<S>, CorruptionCode>,
         encode: impl FnOnce(&NotificationSnapshot<S>) -> Result<Vec<u8>, PersistenceError>,
     ) -> Result<(), PersistenceError> {
+        self.commit_checked(expected_generation, next, decode, encode, |_| Ok(()))
+    }
+
+    fn commit_checked<S>(
+        &mut self,
+        expected_generation: u64,
+        next: &NotificationSnapshot<S>,
+        decode: impl FnOnce(&[u8]) -> Result<NotificationSnapshot<S>, CorruptionCode>,
+        encode: impl FnOnce(&NotificationSnapshot<S>) -> Result<Vec<u8>, PersistenceError>,
+        check_capacity: impl FnOnce(bool) -> Result<(), PersistenceError>,
+    ) -> Result<(), PersistenceError> {
         if expected_generation.checked_add(1) != Some(next.generation()) {
             return Err(PersistenceError::Conflict);
         }
@@ -73,6 +84,7 @@ impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
         if generation != expected_generation {
             return Err(PersistenceError::Conflict);
         }
+        check_capacity(revision.is_some())?;
         let bytes = encode(next)?;
         match self
             .storage
@@ -93,6 +105,108 @@ impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
                 }
             }
             _ => Err(PersistenceError::Unavailable),
+        }
+    }
+}
+
+/// The payload format supplied by the owner. The revisioned envelope and
+/// the storage commit protocol remain the snapshot provider's responsibility.
+pub struct NotificationSnapshotCodec<S> {
+    pub decode: fn(&[u8]) -> Result<NotificationSnapshot<S>, CorruptionCode>,
+    pub encode: fn(&NotificationSnapshot<S>) -> Result<Vec<u8>, PersistenceError>,
+}
+
+/// Adapt a borrowed, authorized snapshot to the notification service for one
+/// Profile. The owner provides aggregate usage excluding that Profile under
+/// the same serialization scope as the read or write. Constructing the
+/// adapter does not touch storage, so the service can authorize the request
+/// before loading any data.
+pub struct OwnerProfileNotificationStore<'a, T: ?Sized, P, S> {
+    snapshot: OwnerNotificationSnapshot<'a, T>,
+    profile: &'a P,
+    quota: StoreQuota,
+    other_usage: StoreUsage,
+    profile_bytes: Option<usize>,
+    codec: NotificationSnapshotCodec<S>,
+}
+
+impl<'a, T: SnapshotStorage + ?Sized, P, S> OwnerProfileNotificationStore<'a, T, P, S> {
+    pub fn new(
+        snapshot: OwnerNotificationSnapshot<'a, T>,
+        profile: &'a P,
+        quota: StoreQuota,
+        other_usage: StoreUsage,
+        codec: NotificationSnapshotCodec<S>,
+    ) -> Result<Self, ValidationError> {
+        Ok(Self {
+            snapshot,
+            profile,
+            quota: quota.validate()?,
+            other_usage,
+            profile_bytes: None,
+            codec,
+        })
+    }
+}
+
+impl<T: SnapshotStorage + ?Sized, P: Eq, S> NotificationPersistence<P, S>
+    for OwnerProfileNotificationStore<'_, T, P, S>
+{
+    fn load(&mut self, profile: &P) -> Result<StoreLoad<S>, PersistenceError> {
+        if profile != self.profile {
+            return Err(PersistenceError::Unavailable);
+        }
+        let loaded = self.snapshot.load(self.codec.decode)?;
+        self.profile_bytes = match &loaded {
+            StoreLoad::Empty => None,
+            StoreLoad::Snapshot(snapshot) => Some(snapshot.estimated_bytes()),
+            StoreLoad::Corrupt(_) => Some(0),
+        };
+        Ok(loaded)
+    }
+
+    fn commit_atomic(
+        &mut self,
+        profile: &P,
+        expected_generation: u64,
+        next: NotificationSnapshot<S>,
+    ) -> Result<(), PersistenceError> {
+        if profile != self.profile {
+            return Err(PersistenceError::Unavailable);
+        }
+        let other_usage = self.other_usage;
+        let quota = self.quota;
+        let bytes = next.estimated_bytes();
+        self.snapshot.commit_checked(
+            expected_generation,
+            &next,
+            self.codec.decode,
+            self.codec.encode,
+            |existed| {
+                let total = other_usage.total_bytes.checked_add(bytes);
+                if (!existed && other_usage.profile_count >= quota.max_profiles)
+                    || bytes > quota.max_store_bytes_per_profile
+                    || total.is_none_or(|total| total > quota.max_total_store_bytes)
+                {
+                    return Err(PersistenceError::QuotaExceeded);
+                }
+                Ok(())
+            },
+        )?;
+        self.profile_bytes = Some(bytes);
+        Ok(())
+    }
+
+    fn usage(&self) -> StoreUsage {
+        StoreUsage {
+            profile_count: self
+                .other_usage
+                .profile_count
+                .saturating_add(usize::from(self.profile_bytes.is_some())),
+            total_bytes: self
+                .other_usage
+                .total_bytes
+                .saturating_add(self.profile_bytes.unwrap_or(0)),
         }
     }
 }
@@ -186,6 +300,97 @@ mod tests {
             decode,
             |snapshot| Ok(vec![u8::try_from(snapshot.generation()).unwrap()]),
         )
+    }
+
+    fn generation_codec() -> NotificationSnapshotCodec<()> {
+        NotificationSnapshotCodec {
+            decode,
+            encode: |snapshot| {
+                u8::try_from(snapshot.generation())
+                    .map(|generation| vec![generation])
+                    .map_err(|_| PersistenceError::Unavailable)
+            },
+        }
+    }
+
+    #[test]
+    fn service_store_binds_reads_writes_and_usage_to_one_profile() {
+        let mut owner = Owner {
+            current: None,
+            write: Write::Unknown { apply: true },
+            writes: 0,
+        };
+        let other_usage = StoreUsage {
+            profile_count: 1,
+            total_bytes: 28,
+        };
+        fn reopen(
+            owner: &mut Owner,
+            other_usage: StoreUsage,
+        ) -> OwnerProfileNotificationStore<'_, Owner, &'static str, ()> {
+            OwnerProfileNotificationStore::new(
+                OwnerNotificationSnapshot::new(owner, OBJECT),
+                &"current",
+                StoreQuota::default(),
+                other_usage,
+                generation_codec(),
+            )
+            .unwrap()
+        }
+        {
+            let mut store = reopen(&mut owner, other_usage);
+            assert_eq!(store.load(&"other"), Err(PersistenceError::Unavailable));
+            assert_eq!(
+                store.commit_atomic(&"other", 0, state(1)),
+                Err(PersistenceError::Unavailable)
+            );
+            assert_eq!(store.load(&"current"), Ok(StoreLoad::Empty));
+            assert_eq!(store.usage(), other_usage);
+            assert_eq!(store.commit_atomic(&"current", 0, state(1)), Ok(()));
+            assert_eq!(store.usage().profile_count, 2);
+        }
+        assert_eq!(owner.writes, 1);
+        let mut store = reopen(&mut owner, other_usage);
+        assert_eq!(store.load(&"current"), Ok(StoreLoad::Snapshot(state(1))));
+        assert_eq!(
+            store.usage(),
+            StoreUsage {
+                profile_count: 2,
+                total_bytes: 28,
+            }
+        );
+    }
+
+    #[test]
+    fn service_store_checks_aggregate_capacity_before_the_first_owner_write() {
+        let mut owner = Owner {
+            current: None,
+            write: Write::Apply,
+            writes: 0,
+        };
+        let quota = StoreQuota {
+            max_profiles: 1,
+            ..StoreQuota::default()
+        };
+        let other_usage = StoreUsage {
+            profile_count: 1,
+            total_bytes: 0,
+        };
+        let mut store = OwnerProfileNotificationStore::new(
+            OwnerNotificationSnapshot::new(&mut owner, OBJECT),
+            &1,
+            quota,
+            other_usage,
+            generation_codec(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.commit_atomic(&1, 0, state(1)),
+            Err(PersistenceError::QuotaExceeded)
+        );
+        assert_eq!(store.load(&1), Ok(StoreLoad::Empty));
+        assert_eq!(store.usage(), other_usage);
+        assert_eq!(owner.writes, 0);
     }
 
     #[test]
