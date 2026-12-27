@@ -33,6 +33,9 @@ REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
 DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
 DISPLAY_READY = "NAGI_LINUX_DISPLAY_VT_MODE phase=acquire"
 FAILURE_MARKERS = ("Kernel panic - not syncing:", "nagi-init: startup failed")
+# Release Desktop tile centers, in the guest's 320 × 200 logical surface.
+DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
+                 "settings": (264, 59), "home": (56, 139)}
 
 
 class FlowError(RuntimeError):
@@ -78,7 +81,7 @@ def qemu_argv(bundle: Path) -> list[str]:
 
 
 class Guest:
-    """One QEMU boot. Input is sent as key presses on the PS/2 keyboard."""
+    """One QEMU boot with keyboard and relative pointer input."""
 
     def __init__(self, bundle: Path, run: Path, boot: int) -> None:
         self.run, self.boot = run, boot
@@ -123,12 +126,38 @@ class Guest:
     def type(self, text: str) -> None:
         self.keys(*(qcode(char) for char in text))
 
+    def move_pointer(self, x: int, y: int) -> None:
+        """Move to logical guest coordinates using relative device reports."""
+        if not 0 <= x < 320 or not 0 <= y < 200:
+            raise FlowError("pointer target is outside the Desktop surface")
+        # The guest clamps at the top and left edges. Re-anchor there so an
+        # app returning with a different cursor position cannot offset a click.
+        for dx, dy in ((-320, -200), (x, y)):
+            while dx or dy:
+                step_x = max(-100, min(100, dx))
+                step_y = max(-100, min(100, dy))
+                events = [
+                    {"type": "rel", "data": {"axis": axis, "value": value}}
+                    for axis, value in (("x", step_x), ("y", step_y)) if value
+                ]
+                qmp_command(self.socket, "input-send-event", 5, arguments={"events": events})
+                time.sleep(0.15)
+                dx -= step_x
+                dy -= step_y
+
+    def click_pointer(self) -> None:
+        for down in (True, False):
+            event = {"type": "btn", "data": {"button": "left", "down": down}}
+            qmp_command(self.socket, "input-send-event", 5, arguments={"events": [event]})
+            time.sleep(0.15)
+
     def screen(self, path: Path) -> bytes:
         qmp_command(self.socket, "screendump", 10,
                     arguments={"filename": str(path), "format": "png"})
         return path.read_bytes()
 
-    def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False) -> bytes:
+    def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False,
+               accept_unchanged: bool = False) -> bytes:
         """Save the screen once it has changed from the last one and holds still.
 
         Three dumps half a second apart must match. A screen that never changes
@@ -143,7 +172,7 @@ class Guest:
             if require_stable and time.monotonic() >= deadline:
                 break
             same = same + 1 if current == previous else 0
-            if same >= 2 and current != self.last:
+            if same >= 2 and (accept_unchanged or current != self.last):
                 self.last = current
                 return current
             previous = current
@@ -208,8 +237,9 @@ def scrub_secret(directory: Path, secret: str) -> list[str]:
 
 
 class Flow:
-    def __init__(self, bundle: Path, output: Path, locale: str) -> None:
+    def __init__(self, bundle: Path, output: Path, locale: str, *, pointer_launch: bool = False) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
+        self.pointer_launch = pointer_launch
         self.password = "".join(secrets.choice(string.ascii_lowercase + string.digits)
                                 for _ in range(20))
         self.steps: list[dict] = []
@@ -222,6 +252,28 @@ class Flow:
         self.steps.append({"step": step, "screen": filename,
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
+
+    def open_app(self, guest: Guest, app: str, *, advance: bool = False) -> None:
+        if not self.pointer_launch:
+            if advance:
+                next_app(guest)
+            else:
+                guest.keys("ret")
+            return
+
+        # Focus the tile before recording the Desktop baseline. Then a focus
+        # redraw alone cannot count as an application frame after the click.
+        if advance:
+            guest.keys("tab")
+            guest.pause()
+        guest.move_pointer(*DESKTOP_TILES[app])
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+
+    def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
+                   advance: bool = False) -> bytes:
+        self.open_app(guest, app, advance=advance)
+        return self.shot(guest, name, step, require_stable=self.pointer_launch)
 
     def first_boot(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
@@ -241,8 +293,7 @@ class Flow:
         self.unlock(guest, "after registration")
         self.shot(guest, "desktop", "desktop after first sign-in")
 
-        guest.keys("ret")  # Notes has the initial focus.
-        self.opened["notes"] = self.shot(guest, "notes-empty", "Notes opened")
+        self.opened["notes"] = self.opened_app(guest, "notes", "notes-empty", "Notes opened")
         guest.keys("ret")
         guest.type(NOTE_TITLE)
         self.shot(guest, "notes-title", "Notes title typed")
@@ -255,8 +306,9 @@ class Flow:
         self.shot(guest, "notes-saved", "note saved")
         self.reopen(guest, "notes")
 
-        next_app(guest)
-        self.opened["calendar"] = self.shot(guest, "calendar-empty", "Calendar opened")
+        self.opened["calendar"] = self.opened_app(
+            guest, "calendar", "calendar-empty", "Calendar opened", advance=True,
+        )
         guest.keys("n")
         guest.pause()
         guest.type(EVENT_TITLE)
@@ -267,8 +319,7 @@ class Flow:
         guest.pause()
         self.reopen(guest, "calendar")
 
-        next_app(guest)
-        self.opened["files"] = self.shot(guest, "files", "Files opened")
+        self.opened["files"] = self.opened_app(guest, "files", "files", "Files opened", advance=True)
         guest.keys("n")
         guest.pause()
         guest.type(FOLDER)
@@ -276,8 +327,7 @@ class Flow:
         self.shot(guest, "files-created", "Files item created")
         self.reopen(guest, "files")
 
-        next_app(guest)
-        self.shot(guest, "settings", "Settings opened")
+        self.opened_app(guest, "settings", "settings", "Settings opened", advance=True)
         guest.keys("down", "down", "down", "ret")
         self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)")
         guest.keys("esc")
@@ -290,8 +340,9 @@ class Flow:
     def reopen(self, guest: Guest, app: str) -> None:
         guest.keys("esc")
         self.shot(guest, f"{app}-closed", f"{app} closed")
-        guest.keys("ret")
-        self.reopened[app] = self.shot(guest, f"{app}-reopened", f"{app} reopened before sign-out")
+        self.reopened[app] = self.opened_app(
+            guest, app, f"{app}-reopened", f"{app} reopened before sign-out",
+        )
         guest.keys("esc")
         guest.pause()
 
@@ -307,17 +358,16 @@ class Flow:
         self.shot(guest, "desktop-after-reboot", "desktop after reboot")
         persisted = {}
         for index, app in enumerate(("notes", "calendar", "files")):
-            if index:
-                next_app(guest)
-            else:
-                guest.keys("ret")
-            image = self.shot(guest, f"{app}-after-reboot", f"{app} reopened after reboot")
+            image = self.opened_app(
+                guest, app, f"{app}-after-reboot", f"{app} reopened after reboot",
+                advance=bool(index),
+            )
             persisted[app] = item_kept(image, self.reopened[app], self.opened[app])
             guest.keys("esc")
             guest.pause()
         # Settings cannot save in this version (known limitation); record only.
-        next_app(guest)
-        self.shot(guest, "settings-after-reboot", "Settings after reboot (informational)")
+        self.opened_app(guest, "settings", "settings-after-reboot",
+                        "Settings after reboot (informational)", advance=True)
         guest.keys("esc")
         return persisted
 
@@ -328,6 +378,7 @@ class Flow:
         run = self.output / "run"
         run.mkdir(mode=0o700, parents=True)
         result = {"scope": "development_guest", "passed": False,
+                  "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         try:
@@ -383,9 +434,12 @@ def main() -> None:
     parser.add_argument("bundle", type=Path)
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
+    parser.add_argument("--pointer-launch", action="store_true",
+                        help="click Desktop tiles; keep existing in-app keyboard actions")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
-    result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale).run()
+    result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale,
+                  pointer_launch=args.pointer_launch).run()
     print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 

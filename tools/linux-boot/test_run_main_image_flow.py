@@ -1,0 +1,65 @@
+"""Host checks for the Desktop-launch input sequence without booting a guest."""
+
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, call, patch
+
+import run_main_image_flow as flow
+
+
+class PointerLaunchTests(unittest.TestCase):
+    def test_relative_input_reaches_home_from_any_desktop_corner(self):
+        guest = object.__new__(flow.Guest)
+        guest.socket = Path("fixture.qmp")
+        with patch.object(flow, "qmp_command") as qmp, patch.object(flow.time, "sleep"):
+            guest.move_pointer(*flow.DESKTOP_TILES["home"])
+            guest.click_pointer()
+        events = [event for invocation in qmp.call_args_list
+                  for event in invocation.kwargs["arguments"]["events"]]
+        for invocation in qmp.call_args_list:
+            self.assertEqual(invocation.args, (guest.socket, "input-send-event", 5))
+        for x, y in ((0, 0), (319, 0), (319, 199), (0, 199)):
+            for event in events[:-2]:
+                self.assertEqual(event["type"], "rel")
+                axis, delta = event["data"]["axis"], event["data"]["value"]
+                self.assertLessEqual(abs(delta), 100)
+                if axis == "x":
+                    x = max(0, min(319, x + delta))
+                else:
+                    y = max(0, min(199, y + delta))
+            self.assertEqual((x, y), flow.DESKTOP_TILES["home"])
+        for invocation, down in zip(qmp.call_args_list[-2:], (True, False)):
+            self.assertEqual(invocation.kwargs["arguments"]["events"],
+                             [{"type": "btn", "data": {"button": "left", "down": down}}])
+
+    def test_pointer_launch_compares_with_the_focused_desktop_before_clicking(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"app frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        self.assertEqual(
+            runner.opened_app(guest, "files", "files", "Files opened", advance=True),
+            b"app frame",
+        )
+        self.assertEqual(guest.mock_calls, [
+            call.keys("tab"),
+            call.pause(),
+            call.move_pointer(*flow.DESKTOP_TILES["files"]),
+            call.settle(Path("fixture/pending.png"), require_stable=True, accept_unchanged=True),
+            call.click_pointer(),
+            call.settle(Path("report/01-files.png"), require_stable=True),
+        ])
+
+    def test_failed_pointer_baseline_does_not_click_or_fall_back_to_enter(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.side_effect = flow.FlowError("Desktop did not settle")
+        runner = flow.Flow(Path("bundle"), Path("report"), "en", pointer_launch=True)
+        with self.assertRaisesRegex(flow.FlowError, "Desktop did not settle"):
+            runner.opened_app(guest, "home", "home", "Home opened")
+        guest.click_pointer.assert_not_called()
+        guest.keys.assert_not_called()
+
+    def test_keyboard_launch_remains_the_default(self):
+        guest = Mock()
+        runner = flow.Flow(Path("bundle"), Path("report"), "en")
+        runner.open_app(guest, "calendar", advance=True)
+        self.assertEqual(guest.mock_calls, [call.keys("tab"), call.pause(), call.keys("ret")])
