@@ -385,10 +385,10 @@ fn a_search_result_without_a_readable_title_does_not_draw_a_focus_outline() {
     );
     let mut frame = screen.frame();
     let (width, height) = (50, 200);
-    let (unselected, unselected_targets) = draw_with_targets(&frame, width, height);
+    let (unselected, unselected_targets, _) = draw_with_targets(&frame, width, height, None);
     assert!(unselected_targets.is_empty());
     frame.rows[0].selected = true;
-    let (selected, selected_targets) = draw_with_targets(&frame, width, height);
+    let (selected, selected_targets, _) = draw_with_targets(&frame, width, height, None);
     assert!(selected_targets.is_empty());
     assert!(!selected.shows_selection);
     assert!(
