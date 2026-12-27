@@ -287,3 +287,40 @@ class HomeInputTests(unittest.TestCase):
             guest.assert_not_called()
             self.assertFalse(result["passed"])
             self.assertIn("missing Home package", result["error"])
+
+
+class SettingsInputEvidenceTests(unittest.TestCase):
+    def test_settings_dark_requires_both_the_dark_canvas_and_selected_row(self):
+        width, height = 320, 200
+        frame = bytearray(bytes((243, 247, 247)) * width * height)
+        header = b"P6\n320 200\n255\n"
+
+        def set_pixel(x, y, color):
+            offset = (y * width + x) * 3
+            frame[offset:offset + 3] = bytes(color)
+
+        set_pixel(10, 88, (199, 229, 224))
+        self.assertFalse(flow.is_dark_settings_frame(header + frame))
+        set_pixel(4, 100, (17, 25, 36))
+        set_pixel(315, 4, (11, 17, 26))
+        self.assertFalse(flow.is_dark_settings_frame(header + frame))
+        set_pixel(10, 88, (37, 83, 76))
+        self.assertTrue(flow.is_dark_settings_frame(header + frame))
+        self.assertFalse(flow.is_dark_settings_frame(b"invalid frame"))
+
+    def test_five_app_settings_checks_theme_after_input_before_recording(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"frame"
+                runner = flow.Flow(Path("bundle"), Path("report"), "en",
+                                   pointer_launch=pointer, include_home=True)
+                runner.exercise_settings(guest)
+                actions = guest.mock_calls
+                theme_check = actions.index(call.wait_for_dark_settings())
+                input_call = call.click_pointer() if pointer else call.keys("down", "down", "down", "ret")
+                self.assertLess(actions.index(input_call), theme_check)
+                capture = next(index for index, item in enumerate(actions)
+                               if item.args and isinstance(item.args[0], Path)
+                               and item.args[0].name.endswith("settings-dark.png"))
+                self.assertLess(theme_check, capture)

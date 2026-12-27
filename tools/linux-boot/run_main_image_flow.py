@@ -172,13 +172,24 @@ class Guest:
         return path.read_bytes()
 
     def home_footer(self) -> tuple[int, int]:
-        path = self.run / "home-footer.ppm"
+        return home_footer_point(self.ppm_frame())
+
+    def ppm_frame(self) -> bytes:
+        path = self.run / "input-frame.ppm"
         try:
             qmp_command(self.socket, "screendump", 10,
                         arguments={"filename": str(path), "format": "ppm"})
-            return home_footer_point(path.read_bytes())
+            return path.read_bytes()
         finally:
             path.unlink(missing_ok=True)
+
+    def wait_for_dark_settings(self, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if is_dark_settings_frame(self.ppm_frame()):
+                return
+            time.sleep(0.25)
+        raise FlowError("Settings did not display the selected Dark appearance")
 
     def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False,
                accept_unchanged: bool = False) -> bytes:
@@ -239,6 +250,17 @@ def home_footer_point(frame: bytes) -> tuple[int, int]:
     if len(targets) != 1:
         raise FlowError("expected exactly one complete Home or Search footer button")
     return targets[0]
+
+
+def is_dark_settings_frame(frame: bytes) -> bool:
+    pixel = l9_surface_pixels(frame)
+    # The Settings renderer uses the dark canvas, sunken header, and selection
+    # fill on the Dark row. Moving focus changes only the row outline.
+    return pixel is not None and (
+        pixel(4, 100) == bytes((17, 25, 36))
+        and pixel(315, 4) == bytes((11, 17, 26))
+        and pixel(10, 88) == bytes((37, 83, 76))
+    )
 
 
 def saved_text(data: Path) -> dict[str, bool]:
@@ -482,12 +504,16 @@ class Flow:
         if self.pointer_launch:
             # Product Settings rows have a top of 24 and a 20-pixel pitch.
             self.click_after_stable_frame(guest, (12, 86))  # Dark, row 3
+            if self.include_home:
+                guest.wait_for_dark_settings()
             self.shot(guest, "settings-dark", "Settings after Dark pointer press", require_stable=True)
             self.click_after_stable_frame(guest, (12, 146))  # Close, row 6
             self.shot(guest, "settings-closed", "Settings closed by pointer", require_stable=True)
             return
 
         guest.keys("down", "down", "down", "ret")
+        if self.include_home:
+            guest.wait_for_dark_settings()
         self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)",
                   require_stable=self.include_home)
         guest.keys("esc")
