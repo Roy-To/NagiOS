@@ -1020,14 +1020,13 @@ fn load_failure_leaves_no_resident_session_and_a_retry_reopens_the_artifact() {
     assert_eq!(service.backend().fake.infer_count, 0);
     assert_eq!(service.backend().unloads.get(), 0);
 
-    service
-        .runtime
-        .backend_mut_for_proof_test()
-        .fake
-        .load_error = None;
+    service.runtime.backend_mut_for_proof_test().fake.load_error = None;
     let reply = service
         .generate(
-            &ModelRequest { request_id: 2, ..request(&cap) },
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
             &NeverCancel,
         )
         .unwrap();
