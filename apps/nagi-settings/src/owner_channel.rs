@@ -1,6 +1,12 @@
 //! Client for the Settings child's exclusive, owner-bound snapshot channel.
 
-use std::{cell::RefCell, io, os::unix::net::UnixStream, rc::Rc};
+use std::{
+    cell::RefCell,
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use nagi_localization::Locale;
 use nagi_model::ObjectId;
@@ -18,6 +24,7 @@ use crate::settings_store::{
 // The channel carries no ObjectId; the enclosing PID 1 worker binds it to
 // the one Settings snapshot authorized for this child.
 const CHANNEL_KEY: ObjectId = ObjectId(0);
+const OWNER_ROUND_TRIP_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) type SharedSettingsOwnerClient = Rc<RefCell<SettingsOwnerClient>>;
 
@@ -28,6 +35,7 @@ pub(crate) fn shared_client(stream: UnixStream) -> SharedSettingsOwnerClient {
 pub(crate) struct SettingsOwnerClient {
     stream: UnixStream,
     poisoned: bool,
+    round_trip_budget: Duration,
 }
 
 impl SettingsOwnerClient {
@@ -35,6 +43,7 @@ impl SettingsOwnerClient {
         Self {
             stream,
             poisoned: false,
+            round_trip_budget: OWNER_ROUND_TRIP_BUDGET,
         }
     }
 
@@ -45,8 +54,16 @@ impl SettingsOwnerClient {
                 "Settings owner channel is unusable after a transport error",
             ));
         }
-        let reply =
-            write_request(&mut self.stream, request).and_then(|()| read_reply(&mut self.stream));
+        let mut exchange = DeadlineIo {
+            stream: &self.stream,
+            deadline: Instant::now() + self.round_trip_budget,
+        };
+        let reply = write_request(&mut exchange, request)
+            .and_then(|()| read_reply(&mut exchange))
+            .and_then(|reply| {
+                exchange.remaining()?;
+                Ok(reply)
+            });
         if reply.is_err() {
             // A partial request, reply, or EOF leaves framing uncertain. Never
             // retry a write on this connection.
@@ -261,6 +278,40 @@ fn snapshot_from_wire(snapshot: WireSnapshot) -> io::Result<Snapshot> {
     Ok(Snapshot::new(revision, snapshot.bytes))
 }
 
+// Each short read or write spends part of the same exchange deadline.
+struct DeadlineIo<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineIo<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| remaining.max(Duration::from_micros(1)))
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for DeadlineIo<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for DeadlineIo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 fn invalid_reply(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -275,12 +326,8 @@ mod tests {
     use crate::settings_store::preferences::{Preferences, ReadPreferences};
     use nagi_settings_owner_channel::{read_request, write_reply};
     use nagi_ui::ThemeMode;
+    use std::net::Shutdown;
     use std::thread;
-    use std::{
-        io::{Read, Write},
-        net::Shutdown,
-        time::Duration,
-    };
 
     fn serve(mut stream: UnixStream, stored: &mut Option<WireSnapshot>) {
         while let Ok(request) = read_request(&mut stream) {
@@ -407,6 +454,39 @@ mod tests {
 
         assert!(server.join().expect("owner server thread"));
         assert_eq!(reloaded, Ok(ReadPreferences::Missing));
+    }
+
+    #[test]
+    fn settings_owner_deadline_applies_across_a_split_reply() {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        owner
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_request(&mut owner),
+                Ok(SettingsOwnerRequest::Read)
+            ));
+            let mut reply = Vec::new();
+            write_reply(&mut reply, &SettingsOwnerReply::Snapshot { snapshot: None }).unwrap();
+            thread::sleep(Duration::from_millis(130));
+            owner.write_all(&reply[..2]).unwrap();
+            thread::sleep(Duration::from_millis(130));
+            owner.write_all(&reply[2..]).unwrap();
+        });
+
+        let mut client = SettingsOwnerClient::new(client);
+        client.round_trip_budget = Duration::from_millis(200);
+        let result = client.read_snapshot();
+        server.join().unwrap();
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(
+            client.read_snapshot().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
     }
 
     #[test]
