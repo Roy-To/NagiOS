@@ -566,7 +566,8 @@ fn failed_snapshot_write_does_not_publish_in_memory_mutation() {
 fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
     let mut backend = MemoryBackend::default();
     let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
-    let record = public_record(1, "member");
+    let mut record = public_record(1, "member");
+    record.modified_at = Some(90);
     let id = record.object_id;
     let other = ObjectId(2);
     service.upsert_record(record.clone()).unwrap();
@@ -603,6 +604,34 @@ fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
         Ok(vec![other])
     );
 
+    drop(service);
+
+    let mut service = SearchService::open(backend.clone(), FixtureVisibility::default()).unwrap();
+    let query = SearchQuery {
+        text: Some("member".into()),
+        modified: Some(SearchTimeRange::new(Some(90), Some(90))),
+        ..SearchQuery::default()
+    };
+    assert_eq!(result_ids(&service.search(access(), &query).unwrap()), [id]);
+    assert_eq!(
+        service.related_objects(access(), id, RelationDirection::Outgoing, 1, 10),
+        Ok(vec![other])
+    );
+
+    assert_eq!(
+        service.get_workspace(access(), group.workspace_id).as_ref(),
+        Some(&group)
+    );
+    let mut inaccessible = FixtureVisibility::default();
+    inaccessible.denied_objects.insert(id);
+    let filtered = SearchService::open(backend.clone(), inaccessible).unwrap();
+    assert_eq!(
+        filtered.search(access(), &query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    assert!(filtered.get_object(access(), id).is_none());
+    drop(filtered);
+
     backend.set_fail_writes(false);
     assert_eq!(service.remove_record(id, 200), Ok(true));
     let persisted = codec::decode(&backend.load_snapshot().unwrap().unwrap()).unwrap();
@@ -611,6 +640,14 @@ fn failed_delete_preserves_links_and_membership_until_a_durable_retry() {
     assert_eq!(persisted.workspaces[&group.workspace_id].objects, [other]);
     let reopened = SearchService::open(backend, FixtureVisibility::default()).unwrap();
     assert_eq!(reopened.get_object(access(), id), None);
+    assert_eq!(
+        reopened.search(access(), &query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    assert_eq!(
+        reopened.related_objects(access(), other, RelationDirection::Incoming, 1, 10),
+        Ok(Vec::new())
+    );
     group.objects = vec![other];
     assert_eq!(
         reopened.get_workspace(access(), group.workspace_id),
@@ -1889,10 +1926,32 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
         let owning_app = service.search(access(), &capped_query).unwrap();
         assert_eq!(result_ids(&owning_app), [hidden_id]);
 
+        let page_observed = SearchQuery {
+            text: Some("Quarterly budget".into()),
+            observed: Some(SearchTimeRange::new(None, Some(175))),
+            created: Some(SearchTimeRange::new(Some(90), None)),
+            ..SearchQuery::default()
+        };
+        let observed = service.search(access(), &page_observed).unwrap();
+        assert_eq!(result_ids(&observed), [page_id, file_id]);
+        assert!(observed.objects.iter().all(|hit| {
+            hit.rationale.contains(&SearchMatch::ObservedTime)
+                && hit.rationale.contains(&SearchMatch::CreatedTime)
+        }));
+
         let other_app = AccessContext::for_application(AppId(8), AppSessionId(80));
         let visible = service.search(other_app, &capped_query).unwrap();
         assert_eq!(result_ids(&visible), [page_id]);
         assert!(service.get_object(other_app, hidden_id).is_none());
+
+        let observed_mismatch = SearchQuery {
+            observed: Some(SearchTimeRange::new(Some(176), None)),
+            ..page_observed
+        };
+        assert_eq!(
+            service.search(other_app, &observed_mismatch).unwrap(),
+            crate::SearchResponse::default()
+        );
     }
 
     let filtered = FixtureVisibility {
@@ -1997,6 +2056,25 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
         final_result.objects[0].record.location.as_deref(),
         Some("vfs://archive/budget-final.pdf")
     );
+    drop(service);
+
+    let mut service =
+        SearchService::open(HostFileBackend::new(&path), FixtureVisibility::default())
+            .expect("reopen before deletion");
+    assert!(service.remove_record(file_id, 201).unwrap());
+    drop(service);
+    let service = SearchService::open(HostFileBackend::new(&path), FixtureVisibility::default())
+        .expect("reopen after deletion");
+    let deleted_query = SearchQuery {
+        text: Some("Quarterly budget final.pdf".into()),
+        modified: Some(SearchTimeRange::new(Some(200), Some(200))),
+        ..SearchQuery::default()
+    };
+    assert_eq!(
+        service.search(access(), &deleted_query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    assert!(service.get_object(access(), file_id).is_none());
     std::fs::remove_file(&path).expect("remove acceptance snapshot");
 }
 
