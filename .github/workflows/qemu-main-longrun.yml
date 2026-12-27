@@ -12,6 +12,10 @@ on:
         description: Save-and-restart cycles per language
         type: number
         default: 30
+      measure_same_boot:
+        description: Measure host QEMU RSS and descriptors during one boot
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,18 +68,22 @@ jobs:
         continue-on-error: true
         env:
           CYCLES: ${{ inputs.cycles }}
+          MEASURE_SAME_BOOT: ${{ inputs.measure_same_boot }}
         run: |
           mkdir -p out/logs
+          args=()
+          if [[ "$MEASURE_SAME_BOOT" == true ]]; then args+=(--measure-same-boot); fi
           python3 -B tools/linux-boot/run_main_image_longrun.py "$RUNNER_TEMP/bundle" \
-            out/logs/longrun-en --locale en --cycles "$CYCLES"
+            out/logs/longrun-en --locale en --cycles "$CYCLES" "${args[@]}"
       - name: Long use (Japanese)
         id: longrun_ja
         continue-on-error: true
         env:
           CYCLES: ${{ inputs.cycles }}
+          MEASURE_SAME_BOOT: ${{ inputs.measure_same_boot }}
         run: |
           python3 -B tools/linux-boot/run_main_image_longrun.py "$RUNNER_TEMP/bundle" \
-            out/logs/longrun-ja --locale ja --cycles "$CYCLES"
+            out/logs/longrun-ja --locale ja --cycles "$CYCLES" "${args[@]}"
       - name: Fail if either language failed
         if: steps.longrun_en.outcome != 'success' || steps.longrun_ja.outcome != 'success'
         run: |
