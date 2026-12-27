@@ -702,6 +702,53 @@ fn revision_restore_is_reversible_and_restore_as_copy_gets_new_object_ids() {
 }
 
 #[test]
+fn a_refused_restore_keeps_the_current_note_and_both_saved_revisions() {
+    let store = Arc::new(FailingOnceStore::new());
+    let earlier = store
+        .inner
+        .commit(&NoteDocument::new(ObjectId(24), "earlier", Timestamp(1)), 0)
+        .unwrap();
+    let mut candidate = earlier.clone();
+    candidate.title = "current".to_owned();
+    let current = store.inner.commit(&candidate, earlier.revision).unwrap();
+    let activity = Arc::new(RecordingActivity::default());
+    let app = make_app(store.clone(), activity.clone(), Duration::from_secs(30));
+
+    assert!(matches!(
+        app.restore_revision(earlier.id, earlier.revision),
+        Err(nagi_notes::AppError::Store(StoreError::Io(_)))
+    ));
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(store.load(earlier.id).unwrap(), Some(current.clone()));
+    assert_eq!(
+        store.load_revision(earlier.id, earlier.revision).unwrap(),
+        Some(earlier.clone())
+    );
+    assert_eq!(
+        store.load_revision(earlier.id, current.revision).unwrap(),
+        Some(current.clone())
+    );
+    assert_eq!(store.load_revision(earlier.id, 3).unwrap(), None);
+    assert!(activity.0.lock().unwrap().is_empty());
+
+    let restored = app.restore_revision(earlier.id, earlier.revision).unwrap();
+    assert_eq!(restored.id, earlier.id);
+    assert_eq!(restored.revision, 3);
+    assert_eq!(restored.title, earlier.title);
+    assert_eq!(store.commit_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(store.load(earlier.id).unwrap(), Some(restored.clone()));
+    assert_eq!(
+        store.load_revision(earlier.id, current.revision).unwrap(),
+        Some(current)
+    );
+    let events = activity.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, ActivityKind::Restored);
+    assert_eq!(events[0].object_id, restored.id);
+    assert_eq!(events[0].revision, restored.revision);
+}
+
+#[test]
 fn delete_and_restore_keep_the_note_recoverable() {
     let app = make_app(
         Arc::new(InMemoryNoteStore::new()),
