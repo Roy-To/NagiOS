@@ -26,11 +26,11 @@ import time
 from pathlib import Path
 
 from main_image_evidence import (
-    INPUT_ACCEPTANCE_APPS, evidence, input_acceptance_preflight, require_app_input_steps,
-    require_guest_check,
+    IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
+    input_acceptance_preflight, require_app_input_steps, require_guest_check,
 )
 from main_image_data import DataError, read_data
-from package_inventory_observation import BOOT_PHASES, read_installed_inventory, require_inventory_readback
+from package_inventory_observation import read_installed_inventory, require_inventory_readback
 from run_qemu_child import qmp_command
 from task24_rfb_automatic import l9_surface_pixels
 
@@ -597,7 +597,10 @@ class Flow:
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
             inventory = {}
-            for boot, phase in ((1, self.first_boot), (2, self.second_boot)):
+            lifecycle = {}
+            for boot, (label, phase) in enumerate(
+                zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
+            ):
                 guest = Guest(self.bundle, run, boot)
                 try:
                     outcome = phase(guest)
@@ -611,10 +614,16 @@ class Flow:
                     guest.stop()
                     if self.inventory_inputs is not None:
                         public_key, tool = self.inventory_inputs
-                        inventory[BOOT_PHASES[boot - 1]] = read_installed_inventory(
+                        inventory[label] = read_installed_inventory(
                             data, self.bundle / "system.raw", public_key, tool,
                             include_home=self.include_home,
                         )
+                    serial = run / f"serial-boot{boot}.log"
+                    lifecycle[label] = (
+                        identity_lifecycle(serial.read_bytes().decode(errors="replace"))
+                        if serial.is_file() else None
+                    )
+            result["identity_lifecycle"] = lifecycle
             if self.inventory_inputs is not None:
                 require_inventory_readback(inventory, include_home=self.include_home)
                 result["package_inventory"] = inventory
@@ -662,6 +671,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     criteria = {app: {} for app in INPUT_ACCEPTANCE_APPS}
     home_close_inputs = {}
     inventories = {}
+    lifecycle = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
@@ -690,6 +700,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 inventory = observed.get("package_inventory")
                 require_inventory_readback(inventory, include_home=include_home)
                 inventories[route] = inventory
+            if "identity_lifecycle" in observed:
+                lifecycle[route] = observed["identity_lifecycle"]
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -705,6 +717,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     }
     if inventory_inputs is not None and paired["passed"]:
         paired["package_inventory"] = inventories
+    if set(lifecycle) == set(routes):
+        paired["identity_lifecycle"] = lifecycle
     if include_home:
         paired["criteria"] = criteria
         paired["home_close_inputs"] = home_close_inputs

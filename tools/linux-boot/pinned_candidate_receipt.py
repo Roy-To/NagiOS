@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check, require_input_acceptance,
+    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+    require_identity_lifecycle_report, require_input_acceptance,
 )
 
 from package_inventory_observation import require_inventory_readback
@@ -93,6 +94,13 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 require_inventory_readback(report, include_home=False)
             observations[locale] = report
         receipt["package_inventory"] = observations
+    if success and any("identity_lifecycle" in result for result in flows.values()):
+        observations = {}
+        for locale, result in flows.items():
+            report = result.get("identity_lifecycle")
+            require_identity_lifecycle_report(report, paired=include_home)
+            observations[locale] = report
+        receipt["identity_lifecycle"] = observations
     write(directory / "completed.json", receipt)
     return receipt
 
