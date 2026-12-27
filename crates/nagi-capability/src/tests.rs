@@ -157,6 +157,35 @@ fn persisted_policy_rejects_unknown_fields_and_duplicate_grant_ids() {
 }
 
 #[test]
+fn old_ipv6_spelling_remains_readable_without_matching_new_origins() {
+    let input = br#"{
+      "schema_version": 1,
+      "next_grant_id": 3,
+      "grants": [
+        {"id":1,"principal":"app:a","capability":"network.connect","effect":"allow","scope":{"kind":"network_origin","origin":"https://[2001:0DB8::1]"},"lifetime":{"kind":"persistent"},"source":"user","granted_at":1},
+        {"id":2,"principal":"app:a","capability":"filesystem.read","effect":"allow","scope":{"kind":"filesystem","path":"/docs"},"lifetime":{"kind":"persistent"},"source":"user","granted_at":1}
+      ]
+    }"#;
+    let document = PolicyDocument::from_json(input).expect("stored policy remains readable");
+    let legacy = &document.grants()[0].scope;
+    let canonical = CapabilityScope::NetworkOrigin {
+        origin: "https://[2001:db8::1]".into(),
+    };
+    assert!(legacy.validate().is_err());
+    assert!(!legacy.covers(&canonical));
+    assert!(document.grants()[1]
+        .scope
+        .covers(&CapabilityScope::Filesystem {
+            path: "/docs/report".into(),
+        }));
+    let saved = document.to_json().unwrap();
+    assert_eq!(
+        PolicyDocument::from_json(saved.as_bytes()).unwrap(),
+        document
+    );
+}
+
+#[test]
 fn persisted_one_shot_deny_is_rejected() {
     let input = br#"{
       "schema_version": 1,

@@ -42,7 +42,7 @@ impl CapabilityScope {
                 }
             }
             Self::NetworkOrigin { origin } => {
-                if valid_canonical_origin(origin) {
+                if valid_network_origin(origin, true) {
                     Ok(())
                 } else {
                     Err(ScopeError::InvalidNetworkOrigin)
@@ -96,7 +96,7 @@ fn valid_logical_path(path: &str) -> bool {
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-fn valid_canonical_origin(origin: &str) -> bool {
+fn valid_network_origin(origin: &str, require_canonical_ipv6: bool) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
@@ -118,7 +118,7 @@ fn valid_canonical_origin(origin: &str) -> bool {
         let Ok(parsed) = address.parse::<std::net::Ipv6Addr>() else {
             return false;
         };
-        if parsed.to_string() != address {
+        if require_canonical_ipv6 && parsed.to_string() != address {
             return false;
         }
         return suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port);
@@ -327,9 +327,26 @@ pub struct Grant {
 
 impl Grant {
     pub fn validate(&self) -> Result<(), GrantValidationError> {
-        self.scope
-            .validate()
-            .map_err(GrantValidationError::InvalidScope)?;
+        self.validate_with_scope(self.scope.validate())
+    }
+
+    pub(crate) fn validate_stored(&self) -> Result<(), GrantValidationError> {
+        // Preserve older IPv6 spellings as exact strings. Converting them could
+        // activate historical grants for requests they never covered.
+        let scope = match &self.scope {
+            CapabilityScope::NetworkOrigin { origin } if valid_network_origin(origin, false) => {
+                Ok(())
+            }
+            _ => self.scope.validate(),
+        };
+        self.validate_with_scope(scope)
+    }
+
+    fn validate_with_scope(
+        &self,
+        scope: Result<(), ScopeError>,
+    ) -> Result<(), GrantValidationError> {
+        scope.map_err(GrantValidationError::InvalidScope)?;
         if self
             .expires_at
             .is_some_and(|expiry| expiry <= self.granted_at)

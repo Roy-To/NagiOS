@@ -77,7 +77,9 @@ impl PolicyDocument {
                     "one-shot lifetime is reserved for allow grants".into(),
                 ));
             }
-            grant.validate().map_err(PolicyStoreError::InvalidGrant)?;
+            grant
+                .validate_stored()
+                .map_err(PolicyStoreError::InvalidGrant)?;
             if !ids.insert(grant.id) {
                 return Err(PolicyStoreError::Malformed(
                     "persisted policy contains duplicate grant IDs".into(),
