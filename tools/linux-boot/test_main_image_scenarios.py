@@ -84,6 +84,30 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertIn("source", result["error"])
 
+    def test_replaced_data_with_identical_bytes_fails_the_receipt(self):
+        for reboot in (False, True):
+            with self.subTest(reboot=reboot), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "data-template.raw").write_bytes(FIXTURE)
+                output = root / "output"
+
+                def observed(scenario):
+                    replacement = root / "replacement.raw"
+                    replacement.write_bytes(FIXTURE)
+                    replacement.replace(scenario.data)
+                    if reboot:
+                        scenario.boot()
+                    return {"saved": True}
+
+                with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                      patch.object(scenarios, "evidence", return_value=IDENTITY),
+                      patch.object(scenarios, "Guest") as guest):
+                    result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+
+                guest.assert_not_called()
+                self.assertFalse(result["passed"], result)
+                self.assertIn("original Data copy was replaced", result["error"])
+
     def test_retains_qemu_and_serial_logs_before_removing_the_private_work_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

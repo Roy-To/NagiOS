@@ -77,8 +77,16 @@ class Scenario:
         self.evidence: dict[str, bool] = {}  # intermediate steps seen on Data
         self.info: dict[str, object] = {}  # recorded, not judged
         self.boots = 0
+        self.data_identity: os.stat_result | None = None
+
+    def verify_data_identity(self) -> None:
+        if self.data_identity is not None and not os.path.samestat(
+            self.data_identity, self.data.lstat()
+        ):
+            raise DataError("the original Data copy was replaced")
 
     def boot(self) -> Guest:
+        self.verify_data_identity()
         self.boots += 1
         return Guest(self.bundle, self.run, self.boots)
 
@@ -1148,11 +1156,15 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
     try:
         result.update(evidence(bundle, expected_source))
         shutil.copyfile(bundle / "data-template.raw", s.data)
+        # Retain the verified file for the whole scenario so that its inode
+        # cannot be recycled if the working path is replaced.
         with s.data.open("rb") as data:
             digest = hashlib.file_digest(data, "sha256").hexdigest()
-        if digest != result["artifacts"]["data-template.raw"]:
-            raise ValueError("initial Data copy differs from the verified template")
-        checks = SCENARIOS[name](s)
+            if digest != result["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
+            s.data_identity = os.fstat(data.fileno())
+            checks = SCENARIOS[name](s)
+            s.verify_data_identity()
         result["checks"] = checks
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
