@@ -98,6 +98,7 @@ fn malformed_action_descriptors_are_rejected_before_publish() {
 #[derive(Clone)]
 struct TestCaller {
     profile: String,
+    allow_record_operations: bool,
 }
 
 #[derive(Clone)]
@@ -227,13 +228,15 @@ impl NotificationAdapters for MockAdapters {
 
     fn authorize(
         &mut self,
-        _caller: &Self::Caller,
+        caller: &Self::Caller,
         _profile: &Self::Profile,
-        _source: Option<&VerifiedSource<Self::Source>>,
+        source: Option<&VerifiedSource<Self::Source>>,
         operation: NotificationOperation,
     ) -> CapabilityDecision {
         let state = self.0 .0.borrow();
-        if state.denied.contains(&operation) {
+        if state.denied.contains(&operation)
+            || (source.is_some() && !caller.allow_record_operations)
+        {
             CapabilityDecision::deny()
         } else {
             CapabilityDecision {
@@ -559,6 +562,7 @@ fn service_with_ids(
 fn caller(profile: &str) -> TestCaller {
     TestCaller {
         profile: profile.into(),
+        allow_record_operations: true,
     }
 }
 
@@ -4071,6 +4075,32 @@ fn m14_state_changes_require_notification_visibility() {
             assert!(service.acknowledge(&viewer, id).is_ok());
             assert!(service.dismiss(&viewer, id).is_ok());
         }
+    }
+}
+
+#[test]
+fn m14_record_operations_authorize_before_checking_visibility() {
+    let (mut service, shared, clock, store, _) = make_service(StoreQuota::default());
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(200)));
+    let id = publish(&mut service, "A", plain_request("scheduled fixture"));
+    let before = store.snapshot("A").unwrap();
+    let mut denied = caller("A");
+    denied.allow_record_operations = false;
+
+    for time in [199, 200] {
+        clock.set(time);
+        assert_eq!(
+            service.export(&denied, id),
+            Err(NotificationError::PermissionDenied)
+        );
+        for result in [
+            service.mark_read(&denied, id),
+            service.acknowledge(&denied, id),
+            service.dismiss(&denied, id),
+        ] {
+            assert_eq!(result, Err(NotificationError::PermissionDenied));
+        }
+        assert_eq!(store.snapshot("A"), Some(before.clone()));
     }
 }
 
