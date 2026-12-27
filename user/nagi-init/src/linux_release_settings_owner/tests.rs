@@ -302,6 +302,53 @@ fn unsupported_values_are_rejected() {
     }
 }
 
+#[test]
+fn existing_profile_choices_can_change_without_replacing_legacy_display_fields() {
+    use codec::ProfileChoiceUpdate;
+    use nagi_settings_watch_contract::ModelPreference;
+
+    fn fixture(revision: u64, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = first(Locale::EnUs, ThemeMode::Light);
+        bytes.truncate(32);
+        bytes[16..24].copy_from_slice(&revision.to_le_bytes());
+        bytes[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes[28..32].copy_from_slice(&crc32c(payload).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    let old = fixture(1, br#"{"schema":1,"theme":"old-value","future":true}"#);
+    let replacement_with_other_change = fixture(
+        2,
+        br#"{"schema":1,"theme":"old-value","future":false,"notifications_enabled":true}"#,
+    );
+    for update in [
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Model(ModelPreference::Lite),
+    ] {
+        let mut scope = Scope::new(Some(snapshot(1, old.clone())));
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &replacement_with_other_change),
+            SettingsOwnerWriteOutcome::Rejected
+        );
+        assert_eq!(scope.writes(), 0);
+        let (_, next) =
+            codec::encode_update(Some(&old), Locale::JaJp, ThemeMode::Dark, Some(update)).unwrap();
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &next),
+            SettingsOwnerWriteOutcome::Applied { revision: 2 }
+        );
+        assert_eq!(scope.current().unwrap().bytes, next);
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &next),
+            SettingsOwnerWriteOutcome::Conflict {
+                current_revision: Some(2)
+            }
+        );
+        assert_eq!(scope.writes(), 1);
+    }
+}
+
 fn crc32c(payload: &[u8]) -> u32 {
     !payload.iter().fold(!0, |crc, &byte| {
         (0..8).fold(crc ^ u32::from(byte), |crc, _| {
