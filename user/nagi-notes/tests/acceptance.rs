@@ -1,10 +1,12 @@
 use std::fs;
+use std::io;
 use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_model::{AppSessionId, ObjectId, WorkspaceId};
 use nagi_notes::{
@@ -1023,6 +1025,49 @@ fn host_backend_roundtrips_unicode_revisions_and_keeps_old_revision() {
     assert!(stored.starts_with("---\nnagi-notes-version: 1\n"));
 }
 
+fn wait_for_restart_child(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                break io::Error::new(io::ErrorKind::TimedOut, "Notes Host child timed out");
+            }
+            Err(error) => break error,
+        }
+    };
+    // The child may have exited since the last poll. Wait in either case to reap it.
+    let _ = child.kill();
+    child.wait()?;
+    Err(error)
+}
+
+#[test]
+fn host_service_restart_reaps_a_child_that_exceeds_its_deadline() {
+    const WAIT_CHILD: &str = "NAGI_NOTES_HOST_RESTART_WAIT_CHILD";
+    const TEST: &str = "host_service_restart_reaps_a_child_that_exceeds_its_deadline";
+    if std::env::var_os(WAIT_CHILD).is_some() {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(WAIT_CHILD, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the waiting Notes Host child");
+    assert_eq!(
+        wait_for_restart_child(&mut child, Duration::from_secs(1))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
 #[test]
 fn host_service_restart_reopens_note_content_and_continues_editing() {
     const CHILD_STORE: &str = "NAGI_NOTES_HOST_RESTART_CHILD_STORE";
@@ -1059,20 +1104,27 @@ fn host_service_restart_reopens_note_content_and_continues_editing() {
     };
     let note_id = saved.id;
 
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    // Use files so child output cannot fill a pipe while the parent polls.
+    let logs = TempDirectory::new();
+    let stdout = logs.path().join("restart-child.stdout");
+    let stderr = logs.path().join("restart-child.stderr");
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST])
         .env(CHILD_STORE, sandbox.path())
         .env(CHILD_NOTE, note_id.0.to_string())
-        .output()
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
         .expect("start the exact Notes Host fixture");
+    let status = wait_for_restart_child(&mut child, Duration::from_secs(30));
+    let stdout = fs::read_to_string(stdout).unwrap();
+    let stderr = fs::read_to_string(stderr).unwrap();
     assert!(
-        child.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
+        status.as_ref().is_ok_and(ExitStatus::success),
+        "Notes Host fixture: {status:?}\n{stdout}\n{stderr}"
     );
     assert!(
-        String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        stdout.contains("1 passed"),
         "the child must run the Notes Host fixture"
     );
 
