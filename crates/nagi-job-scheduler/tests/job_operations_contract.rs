@@ -229,6 +229,133 @@ impl Harness {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WorkerResult {
+    Exact,
+    WrongExecution,
+    WrongJob,
+    WrongAttempt,
+    UnconfirmedStart,
+}
+
+struct RecordingSupervisor {
+    starts: Arc<AtomicUsize>,
+    result: WorkerResult,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct TestExecution {
+    slot: u8,
+    job: JobId,
+    attempt: u8,
+}
+
+impl RegisteredWorkerSupervisor for RecordingSupervisor {
+    type Registration = u8;
+    type Execution = TestExecution;
+
+    fn start(
+        &self,
+        registration: &Self::Registration,
+        job: &JobRecord,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Execution, WorkerStartError> {
+        assert_eq!(*registration, 9);
+        assert!(!cancellation.is_cancelled());
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.result, WorkerResult::UnconfirmedStart) {
+            return Err(WorkerStartError::OutcomeUnknown(
+                JobFailureCode::HandlerUnavailable,
+            ));
+        }
+        Ok(TestExecution {
+            slot: *registration,
+            job: job.id().clone(),
+            attempt: job.attempt_count(),
+        })
+    }
+
+    fn finish(
+        &self,
+        execution: &Self::Execution,
+        _: &CancellationToken,
+    ) -> Result<WorkerCompletion<Self::Execution>, JobFailureCode> {
+        let mut completion = WorkerCompletion {
+            execution: execution.clone(),
+            job: execution.job.clone(),
+            attempt: execution.attempt,
+            exit: WorkerExit::Completed,
+        };
+        match self.result {
+            WorkerResult::Exact => {}
+            WorkerResult::WrongExecution => completion.execution.slot += 1,
+            WorkerResult::WrongJob => completion.job = JobId::new("wrong-job").unwrap(),
+            WorkerResult::WrongAttempt => completion.attempt += 1,
+            WorkerResult::UnconfirmedStart => unreachable!("unknown start has no execution"),
+        }
+        Ok(completion)
+    }
+}
+
+fn register_managed_worker(
+    harness: &Harness,
+    result: WorkerResult,
+) -> (HandlerRef, Arc<AtomicUsize>) {
+    let handler = HandlerRef::new(
+        OpaqueRef::new("operations").unwrap(),
+        OpaqueRef::new("registered-worker").unwrap(),
+        1,
+    )
+    .unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let supervisor = RecordingSupervisor {
+        starts: starts.clone(),
+        result,
+    };
+    harness
+        .providers
+        .register(Arc::new(RegisteredWorker::new(
+            handler.clone(),
+            9,
+            supervisor,
+        )))
+        .unwrap();
+    (handler, starts)
+}
+
+#[test]
+fn registered_worker_only_accepts_the_reserved_execution_completion() {
+    let recovery_required = JobState::RecoveryRequired(JobFailureCode::HandlerUnavailable);
+    for (result, expected) in [
+        (WorkerResult::Exact, JobState::Succeeded),
+        (WorkerResult::WrongExecution, recovery_required.clone()),
+        (WorkerResult::WrongJob, recovery_required.clone()),
+        (WorkerResult::WrongAttempt, recovery_required.clone()),
+        (WorkerResult::UnconfirmedStart, recovery_required.clone()),
+    ] {
+        let harness = Harness::new();
+        let (handler, starts) = register_managed_worker(&harness, result);
+        let job = harness.enqueue(JobRequest::new(handler));
+        harness.scheduler.dispatch_one().unwrap();
+        assert_eq!(harness.inspect(&job).state(), &expected);
+        assert_eq!(
+            harness.scheduler.dispatch_one().unwrap(),
+            DispatchResult::Idle
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn current_denial_prevents_the_registered_worker_from_starting() {
+    let harness = Harness::new();
+    let (handler, starts) = register_managed_worker(&harness, WorkerResult::Exact);
+    harness.enqueue(JobRequest::new(handler));
+    harness.authority.deny_handler.store(true, Ordering::SeqCst);
+    harness.scheduler.dispatch_one().unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn resume_requires_current_authorization_before_dispatch() {
     let harness = Harness::new();
