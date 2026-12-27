@@ -296,7 +296,20 @@ impl DeadlineIo<'_> {
 
 impl Read for DeadlineIo<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        match self.stream.set_read_timeout(Some(self.remaining()?)) {
+            // macOS can reject timeout setup on a disconnected socket that
+            // still has buffered data. Reading it can return data or EOF.
+            Err(error)
+                if cfg!(target_os = "macos")
+                    && error.kind() == io::ErrorKind::InvalidInput
+                    && self.stream.peer_addr().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::NotConnected
+                        )
+                    }) => {}
+            result => result?,
+        }
         self.stream.read(bytes)
     }
 }
@@ -454,6 +467,22 @@ mod tests {
 
         assert!(server.join().expect("owner server thread"));
         assert_eq!(reloaded, Ok(ReadPreferences::Missing));
+    }
+
+    #[test]
+    fn settings_owner_reads_the_final_buffered_reply_after_the_peer_closes() {
+        let (client, mut owner) = UnixStream::pair().expect("socketpair");
+        write_reply(&mut owner, &SettingsOwnerReply::Snapshot { snapshot: None }).unwrap();
+        drop(owner);
+
+        let mut exchange = DeadlineIo {
+            stream: &client,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        assert!(matches!(
+            read_reply(&mut exchange).unwrap(),
+            SettingsOwnerReply::Snapshot { snapshot: None }
+        ));
     }
 
     #[test]
