@@ -11,6 +11,7 @@
 mod authorization;
 mod diagnostics;
 mod model;
+mod registered_worker;
 mod scheduler;
 mod store;
 
@@ -29,6 +30,9 @@ pub use model::{
     JobFailureCode, JobId, JobPriority, JobRecord, JobRecordCodecError, JobRequest, JobState,
     JobTrigger, NetworkPolicy, OpaqueRef, ProgressCode, RecoveryPolicy, ResourceClass, RetryPolicy,
     RetryTerminalAction, ScheduleRef, TimestampMillis, TriggerKind, JOB_RECORD_SCHEMA_VERSION,
+};
+pub use registered_worker::{
+    RegisteredWorker, RegisteredWorkerSupervisor, WorkerCompletion, WorkerExit, WorkerStartError,
 };
 pub use scheduler::{
     CancellationReason, CancellationToken, Clock, ClockUnavailable, DispatchResult, EnqueueResult,
