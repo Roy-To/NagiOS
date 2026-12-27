@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use crate::{
-    CapabilityAuthorizer, EntryKind, FilesError, FilesErrorKind, FilesService, FilesystemProvider,
-    Location, ResourceId,
+    CapabilityAuthorizer, EntryKind, FileEntry, FilesError, FilesErrorKind, FilesService,
+    FilesystemProvider, Location, ResourceId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,24 +75,24 @@ impl FilesSearchProvider {
             };
             for entry in entries {
                 let child = entry.child_location();
-                if (normalize_search_text(entry.name.as_str()).contains(query.as_ref())
-                    || normalize_search_text(child.as_str()).contains(query.as_ref())
-                    || entry
-                        .tags
-                        .iter()
-                        .any(|tag| normalize_search_text(tag).contains(query.as_ref())))
-                    && entry.kind != EntryKind::Symlink
-                {
+                if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
                     match service.metadata(&child) {
-                        Ok(authorized_entry) => records.push(SearchRecord {
-                            resource_id: authorized_entry.id,
-                            title: authorized_entry.name.to_string(),
-                            location: child.clone(),
-                            kind: authorized_entry.kind,
-                            size_bytes: authorized_entry.size_bytes,
-                            modified_at: authorized_entry.modified_at,
-                            tags: authorized_entry.tags,
-                        }),
+                        Ok(authorized_entry)
+                            if authorized_entry.id == entry.id
+                                && authorized_entry.kind != EntryKind::Symlink
+                                && matches_query(&authorized_entry, &child, &query) =>
+                        {
+                            records.push(SearchRecord {
+                                resource_id: authorized_entry.id,
+                                title: authorized_entry.name.to_string(),
+                                location: child.clone(),
+                                kind: authorized_entry.kind,
+                                size_bytes: authorized_entry.size_bytes,
+                                modified_at: authorized_entry.modified_at,
+                                tags: authorized_entry.tags,
+                            });
+                        }
+                        Ok(_) => {}
                         Err(error)
                             if matches!(
                                 error.kind,
@@ -124,6 +124,15 @@ impl FilesSearchProvider {
         records.truncate(limit);
         Ok(records)
     }
+}
+
+fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
+    normalize_search_text(entry.name.as_str()).contains(query)
+        || normalize_search_text(location.as_str()).contains(query)
+        || entry
+            .tags
+            .iter()
+            .any(|tag| normalize_search_text(tag).contains(query))
 }
 
 /// Match the shared Search query canonical form without retaining normalized

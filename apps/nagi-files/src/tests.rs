@@ -5283,11 +5283,21 @@ fn search_omits_a_candidate_whose_metadata_path_is_no_longer_a_directory() {
 
 #[test]
 fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_readback() {
+    check_search_after_listed_file_moves(false);
+}
+
+#[test]
+fn sandbox_search_keeps_current_hits_when_a_listed_file_is_replaced_before_readback() {
+    check_search_after_listed_file_moves(true);
+}
+
+fn check_search_after_listed_file_moves(replace: bool) {
     struct MoveBeforeFirstRead {
         grants: CapabilitySet,
         location: Location,
         source: PathBuf,
         destination: PathBuf,
+        replace: bool,
         moved: std::cell::Cell<bool>,
     }
 
@@ -5300,6 +5310,9 @@ fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_re
                 && !self.moved.replace(true)
             {
                 fs::rename(&self.source, &self.destination).unwrap();
+                if self.replace {
+                    fs::write(&self.source, b"replacement contents").unwrap();
+                }
             }
             decision
         }
@@ -5324,6 +5337,7 @@ fn sandbox_search_keeps_current_hits_when_a_listed_file_moves_before_metadata_re
             location,
             source,
             destination,
+            replace,
             moved: std::cell::Cell::new(false),
         },
     );
