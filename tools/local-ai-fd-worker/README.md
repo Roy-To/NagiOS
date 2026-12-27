@@ -25,14 +25,12 @@ process authority remain integration inputs.
 
 ## Build
 
-Use `tools/llama/build-linux-musl.sh` to build the pinned baseline or AVX2
-archives in a private output directory. Compile `native/bridge.cpp` with
-the same toolchain, C++17 and the pinned `include` and `ggml/include`
-directories. Archive it as `libnagi_llama_bridge.a` beside `libllama.a`,
-`libggml.a`, `libggml-cpu.a` and `libggml-base.a`. Set
-`NAGI_LOCAL_AI_NATIVE_DIR` to that archive directory for Cargo. The Linux
-static link uses the same musl C++ linker and libc++/libc++abi as the pinned
-native build. Both CPU profiles use the same Rust source and lockfile.
+Build the pinned baseline or AVX2 archives with `tools/llama/build-linux-musl.sh`.
+Pass its generated `build.*` directory and a new output directory to
+`tools/local-ai-fd-worker/build-linux-musl.sh`. The helper reuses those archives
+and the matching Zig toolchain, then builds one static worker executable.
+Use the same command and Rust lockfile for both CPU profiles. Honor the
+launcher’s existing CPU feature checks when choosing which executable to run.
 
 ## Verify the inherited descriptors on a host
 
