@@ -881,6 +881,7 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
         .is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn workspace_actions_use_the_same_resource_across_sandbox_rename_and_reopen() {
     let temp = TempSandbox::new();
