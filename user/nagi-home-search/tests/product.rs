@@ -458,21 +458,56 @@ fn home_product_command(surface: UnixStream, owner: UnixStream) -> std::process:
     command
 }
 
-#[cfg(target_os = "linux")]
-fn start_home_product(surface: UnixStream, owner: UnixStream) -> std::process::Child {
-    home_product_command(surface, owner).spawn().unwrap()
+struct TestChild(std::process::Child);
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn test_child_releases_its_stream_when_an_assertion_panics() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    let (child_side, mut parent_side) = UnixStream::pair().unwrap();
+    parent_side
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(child_side)))
+        .spawn()
+        .unwrap();
+    let keep_input_open = child.stdin.take().unwrap();
+    let unwound = std::panic::catch_unwind(move || {
+        let _child = TestChild(child);
+        panic!("fixture assertion failed before waiting");
+    });
+    assert!(unwound.is_err());
+    let eof = parent_side.read(&mut [0]);
+    drop(keep_input_open);
+    assert_eq!(eof.expect("child stream should close"), 0);
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_home(mut child: std::process::Child) -> std::process::ExitStatus {
+fn start_home_product(surface: UnixStream, owner: UnixStream) -> TestChild {
+    TestChild(home_product_command(surface, owner).spawn().unwrap())
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_home(mut child: TestChild) -> std::process::ExitStatus {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.0.try_wait().unwrap() {
             return status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             panic!("Home did not exit");
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -487,10 +522,12 @@ fn executable_negotiates_wheel_and_clicks_the_app_revealed_by_scrolling() {
     let (surface, mut desktop) = surface_pair((320, 120));
     let (owner, mut pid_one) = UnixStream::pair().unwrap();
     pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let child = home_product_command(surface, owner)
-        .env(POINTER_WHEEL_LAUNCH_ENV, "1")
-        .spawn()
-        .unwrap();
+    let child = TestChild(
+        home_product_command(surface, owner)
+            .env(POINTER_WHEEL_LAUNCH_ENV, "1")
+            .spawn()
+            .unwrap(),
+    );
 
     desktop.initialize().unwrap();
     desktop.focus(1).unwrap();
@@ -550,10 +587,12 @@ fn executable_without_wheel_opt_in_still_uses_primary_clicks() {
     let (surface, mut desktop) = surface_pair((320, 200));
     let (owner, mut pid_one) = UnixStream::pair().unwrap();
     pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let child = home_product_command(surface, owner)
-        .env_remove(POINTER_WHEEL_LAUNCH_ENV)
-        .spawn()
-        .unwrap();
+    let child = TestChild(
+        home_product_command(surface, owner)
+            .env_remove(POINTER_WHEEL_LAUNCH_ENV)
+            .spawn()
+            .unwrap(),
+    );
 
     desktop.initialize().unwrap();
     desktop.focus(1).unwrap();
@@ -1172,6 +1211,51 @@ fn a_surface_too_low_for_a_row_never_starts_the_unseen_app() {
     desktop.send(ENTER, true);
     desktop.send(ESC, true);
     assert_eq!(desktop.end(), SessionEnd::Closed);
+}
+
+#[test]
+fn pointer_round_trip_between_home_and_search_matches_the_keyboard() {
+    let size = (320, 200);
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let mut pointer = Desktop::start(size, locale, apps());
+        let mut keyboard = Desktop::start(size, locale, apps());
+        assert_eq!(pointer.frame(), keyboard.frame());
+        let home = pointer.press(DOWN);
+        assert_eq!(keyboard.press(DOWN), home);
+        let border = nagi_ui::color(nagi_ui::ThemeMode::Light, nagi_ui::ColorRole::Border);
+        let border = [border.red, border.green, border.blue, border.alpha];
+        let footer_button_top = size.1 - 16;
+        let footer_button_left = |image: &[u8]| {
+            image
+                .chunks_exact(usize::from(size.0) * 4)
+                .nth(usize::from(footer_button_top))
+                .unwrap()
+                .chunks_exact(4)
+                .position(|pixel| pixel == border)
+                .expect("the footer button is drawn") as u16
+        };
+        let left = footer_button_left(&home);
+
+        pointer.pointer_button(1, true, left - 1, footer_button_top);
+        pointer.pointer_button(1, false, left, footer_button_top);
+        pointer.pointer_button(2, true, left, footer_button_top);
+        pointer.pointer_button(1, true, left, footer_button_top);
+        let search = keyboard.press(TAB);
+        assert_ne!(search, home);
+        assert_eq!(pointer.frame(), search);
+
+        let close_left = footer_button_left(&search);
+        pointer.pointer_button(1, false, close_left, footer_button_top);
+        pointer.pointer_button(1, true, close_left, footer_button_top);
+        assert_eq!(pointer.frame(), home);
+        assert_eq!(keyboard.press(ESC), home);
+        keyboard.send(ESC, false);
+
+        for mut desktop in [pointer, keyboard] {
+            desktop.send(ESC, true);
+            assert_eq!(desktop.end(), SessionEnd::Closed);
+        }
+    }
 }
 
 #[test]

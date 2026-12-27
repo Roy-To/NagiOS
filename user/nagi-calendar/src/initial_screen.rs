@@ -139,18 +139,33 @@ pub(super) fn unavailable(ready: SurfaceReady, locale: Locale) -> InitialFrame {
     );
 
     let text_x = card_x + 10;
-    canvas.text(
-        text_x,
-        card_y + 17,
-        "Calendar",
-        rgba(ColorRole::TextPrimary),
-    );
-    canvas.text(
-        text_x,
-        card_y + 48,
-        text(locale, "calendar.load_failed"),
-        rgba(ColorRole::TextPrimary),
-    );
+    let text_width = card_width - 20;
+    let (title_top, message_top) = if card_height >= 80 { (17, 48) } else { (4, 18) };
+    let card_text_bottom = card_height - 2;
+    let primary = rgba(ColorRole::TextPrimary);
+    if title_top + GLYPH_HEIGHT <= card_text_bottom {
+        canvas.text(
+            text_x,
+            card_y + title_top,
+            fitting_start(text(locale, "calendar.title"), text_width),
+            primary,
+        );
+    }
+    for (row, line) in wrap_text(text(locale, "calendar.load_failed"), text_width)
+        .iter()
+        .enumerate()
+    {
+        let top = message_top + row as i32 * DETAIL_LINE_PITCH;
+        if top + GLYPH_HEIGHT > card_text_bottom {
+            break;
+        }
+        canvas.text(
+            text_x,
+            card_y + top,
+            fitting_start(line, text_width),
+            primary,
+        );
+    }
 
     InitialFrame {
         width,

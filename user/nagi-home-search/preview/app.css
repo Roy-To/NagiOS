@@ -62,7 +62,7 @@ h1 { margin: 0; font: 700 36px/1.15 Manrope, "Yu Gothic", sans-serif; letter-spa
 .workspace-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; position: relative; z-index: 1; }
 .workspace-label { margin: 0; color: var(--muted); font-size: 12px; font-weight: 600; }
 .small-pill { padding: 6px 9px; border-radius: 20px; color: #16716b; background: #e7f4f0; font-size: 10px; font-weight: 700; }
-.workspace-title { margin: 22px 0 7px; font: 700 22px Manrope, "Yu Gothic", sans-serif; letter-spacing: -.035em; }
+.workspace-title { overflow-wrap: anywhere; margin: 22px 0 7px; font: 700 22px Manrope, "Yu Gothic", sans-serif; letter-spacing: -.035em; }
 .workspace-meta { margin: 0; color: var(--muted); font-size: 12px; }
 .workspace-bottom { display: flex; align-items: center; gap: 11px; margin-top: 24px; position: relative; z-index: 1; }
 .button { min-height: 38px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid transparent; border-radius: 9px; padding: 0 14px; font-size: 12px; font-weight: 700; cursor: pointer; transition: background .16s, transform .16s, border .16s; }
@@ -90,7 +90,7 @@ h1 { margin: 0; font: 700 36px/1.15 Manrope, "Yu Gothic", sans-serif; letter-spa
 .app-card { min-height: 125px; display: grid; grid-template-columns: 42px minmax(0,1fr); align-content: start; gap: 12px; padding: 16px; background: #fff; border: 1px solid #e6ebeb; border-radius: 13px; transition: transform .18s, box-shadow .18s, border .18s; }
 .app-card:hover { transform: translateY(-2px); border-color: #d1e2df; box-shadow: 0 12px 30px rgba(24, 55, 62, .07); }
 .app-icon { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 13px; color: white; font: 700 19px Manrope, "Yu Gothic", sans-serif; box-shadow: inset 0 1px 0 rgba(255,255,255,.28); }
-.app-copy { min-width: 0; }
+.app-copy { min-width: 0; overflow-wrap: anywhere; }
 .app-copy strong { display: block; color: #2b424e; font-size: 13px; }
 .app-copy p { min-height: 28px; margin: 5px 0 8px; color: #829096; font-size: 10px; line-height: 1.45; }
 .availability { color: #728389; font-size: 9px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; }
@@ -113,7 +113,7 @@ h1 { margin: 0; font: 700 36px/1.15 Manrope, "Yu Gothic", sans-serif; letter-spa
 .result-card { display: grid; grid-template-columns: 40px minmax(0,1fr) auto; gap: 14px; align-items: start; padding: 15px 17px; border: 1px solid #e7ecec; border-radius: 12px; background: white; transition: border .16s, box-shadow .16s; }
 .result-card:hover, .result-card.selected { border-color: #a8d2cc; box-shadow: 0 8px 24px rgba(22, 79, 78, .06); }
 .result-symbol { width: 40px; height: 40px; display: grid; place-items: center; color: #267c75; background: #e9f5f2; border-radius: 12px; font-size: 16px; font-weight: 700; }
-.result-copy { min-width: 0; }
+.result-copy { min-width: 0; overflow-wrap: anywhere; }
 .result-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 5px; }
 .result-heading strong { color: #2e4551; font-size: 13px; font-weight: 700; }
 .category-label { color: #227c75; background: #eaf5f2; border-radius: 5px; padding: 3px 6px; font-size: 9px; font-weight: 700; }
@@ -123,14 +123,14 @@ h1 { margin: 0; font: 700 36px/1.15 Manrope, "Yu Gothic", sans-serif; letter-spa
 .empty-state { padding: 43px 20px; text-align: center; border: 1px dashed #d6e0df; border-radius: 13px; color: #7e8d92; background: rgba(255,255,255,.68); }
 .empty-state strong { display: block; margin-bottom: 6px; color: #415964; font-size: 13px; }
 .empty-state p { margin: 0; font-size: 11px; }
-.provider-issues { margin-top: 15px; color: #986e36; font-size: 11px; }
+.provider-issues { margin-top: 15px; color: #986e36; font-size: 11px; overflow-wrap: anywhere; }
 .loading-screen { padding: 60px 20px; color: #71838a; text-align: center; }
 .action-dialog { width: min(510px, calc(100vw - 32px)); border: 1px solid #e1e9e8; border-radius: 16px; padding: 22px; color: var(--ink); box-shadow: 0 28px 80px rgba(20,44,49,.2); }
 .action-dialog::backdrop { background: rgba(15, 31, 38, .42); backdrop-filter: blur(3px); }
 .dialog-topline { display: flex; align-items: center; justify-content: space-between; }
 .dialog-topline .eyebrow { margin: 0; }
 .icon-button { width: 30px; height: 30px; border: 0; border-radius: 8px; background: #f0f4f3; color: #62747a; font-size: 19px; cursor: pointer; }
-.action-dialog h2 { margin: 17px 0 8px; font: 700 20px Manrope, "Yu Gothic", sans-serif; letter-spacing: -.03em; }
+.action-dialog h2 { overflow-wrap: anywhere; margin: 17px 0 8px; font: 700 20px Manrope, "Yu Gothic", sans-serif; letter-spacing: -.03em; }
 .dialog-description { color: #718188; font-size: 12px; line-height: 1.6; }
 .action-code { max-height: 180px; overflow: auto; margin: 15px 0; padding: 13px; border-radius: 9px; color: #d4e9e5; background: #19343b; font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .toast { position: fixed; right: 24px; bottom: 24px; max-width: min(420px, calc(100vw - 48px)); padding: 12px 15px; border-radius: 10px; color: #fff; background: #1c4047; box-shadow: 0 12px 35px rgba(12,33,38,.2); font-size: 12px; opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity .18s, transform .18s; }
@@ -175,7 +175,7 @@ h1 { margin: 0; font: 700 36px/1.15 Manrope, "Yu Gothic", sans-serif; letter-spa
 
 .ask-panel { margin-top: 24px; padding: 20px; }
 .ask-panel h2 { margin: 0 0 12px; }
-.ask-form { display: grid; gap: 8px; }
+.ask-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .ask-field { width: 100%; box-sizing: border-box; padding: 10px; font: inherit; }
 .ask-form select { justify-self: start; max-width: 100%; font: inherit; }
 .ask-controls { display: flex; flex-wrap: wrap; gap: 8px; }

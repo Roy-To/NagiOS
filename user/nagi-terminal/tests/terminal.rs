@@ -116,7 +116,7 @@ fn japanese_locale_localizes_messages_but_not_command_names() {
     type_line(&mut terminal, "foo");
     assert_eq!(
         last(&terminal),
-        (LineKind::Error, "不明なコマンドです: foo".to_owned())
+        (LineKind::Error, "知らないコマンドです: foo".to_owned())
     );
     type_line(&mut terminal, "help");
     assert!(terminal
