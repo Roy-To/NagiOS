@@ -907,6 +907,33 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         Ok(entries)
     }
 
+    fn visit_entries(
+        &self,
+        location: &Location,
+        visit: &mut dyn FnMut(FileEntry) -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
+        let path = self.public_path(location)?;
+        let mut visit_error = None;
+        let result = self.root.visit_directory(&path, |entry| {
+            if location.is_root() && is_internal_component(&entry.name) {
+                return Ok(());
+            }
+            let converted = self.ensure_state().and_then(|state| {
+                self.entry_from_root_entry(&state, location, &entry.name, entry.metadata)
+            });
+            // Do not retain the metadata cache borrow while the visitor runs.
+            if let Err(error) = converted.and_then(&mut *visit) {
+                visit_error = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        match visit_error {
+            Some(error) => Err(error),
+            None => result.map_err(|error| map_io_error(error).at(location.clone())),
+        }
+    }
+
     fn list_page(
         &self,
         location: &Location,

@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 mod dispatch;
-pub use dispatch::{dispatch, dispatch_with_check};
+pub use dispatch::{dispatch, dispatch_search, dispatch_with_check};
 
 use crate::{
     EntryAvailability, EntryKind, FileEntry, FileName, ListingCursor, Location, ResourceId,
@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub const MAX_REQUEST: usize = 8192;
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
 pub const MAX_REPLY: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,6 +29,9 @@ pub enum Request {
     },
     Read {
         resource: Reference,
+    },
+    Search {
+        query: String,
     },
     Create {
         parent: String,
@@ -82,6 +86,9 @@ pub enum Reply {
     },
     Read {
         contents: Vec<u8>,
+    },
+    SearchResults {
+        entries: Vec<Entry>,
     },
     Changed {
         entry: Entry,

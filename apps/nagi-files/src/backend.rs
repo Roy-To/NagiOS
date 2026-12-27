@@ -213,6 +213,15 @@ pub trait FilesystemProvider {
 
     fn availability(&self) -> ProviderAvailability;
     fn list(&self, location: &Location) -> Result<Vec<FileEntry>, FilesError>;
+    /// Visits the authorized directory entries without retaining the whole
+    /// listing when the provider supports streaming.
+    fn visit_entries(
+        &self,
+        location: &Location,
+        visit: &mut dyn FnMut(FileEntry) -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
+        self.list(location)?.into_iter().try_for_each(visit)
+    }
     /// Returns one page in stable folder-first, case-insensitive name order.
     /// The default implementation supports preview providers; owner-backed
     /// providers should override it to stream entries with bounded memory.

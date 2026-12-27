@@ -259,6 +259,16 @@ pub fn has_grant(
     check_grant(app_id, app_session_id, capability) == GrantCheck::Granted
 }
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+pub(crate) const FILES_SEARCH_GRANTS: &[&[u8]] = &[b"search.query", b"files.search"];
+
 /// Why `capability` is or is not effective for the live session.
 pub fn check_grant(
     app_id: AppId,
@@ -748,6 +758,71 @@ mod tests {
             b"org.nagi.commit-deny",
             53,
         );
+    }
+
+    #[test]
+    fn files_search_requires_both_grants_on_the_exact_live_launch() {
+        let mut registry = LaunchRegistry::new();
+        let manifest =
+            AppManifest::from_declaration(b"org.nagi.files", FILES_SEARCH_GRANTS.iter().copied())
+                .unwrap();
+        let app_id = registry.register_or_match(manifest).unwrap();
+        let record = registry.record_launch(57, app_id, PLACEMENT).unwrap();
+        let user = authenticated_user();
+        let grant = GrantDecision::AllowOnce(PLACEMENT.app_session_id);
+        let mut writes = 0;
+        let mut attempt = |registry: &mut LaunchRegistry, record: &LaunchRecord| {
+            authorize_launch_set_in_registry(registry, &[(record, FILES_SEARCH_GRANTS)], || {
+                writes += 1;
+                Ok::<_, ()>(())
+            })
+        };
+
+        registry
+            .record_decision(&user, app_id, b"search.query", grant)
+            .unwrap();
+        assert!(matches!(
+            attempt(&mut registry, &record),
+            Err(LaunchCommitError::Grant(GrantCheck::ConsentRequired))
+        ));
+
+        registry
+            .record_decision(&user, app_id, b"search.query", GrantDecision::Ask)
+            .unwrap();
+        registry
+            .record_decision(&user, app_id, b"files.search", grant)
+            .unwrap();
+        assert!(matches!(
+            attempt(&mut registry, &record),
+            Err(LaunchCommitError::Grant(GrantCheck::ConsentRequired))
+        ));
+
+        registry
+            .record_decision(&user, app_id, b"search.query", grant)
+            .unwrap();
+        let stale_record = LaunchRecord {
+            node_id: NodeId(0x99),
+            ..record
+        };
+        assert!(matches!(
+            attempt(&mut registry, &stale_record),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+        assert!(attempt(&mut registry, &record).is_ok());
+
+        registry
+            .record_decision(&user, app_id, b"files.search", GrantDecision::Deny)
+            .unwrap();
+        assert!(matches!(
+            attempt(&mut registry, &record),
+            Err(LaunchCommitError::Grant(GrantCheck::Denied))
+        ));
+        assert_eq!(registry.record_exit(record.process_id), Some(record));
+        assert!(matches!(
+            attempt(&mut registry, &record),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+        assert_eq!(writes, 1);
     }
 
     #[test]

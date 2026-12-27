@@ -31,6 +31,7 @@ pub(super) struct OwnerView {
     keys: FilesKeys,
     trash: Vec<TrashEntry>,
     preview: Vec<String>,
+    search_results: Option<Vec<String>>,
     rejected: bool,
     reconciliation_required: bool,
     copy_conflict: bool,
@@ -51,6 +52,7 @@ impl OwnerView {
             keys: FilesKeys::for_brokered_view(),
             trash: Vec::new(),
             preview: Vec::new(),
+            search_results: None,
             rejected: false,
             reconciliation_required: false,
             copy_conflict: false,
@@ -259,6 +261,7 @@ impl OwnerView {
                     (46, "files.pointer.copy", focus_on_screen),
                     (32, "files.pointer.duplicate", focus_on_screen),
                     (111, "files.pointer.trash", focus_on_screen),
+                    (crate::key_input::F3, "files.pointer.search", true),
                 ],
             );
             self.draw_pointer_row(
@@ -508,6 +511,7 @@ impl OwnerView {
         self.resource_scroll = None;
         self.wheel = VerticalWheel::default();
         self.preview.clear();
+        self.search_results = None;
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -551,6 +555,7 @@ impl OwnerView {
             (None, Some(cursor))
         };
         self.preview.clear();
+        self.search_results = None;
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -615,6 +620,7 @@ impl OwnerView {
         };
         app.state.select(id, false).map_err(|_| unexpected())?;
         self.preview.clear();
+        self.search_results = None;
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -637,6 +643,20 @@ impl OwnerView {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
         };
         let request = match action {
+            BrokeredFilesKeyAction::Search(query) => {
+                let Reply::SearchResults { entries } = self.request(Request::Search { query })?
+                else {
+                    return Err(unexpected());
+                };
+                self.search_results = Some(
+                    entries
+                        .into_iter()
+                        .map(|entry| entry.into_file())
+                        .map(|entry| entry.map(|entry| entry.child_location().as_str().to_owned()))
+                        .collect::<io::Result<Vec<_>>>()?,
+                );
+                return Ok(());
+            }
             BrokeredFilesKeyAction::Duplicate => Request::Duplicate {
                 resource: reference()?,
             },
@@ -828,7 +848,13 @@ impl OwnerView {
                 ],
             )
         } else if let Some((name, invalid)) = self.keys.name_input() {
-            let caption = if invalid {
+            let caption = if self.keys.choosing_search_query() {
+                if invalid {
+                    "files.owner.search_empty_query"
+                } else {
+                    "files.owner.search_query"
+                }
+            } else if invalid {
                 "files.error.invalid_name"
             } else if self.restore_conflict {
                 "files.error.conflict"
@@ -872,6 +898,18 @@ impl OwnerView {
             ("files.error.conflict", Vec::new())
         } else if self.rejected {
             ("files.error.permission", Vec::new())
+        } else if let Some(results) = &self.search_results {
+            if results.is_empty() {
+                ("files.owner.search_no_results", Vec::new())
+            } else {
+                let capacity = ((height - MIN_PANE_HEIGHT_WITH_FOCUSED_ROW - OVERLAY_CAPTION_HEIGHT)
+                    / OVERLAY_LINE_HEIGHT)
+                    .clamp(0, MAX_TRASH_VISIBLE_LINES as i32) as usize;
+                (
+                    "files.owner.search_results",
+                    results.iter().take(capacity).cloned().collect(),
+                )
+            }
         } else if !self.preview.is_empty() {
             (
                 "files.owner.preview",
@@ -2010,6 +2048,61 @@ mod tests {
         app.state.select(source, false).unwrap();
         view.on_input(&mut app, key_input(28)).unwrap();
         assert_eq!(view.preview, ["move fixture"]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn files_search_draws_only_owner_results_and_clears_them_after_denial() {
+        let mut provider = InMemoryProvider::new();
+        let visible = Location::parse("report").unwrap();
+        provider.insert_file(&visible, b"unsearchable body").unwrap();
+        provider
+            .insert_file(&Location::parse("secret-report").unwrap(), b"")
+            .unwrap();
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(visible, CapabilityRight::Read),
+        ]);
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut service = FilesService::new(provider, rights);
+            for granted in [true, false] {
+                let Request::Search { query } = read_message(&mut owner, MAX_REQUEST).unwrap()
+                else {
+                    panic!("Files search request");
+                };
+                assert_eq!(query, "r");
+                let reply = crate::owner_channel::dispatch_search(&mut service, &query, &mut || {
+                    if granted {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                });
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        draw_and_press(&mut view, &mut app, crate::key_input::F3);
+        view.on_input(&mut app, key_input(19)).unwrap();
+        draw_and_press(&mut view, &mut app, 28);
+
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
+        assert!(canvas.texts.iter().any(|text| text == "report"));
+        assert!(!canvas.texts.iter().any(|text| text.contains("secret")));
+        assert!(app.state.selected.is_empty());
+
+        for code in [crate::key_input::F3, 19, 28] {
+            view.on_input(&mut app, key_input(code)).unwrap();
+        }
+        let mut canvas = OverlayCanvas::default();
+        view.draw_overlay(&mut canvas, 320, 200, Locale::JaJp);
+        assert!(view.rejected);
+        assert!(!canvas.texts.iter().any(|text| text.contains("report")));
         server.join().unwrap();
     }
 
