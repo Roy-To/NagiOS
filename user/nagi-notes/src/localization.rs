@@ -211,6 +211,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn japanese_trash_confirmation_describes_moving_to_trash() {
+        assert_eq!(
+            parse_catalog(JA_JP)["product.pointer_confirm"],
+            "ゴミ箱へ移動"
+        );
+    }
+
     /// The Desktop names the app on its tile, before Notes is opened.
     #[test]
     fn japanese_uses_the_name_that_the_desktop_shows() {
