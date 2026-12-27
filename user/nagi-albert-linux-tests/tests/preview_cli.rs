@@ -1,5 +1,7 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 200;
@@ -12,13 +14,44 @@ fn run_preview(commands: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("launch Albert's Host preview");
-    child
-        .stdin
-        .take()
-        .expect("open preview stdin")
-        .write_all(commands.as_bytes())
-        .expect("send the fixture commands");
-    child.wait_with_output().expect("read the preview output")
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    thread::scope(|scope| {
+        // PPM frames exceed the pipe capacity, so drain output while polling.
+        let input = scope.spawn(move || stdin.write_all(commands.as_bytes()));
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let diagnostic = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                result => {
+                    let _ = child.kill();
+                    child.wait().expect("reap the Albert preview child");
+                    match result {
+                        Err(error) => panic!("poll the Albert preview child: {error}"),
+                        _ => panic!("the Albert preview child exceeded its 30-second deadline"),
+                    }
+                }
+            }
+        };
+        input.join().unwrap().expect("send the fixture commands");
+        Output {
+            status,
+            stdout: output.join().unwrap(),
+            stderr: diagnostic.join().unwrap(),
+        }
+    })
 }
 
 fn render_preview(commands: &str) -> Vec<u8> {
