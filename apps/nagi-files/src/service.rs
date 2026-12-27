@@ -526,7 +526,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.write_file(&location, contents) {
             Ok(entry) => {
@@ -560,7 +560,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         match self.provider.read_file(&location, crate::MAX_PREVIEW_BYTES) {
             Ok(contents) if contents.len() <= crate::MAX_PREVIEW_BYTES => {
                 let result = self.success(&intent, vec![source.id], HookStatus::NotApplicable);
@@ -600,7 +600,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         let Some(workspace) = self.workspace.as_mut() else {
             self.failure(
@@ -641,7 +641,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         let Some(workspace) = self.workspace.as_mut() else {
             self.failure(
@@ -687,7 +687,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.set_tags(&location, &normalized) {
             Ok(entry) => {
@@ -729,7 +729,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::DestinationAbsent);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.create_folder(parent, name) {
             Ok(entry) => {
@@ -762,7 +762,7 @@ where
             crate::OperationPrecondition::SourceExists,
             crate::OperationPrecondition::DestinationAbsent,
         ]);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.rename(&source_location, name) {
             Ok(entry) => {
@@ -848,7 +848,7 @@ where
             crate::OperationPrecondition::SourceExists,
             crate::OperationPrecondition::DestinationAbsent,
         ]);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.copy_cancellable(
             &source_location,
@@ -889,7 +889,7 @@ where
             crate::OperationPrecondition::SourceExists,
             crate::OperationPrecondition::DestinationAbsent,
         ]);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.move_item(&source_location, destination, name) {
             Ok(entry) => {
@@ -970,7 +970,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self
             .provider
@@ -1033,7 +1033,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::DestinationAbsent);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.restore_to(trash_id, &destination) {
             Ok(entry) => {
@@ -1126,7 +1126,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::UserConfirmed);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = HookStatus::NotApplicable;
         match self.provider.permanently_delete(pending.trash_id) {
             Ok(()) => {
@@ -1240,7 +1240,11 @@ where
         }])
     }
 
-    fn begin_agent_operation(&mut self, intent: &OperationIntent) -> Result<(), FilesError> {
+    fn begin_operation(&mut self, intent: &OperationIntent) -> Result<(), FilesError> {
+        if intent.actor == Actor::App && intent.reversibility != Reversibility::NoMutation {
+            let _ = self.record_activity(intent, &intent.affected, ActivityOutcome::Started);
+            return Ok(());
+        }
         if intent.actor != Actor::Agent {
             return Ok(());
         }
@@ -1271,6 +1275,10 @@ where
     }
 
     fn failure(&mut self, intent: &OperationIntent, error: &FilesError) {
+        if intent.actor == Actor::App && intent.kind.requires_reconciliation(error.kind) {
+            // Preserve the started record until the owner can determine the outcome.
+            return;
+        }
         let _ = self.record_activity(
             intent,
             &intent.affected,

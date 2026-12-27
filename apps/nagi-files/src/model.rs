@@ -264,6 +264,15 @@ impl OperationKind {
         }
     }
 
+    pub(crate) fn requires_reconciliation(self, error: FilesErrorKind) -> bool {
+        if self == Self::Open {
+            return false;
+        }
+        error == FilesErrorKind::PartialFailure
+            || (error == FilesErrorKind::ProviderFailure
+                && matches!(self, Self::Rename | Self::Move | Self::Trash | Self::Restore))
+    }
+
     pub fn reversibility(self) -> Reversibility {
         match self {
             Self::CreateFolder

@@ -1,7 +1,7 @@
 use super::{parse_id, Entry, PageCursor, Reference, Reply, Request};
 use crate::{
     Actor, CapabilityAuthorizer, FileEntry, FileName, FilesError, FilesErrorKind, FilesService,
-    FilesystemProvider, ListingDirection, Location,
+    FilesystemProvider, ListingDirection, Location, OperationKind,
 };
 use std::io;
 
@@ -92,6 +92,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
         Request::Rename { resource, name } => {
             let source = checked_source(service, resource)?;
             mutation_reply(
+                OperationKind::Rename,
                 service.rename(&source, &FileName::parse(&name).ok()?, actor),
                 |(entry, _)| Reply::Changed {
                     entry: entry.into(),
@@ -105,6 +106,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
         } => {
             let source = checked_source(service, resource)?;
             mutation_reply(
+                OperationKind::Move,
                 service.move_item(
                     &source,
                     &Location::parse(&destination).ok()?,
@@ -143,7 +145,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                 {
                     Reply::Conflict
                 }
-                Err(error) if error.kind == FilesErrorKind::PartialFailure => {
+                Err(error) if OperationKind::Copy.requires_reconciliation(error.kind) => {
                     Reply::ReconciliationRequired
                 }
                 Err(_) => return None,
@@ -168,7 +170,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                 {
                     Reply::Conflict
                 }
-                Err(error) if error.kind == FilesErrorKind::PartialFailure => {
+                Err(error) if OperationKind::Duplicate.requires_reconciliation(error.kind) => {
                     Reply::ReconciliationRequired
                 }
                 Err(_) => return None,
@@ -176,9 +178,13 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
         }
         Request::Trash { resource } => {
             let source = checked_source(service, resource)?;
-            mutation_reply(service.trash(&source, actor), |(entry, _)| Reply::Trashed {
-                id: entry.id.to_string(),
-            })?
+            mutation_reply(
+                OperationKind::Trash,
+                service.trash(&source, actor),
+                |(entry, _)| Reply::Trashed {
+                    id: entry.id.to_string(),
+                },
+            )?
         }
         Request::Restore {
             trash_id,
@@ -210,7 +216,9 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                         destination: error.location.map(|location| location.as_str().to_owned()),
                     }
                 }
-                Err(error) if requires_reconciliation(&error) => Reply::ReconciliationRequired,
+                Err(error) if OperationKind::Restore.requires_reconciliation(error.kind) => {
+                    Reply::ReconciliationRequired
+                }
                 Err(_) => return None,
             }
         }
@@ -218,23 +226,15 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
 }
 
 fn mutation_reply<T>(
+    kind: OperationKind,
     result: Result<T, FilesError>,
     success: impl FnOnce(T) -> Reply,
 ) -> Option<Reply> {
     match result {
         Ok(value) => Some(success(value)),
-        Err(error) if requires_reconciliation(&error) => Some(Reply::ReconciliationRequired),
+        Err(error) if kind.requires_reconciliation(error.kind) => Some(Reply::ReconciliationRequired),
         Err(_) => None,
     }
-}
-
-fn requires_reconciliation(error: &FilesError) -> bool {
-    // The owner provider exposes `io::Result`, so a provider failure cannot
-    // prove whether a rename took effect before fsync/readback failed.
-    matches!(
-        error.kind,
-        FilesErrorKind::PartialFailure | FilesErrorKind::ProviderFailure
-    )
 }
 
 fn listing_position(

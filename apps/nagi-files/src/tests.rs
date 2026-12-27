@@ -334,7 +334,10 @@ fn owner_channel_reconciles_copy_and_duplicate_partial_failure() {
             applied_mutations: Arc::clone(&applied_mutations),
             mutation_calls: Arc::clone(&mutation_calls),
         };
-        let mut service = FilesService::new(provider, full_capabilities());
+        let activity = ActivityRecorder::default();
+        let recorded = activity.0.clone();
+        let mut service =
+            FilesService::new(provider, full_capabilities()).with_activity_sink(activity);
         let resource = Reference {
             location: location.as_str().into(),
             id: source.id.to_string(),
@@ -355,6 +358,14 @@ fn owner_channel_reconciles_copy_and_duplicate_partial_failure() {
         ));
         assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
         assert_eq!(applied_mutations.load(Ordering::Relaxed), 1);
+
+        {
+            let events = recorded.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].actor, Actor::App);
+            assert_eq!(events[0].result, ActivityOutcome::Started);
+            assert_eq!(events[0].target_resources, [source.id]);
+        }
 
         let entries = service.list(&Location::root()).unwrap();
         assert_eq!(entries.len(), 2);
