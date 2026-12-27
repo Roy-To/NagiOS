@@ -18,7 +18,6 @@ struct Node {
 
 struct TrashedSubtree {
     entry: TrashEntry,
-    original: Location,
     nodes: Vec<(Location, Node)>,
 }
 
@@ -421,7 +420,6 @@ impl FilesystemProvider for InMemoryProvider {
             id,
             TrashedSubtree {
                 entry: entry.clone(),
-                original: source.clone(),
                 nodes,
             },
         );
@@ -433,24 +431,60 @@ impl FilesystemProvider for InMemoryProvider {
     }
 
     fn restore(&mut self, id: ResourceId) -> Result<FileEntry, FilesError> {
+        let item = &self
+            .trash
+            .get(&id)
+            .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
+            .entry;
+        let destination = self.restore_destination(item)?;
+        self.restore_to(id, &destination)
+    }
+
+    fn restore_destination(&self, item: &TrashEntry) -> Result<Location, FilesError> {
+        let original = &item.original_location;
+        let parent = original
+            .parent()
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+        match self.require_folder(&parent) {
+            Ok(()) => Ok(original.clone()),
+            Err(error) if error.kind == FilesErrorKind::NotFound => {
+                Ok(Location::root().join(&Self::resolve_name(original)?))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn restore_to(
+        &mut self,
+        id: ResourceId,
+        destination: &Location,
+    ) -> Result<FileEntry, FilesError> {
         let trashed = self
             .trash
             .get(&id)
             .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
-        let parent = trashed
-            .original
+        let parent = destination
             .parent()
             .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
         self.require_folder(&parent)?;
-        if self.nodes.contains_key(&trashed.original) {
-            return Err(FilesError::new(FilesErrorKind::Conflict).at(trashed.original.clone()));
+        if self.nodes.contains_key(destination) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(destination.clone()));
         }
+        let name = Self::resolve_name(destination)?;
+        let original = trashed.entry.original_location.as_str();
+        let paths = trashed
+            .nodes
+            .iter()
+            .map(|(path, _)| {
+                let suffix = path.as_str().strip_prefix(original).expect("subtree prefix");
+                Location::parse(&format!("{}{suffix}", destination.as_str()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let trashed = self.trash.remove(&id).expect("checked");
-        let name = Self::resolve_name(&trashed.original)?;
-        for (path, node) in trashed.nodes {
+        for (path, (_, node)) in paths.into_iter().zip(trashed.nodes) {
             self.nodes.insert(path, node);
         }
-        self.to_entry(&trashed.original, &name)
+        self.to_entry(destination, &name)
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
