@@ -122,6 +122,7 @@ struct ScopedProbeProvider {
 // persistence or readback boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FailAfterApplying {
+    Create,
     Copy,
     Rename,
     Move,
@@ -190,7 +191,13 @@ impl FilesystemProvider for ScopedProbeProvider {
         name: &FileName,
     ) -> Result<crate::FileEntry, crate::FilesError> {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.create_folder(parent, name)
+        self.mutation_calls.fetch_add(1, Ordering::Relaxed);
+        let entry = self.inner.create_folder(parent, name)?;
+        self.applied_mutations.fetch_add(1, Ordering::Relaxed);
+        if self.fail_after == Some(FailAfterApplying::Create) {
+            return Err(crate::FilesError::new(FilesErrorKind::PartialFailure));
+        }
+        Ok(entry)
     }
 
     fn rename(
@@ -311,6 +318,53 @@ fn one_service_operation_uses_one_scope_for_multiple_provider_calls() {
 
     assert_eq!(scopes.load(Ordering::Relaxed), 1);
     assert_eq!(primitive_calls.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_channel_distinguishes_uncertain_create_from_denial_and_conflict() {
+    use crate::owner_channel::{dispatch, Reply, Request};
+
+    let applied = Arc::new(AtomicU64::new(0));
+    let calls = Arc::new(AtomicU64::new(0));
+    let provider = || ScopedProbeProvider {
+        inner: InMemoryProvider::new(),
+        fail_after: Some(FailAfterApplying::Create),
+        applied_mutations: Arc::clone(&applied),
+        mutation_calls: Arc::clone(&calls),
+        ..ScopedProbeProvider::default()
+    };
+    let request = || Request::Create {
+        parent: String::new(),
+        name: "folder".into(),
+    };
+    let mut denied = FilesService::new(provider(), CapabilitySet::from_grants([]));
+    assert!(matches!(dispatch(&mut denied, request()), Reply::Rejected));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let activity = ActivityRecorder::default();
+    let recorded = activity.0.clone();
+    let mut service = FilesService::new(provider(), full_capabilities()).with_activity_sink(activity);
+    let reply = dispatch(&mut service, request());
+    assert!(matches!(&reply, Reply::ReconciliationRequired));
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"result":"reconciliation_required"}"#
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(applied.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        service.list(&Location::root()).unwrap()[0].name.as_str(),
+        "folder"
+    );
+
+    {
+        let events = recorded.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].result, ActivityOutcome::Started);
+    }
+    assert!(matches!(dispatch(&mut service, request()), Reply::Rejected));
+    assert_eq!(applied.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(unix)]

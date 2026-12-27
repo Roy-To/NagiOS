@@ -1067,6 +1067,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             .create_directory(&path)
             .map_err(|error| map_destination_error(error).at(target.clone()))?;
         self.metadata(&target)
+            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
     }
 
     fn rename(&mut self, source: &Location, name: &FileName) -> Result<FileEntry, FilesError> {

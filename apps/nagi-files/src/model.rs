@@ -270,7 +270,10 @@ impl OperationKind {
         }
         error == FilesErrorKind::PartialFailure
             || (error == FilesErrorKind::ProviderFailure
-                && matches!(self, Self::Rename | Self::Move | Self::Trash | Self::Restore))
+                && matches!(
+                    self,
+                    Self::CreateFolder | Self::Rename | Self::Move | Self::Trash | Self::Restore
+                ))
     }
 
     pub fn reversibility(self) -> Reversibility {

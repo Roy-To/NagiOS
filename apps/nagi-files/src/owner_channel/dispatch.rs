@@ -118,18 +118,17 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
             let (contents, _) = service.open_file(&source, actor).ok()?;
             Reply::Read { contents }
         }
-        Request::Create { parent, name } => {
-            let (entry, _) = service
-                .create_folder(
-                    &Location::parse(&parent).ok()?,
-                    &FileName::parse(&name).ok()?,
-                    actor,
-                )
-                .ok()?;
-            Reply::Changed {
+        Request::Create { parent, name } => mutation_reply(
+            OperationKind::CreateFolder,
+            service.create_folder(
+                &Location::parse(&parent).ok()?,
+                &FileName::parse(&name).ok()?,
+                actor,
+            ),
+            |(entry, _)| Reply::Changed {
                 entry: entry.into(),
-            }
-        }
+            },
+        )?,
         Request::Rename { resource, name } => {
             let source = checked_source(service, resource)?;
             mutation_reply(
