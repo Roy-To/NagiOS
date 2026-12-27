@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
+from main_image_data import DataError, ProfileSettings, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
 
 
@@ -367,6 +368,56 @@ class HomeInputTests(unittest.TestCase):
 
 
 class SettingsInputEvidenceTests(unittest.TestCase):
+    # Inner records emitted by the product Settings codec, in S4 envelopes.
+    LEGACY = bytes.fromhex(
+        "4e4147534e50303101000000000000004c00000000000000"
+        "4e4147492d53455454494e475300000101000000000000002c000000bdebe2c2"
+    ) + b'{"locale":"ja-JP","schema":1,"theme":"dark"}'
+    CHOICES = bytes.fromhex(
+        "4e4147534e50303103000000000000008700000000000000"
+        "4e4147492d53455454494e47530000010300000000000000670000002de952fc"
+    ) + b'{"locale":"ja-JP","model_preference":"standard","notifications_enabled":true,"schema":1,"theme":"dark"}'
+
+    def settings_fixture(self, tree):
+        profile = tree / "profile-settings-v1" / "profile_apps"
+        objects = profile / "objects"
+        objects.mkdir(parents=True)
+        (profile / "app-root.v2").write_text(
+            "NAGI-SETTINGS-APP-ROOT-2\n0000000000000001\nprofile_apps\nprincipal_apps\n"
+            "org.nagi.settings\n0000fffa\n0000fffa\n0000000000000007\n"
+            "0000000000000001\n" + "0" * 64 + "\n"
+        )
+        return objects / "snapshot-0000000000000007"
+
+    def test_settings_readback_follows_owner_binding_and_checks_the_persisted_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            snapshot.with_name("snapshot-0000000000000008").write_bytes(self.LEGACY)
+            self.assertEqual(
+                profile_settings_from_tree(tree), ProfileSettings(3, "ja-JP", True, "standard", "dark")
+            )
+            snapshot.write_bytes(self.LEGACY)
+            self.assertEqual(
+                profile_settings_from_tree(tree), ProfileSettings(1, "ja-JP", False, "automatic", "dark")
+            )
+
+    def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            mismatched = self.CHOICES[:8] + (2).to_bytes(8, "little") + self.CHOICES[16:]
+            snapshot.write_bytes(mismatched)
+            with self.assertRaisesRegex(DataError, "envelope"):
+                profile_settings_from_tree(tree)
+            snapshot.write_bytes(self.CHOICES.replace(b"standard", b"automati"))
+            with self.assertRaisesRegex(DataError, "checksum"):
+                profile_settings_from_tree(tree)
+            snapshot.rename(snapshot.with_name("snapshot-0000000000000008"))
+            with self.assertRaisesRegex(DataError, "snapshot missing"):
+                profile_settings_from_tree(tree)
+
     def test_settings_dark_requires_both_the_dark_canvas_and_selected_row(self):
         width, height = 320, 200
         frame = bytearray(bytes((243, 247, 247)) * width * height)
@@ -384,6 +435,30 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         set_pixel(10, 88, (37, 83, 76))
         self.assertTrue(flow.is_dark_settings_frame(header + frame))
         self.assertFalse(flow.is_dark_settings_frame(b"invalid frame"))
+
+    def test_profile_scenario_uses_the_matching_input_route(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"frame"
+                runner = flow.Flow(Path("bundle"), Path("report"), "ja",
+                                   pointer_launch=pointer, profile_settings=True)
+                runner.exercise_profile_settings(guest)
+                if pointer:
+                    self.assertEqual(guest.move_pointer.call_args_list,
+                                     [call(12, 166), call(12, 26), call(12, 46), call(12, 66)])
+                    self.assertEqual(guest.click_pointer.call_count, 4)
+                    guest.keys.assert_not_called()
+                else:
+                    self.assertEqual(guest.keys.call_args_list, [
+                        call("down", "down", "down", "down", "ret"),
+                        call("ret"), call("down", "ret"), call("down", "ret"),
+                    ])
+                    guest.click_pointer.assert_not_called()
+                self.assertEqual([step["screen"] for step in runner.steps], [
+                    "01-settings-profile.png", "02-settings-notifications.png",
+                    "03-settings-model.png", "04-settings-profile-return.png",
+                ])
 
     def test_five_app_settings_checks_theme_after_input_before_recording(self):
         for pointer in (False, True):

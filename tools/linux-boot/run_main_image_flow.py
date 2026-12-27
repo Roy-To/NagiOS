@@ -30,7 +30,7 @@ from main_image_evidence import (
     IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
 )
-from main_image_data import DataError, read_data
+from main_image_data import DataError, read_data, read_profile_settings
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
@@ -393,11 +393,12 @@ class Flow:
                  pointer_launch: bool = False, include_home: bool = False,
                  source: str | None = None,
                  inventory_inputs: tuple[Path, Path] | None = None,
-                 bootstrap_recovery: bool = False) -> None:
+                 bootstrap_recovery: bool = False, profile_settings: bool = False) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
         self.source = source
         self.inventory_inputs = inventory_inputs
         self.bootstrap_recovery = bootstrap_recovery
+        self.profile_settings = profile_settings
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
@@ -584,6 +585,8 @@ class Flow:
             if self.include_home:
                 guest.wait_for_dark_settings()
             self.shot(guest, "settings-dark", "Settings after Dark pointer press", require_stable=True)
+            if self.profile_settings:
+                self.exercise_profile_settings(guest)
             self.click_after_stable_frame(guest, (12, 146))  # Close, row 6
             self.shot(guest, "settings-closed", "Settings closed by pointer", require_stable=True)
             return
@@ -591,13 +594,42 @@ class Flow:
         guest.keys("down", "down", "down", "ret")
         if self.include_home:
             guest.wait_for_dark_settings()
-        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)",
+        self.shot(guest, "settings-dark", "Dark theme chosen",
                   require_stable=self.include_home)
+        if self.profile_settings:
+            self.exercise_profile_settings(guest)
         guest.keys("esc")
         if self.include_home:
             self.shot(guest, "settings-closed", "Settings closed by keyboard", require_stable=True)
         else:
             guest.pause()
+
+    def open_profile_settings(self, guest: Guest, *, from_dark_row: bool) -> None:
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 166))
+        else:
+            # From Dark, go forward to Profile; from initial focus, wrap back.
+            steps = ("down",) * 4 if from_dark_row else ("up",)
+            guest.keys(*steps, "ret")
+
+    def exercise_profile_settings(self, guest: Guest) -> None:
+        self.open_profile_settings(guest, from_dark_row=True)
+        self.shot(guest, "settings-profile", "Profile Settings opened", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 26))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "settings-notifications", "Notifications toggled", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 46))
+        else:
+            guest.keys("down", "ret")
+        self.shot(guest, "settings-model", "Model preference advanced", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 66))
+        else:
+            guest.keys("down", "ret")
+        self.shot(guest, "settings-profile-return", "Returned from Profile Settings", require_stable=True)
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
         close_point = None
@@ -637,9 +669,13 @@ class Flow:
             persisted[app] = item_kept(image, self.reopened[app], self.opened[app])
             guest.keys("esc")
             guest.pause()
-        # Settings cannot save in this version (known limitation); record only.
         self.opened_app(guest, "settings", "settings-after-reboot",
-                        "Settings after reboot (informational)", advance=True)
+                        "Settings after reboot", advance=True)
+        if self.profile_settings:
+            guest.wait_for_dark_settings()
+            self.open_profile_settings(guest, from_dark_row=False)
+            self.shot(guest, "settings-profile-after-reboot", "Profile Settings reopened after reboot",
+                      require_stable=True)
         guest.keys("esc")
         return persisted
 
@@ -666,7 +702,7 @@ class Flow:
             shutil.copyfile(self.bundle / "data-template.raw", data)
             with data.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if self.inventory_inputs is not None:
+                if self.inventory_inputs is not None or self.profile_settings:
                     data_identity = os.fstat(stream.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
@@ -676,6 +712,7 @@ class Flow:
                 seed_bootstrap_residue(data)
             inventory = {}
             lifecycle = {}
+            settings_readbacks = []
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
@@ -695,9 +732,11 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+                    if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                        raise DataError("the original Data copy was replaced")
+                    if self.profile_settings:
+                        settings_readbacks.append(read_profile_settings(data))
                     if self.inventory_inputs is not None:
-                        if not os.path.samestat(data_identity, data.lstat()):
-                            raise DataError("the original Data copy was replaced")
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
                             data, self.bundle / "system.raw", public_key, tool,
@@ -710,6 +749,19 @@ class Flow:
                         if serial.is_file() else None
                     )
             result["identity_lifecycle"] = lifecycle
+            if self.profile_settings:
+                saved, reopened = settings_readbacks
+                language = {"en": "en-US", "ja": "ja-JP"}[self.locale]
+                if (saved.language != language or not saved.notifications
+                        or saved.model != "standard" or saved.theme != "dark"):
+                    raise FlowError("the first boot did not save the expected Settings")
+                if reopened != saved:
+                    raise FlowError("the same Data did not retain its Settings across reboot")
+                result["profile_settings"] = {
+                    "language": saved.language, "notifications": saved.notifications,
+                    "model": saved.model, "theme": saved.theme, "revision": saved.revision,
+                    "same_data_reboot": True,
+                }
             if self.inventory_inputs is not None:
                 require_inventory_readback(inventory, include_home=self.include_home)
                 result["package_inventory"] = inventory
@@ -754,7 +806,7 @@ class Flow:
 def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     include_home: bool = False, source: str | None = None,
                     inventory_inputs: tuple[Path, Path] | None = None,
-                    bootstrap_recovery: bool = False) -> dict:
+                    bootstrap_recovery: bool = False, profile_settings: bool = False) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     media_by_route = {}
@@ -768,7 +820,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
         route_dir.mkdir(mode=0o700)
         observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
                         include_home=include_home, source=source, inventory_inputs=inventory_inputs,
-                        bootstrap_recovery=bootstrap_recovery).run()
+                        bootstrap_recovery=bootstrap_recovery, profile_settings=profile_settings).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -843,6 +895,8 @@ def main() -> None:
                         help="verify the fixed built-in store after both guest boots")
     parser.add_argument("--package-bootstrap-recovery", action="store_true",
                         help="seed the fresh Data clone with an interrupted bootstrap fixture")
+    parser.add_argument("--profile-settings", action="store_true",
+                        help="exercise Profile Settings and verify the saved choices across reboot")
     args = parser.parse_args()
     if args.package_bootstrap_recovery and not args.package_inventory:
         parser.error("--package-bootstrap-recovery needs --package-inventory")
@@ -852,13 +906,15 @@ def main() -> None:
     if args.both_inputs:
         result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home,
                                  source=args.source, inventory_inputs=inventory_inputs,
-                                 bootstrap_recovery=args.package_bootstrap_recovery)
+                                 bootstrap_recovery=args.package_bootstrap_recovery,
+                                 profile_settings=args.profile_settings)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
         result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
                       include_home=args.include_home, source=args.source,
                       inventory_inputs=inventory_inputs,
-                      bootstrap_recovery=args.package_bootstrap_recovery).run()
+                      bootstrap_recovery=args.package_bootstrap_recovery,
+                      profile_settings=args.profile_settings).run()
         print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 
