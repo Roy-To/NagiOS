@@ -1137,7 +1137,7 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
                 (s.run / leftover).unlink(missing_ok=True)
             except OSError:
                 cleanup_failures.append(f"remove {leftover}")
-        for log in s.run.glob("serial-boot*.log"):
+        for log in (*s.run.glob("serial-boot*.log"), *s.run.glob("qemu-boot*.log")):
             try:
                 shutil.move(log, output / log.name)
             except OSError:

@@ -61,6 +61,27 @@ class ScenarioEvidenceTests(unittest.TestCase):
             self.assertIs(result["passed"], False)
             self.assertIn("source", result["error"])
 
+    def test_retains_qemu_and_serial_logs_before_removing_the_private_work_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data-template.raw").write_bytes(FIXTURE)
+            output = root / "output"
+            logs = ("qemu-boot1.log", "qemu-boot2.log", "serial-boot1.log", "serial-boot2.log")
+
+            def observed(scenario):
+                for name in logs:
+                    (scenario.run / name).write_text(name)
+                return {"saved": True}
+
+            with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                  patch.object(scenarios, "evidence", return_value=IDENTITY)):
+                result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+
+            self.assertTrue(result["passed"], result)
+            self.assertFalse(list(root.glob("minagi-scenario-*")))
+            for name in logs:
+                self.assertEqual((output / name).read_text(), name)
+
     def test_cleanup_failure_preserves_the_original_failure_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
