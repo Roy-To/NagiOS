@@ -1094,7 +1094,9 @@ mod tests {
         );
         assert_eq!(state.borrow().captures, captures);
         assert_eq!(state.borrow().reads, reads);
-        let restored = restarted.reopen_receipts(&6, &manifest, 11, &cancel).unwrap();
+        let restored = restarted
+            .reopen_receipts(&6, &manifest, 11, &cancel)
+            .unwrap();
         assert_eq!(restored.committed_revision(), 11);
         assert_eq!(restored.manifest(), &manifest);
         assert!(state.borrow().reads > reads);

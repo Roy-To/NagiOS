@@ -1043,14 +1043,13 @@ fn load_failure_leaves_no_resident_session_and_a_retry_reopens_the_artifact() {
     assert_eq!(service.backend().fake.infer_count, 0);
     assert_eq!(service.backend().unloads.get(), 0);
 
-    service
-        .runtime
-        .backend_mut_for_proof_test()
-        .fake
-        .load_error = None;
+    service.runtime.backend_mut_for_proof_test().fake.load_error = None;
     let reply = service
         .generate(
-            &ModelRequest { request_id: 2, ..request(&cap) },
+            &ModelRequest {
+                request_id: 2,
+                ..request(&cap)
+            },
             &NeverCancel,
         )
         .unwrap();
@@ -1112,7 +1111,13 @@ fn dropping_the_service_unloads_once_and_unload_is_idempotent() {
 
     for request_id in [2, 3] {
         service
-            .generate(&ModelRequest { request_id, ..request(&cap) }, &NeverCancel)
+            .generate(
+                &ModelRequest {
+                    request_id,
+                    ..request(&cap)
+                },
+                &NeverCancel,
+            )
             .unwrap();
         assert_eq!(service.artifacts.opens.get(), 2);
         assert_eq!(service.backend().fake.load_count, 2);
