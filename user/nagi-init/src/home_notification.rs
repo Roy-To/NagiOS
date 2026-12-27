@@ -2,19 +2,40 @@
 
 use crate::ui::{rgba, Painter, Rect};
 use nagi_notification_core::{LifecycleState, NotificationError, NotificationUiView, Timestamp};
+use std::time::{Duration, Instant};
 
 pub(crate) const STRIP_HEIGHT: u16 = 24;
 const INSET: i32 = 4;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A source bound by the Desktop owner for the lifetime of the signed-in
+/// session. Reads must return within the owner's normal input-loop deadline.
+pub(crate) trait HomeNotificationSource {
+    fn read_home_notification(&self) -> Result<Option<NotificationUiView>, NotificationError>;
+    fn monotonic_now(&self) -> Timestamp;
+}
 
 #[derive(Default)]
 pub(crate) struct HomeNotification {
     view: Option<NotificationUiView>,
+    next_read: Option<Instant>,
 }
 
 impl HomeNotification {
+    /// Recheck authorization and dismissal periodically, even without a Home
+    /// frame. Clear a timed-out projection locally between those reads.
+    pub(crate) fn poll(&mut self, source: &dyn HomeNotificationSource, now: Instant) -> bool {
+        if self.next_read.is_some_and(|deadline| now < deadline) {
+            return self.clear_expired(source.monotonic_now());
+        }
+        let result = source.read_home_notification();
+        self.next_read = Some(now + REFRESH_INTERVAL);
+        self.refresh(true, source.monotonic_now(), || result)
+    }
+
     /// The caller binds this source to the authenticated Desktop session for
     /// this Home launch. The source returns only its authorized UI projection.
-    pub(crate) fn refresh(
+    fn refresh(
         &mut self,
         session_live: bool,
         now: Timestamp,
@@ -35,8 +56,30 @@ impl HomeNotification {
         true
     }
 
-    pub(crate) fn paint(&self, painter: &mut Painter<'_>, child_bottom: u16, width: u16) {
-        let Some(view) = &self.view else {
+    fn clear_expired(&mut self, now: Timestamp) -> bool {
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.expires_at.is_some_and(|deadline| now >= deadline))
+        {
+            self.view = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn paint(
+        &self,
+        painter: &mut Painter<'_>,
+        child_bottom: u16,
+        width: u16,
+        now: Timestamp,
+    ) {
+        let Some(view) = self
+            .view
+            .as_ref()
+            .filter(|view| view.expires_at.is_none_or(|deadline| now < deadline))
+        else {
             return;
         };
         let top = i32::from(child_bottom);
@@ -122,7 +165,12 @@ mod tests {
         let height = libnagi::SURFACE_HEIGHT as usize;
         let bottom = height - usize::from(STRIP_HEIGHT);
         let mut pixels = vec![1; width * height];
-        slot.paint(&mut Painter::new(&mut pixels), bottom as u16, width as u16);
+        slot.paint(
+            &mut Painter::new(&mut pixels),
+            bottom as u16,
+            width as u16,
+            Timestamp(9),
+        );
         assert!(pixels[..width * bottom].iter().all(|pixel| *pixel == 1));
         assert!(pixels[width * bottom..].iter().all(|pixel| *pixel != 1));
         assert!(pixels[width * bottom..].contains(&rgba(241, 244, 248)));
@@ -130,5 +178,49 @@ mod tests {
         let one = crate::font::advance_for_char('通');
         assert_eq!(fitting_line("通知", one), "通");
         assert_eq!(fitting_line("Saved\nNew line", 300), "Saved");
+        let mut cleared = vec![1; width * height];
+        slot.paint(
+            &mut Painter::new(&mut cleared),
+            bottom as u16,
+            width as u16,
+            Timestamp(10),
+        );
+        assert!(cleared.iter().all(|pixel| *pixel == 1));
+    }
+
+    #[test]
+    fn expiry_requests_repaint_without_waiting_for_another_owner_read() {
+        use std::cell::Cell;
+
+        struct Source {
+            time: Cell<Timestamp>,
+            reads: Cell<u8>,
+        }
+        impl HomeNotificationSource for Source {
+            fn read_home_notification(
+                &self,
+            ) -> Result<Option<NotificationUiView>, NotificationError> {
+                self.reads.set(self.reads.get() + 1);
+                Ok(Some(projected_notice()))
+            }
+
+            fn monotonic_now(&self) -> Timestamp {
+                self.time.get()
+            }
+        }
+
+        let source = Source {
+            time: Cell::new(Timestamp(9)),
+            reads: Cell::new(0),
+        };
+        let mut notice = HomeNotification::default();
+        let start = Instant::now();
+        assert!(notice.poll(&source, start));
+        source.time.set(Timestamp(10));
+        assert!(notice.poll(&source, start + Duration::from_millis(1)));
+        assert_eq!(source.reads.get(), 1);
+        assert!(notice.view.is_none());
+        assert!(!notice.poll(&source, start + REFRESH_INTERVAL));
+        assert_eq!(source.reads.get(), 2);
     }
 }
