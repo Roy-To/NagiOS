@@ -22,6 +22,33 @@ IDENTITY = {"source": SOURCE, "artifacts": {
 
 
 class ScenarioEvidenceTests(unittest.TestCase):
+    def test_files_move_requires_the_same_inode(self):
+        source = "z-m23-source"
+        copy = f"{source} copy"
+        moved = f"a-m23-destination/{copy}"
+        before = {source: 10, copy: 11}
+        for after, expected in [
+            ({source: 10, moved: 11}, True),
+            ({source: 10, moved: 12}, False),
+            ({source: 10, copy: 11, moved: 11}, False),
+        ]:
+            with self.subTest(after=after):
+                scenario = Mock()
+                first, second = Mock(), Mock()
+                scenario.boot.side_effect = [first, second]
+                with patch.object(scenarios, "read_files_inodes", side_effect=[before, after]):
+                    result = scenarios.files_move(scenario)
+                self.assertIs(all(result.values()), expected)
+                first.stop.assert_called_once_with()
+                second.stop.assert_called_once_with()
+
+    def test_missing_duplicate_fails_before_move(self):
+        scenario = Mock()
+        with patch.object(scenarios, "read_files_inodes", return_value={"z-m23-source": 10}):
+            checks = scenarios.files_move(scenario)
+        self.assertFalse(all(checks.values()))
+        scenario.boot.assert_called_once_with()
+
     def test_unverified_bundle_never_reaches_scenario(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
