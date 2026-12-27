@@ -511,17 +511,72 @@ mod tests {
     }
 
     #[test]
+    fn chained_endpoint_attenuation_retains_only_the_requested_subset() {
+        let owner = ClipboardServiceOwner::new(POLICY);
+        let available = [
+            ClipboardRights::NONE,
+            ClipboardRights::READ,
+            ClipboardRights::WRITE,
+            ClipboardRights::READ_WRITE,
+        ];
+        for initial in available {
+            let (parent, _) = owner.register_client(initial).unwrap();
+            for first_mask in available {
+                let child = parent.attenuate(first_mask);
+                for second_mask in available {
+                    let grandchild = child.attenuate(second_mask);
+                    assert_eq!(grandchild.client(), parent.client());
+                    assert_eq!(
+                        grandchild.rights().bits(),
+                        initial.bits() & first_mask.bits() & second_mask.bits()
+                    );
+                }
+            }
+            assert_eq!(parent.rights(), initial);
+        }
+    }
+
+    #[test]
+    fn attenuated_reader_cannot_clear_and_shares_the_single_paste_grant() {
+        let (_owner, parent, gestures) = connected();
+        gestures.record_activation(TAB_A, 1).unwrap();
+        assert_eq!(parent.write_text(TAB_A, "retained", 1), Ok(1));
+
+        let child = parent
+            .attenuate(ClipboardRights::READ)
+            .attenuate(ClipboardRights::READ_WRITE);
+        assert_eq!(child.clear(TAB_A, 1), Err(ClipboardError::MissingRight));
+        gestures.record_paste(TAB_A, 2).unwrap();
+        assert_eq!(child.read_text(TAB_A, 2).unwrap(), "retained");
+        assert_eq!(
+            parent.read_text(TAB_A, 2),
+            Err(ClipboardError::NoUserGesture)
+        );
+    }
+
+    #[test]
     fn revoked_clients_lose_all_authority() {
         let (owner, endpoint, gestures) = connected();
+        let reader = endpoint.attenuate(ClipboardRights::READ);
+        gestures.record_paste(TAB_A, 1).unwrap();
         owner.revoke_client(endpoint.client());
         assert_eq!(
-            gestures.record_paste(TAB_A, 1),
+            gestures.record_paste(TAB_A, 2),
             Err(ClipboardError::UnknownClient)
         );
         assert_eq!(
-            endpoint.read_text(TAB_A, 1),
+            endpoint.read_text(TAB_A, 2),
             Err(ClipboardError::UnknownClient)
         );
+        assert_eq!(
+            reader.read_text(TAB_A, 2),
+            Err(ClipboardError::UnknownClient)
+        );
+
+        let (next, next_gestures) = owner.register_client(ClipboardRights::READ).unwrap();
+        assert_eq!(next.read_text(TAB_A, 2), Err(ClipboardError::NoUserGesture));
+        next_gestures.record_paste(TAB_A, 2).unwrap();
+        assert_eq!(next.read_text(TAB_A, 2), Ok(String::new()));
     }
 
     #[test]
