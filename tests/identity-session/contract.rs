@@ -2480,7 +2480,7 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
         .login_local(
             &caller,
             user,
-            profile,
+            profile.clone(),
             None,
             nagi_identity_session::IdempotencyKey::new("local-ai-request-origin").unwrap(),
         )
@@ -2523,6 +2523,7 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
     );
 
     let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(4)).unwrap();
+    let (late_reply, ()) = LocalAiRequestSession::accept(&lease, || {}).unwrap();
     let (expiring, ()) = LocalAiRequestSession::accept(&other_lease, || calls.set(5)).unwrap();
     assert_eq!(
         service.end_session(&caller, &session_id),
@@ -2536,13 +2537,37 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
         LocalAiRequestSession::accept(&lease, || calls.set(99)),
         Err(ResolutionError::Ended)
     ));
+
+    service
+        .login_local(
+            &caller,
+            user,
+            profile,
+            None,
+            nagi_identity_session::IdempotencyKey::new("local-ai-request-relogin").unwrap(),
+        )
+        .unwrap();
+    let new_lease = Arc::new(
+        service
+            .interactive_session(&caller)
+            .unwrap()
+            .revalidation_handle()
+            .unwrap(),
+    );
+    assert_eq!(
+        late_reply.deliver(&new_lease, || calls.set(99)),
+        Err(ResolutionError::Denied)
+    );
     assert_eq!(calls.get(), 5);
+    let (new_request, ()) = LocalAiRequestSession::accept(&new_lease, || {}).unwrap();
+    assert_eq!(new_request.deliver(&new_lease, || calls.set(6)), Ok(()));
+
     clock.set(200);
     assert_eq!(
         expiring.deliver(&other_lease, || calls.set(99)),
         Err(ResolutionError::Expired)
     );
-    assert_eq!(calls.get(), 5);
+    assert_eq!(calls.get(), 6);
 }
 
 #[test]
