@@ -1,7 +1,13 @@
 //! The agenda on low and narrow surfaces.
 
 use super::*;
-use crate::initial_screen::{agenda_hint, text_width};
+use crate::initial_screen::{agenda_hint, agenda_row_height, text_width, COMPACT_ROW_HEIGHT};
+use nagi_ui::{spacing, SpacingRole};
+
+#[allow(dead_code)]
+mod focus_outline {
+    include!("../../../../../tests/fixtures/focus_outline.rs");
+}
 
 fn draw(
     size: (u16, u16),
@@ -72,6 +78,38 @@ fn the_selected_row_is_visible_on_every_surface_with_room_for_one() {
                 }
                 // One line of text in its focus frame.
                 assert_eq!(lowest, Some(17));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_focus_outline_follows_only_the_selected_agenda_row() {
+    let (_, events) = stored_events();
+    let row_padding = i32::from(spacing(SpacingRole::Small));
+    for locale in LOCALES {
+        for (height, inset, row_height) in [
+            (200, row_padding, agenda_row_height()),
+            (20, 4, COMPACT_ROW_HEIGHT),
+        ] {
+            for selection in [Some(0), Some(events.len() - 1), None] {
+                let view = draw((320, height), locale, false, &events, selection);
+                let bounds = if let Some(index) = selection {
+                    assert!(view.shows_selection);
+                    let title = &events[index].draft.title;
+                    let (_, y) = find(&view.frame, title, ColorRole::TextPrimary)
+                        .expect("the selected event title must be on screen");
+                    (8, y - inset, 304, row_height)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                let actual = view
+                    .frame
+                    .rgba8
+                    .chunks_exact(4)
+                    .map(|pixel| pixel == rgba(ColorRole::Focus));
+                let expected = focus_outline::mask(320, i32::from(height), bounds);
+                assert!(actual.eq(expected), "{locale:?} {height}px, {selection:?}");
             }
         }
     }
@@ -224,5 +262,35 @@ fn product_opens_only_an_event_that_is_on_screen() {
             run_product_until(size, owner, first_frame, &last)
         };
         assert_eq!(owner.writes, 0);
+    }
+}
+
+#[test]
+fn the_calendar_does_not_draw_a_focus_color_if_the_agenda_row_has_no_room() {
+    let (_, events) = stored_events();
+    for locale in LOCALES {
+        let compact = draw((320, 16), locale, false, &events, Some(3));
+        assert!(!compact.shows_selection);
+        assert!(compact
+            .frame
+            .rgba8
+            .chunks_exact(4)
+            .all(|pixel| pixel != rgba(ColorRole::Focus)));
+
+        let visible = draw((320, 20), locale, false, &events, Some(3));
+        assert!(visible.shows_selection);
+        let (_, y) = find(
+            &visible.frame,
+            &events[3].draft.title,
+            ColorRole::TextPrimary,
+        )
+        .expect("selected Calendar title is readable");
+        let bounds = (8, y - 4, 304, COMPACT_ROW_HEIGHT);
+        let actual = visible
+            .frame
+            .rgba8
+            .chunks_exact(4)
+            .map(|pixel| pixel == rgba(ColorRole::Focus));
+        assert!(actual.eq(focus_outline::mask(320, 20, bounds)));
     }
 }
