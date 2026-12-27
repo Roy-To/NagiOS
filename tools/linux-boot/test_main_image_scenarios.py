@@ -63,9 +63,11 @@ class ScenarioEvidenceTests(unittest.TestCase):
             (root / "data-template.raw").write_bytes(FIXTURE)
             real_unlink, real_read = Path.unlink, Path.read_bytes
             private_disks = []
+            simulated_readback = []
 
             def observed(scenario):
                 private_disks.append(scenario.data)
+                simulated_readback.append(scenario.password.encode())
                 (output / "screen.png").write_bytes(b"ordinary fixture image")
                 return {"saved": True}
 
@@ -78,12 +80,11 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 if path in private_disks:
                     self.fail("evidence scan read the private disk")
                 if path == output / "screen.png":
-                    return b"in-memory scrub fixture"
+                    return simulated_readback[0]
                 return real_read(path)
 
             with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
                   patch.object(scenarios, "evidence", return_value=IDENTITY),
-                  patch.object(scenarios.flow, "Flow", return_value=Mock(password="in-memory scrub fixture")),
                   patch.object(Path, "unlink", unlink),
                   patch.object(Path, "read_bytes", read)):
                 result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
