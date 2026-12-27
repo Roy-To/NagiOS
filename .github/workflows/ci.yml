@@ -651,14 +651,18 @@ jobs:
             printf '%s\n' "$output"
             grep -Fx "test $selector ... ok" <<< "$output"
           done
-      - name: Test Settings surface uses the Desktop-assigned correlation route
+      - name: Test Settings surface correlation and owner exchange deadline
         run: |
-          output=$(cargo +nightly-2025-08-01 test \
-            --manifest-path apps/nagi-settings/Cargo.toml --locked \
-            --features linux-settings-product -- \
-            initial_frame_uses_desktop_assigned_correlation_id)
-          printf '%s\n' "$output"
-          grep -F 'initial_frame_uses_desktop_assigned_correlation_id ... ok' <<< "$output"
+          for selector in \
+            initial_frame_uses_desktop_assigned_correlation_id \
+            settings_owner_deadline_applies_across_a_split_reply
+          do
+            output=$(cargo +nightly-2025-08-01 test \
+              --manifest-path apps/nagi-settings/Cargo.toml --locked \
+              --features linux-settings-product -- "$selector")
+            printf '%s\n' "$output"
+            grep -F "$selector ... ok" <<< "$output"
+          done
       - name: Build release Linux Settings product executable
         run: |
           cargo +nightly-2025-08-01 build \
