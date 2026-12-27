@@ -1708,6 +1708,12 @@ fn files_component_displays_failed_navigation_until_a_successful_read() {
     assert!(canvas.texts.contains(&error));
     assert!(!canvas.texts.iter().any(|text| text == "This folder is empty."));
 
+    component.clear_selection();
+    let mut after_clear = FilesComponentCanvas::default();
+    component.draw(&mut after_clear, bounds, "This folder is empty.", Locale::EnUs);
+    assert!(after_clear.texts.contains(&error));
+    assert!(!after_clear.texts.iter().any(|text| text == "This folder is empty."));
+
     assert!(component.navigate_parent().unwrap());
     let mut recovered = FilesComponentCanvas::default();
     component.draw(

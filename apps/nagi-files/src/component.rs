@@ -42,16 +42,8 @@ where
     }
 
     pub fn refresh(&mut self) -> Result<(), FilesError> {
-        match self.app.refresh(&mut self.service) {
-            Ok(()) => {
-                self.last_feedback_error = None;
-                Ok(())
-            }
-            Err(error) => {
-                self.last_feedback_error = Some(error.kind);
-                Err(error)
-            }
-        }
+        self.last_feedback_error = None;
+        self.app.refresh(&mut self.service)
     }
 
     pub fn navigate(&mut self, location: Location) -> Result<(), FilesError> {
@@ -422,7 +414,7 @@ where
             locale,
         );
         if let Some(error) = self
-            .last_feedback_error
+            .visible_error()
             .filter(|_| content_bounds.height < bounds.height)
         {
             let message = localization::error_message(locale, &FilesError::new(error));
@@ -440,8 +432,16 @@ where
         }
     }
 
+    fn visible_error(&self) -> Option<FilesErrorKind> {
+        self.last_feedback_error
+            .or(match self.app.state.load_state {
+                crate::ViewLoadState::Error(kind) => Some(kind),
+                _ => None,
+            })
+    }
+
     fn content_bounds(&self, bounds: FilesCanvasRect) -> FilesCanvasRect {
-        let status_height = if self.last_feedback_error.is_some() && bounds.height >= 24 {
+        let status_height = if self.visible_error().is_some() && bounds.height >= 24 {
             22
         } else {
             0
