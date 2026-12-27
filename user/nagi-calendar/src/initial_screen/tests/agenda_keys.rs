@@ -629,7 +629,11 @@ fn agenda_drops_a_partial_wheel_notch_when_the_pointer_leaves_its_rows() {
 
 #[test]
 fn calendar_detail_drops_the_partial_wheel_notch_when_entering_the_toolbar() {
-    let (snapshot, events) = stored(1, &"calendar detail ".repeat(50));
+    let description = (0..50)
+        .map(|index| format!("Calendar detail row {index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (snapshot, events) = stored(1, &description);
     let escape = SurfaceInputKind::Key {
         code: 1,
         pressed: true,
@@ -646,19 +650,30 @@ fn calendar_detail_drops_the_partial_wheel_notch_when_entering_the_toolbar() {
                 x: x as u16,
                 y: y as u16,
             }]);
-            let partial = SurfaceInputKind::PointerWheel {
+            let wheel = |vertical| SurfaceInputKind::PointerWheel {
                 x: 80,
                 y: 90,
                 horizontal: 0,
-                vertical: -60,
+                vertical,
             };
-            let returned = next_frame(&[
-                partial,
+            let two_notches = next_frame(&[wheel(-240)]);
+            assert_ne!(two_notches.rgba8, detail.rgba8);
+            assert_eq!(next_frame(&[wheel(240)]).rgba8, detail.rgba8);
+
+            // An accidental notch would send a different detail frame before
+            // the expected two-notch frame, or advance the final frame past it.
+            let after_toolbar = next_frame(&[
+                wheel(-60),
                 SurfaceInputKind::PointerMotion { x: 80, y: 187 },
                 SurfaceInputKind::PointerMotion { x: 80, y: 90 },
-                partial,
-                click(&detail, "calendar.pointer.back"),
+                wheel(-60),
+                wheel(-240),
             ]);
+            assert!(
+                after_toolbar.rgba8 == two_notches.rgba8,
+                "leaving the detail must discard the pending half notch",
+            );
+            let returned = next_frame(&[click(&after_toolbar, "calendar.pointer.back")]);
             assert_eq!(returned.rgba8, agenda.rgba8);
         },
         &[escape],
