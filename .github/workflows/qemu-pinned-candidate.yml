@@ -15,6 +15,10 @@ on:
         description: Read back the fixed built-in package store after both boots
         default: false
         type: boolean
+      package_bootstrap_recovery:
+        description: Seed a fresh Data copy with an interrupted package index fixture
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -35,6 +39,7 @@ jobs:
       CANDIDATE: ${{ inputs.candidate }}
       FIVE_APP_INPUT: ${{ inputs.five_app_input }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
+      PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -44,6 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]]
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
@@ -111,6 +117,7 @@ jobs:
             args+=(--package-inventory "$RUNNER_TEMP/work/test-public.raw"
               "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
           fi
+          if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
@@ -125,6 +132,7 @@ jobs:
             args+=(--package-inventory "$RUNNER_TEMP/work/test-public.raw"
               "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
           fi
+          if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Record the completed outcome
@@ -139,6 +147,7 @@ jobs:
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
+          if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

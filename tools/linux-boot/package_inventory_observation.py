@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 import subprocess
+import tempfile
+from pathlib import Path
 
 from main_image_data import DataError, read_data_tree
 
@@ -15,6 +17,48 @@ RECEIPT_FIELDS = {
     "trusted_public_key_sha256",
 }
 DIGEST = re.compile("[0-9a-f]{64}")
+BOOTSTRAP_STAGE = ".package-index-bootstrap.tmp"
+BOOTSTRAP_PAYLOAD = b"NGPKIDX1\x00"
+
+
+def seed_bootstrap_residue(data):
+    """Stage an interrupted first-index fixture on a fresh disposable Data image."""
+    directory = "/package-store"
+    destination = f"{directory}/{BOOTSTRAP_STAGE}"
+
+    def inspect(command):
+        return subprocess.run(
+            ["debugfs", "-R", command, str(data)],
+            check=True, capture_output=True, timeout=20,
+        ).stdout
+
+    if b"Inode:" in inspect(f"stat {directory}"):
+        raise DataError("bootstrap fixture requires a fresh package store")
+    with tempfile.TemporaryDirectory(prefix="minagi-bootstrap-") as scratch:
+        source = Path(scratch) / "index-fragment"
+        source.write_bytes(BOOTSTRAP_PAYLOAD)
+        script = Path(scratch) / "debugfs.commands"
+        script.write_text(
+            "\n".join([
+                f"mkdir {directory}",
+                f"sif {directory} uid 0", f"sif {directory} gid 0",
+                f"sif {directory} mode 040700",
+                f'write "{source}" {destination}',
+                f"sif {destination} uid 0", f"sif {destination} gid 0",
+                f"sif {destination} mode 0100600",
+            ]) + "\n", encoding="ascii",
+        )
+        subprocess.run(
+            ["debugfs", "-w", "-f", str(script), str(data)],
+            check=True, capture_output=True, timeout=20,
+        )
+    for path, kind, mode in ((directory, b"directory", b"0700"), (destination, b"regular", b"0600")):
+        details = inspect(f"stat {path}")
+        if (not re.search(rb"Type:\s+" + kind + rb"\s+Mode:\s+" + mode + rb"\b", details)
+                or not re.search(rb"User:\s+0\s+Group:\s+0\b", details)):
+            raise DataError("could not stage a trusted package bootstrap fixture")
+    if inspect(f"cat {destination}") != BOOTSTRAP_PAYLOAD:
+        raise DataError("could not stage the exact package bootstrap bytes")
 
 
 def package_receipt(stdout, identifier, package, public_key_digest):
@@ -42,7 +86,8 @@ def package_receipt(stdout, identifier, package, public_key_digest):
     }
 
 
-def read_installed_inventory(data, system, public_key, receipt_tool, *, include_home=False):
+def read_installed_inventory(data, system, public_key, receipt_tool, *,
+                             include_home=False, require_bootstrap_recovery=False):
     """Use the normal signed-store reader on extracted Data, for fixed built-ins."""
     with public_key.open("rb") as stream:
         key = stream.read(33)
@@ -56,6 +101,9 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *, include_
         store = tree / "package-store"
         if store.is_symlink() or not store.is_dir():
             raise DataError("the development Data package store is absent")
+        residue = store / BOOTSTRAP_STAGE
+        if require_bootstrap_recovery and (residue.exists() or residue.is_symlink()):
+            raise DataError("package bootstrap residue remains after the guest boot")
         for app in (*BASE_APPS, "home") if include_home else BASE_APPS:
             identifier = f"org.nagi.{app}"
             try:

@@ -76,8 +76,15 @@ class PinnedReceiptTests(unittest.TestCase):
             del missing["ja"]["package_inventory"]["same_data_reboot"]
             with self.assertRaisesRegex(ValueError, "both boots"):
                 complete(path, 111, 1, "success", build, missing, pins, package_inventory=True)
-            result = complete(path, 111, 1, "success", build, flows, pins, package_inventory=True)
+            with self.assertRaisesRegex(ValueError, "both locales"):
+                complete(path, 111, 1, "success", build, flows, pins, package_inventory=True,
+                         bootstrap_recovery=True)
+            for flow in flows.values():
+                flow["package_bootstrap_recovered"] = True
+            result = complete(path, 111, 1, "success", build, flows, pins, package_inventory=True,
+                              bootstrap_recovery=True)
             self.assertEqual(result["package_inventory"]["ja"]["same_data_reboot"], inventory)
+            self.assertTrue(result["package_bootstrap_recovered"])
             self.assertFalse(result["release_accepted"])
 
     def test_incomplete_or_other_attempt_does_not_finish(self):

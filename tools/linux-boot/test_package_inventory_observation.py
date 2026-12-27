@@ -9,8 +9,10 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
+from main_image_data import DataError
 from package_inventory_observation import (
-    BASE_APPS, package_receipt, read_installed_inventory, require_inventory_readback,
+    BASE_APPS, BOOTSTRAP_PAYLOAD, BOOTSTRAP_STAGE, package_receipt, read_installed_inventory,
+    require_inventory_readback, seed_bootstrap_residue,
 )
 
 
@@ -129,3 +131,29 @@ class PackageInventoryObservationTests(unittest.TestCase):
         result["same_data_reboot"]["org.nagi.notes"]["generation"] += 1
         with self.assertRaisesRegex(ValueError, "changed after"):
             require_inventory_readback(result, include_home=False)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("mke2fs", "debugfs", "e2fsck")),
+                         "ext4 tools are required")
+    def test_bootstrap_fixture_targets_only_a_fresh_data_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / "template.raw"
+            data = Path(folder) / "data.raw"
+            with original.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024)
+            subprocess.run(["mke2fs", "-q", "-t", "ext4", str(original)], check=True)
+            before = hashlib.sha256(original.read_bytes()).digest()
+            shutil.copyfile(original, data)
+            seed_bootstrap_residue(data)
+            stage = subprocess.run(
+                ["debugfs", "-R", f"cat /package-store/{BOOTSTRAP_STAGE}", str(data)],
+                check=True, capture_output=True,
+            )
+            self.assertEqual(stage.stdout, BOOTSTRAP_PAYLOAD)
+            public = Path(folder) / "test-public.raw"
+            public.write_bytes(bytes(32))
+            with self.assertRaisesRegex(DataError, "residue remains"):
+                read_installed_inventory(data, Path(folder) / "system.raw", public,
+                                         Path(folder) / "unused", require_bootstrap_recovery=True)
+            self.assertEqual(hashlib.sha256(original.read_bytes()).digest(), before)
+            with self.assertRaisesRegex(DataError, "fresh package store"):
+                seed_bootstrap_residue(data)

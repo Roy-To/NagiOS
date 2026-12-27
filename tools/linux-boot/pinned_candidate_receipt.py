@@ -38,7 +38,9 @@ def begin(directory, candidate, workflow, run, attempt):
 
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
-             include_home=False, package_inventory=False):
+             include_home=False, package_inventory=False, bootstrap_recovery=False):
+    if bootstrap_recovery and not package_inventory:
+        raise ValueError("bootstrap recovery requires package inventory readback")
     if outcome not in OUTCOMES:
         raise ValueError("expected a terminal run outcome")
     start = read(directory / "started.json")
@@ -94,6 +96,10 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 require_inventory_readback(report, include_home=False)
             observations[locale] = report
         receipt["package_inventory"] = observations
+        if bootstrap_recovery:
+            if any(result.get("package_bootstrap_recovered") is not True for result in flows.values()):
+                raise ValueError("expected package bootstrap recovery in both locales")
+            receipt["package_bootstrap_recovered"] = True
     if success and any("identity_lifecycle" in result for result in flows.values()):
         observations = {}
         for locale, result in flows.items():
@@ -119,6 +125,7 @@ def main():
     finish.add_argument("--flows", type=Path, required=True)
     finish.add_argument("--include-home", action="store_true")
     finish.add_argument("--package-inventory", action="store_true")
+    finish.add_argument("--package-bootstrap-recovery", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -153,7 +160,8 @@ def main():
         print(json.dumps(
             complete(args.directory, args.run, args.attempt, args.outcome,
                      build, flows, pins, include_home=args.include_home,
-                     package_inventory=args.package_inventory),
+                     package_inventory=args.package_inventory,
+                     bootstrap_recovery=args.package_bootstrap_recovery),
             sort_keys=True,
         ))
 
