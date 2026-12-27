@@ -218,7 +218,7 @@ class GuestBootMediaTests(unittest.TestCase):
 
 
 class BothInputsTests(unittest.TestCase):
-    def run_pair(self, pointer_result, *, include_home=False):
+    def run_pair(self, pointer_result, *, include_home=False, profile_settings=False):
         source = "a" * 40
         artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
         criteria = {name: True for name in REQUIRED_CRITERIA}
@@ -236,11 +236,17 @@ class BothInputsTests(unittest.TestCase):
                 app: {"opened": True, "acted": True, "returned": True}
                 for app in INPUT_ACCEPTANCE_APPS
             }
+        if profile_settings:
+            keyboard["profile_settings"] = {
+                "language": "ja-JP", "notifications": True, "model": "standard",
+                "theme": "dark", "revision": 3, "same_data_reboot": True,
+            }
         pointer = {**keyboard, "launch_input": "pointer", **pointer_result}
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             with patch.object(flow.Flow, "run", autospec=True, side_effect=[keyboard, pointer]) as run:
-                result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home)
+                result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home,
+                                              profile_settings=profile_settings)
                 self.assertEqual([(c.args[0].output.name, c.args[0].pointer_launch)
                                   for c in run.call_args_list],
                                  [("keyboard", False), ("pointer", True)])
@@ -248,6 +254,14 @@ class BothInputsTests(unittest.TestCase):
             self.assertTrue((output / "pointer").is_dir())
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
         return result
+
+    def test_profile_settings_readback_requires_both_routes(self):
+        result = self.run_pair({}, include_home=True, profile_settings=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(set(result["profile_settings"]), {"keyboard", "pointer"})
+        denied = self.run_pair({"profile_settings": None}, include_home=True, profile_settings=True)
+        self.assertFalse(denied["passed"])
+        self.assertIn("Profile Settings", denied["routes"]["pointer"]["error"])
 
     def test_five_app_runner_writes_a_receipt_accepted_by_the_fixed_bundle_verifier(self):
         result = self.run_pair({}, include_home=True)

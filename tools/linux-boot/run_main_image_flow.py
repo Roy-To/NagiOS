@@ -29,6 +29,7 @@ from pathlib import Path
 from main_image_evidence import (
     IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
+    require_profile_settings,
 )
 from main_image_data import DataError, read_data, read_profile_settings
 from package_inventory_observation import (
@@ -818,6 +819,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     home_close_inputs = {}
     inventories = {}
     lifecycle = {}
+    settings_by_route = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
@@ -853,6 +855,10 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 inventories[route] = inventory
             if "identity_lifecycle" in observed:
                 lifecycle[route] = observed["identity_lifecycle"]
+            if profile_settings:
+                readback = observed.get("profile_settings")
+                require_profile_settings(readback, locale, paired=False)
+                settings_by_route[route] = readback
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -872,6 +878,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
             paired["package_bootstrap_recovered"] = True
     if set(lifecycle) == set(routes):
         paired["identity_lifecycle"] = lifecycle
+    if profile_settings and paired["passed"]:
+        paired["profile_settings"] = settings_by_route
     if include_home:
         paired["boot_media"] = media_by_route
         paired["criteria"] = criteria
