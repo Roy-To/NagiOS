@@ -9,14 +9,15 @@ use crate::{
 };
 
 /// Access to a single owner-reserved notification object. The caller supplies
-/// an authorized storage handle and the approved payload codec. The service
+/// an authorized storage handle, including the Profile owner's borrowed
+/// `dyn SnapshotStorage` view, and the approved payload codec. The service
 /// retains responsibility for profile quotas and notification record validation.
-pub struct OwnerNotificationSnapshot<'a, T> {
+pub struct OwnerNotificationSnapshot<'a, T: ?Sized> {
     storage: &'a mut T,
     object: ObjectId,
 }
 
-impl<'a, T: SnapshotStorage> OwnerNotificationSnapshot<'a, T> {
+impl<'a, T: SnapshotStorage + ?Sized> OwnerNotificationSnapshot<'a, T> {
     pub fn new(storage: &'a mut T, object: ObjectId) -> Self {
         Self { storage, object }
     }
@@ -175,7 +176,10 @@ mod tests {
         }
     }
 
-    fn commit(owner: &mut Owner, expected: u64) -> Result<(), PersistenceError> {
+    fn commit(
+        owner: &mut dyn SnapshotStorage<Error = ()>,
+        expected: u64,
+    ) -> Result<(), PersistenceError> {
         OwnerNotificationSnapshot::new(owner, OBJECT).commit(
             expected,
             &state(expected + 1),
@@ -191,13 +195,14 @@ mod tests {
             write: Write::Apply,
             writes: 0,
         };
+        let storage: &mut dyn SnapshotStorage<Error = ()> = &mut owner;
         assert_eq!(
-            OwnerNotificationSnapshot::new(&mut owner, OBJECT).load(decode),
+            OwnerNotificationSnapshot::new(storage, OBJECT).load(decode),
             Ok(StoreLoad::Empty)
         );
-        assert_eq!(commit(&mut owner, 0), Ok(()));
+        assert_eq!(commit(storage, 0), Ok(()));
         assert_eq!(
-            OwnerNotificationSnapshot::new(&mut owner, OBJECT).load(decode),
+            OwnerNotificationSnapshot::new(storage, OBJECT).load(decode),
             Ok(StoreLoad::Snapshot(state(1)))
         );
     }
