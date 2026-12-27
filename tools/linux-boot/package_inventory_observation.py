@@ -86,6 +86,17 @@ def package_receipt(stdout, identifier, package, public_key_digest):
     }
 
 
+def require_guest_package_store(image):
+    """Check the guest metadata before debugfs extracts files as the host user."""
+    details = subprocess.run(
+        ["debugfs", "-R", "stat /package-store", str(image)],
+        check=True, capture_output=True, timeout=20,
+    ).stdout
+    if (not re.search(rb"Type:\s+directory\s+Mode:\s+0700\b", details)
+            or not re.search(rb"User:\s+0\s+Group:", details)):
+        raise DataError("development Data package store is not root-owned mode 0700")
+
+
 def read_installed_inventory(data, system, public_key, receipt_tool, *,
                              include_home=False, require_bootstrap_recovery=False):
     """Use the normal signed-store reader on extracted Data, for fixed built-ins."""
@@ -95,7 +106,7 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
         raise DataError("expected the current development run's raw public key")
     key_digest = hashlib.sha256(key).hexdigest()
     inventory = {}
-    with read_data_tree(data) as (tree, _, fixed):
+    with read_data_tree(data, validate_image=require_guest_package_store) as (tree, _, fixed):
         if fixed:
             raise DataError("package inventory requires Data without filesystem repairs")
         store = tree / "package-store"

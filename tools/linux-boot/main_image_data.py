@@ -383,7 +383,7 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
 
 
 @contextmanager
-def read_data_tree(image: Path):
+def read_data_tree(image: Path, *, validate_image=None):
     with tempfile.TemporaryDirectory(prefix="minagi-data-") as scratch:
         scratch = Path(scratch)
         copy = scratch / "data.raw"
@@ -396,6 +396,8 @@ def read_data_tree(image: Path):
         tree = scratch / "tree"
         tree.mkdir()
         try:
+            if validate_image is not None:
+                validate_image(copy)
             subprocess.run(["debugfs", "-R", f"rdump / {tree}", str(copy)],
                            check=True, capture_output=True)
             yield tree, fsck.returncode, repairs(fsck.stdout)

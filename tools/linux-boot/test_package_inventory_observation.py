@@ -54,8 +54,9 @@ class PackageInventoryObservationTests(unittest.TestCase):
             packages = {app: f"synthetic {app} package".encode() for app in (*BASE_APPS, "home")}
 
             @contextmanager
-            def extracted(image):
+            def extracted(image, *, validate_image):
                 self.assertEqual(image, data)
+                self.assertEqual(validate_image.__name__, "require_guest_package_store")
                 yield tree, 0, []
 
             def run(argv, **kwargs):
@@ -86,7 +87,7 @@ class PackageInventoryObservationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             data_tree = root / "data-tree"
-            (data_tree / "package-store").mkdir(parents=True)
+            (data_tree / "package-store").mkdir(parents=True, mode=0o700)
             (data_tree / "package-store" / "package-digest-index.v1").write_bytes(b"owner snapshot")
             system_tree = root / "system-tree"
             system_tree.mkdir()
@@ -99,6 +100,11 @@ class PackageInventoryObservationTests(unittest.TestCase):
                 with image.open("wb") as stream:
                     stream.truncate(8 * 1024 * 1024)
                 subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", str(tree), str(image)], check=True)
+            for field in ("uid", "gid"):
+                subprocess.run(
+                    ["debugfs", "-w", "-R", f"sif /package-store {field} 0", str(data)],
+                    check=True, capture_output=True,
+                )
             public = root / "test-public.raw"
             public.write_bytes(bytes(32))
             tool = root / "installed_package_receipt"
@@ -119,6 +125,18 @@ class PackageInventoryObservationTests(unittest.TestCase):
 
             self.assertEqual(set(entries), {f"org.nagi.{app}" for app in packages})
             self.assertEqual(hashlib.sha256(data.read_bytes()).digest(), before)
+
+            for field, value in (("uid", "1001"), ("mode", "040775")):
+                with self.subTest(field=field):
+                    malformed = root / f"bad-{field}.raw"
+                    shutil.copyfile(data, malformed)
+                    subprocess.run(
+                        ["debugfs", "-w", "-R", f"sif /package-store {field} {value}", str(malformed)],
+                        check=True, capture_output=True,
+                    )
+                    with patch("package_inventory_observation.subprocess.run", side_effect=run):
+                        with self.assertRaisesRegex(DataError, "package store is not root-owned mode 0700"):
+                            read_installed_inventory(malformed, system, public, tool)
 
     def test_same_data_reboot_requires_the_full_unchanged_inventory(self):
         entry = {"version": "0.1.0", "generation": 2,
