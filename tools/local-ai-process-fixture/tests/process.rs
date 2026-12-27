@@ -298,6 +298,7 @@ fn real_engine_uses_the_expected_cpu_profile() {
         .filter_map(|line| line.strip_prefix("nagi-ai-fixture: completion-profile="))
         .collect::<Vec<_>>();
     assert_eq!(profile, [expected]);
+    println!("verified completion profile: {}", profile[0]);
 }
 
 #[cfg(target_os = "linux")]
