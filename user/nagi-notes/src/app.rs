@@ -522,6 +522,94 @@ mod tests {
     use super::*;
     use crate::store::InMemoryNoteStore;
 
+    struct FailedOneShotStore {
+        durable: InMemoryNoteStore,
+        applied: bool,
+        attempts: Mutex<Vec<ObjectId>>,
+    }
+
+    impl NoteStore for FailedOneShotStore {
+        fn list(&self, deleted: bool) -> Result<Vec<NoteSummary>, StoreError> {
+            self.durable.list(deleted)
+        }
+
+        fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+            self.durable.load(id)
+        }
+
+        fn load_revision(
+            &self,
+            id: ObjectId,
+            revision: u64,
+        ) -> Result<Option<NoteDocument>, StoreError> {
+            self.durable.load_revision(id, revision)
+        }
+
+        fn commit(
+            &self,
+            note: &NoteDocument,
+            expected: u64,
+        ) -> Result<NoteDocument, StoreError> {
+            lock(&self.attempts).push(note.id);
+            if self.applied {
+                self.durable.commit(note, expected)?;
+                Err(StoreError::OutcomeUnknown)
+            } else {
+                Err(StoreError::SnapshotNotApplied)
+            }
+        }
+    }
+
+    #[test]
+    fn private_one_shot_failures_do_not_leave_a_hidden_open_session() {
+        let mut observed = Vec::new();
+        for (restore, applied) in [(false, false), (true, false), (false, true), (true, true)] {
+            let store = Arc::new(FailedOneShotStore {
+                durable: InMemoryNoteStore::new(),
+                applied,
+                attempts: Mutex::new(Vec::new()),
+            });
+            let mut source = NoteDocument::new(ObjectId(0x808), "Source", crate::Timestamp(1));
+            source.blocks.push(Block::new(
+                ObjectId(0x809),
+                BlockKind::Paragraph("body".to_owned()),
+            ));
+            let source = store.durable.commit(&source, 0).unwrap();
+            let app = NotesApp::new(store.clone());
+            let result = if restore {
+                app.restore_as_copy(source.id, source.revision)
+            } else {
+                app.import_markdown("# Imported
+
+body")
+            };
+            let Err(AppError::Session(SessionError::SaveFailed(error))) = result else {
+                panic!("the save failure must be returned");
+            };
+            assert_eq!(
+                error.source,
+                if applied { StoreError::OutcomeUnknown } else { StoreError::SnapshotNotApplied }
+            );
+            let attempts = lock(&store.attempts).clone();
+            let [id] = attempts.as_slice() else { panic!("attempted {attempts:?}"); };
+            let saved = store.load(*id).unwrap();
+            assert_eq!(saved.is_some(), applied);
+            assert_eq!(store.load(source.id).unwrap(), Some(source));
+            let visible = app.get_note(*id).ok().map(|note| note.revision);
+            let persisted = saved.map(|note| note.revision);
+            observed.push((restore, applied, lock(&app.open_documents).sessions.len(), visible, persisted));
+        }
+        assert_eq!(
+            observed,
+            vec![
+                (false, false, 0, None, None),
+                (true, false, 0, None, None),
+                (false, true, 0, Some(1), Some(1)),
+                (true, true, 0, Some(1), Some(1)),
+            ]
+        );
+    }
+
     #[test]
     fn one_shot_import_and_restore_copy_close_only_their_temp_sessions() {
         let app = NotesApp::new(Arc::new(InMemoryNoteStore::new()));
