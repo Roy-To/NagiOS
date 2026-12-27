@@ -253,6 +253,11 @@ class Flow:
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
 
+    def click_after_stable_frame(self, guest: Guest, point: tuple[int, int]) -> None:
+        guest.move_pointer(*point)
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+
     def open_app(self, guest: Guest, app: str, *, advance: bool = False) -> None:
         if not self.pointer_launch:
             if advance:
@@ -266,9 +271,7 @@ class Flow:
         if advance:
             guest.keys("tab")
             guest.pause()
-        guest.move_pointer(*DESKTOP_TILES[app])
-        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
-        guest.click_pointer()
+        self.click_after_stable_frame(guest, DESKTOP_TILES[app])
 
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False) -> bytes:
@@ -328,14 +331,25 @@ class Flow:
         self.reopen(guest, "files")
 
         self.opened_app(guest, "settings", "settings", "Settings opened", advance=True)
-        guest.keys("down", "down", "down", "ret")
-        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)")
-        guest.keys("esc")
-        guest.pause()
+        self.exercise_settings(guest)
         guest.keys("tab")
         self.shot(guest, "sign-out-focused", "Sign out focused")
         guest.keys("ret")
         self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
+
+    def exercise_settings(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            # Product Settings rows have a top of 24 and a 20-pixel pitch.
+            self.click_after_stable_frame(guest, (12, 86))  # Dark, row 3
+            self.shot(guest, "settings-dark", "Settings after Dark pointer press", require_stable=True)
+            self.click_after_stable_frame(guest, (12, 146))  # Close, row 6
+            self.shot(guest, "settings-closed", "Settings closed by pointer", require_stable=True)
+            return
+
+        guest.keys("down", "down", "down", "ret")
+        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)")
+        guest.keys("esc")
+        guest.pause()
 
     def reopen(self, guest: Guest, app: str) -> None:
         guest.keys("esc")
@@ -435,7 +449,7 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--pointer-launch", action="store_true",
-                        help="click Desktop tiles; keep existing in-app keyboard actions")
+                        help="click Desktop tiles and Settings controls")
     args = parser.parse_args()
     args.output.mkdir(mode=0o700)
     result = Flow(args.bundle.resolve(), args.output.resolve(), args.locale,

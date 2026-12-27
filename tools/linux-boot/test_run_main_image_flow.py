@@ -1,4 +1,4 @@
-"""Host checks for the Desktop-launch input sequence without booting a guest."""
+"""Host checks for development image input sequences without booting a guest."""
 
 from pathlib import Path
 import unittest
@@ -63,3 +63,29 @@ class PointerLaunchTests(unittest.TestCase):
         runner = flow.Flow(Path("bundle"), Path("report"), "en")
         runner.open_app(guest, "calendar", advance=True)
         self.assertEqual(guest.mock_calls, [call.keys("tab"), call.pause(), call.keys("ret")])
+
+
+    def test_settings_pointer_path_selects_dark_and_closes_without_keyboard(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=True)
+        runner.exercise_settings(guest)
+        baseline = call.settle(Path("fixture/pending.png"),
+                               require_stable=True, accept_unchanged=True)
+        self.assertEqual(guest.mock_calls, [
+            call.move_pointer(12, 86), baseline, call.click_pointer(),
+            call.settle(Path("report/01-settings-dark.png"), require_stable=True),
+            call.move_pointer(12, 146), baseline, call.click_pointer(),
+            call.settle(Path("report/02-settings-closed.png"), require_stable=True),
+        ])
+
+    def test_settings_keyboard_path_keeps_its_previous_actions(self):
+        guest = Mock()
+        guest.settle.return_value = b"guest frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "en")
+        runner.exercise_settings(guest)
+        self.assertEqual(guest.mock_calls, [
+            call.keys("down", "down", "down", "ret"),
+            call.settle(Path("report/01-settings-dark.png"), require_stable=False),
+            call.keys("esc"), call.pause(),
+        ])
