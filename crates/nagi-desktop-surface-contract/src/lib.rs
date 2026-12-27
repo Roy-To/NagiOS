@@ -3146,6 +3146,73 @@ mod tests {
     }
 
     #[test]
+    fn initialized_clients_reject_input_from_a_different_correlation() {
+        let config = route_config();
+        let ready = assignment();
+        let event = SurfaceInputEvent {
+            surface_id: ready.surface_id,
+            surface_generation: ready.surface_generation,
+            focus_generation: 1,
+            sequence: 1,
+            kind: SurfaceInputKind::PointerMotion { x: 1, y: 2 },
+        };
+        let payload = event.encode_payload().unwrap();
+
+        for split in [false, true] {
+            let (mut desktop, app) = UnixStream::pair().unwrap();
+            let ready_payload = ready.encode_payload().unwrap();
+            write_frame(
+                &mut desktop,
+                &routed_event(
+                    config.desktop_id,
+                    config.app_id,
+                    SURFACE_READY_PAYLOAD_TYPE,
+                    &ready_payload,
+                    1,
+                ),
+            )
+            .unwrap();
+            let mut client = SurfaceClient::new(app, config);
+            assert_eq!(client.initialize().unwrap(), ready);
+
+            let mut routed = routed_event(
+                config.desktop_id,
+                config.app_id,
+                INPUT_EVENT_PAYLOAD_TYPE,
+                &payload,
+                2,
+            );
+            routed.correlation_id = CorrelationId([5; 16]);
+            write_frame(&mut desktop, &routed).unwrap();
+
+            if split {
+                let (mut writer, mut reader, _cancel) = client.into_split().unwrap();
+                assert!(matches!(
+                    reader.receive_input_event(),
+                    Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))
+                ));
+                assert!(matches!(
+                    reader.receive_input_event(),
+                    Err(SurfaceClientError::ChannelPoisoned)
+                ));
+                assert!(matches!(
+                    writer.present_frame(1, 1, &[0; 4]),
+                    Err(SurfaceClientError::ChannelPoisoned)
+                ));
+            } else {
+                assert!(matches!(
+                    client.receive_input_event(),
+                    Err(SurfaceClientError::Contract(SurfaceError::InvalidEnvelope))
+                ));
+                assert!(matches!(
+                    client.receive_input_event(),
+                    Err(SurfaceClientError::ChannelPoisoned)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn split_input_protocol_error_poisons_frame_writer() {
         let app = AppId::from_identifier(b"org.nagi.calendar");
         let desktop = AppId::from_identifier(b"org.nagi.desktop");
