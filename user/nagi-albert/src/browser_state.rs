@@ -380,7 +380,7 @@ impl BrowserState {
             .complete(bounded_text(title, MAX_HISTORY_TITLE_BYTES));
         let recordable = is_history_url(&url);
         match pending.kind {
-            PendingKind::NewEntry => {
+            PendingKind::NewEntry if recordable => {
                 Self::record_history_entry(
                     &mut self.next_history_id,
                     &mut self.history_entries,
@@ -389,6 +389,9 @@ impl BrowserState {
                     title,
                     visited_at,
                 )?;
+            }
+            PendingKind::NewEntry => {
+                tab.shows_unrecorded_page = true;
             }
             PendingKind::Traverse(entry_id) => {
                 if let Some(target) = tab.history_ids.iter().position(|id| *id == entry_id) {
@@ -457,7 +460,7 @@ impl BrowserState {
         }
         tab.pending = None;
         tab.new_page_after = None;
-        if pending.kind != PendingKind::Reload || recordable {
+        if recordable || matches!(pending.kind, PendingKind::Traverse(_)) {
             tab.shows_unrecorded_page = false;
         }
         while self.history_entries.len() > MAX_HISTORY_ENTRIES {
