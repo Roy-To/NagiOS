@@ -438,3 +438,47 @@ fn field_metadata_matches_the_drawn_field() {
         assert!(find(&image, &description, ColorRole::TextSecondary).is_some());
     }
 }
+
+#[test]
+fn truncation_keeps_the_text_inside_the_assigned_width() {
+    for value in ["Read this app", "カレンダー"] {
+        for width in -2..=width_of(value) {
+            let shown = shortened(value, width);
+            assert!(
+                width_of(&shown) <= width.max(0),
+                "{value:?} {width}: {shown:?}"
+            );
+        }
+        assert_eq!(shortened(value, width_of(value)), value);
+    }
+}
+
+#[test]
+fn a_narrow_search_footer_keeps_only_whole_key_hints() {
+    let keys = [
+        "Esc".to_owned(),
+        "Enter to inspect a result".to_owned(),
+        "Tab".to_owned(),
+    ];
+    let width = 44;
+    let lines = wrap_keys(&keys, width);
+    assert_eq!(lines, ["Esc", "Tab"]);
+    assert!(lines.iter().all(|line| width_of(line) <= width));
+}
+
+#[test]
+fn a_truncated_provider_notice_never_paints_beyond_its_text_column() {
+    let mut canvas = Canvas::new(28, 24);
+    let lines = vec!["カレンダー".to_owned(), "読み込み中".to_owned()];
+    let width = 4;
+    let end = draw_lines(&mut canvas, &lines, 0, LINE_PITCH, width, ColorRole::Danger);
+    assert_eq!(end, LINE_PITCH);
+    let danger = rgba(ColorRole::Danger);
+    assert!(canvas
+        .rgba8
+        .chunks_exact(4)
+        .enumerate()
+        .all(|(index, pixel)| {
+            pixel != danger || (MARGIN..MARGIN + width).contains(&(index as i32 % canvas.width))
+        }));
+}

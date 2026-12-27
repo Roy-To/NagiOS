@@ -113,6 +113,24 @@ impl FilesCanvas for FilesCanvasCapture {
 }
 
 #[test]
+fn host_preview_search_displays_unknown_size_with_a_supported_placeholder() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("report-folder")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"body").unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate",
+        b"search report\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("Minagi Files - sandbox:"), "{stdout}");
+    assert!(stdout.contains("report-folder  (Folder, -)"), "{stdout}");
+    assert!(stdout.contains("report.txt  (File, 4 B)"), "{stdout}");
+}
+
+#[test]
 fn host_preview_identifies_the_permanent_delete_target_before_confirming() {
     let sandbox = PreviewSandbox::new();
     fs::create_dir(sandbox.path().join("archive")).unwrap();
