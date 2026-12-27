@@ -5,11 +5,13 @@
 //! never opens a path or derives authority from a libnagi Session.
 
 use super::{
+    codec::ProfileChoiceUpdate,
     panel::{SettingsAction, SettingsPanel, SettingsStatus},
     preferences::{Preferences, PreferencesError, ReadPreferences},
 };
 use nagi_localization::Locale;
 use nagi_persistence_contract::Revision;
+use nagi_settings_watch_contract::Settings;
 use nagi_ui::ThemeMode;
 
 #[cfg(all(target_os = "linux", feature = "m10-desktop"))]
@@ -31,6 +33,16 @@ pub(crate) enum PasswordResult {
 pub(crate) trait PreferencesPersistence {
     fn reload(&mut self) -> Result<ReadPreferences, PreferencesError>;
     fn save(&mut self, preferences: Preferences) -> Result<Revision, PreferencesError>;
+    fn profile_choices(&self, _fallback: Locale) -> Option<Settings> {
+        None
+    }
+    fn save_profile_choice(
+        &mut self,
+        _fallback: Locale,
+        _update: ProfileChoiceUpdate,
+    ) -> Result<Revision, PreferencesError> {
+        Err(PreferencesError::Unavailable)
+    }
 }
 
 impl<S: super::preferences::SettingsSnapshotScope> PreferencesPersistence
@@ -42,6 +54,18 @@ impl<S: super::preferences::SettingsSnapshotScope> PreferencesPersistence
 
     fn save(&mut self, preferences: Preferences) -> Result<Revision, PreferencesError> {
         super::preferences::SettingsStore::save(self, preferences)
+    }
+
+    fn profile_choices(&self, fallback: Locale) -> Option<Settings> {
+        self.observed_profile_settings(fallback).ok()
+    }
+
+    fn save_profile_choice(
+        &mut self,
+        fallback: Locale,
+        update: ProfileChoiceUpdate,
+    ) -> Result<Revision, PreferencesError> {
+        super::preferences::SettingsStore::save_profile_choice(self, fallback, update)
     }
 }
 
@@ -60,6 +84,7 @@ pub(crate) struct SettingsSession<'a, S: PreferencesPersistence> {
     runtime: SettingsRuntime<'a, S>,
     preferences: Preferences,
     store: Option<S>,
+    profile_choices: Option<Settings>,
     status: SettingsStatus,
 }
 
@@ -80,6 +105,7 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
             runtime,
             preferences,
             store: None,
+            profile_choices: None,
             status: SettingsStatus::Idle,
         };
         match settings.reload_source(false) {
@@ -112,6 +138,7 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
 
     pub(crate) fn panel(&self) -> SettingsPanel {
         let mut panel = SettingsPanel::new(self.preferences);
+        panel.show_profile_choices(self.profile_choices);
         panel.show_save_error(self.status);
         panel
     }
@@ -135,6 +162,7 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
     pub(crate) fn update(&mut self, action: SettingsAction, panel: &mut SettingsPanel) {
         match action {
             SettingsAction::Save(preferences) => self.save(preferences),
+            SettingsAction::SaveProfileChoice(choice) => self.save_profile_choice(choice),
             SettingsAction::Reload => {
                 if self.reload_source(true).is_err() {
                     self.status = SettingsStatus::ReloadRequired;
@@ -143,6 +171,7 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
             _ => return,
         }
         panel.show_preferences(self.preferences);
+        panel.show_profile_choices(self.profile_choices);
         panel.show_save_error(self.status);
     }
 
@@ -151,8 +180,10 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
         retry_locale_mirror: bool,
     ) -> Result<ReadPreferences, PreferencesError> {
         self.store = None;
+        self.profile_choices = None;
         let mut store = (self.runtime.open)()?;
         let read = store.reload()?;
+        self.profile_choices = store.profile_choices(self.runtime.pre_login_locale);
         self.store = Some(store);
         self.status = SettingsStatus::Idle;
         match read {
@@ -198,6 +229,26 @@ impl<'a, S: PreferencesPersistence> SettingsSession<'a, S> {
                     SettingsStatus::SaveFailed
                 };
             }
+        }
+    }
+
+    fn save_profile_choice(&mut self, choice: ProfileChoiceUpdate) {
+        let Some(store) = self.store.as_mut() else {
+            self.status = SettingsStatus::ReloadRequired;
+            return;
+        };
+        match store.save_profile_choice(self.preferences.locale, choice) {
+            Ok(_) => {
+                self.profile_choices = store.profile_choices(self.preferences.locale);
+                self.status = SettingsStatus::Idle;
+            }
+            Err(
+                PreferencesError::Conflict
+                | PreferencesError::OutcomeUnknown
+                | PreferencesError::ReloadRequired
+                | PreferencesError::RevisionMismatch,
+            ) => self.status = SettingsStatus::ReloadRequired,
+            Err(_) => self.status = SettingsStatus::SaveFailed,
         }
     }
 

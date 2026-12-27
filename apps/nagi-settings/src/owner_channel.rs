@@ -17,7 +17,8 @@ use nagi_settings_owner_channel::{
 };
 
 use crate::settings_store::{
-    preferences::{SettingsSnapshotScope, SettingsStore},
+    codec::ProfileChoiceUpdate,
+    preferences::{PreferencesError, SettingsSnapshotScope, SettingsStore},
     runtime::PreferencesPersistence,
 };
 
@@ -270,6 +271,18 @@ impl PreferencesPersistence for OwnerChannelSettingsProvider {
     > {
         self.store.save(preferences)
     }
+
+    fn profile_choices(&self, fallback: Locale) -> Option<nagi_settings_watch_contract::Settings> {
+        self.store.observed_profile_settings(fallback).ok()
+    }
+
+    fn save_profile_choice(
+        &mut self,
+        fallback: Locale,
+        choice: ProfileChoiceUpdate,
+    ) -> Result<Revision, PreferencesError> {
+        self.store.save_profile_choice(fallback, choice)
+    }
 }
 
 fn snapshot_from_wire(snapshot: WireSnapshot) -> io::Result<Snapshot> {
@@ -419,6 +432,52 @@ mod tests {
         drop(second);
         drop(second_channel);
         server.join().expect("owner server thread");
+    }
+
+    #[test]
+    fn profile_choices_survive_reopening_the_settings_owner_channel() {
+        use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+
+        let (client, owner) = UnixStream::pair().unwrap();
+        let (reopen, next_owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut saved = None;
+            serve(owner, &mut saved);
+            serve(next_owner, &mut saved);
+        });
+        let mut provider = OwnerChannelSettingsProvider::new(shared_client(client));
+        provider.reload().unwrap();
+        assert_eq!(
+            provider.profile_choices(Locale::JaJp),
+            Some(Settings {
+                language: Language::JaJp,
+                notifications: false,
+                model: ModelPreference::Automatic,
+            })
+        );
+        provider
+            .save_profile_choice(Locale::JaJp, ProfileChoiceUpdate::Notifications(true))
+            .unwrap();
+        provider
+            .save_profile_choice(
+                Locale::EnUs,
+                ProfileChoiceUpdate::Model(ModelPreference::Lite),
+            )
+            .unwrap();
+        drop(provider);
+
+        let mut provider = OwnerChannelSettingsProvider::new(shared_client(reopen));
+        provider.reload().unwrap();
+        assert_eq!(
+            provider.profile_choices(Locale::EnUs),
+            Some(Settings {
+                language: Language::JaJp,
+                notifications: true,
+                model: ModelPreference::Lite,
+            })
+        );
+        drop(provider);
+        server.join().unwrap();
     }
 
     #[test]

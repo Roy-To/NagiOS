@@ -22,7 +22,9 @@ use nagi_desktop_surface_contract::DESKTOP_SURFACE_APP_ID;
 use nagi_localization::Locale;
 use nagi_sdk::AppId;
 
-use settings_store::{preferences::PreferencesError, runtime::PreferencesPersistence};
+use settings_store::{
+    codec::ProfileChoiceUpdate, preferences::PreferencesError, runtime::PreferencesPersistence,
+};
 
 /// Fixed product identity signed into `org.nagi.settings.manifest`.
 const PRODUCT_SETTINGS_APP_IDENTIFIER: &[u8] = b"org.nagi.settings";
@@ -53,6 +55,24 @@ impl PreferencesPersistence for ProductSettingsProvider {
         match self {
             Self::Unavailable => Err(PreferencesError::Unavailable),
             Self::OwnerChannel(provider) => provider.save(preferences),
+        }
+    }
+
+    fn profile_choices(&self, fallback: Locale) -> Option<nagi_settings_watch_contract::Settings> {
+        match self {
+            Self::Unavailable => None,
+            Self::OwnerChannel(provider) => provider.profile_choices(fallback),
+        }
+    }
+
+    fn save_profile_choice(
+        &mut self,
+        fallback: Locale,
+        choice: ProfileChoiceUpdate,
+    ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
+        match self {
+            Self::Unavailable => Err(PreferencesError::Unavailable),
+            Self::OwnerChannel(provider) => provider.save_profile_choice(fallback, choice),
         }
     }
 }

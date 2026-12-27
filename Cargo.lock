@@ -646,6 +646,7 @@ dependencies = [
  "nagi-search",
  "nagi-search-ipc",
  "nagi-service-contract",
+ "nagi-settings-watch-contract",
  "nagi-system-principal-contract",
  "nagi-system-service-launch",
  "nagi-system-service-recovery-contract",
@@ -827,6 +828,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "nagi-settings-watch-contract"
+version = "0.1.0"
 
 [[package]]
 name = "nagi-slot-manifest"

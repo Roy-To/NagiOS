@@ -1,6 +1,7 @@
 //! Encoding for the Linux Settings preferences object.
 
 use nagi_localization::Locale;
+use nagi_settings_watch_contract::ModelPreference;
 use nagi_ui::ThemeMode;
 use serde_json::{Map, Value};
 use std::num::NonZeroU64;
@@ -10,11 +11,21 @@ const MAGIC: &[u8; 16] = b"NAGI-SETTINGS\0\0\x01";
 const HEADER_BYTES: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 4096;
 const SCHEMA: u64 = 1;
+pub(crate) const NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
+pub(crate) const MODEL_PREFERENCE: &str = "model_preference";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileChoiceUpdate {
+    Notifications(bool),
+    Model(ModelPreference),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SettingsPreferences {
     pub(crate) locale: Locale,
     pub(crate) theme: ThemeMode,
+    pub(crate) notifications_enabled: Option<bool>,
+    pub(crate) model_preference: Option<ModelPreference>,
     unknown: Map<String, Value>,
 }
 
@@ -22,6 +33,8 @@ pub(crate) struct SettingsPreferences {
 pub(crate) enum DecodeError {
     Corrupt,
     UnsupportedSchema(u64),
+    InvalidNotificationsEnabled,
+    InvalidModelPreference,
     PayloadTooLarge,
     RevisionExhausted,
 }
@@ -73,11 +86,30 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DecodedSettings<'_>, DecodeError> {
             Some("dark") => Some(ThemeMode::Dark),
             _ => None,
         });
+    let notifications_enabled = unknown
+        .get(NOTIFICATIONS_ENABLED)
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or(DecodeError::InvalidNotificationsEnabled)
+        })
+        .transpose()?;
+    let model_preference = unknown
+        .get(MODEL_PREFERENCE)
+        .map(|value| match value.as_str() {
+            Some("automatic") => Ok(ModelPreference::Automatic),
+            Some("standard") => Ok(ModelPreference::Standard),
+            Some("lite") => Ok(ModelPreference::Lite),
+            _ => Err(DecodeError::InvalidModelPreference),
+        })
+        .transpose()?;
     Ok(DecodedSettings {
         revision,
         preferences: SettingsPreferences {
             locale: locale.unwrap_or(Locale::EnUs),
             theme: theme.unwrap_or(ThemeMode::Light),
+            notifications_enabled,
+            model_preference,
             unknown,
         },
         invalid_locale: locale.is_none(),
@@ -95,6 +127,15 @@ pub(crate) fn encode_replacement(
     locale: Locale,
     theme: ThemeMode,
 ) -> Result<(NonZeroU64, Vec<u8>), DecodeError> {
+    encode_update(current, locale, theme, None)
+}
+
+pub(crate) fn encode_update(
+    current: Option<&[u8]>,
+    locale: Locale,
+    theme: ThemeMode,
+    profile_choice: Option<ProfileChoiceUpdate>,
+) -> Result<(NonZeroU64, Vec<u8>), DecodeError> {
     let (revision, mut fields) = match current {
         Some(bytes) => {
             let snapshot = decode(bytes)?;
@@ -102,17 +143,38 @@ pub(crate) fn encode_replacement(
                 .revision
                 .checked_add(1)
                 .ok_or(DecodeError::RevisionExhausted)?;
-            (revision, snapshot.preferences.unknown)
+            let fields = if profile_choice.is_some() {
+                serde_json::from_slice(snapshot.payload).map_err(|_| DecodeError::Corrupt)?
+            } else {
+                snapshot.preferences.unknown
+            };
+            (revision, fields)
         }
         None => (NonZeroU64::MIN, Map::new()),
     };
-    fields.insert("schema".into(), Value::from(SCHEMA));
-    fields.insert("locale".into(), Value::from(locale.code()));
-    let theme = match theme {
-        ThemeMode::Light => "light",
-        ThemeMode::Dark => "dark",
-    };
-    fields.insert("theme".into(), Value::from(theme));
+    if current.is_none() || profile_choice.is_none() {
+        fields.insert("schema".into(), Value::from(SCHEMA));
+        fields.insert("locale".into(), Value::from(locale.code()));
+        let theme = match theme {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        };
+        fields.insert("theme".into(), Value::from(theme));
+    }
+    match profile_choice {
+        Some(ProfileChoiceUpdate::Notifications(enabled)) => {
+            fields.insert(NOTIFICATIONS_ENABLED.into(), Value::from(enabled));
+        }
+        Some(ProfileChoiceUpdate::Model(preference)) => {
+            let token = match preference {
+                ModelPreference::Automatic => "automatic",
+                ModelPreference::Standard => "standard",
+                ModelPreference::Lite => "lite",
+            };
+            fields.insert(MODEL_PREFERENCE.into(), Value::from(token));
+        }
+        None => {}
+    }
     let payload = serde_json::to_vec(&fields).map_err(|_| DecodeError::Corrupt)?;
     Ok((revision, encode_container(revision, &payload)?))
 }
