@@ -240,3 +240,28 @@ fn glyph(ch: char) -> ([u16; 9], u16) {
     // A hollow box for characters the font does not have.
     ([0x1f, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1f, 0, 0], 5)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::glyph;
+
+    #[test]
+    fn every_catalog_character_has_a_terminal_glyph() {
+        let fallback = glyph('\u{10ffff}');
+        for (locale, catalog) in [
+            ("en-US", include_str!("../locales/en-US.lang")),
+            ("ja-JP", include_str!("../locales/ja-JP.lang")),
+        ] {
+            let missing: Vec<_> = catalog
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter_map(|(key, value)| {
+                    let missing: String =
+                        value.chars().filter(|ch| glyph(*ch) == fallback).collect();
+                    (!missing.is_empty()).then_some((key, missing))
+                })
+                .collect();
+            assert!(missing.is_empty(), "{locale} missing glyphs: {missing:?}");
+        }
+    }
+}

@@ -117,14 +117,15 @@ pub(crate) fn strip_fits(tabs: &[CategoryTab], status: &str, width: u16, height:
 /// title first, then the keys, then the categories. The text field and the
 /// status stay longest; the status names the chosen category.
 pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
-    draw_with_targets(frame, width, height).0
+    draw_with_targets(frame, width, height, None).0
 }
 
 pub(crate) fn draw_with_targets(
     frame: &SearchFrame,
     width: u16,
     height: u16,
-) -> (SearchImage, Vec<RowTarget<u64>>) {
+    close_label: Option<&str>,
+) -> (SearchImage, Vec<RowTarget<u64>>, Option<FooterTarget>) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -154,8 +155,11 @@ pub(crate) fn draw_with_targets(
     draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
 
     let mut bottom = surface_height;
+    let mut close_target = None;
     if show_keys {
         bottom -= keys_height;
+        close_target = close_label
+            .and_then(|label| draw_footer_button(&mut canvas, &keys, bottom, text_width, label));
         draw_keys(&mut canvas, &keys, bottom);
     }
 
@@ -202,6 +206,7 @@ pub(crate) fn draw_with_targets(
             shows_selection,
         },
         targets,
+        close_target,
     )
 }
 
@@ -276,6 +281,61 @@ fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FooterTarget {
+    left: i32,
+    top: i32,
+    width: i32,
+}
+
+impl FooterTarget {
+    const PADDING: i32 = 2;
+    const HEIGHT: i32 = GLYPH_HEIGHT + 2 * Self::PADDING;
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn contains(self, x: u16, y: u16) -> bool {
+        (self.left..self.left + self.width).contains(&i32::from(x))
+            && (self.top..self.top + Self::HEIGHT).contains(&i32::from(y))
+    }
+}
+
+/// Adds a button around the complete final hint, before drawing the footer text.
+fn draw_footer_button(
+    canvas: &mut Canvas,
+    lines: &[String],
+    top: i32,
+    text_width: i32,
+    label: &str,
+) -> Option<FooterTarget> {
+    let final_line = lines.last()?;
+    let prefix = final_line.strip_suffix(label)?;
+    if label.is_empty() || width_of(final_line) > text_width {
+        return None;
+    }
+
+    let padding = FooterTarget::PADDING;
+    let target = FooterTarget {
+        left: MARGIN + width_of(prefix) - padding,
+        top: top + (lines.len() as i32 - 1) * LINE_PITCH,
+        width: width_of(label) + 2 * padding,
+    };
+    canvas.fill(
+        target.left,
+        target.top,
+        target.width,
+        FooterTarget::HEIGHT,
+        ColorRole::Surface,
+    );
+    canvas.frame(
+        target.left,
+        target.top,
+        target.width,
+        FooterTarget::HEIGHT,
+        ColorRole::Border,
+    );
+    Some(target)
+}
+
 fn draw_keys(canvas: &mut Canvas, lines: &[String], top: i32) {
     for (index, line) in (0..).zip(lines) {
         let y = top + 2 + index * LINE_PITCH;
@@ -295,11 +355,11 @@ fn draw_lines(
 ) -> i32 {
     let room = ((bottom - y) / LINE_PITCH).max(0) as usize;
     for (index, line) in lines.iter().take(room).enumerate() {
-        if index + 1 == room && lines.len() > room {
+        if index + 1 == room && lines.len() > room && width >= width_of("...") {
             let line = format!("{}...", fitting_start(line, width - width_of("...")));
             canvas.text(MARGIN, y, &line, role);
         } else {
-            canvas.text(MARGIN, y, line, role);
+            canvas.text(MARGIN, y, fitting_start(line, width), role);
         }
         y += LINE_PITCH;
     }
@@ -374,17 +434,17 @@ fn row_text_width(width: i32) -> i32 {
 }
 
 fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
-    if row.selected {
+    let (x, room) = (MARGIN + 5, row_text_width(width));
+    let title = visible_title(row.title, room);
+    if row.selected && title.is_some() {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
     }
-    let (x, room) = (MARGIN + 5, row_text_width(width));
     let title_role = if row.enabled {
         ColorRole::TextPrimary
     } else {
         ColorRole::TextSecondary
     };
-    let title = visible_title(row.title, room);
     if let Some(title) = &title {
         canvas.text(x, y + 3, title, title_role);
     }
@@ -418,7 +478,7 @@ fn wrap(value: &str, width: i32) -> Vec<String> {
 /// Put as many keys on a line as fit, without breaking one of them.
 fn wrap_keys(keys: &[String], width: i32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for key in keys {
+    for key in keys.iter().filter(|key| width_of(key) <= width) {
         match lines.last_mut() {
             Some(line) if width_of(line) + width_of("  ") + width_of(key) <= width => {
                 line.push_str("  ");
@@ -445,7 +505,11 @@ fn shortened(value: &str, width: i32) -> String {
     if width_of(value) <= width {
         return value.to_owned();
     }
-    format!("{}...", fitting_start(value, width - width_of("...")))
+    let ellipsis_width = width_of("...");
+    if width < ellipsis_width {
+        return fitting_start(value, width).to_owned();
+    }
+    format!("{}...", fitting_start(value, width - ellipsis_width))
 }
 
 fn width_of(value: &str) -> i32 {
