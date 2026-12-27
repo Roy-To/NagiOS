@@ -4,9 +4,9 @@ use nagi_installer::{
     AppSdkManifestAdapter, Installer, ManifestAdapter, PackageSource, VirtualFile,
 };
 use nagi_sdk::app_contract::{
-    AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion, CapabilityRequest,
-    DisplayName, EntrypointKind, StateCompatibility, APP_MANIFEST_SCHEMA_VERSION, EN_US,
-    SDK_CONTRACT_VERSION,
+    validate_intent, AppEntrypoint, AppIdentity, AppManifestContract, AppOrigin, AppStateVersion,
+    CapabilityRequest, DisplayName, EntrypointKind, ErrorCode, StateCompatibility,
+    APP_MANIFEST_SCHEMA_VERSION, EN_US, SDK_CONTRACT_VERSION,
 };
 use nagi_sdk::{AppSessionId, NodeId, HELLO_APP_ID};
 use std::error::Error;
@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 
 #[path = "../fixtures/intent.rs"]
 mod intent;
-use intent::{APP, HELLO_INTENT};
+use intent::{greeting, APP, HELLO_INTENT};
 const ENTRY: &str = "bin/hello-nagi";
 const DECLARED: &str = "files.search";
 const UNDECLARED: &[u8] = b"files.move";
@@ -66,6 +66,17 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
         },
     };
     sdk.validate_detailed().expect("public SDK manifest");
+    let request = greeting(sdk.identity.app_id());
+    let greeting_opted_in = match validate_intent(&request, sdk.identity.identifier(), sdk.intents)
+    {
+        Ok(_) => true,
+        Err(error) if error.code == ErrorCode::UnsupportedIntent => false,
+        Err(error) => return Err(format!("unexpected manifest intent result: {error:?}").into()),
+    };
+    assert_eq!(
+        greeting_opted_in, enable_intent,
+        "installer input intent opt-in"
+    );
     let metadata = AppSdkManifestAdapter.adapt(&sdk)?;
     let installer = Installer::open(store)?;
     let installed = installer.install(PackageSource::from_virtual_files(
@@ -121,7 +132,7 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
         .check_launch(app_id, placement)
         .expect("launch precheck");
     let mut command = Command::new(installer.package_path(&installed)?.join(ENTRY));
-    if enable_intent {
+    if greeting_opted_in {
         command.arg("--intent");
     }
     let mut child = command
