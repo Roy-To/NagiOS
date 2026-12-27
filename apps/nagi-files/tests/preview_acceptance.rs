@@ -1,3 +1,4 @@
+use nagi_files::FilesystemProvider;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,6 +111,24 @@ impl FilesCanvas for FilesCanvasCapture {
     ) {
         self.texts.push(value.to_owned());
     }
+}
+
+#[test]
+fn host_preview_search_displays_unknown_size_with_a_supported_placeholder() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("report-folder")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"body").unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate",
+        b"search report\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("Minagi Files - sandbox:"), "{stdout}");
+    assert!(stdout.contains("report-folder  (Folder, -)"), "{stdout}");
+    assert!(stdout.contains("report.txt  (File, 4 B)"), "{stdout}");
 }
 
 #[test]
@@ -525,4 +544,106 @@ fn host_preview_clears_moved_selection_after_nested_parent_return() {
         .join(CHILD)
         .join(SIBLING_NAME)
         .is_file());
+}
+
+#[test]
+fn host_preview_requires_an_explicit_copy_or_move_destination() {
+    let sandbox = PreviewSandbox::new();
+    fs::write(sandbox.path().join("report.txt"), b"keep at source").unwrap();
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,create,move",
+        b"copy 1  copied.txt\nmove 1  moved.txt\nquit\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(!stdout.contains("files.copy applied"), "{stdout}");
+    assert!(!stdout.contains("files.move applied"), "{stdout}");
+    assert_file_bytes(sandbox.path().join("report.txt"), b"keep at source");
+    assert!(!sandbox.path().join("copied.txt").exists());
+    assert!(!sandbox.path().join("moved.txt").exists());
+
+    let output = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,create",
+        b"copy 1 . copied.txt\nquit\n",
+    );
+    assert!(output.status.success());
+    assert_file_bytes(sandbox.path().join("report.txt"), b"keep at source");
+    assert_file_bytes(sandbox.path().join("copied.txt"), b"keep at source");
+}
+
+#[test]
+fn host_preview_retains_identity_when_a_moved_file_is_trashed_and_restored() {
+    let sandbox = PreviewSandbox::new();
+    fs::create_dir(sandbox.path().join("archive")).unwrap();
+    fs::write(sandbox.path().join("report.txt"), b"persisted report").unwrap();
+    let path = Location::parse("report.txt").unwrap();
+    let destination = Location::parse("archive/報告 file.txt").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&path).unwrap().id;
+    drop(provider);
+
+    let first = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,create,move,delete",
+        "move 2 archive 報告 file.txt\ncd archive\ntrash 1\nquit\n".as_bytes(),
+    );
+    let log = String::from_utf8_lossy(&first.stdout);
+    assert!(first.status.success(), "{log}");
+    assert_eq!(log.matches("files.move applied").count(), 1, "{log}");
+    assert_eq!(log.matches("files.delete applied").count(), 1, "{log}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let trash = provider.list_trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, original);
+    assert_eq!(trash[0].original_location, destination);
+    drop(provider);
+
+    let second = run_host_preview(
+        sandbox.path(),
+        "read,enumerate,restore",
+        b"restore 1\ncd archive\nopen 1\nquit\n",
+    );
+    let log = String::from_utf8_lossy(&second.stdout);
+    assert!(second.status.success(), "{log}");
+    assert_eq!(log.matches("files.restore applied").count(), 1, "{log}");
+    assert!(log.contains("persisted report"), "{log}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert!(provider.list_trash().unwrap().is_empty());
+    assert_eq!(provider.metadata(&destination).unwrap().id, original);
+}
+
+#[test]
+fn host_preview_duplicate_preserves_an_occupied_sibling_and_requires_create() {
+    let sandbox = PreviewSandbox::new();
+    let source = Location::parse("report.txt").unwrap();
+    let occupied = Location::parse("report copy.txt").unwrap();
+    let copy = Location::parse("report copy 2.txt").unwrap();
+    fs::write(sandbox.path().join(source.as_str()), b"source text").unwrap();
+    fs::write(sandbox.path().join(occupied.as_str()), b"occupied").unwrap();
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    let original = provider.metadata(&source).unwrap().id;
+    let reserved = provider.metadata(&occupied).unwrap().id;
+    drop(provider);
+
+    let commands = b"duplicate 2\nquit\n";
+    let denied = run_host_preview(sandbox.path(), "read,enumerate", commands);
+    assert!(denied.status.success());
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains("files.duplicate applied"));
+    assert!(!sandbox.path().join(copy.as_str()).exists());
+
+    let allowed = run_host_preview(sandbox.path(), "read,enumerate,create", commands);
+    let stdout = String::from_utf8_lossy(&allowed.stdout);
+    assert!(allowed.status.success(), "{stdout}");
+    assert_eq!(stdout.matches("files.duplicate applied").count(), 1, "{stdout}");
+    let provider = SandboxProvider::new(sandbox.path()).unwrap();
+    assert_eq!(provider.metadata(&source).unwrap().id, original);
+    assert_eq!(provider.metadata(&occupied).unwrap().id, reserved);
+    let copied = provider.metadata(&copy).unwrap().id;
+    assert_ne!(copied, original);
+    assert_ne!(copied, reserved);
+    assert_file_bytes(sandbox.path().join(source.as_str()), b"source text");
+    assert_file_bytes(sandbox.path().join(occupied.as_str()), b"occupied");
+    assert_file_bytes(sandbox.path().join(copy.as_str()), b"source text");
 }

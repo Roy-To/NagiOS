@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use nagi_files::localization::{self, Locale};
 use nagi_files::{
-    Actor, CancellationToken, CapabilityGrant, CapabilityRight, CapabilitySet, FileName, FilesApp,
-    FilesError, FilesErrorKind, FilesSearchProvider, FilesService, Location, SandboxProvider,
-    preview_cli, render_three_pane,
+    preview_cli, render_three_pane, Actor, CancellationToken, CapabilityGrant, CapabilityRight,
+    CapabilitySet, FileName, FilesApp, FilesError, FilesErrorKind, FilesSearchProvider,
+    FilesService, Location, LocationItem, SandboxProvider,
 };
 
 fn main() {
@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
     let search = FilesSearchProvider::default();
 
     println!(
-        "{} — sandbox: {} (host preview; Nagi target integration: not run)",
+        "{} - sandbox: {} (host preview; Nagi target integration: not run)",
         localization::text(locale, "files.title").unwrap_or("Files"),
         service.provider().sandbox_root().map_or_else(
             || "authorized directory FD".to_owned(),
@@ -171,13 +171,7 @@ fn parse_rights(value: &str) -> Result<Vec<CapabilityRight>, String> {
 
 fn render(app: &FilesApp, locale: Locale) {
     let layout = app.state.layout();
-    let here = app
-        .state
-        .breadcrumbs
-        .iter()
-        .map(|item| item.label.as_str())
-        .collect::<Vec<_>>()
-        .join(" / ");
+    let here = render_breadcrumbs(&app.state.breadcrumbs, locale);
     println!("\n{here}");
     println!(
         "{}",
@@ -187,6 +181,20 @@ fn render(app: &FilesApp, locale: Locale) {
             locale
         )
     );
+}
+
+fn render_breadcrumbs(items: &[LocationItem], locale: Locale) -> String {
+    items
+        .iter()
+        .map(|item| {
+            if item.location.is_root() {
+                localization::text(locale, "files.sidebar.home").unwrap_or(&item.label)
+            } else {
+                item.label.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 fn print_help() {
@@ -258,20 +266,17 @@ fn copy_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
 ) -> Result<(), FilesError> {
     let mut parts = value.splitn(3, ' ');
     let index = parts.next().unwrap_or("");
-    let destination =
-        preview_cli::resolve_location(&app.state.location, parts.next().unwrap_or(""))?;
-    let name = match parts.next() {
-        Some(name) => FileName::parse(name)?,
-        None => app.state.entries[preview_cli::parse_index(index, app.state.entries.len())?]
-            .name
-            .clone(),
-    };
+    let destination = transfer_destination(&app.state.location, parts.next())?;
     let entry = app
         .state
         .entries
         .get(preview_cli::parse_index(index, app.state.entries.len())?)
         .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?
         .clone();
+    let name = match parts.next() {
+        Some(name) => FileName::parse(name)?,
+        None => entry.name.clone(),
+    };
     let (_, result) = service.copy(
         &entry,
         &destination,
@@ -290,8 +295,7 @@ fn move_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
 ) -> Result<(), FilesError> {
     let mut parts = value.splitn(3, ' ');
     let index = parts.next().unwrap_or("");
-    let destination =
-        preview_cli::resolve_location(&app.state.location, parts.next().unwrap_or(""))?;
+    let destination = transfer_destination(&app.state.location, parts.next())?;
     let entry = app
         .state
         .entries
@@ -305,6 +309,13 @@ fn move_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthori
     let (_, result) = service.move_item(&entry, &destination, &name, Actor::User)?;
     report_operation(&result);
     app.refresh(service)
+}
+
+fn transfer_destination(base: &Location, value: Option<&str>) -> Result<Location, FilesError> {
+    let value = value
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidLocation))?;
+    preview_cli::resolve_location(base, value)
 }
 
 fn duplicate_item<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuthorizer>(
@@ -446,7 +457,7 @@ fn print_search<P: nagi_files::FilesystemProvider, A: nagi_files::CapabilityAuth
             record.kind,
             record
                 .size_bytes
-                .map_or("—".to_owned(), |n| format!("{n} B"))
+                .map_or("-".to_owned(), |n| format!("{n} B"))
         );
     }
     Ok(())
@@ -465,4 +476,26 @@ fn report_operation(result: &nagi_files::OperationResult) {
 
 fn localized_error(locale: Locale, error: &FilesError) -> String {
     localization::error_message(locale, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_breadcrumbs_localizes_japanese_root() {
+        let items = [
+            LocationItem {
+                label: "Home".to_owned(),
+                location: Location::root(),
+            },
+            LocationItem {
+                label: "保存資料".to_owned(),
+                location: Location::parse("保存資料").unwrap(),
+            },
+        ];
+
+        assert_eq!(render_breadcrumbs(&items, Locale::JaJp), "ホーム / 保存資料");
+        assert_eq!(render_breadcrumbs(&items, Locale::EnUs), "Home / 保存資料");
+    }
 }

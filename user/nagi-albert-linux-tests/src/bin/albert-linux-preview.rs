@@ -530,6 +530,55 @@ mod tests {
     }
 
     #[test]
+    fn locale_switch_repaints_loading_status_without_restarting_navigation() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("wheel -360").unwrap();
+        preview.command("request https://example.test/ja").unwrap();
+        let active = preview.state.active_tab_id().unwrap();
+        let request_id = preview.pending[&active].id;
+        let original_page = preview.page();
+        let english = preview.frame().unwrap();
+
+        preview.command("language ja-JP").unwrap();
+        let localized = preview.frame().unwrap();
+        assert_ne!(&english[187 * STRIDE..], &localized[187 * STRIDE..]);
+        assert_eq!(preview.status_label(), "読み込み中");
+        assert_eq!(preview.state.active_tab_id(), Some(active));
+        assert_eq!(preview.pending[&active].id, request_id);
+        assert_eq!(preview.page(), original_page);
+        assert_eq!(preview.scroll(), 3);
+
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.status_label(), "表示済み");
+        assert_eq!(preview.url(), SECOND_PAGE);
+        assert_eq!(preview.scroll(), 0);
+        assert!(preview.pending.is_empty());
+    }
+
+    #[test]
+    fn locale_switch_preserves_the_keyboard_selected_history_row() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("address https://example.test/ja").unwrap();
+        preview.command("key ctrl 35").unwrap();
+        preview.command("key 108").unwrap();
+        let english = preview.frame().unwrap();
+
+        preview.command("language ja-JP").unwrap();
+        let localized = preview.frame().unwrap();
+        let heading = 69 * STRIDE..78 * STRIDE;
+        let rows = 84 * STRIDE..168 * STRIDE;
+        assert_ne!(&english[heading.clone()], &localized[heading]);
+        assert_eq!(&english[rows.clone()], &localized[rows]);
+        assert_eq!(preview.url(), SECOND_PAGE);
+
+        preview.command("key 28").unwrap();
+        assert!(preview.panel.is_none());
+        assert_eq!(preview.url(), FIRST_PAGE);
+    }
+
+    #[test]
     fn tabs_keep_independent_scroll_until_their_page_changes() {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
@@ -558,6 +607,33 @@ mod tests {
         preview.dispatch(Action::CloseTab(second)).unwrap();
         assert_eq!(preview.scroll(), 0);
         assert!(!preview.engines.contains_key(&second));
+    }
+
+    #[test]
+    fn closing_a_loading_tab_retires_only_that_tabs_request_and_scroll() {
+        let mut preview = Preview::new();
+        preview.command("address https://example.test/en").unwrap();
+        preview.command("request https://example.test/ja").unwrap();
+        let first = preview.state.active_tab_id().unwrap();
+        preview.command("key ctrl 20").unwrap();
+        let closing = preview.state.active_tab_id().unwrap();
+        assert_ne!(closing, first);
+        preview.command("address https://example.test/ja").unwrap();
+        preview.command("wheel -120").unwrap();
+        preview.command("request https://example.test/en").unwrap();
+        assert_eq!(preview.scroll(), 1);
+        assert!(preview.pending.contains_key(&closing));
+
+        preview.dispatch(Action::CloseTab(closing)).unwrap();
+        assert_eq!(preview.state.active_tab_id(), Some(first));
+        assert!(!preview.pending.contains_key(&closing));
+        assert!(!preview.engines.contains_key(&closing));
+        assert!(preview.pending.contains_key(&first));
+        assert_eq!(preview.url(), FIRST_PAGE);
+
+        preview.command("finish ok").unwrap();
+        assert_eq!(preview.url(), SECOND_PAGE);
+        assert!(preview.pending.is_empty());
     }
 
     #[test]
@@ -673,7 +749,12 @@ mod tests {
         let mut preview = Preview::new();
         preview.command("address https://example.test/en").unwrap();
         let page = preview.frame().unwrap();
-        for command in ["key shift 28", "key shift 96", "key ctrl 28", "key ctrl shift 96"] {
+        for command in [
+            "key shift 28",
+            "key shift 96",
+            "key ctrl 28",
+            "key ctrl shift 96",
+        ] {
             preview.command(command).unwrap();
             assert_eq!(preview.url(), FIRST_PAGE, "{command}");
             assert_eq!(preview.frame().unwrap(), page);
@@ -726,6 +807,28 @@ mod tests {
         preview.key(15, true, true).unwrap();
         preview.click(42, 93).unwrap();
         assert_eq!(preview.url(), FIRST_PAGE);
+    }
+
+    #[test]
+    fn clicking_the_first_visible_history_row_uses_the_scrolled_offset() {
+        let mut preview = Preview::new();
+        for page in 1..=8 {
+            preview
+                .command(&format!("address https://example.test/{page}"))
+                .unwrap();
+        }
+        preview.command("click 24 177").unwrap();
+        preview.command("wheel -720").unwrap();
+
+        let frame = preview.frame().unwrap();
+        let selected_row_pixel = 150 * STRIDE + 295 * 4;
+        assert_eq!(
+            &frame[selected_row_pixel..selected_row_pixel + 4],
+            &[192, 223, 220, 255]
+        );
+        preview.command("click 42 93").unwrap();
+        assert_eq!(preview.url(), "https://example.test/6");
+        assert!(preview.panel.is_none());
     }
 
     #[test]
