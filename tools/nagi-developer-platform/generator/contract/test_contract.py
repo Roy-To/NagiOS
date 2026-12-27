@@ -16,7 +16,8 @@ def canonical_errors(value, rule, schema):
     This is not the typed semantic validator. Unknown exercised keywords fail
     so schema evolution cannot silently weaken these assertions.
     """
-    known = {"$ref", "description", "type", "properties", "required",
+    # `description` and `$comment` are annotations; they assert nothing.
+    known = {"$ref", "description", "$comment", "type", "properties", "required",
              "additionalProperties", "const", "enum", "pattern", "not",
              "minimum", "maximum", "minLength", "maxLength", "minItems",
              "uniqueItems", "items", "contains", "allOf", "if", "then"}
