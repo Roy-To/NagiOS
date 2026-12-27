@@ -56,6 +56,8 @@ APPS = (
     ("calendar.xapp", "user/nagi-init/manifests/org.nagi.calendar.manifest",
      "user/nagi-calendar/Cargo.toml", "nagi-calendar-product", None),
 )
+HOME_APP = ("home.xapp", "user/nagi-init/manifests/org.nagi.home.manifest",
+            "user/nagi-home-search/Cargo.toml", "nagi-home-product", "linux-product-entry")
 CATALOG_DOMAIN = b"Nagi Linux boot system service catalog v1\0"
 SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
 SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
@@ -118,7 +120,13 @@ def cargo_build(repo: Path, manifest: str, binary: str, features, env: dict, ext
     return Path(paths[0])
 
 
-def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Path]:
+def app_packages(include_home: bool):
+    return (*APPS, HOME_APP) if include_home else APPS
+
+
+def build_executables(
+    repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
+) -> dict[str, Path]:
     sysroot = run(["rustc", f"+{TOOLCHAIN}", "--print", "sysroot"], capture_output=True,
                   text=True).stdout.strip()
     libdir = run(["rustc", f"+{TOOLCHAIN}", "--print", "target-libdir", "--target", TARGET],
@@ -142,7 +150,7 @@ def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Pat
     # is the development fixture and identifies as org.nagi.dev.task24-identity.
     built = {"task24-identity-ready.elf": cargo_build(
         repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
-    for index, (name, _, manifest, binary, features) in enumerate(APPS):
+    for index, (name, _, manifest, binary, features) in enumerate(app_packages(include_home)):
         built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
     # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
     # requires a clean tree and therefore cannot run with the swapped key.
@@ -150,7 +158,11 @@ def build_executables(repo: Path, work: Path, public_key: Path) -> dict[str, Pat
     pid1.pop("NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256", None)
     check_rustflags(repo, pid1)  # also refuses rustflags in Cargo config files
     cfgs = [arg for cfg in PID1_CFGS for arg in ("--cfg", cfg)]
-    built["init"] = cargo_build(repo, "user/nagi-init/Cargo.toml", "nagi-init", PID1_FEATURES, pid1, cfgs)
+    features = PID1_FEATURES
+    if include_home:
+        features += ",linux-home-app"
+        cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+    built["init"] = cargo_build(repo, "user/nagi-init/Cargo.toml", "nagi-init", features, pid1, cfgs)
     for name, path in built.items():
         if int.from_bytes(path.read_bytes()[24:32], "little") == 0:
             raise RuntimeError(f"{name} has no entry point (see issue #1095)")
@@ -179,7 +191,9 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
     return bytes(output)
 
 
-def build(repo: Path, assets: Path, work: Path, output: Path) -> None:
+def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False) -> None:
+    if include_home and not (repo / HOME_APP[1]).is_file():
+        raise ValueError("the pinned source does not contain the Home development manifest")
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
     signer = Signer()  # cleans up after itself if key generation fails
@@ -187,7 +201,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path) -> None:
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
         public.write_bytes(signer.public)
-        built = build_executables(repo, work, public)
+        built = build_executables(repo, work, public, include_home=include_home)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -195,7 +209,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path) -> None:
 
         staging = work / "system"
         staging.mkdir(mode=0o755)
-        for name, manifest, *_ in APPS:
+        for name, manifest, *_ in app_packages(include_home):
             if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
                 manifest = work / "org.nagi.files.manifest"
                 manifest.write_bytes((repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest")
@@ -269,9 +283,12 @@ def main() -> None:
     parser.add_argument("release_assets", type=Path, help="verified v0.1.1 kernel and initramfs")
     parser.add_argument("work", type=Path, help="new scratch directory")
     parser.add_argument("output", type=Path, help="new bundle directory")
+    parser.add_argument("--include-home", action="store_true",
+                        help="include Home for the pinned five-app development input check")
     args = parser.parse_args()
     args.work.mkdir(mode=0o700)
-    build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve())
+    build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve(),
+          include_home=args.include_home)
 
 
 if __name__ == "__main__":

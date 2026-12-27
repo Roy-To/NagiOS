@@ -7,6 +7,10 @@ on:
         description: Full 40-character commit from main
         required: true
         type: string
+      five_app_input:
+        description: Include Home and check keyboard and pointer input
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -25,6 +29,7 @@ jobs:
     timeout-minutes: 105
     env:
       CANDIDATE: ${{ inputs.candidate }}
+      FIVE_APP_INPUT: ${{ inputs.five_app_input }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -79,8 +84,10 @@ jobs:
         id: build
         run: |
           set -euo pipefail
+          args=()
+          if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
-            "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle"
+            "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
           python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
       - name: Run the English development guest flow
@@ -88,16 +95,22 @@ jobs:
         env:
           GITHUB_SHA: ${{ inputs.candidate }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
-          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" --locale en
+          args=()
+          if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--both-inputs --include-home); fi
+          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" --locale en "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
         if: '!cancelled() && steps.build.outcome == ''success'''
         env:
           GITHUB_SHA: ${{ inputs.candidate }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
-          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" --locale ja
+          args=()
+          if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--both-inputs --include-home); fi
+          python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" --locale ja "${args[@]}"
       - name: Record the completed outcome
         if: '!cancelled()'
         run: |
@@ -107,9 +120,11 @@ jobs:
           if [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
             outcome=success
           fi
+          args=()
+          if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
-            --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows"
+            --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"
       - name: Retain only the structured outcome
         if: '!cancelled()'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
