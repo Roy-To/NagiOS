@@ -1071,6 +1071,114 @@ fn port_readiness_lists_string_and_object_vcpkg_dependencies() {
     assert_eq!(report["analysis"]["conclusion"], "requires-review");
 }
 
+#[test]
+fn port_readiness_lists_dotted_key_and_inline_table_cargo_dependencies() {
+    for (label, line, expected) in [
+        ("root", r#"dependencies.serde = "1""#, "serde"),
+        ("root-field", r#"dependencies.serde.version = "1""#, "serde"),
+        ("root-dev", r#"dev-dependencies.serde = "1""#, "serde"),
+        (
+            "root-target",
+            r#"target.'cfg(target_os = "linux")'.dependencies.libc = "0.2""#,
+            "libc",
+        ),
+        (
+            "inline",
+            r#"dependencies = { serde = { version = "1", features = ["a", "b"] } }"#,
+            "serde",
+        ),
+        (
+            "inline-target",
+            r#"target = { 'cfg(target_env = "a,b")' = { dependencies = { libc = "0.2" } } }"#,
+            "libc",
+        ),
+    ] {
+        let fixture = PortingFixture::new(&format!("dotted-{label}"));
+        fixture.write(
+            "Cargo.toml",
+            &format!("{line}\n[package]\nname = \"dotted\"\nversion = \"0.1.0\"\n"),
+        );
+        fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+        let report = readiness_report(&fixture);
+        assert_eq!(dependency_names(&report), [expected], "{line}");
+        assert_eq!(report["analysis"]["conclusion"], "requires-review");
+    }
+
+    let fixture = PortingFixture::new("dotted-in-target-table");
+    fixture.write(
+        "Cargo.toml",
+        "[package]\nname = \"dotted\"\nversion = \"0.1.0\"\n[target.'cfg(unix)']\ndependencies.libc = \"0.2\"\n",
+    );
+    let report = readiness_report(&fixture);
+    assert_eq!(dependency_names(&report), ["libc"]);
+}
+
+#[test]
+fn port_readiness_bounds_nested_inline_tables() {
+    let fixture = PortingFixture::new("nested-inline-tables");
+    let depth = 50_000;
+    fixture.write(
+        "Cargo.toml",
+        &format!("{}1{}\n", "a = { ".repeat(depth), " }".repeat(depth)),
+    );
+    assert_eq!(dependency_names(&readiness_report(&fixture)), [""; 0]);
+}
+
+#[test]
+fn port_readiness_requires_review_when_a_file_could_not_be_inspected() {
+    let fixture = PortingFixture::new("uninspected-source");
+    fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+    fixture.write_bytes("src/legacy.c", b"/* \xff */\n");
+    assert_incomplete(&readiness_report(&fixture), "non-UTF-8");
+
+    let fixture = PortingFixture::new("uninspected-manifest");
+    fixture.write("package.json", "{ not json");
+    assert_incomplete(&readiness_report(&fixture), "could not be parsed");
+}
+
+#[cfg(unix)]
+#[test]
+fn port_readiness_requires_review_for_links_that_may_hide_sources() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = PortingFixture::new("linked-source");
+    fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+    symlink("missing.c", fixture.0.join("src/linked.c")).expect("create source link");
+    assert_incomplete(&readiness_report(&fixture), "Symbolic links");
+
+    let fixture = PortingFixture::new("linked-text");
+    fixture.write("src/lib.rs", "pub fn answer() -> u8 { 42 }\n");
+    symlink("src/lib.rs", fixture.0.join("NOTES")).expect("create unrelated link");
+    let report = readiness_report(&fixture);
+    assert_eq!(report["analysis"]["truncated"], false);
+    assert_eq!(
+        report["analysis"]["conclusion"],
+        "no-known-boundary-detected"
+    );
+}
+
+fn readiness_report(fixture: &PortingFixture) -> serde_json::Value {
+    let output = fixture.readiness();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    serde_json::from_slice(&output.stdout).expect("JSON report")
+}
+
+fn assert_incomplete(report: &serde_json::Value, limitation: &str) {
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert_eq!(report["dependencies"], serde_json::json!([]));
+    assert_eq!(report["analysis"]["truncated"], true);
+    assert_eq!(report["analysis"]["conclusion"], "requires-review");
+    assert!(report["limitations"]
+        .as_array()
+        .expect("limitations")
+        .iter()
+        .any(|item| item.as_str().expect("limitation").contains(limitation)));
+}
+
 fn dependency_names(report: &serde_json::Value) -> Vec<&str> {
     report["dependencies"]
         .as_array()

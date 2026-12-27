@@ -42,6 +42,15 @@ struct Scan {
     truncated: bool,
 }
 
+impl Scan {
+    /// Record a relevant file that was not inspected. The absence of findings is
+    /// then not evidence, so the report must not conclude that no boundary exists.
+    fn skip_file(&mut self, limitation: &'static str) {
+        self.truncated = true;
+        self.limitations.insert(limitation);
+    }
+}
+
 /// Analyze a project tree and return a stable schema-v1 JSON report.
 pub fn analyze(project: &Path) -> Result<Value, String> {
     let metadata =
@@ -75,9 +84,7 @@ pub fn analyze(project: &Path) -> Result<Value, String> {
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(_) => {
-                scan.truncated = true;
-                scan.limitations
-                    .insert("Some files could not be inspected.");
+                scan.skip_file("Some files could not be inspected.");
                 continue;
             }
         };
@@ -92,13 +99,12 @@ pub fn analyze(project: &Path) -> Result<Value, String> {
         let entry_metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(_) => {
-                scan.limitations
-                    .insert("Some files could not be inspected.");
+                scan.skip_file("Some files could not be inspected.");
                 continue;
             }
         };
         if entry_metadata.file_type().is_symlink() {
-            scan.limitations.insert("Symbolic links were skipped.");
+            scan.skip_file("Symbolic links were skipped.");
             continue;
         }
         if !entry_metadata.is_file() {
@@ -109,8 +115,7 @@ pub fn analyze(project: &Path) -> Result<Value, String> {
         let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(_) => {
-                scan.limitations
-                    .insert("Some files could not be inspected.");
+                scan.skip_file("Some files could not be inspected.");
                 continue;
             }
         };
@@ -126,8 +131,7 @@ pub fn analyze(project: &Path) -> Result<Value, String> {
         let contents = match read.contents {
             Ok(contents) => contents,
             Err(ReadTextError::InvalidUtf8 | ReadTextError::Io) => {
-                scan.limitations
-                    .insert("Binary, non-UTF-8, or unreadable files were skipped.");
+                scan.skip_file("Binary, non-UTF-8, or unreadable files were skipped.");
                 continue;
             }
         };
@@ -135,7 +139,9 @@ pub fn analyze(project: &Path) -> Result<Value, String> {
         if name == "Cargo.toml" {
             parse_cargo_dependencies(&contents, &relative_text, &mut scan.dependencies);
         } else if name == "package.json" || name == "vcpkg.json" {
-            parse_json_dependencies(&contents, &relative_text, &mut scan.dependencies);
+            if !parse_json_dependencies(&contents, &relative_text, &mut scan.dependencies) {
+                scan.skip_file("Some manifests could not be parsed.");
+            }
         } else if name == "CMakeLists.txt" {
             parse_cmake_dependencies(&contents, &relative_text, &mut scan.dependencies);
         } else if name == "Makefile" {
@@ -252,7 +258,11 @@ fn collect_files(root: &Path, scan: &mut Scan) -> Result<(), String> {
             .map_err(|error| format!("cannot inspect project entry type: {error}"))?
             .file_type();
         if file_type.is_symlink() {
-            scan.limitations.insert("Symbolic links were skipped.");
+            if may_hide_sources(&path) {
+                scan.skip_file("Symbolic links were skipped.");
+            } else {
+                scan.limitations.insert("Symbolic links were skipped.");
+            }
             continue;
         }
         if file_type.is_dir() {
@@ -316,6 +326,17 @@ fn collect_files(root: &Path, scan: &mut Scan) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether a skipped symbolic link could stand for files the scan would read.
+fn may_hide_sources(link: &Path) -> bool {
+    let name = link
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    is_source_file(link)
+        || is_manifest(name)
+        || (!ignored_directory(name) && fs::metadata(link).is_ok_and(|target| target.is_dir()))
 }
 
 fn ignored_directory(name: &str) -> bool {
@@ -388,39 +409,90 @@ fn detect_language(path: &Path, languages: &mut BTreeSet<&'static str>) {
 }
 
 fn parse_cargo_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
-    let mut in_dependency_section = false;
+    let mut section = Vec::new();
     for raw_line in contents.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
+        // A header and the keys below it form one path, so `[dependencies.serde]`,
+        // `[dependencies]` with `serde.version`, and a root `dependencies.serde`
+        // all name the same dependency.
         if line.starts_with('[') && line.ends_with(']') {
-            let keys = split_toml_key(&line[1..line.len() - 1]);
-            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            // `[target.<cfg or triple>.X]` accepts the same tables as `[X]`.
-            let table = match keys.as_slice() {
-                ["target", _, rest @ ..] => rest,
-                other => other,
-            };
-            in_dependency_section = false;
-            match table {
-                ["dependencies" | "dev-dependencies" | "build-dependencies"] => {
-                    in_dependency_section = true;
-                }
-                ["dependencies" | "dev-dependencies" | "build-dependencies", name, ..] => {
-                    insert_cargo_dependency(name, path, output);
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if !in_dependency_section {
-            continue;
-        }
-        if let Some((key, _)) = line.split_once('=') {
-            // `serde.workspace = true` declares `serde`.
-            if let Some(name) = split_toml_key(key).first() {
+            section = split_toml_key(&line[1..line.len() - 1]);
+            if let Some(name) = cargo_dependency_name(&section) {
                 insert_cargo_dependency(name, path, output);
             }
+        } else {
+            collect_cargo_assignment(&section, line, path, output);
         }
     }
+}
+
+/// Record the dependencies declared by one `key = value` pair, looking into
+/// inline tables such as `dependencies = { serde = "1" }`.
+fn collect_cargo_assignment(
+    parent: &[String],
+    assignment: &str,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) {
+    // `target.<cfg>.dependencies.<name>` is the longest path that names a
+    // dependency, which also bounds the recursion on untrusted input.
+    const MAX_KEY_PATH: usize = 4;
+
+    let mut parts = split_unquoted(assignment, '=', 2).into_iter();
+    let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let mut key_path = parent.to_vec();
+    key_path.extend(split_toml_key(key));
+    if let Some(name) = cargo_dependency_name(&key_path) {
+        insert_cargo_dependency(name, path, output);
+    } else if key_path.len() < MAX_KEY_PATH {
+        let table = value
+            .trim()
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'));
+        for entry in table.map_or_else(Vec::new, |table| split_unquoted(table, ',', usize::MAX)) {
+            collect_cargo_assignment(&key_path, entry, path, output);
+        }
+    }
+}
+
+/// Return the dependency named by a full dotted key path, if any.
+fn cargo_dependency_name(key_path: &[String]) -> Option<&str> {
+    let keys: Vec<&str> = key_path.iter().map(String::as_str).collect();
+    // `target.<cfg or triple>.X` accepts the same tables as `X`.
+    let table = match keys.as_slice() {
+        ["target", _, rest @ ..] => rest,
+        other => other,
+    };
+    match table {
+        ["dependencies" | "dev-dependencies" | "build-dependencies", name, ..] => Some(name),
+        _ => None,
+    }
+}
+
+/// Split at a separator that is outside quotes, arrays, and inline tables.
+fn split_unquoted(text: &str, separator: char, limit: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote = None;
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None if matches!(character, '"' | '\'') => quote = Some(character),
+            None if matches!(character, '{' | '[') => depth += 1,
+            None if matches!(character, '}' | ']') => depth = depth.saturating_sub(1),
+            None if character == separator && depth == 0 && parts.len() + 1 < limit => {
+                parts.push(&text[start..index]);
+                start = index + character.len_utf8();
+            }
+            None => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 fn insert_cargo_dependency(name: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
@@ -454,9 +526,14 @@ fn split_toml_key(key: &str) -> Vec<String> {
     segments
 }
 
-fn parse_json_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
+/// Return false when the manifest is not valid JSON.
+fn parse_json_dependencies(
+    contents: &str,
+    path: &str,
+    output: &mut BTreeSet<(String, String)>,
+) -> bool {
     let Ok(document) = serde_json::from_str::<Value>(contents) else {
-        return;
+        return false;
     };
     for section in [
         "dependencies",
@@ -479,6 +556,7 @@ fn parse_json_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(St
             output.insert((name.to_owned(), path.to_owned()));
         }
     }
+    true
 }
 
 fn parse_cmake_dependencies(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) {
