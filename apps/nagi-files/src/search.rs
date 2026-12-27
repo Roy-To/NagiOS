@@ -1,8 +1,8 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cmp::Ordering};
 
 use crate::{
     CapabilityAuthorizer, EntryKind, FileEntry, FilesError, FilesErrorKind, FilesService,
-    FilesystemProvider, Location, ResourceId,
+    FilesystemProvider, ListingCursor, ListingDirection, ListingPage, Location, ResourceId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,16 +38,68 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        self.search_inner(service, start, query, limit, None)
+    }
+
+    /// Uses the owner's streaming list path and returns no partial results if
+    /// the caller's deadline, session, or authorization stops the search.
+    pub(crate) fn search_cancellable<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<SearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        self.search_inner(service, start, query, limit, Some(check_active))
+    }
+
+    fn search_inner<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
+    ) -> Result<Vec<SearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
         let query = normalize_search_text(query);
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
-        let mut pending = vec![(start.clone(), 0usize)];
+        let mut pending = vec![(start.clone(), 0usize, None)];
         let mut records = Vec::new();
-        while let Some((location, depth)) = pending.pop() {
-            let entries = match service.list(&location) {
-                Ok(entries) => entries,
+        while let Some((location, depth, cursor)) = pending.pop() {
+            let listing = match check_active.as_deref_mut() {
+                Some(check) => {
+                    check()?;
+                    service.list_page_cancellable(
+                        &location,
+                        cursor.as_ref(),
+                        if cursor.is_some() {
+                            ListingDirection::After
+                        } else {
+                            ListingDirection::First
+                        },
+                        check,
+                    )
+                }
+                None => service.list(&location).map(|entries| ListingPage {
+                    entries,
+                    has_previous: false,
+                    has_next: false,
+                }),
+            };
+            let page = match listing {
+                Ok(page) => page,
                 Err(error)
                     if matches!(
                         error.kind,
@@ -73,12 +125,21 @@ impl FilesSearchProvider {
                 }
                 Err(error) => return Err(error),
             };
-            for entry in entries {
+            if page.has_next {
+                if let Some(last) = page.entries.last() {
+                    pending.push((location, depth, Some(ListingCursor::from_entry(last))));
+                }
+            }
+            for entry in page.entries {
+                if let Some(check) = check_active.as_deref_mut() {
+                    check()?;
+                }
                 let child = entry.child_location();
                 if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
                     match service.metadata(&child) {
                         Ok(authorized_entry)
                             if authorized_entry.id == entry.id
+                                && authorized_entry.child_location() == child
                                 && authorized_entry.kind != EntryKind::Symlink
                                 && matches_query(&authorized_entry, &child, &query) =>
                         {
@@ -106,24 +167,34 @@ impl FilesSearchProvider {
                         Err(error) => return Err(error),
                     }
                 }
+                if records.len() > limit.saturating_mul(2) {
+                    retain_highest_ranked(&mut records, &query, limit);
+                }
                 if entry.kind == EntryKind::Folder && depth < self.max_depth {
-                    pending.push((child, depth + 1));
+                    pending.push((child, depth + 1, None));
                 }
             }
         }
-        records.sort_by(|left, right| {
-            let left_exact = normalize_search_text(&left.title) == query;
-            let right_exact = normalize_search_text(&right.title) == query;
-            right_exact
-                .cmp(&left_exact)
-                .then_with(|| {
-                    normalize_search_text(&left.title).cmp(&normalize_search_text(&right.title))
-                })
-                .then_with(|| left.location.cmp(&right.location))
-        });
-        records.truncate(limit);
+        retain_highest_ranked(&mut records, &query, limit);
+        if let Some(check) = check_active {
+            check()?;
+        }
         Ok(records)
     }
+}
+
+fn retain_highest_ranked(records: &mut Vec<SearchRecord>, query: &str, limit: usize) {
+    records.sort_by(|left, right| compare_rank(left, right, query));
+    records.truncate(limit);
+}
+
+fn compare_rank(left: &SearchRecord, right: &SearchRecord, query: &str) -> Ordering {
+    let left_title = normalize_search_text(&left.title);
+    let right_title = normalize_search_text(&right.title);
+    (right_title == query)
+        .cmp(&(left_title == query))
+        .then_with(|| left_title.cmp(&right_title))
+        .then_with(|| left.location.cmp(&right.location))
 }
 
 fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {

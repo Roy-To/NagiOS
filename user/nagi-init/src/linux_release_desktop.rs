@@ -674,7 +674,12 @@ fn launch(
     #[cfg(feature = "linux-files-app")]
     let files_broker_input = match files_owner_channel {
         Some((root, channel)) => match surface.c3_pidfd().duplicate_for_authority() {
-            Ok(child) => Some((root, channel, child)),
+            Ok(child) => Some((
+                root,
+                channel,
+                child,
+                *surface.c3_owner().launch_record(),
+            )),
             Err(_) => {
                 drop(channel);
                 return Err(abort_surface_setup(console, children, surface));
@@ -750,7 +755,7 @@ fn launch(
     }
     #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
-        Some((root, channel, child)) => match files_owner::start(root, channel, child) {
+        Some((root, channel, child, record)) => match files_owner::start(root, channel, child, record) {
             Ok(broker) => Some(broker),
             Err(root) => {
                 let mut display_cleared = clear_surface_view(console).is_ok();

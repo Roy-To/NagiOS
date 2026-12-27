@@ -1,7 +1,7 @@
 use super::{parse_id, Entry, PageCursor, Reference, Reply, Request};
 use crate::{
-    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesError, FilesErrorKind, FilesService,
-    FilesystemProvider, ListingDirection, Location,
+    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesError, FilesErrorKind,
+    FilesSearchProvider, FilesService, FilesystemProvider, ListingDirection, Location,
 };
 use std::io;
 
@@ -24,6 +24,46 @@ pub fn dispatch_with_check<P: FilesystemProvider, A: CapabilityAuthorizer>(
     let mut check_files =
         || check_active().map_err(|_| crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
     dispatch_checked(service, request, &mut check_files).unwrap_or(Reply::Rejected)
+}
+
+/// Search is dispatched separately so callers must supply a live grant check
+/// for the same child, in addition to the Files service's location policy.
+pub fn dispatch_search<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    query: &str,
+    check_grants: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
+    let mut check =
+        || check_grants().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable));
+    if query.len() > super::MAX_SEARCH_QUERY_BYTES || check().is_err() {
+        return Reply::Rejected;
+    }
+    let Ok(records) = FilesSearchProvider::default().search_cancellable(
+        service,
+        &Location::root(),
+        query,
+        crate::backend::DIRECTORY_PAGE_SIZE,
+        &mut check,
+    ) else {
+        return Reply::Rejected;
+    };
+    Reply::SearchResults {
+        entries: records
+            .into_iter()
+            .map(|record| Entry {
+                id: record.resource_id.to_string(),
+                name: record.title,
+                parent: record
+                    .location
+                    .parent()
+                    .unwrap_or_else(Location::root)
+                    .as_str()
+                    .to_owned(),
+                kind: record.kind.into(),
+                size: record.size_bytes,
+            })
+            .collect(),
+    }
 }
 
 fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
@@ -72,6 +112,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                     .collect(),
             }
         }
+        Request::Search { .. } => return None,
         Request::Read { resource } => {
             let source = checked_source(service, resource)?;
             let (contents, _) = service.open_file(&source, actor).ok()?;
@@ -275,6 +316,54 @@ mod tests {
             location: path.into(),
             id: entry.id.clone(),
         }
+    }
+
+    #[test]
+    fn search_requires_a_live_grant_and_omits_denied_matches_after_the_first_page() {
+        let mut provider = InMemoryProvider::new();
+        for index in 0..crate::backend::DIRECTORY_PAGE_SIZE {
+            provider
+                .insert_file(&Location::parse(&format!("a{index:03}")).unwrap(), b"")
+                .unwrap();
+        }
+        let visible = Location::parse("visible-report").unwrap();
+        let hidden = Location::parse("denied-report").unwrap();
+        let entry = provider.insert_file(&visible, b"visible body").unwrap();
+        provider.insert_file(&hidden, b"denied body").unwrap();
+        let mut rights = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        rights.grant(CapabilityGrant::allow(visible, CapabilityRight::Read));
+        let mut files = FilesService::new(provider, rights);
+        let query = "report";
+        assert!(matches!(
+            dispatch(&mut files, Request::Search { query: query.into() }),
+            Reply::Rejected
+        ));
+        assert!(matches!(
+            dispatch_search(&mut files, query, &mut || Err(io::ErrorKind::PermissionDenied.into())),
+            Reply::Rejected
+        ));
+        let mut checks = 0;
+        assert!(matches!(
+            dispatch_search(&mut files, query, &mut || {
+                checks += 1;
+                if checks > 5 {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            }),
+            Reply::Rejected
+        ));
+        let Reply::SearchResults { entries } = dispatch_search(&mut files, query, &mut || Ok(()))
+        else {
+            panic!("authorized search");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, entry.id.to_string());
+        assert_eq!(entries[0].name, "visible-report");
     }
 
     #[test]
