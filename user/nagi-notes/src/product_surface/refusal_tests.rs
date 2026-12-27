@@ -37,6 +37,14 @@ pub(super) fn through_owner(
     for note in notes {
         store.commit(note, 0).unwrap();
     }
+    with_owner_channel(locale, store, test);
+}
+
+fn with_owner_channel<S: NoteStore + 'static>(
+    locale: Locale,
+    store: Arc<S>,
+    test: impl FnOnce(&mut NotesProductView, &S),
+) {
     let (client, mut peer) = UnixStream::pair().unwrap();
     let owned = store.clone();
     let owner = thread::spawn(move || {
@@ -362,6 +370,90 @@ fn successful_autosave_dismisses_the_discard_question() {
         );
         assert_eq!(store.load_revision(initial.id, 1).unwrap(), Some(initial));
     }
+}
+
+#[test]
+fn autosave_refuses_to_replace_a_newer_owner_revision() {
+    let original = note(1, Some("body"));
+    through_owner(Locale::EnUs, &[original], |view, store| {
+        let original = store.load(ObjectId(1)).unwrap().unwrap();
+        press(view, INPUT_KEY_TAB);
+        press(view, KEY_A);
+        let deadline = view.autosave.deadline().unwrap();
+
+        let mut other_edit = original.clone();
+        other_edit.title = "Other writer".to_owned();
+        let newer = store.commit(&other_edit, 1).unwrap();
+        view.save_pending_draft(deadline);
+
+        assert_eq!(view.autosave.deadline(), None);
+        assert_reason(view, Some("product.save_rejected"));
+        assert_eq!(
+            view.body_draft.as_ref().map(|(_, text)| text.as_str()),
+            Some("bodya")
+        );
+        assert_eq!(store.load(original.id).unwrap(), Some(newer.clone()));
+        assert_eq!(store.load_revision(original.id, 1).unwrap(), Some(original));
+        assert_eq!(store.load_revision(newer.id, 3).unwrap(), None);
+
+        assert_eq!(discard(view), ProductInputOutcome::Refresh);
+        assert_eq!(view.selected_document.as_ref(), Some(&newer));
+        assert_reason(view, None);
+    });
+}
+
+#[test]
+fn autosave_retry_stops_when_the_owner_commits_a_newer_revision() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let inner = InMemoryNoteStore::new();
+    let original = inner.commit(&note(1, Some("body")), 0).unwrap();
+    let store = Arc::new(FullStore {
+        inner,
+        full: AtomicBool::new(true),
+    });
+    with_owner_channel(Locale::EnUs, store, |view, store| {
+        press(view, INPUT_KEY_ENTER);
+        press(view, KEY_A);
+
+        let attempt = view.autosave.deadline().unwrap();
+        view.save_pending_draft(attempt);
+        let retry = view.autosave.deadline().unwrap();
+        assert_eq!(retry, attempt + Duration::from_secs(5));
+        assert_eq!(store.load(original.id).unwrap(), Some(original.clone()));
+
+        let mut other_edit = original.clone();
+        other_edit.title = "Other writer".to_owned();
+        let newer = store.inner.commit(&other_edit, 1).unwrap();
+        store.full.store(false, Ordering::SeqCst);
+
+        view.save_pending_draft(retry);
+        assert_eq!(view.autosave.deadline(), None);
+        assert_reason(view, Some("product.save_rejected"));
+        assert_eq!(view.title_draft.as_deref(), Some("Titlea"));
+        assert_eq!(store.load(original.id).unwrap(), Some(newer.clone()));
+        assert_eq!(store.load_revision(original.id, 1).unwrap(), Some(original));
+        assert_eq!(store.load_revision(newer.id, 3).unwrap(), None);
+
+        assert_eq!(discard(view), ProductInputOutcome::Refresh);
+        assert_eq!(view.selected_document.as_ref(), Some(&newer));
+        assert_reason(view, None);
+
+        press(view, INPUT_KEY_TAB);
+        press(view, KEY_A);
+        let next_save = view.autosave.deadline().unwrap();
+        view.save_pending_draft(next_save);
+
+        assert_reason(view, None);
+        assert_eq!(view.autosave.deadline(), None);
+        let saved = store.load(newer.id).unwrap().unwrap();
+        assert_eq!(saved.revision, 3);
+        assert_eq!(saved.title, newer.title);
+        assert_eq!(saved.search_text(), "bodya");
+        assert_eq!(store.load_revision(newer.id, 2).unwrap(), Some(newer));
+        assert_eq!(store.load_revision(saved.id, 4).unwrap(), None);
+    });
 }
 
 #[test]
