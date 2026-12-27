@@ -213,6 +213,7 @@ def verify_reboot(before: _Observation, reopened: _Observation, dismissed: _Obse
     if (before.state != ("active", "read") or reopened.state != before.state
             or (reopened.revision, reopened.generation) != (before.revision, before.generation)
             or dismissed.state != ("dismissed", "read")
-            or dismissed.revision == reopened.revision or dismissed.generation != reopened.generation + 1):
+            or dismissed.revision != reopened.revision + 1
+            or dismissed.generation != reopened.generation + 1):
         raise DataError("notification reboot or dismissal state did not match")
     return {"same_owner": True, "read_after_reboot": True, "dismissal_saved": True}

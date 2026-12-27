@@ -25,7 +25,9 @@ class NotificationReceiptTest(unittest.TestCase):
         self.work = Path(directory.name)
         self.uuids = {}
 
-    def write_image(self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False):
+    def write_image(
+        self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False, revision=None
+    ):
         tree = self.work / "tree"
         if tree.exists():
             shutil.rmtree(tree)
@@ -45,7 +47,9 @@ class NotificationReceiptTest(unittest.TestCase):
             "schema_version": 1, "generation": generation,
             "records": [row, row] if duplicate else [row],
         }).encode()
-        record = SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, generation, len(body)) + body
+        if revision is None:
+            revision = generation
+        record = SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, revision, len(body)) + body
         (objects / f"snapshot-{scope.object_id:016x}").write_bytes(record)
         with image.open("wb") as stream:
             stream.truncate(8 * 1024 * 1024)
@@ -118,7 +122,7 @@ class NotificationReceiptTest(unittest.TestCase):
     @unittest.skipUnless(
         all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
     )
-    def test_duplicate_id_or_dismissal_without_a_new_revision_is_rejected(self):
+    def test_duplicate_id_or_dismissal_without_exact_revision_and_generation_is_rejected(self):
         image = self.work / "same.raw"
         self.write_image(image, SCOPE, 2, "active", duplicate=True)
         with pin_notification_data(image) as data:
@@ -126,6 +130,8 @@ class NotificationReceiptTest(unittest.TestCase):
                 observe(data, SCOPE, NOTICE_ID)
             self.write_image(image, SCOPE, 2, "active")
             before = observe(data, SCOPE, NOTICE_ID)
-            self.write_image(image, SCOPE, 2, "dismissed")
-            with self.assertRaisesRegex(DataError, "dismissal state"):
-                verify_reboot(before, before, observe(data, SCOPE, NOTICE_ID))
+            for generation, revision in ((3, 4), (3, 2), (4, 3)):
+                with self.subTest(generation=generation, revision=revision):
+                    self.write_image(image, SCOPE, generation, "dismissed", revision=revision)
+                    with self.assertRaisesRegex(DataError, "dismissal state"):
+                        verify_reboot(before, before, observe(data, SCOPE, NOTICE_ID))
