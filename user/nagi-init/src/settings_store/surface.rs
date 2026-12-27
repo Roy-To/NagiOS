@@ -139,7 +139,9 @@ impl<'a, S: PreferencesPersistence> SettingsSurface<'a, S> {
                 let action = self.panel.on_primary_pointer_button(x, y);
                 self.apply_panel_action(action)
             }
-            SurfaceInputKind::PointerButton { .. } => SettingsSurfaceAction::Ignored,
+            SurfaceInputKind::PointerButton { .. } | SurfaceInputKind::PointerWheel { .. } => {
+                SettingsSurfaceAction::Ignored
+            }
         }
     }
 

@@ -392,6 +392,7 @@ type ObservedSnapshots = Rc<RefCell<Vec<(String, NotificationSnapshot<String>)>>
 #[derive(Clone)]
 struct StoreControl {
     fail_next_commit: Rc<Cell<bool>>,
+    concurrent_commit: Rc<RefCell<Option<NotificationSnapshot<String>>>>,
     commit_attempts: Rc<Cell<usize>>,
     load_attempts: Rc<Cell<usize>>,
     snapshots: ObservedSnapshots,
@@ -416,6 +417,7 @@ impl TestStore {
     fn new(quota: StoreQuota) -> Self {
         let control = StoreControl {
             fail_next_commit: Rc::new(Cell::new(false)),
+            concurrent_commit: Rc::new(RefCell::new(None)),
             commit_attempts: Rc::new(Cell::new(0)),
             load_attempts: Rc::new(Cell::new(0)),
             snapshots: Rc::new(RefCell::new(Vec::new())),
@@ -456,6 +458,12 @@ impl NotificationPersistence<String, String> for TestStore {
             .set(self.control.commit_attempts.get().saturating_add(1));
         if self.control.fail_next_commit.replace(false) {
             return Err(PersistenceError::Unavailable);
+        }
+        let concurrent = self.control.concurrent_commit.borrow_mut().take();
+        if let Some(concurrent) = concurrent {
+            self.inner
+                .commit_atomic(profile, expected_generation, concurrent)?;
+            self.sync_observed_snapshot(profile);
         }
         self.inner
             .commit_atomic(profile, expected_generation, next)?;
@@ -1627,6 +1635,144 @@ fn atomic_commit_rejects_stale_writers_and_nonconsecutive_generations() {
     assert_eq!(store.load(&profile), Ok(StoreLoad::Snapshot(empty(2))));
     assert_eq!(store.usage().profile_count, 1);
     assert_eq!(store.usage().total_bytes, 0);
+}
+
+fn competing_service(
+    quota: StoreQuota,
+    committed: &NotificationSnapshot<String>,
+) -> (TestService, StoreControl) {
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), committed.clone());
+    let (service, _, _, store, _) = service_with_ids(
+        quota,
+        PolicyFailureMode::Reject,
+        persistence,
+        SequenceIds::increasing(100),
+    );
+    (service, store)
+}
+
+#[test]
+fn stale_dismiss_reports_the_conflict_and_preserves_the_winning_publish() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, diagnostics) = make_service(quota);
+    let first = publish(&mut service, "A", plain_request("first notification"));
+    let committed = store.snapshot("A").unwrap();
+    let (mut competitor, competing_store) = competing_service(quota, &committed);
+    let second = publish(
+        &mut competitor,
+        "A",
+        plain_request("concurrent notification"),
+    );
+    let winner = competing_store.snapshot("A").unwrap();
+    assert_eq!(winner.generation(), committed.generation() + 1);
+    store.concurrent_commit.replace(Some(winner.clone()));
+
+    let before = diagnostics.events.borrow().len();
+    assert_eq!(
+        service.dismiss(&caller("A"), first),
+        Err(NotificationError::PersistenceConflict)
+    );
+    assert_eq!(store.commit_attempts.get(), 2);
+    assert_eq!(store.snapshot("A"), Some(winner));
+    let active = query_active(&mut service, "A");
+    assert_eq!(active.len(), 2);
+    for id in [first, second] {
+        assert!(active
+            .iter()
+            .any(|row| row.id == id && row.read_state == ReadState::Unread));
+    }
+
+    let events = diagnostics.events.borrow();
+    let failure = &events[before..];
+    assert_eq!(failure.len(), 1);
+    assert_eq!(failure[0].code, NotificationEventCode::StoreFailure);
+    assert_eq!(
+        failure[0].reason,
+        Some(NotificationReasonCode::PersistenceConflict)
+    );
+}
+
+#[test]
+fn retrying_mark_read_after_the_same_competing_change_is_a_noop() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, diagnostics) = make_service(quota);
+    let id = publish(&mut service, "A", plain_request("shared notification"));
+    let (mut competitor, competing_store) = competing_service(quota, &store.snapshot("A").unwrap());
+    assert_eq!(
+        competitor.mark_read(&caller("A"), id),
+        Ok(MutationOutcome::Changed)
+    );
+    let winner = competing_store.snapshot("A").unwrap();
+    store.concurrent_commit.replace(Some(winner.clone()));
+
+    assert_eq!(
+        service.mark_read(&caller("A"), id),
+        Err(NotificationError::PersistenceConflict)
+    );
+    let attempts = store.commit_attempts.get();
+    let event_count = diagnostics.events.borrow().len();
+    assert_eq!(
+        service.mark_read(&caller("A"), id),
+        Ok(MutationOutcome::Unchanged)
+    );
+    assert_eq!(store.commit_attempts.get(), attempts);
+    assert_eq!(diagnostics.events.borrow().len(), event_count);
+    assert_eq!(store.snapshot("A"), Some(winner));
+    let [row]: [NotificationSummary; 1] = query_active(&mut service, "A").try_into().unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(row.read_state, ReadState::Read);
+}
+
+#[test]
+fn reopened_service_retries_expiry_cleanup_against_the_winning_generation() {
+    let quota = StoreQuota::default();
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let expired = publish(&mut service, "A", expiry_request(Some(Timestamp(110))));
+    let separate = publish(&mut service, "B", plain_request("separate profile"));
+    let other_profile = store.snapshot("B").unwrap();
+    let (mut competitor, competing_store) = competing_service(quota, &store.snapshot("A").unwrap());
+    let live = publish(&mut competitor, "A", plain_request("competing publish"));
+    let winner = competing_store.snapshot("A").unwrap();
+    store.concurrent_commit.replace(Some(winner.clone()));
+
+    clock.set(110);
+    assert_eq!(
+        service.cleanup_expired(&caller("A")),
+        Err(NotificationError::PersistenceConflict)
+    );
+    assert_eq!(store.snapshot("A"), Some(winner.clone()));
+    assert_eq!(store.snapshot("B"), Some(other_profile.clone()));
+    drop(service);
+
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), winner.clone());
+    persistence
+        .inner
+        .inject_snapshot("B".into(), other_profile.clone());
+    let (mut reopened, _, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(110);
+    assert_eq!(
+        reopened.cleanup_expired(&caller("A")).unwrap().expired,
+        [expired]
+    );
+    let cleaned = after.snapshot("A").unwrap();
+    assert_eq!(cleaned.generation(), winner.generation() + 1);
+    assert_eq!(cleaned.records().len(), 1);
+    assert_eq!(query_active(&mut reopened, "A")[0].id, live);
+    assert_eq!(query_active(&mut reopened, "B")[0].id, separate);
+    assert_eq!(after.snapshot("B"), Some(other_profile));
+    assert!(reopened
+        .cleanup_expired(&caller("A"))
+        .unwrap()
+        .expired
+        .is_empty());
+    assert_eq!(after.commit_attempts.get(), 1);
 }
 
 #[test]
@@ -3279,6 +3425,114 @@ fn m14_04_persistence_policy_may_add_redaction_to_public_values() {
     }));
 }
 
+fn assert_activation_denial_is_recorded_as(
+    denied: NotificationOperation,
+    expected: NotificationEventCode,
+    other: NotificationEventCode,
+) {
+    let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
+    let id = publish(
+        &mut service,
+        "A",
+        request(
+            "app.notes",
+            public_text("title"),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            vec![action("notes.open")],
+        ),
+    );
+    let open = ActionId::new("notes.open").unwrap();
+    diagnostics.events.borrow_mut().clear();
+    shared.0.borrow_mut().denied = vec![denied];
+    let response = match denied {
+        NotificationOperation::Read => NotificationError::NotFound,
+        _ => NotificationError::PermissionDenied,
+    };
+    assert_eq!(
+        service.activate_action(&caller("A"), id, &open),
+        Err(response)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+    let events = diagnostics.events.borrow().clone();
+    let denial = |code| {
+        events.iter().any(|event: &NotificationDiagnosticEvent| {
+            event.code == code
+                && event.notification_id == Some(id)
+                && event.reason == Some(NotificationReasonCode::PermissionDenied)
+        })
+    };
+    assert!(denial(expected), "{denied:?}: {events:?}");
+    assert!(!denial(other), "{denied:?}: {events:?}");
+    shared.0.borrow_mut().denied.clear();
+    assert!(service.activate_action(&caller("A"), id, &open).is_ok());
+    assert_eq!(shared.0.borrow().action_provider_calls, 1);
+}
+
+#[test]
+fn m14_05_action_activation_does_not_expose_unreadable_notification_state() {
+    let (mut service, shared, clock, _, _) = make_service(StoreQuota::default());
+    let publish_record = |service: &mut _| {
+        publish(
+            service,
+            "A",
+            request(
+                "app.notes",
+                public_text("title"),
+                public_text("body"),
+                Priority::Normal,
+                Some(Timestamp(200)),
+                None,
+                vec![action("notes.open")],
+            ),
+        )
+    };
+    let active = publish_record(&mut service);
+    let dismissed = publish_record(&mut service);
+    service.dismiss(&caller("A"), dismissed).unwrap();
+    let missing = NotificationId::new([0xff; MAX_NOTIFICATION_ID_BYTES]).unwrap();
+    let open = ActionId::new("notes.open").unwrap();
+    let no_action = ActionId::new("notes.missing").unwrap();
+    shared.0.borrow_mut().denied = vec![NotificationOperation::Read];
+    for (id, action_id) in [
+        (active, &open),
+        (active, &no_action),
+        (dismissed, &open),
+        (missing, &open),
+    ] {
+        assert_eq!(
+            service.activate_action(&caller("A"), id, action_id),
+            Err(NotificationError::NotFound)
+        );
+    }
+    clock.set(201);
+    assert_eq!(
+        service.activate_action(&caller("A"), active, &open),
+        Err(NotificationError::NotFound)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+}
+
+#[test]
+fn m14_05_activation_requires_current_read_and_records_it_as_a_capability_denial() {
+    assert_activation_denial_is_recorded_as(
+        NotificationOperation::Read,
+        NotificationEventCode::CapabilityDenied,
+        NotificationEventCode::ActionDenied,
+    );
+}
+
+#[test]
+fn m14_05_missing_resolve_action_is_recorded_as_an_action_denial() {
+    assert_activation_denial_is_recorded_as(
+        NotificationOperation::ResolveAction,
+        NotificationEventCode::ActionDenied,
+        NotificationEventCode::CapabilityDenied,
+    );
+}
+
 #[test]
 fn m14_05_provider_sees_only_the_stored_descriptor_and_its_failure_fails_closed() {
     let (mut service, shared, _, _, diagnostics) = make_service(StoreQuota::default());
@@ -3502,4 +3756,424 @@ fn m14_06_released_deferred_item_keeps_publish_time_order_and_delivery_state() {
             until: Timestamp(200)
         }
     );
+}
+
+#[test]
+fn notification_service_restores_read_and_dismissed_states_in_a_fresh_instance() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, _) = make_service(quota);
+    let make_notice = |title| {
+        request(
+            "app.notes",
+            public_text(title),
+            public_text("body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let read = publish(&mut service, "A", make_notice("read"));
+    let dismissed = publish(&mut service, "A", make_notice("dismissed"));
+    let other = publish(&mut service, "B", make_notice("other profile"));
+    service.mark_read(&caller("A"), read).unwrap();
+    service.dismiss(&caller("A"), dismissed).unwrap();
+    let before_a = store.snapshot("A").unwrap();
+    let before_b = store.snapshot("B").unwrap();
+    drop(service);
+
+    // Rebuild the Host service from snapshots captured at successful commits.
+    // The production persistence adapter is outside this reference test.
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), before_a.clone());
+    persistence
+        .inner
+        .inject_snapshot("B".into(), before_b.clone());
+    let (mut reopened, _, _, after, diagnostics) = service_with_ids(
+        quota,
+        PolicyFailureMode::Reject,
+        persistence,
+        SequenceIds::increasing(10),
+    );
+    let active = query_active(&mut reopened, "A");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, read);
+    assert_eq!(active[0].read_state, ReadState::Read);
+    let dismissed_rows = reopened
+        .query(
+            &caller("A"),
+            NotificationQuery {
+                limit: 10,
+                lifecycle: Some(LifecycleState::Dismissed),
+                ..NotificationQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dismissed_rows.len(), 1);
+    assert_eq!(dismissed_rows[0].id, dismissed);
+    assert_eq!(dismissed_rows[0].read_state, ReadState::Read);
+    assert_eq!(query_active(&mut reopened, "B")[0].id, other);
+    assert_eq!(after.snapshot("A"), Some(before_a));
+    assert_eq!(after.snapshot("B"), Some(before_b.clone()));
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    let events_before_retry = diagnostics.events.borrow().clone();
+    assert_eq!(
+        reopened.mark_read(&caller("A"), read),
+        Ok(MutationOutcome::Unchanged)
+    );
+    assert_eq!(
+        reopened.dismiss(&caller("A"), dismissed),
+        Ok(MutationOutcome::Unchanged)
+    );
+    assert_eq!(*diagnostics.events.borrow(), events_before_retry);
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    after.fail_next_commit.set(true);
+    assert!(reopened
+        .publish(&caller("A"), make_notice("not committed"))
+        .is_err());
+    assert_eq!(query_active(&mut reopened, "A")[0].id, read);
+
+    let new_notice = publish(&mut reopened, "A", make_notice("after restart"));
+    let ids: Vec<_> = query_active(&mut reopened, "A")
+        .into_iter()
+        .map(|notice| notice.id)
+        .collect();
+    assert_eq!(ids, [read, new_notice]);
+    assert_eq!(after.snapshot("B"), Some(before_b));
+    assert_eq!(after.commit_attempts.get(), 2);
+}
+
+#[test]
+fn deferred_notification_keeps_its_release_time_after_reopen() {
+    let quota = StoreQuota::default();
+    let (mut service, shared, _, store, _) = make_service(quota);
+    let until = Timestamp(200);
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(until));
+    let deferred = request(
+        "app.notes",
+        public_text("deferred across reopen"),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        vec![action("notes.open")],
+    );
+    let id = publish(&mut service, "A", deferred);
+    assert!(query_active(&mut service, "A").is_empty());
+    let committed = store.snapshot("A").unwrap();
+    drop(service);
+
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), committed.clone());
+    let (mut reopened, shared, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    let open = ActionId::new("notes.open").unwrap();
+    clock.set(199);
+    assert!(query_active(&mut reopened, "A").is_empty());
+    assert_eq!(
+        reopened.activate_action(&caller("A"), id, &open),
+        Err(NotificationError::Expired)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+
+    clock.set(200);
+    let visible = query_active(&mut reopened, "A");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, id);
+    assert_eq!(visible[0].created_at, Timestamp(100));
+    assert_eq!(visible[0].delivery, DeliveryState::Deferred { until });
+    assert!(reopened.activate_action(&caller("A"), id, &open).is_ok());
+    assert_eq!(shared.0.borrow().action_provider_calls, 1);
+    assert_eq!(after.snapshot("A"), Some(committed));
+    assert_eq!(after.commit_attempts.get(), 0);
+}
+
+#[test]
+fn reopen_uses_the_last_committed_lifecycle_after_dismiss_write_fails() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, _) = make_service(quota);
+    let id = publish(&mut service, "A", plain_request("visible before dismiss"));
+    let committed = store.snapshot("A").unwrap();
+    store.fail_next_commit.set(true);
+    assert_eq!(
+        service.dismiss(&caller("A"), id),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    let observed = store.snapshot("A").unwrap();
+    assert_eq!(observed, committed);
+    drop(service);
+
+    let mut persistence = TestStore::new(quota);
+    persistence.inner.inject_snapshot("A".into(), observed);
+    let (mut reopened, _, _, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    let active = query_active(&mut reopened, "A");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, id);
+    assert_eq!(active[0].read_state, ReadState::Unread);
+    assert_eq!(
+        reopened.dismiss(&caller("A"), id),
+        Ok(MutationOutcome::Changed)
+    );
+    assert!(query_active(&mut reopened, "A").is_empty());
+    assert_eq!(after.commit_attempts.get(), 1);
+}
+
+#[test]
+fn acknowledge_retries_from_the_last_snapshot_after_reopen() {
+    let quota = StoreQuota::default();
+    let (mut service, _, _, store, diagnostics) = make_service(quota);
+    let notice = request(
+        "app.notes",
+        public_text("pending acknowledgement"),
+        public_text("body"),
+        Priority::Normal,
+        None,
+        None,
+        vec![action("notes.open")],
+    );
+    let id = publish(&mut service, "A", notice);
+    let before = store.snapshot("A").unwrap();
+    store.fail_next_commit.set(true);
+    assert_eq!(
+        service.acknowledge(&caller("A"), id),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(store.snapshot("A"), Some(before.clone()));
+    assert!(diagnostics
+        .events
+        .borrow()
+        .iter()
+        .all(|event| event.code != NotificationEventCode::Acknowledged));
+    drop(service);
+
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), before.clone());
+    let (mut reopened, _, _, after, diagnostics) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    let active = query_active(&mut reopened, "A");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, id);
+    assert_eq!(active[0].read_state, ReadState::Unread);
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    let open = ActionId::new("notes.open").unwrap();
+    assert!(reopened.activate_action(&caller("A"), id, &open).is_ok());
+    let events_before_ack = diagnostics.events.borrow().len();
+    assert_eq!(
+        reopened.acknowledge(&caller("A"), id),
+        Ok(MutationOutcome::Changed)
+    );
+    assert_eq!(
+        reopened.acknowledge(&caller("A"), id),
+        Ok(MutationOutcome::Unchanged)
+    );
+    assert_eq!(after.commit_attempts.get(), 1);
+    assert_eq!(
+        after.snapshot("A").unwrap().generation(),
+        before.generation() + 1
+    );
+    {
+        let events = diagnostics.events.borrow();
+        let events = &events[events_before_ack..];
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].code, NotificationEventCode::Acknowledged);
+        assert_eq!(events[0].notification_id, Some(id));
+    }
+
+    let acknowledged = after.snapshot("A").unwrap();
+    drop(reopened);
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), acknowledged.clone());
+    let (mut restarted, shared, _, after_restart, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    let rows = restarted
+        .query(
+            &caller("A"),
+            NotificationQuery {
+                lifecycle: Some(LifecycleState::Acknowledged),
+                ..NotificationQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].read_state, ReadState::Read);
+    assert_eq!(
+        restarted.activate_action(&caller("A"), id, &open),
+        Err(NotificationError::Expired)
+    );
+    assert_eq!(shared.0.borrow().action_provider_calls, 0);
+    assert_eq!(after_restart.snapshot("A"), Some(acknowledged));
+    assert_eq!(after_restart.commit_attempts.get(), 0);
+}
+
+#[test]
+fn reopening_preserves_notification_order_at_the_same_timestamp() {
+    let quota = StoreQuota::default();
+    let (mut service, _, clock, store, _) = service_with_ids(
+        quota,
+        PolicyFailureMode::Reject,
+        TestStore::new(quota),
+        SequenceIds::with_reversed_first_pair(),
+    );
+    let first = publish(&mut service, "A", plain_request("first at this instant"));
+    let second = publish(&mut service, "A", plain_request("second at this instant"));
+    assert!(second < first);
+    clock.set(101);
+    let recent = publish(
+        &mut service,
+        "A",
+        plain_request("later at the same priority"),
+    );
+    let before = query_active(&mut service, "A");
+    assert_eq!(
+        before.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [recent, second, first]
+    );
+    let first_two_unread = NotificationQuery {
+        limit: 2,
+        lifecycle: Some(LifecycleState::Active),
+        read_state: Some(ReadState::Unread),
+        ..NotificationQuery::default()
+    };
+    let expected = service
+        .query(&caller("A"), first_two_unread.clone())
+        .unwrap();
+    assert_eq!(
+        expected.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [recent, second]
+    );
+    let committed = store.snapshot("A").unwrap();
+    drop(service);
+
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), committed.clone());
+    let (mut reopened, _, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(101);
+    assert_eq!(query_active(&mut reopened, "A"), before);
+    assert_eq!(
+        reopened
+            .query(&caller("A"), first_two_unread.clone())
+            .unwrap(),
+        expected
+    );
+    assert_eq!(after.snapshot("A"), Some(committed));
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    assert_eq!(
+        reopened.mark_read(&caller("A"), recent),
+        Ok(MutationOutcome::Changed)
+    );
+    let updated = reopened
+        .query(&caller("A"), first_two_unread.clone())
+        .unwrap();
+    assert_eq!(
+        updated.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [second, first]
+    );
+    let committed = after.snapshot("A").unwrap();
+    drop(reopened);
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), committed.clone());
+    let (mut restarted, _, clock, after_restart, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(101);
+    assert_eq!(
+        restarted.query(&caller("A"), first_two_unread).unwrap(),
+        updated
+    );
+    assert_eq!(after_restart.snapshot("A"), Some(committed));
+    assert_eq!(after_restart.commit_attempts.get(), 0);
+}
+
+#[test]
+fn notification_that_expires_while_stopped_stays_hidden_after_reopen() {
+    let quota = StoreQuota::default();
+    let (mut service, shared, _, store, _) = make_service(quota);
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(110)));
+    let expired = publish(&mut service, "A", expiry_request(Some(Timestamp(120))));
+    shared.0.borrow_mut().policy = Ok(PolicyDecision::Permit);
+    let active = publish(&mut service, "A", expiry_request(Some(Timestamp(150))));
+    let other = publish(&mut service, "B", expiry_request(Some(Timestamp(150))));
+    let before_a = store.snapshot("A").unwrap();
+    let before_b = store.snapshot("B").unwrap();
+    drop(service);
+
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), before_a.clone());
+    persistence
+        .inner
+        .inject_snapshot("B".into(), before_b.clone());
+    let (mut reopened, _, clock, after, diagnostics) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(120);
+
+    let shown = query_active(&mut reopened, "A");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].id, active);
+    assert_ne!(shown[0].id, expired);
+    assert_eq!(query_active(&mut reopened, "B")[0].id, other);
+    assert_eq!(after.snapshot("A").as_ref(), Some(&before_a));
+    assert_eq!(after.snapshot("B").as_ref(), Some(&before_b));
+    assert_eq!(after.commit_attempts.get(), 0);
+
+    after.fail_next_commit.set(true);
+    assert_eq!(
+        reopened.cleanup_expired(&caller("A")),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(after.snapshot("A").as_ref(), Some(&before_a));
+    assert_eq!(query_active(&mut reopened, "A"), shown);
+    assert_eq!(
+        reopened.cleanup_expired(&caller("A")).unwrap().expired,
+        [expired]
+    );
+    assert_eq!(query_active(&mut reopened, "A"), shown);
+    assert_eq!(after.snapshot("B"), Some(before_b));
+    assert_eq!(after.commit_attempts.get(), 2);
+    let events = diagnostics.events.borrow();
+    let expired_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.code == NotificationEventCode::Expired)
+        .collect();
+    assert_eq!(expired_events.len(), 1);
+    assert_eq!(expired_events[0].count, 1);
+
+    let cleaned = after.snapshot("A").unwrap();
+    assert_eq!(cleaned.generation(), before_a.generation() + 1);
+    drop(reopened);
+    let mut persistence = TestStore::new(quota);
+    persistence
+        .inner
+        .inject_snapshot("A".into(), cleaned.clone());
+    let (mut restarted, _, clock, after_restart, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    // Even an earlier wall clock cannot show an item already removed.
+    clock.set(115);
+    assert_eq!(query_active(&mut restarted, "A"), shown);
+    assert!(restarted
+        .cleanup_expired(&caller("A"))
+        .unwrap()
+        .expired
+        .is_empty());
+    assert_eq!(after_restart.snapshot("A"), Some(cleaned));
+    assert_eq!(after_restart.commit_attempts.get(), 0);
 }

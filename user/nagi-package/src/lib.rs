@@ -792,6 +792,53 @@ mod tests {
         inventory
     }
 
+    // Version 1 signed-region layout from the v0.1.1 XAPP writer, with
+    // a synthetic manifest and a 64-byte signature slot.
+    const V01_XAPP_REGION: &[u8] = concat!(
+        "XAPP\x01\x00\x01\x00\x5d\x00\x0e\x00\x00\x00\x05\x00\x06\x00\x03\x00\x40\x00\x00\x00",
+        "id=com.example.hello\nname=Hello Nagi\nversion=0.1.0\nentry=hello.elf\nsurfaces=compact,expanded\n",
+        "HELLO NAGI ELFassetschemaMIT",
+    )
+    .as_bytes();
+
+    fn signed_v01_fixture(format: u16) -> Vec<u8> {
+        let mut bytes = V01_XAPP_REGION.to_vec();
+        bytes[4..6].copy_from_slice(&format.to_le_bytes());
+        let signature = SigningKey::from_bytes(&PREVIEW_SIGNING_KEY).sign(&bytes);
+        bytes.extend_from_slice(&signature.to_bytes());
+        bytes
+    }
+
+    #[test]
+    fn accepts_v01_xapp_without_rewriting_the_signed_bytes() {
+        let bytes = signed_v01_fixture(1);
+        let (built, length) = package_for_manifest(MANIFEST, true);
+        assert_eq!(bytes, built[..length]);
+        let package = PackageView::parse(&bytes).expect("0.1.1 XAPP");
+        let app_id = PackageManifest::parse(MANIFEST).unwrap().app_id();
+        let mut service = PackageService::new();
+        let installed = service
+            .install(
+                &package,
+                InstallPolicy {
+                    developer_mode: false,
+                    require_signature: true,
+                },
+            )
+            .expect("install 0.1.1 XAPP");
+        assert_eq!(installed.app_id, app_id);
+        assert_eq!(service.info(app_id).unwrap().manifest.app_id(), app_id);
+    }
+
+    #[test]
+    fn rejects_an_unknown_xapp_format_even_when_signed_by_the_fixture_key() {
+        let bytes = signed_v01_fixture(2);
+        assert!(matches!(
+            PackageView::parse(&bytes),
+            Err(PackageError::UnsupportedVersion)
+        ));
+    }
+
     #[test]
     fn parses_manifest_and_stable_logical_identity() {
         let manifest = PackageManifest::parse(MANIFEST).expect("manifest");

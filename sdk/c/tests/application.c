@@ -38,7 +38,9 @@ static void check_rejections(nagi_application_t app) {
 
 int main(void) {
     const nagi_app_id_t id = {UINT64_C(0x8123456789abcdef)};
-    const nagi_app_session_id_t sessions[] = {{1}, {UINT64_C(0x8000000000000001)}};
+    const nagi_app_session_id_t sessions[] = {
+        {1}, {UINT64_C(0x8000000000000001)}, {UINT64_MAX}
+    };
     for (size_t i = 0; i < sizeof sessions / sizeof sessions[0]; ++i) {
         nagi_application_t app = nagi_application_open(id, sessions[i]);
         assert(app.app_id.value == id.value);

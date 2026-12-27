@@ -1,6 +1,6 @@
 use super::{
-    agenda, editor_form, event_detail, event_editor, glyph, rgba, unavailable, wrap_hint,
-    wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
+    agenda, editor_form, event_detail, event_editor, glyph, pointer_content, rgba, unavailable,
+    wrap_hint, wrap_text, AgendaView, DetailMode, EditorError, InitialFrame,
 };
 use crate::owner_channel::{dispatch_request, read_request, write_reply, CalendarOwnerClient};
 use crate::product::CalendarProductRuntime;
@@ -147,6 +147,45 @@ fn unavailable_frame_uses_the_selected_system_locale() {
 
     assert_eq!((english.width, english.height), (320, 200));
     assert_ne!(english.rgba8, japanese.rgba8);
+}
+
+#[test]
+fn unavailable_frame_draws_the_title_in_the_selected_locale() {
+    let english = unavailable(ready(800, 600), Locale::EnUs);
+    let japanese = unavailable(ready(800, 600), Locale::JaJp);
+
+    assert!(find(&english, "Calendar", ColorRole::TextPrimary).is_some());
+    assert!(find(
+        &japanese,
+        text(Locale::JaJp, "calendar.title"),
+        ColorRole::TextPrimary
+    )
+    .is_some());
+    assert!(find(&japanese, "Calendar", ColorRole::TextPrimary).is_none());
+}
+
+#[test]
+fn compact_unavailable_calendar_keeps_the_whole_message_inside_its_card() {
+    for locale in LOCALES {
+        let width = 152;
+        let height = 76;
+        let frame = unavailable(ready(width, height), locale);
+        let lines = super::wrap_text(text(locale, "calendar.load_failed"), i32::from(width) - 36);
+        assert!(lines.len() > 1);
+        let card_y = 8;
+        for line in lines {
+            let (x, y) = find(&frame, &line, ColorRole::TextPrimary)
+                .unwrap_or_else(|| panic!("{locale:?}: missing {line:?}"));
+            assert_eq!(x, 18);
+            assert!(y >= card_y && y + super::GLYPH_HEIGHT < i32::from(height) - card_y);
+        }
+        assert!(find(
+            &frame,
+            text(locale, "calendar.title"),
+            ColorRole::TextPrimary
+        )
+        .is_some());
+    }
 }
 
 #[test]
@@ -621,6 +660,38 @@ fn run_product_to_its_end(
     drive: impl FnOnce(&mut dyn FnMut(&[u16]) -> InitialFrame),
     last: &[u16],
 ) -> (MemoryOwner, std::io::Result<()>) {
+    let key = |code: u16| SurfaceInputKind::Key {
+        code: code & !RELEASED,
+        pressed: code & RELEASED == 0,
+    };
+    let last: Vec<_> = last.iter().copied().map(key).collect();
+    run_product_with_inputs(
+        size,
+        owner,
+        |next_frame| {
+            drive(&mut |codes| next_frame(&codes.iter().copied().map(key).collect::<Vec<_>>()))
+        },
+        &last,
+    )
+}
+
+fn run_product_with_inputs(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[SurfaceInputKind]) -> InitialFrame),
+    last: &[SurfaceInputKind],
+) -> (MemoryOwner, std::io::Result<()>) {
+    run_product_with_final_inputs(size, owner, |next_frame| {
+        drive(next_frame);
+        last.to_vec()
+    })
+}
+
+fn run_product_with_final_inputs(
+    size: (u16, u16),
+    owner: MemoryOwner,
+    drive: impl FnOnce(&mut dyn FnMut(&[SurfaceInputKind]) -> InitialFrame) -> Vec<SurfaceInputKind>,
+) -> (MemoryOwner, std::io::Result<()>) {
     let (owner_client, mut owner_stream) = UnixStream::pair().unwrap();
     let owner_thread = std::thread::spawn(move || {
         let mut provider = owner;
@@ -642,7 +713,14 @@ fn run_product_to_its_end(
         desktop_id: AppId::from_identifier(b"org.nagi.desktop"),
         correlation_id: ready.correlation_id(),
     };
-    let mut server = SurfaceServer::new(desktop, binding, config, ready).unwrap();
+    let mut server = SurfaceServer::with_input_support(
+        desktop,
+        binding,
+        config,
+        ready,
+        nagi_desktop_surface_contract::SurfaceInputSupport::PointerWheel,
+    )
+    .unwrap();
     server.initialize().unwrap();
     server.focus(1).unwrap();
     let app = std::thread::spawn(move || {
@@ -653,12 +731,8 @@ fn run_product_to_its_end(
         runtime.run_agenda(Locale::EnUs)
     });
 
-    let mut next_frame = |keys: &[u16]| {
-        for &code in keys {
-            let kind = SurfaceInputKind::Key {
-                code: code & !RELEASED,
-                pressed: code & RELEASED == 0,
-            };
+    let mut next_frame = |inputs: &[SurfaceInputKind]| {
+        for &kind in inputs {
             assert!(server
                 .dispatch_input(InputSecurityMode::Ordinary, kind)
                 .unwrap());
@@ -671,13 +745,9 @@ fn run_product_to_its_end(
             rgba8: frame.pixels.clone(),
         }
     };
-    drive(&mut next_frame);
+    let last = drive(&mut next_frame);
 
-    for &code in last {
-        let kind = SurfaceInputKind::Key {
-            code,
-            pressed: true,
-        };
+    for &kind in &last {
         server
             .dispatch_input(InputSecurityMode::Ordinary, kind)
             .unwrap();
@@ -691,6 +761,13 @@ fn run_product_to_its_end(
     }
     let ended = app.join().unwrap();
     (owner_thread.join().unwrap(), ended)
+}
+
+/// Product frames may include a pointer toolbar below the renderer's content.
+fn product_content_matches(frame: &InitialFrame, rendered: &InitialFrame) -> bool {
+    frame.width == rendered.width
+        && frame.height >= rendered.height
+        && frame.rgba8.starts_with(&rendered.rgba8)
 }
 
 #[test]
@@ -713,10 +790,17 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
                 assert_selected_row_visible(&next_frame(&[DOWN]), event, "down");
             }
             let detail = next_frame(&[ENTER]);
-            let expected =
-                event_detail(ready, Locale::EnUs, &rows[3], &policy, DetailMode::Read, 0);
+            let content = pointer_content(ready).unwrap_or(ready);
+            let expected = event_detail(
+                content,
+                Locale::EnUs,
+                &rows[3],
+                &policy,
+                DetailMode::Read,
+                0,
+            );
             assert!(
-                detail.rgba8 == expected.frame.rgba8,
+                product_content_matches(&detail, &expected.frame),
                 "Enter opened another event"
             );
             assert_selected_row_visible(&next_frame(&[ESCAPE]), &rows[3], "back from detail");
@@ -725,5 +809,27 @@ fn product_agenda_keeps_the_selection_visible_and_opens_that_event() {
             }
         });
         assert_eq!(owner.writes, 0, "navigation must not write a snapshot");
+    }
+}
+
+#[test]
+fn short_unavailable_calendar_preserves_the_first_readable_line_and_card_border() {
+    let (width, height) = (152, 54);
+    for locale in LOCALES {
+        let frame = unavailable(ready(width, height), locale);
+        let lines = super::wrap_text(text(locale, "calendar.load_failed"), i32::from(width) - 36);
+        assert!(lines.len() > 1, "the fixture must need multiple lines");
+        assert!(
+            readable_at(&frame, &lines[0], rgba(ColorRole::TextPrimary), 18, 26),
+            "{locale:?}: the first line of the error is missing"
+        );
+        let ink = rgba(ColorRole::TextPrimary);
+        for (index, pixel) in frame.rgba8.chunks_exact(4).enumerate() {
+            if pixel == ink {
+                let (x, y) = (index % usize::from(width), index / usize::from(width));
+                assert!((18..usize::from(width) - 18).contains(&x));
+                assert!((9..usize::from(height) - 9).contains(&y));
+            }
+        }
     }
 }

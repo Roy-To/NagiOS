@@ -40,6 +40,29 @@ fn step(view: &mut NotesProductView, code: u16) -> ProductInputOutcome {
     press(view, code)
 }
 
+fn click(view: &mut NotesProductView, x: i32, y: i32) -> ProductInputOutcome {
+    view.apply_input(SurfaceInputEvent {
+        surface_id: 1,
+        surface_generation: 1,
+        focus_generation: 1,
+        sequence: 1,
+        kind: SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: x as u16,
+            y: y as u16,
+        },
+    })
+}
+
+fn control(view: &NotesProductView, code: Option<u16>) -> super::WheelTarget {
+    view.pointer_controls
+        .iter()
+        .find(|control| control.code == code)
+        .expect("required pointer control is visible")
+        .target
+}
+
 fn shows(view: &mut NotesProductView, key: &str) -> bool {
     let text = view.localizer.text(key).to_owned();
     let canvas = show(view, SIZE);
@@ -240,6 +263,41 @@ fn a_surface_too_small_for_the_question_never_deletes() {
             assert!(deleted_at.contains(&size), "{locale:?} {size:?}");
         }
         assert!(!deleted_at.contains(&(320, 20)) && !deleted_at.contains(&(20, 200)));
+    }
+}
+
+#[test]
+fn shrinking_notes_withdraws_a_visible_delete_confirmation_until_it_fits_again() {
+    for locale in LOCALES {
+        let (mut view, store) = open_stored(locale, 2);
+        show(&mut view, SIZE);
+        let delete = control(&view, Some(INPUT_KEY_DELETE));
+        assert_eq!(
+            click(&mut view, delete.x, delete.y),
+            ProductInputOutcome::Refresh
+        );
+        assert!(shows(&mut view, "product.delete_confirm"));
+        let original = store.load(ObjectId(2)).unwrap().unwrap();
+
+        show(&mut view, (320, 20));
+        assert!(view
+            .pointer_controls
+            .iter()
+            .all(|control| control.code != Some(INPUT_KEY_DELETE)));
+        let hidden_confirmation = press(&mut view, INPUT_KEY_DELETE);
+        assert_eq!(store.load(ObjectId(2)).unwrap().unwrap(), original);
+        assert_eq!(hidden_confirmation, ProductInputOutcome::Unchanged);
+
+        assert!(shows(&mut view, "product.delete_confirm"));
+        let confirm = control(&view, Some(INPUT_KEY_DELETE));
+        assert_eq!(
+            click(&mut view, confirm.x, confirm.y),
+            ProductInputOutcome::Refresh
+        );
+        let trashed = store.load(ObjectId(2)).unwrap().unwrap();
+        assert!(trashed.deleted);
+        assert_eq!(trashed.blocks, original.blocks);
+        assert_eq!(trashed.revision, original.revision + 1);
     }
 }
 

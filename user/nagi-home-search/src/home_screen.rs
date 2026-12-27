@@ -69,6 +69,8 @@ pub struct HomeScreen {
     selected: Option<AppId>,
     /// Enter was pressed on the selected app, which cannot be started.
     refused: bool,
+    /// PID 1 refused to open the app that Home sent, so Home stays visible.
+    open_refused: bool,
 }
 
 impl HomeScreen {
@@ -80,6 +82,7 @@ impl HomeScreen {
             incomplete: false,
             selected: None,
             refused: false,
+            open_refused: false,
         }
     }
 
@@ -97,6 +100,7 @@ impl HomeScreen {
     /// the next list; until then no app is listed, so none can be started.
     pub fn receive(&mut self, outcome: Result<HomeSnapshot, HomeError>) {
         self.refused = false;
+        self.open_refused = false;
         (self.phase, self.apps, self.incomplete) = match outcome {
             Ok(snapshot) => (HomePhase::Ready, snapshot.apps, snapshot.apps_incomplete),
             Err(_) => (HomePhase::Failed, Vec::new(), false),
@@ -106,6 +110,16 @@ impl HomeScreen {
         if known && self.selected_index().is_none() {
             self.selected = None;
         }
+    }
+
+    /// Keep the list and the selected app, and show that the owner did not
+    /// accept opening it. The next selection or accepted open clears the state.
+    pub fn receive_open_refused(&mut self, app_id: AppId) {
+        if self.apps.iter().any(|app| app.descriptor.app_id == app_id) {
+            self.selected = Some(app_id);
+        }
+        self.refused = false;
+        self.open_refused = true;
     }
 
     pub fn handle_key(&mut self, key: KeyCode) -> HomeKeyAction {
@@ -156,12 +170,41 @@ impl HomeScreen {
             (_, Some(index)) => index.saturating_sub(1),
         };
         let target = Some(self.apps[target].descriptor.app_id);
-        if target == self.selected && !self.refused {
+        if target == self.selected && !self.refused && !self.open_refused {
             return HomeKeyAction::Ignored;
         }
         self.selected = target;
         self.refused = false;
+        self.open_refused = false;
         HomeKeyAction::Redraw
+    }
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_app(&mut self, id: AppId) -> bool {
+        if !self.apps.iter().any(|app| app.descriptor.app_id == id) {
+            return false;
+        }
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            self.refused = false;
+            self.open_refused = false;
+        }
+        true
+    }
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn scroll_wheel(
+        &mut self,
+        wheel: &mut nagi_desktop_surface_contract::VerticalWheel,
+        focus_generation: u64,
+        vertical: i16,
+    ) -> bool {
+        let Some(last) = self.apps.len().checked_sub(1) else {
+            return false;
+        };
+        let current = self.selected_index().unwrap_or(0);
+        let next = wheel.scroll_position(focus_generation, vertical, current, last);
+        next != current && self.select_app(self.apps[next].descriptor.app_id)
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -198,6 +241,7 @@ impl HomeScreen {
             .collect();
         let chosen = selected.map(|index| &rows[index]);
         let status = match (self.phase, chosen) {
+            (_, _) if self.open_refused => text("home.open_refused"),
             (_, Some(row)) if self.refused => row.availability.clone(),
             (HomePhase::Loading, _) => text("home.loading"),
             (HomePhase::Failed, _) => text("home.apps_error"),
@@ -235,6 +279,13 @@ impl HomeScreen {
             keys,
             search_key: text("home.key_search"),
         }
+    }
+
+    /// Accessibility items for the current frame. Unlike the frame-only
+    /// helper in the surface module, this includes the owner's refusal as an
+    /// alert while the list remains visible.
+    pub fn items(&self) -> Vec<crate::surface::ScreenItem> {
+        crate::surface::home_items_with_refusal(&self.frame(), self.open_refused)
     }
 }
 

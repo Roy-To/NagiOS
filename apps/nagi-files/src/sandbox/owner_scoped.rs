@@ -487,6 +487,9 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
                 item.entry.id, item.entry.deleted_at, kind, size, original, trash_name
             )
             .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
+            if contents.len() > MAX_METADATA_INDEX_BYTES {
+                return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+            }
         }
         self.root
             .write_temp_and_replace(
@@ -499,17 +502,7 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
 
     fn persist_tags(&self, state: &OwnerScopedState) -> Result<(), FilesError> {
         self.verify_internal_directory()?;
-        let mut contents = String::new();
-        for (id, tags) in &state.tags {
-            let encoded = tags
-                .iter()
-                .map(|tag| hex_encode(tag.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(",");
-            use std::fmt::Write as _;
-            writeln!(contents, "{id}\t{encoded}")
-                .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
-        }
+        let contents = encode_tags_index(&state.tags)?;
         self.root
             .write_temp_and_replace(
                 &internal_path(TEMP_TAG_INDEX_FILE),
@@ -863,16 +856,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             .filter(|entry| !(location.is_root() && is_internal_component(&entry.name)))
             .map(|entry| self.entry_from_root_entry(&state, location, &entry.name, entry.metadata))
             .collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by(|left, right| {
-            (left.kind != EntryKind::Folder)
-                .cmp(&(right.kind != EntryKind::Folder))
-                .then_with(|| {
-                    left.name
-                        .as_str()
-                        .to_lowercase()
-                        .cmp(&right.name.as_str().to_lowercase())
-                })
-        });
+        crate::backend::sort_directory_entries(&mut entries);
         Ok(entries)
     }
 
@@ -1143,11 +1127,11 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         let trashed = {
             let mut state = self.ensure_state()?;
             self.ensure_trash_dir(&mut state)?;
+            if state.trash.iter().any(|item| item.entry.id == entry.id) {
+                return Err(FilesError::new(FilesErrorKind::Conflict).at(source.clone()));
+            }
             let trash_name = self.next_trash_name(&mut state)?;
             let trash_path = internal_path(&format!("{TRASH_DIR}/{trash_name}"));
-            self.root
-                .rename_without_replacement(&source_path, &trash_path)
-                .map_err(|error| map_destination_error(error).at(source.clone()))?;
             let trashed = TrashEntry {
                 id: entry.id,
                 original_location: source.clone(),
@@ -1155,12 +1139,21 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
                 size_bytes: entry.size_bytes,
                 deleted_at,
             };
-            state.trash.push(StoredTrash {
+            let mut next = state.trash.clone();
+            next.push(StoredTrash {
                 entry: trashed.clone(),
                 trash_name,
             });
-            self.persist_index(&state, &state.trash)
-                .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(source.clone()))?;
+            // Unmoved rows are ignored by the index loader. The existing
+            // index must be durable before the payload can leave its source.
+            self.persist_index(&state, &next)
+                .map_err(|error| error.at(source.clone()))?;
+            self.root
+                .rename_without_replacement(&source_path, &trash_path)
+                .map_err(|error| map_destination_error(error).at(source.clone()))?;
+            #[cfg(test)]
+            super::save_crash_tests::interrupt_at("after owner-scoped trash move");
+            state.trash = next;
             trashed
         };
         Ok(trashed)
@@ -1259,6 +1252,24 @@ fn entry_kind(kind: FilesRootEntryKind) -> EntryKind {
 
 fn resource_id(metadata: FilesRootMetadata) -> ResourceId {
     ResourceId((u128::from(metadata.device) << 64) | u128::from(metadata.inode))
+}
+
+fn encode_tags_index(tags: &BTreeMap<ResourceId, Vec<String>>) -> Result<String, FilesError> {
+    let mut contents = String::new();
+    for (id, tags) in tags {
+        let encoded = tags
+            .iter()
+            .map(|tag| hex_encode(tag.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(",");
+        use std::fmt::Write as _;
+        writeln!(contents, "{id}\t{encoded}")
+            .map_err(|_| FilesError::new(FilesErrorKind::ProviderFailure))?;
+        if contents.len() > MAX_METADATA_INDEX_BYTES {
+            return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+        }
+    }
+    Ok(contents)
 }
 
 fn read_index_text(root: &FilesRootView<'_>, path: &Path) -> Result<Option<String>, FilesError> {
@@ -1574,6 +1585,21 @@ mod tests {
             .expect("set private Files fixture mode");
     }
 
+    #[test]
+    fn tag_index_rejects_content_above_read_limit() {
+        let mut tags = BTreeMap::new();
+        for index in 0..20_000 {
+            tags.insert(ResourceId(index), vec!["a".repeat(32)]);
+        }
+
+        assert!(matches!(
+            encode_tags_index(&tags)
+                .map(|_| ())
+                .map_err(|error| error.kind),
+            Err(FilesErrorKind::ProviderFailure)
+        ));
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum FakeCopyKind {
         Directory,
@@ -1821,6 +1847,778 @@ mod tests {
             .join("profile-files-v1")
             .join(PROFILE)
             .join("root")
+    }
+
+    fn with_files_service<R>(
+        root: &ProfileFilesRoot,
+        capabilities: crate::CapabilitySet,
+        exercise: impl FnOnce(
+            &mut crate::FilesService<OwnerScopedView<'_, '_>, crate::CapabilitySet>,
+        ) -> R,
+    ) -> R {
+        let recovery_reported = Cell::new(false);
+        root.with_active_root(|view| {
+            let mut files = crate::FilesService::new(
+                OwnerScopedView::new(view, &recovery_reported),
+                capabilities,
+            );
+            exercise(&mut files)
+        })
+        .expect("enter the real Linux Files owner scope")
+    }
+
+    fn owner_grants(rights: &[crate::CapabilityRight]) -> crate::CapabilitySet {
+        crate::CapabilitySet::from_grants(
+            rights
+                .iter()
+                .copied()
+                .map(|right| crate::CapabilityGrant::allow(Location::root(), right)),
+        )
+    }
+
+    fn owner_channel_round_trip<P: FilesystemProvider, A: crate::CapabilityAuthorizer>(
+        files: &mut crate::FilesService<P, A>,
+        request: crate::owner_channel::Request,
+    ) -> crate::owner_channel::Reply {
+        use crate::owner_channel::{dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST};
+
+        let request = encode_message(&request, MAX_REQUEST).unwrap();
+        let reply = dispatch(files, read_message(request.as_slice(), MAX_REQUEST).unwrap());
+        let reply = encode_message(&reply, MAX_REPLY).unwrap();
+        read_message(reply.as_slice(), MAX_REPLY).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity() {
+        use crate::owner_channel::{Reference, Reply, Request};
+        use crate::{CapabilityRight, FilesSearchProvider};
+
+        let original = Location::parse("report.txt").unwrap();
+        let archive = Location::parse("archive").unwrap();
+        let occupied = Location::parse("archive/report.txt").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(archive.as_str()))?;
+                root.create_file_new(Path::new(original.as_str()), b"original")?;
+                root.create_file_new(Path::new(occupied.as_str()), b"keep destination")?;
+                Ok(())
+            },
+            |root| {
+                let (original_id, copy_id, old_copy_path, moved_path) = with_files_service(
+                    root,
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Create,
+                        CapabilityRight::Move,
+                    ]),
+                    |files| {
+                        let source = files.metadata(&original).unwrap();
+                        let Reply::Changed { entry: copy } = owner_channel_round_trip(
+                            files,
+                            Request::Duplicate {
+                                resource: Reference {
+                                    location: original.as_str().into(),
+                                    id: source.id.to_string(),
+                                },
+                            },
+                        ) else {
+                            panic!("duplicate did not return the new Files entry");
+                        };
+                        assert_ne!(source.id.to_string(), copy.id);
+                        let old_copy_path = Location::parse(&copy.name).unwrap();
+                        assert!(matches!(
+                            owner_channel_round_trip(
+                                files,
+                                Request::Move {
+                                    resource: Reference {
+                                        location: old_copy_path.as_str().into(),
+                                        id: copy.id.clone(),
+                                    },
+                                    destination: archive.as_str().into(),
+                                    name: original.file_name().unwrap().into(),
+                                },
+                            ),
+                            Reply::Rejected
+                        ));
+                        assert_eq!(files.read_file(&occupied).unwrap(), b"keep destination");
+                        assert_eq!(files.metadata(&old_copy_path).unwrap().id.to_string(), copy.id);
+                        let Reply::Changed { entry: moved } = owner_channel_round_trip(
+                            files,
+                            Request::Move {
+                                resource: Reference {
+                                    location: old_copy_path.as_str().into(),
+                                    id: copy.id.clone(),
+                                },
+                                destination: archive.as_str().into(),
+                                name: copy.name.clone(),
+                            },
+                        ) else {
+                            panic!("move did not return the moved Files entry");
+                        };
+                        assert_eq!(moved.id, copy.id);
+                        assert_eq!(moved.parent, archive.as_str());
+                        (
+                            source.id,
+                            copy.id,
+                            old_copy_path,
+                            archive.join(&FileName::parse(&moved.name).unwrap()),
+                        )
+                    },
+                );
+                let read_grants =
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
+                with_files_service(root, read_grants, |reopened| {
+                    assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
+                    let matches = FilesSearchProvider::default()
+                        .search(reopened, &archive, moved_path.file_name().unwrap(), 10)
+                        .unwrap();
+                    assert_eq!(matches.len(), 1);
+                    assert_eq!(matches[0].location, moved_path);
+                    assert_eq!(matches[0].resource_id.to_string(), copy_id);
+                    assert!(matches!(
+                        owner_channel_round_trip(
+                            reopened,
+                            Request::Read {
+                                resource: Reference {
+                                    location: moved_path.as_str().into(),
+                                    id: copy_id,
+                                },
+                            },
+                        ),
+                        Reply::Read { contents } if contents == b"original"
+                    ));
+                    assert_eq!(reopened.read_file(&original).unwrap(), b"original");
+                    assert_eq!(reopened.read_file(&occupied).unwrap(), b"keep destination");
+                    assert_eq!(
+                        reopened.metadata(&old_copy_path).unwrap_err().kind,
+                        FilesErrorKind::NotFound
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_search_filters_denied_matches_without_indexing_payload() {
+        use crate::owner_channel::{Reference, Reply, Request};
+        use crate::{CapabilityGrant, CapabilityRight, FilesSearchProvider};
+
+        let visible = Location::parse("visible-report.txt").unwrap();
+        let denied = Location::parse("private-report.txt").unwrap();
+        let closed_folder = Location::parse("closed-folder").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(visible.as_str()), b"unindexed body text")?;
+                root.create_file_new(Path::new(denied.as_str()), b"denied read")?;
+                root.create_directory(Path::new(closed_folder.as_str()))?;
+                root.create_file_new(
+                    Path::new("closed-folder/nested-report.txt"),
+                    b"not found through the closed directory",
+                )?;
+                Ok(())
+            },
+            |root| {
+                let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
+                grants.grant(CapabilityGrant::deny(
+                    closed_folder.clone(),
+                    CapabilityRight::Enumerate,
+                ));
+                with_files_service(root, grants, |files| {
+                    let entry = files.metadata(&visible).unwrap();
+                    let search = FilesSearchProvider::default();
+                    let found = search
+                        .search(files, &Location::root(), "report", 1)
+                        .unwrap();
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].location, visible);
+                    assert_eq!(found[0].resource_id, entry.id);
+                    let hit = &found[0];
+                    assert!(matches!(
+                        owner_channel_round_trip(
+                            files,
+                            Request::Read {
+                                resource: Reference {
+                                    location: hit.location.as_str().into(),
+                                    id: hit.resource_id.to_string(),
+                                },
+                            },
+                        ),
+                        Reply::Read { contents } if contents == b"unindexed body text"
+                    ));
+                    assert!(search
+                        .search(files, &Location::root(), "private-report.txt", 10)
+                        .unwrap()
+                        .is_empty());
+                    assert!(search
+                        .search(files, &Location::root(), "nested-report.txt", 10)
+                        .unwrap()
+                        .is_empty());
+                    assert!(search
+                        .search(files, &Location::root(), "unindexed body text", 10)
+                        .unwrap()
+                        .is_empty());
+                });
+                let read_grants =
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
+                with_files_service(root, read_grants, |reopened| {
+                    let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
+                    let entry = reopened.metadata(&nested).unwrap();
+                    let found = FilesSearchProvider::default()
+                        .search(reopened, &closed_folder, "nested-report.txt", 10)
+                        .unwrap();
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].location, nested);
+                    assert_eq!(found[0].resource_id, entry.id);
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint() {
+        use crate::owner_channel::{Reply, Request};
+        use crate::{
+            ActivityEvent, ActivityOutcome, ActivitySink, Actor, CapabilityRight, CheckpointHook,
+            CheckpointSnapshot, FilesService, HookStatus, Reversibility, WaybackCheckpointRequest,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Activity(Arc<Mutex<Vec<ActivityEvent>>>);
+        impl ActivitySink for Activity {
+            fn record(&mut self, event: &ActivityEvent) -> Result<(), String> {
+                self.0.lock().unwrap().push(event.clone());
+                Ok(())
+            }
+        }
+
+        struct Snapshots(Arc<Mutex<Vec<CheckpointSnapshot>>>);
+        impl CheckpointHook for Snapshots {
+            fn checkpoint_before(
+                &mut self,
+                _: &WaybackCheckpointRequest,
+            ) -> Result<String, String> {
+                Err("expected the snapshot-aware callback".into())
+            }
+
+            fn checkpoint_before_with_snapshots(
+                &mut self,
+                _: &WaybackCheckpointRequest,
+                snapshots: &[CheckpointSnapshot],
+            ) -> Result<String, String> {
+                self.0.lock().unwrap().extend_from_slice(snapshots);
+                Ok("fixture-checkpoint".into())
+            }
+        }
+
+        let removed = Location::parse("remove.txt").unwrap();
+        let untouched = Location::parse("keep.txt").unwrap();
+        let list_trash = || Request::List {
+            directory: String::new(),
+            trash: true,
+            after: None,
+            before: None,
+        };
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(removed.as_str()), b"before deletion")?;
+                root.create_file_new(Path::new(untouched.as_str()), b"keep these bytes")?;
+                Ok(())
+            },
+            |root| {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let snapshots = Arc::new(Mutex::new(Vec::new()));
+                let recovery_reported = Cell::new(false);
+                let (source_id, deleted) = root
+                    .with_active_root(|view| {
+                        let rights = owner_grants(&[
+                            CapabilityRight::Enumerate,
+                            CapabilityRight::Read,
+                            CapabilityRight::Delete,
+                            CapabilityRight::PermanentDelete,
+                        ]);
+                        let mut files = FilesService::new(
+                            OwnerScopedView::new(view, &recovery_reported),
+                            rights,
+                        )
+                        .with_activity_sink(Activity(events.clone()))
+                        .with_checkpoint_hook(Snapshots(snapshots.clone()));
+                        let original = files.metadata(&removed).unwrap();
+                        let (trash, moved) = files.trash(&original, Actor::User).unwrap();
+                        assert_eq!(
+                            moved.checkpoint,
+                            HookStatus::Created("fixture-checkpoint".into())
+                        );
+                        let challenge = files.request_permanent_delete(trash.id).unwrap();
+                        assert_eq!(
+                            files
+                                .confirm_permanent_delete(challenge.clone(), Actor::App)
+                                .unwrap_err()
+                                .kind,
+                            FilesErrorKind::PermissionRequired
+                        );
+                        assert!(matches!(
+                            owner_channel_round_trip(&mut files, list_trash()),
+                            Reply::TrashListed { entries }
+                                if entries.len() == 1 && entries[0].id == trash.id.to_string()
+                                    && entries[0].original == removed.as_str()
+                        ));
+                        let deleted = files
+                            .confirm_permanent_delete(challenge.clone(), Actor::User)
+                            .unwrap();
+                        assert_eq!(
+                            files
+                                .confirm_permanent_delete(challenge, Actor::User)
+                                .unwrap_err()
+                                .kind,
+                            FilesErrorKind::InvalidConfirmation
+                        );
+                        (original.id, deleted)
+                    })
+                    .unwrap();
+                assert_eq!(deleted.checkpoint, HookStatus::NotApplicable);
+                assert_eq!(deleted.reversibility, Reversibility::Irreversible);
+                let events = events.lock().unwrap();
+                let terminal: Vec<_> = events
+                    .iter()
+                    .filter(|event| {
+                        event.transaction_id == deleted.transaction_id
+                            && event.result == ActivityOutcome::Succeeded
+                    })
+                    .collect();
+                assert_eq!(terminal.len(), 1);
+                assert!(!terminal[0].reversible);
+                let captured = snapshots.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                assert_eq!(captured[0].resource_id, source_id);
+                assert_eq!(captured[0].contents, b"before deletion");
+                with_files_service(root, owner_grants(&[CapabilityRight::Enumerate]), |files| {
+                    assert!(matches!(
+                        owner_channel_round_trip(files, list_trash()),
+                        Reply::TrashListed { entries } if entries.is_empty()
+                    ));
+                });
+                root.with_active_root(|view| {
+                    assert!(view.list(&internal_path(TRASH_DIR)).unwrap().is_empty());
+                    assert_eq!(
+                        read_file(&view, Path::new(untouched.as_str())).unwrap(),
+                        b"keep these bytes"
+                    );
+                })
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_restore_to_root_rechecks_the_fallback_destination() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet};
+
+        let original = Location::parse("missing/document.txt").unwrap();
+        let fallback = Location::parse("document.txt").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("missing"))?;
+                root.create_file_new(Path::new(original.as_str()), b"document")?;
+                Ok(())
+            },
+            |root| {
+                let id = with_files_service(
+                    root,
+                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Delete]),
+                    |files| {
+                        let entry = files.metadata(&original).unwrap();
+                        files.trash(&entry, Actor::User).unwrap().0.id
+                    },
+                );
+                root.with_active_root(|view| view.rmdir(Path::new("missing")))
+                    .unwrap()
+                    .unwrap();
+
+                let original_only = CapabilitySet::from_grants([
+                    CapabilityGrant::allow(original.clone(), CapabilityRight::Restore),
+                    CapabilityGrant::deny(fallback.clone(), CapabilityRight::Restore),
+                ]);
+                with_files_service(root, original_only, |files| {
+                    let error = files.restore(id, Actor::User).unwrap_err();
+                    assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+                    assert_eq!(error.location, Some(fallback.clone()));
+                });
+
+                with_files_service(
+                    root,
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Restore,
+                    ]),
+                    |reopened| {
+                        assert_eq!(reopened.list_trash().unwrap()[0].id, id);
+                        assert_eq!(
+                            reopened.metadata(&fallback).unwrap_err().kind,
+                            FilesErrorKind::NotFound
+                        );
+                        let (restored, _) = reopened.restore(id, Actor::User).unwrap();
+                        assert_eq!(restored.child_location(), fallback);
+                        assert_eq!(restored.id, id);
+                        assert_eq!(reopened.read_file(&fallback).unwrap(), b"document");
+                        assert!(reopened.list_trash().unwrap().is_empty());
+                    },
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_restore_conflict_preserves_the_replacement_and_trash_until_restore_as() {
+        use crate::owner_channel::{Reply, Request};
+        use crate::{Actor, CapabilityRight};
+
+        let original = Location::parse("report.txt").unwrap();
+        let recovered = Location::parse("recovered.txt").unwrap();
+        let rights = owner_grants(&[
+            CapabilityRight::Enumerate,
+            CapabilityRight::Read,
+            CapabilityRight::Delete,
+            CapabilityRight::Restore,
+        ]);
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(original.as_str()), b"original")?;
+                Ok(())
+            },
+            |root| {
+                let id = with_files_service(root, rights.clone(), |files| {
+                    let entry = files.metadata(&original).unwrap();
+                    files.trash(&entry, Actor::User).unwrap().0.id
+                });
+                root.with_active_root(|view| {
+                    view.create_file_new(Path::new(original.as_str()), b"replacement")
+                })
+                .unwrap()
+                .unwrap();
+
+                with_files_service(root, rights.clone(), |files| {
+                    let reply = owner_channel_round_trip(
+                        files,
+                        Request::Restore {
+                            trash_id: id.to_string(),
+                            destination: None,
+                            name: None,
+                        },
+                    );
+                    assert!(matches!(
+                        reply,
+                        Reply::RestoreConflict { destination: Some(destination) }
+                            if destination == original.as_str()
+                    ));
+                    assert_eq!(files.list_trash().unwrap()[0].id, id);
+                    assert_eq!(files.read_file(&original).unwrap(), b"replacement");
+                });
+
+                with_files_service(root, rights, |reopened| {
+                    let reply = owner_channel_round_trip(
+                        reopened,
+                        Request::Restore {
+                            trash_id: id.to_string(),
+                            destination: Some(String::new()),
+                            name: Some("recovered.txt".into()),
+                        },
+                    );
+                    assert!(matches!(reply, Reply::Changed { entry } if entry.id == id.to_string()));
+                    assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
+                    assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
+                    assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
+                    assert!(reopened.list_trash().unwrap().is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_confirmed_recursive_delete_preserves_a_sibling_trash_entry() {
+        use crate::{Actor, CapabilityRight};
+
+        let folder = Location::parse("folder").unwrap();
+        let sibling = Location::parse("keep.txt").unwrap();
+        let rights = owner_grants(&[
+            CapabilityRight::Enumerate,
+            CapabilityRight::Read,
+            CapabilityRight::Delete,
+            CapabilityRight::PermanentDelete,
+            CapabilityRight::Restore,
+        ]);
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("folder"))?;
+                root.create_directory(Path::new("folder/nested"))?;
+                root.create_file_new(Path::new("folder/nested/remove.txt"), b"remove")?;
+                root.create_file_new(Path::new(sibling.as_str()), b"retain")?;
+                Ok(())
+            },
+            |root| {
+                let sibling_id = with_files_service(root, rights.clone(), |files| {
+                    let folder_entry = files.metadata(&folder).unwrap();
+                    let sibling_entry = files.metadata(&sibling).unwrap();
+                    let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
+                    let (sibling_trash, _) = files.trash(&sibling_entry, Actor::User).unwrap();
+                    let confirmation = files.request_permanent_delete(folder_trash.id).unwrap();
+                    files
+                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .unwrap();
+                    sibling_trash.id
+                });
+
+                root.with_active_root(|view| {
+                    let remaining = view.list(&internal_path(TRASH_DIR)).unwrap();
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(resource_id(remaining[0].metadata), sibling_id);
+                })
+                .unwrap();
+
+                with_files_service(root, rights, |reopened| {
+                    let remaining = reopened.list_trash().unwrap();
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(remaining[0].id, sibling_id);
+                    let (restored, _) = reopened.restore(sibling_id, Actor::User).unwrap();
+                    assert_eq!(restored.child_location(), sibling);
+                    assert_eq!(reopened.read_file(&sibling).unwrap(), b"retain");
+                    assert!(reopened.list_trash().unwrap().is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete() {
+        use crate::{Actor, CapabilityRight};
+
+        let location = Location::parse("confirm.txt").unwrap();
+        let rights = [
+            CapabilityRight::Enumerate,
+            CapabilityRight::Read,
+            CapabilityRight::Delete,
+            CapabilityRight::PermanentDelete,
+        ];
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_file_new(Path::new(location.as_str()), b"pending confirmation")?;
+                Ok(())
+            },
+            |root| {
+                let (id, old_confirmation) =
+                    with_files_service(root, owner_grants(&rights), |files| {
+                        let entry = files.metadata(&location).unwrap();
+                        let (trash, _) = files.trash(&entry, Actor::User).unwrap();
+                        (trash.id, files.request_permanent_delete(trash.id).unwrap())
+                    });
+                with_files_service(root, owner_grants(&rights), |reopened| {
+                    assert_eq!(
+                        reopened
+                            .confirm_permanent_delete(old_confirmation, Actor::User)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::InvalidConfirmation
+                    );
+                    let entries = reopened.list_trash().unwrap();
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].id, id);
+                    let confirmation = reopened.request_permanent_delete(id).unwrap();
+                    reopened
+                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .unwrap();
+                    assert!(reopened.list_trash().unwrap().is_empty());
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_listing_keeps_kind_and_name_order_across_page_boundaries() {
+        with_owner_scoped_root(
+            |_, root| {
+                for folder in ["Zulu", "alpha-folder"] {
+                    root.create_directory(Path::new(folder))?;
+                }
+                for file in ["Été.txt", "beta.txt", "Alpha.txt"] {
+                    root.create_file_new(Path::new(file), b"")?;
+                }
+                Ok(())
+            },
+            |root| {
+                root.with_active_root(|view| {
+                    let recovery_reported = Cell::new(false);
+                    let provider = OwnerScopedView::new(view, &recovery_reported);
+                    let directory = Location::root();
+                    let full = provider.list(&directory).unwrap();
+                    assert_eq!(
+                        full.iter()
+                            .map(|entry| entry.name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["alpha-folder", "Zulu", "Alpha.txt", "beta.txt", "Été.txt"]
+                    );
+                    let first = provider
+                        .list_page(&directory, None, ListingDirection::First, 2)
+                        .unwrap();
+                    assert!(first.has_next);
+                    let cursor = ListingCursor::from_entry(first.entries.last().unwrap());
+                    let rest = provider
+                        .list_page(&directory, Some(&cursor), ListingDirection::After, 3)
+                        .unwrap();
+                    assert!(!rest.has_next);
+                    assert_eq!(
+                        first
+                            .entries
+                            .into_iter()
+                            .chain(rest.entries)
+                            .collect::<Vec<_>>(),
+                        full
+                    );
+                })
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_tag_capacity_rejection_preserves_the_reopenable_index() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_file_new(Path::new("item"), b"body")?;
+                let item_id = resource_id(root.metadata(Path::new("item"))?);
+                let row_size =
+                    encode_tags_index(&BTreeMap::from([(ResourceId(0), vec!["a".repeat(32)])]))
+                        .unwrap()
+                        .len();
+                let mut tags = BTreeMap::new();
+                for index in 0..(MAX_METADATA_INDEX_BYTES / row_size - 1) {
+                    tags.insert(ResourceId(index as u128), vec!["a".repeat(32)]);
+                }
+                tags.insert(item_id, vec!["original".to_owned()]);
+                let index = encode_tags_index(&tags).unwrap();
+                root.create_file_new(&internal_path(TAG_INDEX_FILE), index.as_bytes())?;
+                Ok(())
+            },
+            |files_root| {
+                let item = Location::parse("item").unwrap();
+                let recovery_reported = Cell::new(false);
+                let initial = files_root
+                    .with_active_root(|root| {
+                        let initial = read_file(&root, &internal_path(TAG_INDEX_FILE)).unwrap();
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                        let updated_tags = (0..20)
+                            .map(|index| format!("new-tag-{index:02}"))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            provider.set_tags(&item, &updated_tags).unwrap_err().kind,
+                            FilesErrorKind::ProviderFailure
+                        );
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                        initial
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        assert_eq!(
+                            read_file(&root, &internal_path(TAG_INDEX_FILE)).unwrap(),
+                            initial
+                        );
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_trash_index_failure_leaves_original_in_place() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_directory(&internal_path(TRASH_DIR))?;
+                root.create_directory(&internal_path(TEMP_INDEX_FILE))?;
+                root.create_file_new(Path::new("item"), b"original")?;
+                Ok(())
+            },
+            |files_root| {
+                let location = Location::parse("item").unwrap();
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.trash(&location).is_err());
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.list_trash().unwrap().is_empty());
+                        assert_eq!(provider.read_file(&location, 16).unwrap(), b"original");
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_trash_reopens_after_move_with_original_location_and_id() {
+        use super::super::save_crash_tests::INTERRUPT_AT;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        const AFTER_MOVE: &str = "after owner-scoped trash move";
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("folder"))?;
+                root.create_file_new(Path::new("folder/item"), b"original")?;
+                Ok(())
+            },
+            |files_root| {
+                let location = Location::parse("folder/item").unwrap();
+                let recovery_reported = Cell::new(false);
+                let original = files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        let original = provider.metadata(&location).unwrap();
+                        INTERRUPT_AT.with(|slot| slot.set(Some(AFTER_MOVE)));
+                        let result = catch_unwind(AssertUnwindSafe(|| provider.trash(&location)));
+                        assert!(result.is_err());
+                        assert_eq!(INTERRUPT_AT.with(|slot| slot.replace(None)), None);
+                        original
+                    })
+                    .unwrap();
+
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut reopened = OwnerScopedView::new(root, &recovery_reported);
+                        let entries = reopened.list_trash().unwrap();
+                        assert_eq!(entries.len(), 1);
+                        assert_eq!(entries[0].original_location, location);
+                        assert_eq!(entries[0].id, original.id);
+                        assert_eq!(
+                            reopened.restore(original.id).unwrap().child_location(),
+                            location
+                        );
+                        assert_eq!(reopened.read_file(&location, 16).unwrap(), b"original");
+                    })
+                    .unwrap();
+            },
+        );
     }
 
     #[test]

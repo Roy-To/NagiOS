@@ -27,6 +27,7 @@ const ROW_HEIGHT: i32 = 18;
 const ROW_STEP: i32 = 20;
 const STATUS_TOP: i32 = 168;
 const STATUS_LINE_HEIGHT: i32 = 10;
+const INPUT_KEY_KEYPAD_ENTER: u16 = 96;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProductCanvasRect {
@@ -96,7 +97,9 @@ impl ProductSettingsKeyboard {
             INPUT_KEY_TAB if self.shift.contains(&true) => ProductSettingsInput::FocusPrevious,
             INPUT_KEY_TAB | INPUT_KEY_DOWN => ProductSettingsInput::FocusNext,
             INPUT_KEY_UP => ProductSettingsInput::FocusPrevious,
-            INPUT_KEY_ENTER | INPUT_KEY_SPACE => ProductSettingsInput::Activate,
+            INPUT_KEY_ENTER | INPUT_KEY_KEYPAD_ENTER | INPUT_KEY_SPACE => {
+                ProductSettingsInput::Activate
+            }
             INPUT_KEY_ESCAPE => ProductSettingsInput::Cancel,
             _ => return ProductSettingsKeyInput::Ignored,
         };
@@ -225,7 +228,7 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_input(&mut self, input: ProductSettingsInput) -> ProductSettingsAction {
-        self.notice = None;
+        let dismissed_notice = self.notice.take().is_some();
         let code = match input {
             ProductSettingsInput::FocusNext => {
                 self.focus = (self.focus + 1) % ROWS.len();
@@ -243,12 +246,19 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
             code,
             value: 1,
         });
-        self.apply(action)
+        let result = self.apply(action);
+        if dismissed_notice && matches!(result, ProductSettingsAction::Ignored) {
+            ProductSettingsAction::Redraw(self.preferences())
+        } else {
+            result
+        }
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: u16, y: u16) -> ProductSettingsAction {
-        self.notice = None;
         let action = self.panel.on_pointer_motion(x, y);
+        if matches!(action, SettingsAction::Redraw) {
+            self.notice = None;
+        }
         if let Some(index) = row_at(x, y) {
             self.focus = index;
         }
@@ -256,17 +266,53 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
     }
 
     pub(crate) fn handle_pointer_button(&mut self, x: u16, y: u16) -> ProductSettingsAction {
-        self.notice = None;
+        let Some(index) = row_at(x, y) else {
+            return ProductSettingsAction::Ignored;
+        };
+        let dismissed_notice = self.notice.take().is_some();
         let previous_focus = self.focus;
         let action = self.panel.on_primary_pointer_button(x, y);
-        if let Some(index) = row_at(x, y) {
-            self.focus = index;
-        }
+        self.focus = index;
         let result = self.apply(action);
-        if matches!(result, ProductSettingsAction::Ignored) && self.focus != previous_focus {
+        if matches!(result, ProductSettingsAction::Ignored)
+            && (dismissed_notice || self.focus != previous_focus)
+        {
             ProductSettingsAction::Redraw(self.preferences())
         } else {
             result
+        }
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            unix,
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "m10-desktop"
+        )
+    ))]
+    fn handle_surface_input(
+        &mut self,
+        keyboard: &mut ProductSettingsKeyboard,
+        kind: nagi_desktop_surface_contract::SurfaceInputKind,
+    ) -> ProductSettingsAction {
+        use nagi_desktop_surface_contract::SurfaceInputKind;
+
+        match kind {
+            SurfaceInputKind::Key { code, pressed } => match keyboard.handle_key(code, pressed) {
+                ProductSettingsKeyInput::Ignored => ProductSettingsAction::Ignored,
+                ProductSettingsKeyInput::Apply(input) => self.handle_input(input),
+            },
+            SurfaceInputKind::PointerMotion { x, y } => self.handle_pointer_motion(x, y),
+            SurfaceInputKind::PointerButton {
+                // The release Desktop sends its normalized button number.
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            } => self.handle_pointer_button(x, y),
+            _ => ProductSettingsAction::Ignored,
         }
     }
 
@@ -494,16 +540,13 @@ const fn character_width(character: char) -> i32 {
 mod client {
     use std::os::unix::net::UnixStream;
 
-    use libnagi::INPUT_BUTTON_PRIMARY;
-    use nagi_desktop_surface_contract::{
-        SurfaceClient, SurfaceClientError, SurfaceError, SurfaceInputEvent, SurfaceInputKind,
-    };
+    use nagi_desktop_surface_contract::{SurfaceClient, SurfaceClientError, SurfaceError};
     use nagi_ui::{color, ColorRole, TypeRole};
 
     use super::{
         draw_product_settings, ProductCanvasRect, ProductSettings, ProductSettingsAction,
-        ProductSettingsCanvas, ProductSettingsKeyInput, ProductSettingsKeyboard,
-        PRODUCT_SETTINGS_HEIGHT, PRODUCT_SETTINGS_WIDTH,
+        ProductSettingsCanvas, ProductSettingsKeyboard, PRODUCT_SETTINGS_HEIGHT,
+        PRODUCT_SETTINGS_WIDTH,
     };
     use crate::{settings_store::runtime::PreferencesPersistence, ui::Painter};
 
@@ -599,7 +642,10 @@ mod client {
             let Some(event) = self.client.receive_input_event()? else {
                 return Ok(None);
             };
-            Ok(Some(self.apply_input(event)))
+            Ok(Some(
+                self.settings
+                    .handle_surface_input(&mut self.keyboard, event.kind),
+            ))
         }
 
         fn copy_rgba8_frame(&mut self) {
@@ -616,27 +662,6 @@ mod client {
                 .zip(self.frame.chunks_exact_mut(core::mem::size_of::<u32>()))
             {
                 rgba.copy_from_slice(&pixel.to_le_bytes());
-            }
-        }
-
-        fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductSettingsAction {
-            match event.kind {
-                SurfaceInputKind::Key { code, pressed } => {
-                    match self.keyboard.handle_key(code, pressed) {
-                        ProductSettingsKeyInput::Ignored => ProductSettingsAction::Ignored,
-                        ProductSettingsKeyInput::Apply(input) => self.settings.handle_input(input),
-                    }
-                }
-                SurfaceInputKind::PointerMotion { x, y } => {
-                    self.settings.handle_pointer_motion(x, y)
-                }
-                SurfaceInputKind::PointerButton {
-                    button: INPUT_BUTTON_PRIMARY,
-                    pressed: true,
-                    x,
-                    y,
-                } => self.settings.handle_pointer_button(x, y),
-                _ => ProductSettingsAction::Ignored,
             }
         }
     }

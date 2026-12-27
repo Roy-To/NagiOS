@@ -15474,6 +15474,91 @@ mod durable_store_failure_tests {
             .any(|session| matches!(session.lifecycle, SessionLifecycle::Active)));
     }
 
+    /// A start can be cancelled before its terminal write reached Data, or after
+    /// it did with the result unknown. A later boot then asks again for the same
+    /// operation, and it must end exactly once (#1119).
+    #[cfg(all(feature = "system-service-recovery-contract", target_arch = "x86_64"))]
+    #[test]
+    fn a_prior_boot_terminal_is_settled_once_across_cancelled_starts() {
+        let directory = DurableTestDirectory::new();
+        let old_principal = verified_test_principal(47);
+        let previous_scope = TestRecoveryScope::new(47, &old_principal);
+        let old_store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+        let (mut old_identity, _old_events) =
+            crate::c1_linux_boot_identity_service_from_store(old_store, &old_principal);
+        let _handoff = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
+            &mut old_identity,
+            &old_principal,
+        )
+        .recover_with_new_intent_into_runtime(&previous_scope, &mut ImmediateRuntimeRecoveryGate)
+        .unwrap();
+        let old_record = old_identity
+            .store
+            .recovery_journal_record()
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_record.phase, RecoveryJournalPhase::RuntimeActive);
+        drop(old_identity);
+        let settled = RecoveryJournalPhase::Reconciled {
+            outcome_digest: system_service_prior_boot_outcome_digest(
+                old_record.operation_id,
+                &old_record.binding,
+            ),
+        };
+
+        // Launch 48 was cancelled before C1 wrote anything, so 49 finds the
+        // operation active. 49 is cancelled after the write, so 50 finds it
+        // settled and must get the same answer.
+        for generation in [49, 50] {
+            let principal = verified_test_principal(generation);
+            let scope = TestRecoveryScope::new(generation, &principal);
+            let store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+            let (mut identity, _events) =
+                crate::c1_linux_boot_identity_service_from_store(store, &principal);
+            let mut gate = ConfirmedPriorLaunchC3GateFixture::prior_boot_clear(
+                &scope,
+                &previous_scope,
+                [0x11; 16],
+                [generation as u8; 16],
+            );
+            let _receipt = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
+                &mut identity,
+                &principal,
+            )
+            .reconcile_previous_boot_terminal(&scope, &mut gate)
+            .unwrap();
+            assert_eq!(gate.callbacks, 1);
+            assert_eq!(
+                gate.observed_claim.unwrap().operation_id().get(),
+                old_record.operation_id.get()
+            );
+            drop(identity);
+            let record = LinuxIdentitySnapshotStore::open(directory.open())
+                .unwrap()
+                .recovery_journal_record()
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.operation_id, old_record.operation_id);
+            assert_eq!(record.binding, old_record.binding);
+            assert_eq!(record.phase, settled, "launch {generation}");
+        }
+
+        let principal = verified_test_principal(50);
+        let scope = TestRecoveryScope::new(50, &principal);
+        let store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+        let (mut identity, _events) =
+            crate::c1_linux_boot_identity_service_from_store(store, &principal);
+        let _handoff = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
+            &mut identity,
+            &principal,
+        )
+        .recover_with_new_intent_into_runtime(&scope, &mut ImmediateRuntimeRecoveryGate)
+        .unwrap();
+        let record = identity.store.recovery_journal_record().unwrap().unwrap();
+        assert_eq!(record.phase, RecoveryJournalPhase::RuntimeActive);
+        assert_ne!(record.operation_id, old_record.operation_id);
+    }
+
     #[cfg(all(feature = "system-service-recovery-contract", target_arch = "x86_64"))]
     #[test]
     fn unknown_previous_boot_terminal_result_preserves_c1_quarantine() {

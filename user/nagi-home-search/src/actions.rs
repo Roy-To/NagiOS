@@ -52,6 +52,10 @@ impl CapabilityContext {
         capability.is_none_or(|capability| self.granted.contains(capability))
     }
 
+    pub(crate) fn grant_visible(&mut self, capability: CapabilityId) {
+        self.granted.insert(capability);
+    }
+
     pub fn grants(&self) -> impl Iterator<Item = &CapabilityId> {
         self.granted.iter()
     }

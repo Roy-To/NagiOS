@@ -7,8 +7,8 @@
 use nagi_ui::{ColorRole, TypeRole};
 
 use crate::{
-    localization::{self, Locale},
-    EntryKind, FileEntry, FilesLayout, InspectorTab, ResourceId,
+    localization::{self, entry_kind_text, inspector_tab_text, Locale},
+    EntryKind, FileEntry, FilesLayout, ResourceId,
 };
 
 const OUTER_INSET: i32 = 5;
@@ -16,6 +16,8 @@ const PANE_GAP: i32 = 4;
 const BREADCRUMB_HEIGHT: i32 = 22;
 const PANE_TITLE_HEIGHT: i32 = 22;
 const ROW_HEIGHT: i32 = 18;
+// Row and text padding, the kind marker, an ellipsis, and one wide glyph.
+const MIN_RESOURCE_PANE_WIDTH: i32 = 14 + 21 + 10 + 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FilesCanvasRect {
@@ -61,6 +63,17 @@ pub fn draw_three_pane(
     empty_message: &str,
     locale: Locale,
 ) {
+    draw_three_pane_at(canvas, bounds, layout, empty_message, locale, None);
+}
+
+pub(crate) fn draw_three_pane_at(
+    canvas: &mut impl FilesCanvas,
+    bounds: FilesCanvasRect,
+    layout: &FilesLayout,
+    empty_message: &str,
+    locale: Locale,
+    resource_scroll: Option<usize>,
+) {
     if bounds.width <= 0 || bounds.height <= 0 {
         return;
     }
@@ -90,7 +103,7 @@ pub fn draw_three_pane(
     draw_pane(canvas, inspector, localized(locale, "files.pane.inspector"));
 
     draw_sidebar(canvas, sidebar, layout, locale);
-    draw_resources(canvas, resources, layout, empty_message);
+    draw_resources(canvas, resources, layout, empty_message, resource_scroll);
     draw_inspector(canvas, inspector, layout, locale);
 }
 
@@ -103,6 +116,16 @@ pub(crate) fn hit_test_resource(
     x: i32,
     y: i32,
 ) -> Option<ResourceId> {
+    hit_test_scrolled_resource(bounds, layout, x, y, None)
+}
+
+pub(crate) fn hit_test_scrolled_resource(
+    bounds: FilesCanvasRect,
+    layout: &FilesLayout,
+    x: i32,
+    y: i32,
+    scroll: Option<usize>,
+) -> Option<ResourceId> {
     if bounds.width <= 0 || bounds.height <= 0 {
         return None;
     }
@@ -112,12 +135,53 @@ pub(crate) fn hit_test_resource(
         return None;
     }
     let row_index = ((y - rows_top) / ROW_HEIGHT) as usize;
-    let entry = layout
-        .resources
-        .get(first_visible_resource(resources, layout) + row_index)?;
+    let entry = drawn_resources(bounds, layout, scroll).get(row_index)?;
     let row = resource_row_bounds(resources, row_index)?;
     (x >= row.x && x < row.x + row.width && y >= row.y && y < row.y + row.height)
         .then_some(entry.id)
+}
+
+/// The same resource slice is used by the renderer, click targets and actions.
+pub(crate) fn drawn_resources(
+    bounds: FilesCanvasRect,
+    layout: &FilesLayout,
+    scroll: Option<usize>,
+) -> &[FileEntry] {
+    resource_slice(pane_bounds(bounds)[1], layout, scroll)
+}
+
+fn resource_slice(
+    resources: FilesCanvasRect,
+    layout: &FilesLayout,
+    scroll: Option<usize>,
+) -> &[FileEntry] {
+    let rows = visible_row_count(resources);
+    if !resource_rows_are_drawn(resources) || rows == 0 {
+        return &[];
+    }
+    let first = scroll
+        .map(|scroll| scroll.min(layout.resources.len().saturating_sub(rows)))
+        .unwrap_or_else(|| first_visible_resource(resources, layout));
+    &layout.resources[first..first.saturating_add(rows).min(layout.resources.len())]
+}
+
+pub(crate) fn resource_wheel_scroll(
+    bounds: FilesCanvasRect,
+    x: u16,
+    y: u16,
+    entries: usize,
+) -> Option<usize> {
+    let resources = pane_bounds(bounds)[1];
+    let rows = visible_row_count(resources);
+    let first = resource_row_bounds(resources, 0)?;
+    let (x, y) = (i32::from(x), i32::from(y));
+    ((first.x..first.x + first.width).contains(&x)
+        && (first.y..first.y + rows as i32 * ROW_HEIGHT).contains(&y))
+    .then_some(entries.saturating_sub(rows))
+}
+
+pub(crate) fn focused_resource_scroll(bounds: FilesCanvasRect, layout: &FilesLayout) -> usize {
+    first_visible_resource(pane_bounds(bounds)[1], layout)
 }
 
 fn pane_bounds(bounds: FilesCanvasRect) -> [FilesCanvasRect; 3] {
@@ -180,7 +244,7 @@ fn resource_row_bounds(bounds: FilesCanvasRect, index: usize) -> Option<FilesCan
 }
 
 fn resource_rows_are_drawn(bounds: FilesCanvasRect) -> bool {
-    bounds.width > 12 && bounds.height > 1
+    bounds.width >= MIN_RESOURCE_PANE_WIDTH && bounds.height > 1
 }
 
 fn draw_pane(canvas: &mut impl FilesCanvas, bounds: FilesCanvasRect, title: &str) {
@@ -231,6 +295,7 @@ fn draw_resources(
     bounds: FilesCanvasRect,
     layout: &FilesLayout,
     empty_message: &str,
+    resource_scroll: Option<usize>,
 ) {
     if !resource_rows_are_drawn(bounds) {
         return;
@@ -255,11 +320,8 @@ fn draw_resources(
         return;
     }
 
-    for (index, entry) in layout
-        .resources
+    for (index, entry) in resource_slice(bounds, layout, resource_scroll)
         .iter()
-        .skip(first_visible_resource(bounds, layout))
-        .take(visible_row_count(bounds))
         .enumerate()
     {
         let Some(row) = resource_row_bounds(bounds, index) else {
@@ -272,9 +334,15 @@ fn draw_resources(
         if layout.focused == Some(entry.id) {
             canvas.frame_rect(row, ColorRole::Focus);
         }
-        let value = format!("{} {}", kind_marker(entry.kind), entry.name);
+        let text_bounds = FilesCanvasRect::new(row.x + 4, row.y, row.width - 8, row.height);
+        let marker = kind_marker(entry.kind);
+        let name = fit_caption_tail(
+            entry.name.as_str(),
+            text_bounds.width - caption_width(marker) - caption_advance(' '),
+        );
+        let value = format!("{marker} {name}");
         canvas.text(
-            FilesCanvasRect::new(row.x + 4, row.y, (row.width - 8).max(0), row.height),
+            text_bounds,
             &value,
             TypeRole::Caption,
             ColorRole::TextPrimary,
@@ -349,7 +417,7 @@ fn draw_inspector(
 
     let size = entry
         .size_bytes
-        .map_or_else(|| "—".to_owned(), |bytes| format!("{bytes} B"));
+        .map_or_else(|| "-".to_owned(), |bytes| format!("{bytes} B"));
     if !draw_inspector_pair(
         canvas,
         bounds,
@@ -523,27 +591,6 @@ fn inspector_location(entry: &FileEntry, locale: Locale) -> String {
 
 fn localized<'a>(locale: Locale, key: &'a str) -> &'a str {
     localization::text(locale, key).unwrap_or(key)
-}
-
-fn inspector_tab_text(locale: Locale, tab: InspectorTab) -> &'static str {
-    let key = match tab {
-        InspectorTab::Preview => "files.inspector.preview",
-        InspectorTab::Metadata => "files.inspector.metadata",
-        InspectorTab::Activity => "files.inspector.activity",
-        InspectorTab::Versions => "files.inspector.versions",
-        InspectorTab::Provenance => "files.inspector.provenance",
-    };
-    localized(locale, key)
-}
-
-fn entry_kind_text(locale: Locale, kind: EntryKind) -> &'static str {
-    let key = match kind {
-        EntryKind::Folder => "files.kind.folder",
-        EntryKind::File => "files.kind.file",
-        EntryKind::Symlink => "files.kind.symlink",
-        EntryKind::Unsupported => "files.kind.unsupported",
-    };
-    localized(locale, key)
 }
 
 fn kind_marker(kind: EntryKind) -> &'static str {

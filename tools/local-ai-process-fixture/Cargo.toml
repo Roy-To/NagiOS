@@ -1,0 +1,15 @@
+[package]
+name = "nagi-local-ai-process-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nagi-local-ai-channel = { path = "../../crates/nagi-local-ai-channel" }
+nagi-model = { path = "../../crates/nagi-model" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs"] }
+
+[workspace]
+resolver = "2"
