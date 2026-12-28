@@ -1,10 +1,13 @@
 """Readback for the two-directory Files deletion fixture on stopped dev Data."""
 
+import argparse
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import stat
+import sys
 
 from main_image_data import DataError, read_data_tree, read_files_volume_id
 
@@ -20,6 +23,7 @@ class TrashedDirectory:
 class FilesTrashReadback:
     volume_id: bytes
     reservation: bytes
+    root_names: frozenset[str]
     entries: dict[str, TrashedDirectory]
 
 
@@ -56,7 +60,8 @@ def _read_fixture(tree: Path, volume_id: bytes) -> FilesTrashReadback:
             or not re.fullmatch(r"[0-9a-f]{64}", fields[5])):
         raise DataError("invalid Files root reservation in fixture")
 
-    internal = _directory(_directory(profile, "root"), ".nagi-files")
+    root = _directory(profile, "root")
+    internal = _directory(root, ".nagi-files")
     trash = _directory(internal, "trash")
     entries: dict[str, TrashedDirectory] = {}
     storage_names: set[str] = set()
@@ -79,7 +84,8 @@ def _read_fixture(tree: Path, volume_id: bytes) -> FilesTrashReadback:
 
     if {path.name for path in trash.iterdir()} != storage_names:
         raise DataError("Files trash index and stored directories differ")
-    return FilesTrashReadback(volume_id, reservation, entries)
+    root_names = frozenset(path.name for path in root.iterdir())
+    return FilesTrashReadback(volume_id, reservation, root_names, entries)
 
 
 def read_files_trash(image: Path) -> FilesTrashReadback:
@@ -110,12 +116,44 @@ def compare_files_deletion(
         row.volume_id == before.volume_id and row.reservation == before.reservation
         for row in (denied, deleted)
     )
-    expected = target != sibling and set(before.entries) == {target, sibling}
+    names = {target, sibling}
+    expected = target != sibling and set(before.entries) == names
+    starts_in_trash = expected and names.isdisjoint(before.root_names)
     return {
         "M23.02 denial preserves both fixture entries and bytes": (
-            same_scope and expected and denied.entries == before.entries
+            same_scope and starts_in_trash and names.isdisjoint(denied.root_names)
+            and denied.entries == before.entries
         ),
         "M23.01 confirmation removes only the selected trash entry": (
-            same_scope and expected and deleted.entries == {sibling: before.entries[sibling]}
+            same_scope and starts_in_trash and names.isdisjoint(deleted.root_names)
+            and deleted.entries == {sibling: before.entries[sibling]}
         ),
     }
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Compare three independently captured, stopped Files development images."
+    )
+    parser.add_argument("before", type=Path)
+    parser.add_argument("denied", type=Path)
+    parser.add_argument("deleted", type=Path)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--sibling", required=True)
+    args = parser.parse_args(argv)
+    try:
+        images = [args.before, args.denied, args.deleted]
+        identities = {(info.st_dev, info.st_ino) for info in (image.stat() for image in images)}
+        if len(identities) != len(images):
+            raise DataError("Files deletion needs three distinct captures")
+        before, denied, deleted = [read_files_trash(image) for image in images]
+        checks = compare_files_deletion(before, denied, deleted, args.target, args.sibling)
+    except (DataError, OSError):
+        # Test receipts carry only a bounded error, never paths or owner values.
+        print("Could not verify the stopped Files development captures.", file=sys.stderr)
+        return 2
+    print(json.dumps(checks, sort_keys=True))
+    return 0 if all(checks.values()) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

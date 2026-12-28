@@ -1,8 +1,10 @@
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -46,6 +48,9 @@ class FilesTrashReadbackTests(unittest.TestCase):
         self.assertTrue(all(compare_files_deletion(before, denied, deleted, "target", "keep").values()))
         foreign = replace(deleted, volume_id=b"other")
         self.assertFalse(any(compare_files_deletion(before, denied, foreign, "target", "keep").values()))
+        restored = replace(deleted, root_names=deleted.root_names | {"target"})
+        checks = compare_files_deletion(before, denied, restored, "target", "keep")
+        self.assertEqual(list(checks.values()), [True, False])
 
     @unittest.skipUnless(
         all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
@@ -63,6 +68,41 @@ class FilesTrashReadbackTests(unittest.TestCase):
             self.assertEqual(captured, _read_fixture(self.tree, captured.volume_id))
             self.assertEqual(len(captured.volume_id), 16)
             self.assertEqual(sha256(image.read_bytes()).digest(), digest)
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
+        "requires ext4 host tools",
+    )
+    def test_cli_emits_only_checks_and_needs_distinct_captures(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            images = [Path(scratch) / name for name in ("before.raw", "denied.raw", "deleted.raw")]
+            for index, image in enumerate(images):
+                if index == 2:
+                    shutil.rmtree(self.trash / "1-100")
+                    self.index.write_text(self.rows[1])
+                subprocess.run(
+                    ["mke2fs", "-q", "-F", "-t", "ext4", "-U",
+                     "00000000-0000-4000-8000-000000000001",
+                     "-d", str(self.tree), str(image), "8M"],
+                    check=True, capture_output=True,
+                )
+            script = Path(__file__).with_name("files_trash_readback.py")
+            command = [sys.executable, "-B", str(script), "--target", "target", "--sibling", "keep"]
+            passed = subprocess.run(command + images, capture_output=True, text=True)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(list(json.loads(passed.stdout).values()), [True, True])
+            not_deleted = subprocess.run(
+                command + [images[0], images[2], images[1]], capture_output=True, text=True
+            )
+            self.assertEqual(not_deleted.returncode, 1)
+            self.assertEqual(list(json.loads(not_deleted.stdout).values()), [False, False])
+            alias = Path(scratch) / "alias.raw"
+            alias.hardlink_to(images[0])
+            rejected = subprocess.run(command + [images[0], alias, images[2]],
+                                      capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertEqual(rejected.stdout, "")
+            self.assertNotIn(scratch, rejected.stderr)
 
     def test_reservation_accepts_owner_labels_and_rejects_invalid_principals(self):
         original = self.reservation.read_text()
