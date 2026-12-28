@@ -265,6 +265,19 @@ pub trait FilesystemProvider {
     /// Read at most `max_bytes`; providers must detect one byte beyond the
     /// limit and return `FileTooLarge` without buffering the complete file.
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError>;
+    /// Read bytes for the specified resource. Concurrent filesystem providers
+    /// bind the expected identity to the open file before reading its body.
+    fn read_file_for_resource(
+        &self,
+        location: &Location,
+        id: ResourceId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        self.verify_resource(id, location)?;
+        let contents = self.read_file(location, max_bytes)?;
+        self.verify_resource(id, location)?;
+        Ok(contents)
+    }
     fn write_file(
         &mut self,
         location: &Location,
@@ -336,6 +349,16 @@ pub trait FilesystemProvider {
         self.restore(id)
     }
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError>;
+
+    /// Admit the one-use operation at the provider's deletion boundary.
+    fn permanently_delete_with_admission(
+        &mut self,
+        id: ResourceId,
+        admit: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
+        admit()?;
+        self.permanently_delete(id)
+    }
 }
 
 #[cfg(test)]

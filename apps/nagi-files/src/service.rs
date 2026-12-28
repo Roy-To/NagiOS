@@ -451,7 +451,31 @@ where
         challenge: ConfirmationChallenge,
         actor: Actor,
     ) -> Result<OperationResult, FilesError> {
-        self.with_operation(|service| service.confirm_permanent_delete(challenge, actor))
+        self.confirm_permanent_delete_with_check(challenge, actor, || Ok(()))
+    }
+
+    /// Complete an owner-held confirmation only while its external owner is
+    /// still current. The check runs inside the provider scope before deletion.
+    pub fn confirm_permanent_delete_with_check(
+        &mut self,
+        challenge: ConfirmationChallenge,
+        actor: Actor,
+        check_owner: impl FnOnce() -> Result<(), FilesError>,
+    ) -> Result<OperationResult, FilesError> {
+        if actor != Actor::User {
+            return Err(FilesError::new(FilesErrorKind::PermissionRequired));
+        }
+        let (nonce, transaction_id, target) = challenge.binding();
+        // An attempted confirmation is spent even if the provider cannot
+        // enter its operation scope. Retrying requires a new user decision.
+        let pending = self
+            .pending_confirmations
+            .remove(&nonce)
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
+        if pending.transaction_id != transaction_id || pending.target != target {
+            return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
+        }
+        self.with_operation(|service| service.confirm_permanent_delete(pending, actor, check_owner))
     }
 }
 
@@ -545,7 +569,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.write_file(&location, contents) {
             Ok(entry) => {
@@ -579,8 +603,11 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
-        match self.provider.read_file(&location, crate::MAX_PREVIEW_BYTES) {
+        self.begin_operation(&intent)?;
+        match self
+            .provider
+            .read_file_for_resource(&location, source.id, crate::MAX_PREVIEW_BYTES)
+        {
             Ok(contents) if contents.len() <= crate::MAX_PREVIEW_BYTES => {
                 let result = self.success(&intent, vec![source.id], HookStatus::NotApplicable);
                 Ok((contents, result))
@@ -619,7 +646,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         let Some(workspace) = self.workspace.as_mut() else {
             self.failure(
@@ -660,7 +687,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         let Some(workspace) = self.workspace.as_mut() else {
             self.failure(
@@ -706,7 +733,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.set_tags(&location, &normalized) {
             Ok(entry) => {
@@ -748,11 +775,10 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::DestinationAbsent);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.create_folder(parent, name) {
             Ok(entry) => {
-                intent.affected.push(entry.id);
                 let result = self.success(&intent, vec![entry.id], checkpoint);
                 Ok((entry, result))
             }
@@ -782,7 +808,7 @@ where
             crate::OperationPrecondition::SourceExists,
             crate::OperationPrecondition::DestinationAbsent,
         ]);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.rename(&source_location, name) {
             Ok(entry) => {
@@ -868,7 +894,7 @@ where
             crate::OperationPrecondition::SourceExists,
             crate::OperationPrecondition::DestinationAbsent,
         ]);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.copy_cancellable(
             &source_location,
@@ -909,7 +935,7 @@ where
             crate::OperationPrecondition::SourceExists,
             crate::OperationPrecondition::DestinationAbsent,
         ]);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.move_item(&source_location, destination, name) {
             Ok(entry) => {
@@ -990,7 +1016,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::SourceExists);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self
             .provider
@@ -1053,7 +1079,7 @@ where
         intent
             .preconditions
             .push(crate::OperationPrecondition::DestinationAbsent);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = self.checkpoint_before(&intent);
         match self.provider.restore_to(trash_id, &destination) {
             Ok(entry) => {
@@ -1117,21 +1143,11 @@ where
 
     fn confirm_permanent_delete(
         &mut self,
-        challenge: ConfirmationChallenge,
+        pending: PendingConfirmation,
         actor: Actor,
+        check_owner: impl FnOnce() -> Result<(), FilesError>,
     ) -> Result<OperationResult, FilesError> {
         self.ensure_available()?;
-        if actor != Actor::User {
-            return Err(FilesError::new(FilesErrorKind::PermissionRequired));
-        }
-        let (nonce, transaction_id, target) = challenge.binding();
-        let pending = self
-            .pending_confirmations
-            .remove(&nonce)
-            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
-        if pending.transaction_id != transaction_id || pending.target != target {
-            return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
-        }
         let item = self
             .provider
             .list_trash()?
@@ -1140,15 +1156,25 @@ where
             .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
         self.authorize(CapabilityRight::PermanentDelete, &item.original_location)?;
         let mut intent = OperationIntent::new(OperationKind::PermanentDelete, actor);
-        intent.transaction_id = transaction_id;
+        intent.transaction_id = pending.transaction_id;
         intent.source = Some(item.original_location.clone());
         intent.affected.push(item.id);
         intent
             .preconditions
             .push(crate::OperationPrecondition::UserConfirmed);
-        self.begin_agent_operation(&intent)?;
+        self.begin_operation(&intent)?;
         let checkpoint = HookStatus::NotApplicable;
-        match self.provider.permanently_delete(pending.trash_id) {
+        let mut check_owner = Some(check_owner);
+        let mut admit = || {
+            let check = check_owner
+                .take()
+                .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
+            check()
+        };
+        match self
+            .provider
+            .permanently_delete_with_admission(pending.trash_id, &mut admit)
+        {
             Ok(()) => {
                 self.retire_delete_confirmations(pending.trash_id);
                 Ok(self.success(&intent, vec![item.id], checkpoint))
@@ -1247,7 +1273,7 @@ where
         }
         let contents = self
             .provider
-            .read_file(location, MAX_CHECKPOINT_CAPTURE_BYTES)
+            .read_file_for_resource(location, entry.id, MAX_CHECKPOINT_CAPTURE_BYTES)
             .map_err(|error| format!("Files checkpoint source read failed: {error:?}"))?;
         if contents.len() > MAX_CHECKPOINT_CAPTURE_BYTES {
             return Err("Files checkpoint source exceeds the 16 MiB host capture limit".into());
@@ -1260,11 +1286,15 @@ where
         }])
     }
 
-    fn begin_agent_operation(&mut self, intent: &OperationIntent) -> Result<(), FilesError> {
+    fn begin_operation(&mut self, intent: &OperationIntent) -> Result<(), FilesError> {
+        if intent.actor == Actor::App && intent.reversibility != Reversibility::NoMutation {
+            let _ = self.record_activity(intent, &intent.affected, ActivityOutcome::Started);
+            return Ok(());
+        }
         if intent.actor != Actor::Agent {
             return Ok(());
         }
-        match self.record_activity(intent, ActivityOutcome::Started) {
+        match self.record_activity(intent, &intent.affected, ActivityOutcome::Started) {
             HookStatus::Recorded => Ok(()),
             HookStatus::Unavailable => Err(FilesError::new(FilesErrorKind::ActivityUnavailable)),
             HookStatus::Failed(_) => Err(FilesError::new(FilesErrorKind::ActivityFailure)),
@@ -1278,7 +1308,7 @@ where
         affected: Vec<ResourceId>,
         checkpoint: HookStatus,
     ) -> OperationResult {
-        let activity = self.record_activity(intent, ActivityOutcome::Succeeded);
+        let activity = self.record_activity(intent, &affected, ActivityOutcome::Succeeded);
         OperationResult {
             transaction_id: intent.transaction_id,
             action_id: intent.kind.action_id(),
@@ -1291,12 +1321,21 @@ where
     }
 
     fn failure(&mut self, intent: &OperationIntent, error: &FilesError) {
-        let _ = self.record_activity(intent, ActivityOutcome::Failed(error.kind));
+        if intent.actor == Actor::App && intent.kind.requires_reconciliation(error.kind) {
+            // Preserve the started record until the owner can determine the outcome.
+            return;
+        }
+        let _ = self.record_activity(
+            intent,
+            &intent.affected,
+            ActivityOutcome::Failed(error.kind),
+        );
     }
 
     fn record_activity(
         &mut self,
         intent: &OperationIntent,
+        target_resources: &[ResourceId],
         outcome: ActivityOutcome,
     ) -> HookStatus {
         let Some(sink) = self.activity.as_mut() else {
@@ -1309,7 +1348,7 @@ where
             action_id: intent.kind.action_id(),
             source: intent.source.clone(),
             destination: intent.destination.clone(),
-            target_resources: intent.affected.clone(),
+            target_resources: target_resources.to_vec(),
             timestamp_epoch_seconds: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64),
@@ -1410,6 +1449,25 @@ mod tests {
     }
 
     #[test]
+    fn delete_confirmation_rechecks_launch_immediately_before_mutation() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let challenge = service.request_permanent_delete(trashed.id).unwrap();
+        assert_eq!(
+            service.confirm_permanent_delete_with_check(challenge.clone(), Actor::User, || {
+                Err(FilesError::new(FilesErrorKind::InvalidConfirmation))
+            })
+            .unwrap_err()
+            .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(
+            service.confirm_permanent_delete(challenge, Actor::User).unwrap_err().kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
+    }
+
+    #[test]
     fn a_previous_delete_confirmation_cannot_delete_a_retrashed_resource() {
         let (mut service, trashed) = trash_confirmation_fixture();
         let previous = service.request_permanent_delete(trashed.id).unwrap();
@@ -1447,11 +1505,10 @@ mod tests {
         );
 
         service.provider_mut().set_available();
-        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
-        service
-            .confirm_permanent_delete(challenge.clone(), Actor::User)
-            .unwrap();
-        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(
+            service.provider().list_trash().unwrap(),
+            vec![trashed.clone()]
+        );
         assert_eq!(
             service
                 .confirm_permanent_delete(challenge, Actor::User)
@@ -1459,6 +1516,15 @@ mod tests {
                 .kind,
             FilesErrorKind::InvalidConfirmation
         );
+        assert_eq!(
+            service.provider().list_trash().unwrap(),
+            vec![trashed.clone()]
+        );
+        let fresh = service.request_permanent_delete(trashed.id).unwrap();
+        service
+            .confirm_permanent_delete(fresh, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
     }
 
     #[test]

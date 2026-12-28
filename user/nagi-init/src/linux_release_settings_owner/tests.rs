@@ -139,6 +139,7 @@ struct Served {
     worker: Worker,
     app: UnixStream,
     mirrors: Receiver<LocaleMirrorRequest>,
+    committed: Receiver<ConfirmedSettingsCommit>,
     session: Session,
     /// Writing here makes the child's descriptor readable, as an exit does.
     child: UnixStream,
@@ -150,11 +151,13 @@ fn serve_scope(scope: &Scope) -> Served {
     let (child, child_fd) = UnixStream::pair().unwrap();
     let session = Session::default();
     let (mirrors, requests) = sync_channel(1);
+    let (publisher, committed) = sync_channel(2);
     let Ok(worker) = Worker::start(
         SettingsOwner {
             scope: Mutex::new(scope.clone()),
             session: session.clone(),
             mirrors,
+            publisher,
         },
         channel,
         move |owner, socket, stopped| {
@@ -167,6 +170,7 @@ fn serve_scope(scope: &Scope) -> Served {
         worker,
         app,
         mirrors: requests,
+        committed,
         session,
         child,
     }
@@ -231,6 +235,18 @@ fn a_child_saves_and_reads_back_its_settings() {
         served.ask(&replace(Some(1), &english)),
         outcome(SettingsOwnerWriteOutcome::Applied { revision: 2 })
     );
+    let (_, third) = encode_replacement(Some(&english), Locale::EnUs, ThemeMode::Light).unwrap();
+    assert_eq!(
+        served.ask(&replace(Some(2), &third)),
+        outcome(SettingsOwnerWriteOutcome::Applied { revision: 3 })
+    );
+    assert_eq!(
+        served.committed.try_iter().collect::<Vec<_>>(),
+        [
+            ConfirmedSettingsCommit::from_applied(1, &japanese).unwrap(),
+            ConfirmedSettingsCommit::from_applied(2, &english).unwrap(),
+        ]
+    );
     served.close();
 
     let mut reopened = serve_scope(&scope);
@@ -238,8 +254,8 @@ fn a_child_saves_and_reads_back_its_settings() {
         reopened.ask(&SettingsOwnerRequest::Read),
         SettingsOwnerReply::Snapshot {
             snapshot: Some(WireSnapshot {
-                revision: 2,
-                bytes: english,
+                revision: 3,
+                bytes: third,
             })
         }
     );
@@ -302,6 +318,53 @@ fn unsupported_values_are_rejected() {
     }
 }
 
+#[test]
+fn existing_profile_choices_can_change_without_replacing_legacy_display_fields() {
+    use codec::ProfileChoiceUpdate;
+    use nagi_settings_watch_contract::ModelPreference;
+
+    fn fixture(revision: u64, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = first(Locale::EnUs, ThemeMode::Light);
+        bytes.truncate(32);
+        bytes[16..24].copy_from_slice(&revision.to_le_bytes());
+        bytes[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes[28..32].copy_from_slice(&crc32c(payload).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    let old = fixture(1, br#"{"schema":1,"theme":"old-value","future":true}"#);
+    let replacement_with_other_change = fixture(
+        2,
+        br#"{"schema":1,"theme":"old-value","future":false,"notifications_enabled":true}"#,
+    );
+    for update in [
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Model(ModelPreference::Lite),
+    ] {
+        let mut scope = Scope::new(Some(snapshot(1, old.clone())));
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &replacement_with_other_change),
+            SettingsOwnerWriteOutcome::Rejected
+        );
+        assert_eq!(scope.writes(), 0);
+        let (_, next) =
+            codec::encode_update(Some(&old), Locale::JaJp, ThemeMode::Dark, Some(update)).unwrap();
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &next),
+            SettingsOwnerWriteOutcome::Applied { revision: 2 }
+        );
+        assert_eq!(scope.current().unwrap().bytes, next);
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &next),
+            SettingsOwnerWriteOutcome::Conflict {
+                current_revision: Some(2)
+            }
+        );
+        assert_eq!(scope.writes(), 1);
+    }
+}
+
 fn crc32c(payload: &[u8]) -> u32 {
     !payload.iter().fold(!0, |crc, &byte| {
         (0..8).fold(crc ^ u32::from(byte), |crc, _| {
@@ -330,6 +393,20 @@ fn write_results_keep_their_meaning() {
         let mut scope = Scope::new(Some(snapshot(1, old.clone()))).fail(fault);
         assert_eq!(replace_snapshot(&mut scope, Some(1), &next), expected);
         assert_eq!(scope.writes(), writes);
+    }
+
+    // The storage operation can stop before writing, or the scope can
+    // fail after the write. Neither outcome enters the confirmed queue.
+    for (fault, stored) in [(Fault::Unknown, &old), (Fault::ScopeAfter, &next)] {
+        let unknown = Scope::new(Some(snapshot(1, old.clone()))).fail(fault);
+        let mut served = serve_scope(&unknown);
+        assert_eq!(
+            served.ask(&replace(Some(1), &next)),
+            outcome(SettingsOwnerWriteOutcome::OutcomeUnknown)
+        );
+        assert!(served.committed.try_recv().is_err());
+        assert_eq!(&unknown.current().unwrap().bytes, stored);
+        served.close();
     }
 
     // Another writer got there first.

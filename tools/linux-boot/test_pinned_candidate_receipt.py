@@ -47,7 +47,25 @@ class PinnedReceiptTests(unittest.TestCase):
             extra_serial["ja"]["identity_lifecycle"]["pointer"]["initial_boot"]["serial"] = "ignored log"
             with self.assertRaisesRegex(ValueError, "Identity lifecycle observation"):
                 complete(path, 101, 1, "success", build, extra_serial, pins, include_home=True)
-            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            with self.assertRaisesRegex(ValueError, "Profile Settings"):
+                complete(path, 101, 1, "success", build, flows, pins, include_home=True,
+                         profile_settings=True)
+            for locale, flow in flows.items():
+                flow["profile_settings"] = {route: {
+                    "language": {"en": "en-US", "ja": "ja-JP"}[locale],
+                    "notifications": True, "model": "standard", "theme": "dark",
+                    "revision": 3, "same_data_reboot": True,
+                } for route in ("keyboard", "pointer")}
+            bad = deepcopy(flows)
+            bad["ja"]["profile_settings"]["pointer"]["same_data_reboot"] = False
+            with self.assertRaisesRegex(ValueError, "same-Data reboot"):
+                complete(path, 101, 1, "success", build, bad, pins, include_home=True,
+                         profile_settings=True)
+            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True,
+                              profile_settings=True)
+            self.assertEqual(result["profile_settings"], {
+                locale: flows[locale]["profile_settings"] for locale in flows
+            })
             self.assertEqual(result["boot_media"], {locale: BOOT_MEDIA for locale in flows})
             self.assertEqual(result["identity_lifecycle"], {
                 locale: flows[locale]["identity_lifecycle"] for locale in flows

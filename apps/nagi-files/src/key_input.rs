@@ -52,6 +52,7 @@ pub(crate) enum BrokeredFilesKeyAction {
     CopyTo(Location),
     Duplicate,
     Search(String),
+    RequestPermanentDelete(ResourceId),
 }
 
 #[derive(Debug)]
@@ -139,7 +140,8 @@ impl FilesKeys {
             BrokeredFilesKeyAction::Shared(action) => action,
             BrokeredFilesKeyAction::CopyTo(_)
             | BrokeredFilesKeyAction::Duplicate
-            | BrokeredFilesKeyAction::Search(_) => {
+            | BrokeredFilesKeyAction::Search(_)
+            | BrokeredFilesKeyAction::RequestPermanentDelete(_) => {
                 FilesKeyAction::Ignored
             }
         }
@@ -205,6 +207,12 @@ impl FilesKeys {
                     self.trash_row = edge_row(trash.len(), event.code == END);
                     Shared(Public::Redraw)
                 }
+                DELETE if allow_brokered_actions => self
+                    .trash_selection(trash)
+                    .map_or(
+                        Shared(Public::Ignored),
+                        BrokeredFilesKeyAction::RequestPermanentDelete,
+                    ),
                 ENTER | KEYPAD_ENTER => self
                     .trash_selection(trash)
                     .map_or(Shared(Public::Ignored), |id| Shared(Public::Restore(id))),

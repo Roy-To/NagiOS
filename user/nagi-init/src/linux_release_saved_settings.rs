@@ -1,25 +1,94 @@
 //! What the release Desktop takes from the owner's saved Settings.
 
 use std::io;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use nagi_localization::Locale;
 
+use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
 use crate::settings_store::preferences::{
-    Preferences, ReadPreferences, SettingsSnapshotScope, SettingsStore,
+    ConfirmedSettingsCommit, Preferences, PreferencesError, ProfileSettingsWatch, ReadPreferences,
 };
+
+// Cursors live only inside the authenticated Desktop owner process. Within
+// that process a closed or revoked owner never reuses its stream identity.
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct SessionSettings {
+    current: Preferences,
+    watch: Option<ProfileSettingsWatch<AuthorizedProfileSnapshot>>,
+    committed: Receiver<ConfirmedSettingsCommit>,
+    publisher: SyncSender<ConfirmedSettingsCommit>,
+}
+
+impl SessionSettings {
+    pub(super) fn new(locale: Locale) -> Self {
+        let (publisher, committed) = sync_channel(32);
+        Self {
+            current: Preferences {
+                locale,
+                theme: nagi_ui::ThemeMode::Light,
+            },
+            watch: None,
+            committed,
+            publisher,
+        }
+    }
+
+    pub(super) fn publisher(&self) -> SyncSender<ConfirmedSettingsCommit> {
+        self.publisher.clone()
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        issue_scope: impl FnOnce() -> Option<AuthorizedProfileSnapshot>,
+        login_locale: impl FnOnce() -> Option<Locale>,
+        mirror: impl FnOnce(Locale) -> io::Result<()>,
+    ) -> Preferences {
+        let commits: Vec<_> = self.committed.try_iter().collect();
+        let saved = if let Some(watch) = self.watch.as_mut() {
+            let observed = watch.refresh_confirmed(&commits);
+            if observed.is_err() {
+                self.watch = None;
+            }
+            Some(observed)
+        } else {
+            issue_scope().map(|scope| self.open_watch(scope))
+        };
+        self.current = apply(self.current, saved, login_locale, mirror);
+        self.current
+    }
+
+    fn open_watch(
+        &mut self,
+        scope: AuthorizedProfileSnapshot,
+    ) -> Result<ReadPreferences, PreferencesError> {
+        let stream = NEXT_STREAM
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1)
+            })
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or(PreferencesError::Unavailable)?;
+        let (watch, saved) = ProfileSettingsWatch::open(scope, stream, self.current.locale)?;
+        self.watch = Some(watch);
+        Ok(saved)
+    }
+}
 
 /// Read the saved Settings after sign-in or after Settings closed. Anything
 /// missing or unreadable leaves the matching value in `current`.
 ///
 /// The login screen reads its own copy of the language. If that copy differs
 /// from the saved language, as after a failed copy, write it again.
-pub(super) fn refresh<Scope: SettingsSnapshotScope>(
+fn apply(
     current: Preferences,
-    scope: Option<Scope>,
+    saved: Option<Result<ReadPreferences, PreferencesError>>,
     login_locale: impl FnOnce() -> Option<Locale>,
     mirror: impl FnOnce(Locale) -> io::Result<()>,
 ) -> Preferences {
-    let saved = scope.map(|scope| SettingsStore::new(scope).reload());
     let (preferences, invalid_locale, invalid_theme) = match saved {
         Some(Ok(ReadPreferences::Restored {
             preferences,
@@ -60,6 +129,7 @@ fn log(message: &str) {
 mod tests {
     use super::*;
     use crate::settings_store::codec::encode_replacement;
+    use crate::settings_store::preferences::{SettingsSnapshotScope, SettingsStore};
     use nagi_model::ObjectId;
     use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
     use nagi_ui::ThemeMode;
@@ -73,6 +143,16 @@ mod tests {
         locale: Locale::JaJp,
         theme: ThemeMode::Dark,
     };
+
+    fn refresh<Scope: SettingsSnapshotScope>(
+        current: Preferences,
+        scope: Option<Scope>,
+        login_locale: impl FnOnce() -> Option<Locale>,
+        mirror: impl FnOnce(Locale) -> io::Result<()>,
+    ) -> Preferences {
+        let saved = scope.map(|scope| SettingsStore::new(scope).reload());
+        apply(current, saved, login_locale, mirror)
+    }
 
     struct Stored(Result<Option<Vec<u8>>, ()>);
 

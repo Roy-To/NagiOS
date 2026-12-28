@@ -49,6 +49,7 @@ impl SnapshotStorage for IssuedSnapshot {
 struct IssuedSettingsScope {
     storage: IssuedSnapshot,
     callbacks: usize,
+    denied: bool,
 }
 
 impl SettingsSnapshotScope for IssuedSettingsScope {
@@ -60,6 +61,9 @@ impl SettingsSnapshotScope for IssuedSettingsScope {
         F: FnOnce(ObjectId, &mut dyn SnapshotStorage<Error = Self::StorageError>) -> R,
     {
         self.callbacks += 1;
+        if self.denied {
+            return Err(());
+        }
         Ok(operation(OWNER_KEY, &mut self.storage))
     }
 }
@@ -73,7 +77,7 @@ fn saves_and_reopens_the_issued_settings_object() {
         Ok(ReadPreferences::Missing)
     );
     assert_eq!(
-        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Ok(Revision::new(1).unwrap())
     );
 
@@ -88,7 +92,7 @@ fn saves_and_reopens_the_issued_settings_object() {
     );
     assert_eq!(storage.writes, 1);
     assert_eq!(
-        reopened.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        reopened.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Ok(Revision::new(2).unwrap())
     );
 }
@@ -191,13 +195,15 @@ fn conflict_requires_reload_before_another_write() {
     let mut stale = ObservedPreferences::default();
     first.reload(OWNER_KEY, &storage).unwrap();
     stale.reload(OWNER_KEY, &storage).unwrap();
-    first.save(OWNER_KEY, &mut storage, DARK_JAPANESE).unwrap();
+    first
+        .save(OWNER_KEY, &mut storage, DARK_JAPANESE, None)
+        .unwrap();
     assert_eq!(
-        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::Conflict)
     );
     assert_eq!(
-        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        stale.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::ReloadRequired)
     );
     assert_eq!(storage.writes, 2);
@@ -212,11 +218,11 @@ fn visible_bytes_do_not_turn_an_unknown_save_into_success() {
     let mut settings = ObservedPreferences::default();
     settings.reload(OWNER_KEY, &storage).unwrap();
     assert_eq!(
-        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::OutcomeUnknown)
     );
     assert_eq!(
-        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+        settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
         Err(PreferencesError::ReloadRequired)
     );
     assert_eq!(
@@ -247,9 +253,212 @@ fn invalid_snapshot_cannot_be_replaced_as_if_missing() {
         let mut settings = ObservedPreferences::default();
         assert_eq!(settings.reload(OWNER_KEY, &storage), Err(error));
         assert_eq!(
-            settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE),
+            settings.save(OWNER_KEY, &mut storage, DARK_JAPANESE, None),
             Err(PreferencesError::ReloadRequired)
         );
         assert_eq!(storage.writes, 0);
     }
+}
+
+#[test]
+fn reads_and_writes_profile_choices_through_the_same_issued_snapshot() {
+    let mut store = SettingsStore::new(IssuedSettingsScope::default());
+    let defaults = Settings {
+        language: Language::JaJp,
+        notifications: false,
+        model: ModelPreference::Automatic,
+    };
+    assert_eq!(store.read_profile_settings(Locale::JaJp), Ok(defaults));
+    assert_eq!(store.save(DARK_JAPANESE), Ok(Revision::new(1).unwrap()));
+
+    let mut reopened = SettingsStore::new(store.scope);
+    assert_eq!(reopened.read_profile_settings(Locale::EnUs), Ok(defaults));
+    assert_eq!(
+        reopened.save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true)),
+        Ok(Revision::new(2).unwrap())
+    );
+    assert_eq!(
+        reopened.save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite)
+        ),
+        Ok(Revision::new(3).unwrap())
+    );
+
+    let mut restarted = SettingsStore::new(reopened.scope);
+    assert_eq!(
+        restarted.read_profile_settings(Locale::EnUs),
+        Ok(Settings {
+            language: Language::JaJp,
+            notifications: true,
+            model: ModelPreference::Lite,
+        })
+    );
+    assert_eq!(
+        restarted.reload(),
+        Ok(ReadPreferences::Restored {
+            preferences: DARK_JAPANESE,
+            invalid_locale: false,
+            invalid_theme: false,
+        })
+    );
+}
+
+#[test]
+fn unknown_profile_choice_write_needs_canonical_readback_before_saving() {
+    let mut store = SettingsStore::new(IssuedSettingsScope::default());
+    store.read_profile_settings(Locale::EnUs).unwrap();
+    store.scope.storage.publish_unknown = true;
+    let update = ProfileChoiceUpdate::Model(ModelPreference::Standard);
+    assert_eq!(
+        store.save_profile_choice(Locale::EnUs, update),
+        Err(PreferencesError::OutcomeUnknown)
+    );
+    assert_eq!(
+        store.save_profile_choice(Locale::EnUs, update),
+        Err(PreferencesError::ReloadRequired)
+    );
+    assert_eq!(store.scope.storage.writes, 1);
+    assert_eq!(
+        store.read_profile_settings(Locale::EnUs).unwrap().model,
+        ModelPreference::Standard
+    );
+}
+
+#[test]
+fn the_profile_watch_publishes_only_authorized_committed_values() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(7).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    watch.store.save(DARK_JAPANESE).unwrap();
+    watch.refresh_preferences().unwrap();
+    watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    watch.refresh_preferences().unwrap();
+    watch.store.scope.storage.publish_unknown = true;
+    assert_eq!(
+        watch.store.save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite)
+        ),
+        Err(PreferencesError::OutcomeUnknown)
+    );
+    watch.store.scope.denied = true;
+    assert_eq!(
+        watch.changes_since(initial.cursor),
+        Err(PreferencesError::Unavailable)
+    );
+    watch.store.scope.denied = false;
+    let Changes::Events(events) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("expected one ordered stream of changes");
+    };
+    assert_eq!(
+        events.iter().map(|event| event.update).collect::<Vec<_>>(),
+        vec![
+            Update::Language(Language::JaJp),
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite)
+        ]
+    );
+    let current = watch.snapshot().unwrap().cursor;
+    assert_eq!(watch.changes_since(current), Ok(Changes::Events(vec![])));
+
+    let (mut reopened, _) =
+        ProfileSettingsWatch::open(watch.store.scope, NonZeroU64::new(8).unwrap(), Locale::EnUs)
+            .unwrap();
+    assert_eq!(
+        reopened.changes_since(current),
+        Ok(Changes::Resnapshot(reopened.snapshot().unwrap()))
+    );
+}
+
+#[test]
+fn a_gap_in_storage_revisions_requires_a_fresh_profile_snapshot() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(9).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    for enabled in [true, false] {
+        watch
+            .store
+            .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(enabled))
+            .unwrap();
+    }
+
+    let Changes::Resnapshot(replacement) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("two unseen saves must not look like an uninterrupted stream");
+    };
+    assert_ne!(replacement.cursor, initial.cursor);
+    assert_eq!(replacement.settings, initial.settings);
+    assert_eq!(
+        watch.changes_since(replacement.cursor),
+        Ok(Changes::Events(vec![]))
+    );
+
+    watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    let Changes::Events(updates) = watch.changes_since(replacement.cursor).unwrap() else {
+        panic!("a consecutive save should continue the stream");
+    };
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].update, Update::Notifications(true));
+    assert!(matches!(
+        watch.changes_since(initial.cursor),
+        Ok(Changes::Resnapshot(_))
+    ));
+}
+
+#[test]
+fn consecutive_confirmed_saves_replay_in_owner_order_after_one_authorized_read() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(10).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let before = watch.snapshot().unwrap();
+    let mut commits = Vec::new();
+    for choice in [
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        ProfileChoiceUpdate::Notifications(false),
+    ] {
+        let revision = watch
+            .store
+            .save_profile_choice(Locale::EnUs, choice)
+            .unwrap();
+        let snapshot = watch.store.scope.storage.snapshot.as_ref().unwrap();
+        commits
+            .push(ConfirmedSettingsCommit::from_applied(revision.get(), &snapshot.bytes).unwrap());
+    }
+    watch.store.scope.denied = true;
+    assert_eq!(
+        watch.refresh_confirmed(&commits),
+        Err(PreferencesError::Unavailable)
+    );
+    assert_eq!(watch.changes.snapshot(), before);
+    watch.store.scope.denied = false;
+    watch.refresh_confirmed(&commits).unwrap();
+    let Changes::Events(events) = watch.changes_since(before.cursor).unwrap() else {
+        panic!("a complete confirmed sequence should replay each effective change");
+    };
+    assert_eq!(
+        events.iter().map(|event| event.update).collect::<Vec<_>>(),
+        [
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite),
+            Update::Notifications(false),
+        ]
+    );
 }

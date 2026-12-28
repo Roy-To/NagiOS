@@ -22,7 +22,10 @@ use nagi_settings_owner_channel::{
 };
 
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
-use crate::settings_store::{codec, preferences::SettingsSnapshotScope};
+use crate::settings_store::{
+    codec,
+    preferences::{ConfirmedSettingsCommit, SettingsSnapshotScope},
+};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
@@ -36,6 +39,7 @@ pub(super) struct SettingsOwner<Scope, Session> {
     scope: Mutex<Scope>,
     session: Session,
     mirrors: SyncSender<LocaleMirrorRequest>,
+    publisher: SyncSender<ConfirmedSettingsCommit>,
 }
 
 const MIRROR_QUEUED: u8 = 0;
@@ -69,6 +73,7 @@ pub(super) fn start(
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    publisher: SyncSender<ConfirmedSettingsCommit>,
 ) -> Result<(SettingsBroker, Receiver<LocaleMirrorRequest>), Arc<ReleaseSettingsOwner>> {
     let (mirrors, requests) = sync_channel(1);
     SettingsBroker::start(
@@ -76,6 +81,7 @@ pub(super) fn start(
             scope: Mutex::new(snapshot),
             session,
             mirrors,
+            publisher,
         },
         channel,
         move |owner, socket, stopped| {
@@ -120,9 +126,17 @@ fn serve<Scope: SettingsSnapshotScope, Session: LiveSession>(
             SettingsOwnerRequest::Replace {
                 expected_revision,
                 bytes,
-            } => SettingsOwnerReply::WriteOutcome {
-                outcome: replace_snapshot(&mut *scope, expected_revision, &bytes),
-            },
+            } => {
+                let outcome = replace_snapshot(&mut *scope, expected_revision, &bytes);
+                if let SettingsOwnerWriteOutcome::Applied { revision } = outcome {
+                    if let Some(commit) = ConfirmedSettingsCommit::from_applied(revision, &bytes) {
+                        // A full queue cannot delay the Settings reply. A
+                        // missed revision forces the owner to resnapshot.
+                        let _ = owner.publisher.try_send(commit);
+                    }
+                }
+                SettingsOwnerReply::WriteOutcome { outcome }
+            }
             SettingsOwnerRequest::MirrorStoredLocale => match stored_locale(&mut *scope) {
                 Some(locale) if mirror_locale(&io, &owner.mirrors, locale)? => {
                     SettingsOwnerReply::Mirrored {
@@ -156,24 +170,40 @@ fn read_snapshot(scope: &mut impl SettingsSnapshotScope) -> SettingsOwnerReply {
     }
 }
 
-/// Store only a complete, valid snapshot that directly follows the expected
-/// revision. Storage still compares that revision with the current one.
+/// Store only a valid successor of the expected revision. A choice-only
+/// update may carry unchanged display fields from a legacy snapshot.
 fn replace_snapshot(
     scope: &mut impl SettingsSnapshotScope,
     expected: Option<u64>,
     bytes: &[u8],
 ) -> SettingsOwnerWriteOutcome {
     let next = expected.unwrap_or(0).checked_add(1);
-    let valid = codec::decode(bytes).is_ok_and(|decoded| {
-        Some(decoded.revision.get()) == next && !decoded.invalid_locale && !decoded.invalid_theme
-    });
+    let Ok(decoded) = codec::decode(bytes) else {
+        return SettingsOwnerWriteOutcome::Rejected;
+    };
     let expected = expected.map(Revision::new);
-    if !valid || expected == Some(None) {
+    if Some(decoded.revision.get()) != next || expected == Some(None) {
         return SettingsOwnerWriteOutcome::Rejected;
     }
     let expected = expected.flatten();
     let mut started = false;
     let outcome = scope.with_settings_storage(|key, storage| {
+        if decoded.invalid_locale || decoded.invalid_theme {
+            let Ok(current) = storage.read(key) else {
+                return SettingsOwnerWriteOutcome::NotApplied;
+            };
+            let current_revision = current.as_ref().map(|snapshot| snapshot.revision);
+            if current_revision != expected {
+                return SettingsOwnerWriteOutcome::Conflict {
+                    current_revision: current_revision.map(Revision::get),
+                };
+            }
+            if !current
+                .is_some_and(|snapshot| only_profile_choice_changed(&snapshot.bytes, &decoded))
+            {
+                return SettingsOwnerWriteOutcome::Rejected;
+            }
+        }
         started = true;
         match storage.compare_and_replace(key, expected, bytes) {
             ConditionalWriteOutcome::Applied { revision } => SettingsOwnerWriteOutcome::Applied {
@@ -195,6 +225,29 @@ fn replace_snapshot(
     } else {
         SettingsOwnerWriteOutcome::NotApplied
     })
+}
+
+/// The owner permits a legacy invalid display field to survive a Profile
+/// choice update only when everything except that one choice is unchanged.
+fn only_profile_choice_changed(current: &[u8], replacement: &codec::DecodedSettings<'_>) -> bool {
+    let Ok(current) = codec::decode(current) else {
+        return false;
+    };
+    let Ok(mut saved) =
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(current.payload)
+    else {
+        return false;
+    };
+    let Ok(mut next) =
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(replacement.payload)
+    else {
+        return false;
+    };
+    let notifications_changed =
+        saved.remove(codec::NOTIFICATIONS_ENABLED) != next.remove(codec::NOTIFICATIONS_ENABLED);
+    let model_changed =
+        saved.remove(codec::MODEL_PREFERENCE) != next.remove(codec::MODEL_PREFERENCE);
+    notifications_changed != model_changed && saved == next
 }
 
 /// The locale in the stored snapshot, never one that the app claims.

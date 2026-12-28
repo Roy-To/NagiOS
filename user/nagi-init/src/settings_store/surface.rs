@@ -151,7 +151,9 @@ impl<'a, S: PreferencesPersistence> SettingsSurface<'a, S> {
             SettingsAction::Redraw => SettingsSurfaceAction::Redraw(self.preferences()),
             SettingsAction::Close => SettingsSurfaceAction::Close,
             SettingsAction::ChangePassword => SettingsSurfaceAction::PasswordChangeRequested,
-            action @ (SettingsAction::Save(_) | SettingsAction::Reload) => {
+            action @ (SettingsAction::Save(_)
+            | SettingsAction::SaveProfileChoice(_)
+            | SettingsAction::Reload) => {
                 self.session.update(action, &mut self.panel);
                 SettingsSurfaceAction::Redraw(self.preferences())
             }

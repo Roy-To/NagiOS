@@ -57,6 +57,9 @@ pub enum Request {
     Trash {
         resource: Reference,
     },
+    RequestPermanentDelete {
+        trash_id: String,
+    },
     Restore {
         trash_id: String,
         #[serde(default)]
@@ -100,6 +103,7 @@ pub enum Reply {
     Trashed {
         id: String,
     },
+    PermanentlyDeleted,
     ReconciliationRequired,
     Rejected,
 }

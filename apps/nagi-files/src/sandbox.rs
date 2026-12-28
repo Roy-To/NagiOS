@@ -141,6 +141,48 @@ impl SandboxProvider {
         resource_id(&resource_path, metadata)
     }
 
+    fn read_file_with_expected_resource(
+        &self,
+        location: &Location,
+        expected: Option<ResourceId>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        let (parent, name) = self.public_parent(location)?;
+        let metadata = parent.symlink_metadata(&name).map_err(map_io_error)?;
+        let relative = Path::new(location.as_str());
+        let listed_id = self.resource_id(relative, &metadata);
+        if expected.is_some_and(|id| id != listed_id) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
+        }
+        if metadata.file_type().is_symlink() {
+            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(location.clone()));
+        }
+        self.ensure_path_mount(&parent, &name, &metadata)?;
+        if !metadata.is_file() {
+            return Err(FilesError::new(FilesErrorKind::IsDirectory).at(location.clone()));
+        }
+        if metadata.len() > max_bytes as u64 {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        let file = open_read_file(&parent, &name).map_err(|error| error.at(location.clone()))?;
+        let opened = file.metadata().map_err(map_io_error)?;
+        self.ensure_file_mount(&file)?;
+        if !opened.is_file()
+            || self.resource_id(relative, &opened) != listed_id
+            || (expected.is_some() && !same_file_identity(&opened, &metadata))
+        {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
+        }
+        let mut contents = Vec::new();
+        file.take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut contents)
+            .map_err(map_io_error)?;
+        if contents.len() > max_bytes {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        Ok(contents)
+    }
+
     fn ensure_path_mount(
         &self,
         parent: &Dir,
@@ -942,35 +984,16 @@ impl FilesystemProvider for SandboxProvider {
     }
 
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {
-        let (parent, name) = self.public_parent(location)?;
-        let metadata = parent.symlink_metadata(&name).map_err(map_io_error)?;
-        if metadata.file_type().is_symlink() {
-            return Err(FilesError::new(FilesErrorKind::SymlinkNotAllowed).at(location.clone()));
-        }
-        self.ensure_path_mount(&parent, &name, &metadata)?;
-        if !metadata.is_file() {
-            return Err(FilesError::new(FilesErrorKind::IsDirectory).at(location.clone()));
-        }
-        if metadata.len() > max_bytes as u64 {
-            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
-        }
-        let file = open_read_file(&parent, &name).map_err(|error| error.at(location.clone()))?;
-        let opened = file.metadata().map_err(map_io_error)?;
-        self.ensure_file_mount(&file)?;
-        if !opened.is_file()
-            || self.resource_id(Path::new(location.as_str()), &opened)
-                != self.resource_id(Path::new(location.as_str()), &metadata)
-        {
-            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
-        }
-        let mut contents = Vec::new();
-        file.take(max_bytes.saturating_add(1) as u64)
-            .read_to_end(&mut contents)
-            .map_err(map_io_error)?;
-        if contents.len() > max_bytes {
-            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
-        }
-        Ok(contents)
+        self.read_file_with_expected_resource(location, None, max_bytes)
+    }
+
+    fn read_file_for_resource(
+        &self,
+        location: &Location,
+        id: ResourceId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        self.read_file_with_expected_resource(location, Some(id), max_bytes)
     }
 
     fn write_file(
