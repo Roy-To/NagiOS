@@ -74,3 +74,29 @@ The schema version refers to this display format. Section lengths and declared
 grant counts imply no signature verification, trust, authority or launchability.
 Usage errors exit 2. Unreadable, oversized or malformed input exits 1 with
 diagnostics on stderr. JSON mode also rejects non-UTF-8 output fields.
+
+## Run the real Hello Nagi sample on a host
+
+From the checkout root on macOS, Linux or Windows, use Python 3.10+ and the
+repository's pinned Rust toolchain. On Windows use `python` if necessary.
+If the locked dependencies are not cached yet, prepare them once with
+`cargo fetch --locked --manifest-path tools/nagi-pkg/Cargo.toml`.
+
+```sh
+python3 -B tools/nagi-pkg/check_hello.py
+```
+
+The script builds the sample stager and the CLI with locked dependencies
+and Cargo offline mode. It reuses `out/ndp-host/target` for build artifacts.
+The staged inputs and packages live in a fresh temporary directory.
+A successful run exits zero and prints a JSON summary with
+`host_round_trip` set to `passed` and `target_acceptance` set to `not_run`.
+
+The check compares both unsigned packaging paths against the actual NAPP
+from the SDK sample. The legacy sample has extra surface declarations and a
+license section, so the two containers need not be byte-identical. It also
+checks that a modified payload fails comparison and that a second build
+cannot overwrite the existing unsigned output.
+
+This runs the host tools only. It neither installs nor launches the sample.
+The Level 0 library still needs its own entrypoint payload.
