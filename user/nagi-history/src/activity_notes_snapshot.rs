@@ -42,6 +42,11 @@ impl NotesActivitySnapshot {
         Ok(id)
     }
 
+    /// The most recently appended edit, in journal order.
+    pub fn latest(&self) -> Option<ActivityEvent> {
+        self.get(EventId::new(self.edits.len() as u64).ok()?)
+    }
+
     pub fn get(&self, id: EventId) -> Option<ActivityEvent> {
         let index = usize::try_from(id.get().checked_sub(1)?).ok()?;
         let edit = self.edits.get(index)?;
@@ -121,6 +126,7 @@ mod tests {
             note: ObjectId(5),
             time: Timestamp::new(-1, 42).unwrap(),
         };
+        assert!(snapshot.latest().is_none());
         let id = snapshot.append(first).unwrap();
         let saved = snapshot.encode();
         let mut restored = NotesActivitySnapshot::decode(&saved).unwrap();
@@ -129,7 +135,15 @@ mod tests {
             restored.get(id).unwrap().targets().collect::<Vec<_>>(),
             [first.note]
         );
-        assert_eq!(restored.append(first).unwrap().get(), 2);
+        assert_eq!(restored.latest().unwrap().id(), id);
+        let next = restored
+            .append(NotesEdit {
+                time: Timestamp::new(-2, 0).unwrap(),
+                ..first
+            })
+            .unwrap();
+        assert_eq!(next.get(), 2);
+        assert_eq!(restored.latest().unwrap().id(), next);
         assert!(NotesActivitySnapshot::decode(&saved[..saved.len() - 1]).is_err());
         let mut corrupt = saved;
         corrupt[0] = 0;
