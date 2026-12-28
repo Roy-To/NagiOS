@@ -23,6 +23,80 @@ IDENTITY = {"source": SOURCE, "artifacts": {
 }}
 
 
+def search_prompt_frame(focused=28, *, capability_caption=True, button_y=105):
+    pixels = bytearray(bytes((255, 255, 255)) * 320 * 200)
+    focus = bytes((0, 116, 108))
+    ink = bytes((25, 37, 43))
+
+    def paint(x, y, rgb):
+        offset = (y * 320 + x) * 3
+        pixels[offset:offset + 3] = rgb
+
+    for x in range(focused, focused + 116):
+        paint(x, button_y, focus)
+        paint(x, button_y + 23, focus)
+    for y in range(button_y, button_y + 24):
+        paint(focused, y, focus)
+        paint(focused + 115, y, focus)
+    if capability_caption:
+        paint(30, 83, ink)
+    return b"P6\n320 200\n255\n" + pixels
+
+
+class FilesSearchConsentTests(unittest.TestCase):
+    def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
+        deny = search_prompt_frame()
+        allow = search_prompt_frame(156)
+        self.assertTrue(scenarios.files_search_prompt(deny))
+        self.assertFalse(scenarios.files_search_prompt(deny, allow_focused=True))
+        self.assertTrue(scenarios.files_search_prompt(allow, allow_focused=True))
+        self.assertFalse(scenarios.files_search_prompt(allow))
+        for other in (
+            b"invalid",
+            search_prompt_frame(capability_caption=False),
+            search_prompt_frame(button_y=163),
+        ):
+            self.assertFalse(scenarios.files_search_prompt(other))
+
+    def scenario(self):
+        fixture = Mock()
+        frames = {
+            "search-denied": b"denied",
+            "search-match": b"match",
+            "search-no-match": b"no-match",
+            "search-match-repeated": b"match",
+        }
+        fixture.shot.side_effect = lambda guest, stage, description: frames.get(stage, b"other")
+        deny = search_prompt_frame()
+        allow = search_prompt_frame(156)
+        fixture.boot.return_value.ppm_frame.side_effect = [
+            deny, b"other", deny, allow, b"other", b"other", b"other", deny,
+        ]
+        return fixture, frames
+
+    def test_checks_deny_allow_once_and_confirm_again_after_reopen(self):
+        fixture, _ = self.scenario()
+        self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
+        fixture.boot.assert_called_once_with()
+        fixture.boot.return_value.stop.assert_called_once_with()
+
+    def test_rejects_a_match_indistinguishable_from_denial(self):
+        fixture, frames = self.scenario()
+        frames["search-denied"] = frames["search-match"]
+        self.assertFalse(all(scenarios.files_search_consent(fixture).values()))
+
+    def test_missing_reopened_prompt_fails_and_still_stops_the_guest(self):
+        fixture, _ = self.scenario()
+        deny = search_prompt_frame()
+        allow = search_prompt_frame(156)
+        fixture.boot.return_value.ppm_frame.side_effect = [
+            deny, b"other", deny, allow, b"other", b"other", b"other", b"other",
+        ]
+        with self.assertRaisesRegex(scenarios.FlowError, "search-new-launch"):
+            scenarios.files_search_consent(fixture)
+        fixture.boot.return_value.stop.assert_called_once_with()
+
+
 class ScenarioEvidenceTests(unittest.TestCase):
     def test_files_move_requires_the_same_inode(self):
         source = "z-m23-source"
