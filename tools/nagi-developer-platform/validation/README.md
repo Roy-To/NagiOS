@@ -172,11 +172,13 @@ public SDK crates of this checkout, including uncommitted changes. The generated
 caller settings such as `RUSTFLAGS` are not passed on.
 
 `status: passed` means that the build and the Manifest check passed. A missing Cargo, Git
-or `nagi-pkg` is `unavailable`. `package` is always `not_run`: `nagi-pkg build-hello`
-packages only the Hello Nagi identity, and `build-signed` signs with the first-party
-Developer Preview key, which the template contract does not allow. The template also
-produces a library, not an entrypoint artifact. This is a host result, not Nagi target
-acceptance.
+or `nagi-pkg` is `unavailable`. `package` stays `not_run` with `package_reason` set to
+`no_entrypoint_payload`. The template builds a library. It supplies no entrypoint
+artifact for [unsigned XAPP packaging](../../nagi-pkg/UNSIGNED.md).
+
+A separate host test passes the generator's manifest and synthetic bytes to
+`nagi-pkg build` and reads the container back with `nagi-pkg info`. It never
+executes those bytes or changes the template's package or target status.
 
 ## 仮定（PROVISIONAL）
 

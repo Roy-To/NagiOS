@@ -6,11 +6,14 @@ are skipped, never passed, when Cargo or the real `nagi-pkg` is not available.
 import json
 from pathlib import Path
 import shutil
+import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import external_build
+import generated_check
 import validate
 
 CARGO = shutil.which("cargo") is not None
@@ -52,6 +55,43 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(str(Path(directory) / "cargo"), env["CARGO_HOME"])
 
 
+@unittest.skipUnless(REAL_VALIDATOR, "nagi-pkg is not built; packaging was NOT tested")
+class SyntheticPackageTests(unittest.TestCase):
+    def test_generated_manifest_with_synthetic_payload(self):
+        generator = generated_check.load_generator()
+        inputs = dict(generated_check.DEFAULT_INPUTS, output_dir=external_build.PROJECT,
+                      sdk_rev="a" * 40)
+        files = generator.contract_module.preview(inputs)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / generated_check.MANIFEST_NAME
+            manifest.write_text(files[manifest.name], encoding="utf-8")
+            payload = root / "synthetic.bin"
+            data = bytes(range(256))
+            payload.write_bytes(data)
+            output = root / "demo.xapp"
+
+            def cli(*args):
+                return subprocess.run([validate.VALIDATOR, *args], cwd=root, timeout=30,
+                                      stdin=subprocess.DEVNULL, capture_output=True, check=True)
+
+            cli("build", manifest, payload, output)
+            info = cli("info", output).stdout.decode().split()
+            self.assertEqual(info, [inputs["app_id"], json.loads(files[manifest.name])["version"],
+                                    str(len(data))])
+            # XAPP v1: 24-byte header, flat manifest, executable and no other sections.
+            raw = output.read_bytes()
+            self.assertEqual(raw[:4], b"XAPP")
+            length, size, resources, schemas, license_size, signature = struct.unpack_from(
+                "<HIHHHH", raw, 8)
+            self.assertEqual((size, resources, schemas, license_size, signature),
+                             (len(data), 0, 0, 0, 0))
+            fields = raw[24:24 + length].decode().splitlines()
+            self.assertIn("entry=" + inputs["package_name"], fields)
+            self.assertFalse(any(line.startswith("grant=") for line in fields))
+            self.assertEqual(raw[24 + length:], data)
+
+
 @unittest.skipUnless(CARGO, "cargo is not on PATH; the external build was NOT run")
 class RealBuildTests(unittest.TestCase):
     def test_template_builds_from_the_public_sdk_alone(self):
@@ -59,6 +99,7 @@ class RealBuildTests(unittest.TestCase):
         self.assertTrue(result["built"], result)
         self.assertEqual("local_snapshot", result["sdk_source"])
         self.assertEqual(("not_run", "not_run"), (result["package"], result["target_acceptance"]))
+        self.assertEqual("no_entrypoint_payload", result["package_reason"])
         if not REAL_VALIDATOR:
             self.assertEqual("unavailable", result["status"])
             self.skipTest("nagi-pkg is not built; the Manifest was NOT validated")
