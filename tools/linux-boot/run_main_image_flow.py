@@ -311,25 +311,75 @@ class Guest:
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
 
 
-HOME_NOTIFICATION_LINES = {
-    "en": ("Identity service", "The identity service is ready."),
-    "ja": ("本人確認サービス", "本人確認サービスの準備ができました。"),
+# Reference glyph pixels rendered by the Desktop Painter at 320 × 200.
+# Within each row, the least significant bit is the leftmost pixel (x=4).
+HOME_NOTIFICATION_ROWS = {
+    "en": (
+        (  # Identity service
+            0x20000000000008202000080e,
+            0x1c380003a38f0022080021a38804,
+            0x22443000644080223c30f2644b04,
+            0x3e04209027c7002208202227cc84,
+            0x20420502048003c082022204884,
+            0x2244206024480020482122244884,
+            0x1c3870602387801c3070c2238f0e,
+            0x0,
+            0x0,
+        ),
+        (  # The identity service is ready.
+            0x200000000002000000200000000000082020000804000009f,
+            0x11203871d00780001c380003a38f0022080021a388000038084,
+            0x112c40883000430022443000644080223c30f2644b060044684,
+            0x113278f8100382003e04209027c7002208202227cc84007c984,
+            0x1e22440810040200020420502048003c0820222048840004884,
+            0x3102264881004020022442060244800204821222448840044884,
+            0x30e3c58701003c7001c3870602387801c3070c2238f0e0038884,
+            0x0,
+            0x0,
+        ),
+    ),
+    "ja": (
+        (  # 本人確認サービス
+            0x0,
+            0x10,
+            0xc4000447d9ff04010,
+            0x1f044000642fd7a040fe,
+            0x18074000fe3d8f206038,
+            0x800c3f8443f85e0a038,
+            0xc00400064198fb0a054,
+            0x12004000202f8fa111ff,
+            0x2187c000306f85631810,
+        ),
+        (  # 本人確認サービスの準備ができました。
+            0x0,
+            0x80000000000000000000010,
+            0x801010140c0621fc3f010000c4000447d9ff04010,
+            0x3e0107c1f07e320523fc7c1f044000642fd7a040fe,
+            0x4c01010380d02f9fb3f09218074000fe3d8f206038,
+            0xa40107c1f058291fb3f8920800c3f8443f85e0a038,
+            0x40101018008091fa3e88a0c00400064198fb0a054,
+            0x18142107c01018099fa7fc8e12004000202f8fa111ff,
+            0x14f21b0d4030700e9f6040642187c000306f85631810,
+        ),
+    ),
 }
+HOME_NOTIFICATION_INK = ((178, bytes((241, 244, 248))), (189, bytes((211, 221, 232))))
+
+
+def home_notification_strip_visible(pixel) -> bool:
+    return pixel is not None and all(pixel(319, y) == bytes((28, 36, 46)) for y in range(176, 200))
 
 
 def has_home_notification(frame: bytes, locale: str) -> bool:
     pixel = l9_surface_pixels(frame)
-    if pixel is None or not all(pixel(319, y) == bytes((28, 36, 46)) for y in range(176, 200)):
+    if not home_notification_strip_visible(pixel):
         return False
-    cell = 7 if locale == "en" else 10
-    title, body = HOME_NOTIFICATION_LINES[locale]
-    for line, top, ink in ((title, 178, bytes((241, 244, 248))),
-                           (body, 189, bytes((211, 221, 232)))):
-        painted = {
-            (x - 4) // cell
-            for y in range(top, top + 9) for x in range(4, 316) if pixel(x, y) == ink
-        }
-        if painted != {index for index, char in enumerate(line) if char != " "}:
+    for (top, ink), expected_rows in zip(HOME_NOTIFICATION_INK, HOME_NOTIFICATION_ROWS[locale]):
+        actual_rows = tuple(
+            sum(1 << (x - 4) for x in range(4, 316) if pixel(x, y) == ink)
+            for y in range(top, top + len(expected_rows))
+        )
+        if actual_rows != expected_rows:
             return False
     return True
 
@@ -564,7 +614,9 @@ class Flow:
         # Home currently closes with Escape even when Search was used by pointer.
         guest.keys("esc")
         self.shot(guest, "home-closed", "Home closed with Escape", require_stable=True)
-        if self.home_notification_display and has_home_notification(guest.ppm_frame(), self.locale):
+        if self.home_notification_display and home_notification_strip_visible(
+            l9_surface_pixels(guest.ppm_frame())
+        ):
             raise FlowError("the Home notification stayed visible after closing Home")
         self.home_close_input = "escape"
         self.home_search_observed = True

@@ -69,29 +69,46 @@ class HomeImageTests(unittest.TestCase):
 
 
     def test_notification_display_requires_both_localized_lines_in_the_home_strip(self):
-        for locale, title, body, cell in (
-            ("en", "Identity service", "The identity service is ready.", 7),
-            ("ja", "本人確認サービス", "本人確認サービスの準備ができました。", 10),
-        ):
+        for locale, cell in (("en", 7), ("ja", 10)):
             with self.subTest(locale=locale):
                 pixels = bytearray(320 * 200 * 3)
+
                 def set_pixel(x, y, color):
                     start = (y * 320 + x) * 3
-                    pixels[start:start + 3] = bytes(color)
+                    pixels[start:start + 3] = color
 
                 def frame():
                     return b"P6\n320 200\n255\n" + pixels
 
                 for y in range(176, 200):
-                    set_pixel(319, y, (28, 36, 46))
-                for y, line, color in ((178, title, (241, 244, 248)), (189, body, (211, 221, 232))):
-                    for index, char in enumerate(line):
-                        if char != " ":
-                            set_pixel(4 + cell * index, y, color)
+                    set_pixel(319, y, bytes((28, 36, 46)))
+                expected = flow.HOME_NOTIFICATION_ROWS[locale]
+                for (top, ink), rows in zip(flow.HOME_NOTIFICATION_INK, expected):
+                    for y, row in enumerate(rows, start=top):
+                        for bit in range(row.bit_length()):
+                            if row & (1 << bit):
+                                set_pixel(4 + bit, y, ink)
                 self.assertTrue(flow.has_home_notification(frame(), locale))
                 self.assertFalse(flow.has_home_notification(frame(), "ja" if locale == "en" else "en"))
-                set_pixel(4 + cell * (len(body) - 1), 189, (28, 36, 46))
+
+                correct = pixels[:]
+                # Swap the first two glyphs without changing the occupied cells.
+                for y in range(178, 187):
+                    start = (y * 320 + 4) * 3
+                    middle = start + cell * 3
+                    end = middle + cell * 3
+                    pixels[start:end] = pixels[middle:end] + pixels[start:middle]
                 self.assertFalse(flow.has_home_notification(frame(), locale))
+                self.assertTrue(flow.home_notification_strip_visible(flow.l9_surface_pixels(frame())))
+                pixels[:] = correct
+                for y in range(189, 198):
+                    start = (y * 320 + 4) * 3
+                    pixels[start:start + (316 - 4) * 3] = bytes((316 - 4) * 3)
+                self.assertFalse(flow.has_home_notification(frame(), locale))
+
+                for y in range(176, 200):
+                    set_pixel(319, y, bytes(3))
+                self.assertFalse(flow.home_notification_strip_visible(flow.l9_surface_pixels(frame())))
         self.assertFalse(flow.has_home_notification(b"", "en"))
 
 
