@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -117,6 +117,18 @@ const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 const WRITE_CHUNK: usize = 16 * 1024;
 const NOTES_OBJECT_BUDGET: Duration = Duration::from_secs(2);
+
+// Desktop placement numbering restarts on each login. Context execution
+// identities must remain distinct for the full lifetime of the PID 1 owner.
+static NEXT_CONTEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
+
+fn next_context_execution(counter: &AtomicU64) -> Option<ExecutionInstanceId> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .filter(|id| *id != 0)
+        .map(ExecutionInstanceId)
+}
 
 pub(super) type NotesBroker = super::worker::files::OwnerWorker<NotesOwner>;
 
@@ -249,8 +261,8 @@ pub(super) fn start(
             .as_mut()
             .and_then(|snapshot| restore_launch_context(snapshot, record, &child, stopped));
         let _ = serve(owner, channel, &child, stopped, record, activity.as_mut());
-        if let Some(context) = context.as_mut() {
-            let _ = context.detach(ExecutionInstanceId(record.app_session_id.0));
+        if let Some((execution, context)) = context.as_mut() {
+            let _ = context.detach(*execution);
         }
     })
 }
@@ -260,7 +272,7 @@ fn restore_launch_context(
     record: libnagi::launch::LaunchRecord,
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
-) -> Option<ContextSession> {
+) -> Option<(ExecutionInstanceId, ContextSession)> {
     if record.app_session_id.0 == 0 || record.process_id != child.identity().process_id() {
         return None;
     }
@@ -280,12 +292,9 @@ fn restore_launch_context(
             if !live() {
                 return None;
             }
-            ContextSession::resume(
-                saved,
-                saved.scope,
-                ExecutionInstanceId(record.app_session_id.0),
-            )
-            .ok()
+            let execution = next_context_execution(&NEXT_CONTEXT_EXECUTION)?;
+            let context = ContextSession::resume(saved, saved.scope, execution).ok()?;
+            Some((execution, context))
         })
         .ok()?
 }
@@ -650,6 +659,17 @@ mod tests {
                 })
                 .map_err(|_| StoreError::SessionGateRejected)?
         }
+    }
+
+    #[test]
+    fn context_execution_ids_cannot_be_reused_or_wrap() {
+        let next = AtomicU64::new(1);
+        assert_eq!(next_context_execution(&next), Some(ExecutionInstanceId(1)));
+        assert_eq!(next_context_execution(&next), Some(ExecutionInstanceId(2)));
+
+        let exhausted = AtomicU64::new(u64::MAX);
+        assert_eq!(next_context_execution(&exhausted), None);
+        assert_eq!(next_context_execution(&exhausted), None);
     }
 
     #[test]
