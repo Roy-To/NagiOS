@@ -626,13 +626,17 @@ pub(crate) struct AuthorizedNotificationSnapshot(AuthorizedProfileSnapshot);
 ))]
 #[allow(dead_code)]
 impl AuthorizedNotificationSnapshot {
-    /// The service owner holds the aggregate accounting scope for the whole
-    /// call. The callback borrows the object under one Session lease and must
-    /// not re-enter that lease to authorize the same operation.
+    pub(crate) fn profile_id(&self) -> &nagi_identity_session::ProfileId {
+        self.0.revalidation.profile_id()
+    }
+
+    /// The callback borrows the object under one Session lease and must not
+    /// re-enter that lease. Writes require trusted aggregate accounting held
+    /// over the whole callback. Without it, the borrowed store is read-only.
     pub(crate) fn with_store<S, R>(
         &mut self,
         quota: nagi_notification_core::StoreQuota,
-        other_usage: nagi_notification_core::StoreUsage,
+        other_usage: Option<nagi_notification_core::StoreUsage>,
         codec: nagi_notification_core::NotificationSnapshotCodec<S>,
         operation: impl FnOnce(
             nagi_notification_core::OwnerProfileNotificationStore<
@@ -653,13 +657,15 @@ impl AuthorizedNotificationSnapshot {
             .with_storage(|object, storage| {
                 let snapshot = OwnerNotificationSnapshot::new(storage, object)
                     .with_corrupt_read_classifier(notification_envelope_corruption);
-                let store = OwnerProfileNotificationStore::new(
-                    snapshot,
-                    lease.profile_id(),
-                    quota,
-                    other_usage,
-                    codec,
-                )
+                let profile = lease.profile_id();
+                let store = match other_usage {
+                    Some(usage) => {
+                        OwnerProfileNotificationStore::new(snapshot, profile, quota, usage, codec)
+                    }
+                    None => {
+                        OwnerProfileNotificationStore::read_only(snapshot, profile, quota, codec)
+                    }
+                }
                 .map_err(|_| PersistenceError::Unavailable)?;
                 operation(store)
             })

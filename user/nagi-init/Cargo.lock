@@ -532,6 +532,7 @@ dependencies = [
  "nagi-files-c1-session-consumer",
  "nagi-history",
  "nagi-home-owner-channel",
+ "nagi-i18n",
  "nagi-identity-session",
  "nagi-init-package-provider",
  "nagi-init-service-call",
@@ -661,6 +662,8 @@ dependencies = [
  "nagi-i18n",
  "nagi-model",
  "nagi-persistence-contract",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
