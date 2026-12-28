@@ -463,7 +463,7 @@ class Flow:
         stable = require_stable or self.pointer_launch or self.include_home
         return self.shot(guest, name, step, require_stable=stable)
 
-    def first_boot(self, guest: Guest) -> None:
+    def register_and_unlock(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
         self.shot(guest, "language", "language selection")
         if self.locale == "ja":
@@ -479,6 +479,9 @@ class Flow:
         guest.keys("ret")
         guest.pause()
         self.unlock(guest, "after registration")
+
+    def first_boot(self, guest: Guest) -> None:
+        self.register_and_unlock(guest)
         self.shot(guest, "desktop", "desktop after first sign-in")
 
         self.opened["notes"] = self.opened_app(guest, "notes", "notes-empty", "Notes opened")

@@ -9,7 +9,8 @@ from pathlib import Path
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from notification_snapshot_receipt import (
-    NotificationScope, observe, pin_notification_data, verify_reboot,
+    NotificationScope, observe, observe_development_boot, pin_notification_data,
+    verify_development_reboot, verify_reboot,
 )
 
 
@@ -26,7 +27,8 @@ class NotificationReceiptTest(unittest.TestCase):
         self.uuids = {}
 
     def write_image(
-        self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False, revision=None
+        self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False,
+        revision=None, identity_probe=False, second_publication=False,
     ):
         tree = self.work / "tree"
         if tree.exists():
@@ -43,9 +45,14 @@ class NotificationReceiptTest(unittest.TestCase):
             "read_state": "read", "lifecycle": lifecycle, "grouping_key": None, "actions": [],
             "delivery": "immediate",
         }
+        if identity_probe:
+            row.update(source_identity="nagi.identity", source_reference="nagi.identity",
+                       source_kind="system_service")
+        records = [row, row] if duplicate else [row]
+        if second_publication:
+            records.append(dict(row, id=[2] * 16, lifecycle="active", read_state="unread"))
         body = json.dumps({
-            "schema_version": 1, "generation": generation,
-            "records": [row, row] if duplicate else [row],
+            "schema_version": 1, "generation": generation, "records": records,
         }).encode()
         if revision is None:
             revision = generation
@@ -99,6 +106,33 @@ class NotificationReceiptTest(unittest.TestCase):
                 observe(data, SCOPE, NOTICE_ID)
             with self.assertRaisesRegex(DataError, "same Data"):
                 verify_reboot(before, observe(data, other_object, NOTICE_ID), dismissed)
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_development_reboot_distinguishes_the_new_ready_notice_from_the_original(self):
+        image = self.work / "same.raw"
+        witness = hashlib.sha256(NOTICE_ID).hexdigest()
+        self.write_image(image, SCOPE, 2, "active", identity_probe=True)
+        with pin_notification_data(image) as data:
+            before = observe_development_boot(data, witness, reboot=False)
+            self.write_image(image, SCOPE, 4, "dismissed", identity_probe=True,
+                             second_publication=True)
+            after = observe_development_boot(data, witness, reboot=True)
+            self.assertEqual(verify_development_reboot(before, after), {
+                "same_owner": True, "read_after_reboot": True, "dismissal_saved": True,
+            })
+            with self.assertRaisesRegex(DataError, "witness"):
+                observe_development_boot(data, "a" * 64, reboot=True)
+
+            self.write_image(image, SCOPE, 4, "dismissed", identity_probe=True)
+            with self.assertRaisesRegex(DataError, "number"):
+                observe_development_boot(data, witness, reboot=True)
+
+            self.write_image(image, SCOPE, 5, "dismissed", identity_probe=True,
+                             second_publication=True, revision=4)
+            with self.assertRaisesRegex(DataError, "unexpected readiness"):
+                verify_development_reboot(before, observe_development_boot(data, witness, reboot=True))
 
     @unittest.skipUnless(
         all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"

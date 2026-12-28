@@ -8,6 +8,7 @@ opt-in v1 candidate body.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -177,6 +178,10 @@ def observe(data: PinnedNotificationData, scope: NotificationScope, notification
         revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
 
     data.verify()
+    return _record_observation(data, scope, notification_id, revision, generation, records)
+
+
+def _record_observation(data, scope, notification_id, revision, generation, records) -> _Observation:
     if any(not isinstance(row, dict) or set(row) != RECORD_FIELDS for row in records):
         raise DataError("invalid notification record")
     matching = [
@@ -194,6 +199,82 @@ def observe(data: PinnedNotificationData, scope: NotificationScope, notification
     stable = {key: value for key, value in row.items() if key not in ("lifecycle", "read_state")}
     return _Observation(data, scope, notification_id, revision, generation, state,
                         json.dumps(stable, sort_keys=True, separators=(",", ":")))
+
+
+_RESERVATION = re.compile(
+    rb"NAGI-NOTIFICATIONS-PROFILE-1\n([0-9a-f]{16})\n"
+    rb"(profile_[a-zA-Z0-9_-]{1,128})\n([a-zA-Z0-9_.:-]{1,128})\n([0-9a-f]{16})\n"
+)
+
+
+def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
+    """Join the private guest witness with the only synthetic Profile reservation."""
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise DataError("invalid notification guest witness")
+    data.verify()
+    with read_data_tree(data.image) as (tree, _, repairs):
+        if repairs:
+            raise DataError("notification Data readback requires an undamaged filesystem")
+        namespace = tree / "profile-notifications-v1"
+        _identity(namespace, stat.S_ISDIR)
+        children = iter(namespace.iterdir())
+        owner = next(children, None)
+        if owner is None or next(children, None) is not None:
+            raise DataError("expected one synthetic notification Profile")
+        objects = owner / "objects"
+        for directory in (owner, objects):
+            _identity(directory, stat.S_ISDIR)
+        reservation = _RESERVATION.fullmatch(_read_regular(owner / "reservation.v1", 512))
+        if reservation is None:
+            raise DataError("invalid synthetic notification reservation")
+        user, profile, principal, object_id = reservation.groups()
+        scope = NotificationScope(int(user, 16), profile.decode("ascii"),
+                                  principal.decode("ascii"), int(object_id, 16))
+        if scope.profile != owner.name or scope.reservation() != reservation[0]:
+            raise DataError("synthetic notification reservation differs")
+        revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
+
+    data.verify()
+    if len(records) != (2 if reboot else 1):
+        raise DataError("unexpected number of Identity readiness notifications")
+    matching = []
+    other = []
+    ids = set()
+    for row in records:
+        if (not isinstance(row, dict) or set(row) != RECORD_FIELDS
+                or row["source_identity"] != "nagi.identity" or row["source_kind"] != "system_service"
+                or row["source_reference"] != "nagi.identity"):
+            raise DataError("unexpected notification fixture source")
+        value = row["id"]
+        if (type(value) is not list or len(value) != 16
+                or not all(type(byte) is int and 0 <= byte <= 255 for byte in value)):
+            raise DataError("invalid notification fixture ID")
+        notice = bytes(value)
+        if not any(notice) or notice in ids:
+            raise DataError("duplicate or invalid notification fixture ID")
+        ids.add(notice)
+        if hashlib.sha256(notice).hexdigest() == digest:
+            matching.append(notice)
+        else:
+            other.append((row["lifecycle"], row["read_state"]))
+    if (len(matching) != 1 or other != ([("active", "unread")] if reboot else [])):
+        raise DataError("the readiness notification records do not match the witness")
+    return _record_observation(data, scope, matching[0], revision, generation, records)
+
+
+def verify_development_reboot(before: _Observation, after: _Observation) -> dict:
+    """Verify the same notice and two expected writes on the second authenticated boot."""
+    before.data_pin.verify()
+    if (after.data_pin is not before.data_pin or after.scope != before.scope
+            or after.notification_id != before.notification_id
+            or after.stable_fields != before.stable_fields):
+        raise DataError("notification did not come from the same Data, Profile and reservation")
+    # On boot two, READY publishes a new unread notice and the probe then
+    # queries and dismisses the matching old read notice.
+    if (before.state != ("active", "read") or after.state != ("dismissed", "read")
+            or after.revision != before.revision + 2 or after.generation != before.generation + 2):
+        raise DataError("unexpected readiness or dismissal writes during reboot")
+    return {"same_owner": True, "read_after_reboot": True, "dismissal_saved": True}
 
 
 def verify_reboot(before: _Observation, reopened: _Observation, dismissed: _Observation) -> dict:
