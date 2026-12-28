@@ -9,11 +9,23 @@ use nagi_package::{
 };
 
 mod app_manifest;
+mod unsigned;
 
 fn main() {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| usage("missing command"));
     match command.as_str() {
+        "build" => {
+            let paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            let [manifest, payload, output] = paths.as_slice() else {
+                usage("expected manifest, payload and output");
+            };
+            if let Err(error) = unsigned::build(manifest, payload, output) {
+                eprintln!("build failed: {error}");
+                std::process::exit(1);
+            }
+            println!("built unsigned XAPP (host only, payload not executed)");
+        }
         "build-hello" => build_hello(&mut args, false),
         "build-signed-hello" => build_hello(&mut args, true),
         "manifest" => manifest_command(&mut args),
@@ -36,7 +48,7 @@ fn main() {
 }
 
 fn usage(message: &str) -> ! {
-    eprintln!("{message}\nusage: nagi-pkg build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info <package> | manifest validate <manifest.json>");
+    eprintln!("{message}\nusage: nagi-pkg build <manifest.json> <payload> <output> | build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info <package> | manifest validate <manifest.json>");
     std::process::exit(2)
 }
 
