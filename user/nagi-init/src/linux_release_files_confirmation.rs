@@ -7,6 +7,55 @@ pub(super) enum Choice {
     #[default]
     Deny,
     Confirm,
+    Previous,
+    Next,
+}
+
+pub(super) struct ConfirmationPages {
+    page: usize,
+    count: usize,
+}
+
+impl ConfirmationPages {
+    pub(super) const ROWS: usize = 8;
+
+    pub(super) fn new(rows: usize) -> Self {
+        Self {
+            page: 0,
+            count: rows.div_ceil(Self::ROWS).max(1),
+        }
+    }
+
+    pub(super) fn visible_rows<'a, T>(&self, rows: &'a [T]) -> &'a [T] {
+        let start = self.page * Self::ROWS;
+        &rows[start..(start + Self::ROWS).min(rows.len())]
+    }
+
+    pub(super) fn progress(&self) -> Option<(usize, usize)> {
+        (self.count > 1).then_some((self.page + 1, self.count))
+    }
+
+    pub(super) fn choices(&self) -> &'static [Choice] {
+        use Choice::{Confirm, Deny, Next, Previous};
+        match (self.page > 0, self.page + 1 < self.count) {
+            (false, false) => &[Deny, Confirm],
+            (false, true) => &[Deny, Next],
+            (true, true) => &[Deny, Previous, Next],
+            (true, false) => &[Deny, Previous, Confirm],
+        }
+    }
+
+    pub(super) fn choose(&mut self, choice: Choice) -> InputResult {
+        if !self.choices().contains(&choice) {
+            return InputResult::Ignore;
+        }
+        match choice {
+            Choice::Previous => self.page -= 1,
+            Choice::Next => self.page += 1,
+            Choice::Deny | Choice::Confirm => return InputResult::Answer(choice),
+        }
+        InputResult::Redraw
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,16 +77,18 @@ impl ConfirmationInput {
         self.focused
     }
 
-    pub(super) fn key(&mut self, code: u16, value: i32) -> InputResult {
+    pub(super) fn key(&mut self, code: u16, value: i32, choices: &[Choice]) -> InputResult {
         match (code, value) {
             (INPUT_KEY_ESCAPE, 1) => InputResult::Answer(Choice::Deny),
             (INPUT_KEY_TAB, 1) => {
                 self.key_press = None;
                 self.pointer_press = None;
-                self.focused = match self.focused {
-                    Choice::Deny => Choice::Confirm,
-                    Choice::Confirm => Choice::Deny,
-                };
+                self.focused = choices
+                    .iter()
+                    .skip_while(|choice| **choice != self.focused)
+                    .nth(1)
+                    .copied()
+                    .unwrap_or_default();
                 InputResult::Redraw
             }
             (INPUT_KEY_ENTER, 1) => {
@@ -70,24 +121,80 @@ impl ConfirmationInput {
 mod tests {
     use super::*;
 
+    const SINGLE_PAGE: &[Choice] = &[Choice::Deny, Choice::Confirm];
+
+    #[test]
+    fn confirmation_requires_reaching_the_last_page_in_order() {
+        let rows: Vec<_> = (0..19).collect();
+        let mut pages = ConfirmationPages::new(rows.len());
+        let mut seen = Vec::new();
+        let mut input = ConfirmationInput::default();
+
+        for page in 1..=3 {
+            assert_eq!(pages.progress(), Some((page, 3)));
+            seen.extend_from_slice(pages.visible_rows(&rows));
+            if page < 3 {
+                assert_eq!(pages.choose(Choice::Confirm), InputResult::Ignore);
+                assert_eq!(
+                    input.key(INPUT_KEY_TAB, 1, pages.choices()),
+                    InputResult::Redraw
+                );
+                assert_ne!(input.focused(), Choice::Confirm);
+                assert_eq!(pages.choose(Choice::Next), InputResult::Redraw);
+                input = ConfirmationInput::default();
+            }
+        }
+        assert_eq!(seen, rows);
+
+        assert_eq!(pages.choose(Choice::Next), InputResult::Ignore);
+        assert_eq!(
+            pages.choose(Choice::Confirm),
+            InputResult::Answer(Choice::Confirm)
+        );
+        assert_eq!(pages.choose(Choice::Previous), InputResult::Redraw);
+        assert_eq!(pages.choose(Choice::Confirm), InputResult::Ignore);
+        assert_eq!(
+            pages.choose(Choice::Deny),
+            InputResult::Answer(Choice::Deny)
+        );
+    }
+
     #[test]
     fn keyboard_defaults_to_denial_and_needs_a_fresh_press_and_release() {
         let mut input = ConfirmationInput::default();
 
-        assert_eq!(input.key(INPUT_KEY_ENTER, 0), InputResult::Ignore);
-        assert_eq!(input.key(INPUT_KEY_ENTER, 1), InputResult::Ignore);
         assert_eq!(
-            input.key(INPUT_KEY_ENTER, 0),
+            input.key(INPUT_KEY_ENTER, 0, SINGLE_PAGE),
+            InputResult::Ignore
+        );
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 1, SINGLE_PAGE),
+            InputResult::Ignore
+        );
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 0, SINGLE_PAGE),
             InputResult::Answer(Choice::Deny)
         );
 
-        input.key(INPUT_KEY_ENTER, 1);
-        assert_eq!(input.key(INPUT_KEY_TAB, 1), InputResult::Redraw);
-        assert_eq!(input.key(INPUT_KEY_ENTER, 0), InputResult::Ignore);
-        assert_eq!(input.key(INPUT_KEY_ENTER, 2), InputResult::Ignore);
-        assert_eq!(input.key(INPUT_KEY_ENTER, 1), InputResult::Ignore);
+        input.key(INPUT_KEY_ENTER, 1, SINGLE_PAGE);
         assert_eq!(
-            input.key(INPUT_KEY_ENTER, 0),
+            input.key(INPUT_KEY_TAB, 1, SINGLE_PAGE),
+            InputResult::Redraw
+        );
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 0, SINGLE_PAGE),
+            InputResult::Ignore
+        );
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 2, SINGLE_PAGE),
+            InputResult::Ignore
+        );
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 1, SINGLE_PAGE),
+            InputResult::Ignore
+        );
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 0, SINGLE_PAGE),
             InputResult::Answer(Choice::Confirm)
         );
     }
@@ -103,7 +210,7 @@ mod tests {
         input.pointer(true, Some(Choice::Deny));
         assert_eq!(input.pointer(false, allow), InputResult::Ignore);
         input.pointer(true, allow);
-        input.key(INPUT_KEY_TAB, 1);
+        input.key(INPUT_KEY_TAB, 1, SINGLE_PAGE);
         assert_eq!(input.pointer(false, allow), InputResult::Ignore);
         assert_eq!(input.pointer(true, allow), InputResult::Ignore);
         assert_eq!(
