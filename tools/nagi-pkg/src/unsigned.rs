@@ -3,7 +3,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use nagi_package::{build_xapp, PackageView, MAX_PACKAGE_BYTES};
+use nagi_package::{
+    build_xapp, PackageView, MAX_ENTRY_BYTES, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_PACKAGE_BYTES,
+    MAX_VERSION_BYTES,
+};
 use nagi_sdk::app_contract::{AppManifestContract, AppOrigin};
 
 use crate::{app_manifest::with_manifest_contract, read_bounded_file};
@@ -29,6 +32,22 @@ fn project(app: &AppManifestContract<'_>) -> Result<String, String> {
     let name = app.display_name.en_us;
     if name.contains(['\r', '\n', '\0']) {
         return Err("display name cannot be encoded in XAPP v1".into());
+    }
+    // SDK validation accepts longer strings than XAPP v1. Check the exact
+    // UTF-8 bytes we will encode, after dropping the optional bin/ prefix.
+    for (field, value, limit) in [
+        ("id", app.identity.identifier(), MAX_ID_BYTES),
+        ("displayName.en-US", name, MAX_NAME_BYTES),
+        ("version", app.identity.version(), MAX_VERSION_BYTES),
+        ("entrypoint.target (flat entry)", entry, MAX_ENTRY_BYTES),
+    ] {
+        let actual = value.len();
+        if actual > limit {
+            return Err(format!(
+                "XAPP v1 {field}: {actual} bytes, limit {limit}, excess {}",
+                actual - limit
+            ));
+        }
     }
     Ok(format!(
         "id={}\nname={name}\nversion={}\nentry={entry}\n",
@@ -66,6 +85,41 @@ mod tests {
 
     fn sample() -> Value {
         serde_json::from_str(include_str!("../../../samples/hello-nagi/manifest.json")).unwrap()
+    }
+
+    #[test]
+    fn projection_reports_xapp_byte_limits_without_echoing_values() {
+        let root = std::env::temp_dir().join(format!("nagi-pkg-limits-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let manifest = root.join("manifest.json");
+        for (pointer, field, exact) in [
+            ("/id", "id", format!("org.{}", "a".repeat(60))),
+            ("/displayName/en-US", "displayName.en-US", "é".repeat(32)),
+            ("/version", "version", format!("1.0.0+{}", "x".repeat(26))),
+            (
+                "/entrypoint/target",
+                "entrypoint.target (flat entry)",
+                format!("bin/{}", "a".repeat(64)),
+            ),
+        ] {
+            let mut app = sample();
+            *app.pointer_mut(pointer).unwrap() = json!(exact);
+            fs::write(&manifest, app.to_string()).unwrap();
+            with_manifest_contract(&manifest, project).unwrap();
+            *app.pointer_mut(pointer).unwrap() = json!(format!("{exact}x"));
+            fs::write(&manifest, app.to_string()).unwrap();
+            let error = with_manifest_contract(&manifest, project).unwrap_err();
+            let limit = if pointer == "/version" { 32 } else { 64 };
+            assert_eq!(
+                error,
+                format!(
+                    "XAPP v1 {field}: {} bytes, limit {limit}, excess 1",
+                    limit + 1
+                )
+            );
+        }
+        fs::remove_file(manifest).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
