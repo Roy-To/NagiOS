@@ -7,6 +7,7 @@ key presses, keeps a PNG of every stage and then reads the Data image itself
 on-disk text is what the user typed.
 
 Scenarios:
+  notes-activity  open an edited note from Home and verify its stored target.
   files-move  duplicate a folder, then move the copy and verify its inode on
               the same Data disk after reopening the app.
   edits      wrong password then the right one; edit, delete and restore in
@@ -56,6 +57,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from activity_notes_readback import check_saved_activity, notes_activity_observations
 from main_image_data import DataError, DataView, read_data, read_files_inodes, repairs
 from main_image_evidence import evidence
 from run_main_image_flow import (
@@ -1107,6 +1109,66 @@ def fast_typing(s: Scenario) -> dict[str, bool]:
     return checks
 
 
+def notes_activity(s: Scenario) -> dict[str, bool]:
+    """Open an edited note from Home while a different note is newest."""
+    title = "Activity target"
+    original = "original body"
+    edited_body = "edited activity body"
+    comparison_title = "Comparison note"
+    guest = s.boot()
+
+    def stable(name: str, description: str) -> bytes:
+        filename = f"{len(s.steps) + 1:02d}-{name}.png"
+        image = guest.settle(s.output / filename, require_stable=True)
+        s.steps.append({"step": description, "screen": filename,
+                        "sha256": hashlib.sha256(image).hexdigest()})
+        return image
+
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock-activity")
+        guest.keys("ret")
+        stable("notes-initial", "Opened Notes")
+        s.note(guest, title, original, first=True)
+        stable("notes-original", "Saved original Notes body")
+        guest.keys("tab")
+        guest.pause()
+        s.replace(guest, original, edited_body)
+        guest.keys("ret")
+        stable("notes-edited", "Saved the edited Notes body")
+
+        # A new note's first save does not append an edit to Activity.
+        guest.keys("n")
+        guest.pause()
+        guest.type(comparison_title)
+        guest.keys("ret")
+        comparison = stable("notes-comparison", "Saved the newer comparison note")
+        guest.keys("down")
+        edited = stable("notes-target", "Manually selected the edited target")
+        guest.keys("esc")
+        guest.pause()
+        guest.move_pointer(*flow.DESKTOP_TILES["home"])
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+        stable("activity-home", "Opened Home")
+        guest.keys("tab")
+        stable("activity-empty-search", "Opened Home Search")
+        guest.type("activity")
+        stable("activity-query", "Searched explicitly for Activity")
+        guest.keys("down")
+        search = stable("activity-selection", "Selected the Activity result")
+        guest.keys("ret")
+        opened = stable("activity-result", "Opened the selected Activity target")
+    finally:
+        guest.stop()
+
+    return notes_activity_observations(
+        edited_note=edited, comparison_note=comparison, search_before_selection=search,
+        opened_from_activity=opened,
+        saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
+    )
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -1129,6 +1191,7 @@ INTERMITTENT = {"fast-typing"}
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "files-move": files_move, "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
+    "notes-activity": notes_activity,
 }
 
 

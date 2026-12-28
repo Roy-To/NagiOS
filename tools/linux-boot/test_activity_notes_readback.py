@@ -1,0 +1,192 @@
+"""Host-only checks of the development Activity reader."""
+import hashlib
+import struct
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from pathlib import Path
+
+from activity_notes_readback import (
+    ACTIVITY_MAGIC, ACTIVITY_ROW, activity_matches_notes, latest_notes_target,
+    notes_activity_observations,
+)
+from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
+from test_run_main_audit_checks import profile_record
+
+
+def deleted_record(record: bytes) -> bytes:
+    object_id, revision, _ = struct.unpack_from(">QQI", record)
+    header, body = record[20:].split(b"\n---\n", 1)
+    metadata = b"\n".join(
+        line for line in header.split(b"\n") if not line.startswith(b"document-sha256:")
+    ) + b"\n"
+    metadata = metadata.replace(b"deleted: false\n", b"deleted: true\n", 1)
+    digest = hashlib.sha256(metadata + b"---\n" + body).hexdigest().encode("ascii")
+    payload = metadata + b"document-sha256: " + digest + b"\n---\n" + body
+    return struct.pack(">QQI", object_id, revision, len(payload)) + payload
+
+
+class ActivityReadbackTests(unittest.TestCase):
+    def test_reads_only_the_owner_reserved_snapshot_in_journal_order(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            profile = Path(scratch) / "profile_fixture"
+            objects = profile / "objects"
+            objects.mkdir(parents=True)
+            marker = profile / "reservation.v1"
+            marker.write_bytes(
+                b"NAGI-ACTIVITY-PROFILE-1\n0000000000000001\nprofile_fixture\n"
+                b"principal\n0000000000000002\n"
+            )
+            first = ACTIVITY_ROW.pack(1, 5, 1, 11, 20, 0)
+            latest = ACTIVITY_ROW.pack(1, 6, 1, 12, 10, 0)
+
+            def store(payload, revision=1):
+                return SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, revision, len(payload)) + payload
+
+            snapshot = objects / "snapshot-0000000000000002"
+            snapshot.write_bytes(store(ACTIVITY_MAGIC + first + latest))
+            (objects / "snapshot-0000000000000003").write_bytes(store(ACTIVITY_MAGIC + first))
+            self.assertEqual(latest_notes_target(profile), (2, "000000000000000c"))
+
+            for malformed in (
+                store(ACTIVITY_MAGIC + first, 0),
+                store(b"UNKNOWN1" + first),
+                store(ACTIVITY_MAGIC + first[:-1]),
+                store(ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 0, 10, 0)),
+                store(ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 12, 10, 1_000_000_000)),
+                store(ACTIVITY_MAGIC + first * 129),
+            ):
+                snapshot.write_bytes(malformed)
+                with self.assertRaises(DataError):
+                    latest_notes_target(profile)
+            snapshot.write_bytes(store(ACTIVITY_MAGIC + first + latest))
+            original_marker = marker.read_bytes()
+            for invalid_marker in (
+                original_marker.replace(b"\n", b"\r\n"),
+                original_marker.replace(b"principal", b"invalid principal"),
+            ):
+                marker.write_bytes(invalid_marker)
+                with self.assertRaises(DataError):
+                    latest_notes_target(profile)
+            marker.write_bytes(original_marker)
+            snapshot.rename(objects / "retained-reserved-snapshot")
+            with self.assertRaises(DataError):
+                latest_notes_target(profile)
+
+    def test_reference_requires_the_edited_live_note_and_an_independent_comparison_note(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            activity = tree / "profile-activity-v1/profile_fixture"
+            notes = tree / "profile-notes-v1/profile_fixture"
+            for profile, heading, object_id in (
+                (activity, b"NAGI-ACTIVITY-PROFILE-1", "0000000000000002"),
+                (notes, b"NAGI-NOTES-PROFILE-2", "0000000000000003"),
+            ):
+                (profile / "objects").mkdir(parents=True)
+                (profile / "reservation.v1").write_bytes(
+                    heading + b"\n0000000000000001\nprofile_fixture\nprincipal\n"
+                    + object_id.encode("ascii") + b"\n"
+                )
+
+            def snapshot(payload):
+                return SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, 1, len(payload)) + payload
+
+            activity_object = activity / "objects/snapshot-0000000000000002"
+            activity_object.write_bytes(snapshot(
+                ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 12, 10, 0)
+            ))
+
+            def index(*records):
+                return snapshot(PROFILE_NOTES_MAGIC + struct.pack(">I", len(records))
+                                + b"".join(records))
+
+            first = profile_record(12, 1, "Edited note", b"first body")
+            edited = profile_record(12, 2, "Edited note", b"edited body")
+            other = profile_record(13, 1, "Other note", b"other body")
+            # Change the fixture's canonical field and regenerate its digest.
+            tombstone = deleted_record(edited)
+            reserved = notes / "objects/0000000000000003"
+            unchecked = notes / "objects/0000000000000004"
+            unchecked.write_bytes(index(first, edited, other))
+
+            def check():
+                return activity_matches_notes(tree, "Edited note", "edited body", "Other note")
+
+            reserved.write_bytes(index(first, edited, other))
+            self.assertTrue(check())
+            for invalid in (
+                index(first, other),
+                index(first, edited),
+                index(first, edited, profile_record(13, 1, "Unrelated note", b"other body")),
+                index(first, profile_record(12, 2, "Edited note", b"wrong body"), other),
+                index(first, tombstone, other),
+            ):
+                reserved.write_bytes(invalid)
+                self.assertFalse(check())
+            reserved.rename(reserved.with_name(".retained-reserved-notes"))
+            with self.assertRaises(DataError):
+                check()
+            reserved.write_bytes(index(first, edited, other))
+            marker = notes / "reservation.v1"
+            marker.write_bytes(marker.read_bytes().replace(b"principal", b"other-principal"))
+            with self.assertRaises(DataError):
+                check()
+            notes.rename(notes.with_name("profile_other"))
+            with self.assertRaises(DataError):
+                check()
+
+    def test_disk_match_alone_cannot_claim_an_activity_ui_open(self):
+        def observe(opened, *, search=b"search", comparison=b"other", disk=True):
+            return notes_activity_observations(
+                edited_note=b"edited", comparison_note=comparison,
+                search_before_selection=search, opened_from_activity=opened,
+                saved_reference_matches=disk,
+            )
+
+        self.assertTrue(all(observe(b"edited").values()))
+        for outcome in (
+            observe(b"search"),
+            observe(b"other"),
+            observe(b"edited", search=b"edited"),
+            observe(b"edited", comparison=b"edited"),
+            observe(b"edited", disk=False),
+        ):
+            self.assertFalse(all(outcome.values()))
+        with self.assertRaises(DataError):
+            observe(b"")
+
+    def test_scenario_requires_stable_screen_and_stops_before_readback(self):
+        from run_main_image_scenarios import notes_activity
+
+        guest = Mock()
+        screen_captures = iter((b"initial", b"original", b"after edit", b"comparison",
+                                b"target", b"home", b"search", b"query",
+                                b"selected", b"target"))
+        guest.settle.side_effect = lambda _, **options: (
+            b"pointer ready" if options.get("accept_unchanged") else next(screen_captures)
+        )
+        guest.run = Path("fixture-run")
+        scenario = Mock(steps=[], output=Path("fixture-output"), data=Path("fixture-data"))
+        scenario.boot.return_value = guest
+        seen = []
+
+        def readback(image, title, body, comparison):
+            self.assertEqual(
+                (image, title, body, comparison),
+                (scenario.data, "Activity target", "edited activity body", "Comparison note"),
+            )
+            guest.stop.assert_called_once_with()
+            seen.append(True)
+            return True
+
+        with patch("run_main_image_scenarios.check_saved_activity", side_effect=readback):
+            self.assertTrue(all(notes_activity(scenario).values()))
+        self.assertEqual(seen, [True])
+        self.assertEqual(len(scenario.steps), 10)
+        self.assertTrue(all(step["sha256"] for step in scenario.steps))
+        self.assertTrue(all(call.kwargs["require_stable"] for call in guest.settle.call_args_list))
+        guest.type.assert_any_call("activity")
+
+
+if __name__ == "__main__":
+    unittest.main()
