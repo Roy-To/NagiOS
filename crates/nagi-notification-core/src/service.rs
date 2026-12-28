@@ -373,6 +373,70 @@ where
         })
     }
 
+    /// Run one operation with a store borrowed from the live Profile owner.
+    /// The service keeps its ID source, recovery state and diagnostic budget
+    /// when the owner's storage borrow ends.
+    pub fn with_persistence<BorrowedStore, R>(
+        self,
+        persistence: BorrowedStore,
+        operation: impl FnOnce(&mut NotificationService<A, BorrowedStore, Clock, Ids, Diagnostics>) -> R,
+    ) -> (Self, R)
+    where
+        BorrowedStore: NotificationPersistence<A::Profile, A::Source>,
+    {
+        let (mut scoped, original) = self.bind_persistence(persistence);
+        let result = operation(&mut scoped);
+        let (restored, _) = scoped.bind_persistence(original);
+        (restored, result)
+    }
+
+    fn bind_persistence<NextStore>(
+        self,
+        persistence: NextStore,
+    ) -> (
+        NotificationService<A, NextStore, Clock, Ids, Diagnostics>,
+        Store,
+    )
+    where
+        NextStore: NotificationPersistence<A::Profile, A::Source>,
+    {
+        let Self {
+            adapters,
+            persistence: previous,
+            clock,
+            ids,
+            diagnostics,
+            quota,
+            policy_failure_mode,
+            read_only_profiles,
+            diagnostics_failures,
+            diagnostics_dropped,
+            diagnostics_dropped_reported,
+            diagnostics_window_start,
+            diagnostics_events_in_window,
+            pending_sink_failure,
+        } = self;
+        (
+            NotificationService {
+                adapters,
+                persistence,
+                clock,
+                ids,
+                diagnostics,
+                quota,
+                policy_failure_mode,
+                read_only_profiles,
+                diagnostics_failures,
+                diagnostics_dropped,
+                diagnostics_dropped_reported,
+                diagnostics_window_start,
+                diagnostics_events_in_window,
+                pending_sink_failure,
+            },
+            previous,
+        )
+    }
+
     pub fn diagnostics_failures(&self) -> u64 {
         self.diagnostics_failures
     }
@@ -700,6 +764,23 @@ where
         if query.limit == 0 || query.limit > self.quota.max_query_results {
             return Err(ValidationError::InvalidQueryLimit.into());
         }
+        let (profile, snapshot) = self.load_list_snapshot(caller)?;
+        Ok(self.list_visible(
+            caller,
+            &profile,
+            &snapshot,
+            &query,
+            self.clock.now(),
+            |service, record, may_view| {
+                service.summary_for(caller, &profile, record, RedactionBoundary::Query, may_view)
+            },
+        ))
+    }
+
+    fn load_list_snapshot(
+        &mut self,
+        caller: &A::Caller,
+    ) -> Result<(A::Profile, NotificationSnapshot<A::Source>), NotificationError> {
         let profile = self.resolve_profile(caller)?;
         let decision = self
             .adapters
@@ -716,7 +797,18 @@ where
             return Err(NotificationError::PermissionDenied);
         }
         let snapshot = self.load_snapshot(&profile)?;
-        let now = self.clock.now();
+        Ok((profile, snapshot))
+    }
+
+    fn list_visible<'snapshot, R>(
+        &mut self,
+        caller: &A::Caller,
+        profile: &A::Profile,
+        snapshot: &'snapshot NotificationSnapshot<A::Source>,
+        query: &NotificationQuery<A::Source>,
+        now: Timestamp,
+        mut project: impl FnMut(&mut Self, &'snapshot NotificationRecord<A::Source>, bool) -> R,
+    ) -> Vec<R> {
         let mut records: Vec<_> = snapshot
             .records()
             .iter()
@@ -757,7 +849,7 @@ where
             }
             let read = self.adapters.authorize(
                 caller,
-                &profile,
+                profile,
                 Some(&record.source),
                 NotificationOperation::Read,
             );
@@ -765,17 +857,11 @@ where
                 denied_reads = denied_reads.saturating_add(1);
                 continue;
             }
-            result.push(self.summary_for(
-                caller,
-                &profile,
-                record,
-                RedactionBoundary::Query,
-                read.may_view_sensitive,
-            ));
+            result.push(project(self, record, read.may_view_sensitive));
         }
         if denied_reads > 0 {
             self.emit(
-                &profile,
+                profile,
                 None,
                 None,
                 NotificationEventCode::CapabilityDenied,
@@ -783,7 +869,7 @@ where
                 denied_reads,
             );
         }
-        Ok(result)
+        result
     }
 
     pub fn mark_read(
@@ -841,26 +927,7 @@ where
     ) -> Result<CleanupOutcome, NotificationError> {
         let profile = self.resolve_profile(caller)?;
         self.ensure_writable(&profile)?;
-        if !self
-            .adapters
-            .authorize(
-                caller,
-                &profile,
-                None,
-                NotificationOperation::CleanupExpired,
-            )
-            .allowed
-        {
-            self.emit(
-                &profile,
-                None,
-                None,
-                NotificationEventCode::CapabilityDenied,
-                Some(NotificationReasonCode::PermissionDenied),
-                1,
-            );
-            return Err(NotificationError::PermissionDenied);
-        }
+        self.authorize_expiry_cleanup(caller, &profile)?;
         let mut snapshot = self.load_snapshot(&profile)?;
         let now = self.clock.now();
         let mut expired = Vec::new();
@@ -884,6 +951,29 @@ where
             );
         }
         Ok(CleanupOutcome { expired })
+    }
+
+    fn authorize_expiry_cleanup(
+        &mut self,
+        caller: &A::Caller,
+        profile: &A::Profile,
+    ) -> Result<(), NotificationError> {
+        if !self
+            .adapters
+            .authorize(caller, profile, None, NotificationOperation::CleanupExpired)
+            .allowed
+        {
+            self.emit(
+                profile,
+                None,
+                None,
+                NotificationEventCode::CapabilityDenied,
+                Some(NotificationReasonCode::PermissionDenied),
+                1,
+            );
+            return Err(NotificationError::PermissionDenied);
+        }
+        Ok(())
     }
 
     pub fn export(
@@ -927,26 +1017,84 @@ where
         ))
     }
 
-    /// Select one active notification under the caller's existing List and
-    /// Read decisions. The presentation owner supplies the resolved locale.
+    /// Select one visible notification from one authorized Profile snapshot.
+    /// The presentation owner supplies the resolved locale. The Read decision
+    /// and expiry are checked again before rendering the selected record.
     pub fn read_home_notification(
         &mut self,
         caller: &A::Caller,
         locale: &LocaleContext,
     ) -> Result<Option<NotificationUiView>, NotificationError> {
-        let candidates = self.query(
-            caller,
-            NotificationQuery {
-                limit: 1,
-                ..NotificationQuery::default()
-            },
-        )?;
-        let Some(candidate) = candidates.first() else {
+        let (profile, snapshot) = self.load_list_snapshot(caller)?;
+        self.home_projection(caller, &profile, &snapshot, locale, None)
+    }
+
+    /// Project only immediate, non-expiring records when the owner cannot
+    /// establish clock continuity with the stored snapshot. Keep all stored
+    /// records intact until expiry and delivery can be evaluated safely.
+    pub fn read_home_without_clock_continuity(
+        &mut self,
+        caller: &A::Caller,
+        locale: &LocaleContext,
+    ) -> Result<Option<NotificationUiView>, NotificationError> {
+        let (profile, mut snapshot) = self.load_list_snapshot(caller)?;
+        snapshot.records_mut().retain(|record| {
+            record.expires_at().is_none() && record.delivery() == DeliveryState::Immediate
+        });
+        self.home_projection(caller, &profile, &snapshot, locale, None)
+    }
+
+    /// Retire observed expirations before a presentation owner shows their
+    /// absence. A later process can then neither redisplay those records after
+    /// a time rollback nor report a failed retirement as a successful read.
+    /// The sample comes from the owner clock, never from the viewer request.
+    pub fn read_home_after_reconciling_expiry(
+        &mut self,
+        caller: &A::Caller,
+        locale: &LocaleContext,
+        observed: Timestamp,
+    ) -> Result<Option<NotificationUiView>, NotificationError> {
+        let (profile, mut snapshot) = self.load_list_snapshot(caller)?;
+        let before = snapshot.records().len();
+        snapshot
+            .records_mut()
+            .retain(|record| !record.expired_at(observed));
+        let expired = before - snapshot.records().len();
+        if expired != 0 {
+            self.authorize_expiry_cleanup(caller, &profile)?;
+            self.commit_next(&profile, snapshot.clone())?;
+            self.emit(
+                &profile,
+                None,
+                None,
+                NotificationEventCode::Expired,
+                None,
+                expired.min(u32::MAX as usize) as u32,
+            );
+        }
+        self.home_projection(caller, &profile, &snapshot, locale, Some(observed))
+    }
+
+    fn home_projection(
+        &mut self,
+        caller: &A::Caller,
+        profile: &A::Profile,
+        snapshot: &NotificationSnapshot<A::Source>,
+        locale: &LocaleContext,
+        observed: Option<Timestamp>,
+    ) -> Result<Option<NotificationUiView>, NotificationError> {
+        let query = NotificationQuery {
+            limit: 1,
+            ..NotificationQuery::default()
+        };
+        let now = observed.unwrap_or_else(|| self.clock.now());
+        let candidates = self.list_visible(caller, profile, snapshot, &query, now, |_, row, _| row);
+        let Some(record) = candidates.into_iter().next() else {
             return Ok(None);
         };
-        match self.ui_view(caller, candidate.id, locale) {
+        match self.project_ui_view(caller, profile, record, locale, observed) {
             Ok(view) => Ok(Some(view)),
-            Err(NotificationError::NotFound | NotificationError::Expired) => Ok(None),
+            Err(NotificationError::Expired) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -964,15 +1112,27 @@ where
             .iter()
             .find(|record| record.id == id)
             .ok_or(NotificationError::NotFound)?;
+        self.project_ui_view(caller, &profile, record, locale, None)
+    }
+
+    fn project_ui_view(
+        &mut self,
+        caller: &A::Caller,
+        profile: &A::Profile,
+        record: &NotificationRecord<A::Source>,
+        locale: &LocaleContext,
+        observed: Option<Timestamp>,
+    ) -> Result<NotificationUiView, NotificationError> {
+        let id = record.id;
         let capability = self.adapters.authorize(
             caller,
-            &profile,
+            profile,
             Some(&record.source),
             NotificationOperation::Read,
         );
         if !capability.allowed {
             self.emit(
-                &profile,
+                profile,
                 Some(id),
                 Some(&record.source),
                 NotificationEventCode::CapabilityDenied,
@@ -981,7 +1141,7 @@ where
             );
             return Err(NotificationError::PermissionDenied);
         }
-        let now = self.clock.now();
+        let now = observed.unwrap_or_else(|| self.clock.now());
         if record.expired_at(now)
             || !record.visible_at(now)
             || record.lifecycle == LifecycleState::Dismissed
@@ -990,7 +1150,7 @@ where
         }
         let source_attribution = self.redact_content(
             caller,
-            &profile,
+            profile,
             &record.source,
             RedactionBoundary::Ui,
             &record.source.attribution,
@@ -998,7 +1158,7 @@ where
         );
         let title = self.redact_content(
             caller,
-            &profile,
+            profile,
             &record.source,
             RedactionBoundary::Ui,
             &record.title,
@@ -1006,7 +1166,7 @@ where
         );
         let body = self.redact_content(
             caller,
-            &profile,
+            profile,
             &record.source,
             RedactionBoundary::Ui,
             &record.body,
@@ -1016,7 +1176,7 @@ where
         for action in &record.actions {
             let action = self.redact_action(
                 caller,
-                &profile,
+                profile,
                 &record.source,
                 RedactionBoundary::Ui,
                 action,

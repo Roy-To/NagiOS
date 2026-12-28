@@ -19,26 +19,48 @@ from boot_acceptance import _parse_newc_records
 class HomeImageTests(unittest.TestCase):
     def test_home_package_and_pid1_switch_are_only_used_for_the_five_app_image(self):
         repo = Path(__file__).resolve().parents[2]
-        for include_home in (False, True):
-            with self.subTest(include_home=include_home), tempfile.TemporaryDirectory() as tmp:
+        for include_home, notification_reboot in ((False, False), (True, False), (True, True)):
+            with self.subTest(include_home=include_home, notification_reboot=notification_reboot), \
+                 tempfile.TemporaryDirectory() as tmp:
                 elf = Path(tmp) / "fixture.elf"
-                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7)
+                probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" if notification_reboot else b""
+                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + probe)
                 with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
                      mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
                      mock.patch.object(subject, "validate_marker_counts"), \
                      mock.patch.object(subject, "validate_login_markers"), \
                      mock.patch.object(subject, "check_rustflags"):
                     built = subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
-                                                      include_home=include_home)
+                                                      include_home=include_home,
+                                                      notification_reboot=notification_reboot)
                 self.assertEqual("home.xapp" in built, include_home)
                 self.assertEqual(any(call.args[2] == "nagi-home-product" for call in cargo.call_args_list),
                                  include_home)
                 init = cargo.call_args.args
                 self.assertEqual("linux-home-app" in init[3].split(","), include_home)
                 self.assertEqual("nagi_dev_home_input_acceptance" in init[5], include_home)
+                self.assertEqual("linux-notification-owner" in init[3].split(","), notification_reboot)
+                self.assertEqual("nagi_dev_notification_reboot" in init[5], notification_reboot)
         manifest = repo / "user/nagi-init/manifests/org.nagi.home.manifest"
         self.assertEqual([line for line in manifest.read_text().splitlines()
                           if line.startswith("grant=")], ["grant=apps.discover", "grant=apps.launch"])
+
+
+    def test_notification_fixture_checks_the_linked_probe(self):
+        repo = Path(__file__).resolve().parents[2]
+        for notification_reboot in (False, True):
+            with self.subTest(notification_reboot=notification_reboot), \
+                 tempfile.TemporaryDirectory() as tmp:
+                elf = Path(tmp) / "fixture.elf"
+                unexpected = b"" if notification_reboot else b"NAGI_DEV_NOTIFICATION_REBOOT phase="
+                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + unexpected)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    with self.assertRaisesRegex(RuntimeError, "notification probe does not match"):
+                        subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                  include_home=True,
+                                                  notification_reboot=notification_reboot)
 
 
 class NewcTests(unittest.TestCase):
@@ -377,8 +399,9 @@ class KeySwapTests(unittest.TestCase):
             work.mkdir()
             seen = []
 
-            def fail(_repo, _work, public, *, include_home):
+            def fail(_repo, _work, public, *, include_home, notification_reboot):
                 self.assertFalse(include_home)
+                self.assertFalse(notification_reboot)
                 seen.append((key.read_bytes(), public.read_bytes()))
                 raise RuntimeError("stop")
 

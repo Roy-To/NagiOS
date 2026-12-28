@@ -51,8 +51,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-model"
 version = "0.1.0"
+
+[[package]]
+name = "nagi-notification-core"
+version = "0.1.0"
+dependencies = [
+ "nagi-i18n",
+ "nagi-model",
+ "nagi-persistence-contract",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nagi-persistence-contract"
@@ -66,6 +85,7 @@ name = "nagi-profile-volume-notes-owner"
 version = "0.1.0"
 dependencies = [
  "nagi-model",
+ "nagi-notification-core",
  "nagi-persistence-contract",
  "nagi-service-contract",
  "rustix",

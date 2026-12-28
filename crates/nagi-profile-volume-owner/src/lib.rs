@@ -1007,6 +1007,29 @@ impl FilesRootScope for ProfileFilesRoot {
     }
 }
 
+/// Maximum number of notification Profile slots on one Data volume.
+pub const NOTIFICATION_PROFILE_SLOTS: usize = 32;
+
+/// Hold the notification volume reservation gate while recording one update.
+/// The callback sees only the number of other reserved slots, not their
+/// identities, contents, or file descriptors.
+#[cfg(target_os = "linux")]
+pub fn with_notification_reservations<R>(
+    data: &impl std::os::fd::AsFd,
+    selected_mount_id: u64,
+    current_profile: &str,
+    limit: usize,
+    write: impl FnOnce(usize) -> R,
+) -> std::io::Result<R> {
+    linux_data::with_notification_reservations(
+        data,
+        selected_mount_id,
+        current_profile,
+        limit,
+        write,
+    )
+}
+
 /// A typed, single-object Data provider kept behind its owner bundle.
 pub struct ProfileSnapshotStorage {
     bundle: ProfileVolumeNotesBundle,

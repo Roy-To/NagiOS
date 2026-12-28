@@ -131,7 +131,7 @@ pub struct OwnerProfileNotificationStore<'a, T: SnapshotStorage + ?Sized, P, S> 
     snapshot: OwnerNotificationSnapshot<'a, T>,
     profile: &'a P,
     quota: StoreQuota,
-    other_usage: StoreUsage,
+    other_usage: Option<StoreUsage>,
     profile_bytes: Option<usize>,
     codec: NotificationSnapshotCodec<S>,
 }
@@ -142,6 +142,27 @@ impl<'a, T: SnapshotStorage + ?Sized, P, S> OwnerProfileNotificationStore<'a, T,
         profile: &'a P,
         quota: StoreQuota,
         other_usage: StoreUsage,
+        codec: NotificationSnapshotCodec<S>,
+    ) -> Result<Self, ValidationError> {
+        Self::scoped(snapshot, profile, quota, Some(other_usage), codec)
+    }
+
+    /// Read one Profile when the owner has no aggregate accounting scope.
+    /// Attempts to commit, including migration, fail before storage access.
+    pub fn read_only(
+        snapshot: OwnerNotificationSnapshot<'a, T>,
+        profile: &'a P,
+        quota: StoreQuota,
+        codec: NotificationSnapshotCodec<S>,
+    ) -> Result<Self, ValidationError> {
+        Self::scoped(snapshot, profile, quota, None, codec)
+    }
+
+    fn scoped(
+        snapshot: OwnerNotificationSnapshot<'a, T>,
+        profile: &'a P,
+        quota: StoreQuota,
+        other_usage: Option<StoreUsage>,
         codec: NotificationSnapshotCodec<S>,
     ) -> Result<Self, ValidationError> {
         Ok(Self {
@@ -180,7 +201,7 @@ impl<T: SnapshotStorage + ?Sized, P: Eq, S> NotificationPersistence<P, S>
         if profile != self.profile {
             return Err(PersistenceError::Unavailable);
         }
-        let other_usage = self.other_usage;
+        let other_usage = self.other_usage.ok_or(PersistenceError::Unavailable)?;
         let quota = self.quota;
         let bytes = next.estimated_bytes();
         self.snapshot.commit_checked(
@@ -204,13 +225,12 @@ impl<T: SnapshotStorage + ?Sized, P: Eq, S> NotificationPersistence<P, S>
     }
 
     fn usage(&self) -> StoreUsage {
+        let other_usage = self.other_usage.unwrap_or_default();
         StoreUsage {
-            profile_count: self
-                .other_usage
+            profile_count: other_usage
                 .profile_count
                 .saturating_add(usize::from(self.profile_bytes.is_some())),
-            total_bytes: self
-                .other_usage
+            total_bytes: other_usage
                 .total_bytes
                 .saturating_add(self.profile_bytes.unwrap_or(0)),
         }
@@ -365,6 +385,30 @@ mod tests {
                 total_bytes: 28,
             }
         );
+    }
+
+    #[test]
+    fn read_only_scope_can_read_but_cannot_commit_without_aggregate_accounting() {
+        let mut owner = Owner {
+            current: Some(Snapshot::new(Revision::new(19).unwrap(), vec![1])),
+            write: Write::Apply,
+            writes: 0,
+        };
+        let mut store = OwnerProfileNotificationStore::read_only(
+            OwnerNotificationSnapshot::new(&mut owner, OBJECT),
+            &"profile",
+            StoreQuota::default(),
+            generation_codec(),
+        )
+        .unwrap();
+
+        assert_eq!(store.load(&"profile"), Ok(StoreLoad::Snapshot(state(1))));
+        assert_eq!(
+            store.commit_atomic(&"profile", 1, state(2)),
+            Err(PersistenceError::Unavailable)
+        );
+        assert_eq!(store.load(&"profile"), Ok(StoreLoad::Snapshot(state(1))));
+        assert_eq!(owner.writes, 0);
     }
 
     #[test]
