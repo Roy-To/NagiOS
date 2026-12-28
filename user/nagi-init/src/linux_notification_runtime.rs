@@ -144,11 +144,70 @@ impl DesktopNotificationOwner {
             Vec::new(),
         )
         .map_err(NotificationError::Validation)?;
-        self.operate(NotificationStoreAccess::Write, |service| {
+        let id = self.operate(NotificationStoreAccess::Write, |service| {
             service
                 .publish(&Caller::IdentityReady, request)
                 .map(|outcome| outcome.id)
-        })
+        })?;
+        #[cfg(nagi_dev_notification_reboot)]
+        self.development_reboot_probe(id)?;
+        Ok(id)
+    }
+
+    /// Only the pinned development image builds this observer. It drives the
+    /// normal, live Desktop methods after authenticated READY; no guest input
+    /// can select another Profile, record, or operation.
+    #[cfg(nagi_dev_notification_reboot)]
+    fn development_reboot_probe(&self, published: NotificationId) -> Result<(), NotificationError> {
+        use nagi_notification_core::{LifecycleState, NotificationQuery, ReadState};
+        use sha2::{Digest, Sha256};
+
+        let query = |read_state, lifecycle| {
+            let filter = NotificationQuery {
+                limit: 3,
+                read_state,
+                lifecycle: Some(lifecycle),
+                source: Some(NotificationSource::Pid1IdentityLifecycle),
+                ..NotificationQuery::default()
+            };
+            self.operate(NotificationStoreAccess::Read, |service| {
+                service.query(&Caller::Desktop, filter)
+            })
+        };
+        let active = query(None, LifecycleState::Active)?;
+        let (phase, original) = match active.as_slice() {
+            [current] if current.id == published && current.read_state == ReadState::Unread => {
+                if self.mark_read(published)? != MutationOutcome::Changed {
+                    return Err(NotificationError::CorruptState);
+                }
+                let read = query(Some(ReadState::Read), LifecycleState::Active)?;
+                if !matches!(read.as_slice(), [notice] if notice.id == published) {
+                    return Err(NotificationError::CorruptState);
+                }
+                ("marked-read", published)
+            }
+            [a, b] => {
+                let (current, original) = if a.id == published { (a, b) } else { (b, a) };
+                if current.id != published
+                    || current.read_state != ReadState::Unread
+                    || original.read_state != ReadState::Read
+                    || self.dismiss(original.id)? != MutationOutcome::Changed
+                {
+                    return Err(NotificationError::CorruptState);
+                }
+                let dismissed = query(Some(ReadState::Read), LifecycleState::Dismissed)?;
+                if !matches!(dismissed.as_slice(), [notice] if notice.id == original.id) {
+                    return Err(NotificationError::CorruptState);
+                }
+                ("reopened-dismissed", original.id)
+            }
+            _ => return Err(NotificationError::CorruptState),
+        };
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_NOTIFICATION_REBOOT phase={phase} id_sha256={:x}",
+            Sha256::digest(original.as_bytes()),
+        ));
+        Ok(())
     }
 
     #[allow(dead_code)]
