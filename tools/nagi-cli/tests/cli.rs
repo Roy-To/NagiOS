@@ -1194,10 +1194,47 @@ fn port_readiness_requires_review_when_manifest_dependencies_are_not_fully_read(
             "LIBS = $(shell pkg-config --libs gtk4)\n",
         ),
         ("make-include", "Makefile", "-include deps.mk\n"),
+        ("make-separate", "Makefile", "LDLIBS=-l ssl\n"),
+        ("make-variable", "Makefile", "LDLIBS=-l$(LIB)\n"),
+        ("make-long", "Makefile", "LDLIBS=--library=ssl\n"),
+        ("make-framework", "Makefile", "LDFLAGS=-framework Cocoa\n"),
+        ("make-file", "Makefile", "LDLIBS=/usr/lib/libssl.a\n"),
     ] {
         let fixture = PortingFixture::new(&format!("unread-{label}"));
         fixture.write(manifest, contents);
         assert_incomplete(&readiness_report(&fixture), "could not be fully read");
+    }
+}
+
+#[test]
+fn port_readiness_lists_link_flags_without_surrounding_spaces() {
+    for (index, (manifest, contents, expected)) in [
+        ("Makefile", "LDLIBS=-lssl", &["ssl"][..]),
+        ("Makefile", "LDLIBS+=-lssl", &["ssl"]),
+        ("Makefile", "LDLIBS:=-lssl", &["ssl"]),
+        ("Makefile", "LDLIBS?=-lssl", &["ssl"]),
+        ("Makefile", "LDLIBS::=-lssl", &["ssl"]),
+        ("Makefile", "LDLIBS=-lssl -lcrypto", &["crypto", "ssl"]),
+        ("Makefile", "LDLIBS=$(X)-lssl", &["ssl"]),
+        ("Makefile", "LDLIBS='-lssl'", &["ssl"]),
+        ("Makefile", "LDLIBS=-Wl,-lssl", &["ssl"]),
+        ("Makefile", "LDLIBS=$(if $(TLS),-lssl)", &["ssl"]),
+        ("Makefile", "LDLIBS=-lstdc++", &["stdc++"]),
+        ("Makefile", "LDLIBS=-l:libssl.a", &["libssl.a"]),
+        ("CMakeLists.txt", "set(LIBS \"-lssl\")", &["ssl"]),
+        ("CMakeLists.txt", "add_link_options(-lssl)", &["ssl"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fixture = PortingFixture::new(&format!("link-flag-{index}"));
+        fixture.write(manifest, contents);
+        let report = readiness_report(&fixture);
+        assert_eq!(dependency_names(&report), expected, "{contents}");
+        assert_eq!(
+            report["analysis"]["conclusion"], "requires-review",
+            "{contents}"
+        );
     }
 }
 
@@ -1216,7 +1253,11 @@ fn port_readiness_keeps_the_no_boundary_conclusion_for_fully_read_manifests() {
             "CMakeLists.txt",
             "project(x C)\ninclude(CTest)\nadd_executable(x main.c)\n",
         ),
-        ("make", "Makefile", "x: main.c\n\tcc -o x main.c\n"),
+        (
+            "make",
+            "Makefile",
+            "CC=x86_64-linux-gnu-gcc\nx: main.c\n\t$(CC) -o x main.c\n\ttar --list -f x.tar\n",
+        ),
     ] {
         let fixture = PortingFixture::new(&format!("complete-{label}"));
         fixture.write(manifest, contents);

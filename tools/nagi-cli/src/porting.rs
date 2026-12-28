@@ -632,6 +632,8 @@ fn parse_cmake_dependencies(
 ) -> bool {
     let mut complete = true;
     for (command, arguments) in cmake_commands(contents) {
+        // Linker flags can be set through any variable or option command.
+        complete &= collect_link_flags(&arguments, path, output);
         let mut words = arguments
             .split(|character: char| character.is_whitespace() || character == ';')
             .map(|word| word.trim_matches('"'))
@@ -740,17 +742,8 @@ fn parse_make_dependencies(
     path: &str,
     output: &mut BTreeSet<(String, String)>,
 ) -> bool {
-    for token in contents.split_whitespace() {
-        if let Some(name) = token.strip_prefix("-l") {
-            let name = name.trim_matches(|character: char| {
-                !character.is_ascii_alphanumeric() && character != '_' && character != '-'
-            });
-            if !name.is_empty() {
-                output.insert((name.to_owned(), path.to_owned()));
-            }
-        }
-    }
-    !contents.contains("pkg-config")
+    collect_link_flags(contents, path, output)
+        && !contents.contains("pkg-config")
         && !contents.contains("--libs")
         && !contents.lines().any(|line| {
             matches!(
@@ -758,6 +751,43 @@ fn parse_make_dependencies(
                 Some("include" | "-include" | "sinclude")
             )
         })
+}
+
+/// Collect `-l<name>` wherever a flag can start, as in `LDLIBS=-lssl` or
+/// `$(LDFLAGS)-lssl`. Return false when a library is linked without a literal
+/// `-l<name>`.
+fn collect_link_flags(contents: &str, path: &str, output: &mut BTreeSet<(String, String)>) -> bool {
+    let is_name = |character: char| {
+        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '+')
+    };
+    let mut complete = !contents.contains("--library") && !contents.contains("-framework");
+    for (index, flag) in contents.match_indices("-l") {
+        // `x86_64-linux-gnu` and `--list` are not link flags.
+        if contents[..index].chars().next_back().is_some_and(is_name) {
+            continue;
+        }
+        let rest = &contents[index + flag.len()..];
+        let rest = rest.strip_prefix(':').unwrap_or(rest);
+        let name = &rest[..rest.find(|next| !is_name(next)).unwrap_or(rest.len())];
+        if name.is_empty() {
+            complete = false;
+        } else {
+            output.insert((name.to_owned(), path.to_owned()));
+        }
+        // `-lfoo$(SUFFIX)` names a library that is not known here.
+        complete &= !rest[name.len()..].starts_with('$');
+    }
+    complete
+        && !contents
+            .split(|character: char| {
+                character.is_whitespace() || matches!(character, '=' | ',' | ';' | '"' | '\'' | ')')
+            })
+            .any(|word| {
+                word.starts_with('/')
+                    && [".a", ".so", ".dylib"]
+                        .iter()
+                        .any(|extension| word.ends_with(extension))
+            })
 }
 
 fn scan_source(contents: &str, path: &str, scan: &mut Scan) {
