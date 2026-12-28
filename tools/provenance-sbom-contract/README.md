@@ -111,4 +111,57 @@ also occurs with independent fresh Cargo target directories. These measurements
 cover the cross-built CLI and leave unsigned Linux product outputs to be
 verified separately.
 
+### Rebuild the Linux-target CLI at a fixed checkout path
+
+At source `0ad2749671f3d823e4a0ec66dd65ff2590c4c811`, two independently
+created clean checkouts produced identical Linux x86-64 musl `nagi-pkg` ELF
+files when each checkout used the same absolute path and its own empty Cargo
+target directory. Moving the second checkout to a different absolute path
+produced a different ELF with the same pinned toolchain and flags.
+
+From an existing clone that contains the pinned commit, use the installed
+nightly and x86-64 musl target. Set `NAGI_REBUILD_SCRATCH_ROOT` to a scratch
+directory on the approved build disk. This Bash example keeps both artifacts
+and removes only the temporary worktree it creates for each build.
+
+```bash
+set -euo pipefail
+repo="$(git rev-parse --show-toplevel)"
+rev=0ad2749671f3d823e4a0ec66dd65ff2590c4c811
+toolchain=nightly-2025-08-01
+scratch="$(mktemp -d "$NAGI_REBUILD_SCRATCH_ROOT/nagi-cli-rebuild.XXXXXX")"
+checkout="$scratch/source"
+sysroot="$(rustc +"$toolchain" --print sysroot)"
+host="$(rustc +"$toolchain" -vV | awk '/^host:/ {print $2}')"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host/bin/rust-lld"
+export CARGO_BUILD_JOBS=2
+
+for pass in a b; do
+    git -C "$repo" worktree add --detach "$checkout" "$rev"
+    test -z "$(git -C "$checkout" status --porcelain)"
+    (
+        cd "$checkout"
+        CARGO_TARGET_DIR="$scratch/target-$pass" cargo +"$toolchain" build \
+            --manifest-path tools/nagi-pkg/Cargo.toml --bin nagi-pkg \
+            --release --locked --offline --target x86_64-unknown-linux-musl \
+            -Z trim-paths --config 'profile.release.trim-paths="all"'
+    )
+    test -z "$(git -C "$checkout" status --porcelain)"
+    git -C "$repo" worktree remove "$checkout"
+done
+
+artifact=x86_64-unknown-linux-musl/release/nagi-pkg
+shasum -a 256 "$scratch/target-a/$artifact" "$scratch/target-b/$artifact"
+cmp "$scratch/target-a/$artifact" "$scratch/target-b/$artifact"
+```
+
+The two outputs measured from the fixed path had SHA-256
+`ba4ca5250c3916dcba20be5d41fcfb4859d9e411d1cc2fdf00c3e68b0c28c4b8`.
+Running the documented recipe in a different scratch directory also produced
+two identical files, both SHA-256 `00cb76cca468fb8ff3ef39047656f23d5317ef76694445cdf3c710e20d1162ec`.
+The absolute path and build host are part of that measurement, so compare the
+two files from the same experiment. The test ran on macOS and compared the
+Linux-target CLI files. Linux execution and the full unsigned product build
+still require separate verification.
+
 Host validation does not activate runtime features or satisfy the M30 release gate.
