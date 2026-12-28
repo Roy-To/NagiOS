@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from files_trash_readback import FilesTrashReadback, TrashedDirectory
 from main_image_data import DataView, FilesInodeView, Note, parse_notes
 from test_run_main_audit_checks import profile_record
 
@@ -22,6 +23,92 @@ FILESYSTEM_UUID = bytes([1]) * 16
 IDENTITY = {"source": SOURCE, "artifacts": {
     "data-template.raw": hashlib.sha256(FIXTURE).hexdigest(),
 }}
+
+
+def delete_confirmation_frame(target, *, approve=False):
+    pixels = bytearray(b"\xff" * 320 * 200 * 3)
+    ink = bytes((25, 37, 43))
+    focus = bytes((0, 116, 108))
+    left = 156 if approve else 28
+
+    def paint(x, y, rgb):
+        index = (y * 320 + x) * 3
+        pixels[index:index + 3] = rgb
+
+    font = scenarios.desktop_ascii_glyphs()
+    for cell, character in enumerate(target):
+        for y, row in enumerate(font[character]):
+            for x in range(6):
+                if row & (32 >> x):
+                    paint(18 + cell * 7 + x, 43 + y, ink)
+    for x in range(left, left + 116):
+        paint(x, 163, focus)
+        paint(x, 186, focus)
+    for y in range(163, 187):
+        paint(left, y, focus)
+        paint(left + 115, y, focus)
+    return b"P6\n320 200\n255\n" + pixels
+
+
+class FilesDeleteConfirmationTests(unittest.TestCase):
+    def test_modal_checks_full_target_and_focus(self):
+        glyphs = scenarios.desktop_ascii_glyphs()
+        deny = delete_confirmation_frame("target")
+        approve = delete_confirmation_frame("target", approve=True)
+        self.assertTrue(scenarios.files_delete_prompt(deny, glyphs, "target", approve=False))
+        self.assertTrue(scenarios.files_delete_prompt(approve, glyphs, "target", approve=True))
+        self.assertFalse(scenarios.files_delete_prompt(deny, glyphs, "target", approve=True))
+        for name in ("keep", "target2"):
+            self.assertFalse(scenarios.files_delete_prompt(
+                delete_confirmation_frame(name), glyphs, "target", approve=False,
+            ))
+
+    def scenario(self):
+        fixture = Mock()
+        guests = [Mock() for _ in range(4)]
+        fixture.boot.side_effect = guests
+        guests[2].ppm_frame.return_value = delete_confirmation_frame("target")
+        guests[3].ppm_frame.side_effect = [
+            delete_confirmation_frame("target"), delete_confirmation_frame("target", approve=True),
+        ]
+        entries = {
+            name: TrashedDirectory(name, f"{index}-100", hashlib.sha256(body).digest())
+            for index, (name, body) in enumerate(scenarios.FILES_DELETE_BODIES.items(), 1)
+        }
+        before = FilesTrashReadback(FILESYSTEM_UUID, b"owner", frozenset(), entries)
+        deleted = FilesTrashReadback(FILESYSTEM_UUID, b"owner", frozenset(), {
+            "keep": entries["keep"],
+        })
+        return fixture, guests, before, deleted
+
+    def test_captures_stopped_data_before_denied_and_approved(self):
+        fixture, guests, before, deleted = self.scenario()
+        captures = iter(zip(guests[1:], (before, before, deleted)))
+
+        def read_after_stop(image):
+            guest, view = next(captures)
+            guest.stop.assert_called_once_with()
+            return view
+
+        with patch.object(scenarios, "seed_files_deletion_bodies") as seed, patch.object(
+            scenarios, "read_files_trash", side_effect=read_after_stop
+        ):
+            self.assertTrue(all(scenarios.files_delete_confirmation(fixture).values()))
+            seed.assert_called_once_with(fixture.data)
+        guests[0].stop.assert_called_once_with()
+        guests[2].keys.assert_any_call("esc")
+        self.assertEqual(guests[3].keys.call_args.args, ("ret",))
+
+    def test_approval_is_not_sent_to_a_different_name(self):
+        fixture, guests, before, deleted = self.scenario()
+        guests[3].ppm_frame.side_effect = [delete_confirmation_frame("keep")]
+        with patch.object(scenarios, "seed_files_deletion_bodies"), patch.object(
+            scenarios, "read_files_trash", side_effect=[before, before, deleted]
+        ):
+            with self.assertRaisesRegex(scenarios.FlowError, "selected target"):
+                scenarios.files_delete_confirmation(fixture)
+        self.assertEqual(guests[3].keys.call_args.args, ("delete",))
+        guests[3].stop.assert_called_once_with()
 
 
 class ScenarioEvidenceTests(unittest.TestCase):

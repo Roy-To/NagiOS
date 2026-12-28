@@ -9,6 +9,7 @@ on-disk text is what the user typed.
 Scenarios:
   files-move  duplicate a folder, then move the copy and verify its inode on
               the same Data disk after reopening the app.
+  files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -56,7 +57,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from main_image_data import DataError, DataView, read_data, read_files_inodes, repairs
+from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
+from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
 from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
@@ -264,6 +266,139 @@ def files_move(s: Scenario) -> dict[str, bool]:
             same_root and copy not in after and after.get(moved) == before[copy]
         ),
     }
+
+
+def desktop_ascii_glyphs() -> dict[str, tuple[int, ...]]:
+    source = Path(__file__).resolve().parents[2] / "user/nagi-init/src"
+    fallbacks = (source / "font_japanese_generated.rs").read_text().split(
+        "const ASCII_FALLBACK_GLYPHS:", 1
+    )[1].split("];", 1)[0]
+    primary = (source / "font.rs").read_text().split("static NAGI_FONT_GLYPHS:", 1)[1].split("];", 1)[0]
+    def hex_values(rows: str) -> tuple[int, ...]:
+        return tuple(int(row, 16) for row in re.findall(r"0x[0-9a-f]+", rows))
+
+    glyphs = {
+        chr(int(character, 16)): hex_values(rows)
+        for character, rows in re.findall(r"\(\s*(0x[0-9a-f]+),\s*\[([^\]]+)\]", fallbacks)
+    }
+    glyphs.update({
+        character: hex_values(rows)
+        for character, rows in re.findall(r"\[b'([^'])',\s*([^\]]+)\]", primary)
+    })
+    return glyphs
+
+
+def files_delete_prompt(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], target: str, *, approve: bool,
+) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    left = 156 if approve else 28
+    focus = bytes((0, 116, 108))
+    paper = bytes((255, 255, 255))
+    ink = bytes((25, 37, 43))
+    if not (
+        all(pixel(x, y) == focus for x in range(left, left + 116) for y in (163, 186))
+        and all(pixel(x, y) == focus for x in (left, left + 115) for y in range(163, 187))
+    ):
+        return False
+    # The trusted Desktop draws the target on the first label row at (18,43).
+    # Require trailing paper as well, to reject a longer name with this prefix.
+    for row in range(7):
+        for x in range(18, 302):
+            cell, column = divmod(x - 18, 7)
+            marked = cell < len(target) and column < 6 and glyphs[target[cell]][row] & (
+                1 << (5 - column)
+            )
+            if pixel(x, 43 + row) != (ink if marked else paper):
+                return False
+    return True
+
+
+def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
+    target, sibling = "target", "keep"
+    glyphs = desktop_ascii_glyphs()
+
+    def open_files(guest: Guest) -> None:
+        guest.keys("ret")  # Notes
+        s.shot(guest, "notes", "Notes opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar", "Calendar opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files", "Files opened")
+
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        open_files(guest)
+        for name in (target, sibling):
+            guest.keys("n")
+            guest.pause()
+            guest.type(name)
+            guest.keys("ret")
+            s.shot(guest, f"fixture-{name}", "Fixture folder created in Files")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    seed_files_deletion_bodies(s.data)
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-trash")
+        open_files(guest)
+        for step in ("trash-1", "trash-2"):
+            guest.keys("home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, step, "Moved a fixture folder to the trash")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    before = read_files_trash(s.data)
+    if {target, sibling} & before.root_names or set(before.entries) != {target, sibling} or any(
+        before.entries[name].body_sha256 != hashlib.sha256(body).digest()
+        for name, body in FILES_DELETE_BODIES.items()
+    ):
+        raise FlowError("both seeded directories must reach the trash with their original bytes")
+
+    def confirm(step: str, *, approve: bool, position: int) -> FilesTrashReadback:
+        guest = s.boot()
+        try:
+            guest.wait_for(DISPLAY_READY, 120)
+            s.unlock(guest, f"unlock-{step}")
+            open_files(guest)
+            guest.keys("t")
+            s.shot(guest, f"{step}-trash", "Files trash opened")
+            guest.keys("end" if position else "home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, f"{step}-confirm", "Trusted Files permanent deletion confirmation")
+            if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=False):
+                raise FlowError("expected the selected target on the trusted confirmation")
+            if approve:
+                guest.keys("tab")
+                s.shot(guest, f"{step}-focused", "Permanent deletion approval focused")
+                if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=True):
+                    raise FlowError("expected approval focus for the same target")
+            guest.keys("ret" if approve else "esc")
+            s.shot(guest, f"{step}-returned", "Returned to Files after confirmation")
+        finally:
+            guest.stop()
+        s.verify_data_identity()
+        return read_files_trash(s.data)
+
+    denied = confirm("denied", approve=False, position=list(before.entries).index(target))
+    if denied != before:
+        raise FlowError("denial changed the stopped Files trash")
+    deleted = confirm("approved", approve=True, position=list(denied.entries).index(target))
+    return compare_files_deletion(before, denied, deleted, target, sibling)
 
 
 def edits(s: Scenario) -> dict[str, bool]:
@@ -650,6 +785,52 @@ def offline_fsck(image: Path, when: str) -> list[str]:
     if done.returncode > 1:
         raise DataError(f"Data was damaged {when} (e2fsck exit {done.returncode})")
     return repairs(done.stdout)
+
+
+FILES_DELETE_BODIES = {"target": b"delete-me", "keep": b"keep-me"}
+
+
+def seed_files_deletion_bodies(image: Path) -> None:
+    """Add witness bytes to two empty directories created by normal Files input.
+
+    The caller owns the stopped synthetic Data image. The Files reservation and
+    trash state stay untouched so the later guest enters through the owner.
+    """
+    root, uid, gid = files_root(image)
+    if (not re.fullmatch(r"/profile-files-v1/profile_[A-Za-z0-9_-]{1,128}/root", root)
+            or not uid.isdecimal() or not gid.isdecimal()):
+        raise DataError("invalid Files deletion fixture root")
+    with read_data_tree(image) as (tree, _, fixed):
+        if fixed:
+            raise DataError("damaged Data before Files fixture preparation")
+        fixture_root = tree / root.lstrip("/")
+        for name in FILES_DELETE_BODIES:
+            directory = fixture_root / name
+            if directory.is_symlink() or not directory.is_dir() or any(directory.iterdir()):
+                raise DataError("Files deletion needs two empty directories")
+    if offline_fsck(image, "before Files deletion fixture preparation"):
+        raise DataError("damaged Data before Files fixture preparation")
+    with tempfile.TemporaryDirectory(prefix="minagi-delete-seed-") as scratch:
+        for name, body in FILES_DELETE_BODIES.items():
+            source = Path(scratch) / name
+            source.write_bytes(body)
+            nested = f"{root}/{name}/nested"
+            witness = f"{nested}/proof.txt"
+            debugfs(
+                image,
+                f"mkdir {nested}", f"sif {nested} uid {uid}", f"sif {nested} gid {gid}",
+                f"sif {nested} mode 040700", f'write "{source}" {witness}',
+                f"sif {witness} uid {uid}", f"sif {witness} gid {gid}",
+                f"sif {witness} mode 0100600", write=True,
+            )
+    # debugfs can exit successfully even if an individual command failed.
+    with read_data_tree(image) as (tree, _, fixed):
+        fixture_root = tree / root.lstrip("/")
+        if fixed or any(
+            (fixture_root / name / "nested" / "proof.txt").read_bytes() != body
+            for name, body in FILES_DELETE_BODIES.items()
+        ):
+            raise DataError("Files deletion fixture did not persist")
 
 
 def fill_data(image: Path, keep_free: int = 0) -> tuple[list[str], list[str]]:
@@ -1141,7 +1322,8 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
 INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
-    "files-move": files_move, "edits": edits, "power-cut": power_cut, "data-full": data_full,
+    "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
+    "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
 }
 

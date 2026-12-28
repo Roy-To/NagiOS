@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 from files_trash_readback import _read_fixture, compare_files_deletion, read_files_trash
-from main_image_data import DataError
+from main_image_data import DataError, read_data_tree
+from run_main_image_scenarios import FILES_DELETE_BODIES, seed_files_deletion_bodies
 
 
 class FilesTrashReadbackTests(unittest.TestCase):
@@ -67,6 +68,37 @@ class FilesTrashReadbackTests(unittest.TestCase):
             captured = read_files_trash(image)
             self.assertEqual(captured, _read_fixture(self.tree, captured.volume_id))
             self.assertEqual(len(captured.volume_id), 16)
+            self.assertEqual(sha256(image.read_bytes()).digest(), digest)
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
+        "requires ext4 host tools",
+    )
+    def test_seeds_only_empty_live_folders_on_the_stopped_fixture(self):
+        root = self.internal.parent
+        for name in FILES_DELETE_BODIES:
+            (root / name).mkdir()
+        reservation = self.reservation.read_bytes()
+        trash_index = self.index.read_bytes()
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "fixture.raw"
+            subprocess.run(
+                ["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(self.tree), str(image), "8M"],
+                check=True, capture_output=True,
+            )
+            seed_files_deletion_bodies(image)
+            with read_data_tree(image) as (tree, _, fixed):
+                self.assertEqual(fixed, [])
+                extracted_root = tree / root.relative_to(self.tree)
+                for name, body in FILES_DELETE_BODIES.items():
+                    witness = extracted_root / name / "nested" / "proof.txt"
+                    self.assertEqual(witness.read_bytes(), body)
+                    self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+                self.assertEqual((extracted_root.parent / "files-root.v2").read_bytes(), reservation)
+                self.assertEqual((extracted_root / ".nagi-files/trash-index-v1").read_bytes(), trash_index)
+            digest = sha256(image.read_bytes()).digest()
+            with self.assertRaisesRegex(DataError, "two empty directories"):
+                seed_files_deletion_bodies(image)
             self.assertEqual(sha256(image.read_bytes()).digest(), digest)
 
     @unittest.skipUnless(
