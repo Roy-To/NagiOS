@@ -62,23 +62,29 @@ def check_saved_activity(image: Path, expected_title: str, expected_body: str) -
     with read_data_tree(image) as (tree, fsck_code, fixed):
         if fixed:
             raise DataError("Activity readback requires undamaged Data")
-        root = tree / "profile-activity-v1"
-        if root.is_symlink() or not root.is_dir():
-            raise DataError("missing Activity storage")
-        profiles = sorted(root.iterdir())
-        if len(profiles) != 1 or not profiles[0].is_dir():
-            raise DataError("expected one development Activity profile")
-        _, target = latest_notes_target(profiles[0])
-        notes_root = tree / "profile-notes-v1"
-        if notes_root.is_symlink() or not notes_root.is_dir():
-            raise DataError("missing Notes storage")
-        notes_profiles = sorted(notes_root.iterdir())
-        if (len(notes_profiles) != 1 or notes_profiles[0].is_symlink()
-                or notes_profiles[0].name != profiles[0].name or not notes_profiles[0].is_dir()):
-            raise DataError("Activity and Notes must belong to the same development profile")
-        records = read_tree(tree, fsck_code, fixed)
-        note = records.notes.get(target)
-        expected_note = records.note(expected_title)
-        return (note is not None and note is expected_note and not note.deleted
-                and note.revision > 1 and note.body == expected_body
-                and any(key != target and not other.deleted for key, other in records.notes.items()))
+        return activity_matches_notes(tree, fsck_code, expected_title, expected_body)
+
+
+def activity_matches_notes(
+    tree: Path, fsck_code: int, expected_title: str, expected_body: str,
+) -> bool:
+    root = tree / "profile-activity-v1"
+    if root.is_symlink() or not root.is_dir():
+        raise DataError("missing Activity storage")
+    profiles = sorted(root.iterdir())
+    if len(profiles) != 1 or not profiles[0].is_dir():
+        raise DataError("expected one development Activity profile")
+    _, target = latest_notes_target(profiles[0])
+    notes_root = tree / "profile-notes-v1"
+    if notes_root.is_symlink() or not notes_root.is_dir():
+        raise DataError("missing Notes storage")
+    notes_profiles = sorted(notes_root.iterdir())
+    if (len(notes_profiles) != 1 or notes_profiles[0].is_symlink()
+            or notes_profiles[0].name != profiles[0].name or not notes_profiles[0].is_dir()):
+        raise DataError("Activity and Notes must belong to the same development profile")
+    records = read_tree(tree, fsck_code, [])
+    note = records.notes.get(target)
+    expected_note = records.note(expected_title)
+    return (note is not None and note is expected_note and not note.deleted
+            and note.revision > 1 and note.body == expected_body
+            and any(key != target and not other.deleted for key, other in records.notes.items()))

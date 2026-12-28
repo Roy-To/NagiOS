@@ -1,10 +1,13 @@
 """Host-only checks of the development Activity reader."""
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from activity_notes_readback import ACTIVITY_MAGIC, ACTIVITY_ROW, latest_notes_target
-from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
+from activity_notes_readback import (
+    ACTIVITY_MAGIC, ACTIVITY_ROW, activity_matches_notes, latest_notes_target,
+)
+from main_image_data import DataError, DataView, Note, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 
 
 class ActivityReadbackTests(unittest.TestCase):
@@ -43,6 +46,35 @@ class ActivityReadbackTests(unittest.TestCase):
             snapshot.rename(objects / "retained-reserved-snapshot")
             with self.assertRaises(DataError):
                 latest_notes_target(profile)
+
+    def test_reference_requires_the_edited_live_note_and_an_independent_comparison_note(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            tree = Path(scratch)
+            (tree / "profile-activity-v1/profile_fixture").mkdir(parents=True)
+            notes = tree / "profile-notes-v1/profile_fixture"
+            notes.mkdir(parents=True)
+            target = "000000000000000c"
+            wrong = "000000000000000d"
+            current = DataView(notes={
+                target: Note("Edited note", "edited body", False, 2),
+                wrong: Note("Other note", "other body", False, 1),
+            })
+            with (patch("activity_notes_readback.latest_notes_target", return_value=(1, target)),
+                  patch("activity_notes_readback.read_tree", return_value=current)):
+                check = lambda: activity_matches_notes(tree, 0, "Edited note", "edited body")
+                self.assertTrue(check())
+                current.notes[target].deleted = True
+                self.assertFalse(check())
+                current.notes[target].deleted = False
+                current.notes[target].revision = 1
+                self.assertFalse(check())
+                current.notes[target].revision = 2
+                current.notes[wrong].deleted = True
+                self.assertFalse(check())
+                current.notes[wrong].deleted = False
+                notes.rename(notes.with_name("profile_other"))
+                with self.assertRaises(DataError):
+                    check()
 
 
 if __name__ == "__main__":
