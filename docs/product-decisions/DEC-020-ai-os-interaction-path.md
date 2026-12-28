@@ -3,8 +3,8 @@
 > **2026-11-12 方針変更:** 本書の「独自カーネルから設計する戦略上の選択」という前提のみ、[DEC-042](DEC-042-linux-kernel-transition.md)によりSUPERSEDED。Linuxカーネルへの方針転換はCONFIRMED。構造化Context / Event、型付きPublic Action、非特権AI、決定論的な認可と通常GUIは維持し、Linux上の強制機構・移行時期は未確定。 旧本文は履歴として保持し、本注記がカーネル選択について優先する。既存実装仕様・ADR・Release / Activation Gateは変更しない。
 
 
-**状態:** CONFIRMED（設計原則・既定方式・0.2の純正アプリの通常操作）／PROVISIONAL（実装詳細・性能値・適用バージョン）  
-**最終合意日:** 2026-12-28（純正アプリのAI操作）／2026-11-25（5/12 Model Runtimeの適応型モデル構成Bを追加）\
+**状態:** CONFIRMED（設計原則・既定方式・0.2の純正アプリの通常操作と端末適応型モデル選択の基本機能）／PROVISIONAL（実装詳細・性能値・適用バージョン）  
+**最終合意日:** 2026-12-28（純正アプリのAI操作、端末適応型モデル選択）／2026-11-25（5/12 Model Runtimeの適応型モデル構成Bを追加）\
 **対象:** Nagi OSとAIの情報受け渡し・OS操作経路・推論資源管理。個別に明記した範囲以外の実装バージョンと採用時期は未確定\
 **関連:** [DEC-001](DEC-001-agent-autonomy-actions.md)、[DEC-002](DEC-002-cloud-ai-data-sharing.md)、[DEC-003](DEC-003-memory-classification.md)、[DEC-004](DEC-004-memory-learning-forgetting.md)、[DEC-008](DEC-008-proactive-behavior.md)、[DEC-009](DEC-009-nagi-first-home-desktop.md)、[DEC-010](DEC-010-intent-first-adaptive-ui.md)、[DEC-011](DEC-011-task-approval-progress-ui.md)、[DEC-013](DEC-013-lightweight-memory-engine-benchmark.md)、[DEC-017](DEC-017-third-party-developer-ecosystem.md)、[DEC-018](DEC-018-builder-isolated-edit-conditional-apply.md)、[DEC-027](DEC-027-public-action-and-scoped-gui-fallback.md)、[0.3改訂ロードマップ](roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md)、[0.2 Platform Foundation仕様](https://github.com/Roy-To/NagiOS/blob/main/docs/Nagi_OS_0.2_Codex_Implementation_Spec.md)、[純正ソフトウェア実装仕様](https://github.com/Roy-To/NagiOS/blob/main/docs/NAGI_FIRST_PARTY_SOFTWARE_IMPLEMENTATION_SPEC.md)、[Decision / Generative AI architecture](../architecture/decision-and-generative-ai-architecture.md)、[ADR-0018](../decisions/0018-decision-and-generative-model-architecture.md)
 
@@ -228,3 +228,11 @@ Nagiの設計上の問題意識は、PC内部の状態やアプリの操作を�
 **PROVISIONAL** — アプリごとの操作一覧と例外、Webフォームへの入力・送信の具体的な範囲、実装・検証方法は未確定。
 
 **変更履歴（2026-12-28）** — 0.2の純正アプリについて、通常操作を原則すべてAI経由でも提供する方針を確定。
+
+## 0.2からの端末適応型モデル選択（2026-12-28）
+
+**CONFIRMED** — 端末のRAM・CPU・GPU、現在の負荷と作業内容に応じてモデル構成を調整する端末適応型（今回のC案）を最終形とし、0.2から基本機能を搭載する。2026-11-25の適応型モデル構成Bの方針を引き継ぎ、基本機能の提供開始を0.2に具体化する。利用者の手動固定と自動切替の可否を尊重し、既存のGranite 4.2 3B標準契約と非特権の実行境界を維持する。
+
+**PROVISIONAL** — 0.2での具体的な判定条件、切替時点、負荷の閾値、追加モデルと同梱範囲は未確定。Granite・Qwen・ELYZAの日本語、OS操作の判断、コード生成の比較は選定のための評価であり、採用や配布の決定ではない。
+
+**変更履歴（2026-12-28）** — 端末適応型を最終形にし、0.2で基本機能を提供する方針を確定。
