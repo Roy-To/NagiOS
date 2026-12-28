@@ -51,10 +51,12 @@ def logical_notes_from_tree(tree: Path) -> LogicalNotesReadback:
         raise DataError("missing logical-session owner reservation")
     with marker.open("rb") as stream:
         raw_binding = stream.read(513)
-    binding = tuple(raw_binding.splitlines())
+    binding = tuple(raw_binding[:-1].split(b"\n"))
     if (len(raw_binding) > 512 or len(binding) != 5 or not raw_binding.endswith(b"\n")
             or binding[0] != b"NAGI-LOGICAL-SESSIONS-PROFILE-1"
-            or binding[2] != profile.name.encode() or not binding[3]
+            or binding[2] != profile.name.encode()
+            or not re.fullmatch(rb"profile_[A-Za-z0-9_-]{1,128}", binding[2])
+            or not re.fullmatch(rb"[A-Za-z0-9_:.\-]{1,128}", binding[3])
             or any(not re.fullmatch(rb"[0-9a-f]{16}", binding[index])
                    or int(binding[index], 16) == 0 for index in (1, 4))):
         raise DataError("invalid logical-session owner reservation")

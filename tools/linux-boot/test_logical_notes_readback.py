@@ -40,6 +40,16 @@ class LogicalNotesReadbackTests(unittest.TestCase):
             marker.write_bytes(marker.read_bytes().replace(b"principal", b"other-principal"))
             self.assertNotEqual(first, logical_notes_from_tree(tree))
 
+            valid_marker = marker.read_bytes()
+            for invalid_marker in (
+                valid_marker.replace(b"\n", b"\r\n"),
+                valid_marker.replace(b"other-principal", b"invalid principal"),
+            ):
+                marker.write_bytes(invalid_marker)
+                with self.assertRaises(DataError):
+                    logical_notes_from_tree(tree)
+            marker.write_bytes(valid_marker)
+
             for invalid in (
                 store(owner=3),
                 store(revision=0),
