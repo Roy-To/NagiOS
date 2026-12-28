@@ -790,81 +790,113 @@ fn collect_link_flags(contents: &str, path: &str, output: &mut BTreeSet<(String,
             })
 }
 
-fn scan_source(contents: &str, path: &str, scan: &mut Scan) {
-    const PATTERNS: &[(&str, &[&str])] = &[
-        (
-            "filesystem",
-            &[
-                "std::fs",
-                "File::open",
-                "File::create",
-                "fopen(",
-                "open(",
-                "opendir(",
-            ],
-        ),
-        (
-            "process",
-            &[
-                "std::process",
-                "Command::new",
-                "fork(",
-                "execve(",
-                "system(",
-                "CreateProcess",
-            ],
-        ),
-        (
-            "threading",
-            &["std::thread", "pthread_", "CreateThread", "std::sync::mpsc"],
-        ),
-        (
-            "networking",
-            &[
-                "TcpStream",
-                "TcpListener",
-                "UdpSocket",
-                "socket(",
-                "connect(",
-                "accept(",
-                "WSAStartup",
-            ],
-        ),
-        (
-            "dynamic-loading",
-            &["libloading", "dlopen(", "LoadLibrary(", "dlsym("],
-        ),
-        (
-            "gui-framework",
-            &[
-                "QApplication",
-                "QWidget",
-                "gtk_",
-                "GtkApplication",
-                "SDL_Init",
-                "electron",
-                "winit::",
-            ],
-        ),
-        (
-            "os-contract",
-            &[
-                "libc::",
-                "unistd.h",
-                "sys/",
-                "cfg(target_os",
-                "_WIN32",
-                "std::env::var",
-            ],
-        ),
-    ];
+/// Tokens found by a case-insensitive substring search of each line.
+const PATTERNS: &[(&str, &[&str])] = &[
+    (
+        "filesystem",
+        &[
+            "std::fs",
+            "File::open",
+            "File::create",
+            "fopen(",
+            "open(",
+            "opendir(",
+        ],
+    ),
+    (
+        "process",
+        &[
+            "std::process",
+            "Command::new",
+            "fork(",
+            "execve(",
+            "system(",
+            "CreateProcess",
+        ],
+    ),
+    (
+        "threading",
+        &["std::thread", "pthread_", "CreateThread", "std::sync::mpsc"],
+    ),
+    (
+        "networking",
+        &[
+            "TcpStream",
+            "TcpListener",
+            "UdpSocket",
+            "socket(",
+            "connect(",
+            "accept(",
+            "WSAStartup",
+        ],
+    ),
+    (
+        "dynamic-loading",
+        &["libloading", "dlopen(", "LoadLibrary(", "dlsym("],
+    ),
+    (
+        "gui-framework",
+        &[
+            "QApplication",
+            "QWidget",
+            "gtk_",
+            "GtkApplication",
+            "SDL_Init",
+            "electron",
+            "winit::",
+        ],
+    ),
+    (
+        "os-contract",
+        &[
+            "libc::",
+            "unistd.h",
+            "sys/",
+            "cfg(target_os",
+            "_WIN32",
+            "std::env::var",
+            "rustc-link-lib",
+            "#[link(",
+        ],
+    ),
+];
 
+/// Platform API names whose spelling is close to ordinary helper names, such as
+/// `readFile`. A substring search would report those helpers, so these tokens are
+/// matched by `matches_api_token`. Keep every token listed for its category in
+/// `tools/nagi-developer-platform/api/common/pr91_schema.json`.
+const API_PATTERNS: &[(&str, &[&str])] = &[
+    (
+        "filesystem",
+        &["CreateFile", "CreateFileA", "CreateFileW", "ReadFile"],
+    ),
+    (
+        "os-contract",
+        &[
+            "windows.h",
+            "inotify_init(",
+            "inotify_init1(",
+            "inotify_add_watch(",
+            "inotify_rm_watch(",
+            "inotify_event",
+        ],
+    ),
+];
+
+fn scan_source(contents: &str, path: &str, scan: &mut Scan) {
     for (index, raw_line) in contents.lines().enumerate() {
         let lower = raw_line.to_ascii_lowercase();
         for (category, patterns) in PATTERNS {
             let matched_tokens: Vec<&str> = patterns
                 .iter()
                 .filter(|pattern| lower.contains(&pattern.to_ascii_lowercase()))
+                .chain(
+                    API_PATTERNS
+                        .iter()
+                        .filter(|(api_category, _)| api_category == category)
+                        .flat_map(|(_, tokens)| tokens.iter())
+                        .filter(|token| matches_api_token(raw_line, token)),
+                )
                 .copied()
                 .collect();
             if !matched_tokens.is_empty() {
@@ -884,11 +916,90 @@ fn scan_source(contents: &str, path: &str, scan: &mut Scan) {
     }
 }
 
+/// Match one `API_PATTERNS` token against a source line.
+///
+/// A header token matches only the exact target of an `#include` line, ignoring
+/// case because Windows does. Any other token is a case-sensitive whole
+/// identifier, and a trailing `(` requires a following call or declaration.
+fn matches_api_token(line: &str, token: &str) -> bool {
+    if token.ends_with(".h") {
+        return include_target(line).is_some_and(|target| target.eq_ignore_ascii_case(token));
+    }
+    let (name, needs_parenthesis) = match token.strip_suffix('(') {
+        Some(name) => (name, true),
+        None => (token, false),
+    };
+    let is_identifier = |character: char| character.is_alphanumeric() || character == '_';
+    line.match_indices(name).any(|(start, _)| {
+        let after = &line[start + name.len()..];
+        !line[..start].ends_with(is_identifier)
+            && !after.starts_with(is_identifier)
+            && (!needs_parenthesis || after.trim_start().starts_with('('))
+    })
+}
+
+/// Return the header named by a C or C++ `#include` line.
+fn include_target(line: &str) -> Option<&str> {
+    let directive = line.trim_start().strip_prefix('#')?.trim_start();
+    let target = directive.strip_prefix("include")?.trim_start();
+    let (target, close) = match target.strip_prefix('<') {
+        Some(target) => (target, '>'),
+        None => (target.strip_prefix('"')?, '"'),
+    };
+    target.split_once(close).map(|(name, _)| name.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
-    use super::{read_text_bounded, ReadTextError};
+    use super::{matches_api_token, read_text_bounded, ReadTextError, API_PATTERNS, PATTERNS};
+
+    #[test]
+    fn api_tokens_match_whole_names_and_exact_headers() {
+        for (line, token) in [
+            ("HANDLE f = CreateFileW(path, 0);", "CreateFileW"),
+            ("::ReadFile (f, b, n, &r, NULL);", "ReadFile"),
+            ("#include <windows.h>", "windows.h"),
+            ("  #  include \"Windows.h\" // case", "windows.h"),
+            ("int d = inotify_init1 (IN_CLOEXEC);", "inotify_init1("),
+            ("myReadFile(x); ReadFile(y);", "ReadFile"),
+        ] {
+            assert!(matches_api_token(line, token), "{token} in {line}");
+        }
+        for (line, token) in [
+            ("HANDLE f = CreateFileW(path, 0);", "CreateFile"),
+            ("std::string text = readFile(path);", "ReadFile"),
+            ("ReadFileEx(f, b, n, &o, done);", "ReadFile"),
+            ("LoadAndReadFile(path);", "ReadFile"),
+            ("読ReadFile(path);", "ReadFile"),
+            ("#include <sub/windows.h>", "windows.h"),
+            ("#include \"my_windows.h\"", "windows.h"),
+            ("#include <windows.h", "windows.h"),
+            ("see windows.h for details", "windows.h"),
+            ("int d = inotify_init1(0);", "inotify_init("),
+            ("int inotify_init1;", "inotify_init1("),
+        ] {
+            assert!(!matches_api_token(line, token), "{token} in {line}");
+        }
+    }
+
+    #[test]
+    fn report_schema_lists_the_same_tokens_as_the_scanner() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../nagi-developer-platform/api/common/pr91_schema.json"
+        ))
+        .expect("report schema");
+        let mut scanner = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for (category, tokens) in PATTERNS.iter().chain(API_PATTERNS) {
+            scanner.entry(category).or_default().extend(*tokens);
+        }
+        assert_eq!(schema["categories"], serde_json::json!(scanner));
+        // An API category missing from PATTERNS would never be scanned.
+        for (category, _) in API_PATTERNS {
+            assert!(PATTERNS.iter().any(|(name, _)| name == category));
+        }
+    }
 
     #[test]
     fn bounded_reader_counts_valid_and_invalid_input_without_exceeding_limit() {

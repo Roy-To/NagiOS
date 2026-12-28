@@ -1356,6 +1356,107 @@ fn readiness_report(fixture: &PortingFixture) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("JSON report")
 }
 
+#[test]
+fn port_readiness_matches_the_reports_used_by_the_api_diagnosis() {
+    for (label, name, source, expected) in [
+        (
+            "windows",
+            "read_prefix.c",
+            include_str!("../../../tests/developer-platform/evaluation/windows/read_prefix.c"),
+            include_str!(
+                "../../../tests/developer-platform/api/common/scanner_windows.report-v1.json"
+            ),
+        ),
+        (
+            "linux",
+            "watch_changes.c",
+            include_str!("../../../tests/developer-platform/evaluation/linux/watch_changes.c"),
+            include_str!(
+                "../../../tests/developer-platform/api/common/scanner_linux.report-v1.json"
+            ),
+        ),
+        (
+            "mixed",
+            "read_and_watch.c",
+            include_str!("../../../tests/developer-platform/evaluation/mixed/read_and_watch.c"),
+            include_str!(
+                "../../../tests/developer-platform/api/common/scanner_mixed.report-v1.json"
+            ),
+        ),
+    ] {
+        let fixture = PortingFixture::new(label);
+        // A checkout may use CRLF, which would change the reported byte count.
+        fixture.write(name, &source.replace("\r\n", "\n"));
+        let expected: serde_json::Value = serde_json::from_str(expected).expect("saved report");
+        assert_eq!(readiness_report(&fixture), expected, "{label}");
+    }
+}
+
+#[test]
+fn port_readiness_reports_libraries_linked_only_from_rust_source() {
+    for (index, (path, contents, evidence)) in [
+        (
+            "build.rs",
+            "fn main() { println!(\"cargo:rustc-link-lib=ssl\"); }\n",
+            "matched tokens: rustc-link-lib",
+        ),
+        (
+            "build.rs",
+            "fn main() { println!(\"cargo::rustc-link-lib=static=ssl\"); }\n",
+            "matched tokens: rustc-link-lib",
+        ),
+        (
+            "src/lib.rs",
+            "#[link(name = \"ssl\")]\nextern \"C\" {}\n",
+            "matched tokens: #[link(",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fixture = PortingFixture::new(&format!("rust-link-{index}"));
+        fixture.write(path, contents);
+        let report = readiness_report(&fixture);
+        assert_eq!(
+            report["findings"],
+            serde_json::json!([{
+                "category": "os-contract",
+                "path": path,
+                "line": 1,
+                "evidence": evidence,
+                "review_status": "requires-review",
+            }])
+        );
+        assert_eq!(report["analysis"]["conclusion"], "requires-review");
+    }
+
+    let fixture = PortingFixture::new("rust-link-section");
+    fixture.write(
+        "src/lib.rs",
+        "#[link_section = \".init\"]\npub static VALUE: u8 = 0;\n",
+    );
+    assert_eq!(
+        readiness_report(&fixture)["findings"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn port_readiness_does_not_report_helpers_named_like_platform_apis() {
+    let fixture = PortingFixture::new("api-like-helpers");
+    fixture.write(
+        "src/util.cpp",
+        "#include \"compat/windows.h\"\nstd::string readFile(const Path &path);\nbool createFile(const Path &path);\nvoid LoadAndReadFile(const Path &path);\n",
+    );
+
+    let report = readiness_report(&fixture);
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert_eq!(
+        report["analysis"]["conclusion"],
+        "no-known-boundary-detected"
+    );
+}
+
 fn assert_incomplete(report: &serde_json::Value, limitation: &str) {
     assert_eq!(report["findings"], serde_json::json!([]));
     assert_eq!(report["dependencies"], serde_json::json!([]));

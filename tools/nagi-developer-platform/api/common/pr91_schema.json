@@ -1,5 +1,5 @@
 {
-  "_comment": "PROVISIONAL schema facts observed in PR #91 tools/nagi-cli porting.rs (read-only, 2026-11-18). Data only; replace this file when the canonical PT-01 contract is fixed. Not a copy of scanner code.",
+  "_comment": "PROVISIONAL schema facts observed in PR #91 tools/nagi-cli porting.rs (read-only, 2026-11-18). The category tokens follow the scanner ported to main, and a nagi-cli unit test keeps both lists equal. Data only; replace this file when the canonical PT-01 contract is fixed. Not a copy of scanner code.",
   "schema_version": 1,
   "top_level": {
     "detected_languages": {"type": "string_list", "enum": ["c", "c++", "rust"]},
@@ -23,12 +23,15 @@
     "A host build or package validation does not prove that an application installs or runs on Nagi OS."
   ],
   "categories": {
-    "filesystem": ["std::fs", "File::open", "File::create", "fopen(", "open(", "opendir("],
+    "filesystem": ["std::fs", "File::open", "File::create", "fopen(", "open(", "opendir(",
+                   "CreateFile", "CreateFileA", "CreateFileW", "ReadFile"],
     "process": ["std::process", "Command::new", "fork(", "execve(", "system(", "CreateProcess"],
     "threading": ["std::thread", "pthread_", "CreateThread", "std::sync::mpsc"],
     "networking": ["TcpStream", "TcpListener", "UdpSocket", "socket(", "connect(", "accept(", "WSAStartup"],
     "dynamic-loading": ["libloading", "dlopen(", "LoadLibrary(", "dlsym("],
     "gui-framework": ["QApplication", "QWidget", "gtk_", "GtkApplication", "SDL_Init", "electron", "winit::"],
-    "os-contract": ["libc::", "unistd.h", "sys/", "cfg(target_os", "_WIN32", "std::env::var"]
+    "os-contract": ["libc::", "unistd.h", "sys/", "cfg(target_os", "_WIN32", "std::env::var",
+                    "rustc-link-lib", "#[link(",
+                    "windows.h", "inotify_init(", "inotify_init1(", "inotify_add_watch(", "inotify_rm_watch(", "inotify_event"]
   }
 }

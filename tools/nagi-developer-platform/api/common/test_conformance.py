@@ -1,7 +1,7 @@
 """Conformance tests of the shared adapter against PR #91 schema facts (Python 3.9).
 
-The fixtures are hand-assembled from the scanner's documented output rules, not
-scanner output; see tests/developer-platform/api/common/README.md.
+The `pr91_*` fixtures are hand-assembled from the scanner's documented output rules;
+the `scanner_*` fixtures are saved scanner output. See tests/developer-platform/api/common/README.md.
 """
 
 import copy
@@ -16,6 +16,7 @@ if _API_DIR not in sys.path:
 
 from common import pt01_conformance as conformance  # noqa: E402
 from common import pt01_report as adapter  # noqa: E402
+from linux import diagnose as linux_diagnose  # noqa: E402
 from windows import diagnose  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -320,9 +321,9 @@ class WindowsDiagnosisOnPr91ShapeTests(unittest.TestCase):
             self.assertEqual("requires-review", row["source"]["review_status"])
             self.assertEqual("PROVISIONAL", row["approval"])
 
-    def test_win32_file_apis_are_not_reachable_from_pr91_evidence(self):
-        # PR #91 evidence is a fixed token list; none is a Win32 file/registry/UI name,
-        # so those rules cannot fire from a conformant report.
+    def test_windows_rules_reachable_from_the_scanner_vocabulary(self):
+        # Evidence is a fixed token list, so only these rules can fire from a conformant
+        # report. Registry, UI, CRT and .NET names are still outside the vocabulary.
         tokens = {t for toks in conformance.load_schema()["categories"].values() for t in toks}
         rules = diagnose.load_rules()["rules"]
         reachable = {r["id"] for r in rules for t in tokens
@@ -330,7 +331,39 @@ class WindowsDiagnosisOnPr91ShapeTests(unittest.TestCase):
                                               r.get("case_insensitive") is True,
                                               r.get("basename_only") is True)
                             for a in r["aliases"])}
-        self.assertEqual({"WIN-PROCESS", "WIN-THREAD"}, reachable)
+        self.assertEqual({"WIN-FILE-OPEN", "WIN-FILE-READ", "WIN-HEADER",
+                          "WIN-PROCESS", "WIN-THREAD"}, reachable)
+
+
+class ScannerOutputTests(unittest.TestCase):
+    """Reports saved from `nagi port readiness`; a nagi-cli test keeps them current."""
+
+    EXPECTED = {
+        "windows": ("read_prefix.c", {2: ("WIN-HEADER", ["windows.h"]),
+                                      4: ("WIN-FILE-OPEN", ["CreateFileW"]),
+                                      7: ("WIN-FILE-READ", ["ReadFile"])}, {}),
+        "linux": ("watch_changes.c", {}, {5: ("LNX-INOTIFY", ["inotify_init1"]),
+                                          7: ("LNX-INOTIFY", ["inotify_add_watch"])}),
+        "mixed": ("read_and_watch.c", {3: ("WIN-HEADER", ["windows.h"]),
+                                       5: ("WIN-FILE-OPEN", ["CreateFileW"]),
+                                       8: ("WIN-FILE-READ", ["ReadFile"])},
+                  {18: ("LNX-INOTIFY", ["inotify_init1"]),
+                   21: ("LNX-INOTIFY", ["inotify_add_watch"])}),
+    }
+
+    def test_scanner_output_reaches_the_rules_of_its_own_platform_only(self):
+        def strict(data, *, allowed_paths):
+            return adapter.adapt_report_v1(data, allowed_paths=allowed_paths, strict=True)
+        for name, (path, windows, linux) in self.EXPECTED.items():
+            data = raw("scanner_" + name)
+            self.assertEqual((), conformance.check_report(data))
+            for module, expected in ((diagnose, windows), (linux_diagnose, linux)):
+                with self.subTest(fixture=name, rules=module.__name__):
+                    result = module.diagnose_report(data, allowed_paths=[path], adapter=strict)
+                    self.assertEqual("not_run", result["target_acceptance"])
+                    matched = {r["source"]["line"]: (r["rule_id"], r["original_apis"])
+                               for r in result["rows"] if r["rule_id"] is not None}
+                    self.assertEqual(expected, matched)
 
 
 if __name__ == "__main__":
