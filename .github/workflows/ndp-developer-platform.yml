@@ -2,6 +2,8 @@ name: NDP Developer Platform host checks
 
 # Runs only when Nagi Developer Platform (NDP) code, its tests or the tools its
 # tests read change. Host-only results: no Nagi target acceptance is implied.
+# tests/developer-platform/tooling/test_workflow_paths.py fails when a file the
+# checks read is missing below, or when the two `paths` lists differ.
 on:
   pull_request:
     branches: [main]
@@ -32,7 +34,7 @@ on:
       - user/nagi-home-search/**
       - user/nagi-init-package-provider/**
   push:
-    branches: [main, codex/ndp-host-integration-v2]
+    branches: [main, "codex/ndp-integration-*"]
     paths:
       - .github/workflows/ndp-developer-platform.yml
       - tools/nagi-developer-platform/**
