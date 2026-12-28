@@ -9,6 +9,7 @@ use nagi_package::{
 };
 
 mod app_manifest;
+mod info;
 mod unsigned;
 
 fn main() {
@@ -31,24 +32,24 @@ fn main() {
         "manifest" => manifest_command(&mut args),
         "build-signed" => build_signed(&mut args),
         "info" => {
-            let path = PathBuf::from(args.next().unwrap_or_else(|| usage("missing package path")));
-            let bytes = read_bounded_file(&path, MAX_PACKAGE_BYTES)
-                .unwrap_or_else(|error| panic!("read package: {error}"));
-            let package = PackageView::parse(&bytes)
-                .unwrap_or_else(|error| panic!("parse package: {error:?}"));
-            println!(
-                "{} {} {}",
-                String::from_utf8_lossy(package.manifest().id()),
-                String::from_utf8_lossy(package.manifest().version()),
-                package.executable().len()
-            );
+            let paths: Vec<_> = env::args_os().skip(2).collect();
+            let (json, path) = match paths.as_slice() {
+                [flag, path] if flag == "--json" => (true, path),
+                [flag, path] if flag == "--" => (false, path),
+                [path] if !path.as_encoded_bytes().starts_with(b"--") => (false, path),
+                _ => usage("expected info [--json | --] <package>"),
+            };
+            if let Err(error) = info::print(Path::new(path), json) {
+                eprintln!("info failed: {error}");
+                std::process::exit(1);
+            }
         }
         _ => usage("unknown command"),
     }
 }
 
 fn usage(message: &str) -> ! {
-    eprintln!("{message}\nusage: nagi-pkg build <manifest.json> <payload> <output> | build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info <package> | manifest validate <manifest.json>");
+    eprintln!("{message}\nusage: nagi-pkg build <manifest.json> <payload> <output> | build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info [--json | --] <package> | manifest validate <manifest.json>");
     std::process::exit(2)
 }
 

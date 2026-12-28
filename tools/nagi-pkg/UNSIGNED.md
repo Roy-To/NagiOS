@@ -29,3 +29,27 @@ For example, `XAPP v1 id: 65 bytes, limit 64, excess 1` means the identifier is 
 Only third-party, single-payload manifests are supported. Resources, icons, services, intents and capability requests are rejected. The XAPP contains no grants or signature. Existing outputs are never overwritten. The complete package must fit in 1 MiB, including the header and manifest. Discard partial output after a write error.
 
 A successful build verifies the container only. Signing, installation, payload validity and runtime acceptance remain separate.
+
+## Inspect a container
+
+```sh
+nagi-pkg info demo.xapp
+nagi-pkg info --json demo.xapp
+```
+
+The default line is the ID, version and payload byte length separated by spaces.
+Use `info -- --json` for a file literally named `--json` and the same separator
+for other filenames starting with two hyphens. JSON mode accepts a single path
+after the flag.
+
+For a synthetic three-byte payload with the Hello Nagi manifest, the JSON
+object contains the following fields. Key order is unspecified.
+
+```json
+{"schema_version":1,"id":"com.example.hello-nagi","version":"0.1.0","entry":"hello.napp","payload_bytes":3,"resources_bytes":0,"schemas_bytes":0,"license_bytes":0,"signature_bytes":0,"grant_count":0}
+```
+
+The schema version refers to this display format. Section lengths and declared
+grant counts imply no signature verification, trust, authority or launchability.
+Usage errors exit 2. Unreadable, oversized or malformed input exits 1 with
+diagnostics on stderr. JSON mode also rejects non-UTF-8 output fields.
