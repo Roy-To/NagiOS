@@ -604,6 +604,7 @@ fn launch(
         &[],
         filesystem_policy,
         locale,
+        None,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
