@@ -55,6 +55,8 @@ pub(super) struct HomeOwner<App, Session> {
     grant: Box<dyn Fn(&[u8]) -> GrantCheck + Send + Sync>,
     choice: Arc<Choice<App>>,
     session: Session,
+    #[cfg(feature = "linux-notes-app")]
+    activity: Option<super::notes_owner::HomeNotesActivity>,
 }
 
 pub(super) fn start<App: Copy + Send + 'static>(
@@ -64,6 +66,7 @@ pub(super) fn start<App: Copy + Send + 'static>(
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
     HomeBroker::start(
         HomeOwner {
@@ -74,6 +77,8 @@ pub(super) fn start<App: Copy + Send + 'static>(
             }),
             choice,
             session,
+            #[cfg(feature = "linux-notes-app")]
+            activity,
         },
         channel,
         move |owner, socket, stopped| {
@@ -142,7 +147,7 @@ fn serve<App: Copy, Session: LiveSession>(
                 }
                 HomeResult::OpenRefused
             }
-            HomeOperation::LatestActivity => HomeResult::ActivityUnavailable,
+            HomeOperation::LatestActivity => owner.latest_activity(),
             HomeOperation::OpenActivity { .. } => HomeResult::OpenRefused,
             HomeOperation::Search { targets, .. } => HomeResult::Found {
                 items: Vec::new(),
@@ -172,6 +177,22 @@ impl<App: Copy, Session: LiveSession> HomeOwner<App, Session> {
             Some(apps) if self.permits(grants::DISCOVER) => HomeResult::Apps { apps: apps.clone() },
             _ => HomeResult::AppsUnavailable,
         }
+    }
+
+    fn latest_activity(&self) -> HomeResult {
+        #[cfg(feature = "linux-notes-app")]
+        if let Some(activity) = self
+            .activity
+            .as_ref()
+            .filter(|_| self.permits(grants::DISCOVER))
+        {
+            return match activity.latest_visible() {
+                Ok(Some(event_id)) => HomeResult::LatestNotesEdit { event_id },
+                Ok(None) => HomeResult::NoActivity,
+                Err(()) => HomeResult::ActivityUnavailable,
+            };
+        }
+        HomeResult::ActivityUnavailable
     }
 
     /// Whether the launch thread holds the choice. An error ends the channel

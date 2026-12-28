@@ -446,6 +446,8 @@ fn launch(
     let mut files_owner_channel = None;
     #[cfg(feature = "linux-notes-app")]
     let mut notes_attachment = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+    let mut home_activity = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
@@ -576,6 +578,22 @@ fn launch(
         }
         #[cfg(feature = "linux-home-app")]
         AppId::Home => {
+            #[cfg(feature = "linux-notes-app")]
+            {
+                home_activity = authority
+                    .request_profile_snapshot(
+                        login_lease,
+                        storage,
+                        crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
+                    )
+                    .ok()
+                    .and_then(|snapshot| {
+                        let (notes, _, _) = authority
+                            .request_notes_attachment(login_lease, storage)
+                            .ok()?;
+                        Some(notes_owner::HomeNotesActivity::new(snapshot, notes))
+                    });
+            }
             let session = authority
                 .desktop_session_revalidation(login_lease)
                 .map(AuthorizedAppStorageSessionGuard::without_storage)
@@ -903,6 +921,8 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
+                #[cfg(feature = "linux-notes-app")]
+                home_activity,
             ) {
                 Ok(broker) => (Some(broker), None),
                 Err(owner) => {

@@ -49,6 +49,16 @@ pub(super) fn append(
     }
 }
 
+pub(super) fn latest(
+    key: ObjectId,
+    storage: &dyn SnapshotStorage<Error = impl Sized>,
+) -> Result<Option<ActivityEvent>, ActivitySnapshotError> {
+    let observed = storage
+        .read(key)
+        .map_err(|_| ActivitySnapshotError::Unavailable)?;
+    Ok(decode(observed.as_ref())?.latest())
+}
+
 pub(super) fn lookup(
     key: ObjectId,
     storage: &dyn SnapshotStorage<Error = impl Sized>,
@@ -80,7 +90,7 @@ impl DisplayedNotesEdit {
     }
 }
 
-fn notes_target(event: &ActivityEvent) -> Option<ObjectId> {
+pub(super) fn notes_target(event: &ActivityEvent) -> Option<ObjectId> {
     use nagi_history::activity::{ActionKind, EventResult};
     use nagi_model::AppId;
 
@@ -192,7 +202,9 @@ mod tests {
             note: ObjectId(4),
             time: Timestamp::new(5, 0).unwrap(),
         };
+        assert!(latest(KEY, &store).unwrap().is_none());
         let first = append(KEY, &mut store, edit).unwrap();
+        assert_eq!(latest(KEY, &store).unwrap().unwrap().id(), first);
         assert_eq!(
             lookup(KEY, &store, first)
                 .unwrap()
@@ -206,7 +218,7 @@ mod tests {
             append(KEY, &mut store, edit),
             Err(ActivitySnapshotError::OutcomeUnknown)
         );
-        assert_eq!((store.reads.get(), store.writes), (3, 2));
+        assert_eq!((store.reads.get(), store.writes), (5, 2));
         let bytes = &mut store.current.as_mut().unwrap().bytes;
         bytes[0] = 0;
         assert_eq!(

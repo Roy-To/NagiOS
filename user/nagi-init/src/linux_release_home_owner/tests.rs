@@ -66,6 +66,8 @@ impl Fixture {
             grant: Box::new(grant),
             choice: Arc::clone(&choice),
             session: FakeSession(Arc::clone(&session)),
+            #[cfg(feature = "linux-notes-app")]
+            activity: None,
         };
         let (ended, answering): (Sender<io::Result<()>>, _) = channel();
         thread::spawn(move || {
@@ -130,6 +132,23 @@ fn apps() -> Vec<HomeApp> {
 
 fn open(id: &str) -> HomeOperation {
     HomeOperation::OpenApp { id: id.into() }
+}
+
+#[test]
+fn home_without_activity_owner_keeps_normal_app_discovery() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(HomeOperation::LatestActivity),
+        HomeResult::ActivityUnavailable,
+    );
+    assert_eq!(
+        fixture.call(HomeOperation::OpenActivity { event_id: 1 }),
+        HomeResult::OpenRefused,
+    );
+    assert_eq!(
+        fixture.call(HomeOperation::ListApps),
+        HomeResult::Apps { apps: apps() },
+    );
 }
 
 // Permission (ADR 0076).
@@ -422,6 +441,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
         grant: Box::new(|_| GrantCheck::ConsentRequired),
         choice: Arc::new(Choice::<Shell>::new()),
         session: FakeSession(Arc::new(AtomicBool::new(true))),
+        #[cfg(feature = "linux-notes-app")]
+        activity: None,
     };
     let mut child = Command::new("/bin/sh")
         .args(["-c", "read -r line; exit \"$1\"", "home-fixture"])

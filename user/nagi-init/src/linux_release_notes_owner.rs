@@ -23,6 +23,47 @@ use crate::profile_volume_notes_owner::{
 #[path = "linux_release_notes_owner/activity_snapshot.rs"]
 mod activity_snapshot;
 
+#[cfg(feature = "linux-home-app")]
+pub(super) struct HomeNotesActivity {
+    activity: std::sync::Mutex<AuthorizedProfileSnapshot>,
+    notes: ProfileNotesObjectStore<C1NotesObjectAccess>,
+}
+
+#[cfg(feature = "linux-home-app")]
+impl HomeNotesActivity {
+    pub(super) fn new(
+        snapshot: AuthorizedProfileSnapshot,
+        notes: AuthorizedNotesAttachment,
+    ) -> Self {
+        Self {
+            activity: std::sync::Mutex::new(snapshot),
+            notes: ProfileNotesObjectStore::new(C1NotesObjectAccess {
+                attachment: Arc::new(notes),
+            }),
+        }
+    }
+
+    pub(super) fn latest_visible(&self) -> Result<Option<u64>, ()> {
+        use nagi_notes::NoteStore;
+
+        let event = self
+            .activity
+            .lock()
+            .map_err(|_| ())?
+            .with_storage(|key, storage| activity_snapshot::latest(key, storage))
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        let target = activity_snapshot::notes_target(&event).ok_or(())?;
+        let note = self.notes.load(target).map_err(|_| ())?;
+        Ok(note
+            .filter(|note| note.id == target && !note.deleted)
+            .map(|_| event.id().get()))
+    }
+}
+
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 const WRITE_CHUNK: usize = 16 * 1024;
