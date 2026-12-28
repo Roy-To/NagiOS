@@ -655,6 +655,27 @@ impl LaunchRegistry {
         app_session_id: AppSessionId,
         capability: &[u8],
     ) -> GrantCheck {
+        self.check_grant_with_lifetime(app_id, app_session_id, capability, false)
+    }
+
+    /// Check a capability whose caller accepts only consent for this launch.
+    /// An existing persistent allowance cannot authorize this operation.
+    pub fn check_launch_only_grant(
+        &self,
+        app_id: AppId,
+        app_session_id: AppSessionId,
+        capability: &[u8],
+    ) -> GrantCheck {
+        self.check_grant_with_lifetime(app_id, app_session_id, capability, true)
+    }
+
+    fn check_grant_with_lifetime(
+        &self,
+        app_id: AppId,
+        app_session_id: AppSessionId,
+        capability: &[u8],
+        launch_only: bool,
+    ) -> GrantCheck {
         if !self.is_live(app_id, app_session_id) {
             return GrantCheck::NotLive;
         }
@@ -665,7 +686,7 @@ impl LaunchRegistry {
             return GrantCheck::NotDeclared;
         }
         match self.consent(app_id, capability) {
-            Some(GrantDecision::Allow) => GrantCheck::Granted,
+            Some(GrantDecision::Allow) if !launch_only => GrantCheck::Granted,
             Some(GrantDecision::AllowOnce(session)) if session == app_session_id => {
                 GrantCheck::Granted
             }

@@ -18,7 +18,6 @@ use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
-use crate::supervisor::FILES_SEARCH_GRANTS;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
@@ -95,11 +94,9 @@ fn serve(
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
                     check_listing()?;
-                    crate::supervisor::authorize_launch_and_commit(
-                        record,
-                        FILES_SEARCH_GRANTS,
-                        || Ok::<_, io::Error>(()),
-                    )
+                    crate::supervisor::authorize_files_search_and_commit(record, || {
+                        Ok::<_, io::Error>(())
+                    })
                     .map_err(|_| revoked())
                 })
             }
@@ -123,14 +120,12 @@ fn serve(
                     if search_results {
                         // OwnerWorker sets this socket nonblocking. Linearize
                         // each chunk with revoke under the existing registry gate.
-                        crate::supervisor::authorize_launch_set_and_commit(
-                            &[(record, FILES_SEARCH_GRANTS)],
-                            write,
+                        crate::supervisor::authorize_files_search_and_commit(record, write).map_err(
+                            |error| match error {
+                                crate::supervisor::LaunchCommitError::Commit(error) => error,
+                                _ => revoked(),
+                            },
                         )
-                        .map_err(|error| match error {
-                            crate::supervisor::LaunchCommitError::Commit(error) => error,
-                            _ => revoked(),
-                        })
                     } else {
                         write()
                     }

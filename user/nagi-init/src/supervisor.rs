@@ -316,17 +316,45 @@ pub(crate) fn authorize_launch_set_in_registry<T, E>(
     commit().map_err(LaunchCommitError::Commit)
 }
 
-/// The final Ready consumer may use this after entering the C1 Session and
-/// C2 run gates. The callback must not reenter those gates or this registry.
-#[cfg(all(target_os = "linux", linux_task24_owner_co_location))]
-pub(crate) fn authorize_launch_set_and_commit<T, E>(
-    launches: &[(&LaunchRecord, &[&[u8]])],
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+fn authorize_files_search_in_registry<T, E>(
+    registry: &LaunchRegistry,
+    record: &LaunchRecord,
     commit: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, LaunchCommitError<E>> {
-    if launches.is_empty() {
+    if registry.resolve(record.process_id) != Some(*record) {
         return Err(LaunchCommitError::RecordMismatch);
     }
-    with_registry(|registry| authorize_launch_set_in_registry(registry, launches, commit))
+    for capability in FILES_SEARCH_GRANTS {
+        let check =
+            registry.check_launch_only_grant(record.app_id, record.app_session_id, capability);
+        if check != GrantCheck::Granted {
+            return Err(LaunchCommitError::Grant(check));
+        }
+    }
+    commit().map_err(LaunchCommitError::Commit)
+}
+
+/// Validate both launch-only search grants and commit a bounded, nonblocking
+/// response step under the registry lock. Response writes also require the
+/// caller to hold the C1 effect.
+#[cfg(all(
+    target_os = "linux",
+    linux_task24_owner_co_location,
+    feature = "linux-files-app"
+))]
+pub(crate) fn authorize_files_search_and_commit<T, E>(
+    record: &LaunchRecord,
+    commit: impl FnOnce() -> Result<T, E>,
+) -> Result<T, LaunchCommitError<E>> {
+    with_registry(|registry| authorize_files_search_in_registry(registry, record, commit))
         .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
 }
 
@@ -772,7 +800,7 @@ mod tests {
         let grant = GrantDecision::AllowOnce(PLACEMENT.app_session_id);
         let mut writes = 0;
         let mut attempt = |registry: &mut LaunchRegistry, record: &LaunchRecord| {
-            authorize_launch_set_in_registry(registry, &[(record, FILES_SEARCH_GRANTS)], || {
+            authorize_files_search_in_registry(registry, record, || {
                 writes += 1;
                 Ok::<_, ()>(())
             })
@@ -800,6 +828,21 @@ mod tests {
         registry
             .record_decision(&user, app_id, b"search.query", grant)
             .unwrap();
+        registry
+            .record_decision(&user, app_id, b"files.search", GrantDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            registry.check_grant(app_id, record.app_session_id, b"files.search"),
+            GrantCheck::Granted
+        );
+        assert!(matches!(
+            attempt(&mut registry, &record),
+            Err(LaunchCommitError::Grant(GrantCheck::ConsentRequired))
+        ));
+        registry
+            .record_decision(&user, app_id, b"files.search", grant)
+            .unwrap();
+
         let stale_record = LaunchRecord {
             node_id: NodeId(0x99),
             ..record
@@ -817,10 +860,27 @@ mod tests {
             attempt(&mut registry, &record),
             Err(LaunchCommitError::Grant(GrantCheck::Denied))
         ));
+        registry
+            .record_decision(&user, app_id, b"files.search", grant)
+            .unwrap();
         assert_eq!(registry.record_exit(record.process_id), Some(record));
         assert!(matches!(
             attempt(&mut registry, &record),
             Err(LaunchCommitError::RecordMismatch)
+        ));
+        let relaunched = registry
+            .record_launch(
+                record.process_id,
+                app_id,
+                LaunchPlacement {
+                    app_session_id: AppSessionId(0x58),
+                    ..PLACEMENT
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            attempt(&mut registry, &relaunched),
+            Err(LaunchCommitError::Grant(GrantCheck::ConsentRequired))
         ));
         assert_eq!(writes, 1);
     }
