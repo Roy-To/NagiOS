@@ -76,6 +76,31 @@ class FilesTrashReadbackTests(unittest.TestCase):
                 with self.assertRaises(DataError):
                     _read_fixture(self.tree, b"volume")
 
+    def test_profile_labels_match_owner_prefix_and_suffix_length(self):
+        profile = self.reservation.parent
+        original_name = profile.name
+        original = self.reservation.read_text()
+        for name, accepted in (
+            ("profile_" + "a" * 128, True),
+            ("fixture", False),
+            ("profile_", False),
+            ("profile_" + "a" * 129, False),
+        ):
+            with self.subTest(name=name):
+                renamed = profile.with_name(name)
+                profile.rename(renamed)
+                try:
+                    (renamed / self.reservation.name).write_text(
+                        original.replace(original_name, name)
+                    )
+                    if accepted:
+                        self.assertEqual(len(_read_fixture(self.tree, b"volume").entries), 2)
+                    else:
+                        with self.assertRaises(DataError):
+                            _read_fixture(self.tree, b"volume")
+                finally:
+                    renamed.rename(profile)
+
     def test_index_removal_without_directory_removal_is_rejected(self):
         self.index.write_text(self.rows[1])
         with self.assertRaises(DataError):
