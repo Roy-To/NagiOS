@@ -60,6 +60,41 @@ pub(super) fn lookup(
     Ok(decode(observed.as_ref())?.get(event_id))
 }
 
+/// A selection retained by the owner for one Home launch. Construct it only
+/// from an event that passed that launch's visibility filter.
+pub(super) struct DisplayedNotesEdit {
+    event: ActivityEvent,
+}
+
+impl DisplayedNotesEdit {
+    pub(super) fn from_visible(event: ActivityEvent) -> Option<Self> {
+        notes_target(&event)?;
+        Some(Self { event })
+    }
+
+    pub(super) fn resolve(&self, requested: EventId, current: &ActivityEvent) -> Option<ObjectId> {
+        if self.event.id() != requested || self.event != *current {
+            return None;
+        }
+        notes_target(current)
+    }
+}
+
+fn notes_target(event: &ActivityEvent) -> Option<ObjectId> {
+    use nagi_history::activity::{ActionKind, EventResult};
+    use nagi_model::AppId;
+
+    if event.context().app_id != AppId::from_identifier(b"org.nagi.notes")
+        || event.action() != ActionKind::ObjectChanged
+        || event.result() != EventResult::Succeeded
+    {
+        return None;
+    }
+    let mut targets = event.targets();
+    let target = targets.next()?;
+    targets.next().is_none().then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +141,40 @@ mod tests {
                 ConditionalWriteOutcome::Applied { revision }
             }
         }
+    }
+
+    #[test]
+    fn a_home_selection_requires_the_same_displayed_event_and_current_record() {
+        let edit = NotesEdit {
+            actor: ActorId(1),
+            app_session: AppSessionId(2),
+            node: NodeId(3),
+            note: ObjectId(4),
+            time: Timestamp::new(5, 0).unwrap(),
+        };
+        let mut snapshot = NotesActivitySnapshot::default();
+        let selected = snapshot.append(edit).unwrap();
+        let other = snapshot.append(edit).unwrap();
+        let current = snapshot.get(selected).unwrap();
+        let displayed = DisplayedNotesEdit::from_visible(current).unwrap();
+        assert_eq!(displayed.resolve(selected, &current), Some(edit.note));
+        assert_eq!(displayed.resolve(other, &current), None);
+        assert_eq!(
+            displayed.resolve(selected, &snapshot.get(other).unwrap()),
+            None
+        );
+
+        let mut replaced = NotesActivitySnapshot::default();
+        replaced
+            .append(NotesEdit {
+                note: ObjectId(9),
+                ..edit
+            })
+            .unwrap();
+        assert_eq!(
+            displayed.resolve(selected, &replaced.get(selected).unwrap()),
+            None
+        );
     }
 
     #[test]
