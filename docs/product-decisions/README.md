@@ -15,6 +15,10 @@
 
 **変更履歴（2026-11-25）** — [Draft PR #247](https://github.com/Roy-To/NagiOS/pull/247)にレビュー資料と索引を追加。製品判断・実装着手・受入の承認は従来の DEC と担当チェックポイントに従う。
 
+## 0.2のAI操作と自律性設定（2026-12-28）
+
+**変更履歴（2026-12-28）** — [DEC-001](DEC-001-agent-autonomy-actions.md)にB（実用型）を標準とし、設定でA（慎重型）・C（積極型）も選べる方針をCONFIRMEDとして記録。承認範囲内でWaybackにより復元可能な操作を積極的に自律実行する。個別操作の範囲と詳細条件はPROVISIONAL。
+
 ## Omarchy参考の追加選別：ローカルAIの簡易診断・バグ報告支援（2026-11-24）
 
 [DEC-098](DEC-098-diagnostics-linux-nagi-ai-assisted-staged.md)と[DEC-119](DEC-119-user-initiated-problem-reports.md)に、**ローカルLLMは簡単な問題切分けとユーザーのバグ報告準備を助ける**高水準方向をCONFIRMEDで追加。高精度な根本原因の特定をローカルLLMの標準要件にしない。決定論的Diagnosticsの事実とAIの推測を区別し、既存の伏せ字・内容プレビュー／除外・本人送信・非公開脆弱性窓口・自動送信なしを維持する。詳細・技術・版はPROVISIONAL。
@@ -161,7 +165,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 
 | ID | テーマ | 状態 | 最終決定 |
 |---|---|---|---|
-| DEC-001 | [AIの自律性とAction／PX-05 B＋将来C承認体験](DEC-001-agent-autonomy-actions.md) | CONFIRMED（既存自律実行・安全境界／PX-05のB基本＋将来C方向）／PROVISIONAL（Risk分類・閾値・未判定時の条件・UI・実装・版） | 2026-11-25 |
+| DEC-001 | [AIの自律性とAction／PX-05 B＋将来C承認体験](DEC-001-agent-autonomy-actions.md) | CONFIRMED（0.2の自律性設定・Wayback対応操作／既存自律実行・安全境界／PX-05のB基本＋将来C方向）／PROVISIONAL（Risk分類・閾値・未判定時の条件・UI・実装・版） | 2026-12-28 |
 | DEC-002 | [クラウドAI・外部情報共有](DEC-002-cloud-ai-data-sharing.md) | CONFIRMED | 2026-10-25 |
 | DEC-003 | [Memoryの機密分類と所有範囲](DEC-003-memory-classification.md) | CONFIRMED | 2026-10-25 |
 | DEC-004 | [Memory保存・学習・自然忘却／PX-08・PX-09基本方針](DEC-004-memory-learning-forgetting.md) | CONFIRMED（長期利用と環境変化への適応、既存Memory lifecycle、PX-08 Bの学習対象・本人確認・学習状態・未回答・Insights、PX-09 B・将来Cの方向・Persona別自然忘却・重み付けと長期容量／応答性）／PROVISIONAL（UI・Schema・閾値・保持期間・Cの具体方式・版／受入） | 2026-12-20 |
