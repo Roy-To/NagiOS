@@ -149,8 +149,26 @@ def literal_candidates(source):
     return found
 
 
-def repo_path(text):
-    """Normalized repo-relative path for an existing repository entry, else None."""
+def tracked_paths():
+    """Files git tracks, or None when git cannot tell (then existence decides).
+    Build output such as out/ndp-host is untracked, and it is not a trigger input."""
+    git = shutil.which("git")
+    if git is None:
+        return None
+    try:
+        done = subprocess.run([git, "-C", str(REPO_ROOT), "ls-files", "-z"], capture_output=True,
+                              timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    files = {name.decode("utf-8", "replace") for name in done.stdout.split(b"\0") if name}
+    dirs = {"/".join(f.split("/")[:i]) for f in files for i in range(1, f.count("/") + 1)}
+    return files | dirs
+
+
+def repo_path(text, tracked=None):
+    """Normalized repo-relative path for an existing, tracked repository entry, else None."""
     text = text.strip().strip("/")
     if not text or text.startswith(".") or any(c in text for c in "*?[]{}<>|:\\"):
         return None
@@ -163,19 +181,22 @@ def repo_path(text):
             return None
     except (OSError, ValueError):
         return None
-    return Path(text).as_posix()
+    relative = Path(text).as_posix()
+    if tracked is not None and relative not in tracked:
+        return None
+    return relative
 
 
 def literal_inputs():
     """{repo path: [NDP files that name it]} outside the NDP roots."""
-    inputs = {}
+    inputs, tracked = {}, tracked_paths()
     for root in NDP_ROOTS:
         for path in sorted((REPO_ROOT / root).rglob("*.py")):
             if path.resolve() == Path(__file__).resolve():
                 continue  # this file's strings are examples, not inputs
             names = literal_candidates(path.read_text(encoding="utf-8"))
             for name in names:
-                relative = repo_path(name)
+                relative = repo_path(name, tracked)
                 if relative is None or relative.startswith(NDP_ROOTS) or relative in NOT_INPUTS:
                     continue
                 inputs.setdefault(relative, []).append(path.relative_to(REPO_ROOT).as_posix())
@@ -307,6 +328,14 @@ class HelperTests(unittest.TestCase):
                   'D = "not a/path"\n')
         self.assertEqual(literal_candidates(source),
                          {"docs/development/x.md", "user", "src", "user/nagi-ui/src"})
+
+    def test_untracked_paths_are_not_inputs(self):
+        tracked = tracked_paths()
+        if tracked is None:
+            self.skipTest("git is not available")
+        self.assertIn("tests/developer-platform", tracked)
+        self.assertEqual(repo_path("tests/developer-platform/", tracked), "tests/developer-platform")
+        self.assertIsNone(repo_path("tests/developer-platform/tooling/__pycache__", set()))
 
     def test_trigger_paths_reads_each_event(self):
         text = ("name: x\non:\n  pull_request:\n    branches: [main]\n    paths:\n"
