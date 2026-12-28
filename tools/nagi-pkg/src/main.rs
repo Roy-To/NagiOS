@@ -189,8 +189,17 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
     }
     let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
         .unwrap_or_else(|error| panic!("read NAPP executable: {error}"));
+    // Keep the sample commands aligned with execute_napp in
+    // user/nagi-init/src/m16_package.rs. Generic build accepts opaque bytes.
     if executable.len() < 8 || &executable[..4] != b"NAPP" {
         usage("sample executable is not a NAPP artifact");
+    }
+    if executable[4] != 1 || executable[5] != 1 {
+        usage("unsupported M16 NAPP version or operation");
+    }
+    let length = usize::from(u16::from_le_bytes([executable[6], executable[7]]));
+    if length == 0 || executable.len() - 8 != length {
+        usage("empty or inconsistent M16 NAPP body length");
     }
     let mut package = vec![0; MAX_PACKAGE_BYTES];
     let empty_signature = [0; SIGNATURE_BYTES];
