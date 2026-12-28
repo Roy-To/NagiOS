@@ -110,13 +110,14 @@ class ActivityReadbackTests(unittest.TestCase):
             unchecked.write_bytes(index(first, edited, other))
 
             def check():
-                return activity_matches_notes(tree, "Edited note", "edited body")
+                return activity_matches_notes(tree, "Edited note", "edited body", "Other note")
 
             reserved.write_bytes(index(first, edited, other))
             self.assertTrue(check())
             for invalid in (
                 index(first, other),
                 index(first, edited),
+                index(first, edited, profile_record(13, 1, "Unrelated note", b"other body")),
                 index(first, profile_record(12, 2, "Edited note", b"wrong body"), other),
                 index(first, tombstone, other),
             ):
@@ -169,9 +170,11 @@ class ActivityReadbackTests(unittest.TestCase):
         scenario.boot.return_value = guest
         seen = []
 
-        def readback(image, title, body):
-            self.assertEqual((image, title, body),
-                             (scenario.data, "Activity target", "edited activity body"))
+        def readback(image, title, body, comparison):
+            self.assertEqual(
+                (image, title, body, comparison),
+                (scenario.data, "Activity target", "edited activity body", "Comparison note"),
+            )
             guest.stop.assert_called_once_with()
             seen.append(True)
             return True

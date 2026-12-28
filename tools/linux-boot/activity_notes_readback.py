@@ -84,7 +84,9 @@ def notes_activity_observations(
     }
 
 
-def check_saved_activity(image: Path, expected_title: str, expected_body: str) -> bool:
+def check_saved_activity(
+    image: Path, expected_title: str, expected_body: str, comparison_title: str,
+) -> bool:
     """Check the stored reference and two distinct live notes on one profile.
 
     The caller must separately witness the Home selection and resulting Notes
@@ -93,11 +95,11 @@ def check_saved_activity(image: Path, expected_title: str, expected_body: str) -
     with read_data_tree(image) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Activity readback requires undamaged Data")
-        return activity_matches_notes(tree, expected_title, expected_body)
+        return activity_matches_notes(tree, expected_title, expected_body, comparison_title)
 
 
 def activity_matches_notes(
-    tree: Path, expected_title: str, expected_body: str,
+    tree: Path, expected_title: str, expected_body: str, comparison_title: str,
 ) -> bool:
     root = tree / "profile-activity-v1"
     if root.is_symlink() or not root.is_dir():
@@ -132,6 +134,7 @@ def activity_matches_notes(
             records.notes[object_id] = note
     note = records.notes.get(target)
     expected_note = records.note(expected_title)
+    comparison = records.note(comparison_title)
     return (note is not None and note is expected_note and not note.deleted
             and note.revision > 1 and note.body == expected_body
-            and any(key != target and not other.deleted for key, other in records.notes.items()))
+            and comparison is not None and comparison is not note and not comparison.deleted)

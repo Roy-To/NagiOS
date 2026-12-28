@@ -1114,6 +1114,7 @@ def notes_activity(s: Scenario) -> dict[str, bool]:
     title = "Activity target"
     original = "original body"
     edited_body = "edited activity body"
+    comparison_title = "Comparison note"
     guest = s.boot()
 
     def stable(name: str, description: str) -> bytes:
@@ -1139,7 +1140,7 @@ def notes_activity(s: Scenario) -> dict[str, bool]:
         # A new note's first save does not append an edit to Activity.
         guest.keys("n")
         guest.pause()
-        guest.type("Comparison note")
+        guest.type(comparison_title)
         guest.keys("ret")
         comparison = stable("notes-comparison", "Saved the newer comparison note")
         guest.keys("down")
@@ -1164,7 +1165,7 @@ def notes_activity(s: Scenario) -> dict[str, bool]:
     return notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
         opened_from_activity=opened,
-        saved_reference_matches=check_saved_activity(s.data, title, edited_body),
+        saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
     )
 
 
