@@ -6,7 +6,10 @@ import re
 import struct
 from pathlib import Path
 
-from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree, read_tree
+from main_image_data import (
+    DataError, DataView, MAX_PROFILE_NOTES_BYTES, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC,
+    parse_notes, read_data_tree,
+)
 
 ACTIVITY_MAGIC = b"NAGNOTE1"
 ACTIVITY_ROW = struct.Struct("<QQQQqI")
@@ -14,25 +17,31 @@ MAX_EVENTS = 128
 MAX_SNAPSHOT_BYTES = SNAPSHOT_HEADER.size + len(ACTIVITY_MAGIC) + MAX_EVENTS * ACTIVITY_ROW.size
 
 
-def latest_notes_target(profile: Path) -> tuple[int, str]:
-    """Return the last Activity EventId and the exact Notes ObjectId it names."""
+def read_reservation(profile: Path, heading: bytes) -> tuple[tuple[bytes, ...], str]:
+    """Read the owner tuple and exact object ID from a development reservation."""
     marker = profile / "reservation.v1"
     objects = profile / "objects"
     if any(path.is_symlink() for path in (profile, marker, objects)):
-        raise DataError("Activity owner path must not be a symbolic link")
+        raise DataError("owner path must not be a symbolic link")
     if not marker.is_file() or not objects.is_dir():
-        raise DataError("missing Activity owner reservation")
+        raise DataError("missing owner reservation")
     with marker.open("rb") as stream:
         binding = stream.read(513)
     fields = binding.splitlines()
     if (len(binding) > 512 or len(fields) != 5 or not binding.endswith(b"\n")
-            or fields[0] != b"NAGI-ACTIVITY-PROFILE-1"
+            or fields[0] != heading
             or fields[2] != profile.name.encode()
             or not fields[3]
             or any(not re.fullmatch(rb"[0-9a-f]{16}", fields[index])
                    or int(fields[index], 16) == 0 for index in (1, 4))):
-        raise DataError("invalid Activity owner reservation")
-    snapshot = objects / f"snapshot-{fields[4].decode('ascii')}"
+        raise DataError("invalid owner reservation")
+    return tuple(fields[1:4]), fields[4].decode("ascii")
+
+
+def latest_notes_target(profile: Path) -> tuple[int, str]:
+    """Return the last Activity EventId and the exact Notes ObjectId it names."""
+    _, object_id = read_reservation(profile, b"NAGI-ACTIVITY-PROFILE-1")
+    snapshot = profile / "objects" / f"snapshot-{object_id}"
     if snapshot.is_symlink() or not snapshot.is_file():
         raise DataError("reserved Activity snapshot is missing")
     with snapshot.open("rb") as stream:
@@ -59,14 +68,14 @@ def check_saved_activity(image: Path, expected_title: str, expected_body: str) -
     The caller must separately witness the Home selection and resulting Notes
     surface. A matching disk snapshot alone proves no UI action.
     """
-    with read_data_tree(image) as (tree, fsck_code, fixed):
+    with read_data_tree(image) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Activity readback requires undamaged Data")
-        return activity_matches_notes(tree, fsck_code, expected_title, expected_body)
+        return activity_matches_notes(tree, expected_title, expected_body)
 
 
 def activity_matches_notes(
-    tree: Path, fsck_code: int, expected_title: str, expected_body: str,
+    tree: Path, expected_title: str, expected_body: str,
 ) -> bool:
     root = tree / "profile-activity-v1"
     if root.is_symlink() or not root.is_dir():
@@ -82,7 +91,23 @@ def activity_matches_notes(
     if (len(notes_profiles) != 1 or notes_profiles[0].is_symlink()
             or notes_profiles[0].name != profiles[0].name or not notes_profiles[0].is_dir()):
         raise DataError("Activity and Notes must belong to the same development profile")
-    records = read_tree(tree, fsck_code, [])
+    scope, _ = read_reservation(profiles[0], b"NAGI-ACTIVITY-PROFILE-1")
+    notes_scope, note_store = read_reservation(notes_profiles[0], b"NAGI-NOTES-PROFILE-2")
+    if scope != notes_scope:
+        raise DataError("Activity and Notes owner scopes differ")
+    snapshot = notes_profiles[0] / "objects" / note_store
+    if snapshot.is_symlink() or not snapshot.is_file():
+        raise DataError("reserved Notes snapshot is missing")
+    limit = MAX_PROFILE_NOTES_BYTES + SNAPSHOT_HEADER.size
+    with snapshot.open("rb") as stream:
+        stored = stream.read(limit + 1)
+    if len(stored) > limit or not stored.startswith((PROFILE_NOTES_MAGIC, SNAPSHOT_MAGIC)):
+        raise DataError("invalid Notes snapshot")
+    records = DataView()
+    for object_id, note in parse_notes(stored):
+        previous = records.notes.get(object_id)
+        if previous is None or note.revision > previous.revision:
+            records.notes[object_id] = note
     note = records.notes.get(target)
     expected_note = records.note(expected_title)
     return (note is not None and note is expected_note and not note.deleted
