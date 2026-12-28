@@ -1,6 +1,6 @@
 //! Notification projection owned by the local Desktop for one C1 Session.
 
-use crate::profile_volume_notes_owner::AuthorizedNotificationSnapshot;
+use crate::profile_volume_notes_owner::{AuthorizedNotificationSnapshot, NotificationStoreAccess};
 use nagi_i18n::LocaleContext;
 use nagi_identity_session::{Clock, LinuxIdentityClock, ProfileId};
 use nagi_notification_core::{
@@ -91,7 +91,7 @@ impl DesktopNotificationOwner {
         snapshot
             .with_store(
                 quota,
-                None,
+                NotificationStoreAccess::Read,
                 NotificationSnapshotCodec {
                     decode: decode_snapshot,
                     encode: encode_snapshot,

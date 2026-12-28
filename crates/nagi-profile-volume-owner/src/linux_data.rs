@@ -560,15 +560,65 @@ fn open_profile_root(
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    verify_profile_data_root(data, selected_mount_id)?;
+
+    let (profile_directory, _) = storage_layout(kind);
+    let profiles = private_directory(data, profile_directory)?;
+    private_directory(&profiles, profile)
+}
+
+fn verify_profile_data_root(data: &impl AsFd, selected_mount_id: u64) -> io::Result<()> {
     require_same_mount(data, selected_mount_id)?;
     let metadata = rustix::fs::fstat(data)?;
     if metadata.st_uid != 0 || metadata.st_mode & 0o022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(())
+}
 
-    let (profile_directory, _) = storage_layout(kind);
-    let profiles = private_directory(data, profile_directory)?;
-    private_directory(&profiles, profile)
+/// Serialize notification writes within the selected Data volume. Count
+/// reserved slots as full even when their snapshot has not been created.
+pub(super) fn with_notification_reservations<R>(
+    data: &impl AsFd,
+    selected_mount_id: u64,
+    current_profile: &str,
+    limit: usize,
+    write: impl FnOnce(usize) -> R,
+) -> io::Result<R> {
+    if limit == 0
+        || !valid_label(
+            current_profile.strip_prefix("profile_").unwrap_or(""),
+            false,
+        )
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    verify_profile_data_root(data, selected_mount_id)?;
+    let (directory, _) = storage_layout(AppStorageKind::Notifications);
+    let profiles = open_private_directory(data, directory)?;
+    flock(&profiles, FlockOperation::NonBlockingLockExclusive)?;
+    open_private_directory(&profiles, current_profile)?;
+
+    let mut reserved = 0;
+    for entry in Dir::read_from(&profiles)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if matches!(name, "." | "..") || name == current_profile {
+            continue;
+        }
+        if !valid_label(name.strip_prefix("profile_").unwrap_or(""), false) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        open_private_directory(&profiles, name)?;
+        reserved += 1;
+        if reserved == limit {
+            break;
+        }
+    }
+    Ok(write(reserved))
 }
 
 pub(super) fn reserve_files_root(
@@ -1683,6 +1733,55 @@ mod tests {
             target: *const std::os::raw::c_char,
             flags: std::os::raw::c_int,
         ) -> std::os::raw::c_int;
+    }
+
+    #[test]
+    fn notification_write_scope_counts_other_slots_and_serializes_writers() {
+        use std::fs::{self, DirBuilder};
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "nagi-notification-volume-reservations-{}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let data = File::open(&path).unwrap();
+        let mount = mount_id(&data).unwrap();
+        let profiles = private_directory(&data, "profile-notifications-v1").unwrap();
+        for name in ["profile_current", "profile_other", "profile_third"] {
+            private_directory(&profiles, name).unwrap();
+        }
+
+        with_notification_reservations(&data, mount, "profile_current", 3, |reserved| {
+            assert_eq!(reserved, 2);
+            let blocked = with_notification_reservations(&data, mount, "profile_other", 3, |_| {
+                panic!("another writer acquired the live reservation gate")
+            })
+            .unwrap_err();
+            assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        })
+        .unwrap();
+        assert_eq!(
+            with_notification_reservations(&data, mount, "profile_other", 1, |count| count)
+                .unwrap(),
+            1
+        );
+        symlink(
+            "profile_other",
+            path.join("profile-notifications-v1/profile_link"),
+        )
+        .unwrap();
+        assert!(
+            with_notification_reservations(&data, mount, "profile_current", 4, |_| {
+                panic!("a foreign reservation entered the write scope")
+            })
+            .is_err()
+        );
+        drop((profiles, data));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

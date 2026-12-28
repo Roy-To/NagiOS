@@ -618,7 +618,21 @@ impl AuthorizedProfileSnapshot {
     feature = "linux-notification-owner"
 ))]
 #[allow(dead_code)]
-pub(crate) struct AuthorizedNotificationSnapshot(AuthorizedProfileSnapshot);
+pub(crate) struct AuthorizedNotificationSnapshot {
+    snapshot: AuthorizedProfileSnapshot,
+    data_directory: File,
+    data_mount_id: u64,
+}
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+#[allow(dead_code)]
+pub(crate) enum NotificationStoreAccess {
+    Read,
+    Write,
+}
 
 #[cfg(all(
     linux_task24_initial_login_runtime,
@@ -627,7 +641,7 @@ pub(crate) struct AuthorizedNotificationSnapshot(AuthorizedProfileSnapshot);
 #[allow(dead_code)]
 impl AuthorizedNotificationSnapshot {
     pub(crate) fn profile_id(&self) -> &nagi_identity_session::ProfileId {
-        self.0.revalidation.profile_id()
+        self.snapshot.revalidation.profile_id()
     }
 
     /// The callback borrows the object under one Session lease and must not
@@ -636,7 +650,7 @@ impl AuthorizedNotificationSnapshot {
     pub(crate) fn with_store<S, R>(
         &mut self,
         quota: nagi_notification_core::StoreQuota,
-        other_usage: Option<nagi_notification_core::StoreUsage>,
+        access: NotificationStoreAccess,
         codec: nagi_notification_core::NotificationSnapshotCodec<S>,
         operation: impl FnOnce(
             nagi_notification_core::OwnerProfileNotificationStore<
@@ -652,22 +666,46 @@ impl AuthorizedNotificationSnapshot {
             OwnerNotificationSnapshot, OwnerProfileNotificationStore, PersistenceError,
         };
 
-        let lease = std::sync::Arc::clone(&self.0.revalidation);
-        self.0
+        let lease = std::sync::Arc::clone(&self.snapshot.revalidation);
+        let data_directory = &self.data_directory;
+        let data_mount_id = self.data_mount_id;
+        self.snapshot
             .with_storage(|object, storage| {
                 let snapshot = OwnerNotificationSnapshot::new(storage, object)
                     .with_corrupt_read_classifier(notification_envelope_corruption);
                 let profile = lease.profile_id();
-                let store = match other_usage {
-                    Some(usage) => {
-                        OwnerProfileNotificationStore::new(snapshot, profile, quota, usage, codec)
+                match access {
+                    NotificationStoreAccess::Read => {
+                        let store = OwnerProfileNotificationStore::read_only(
+                            snapshot, profile, quota, codec,
+                        )
+                        .map_err(|_| PersistenceError::Unavailable)?;
+                        operation(store)
                     }
-                    None => {
-                        OwnerProfileNotificationStore::read_only(snapshot, profile, quota, codec)
+                    NotificationStoreAccess::Write => {
+                        nagi_profile_volume_notes_owner::with_notification_reservations(
+                            data_directory,
+                            data_mount_id,
+                            profile.as_str(),
+                            quota.max_profiles,
+                            |profile_count| {
+                                let total_bytes = profile_count
+                                    .checked_mul(quota.max_store_bytes_per_profile)
+                                    .ok_or(PersistenceError::QuotaExceeded)?;
+                                let usage = nagi_notification_core::StoreUsage {
+                                    profile_count,
+                                    total_bytes,
+                                };
+                                let store = OwnerProfileNotificationStore::new(
+                                    snapshot, profile, quota, usage, codec,
+                                )
+                                .map_err(|_| PersistenceError::Unavailable)?;
+                                operation(store)
+                            },
+                        )
+                        .map_err(|_| PersistenceError::Unavailable)?
                     }
                 }
-                .map_err(|_| PersistenceError::Unavailable)?;
-                operation(store)
             })
             .map_err(|_| PersistenceError::Unavailable)?
     }
@@ -1098,10 +1136,14 @@ impl AppStorageOwners {
         let bundle = owner.issue_bundle()?;
         bundle.validate_scope(principal, profile)?;
         bundle.validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
-        Ok(AuthorizedNotificationSnapshot(AuthorizedProfileSnapshot {
-            storage: ProfileSnapshotStorage::open_notifications(bundle)?,
-            revalidation: std::sync::Arc::clone(revalidation),
-        }))
+        Ok(AuthorizedNotificationSnapshot {
+            snapshot: AuthorizedProfileSnapshot {
+                storage: ProfileSnapshotStorage::open_notifications(bundle)?,
+                revalidation: std::sync::Arc::clone(revalidation),
+            },
+            data_directory: boot_volume.directory.try_clone().map_err(|_| Unavailable)?,
+            data_mount_id: boot_volume.identity.mount_id,
+        })
     }
 
     #[cfg(linux_task24_initial_login_runtime)]
