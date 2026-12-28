@@ -10,6 +10,7 @@ Scenarios:
   files-move  duplicate a folder, then move the copy and verify its inode on
               the same Data disk after reopening the app.
   files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
+  files-search-consent  check trusted Desktop confirmation across Files launches.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -399,6 +400,168 @@ def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
         raise FlowError("denial changed the stopped Files trash")
     deleted = confirm("approved", approve=True, position=list(denied.entries).index(target))
     return compare_files_deletion(before, denied, deleted, target, sibling)
+
+
+def files_search_prompt(frame: bytes, *, allow_focused: bool = False) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    # The production Desktop uses a white surface, capability caption and
+    # a 116x24 focus outline around exactly one of the two search buttons.
+    focused, unfocused = (156, 28) if allow_focused else (28, 156)
+    focus = bytes((0, 116, 108))
+    paper = bytes((255, 255, 255))
+    ink = bytes((25, 37, 43))
+    return (
+        all(pixel(x, y) == focus for x in range(focused, focused + 116) for y in (105, 128))
+        and all(pixel(x, y) == focus for x in (focused, focused + 115) for y in range(105, 129))
+        and all(pixel(x, 105) == paper for x in range(unfocused, unfocused + 116))
+        and all(pixel(x, y) == paper for x, y in ((0, 0), (310, 80), (310, 180)))
+        and any(pixel(x, y) == ink for x in range(28, 160) for y in range(80, 92))
+    )
+
+
+def files_ascii_glyphs() -> dict[str, tuple[int, ...]]:
+    # The Files surface uses this same tracked 7x9, MSB-first ASCII table.
+    font = Path(__file__).resolve().parents[2] / "user/nagi-init/src/font_japanese_generated.rs"
+    table = font.read_text().split("const APP_SMALL_ASCII_GLYPHS_7X9:", 1)[1].split("];", 1)[0]
+    return {
+        chr(int(character, 16)): tuple(int(row, 16) for row in re.findall(r"0x[0-9a-f]+", rows))
+        for character, rows in re.findall(r"\(\s*(0x[0-9a-f]+),\s*\[([^\]]+)\]", table)
+    }
+
+
+def files_search_caption(
+    pixel: Callable[[int, int], bytes],
+    glyphs: dict[str, tuple[int, ...]],
+    text: str,
+    top: int,
+    *,
+    full_row: bool = False,
+) -> bool:
+    ink = bytes((77, 94, 101))
+    canvas = bytes((243, 247, 247))
+    width = 308 if full_row else len(text) * 7
+    for row in range(9):
+        expected = [
+            ink if glyphs[character][row] & (1 << (6 - column)) else canvas
+            for character in text for column in range(7)
+        ]
+        expected.extend([canvas] * (width - len(expected)))
+        if any(pixel(6 + column, top + row) != color for column, color in enumerate(expected)):
+            return False
+    return True
+
+
+def files_search_reply(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], *, target: str | None = None,
+    denied: bool = False,
+) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    # In the 320x200 owner view the normal pointer strip uses 40 pixels,
+    # leaving 160. The overlay uses 16 pixels for its caption and 12 per row.
+    if target is not None:
+        return (
+            files_search_caption(pixel, glyphs, "Top search results", 134, full_row=True)
+            and files_search_caption(pixel, glyphs, target, 146, full_row=True)
+        )
+    if denied:
+        # The full permission sentence exceeds the caption width.
+        return files_search_caption(pixel, glyphs, "You do not have permission", 146)
+    return files_search_caption(pixel, glyphs, "No matching files or folders", 146, full_row=True)
+
+
+def files_search_consent(s: Scenario) -> dict[str, bool]:
+    target = "m23-seed"
+    glyphs = files_ascii_glyphs()
+    guest = s.boot()
+
+    def submit(query: str) -> None:
+        guest.keys("f3")
+        guest.pause()
+        guest.type(query)
+        guest.pause()
+        guest.keys("ret")
+
+    def observe_prompt(stage: str, *, allow_focused: bool = False) -> None:
+        s.shot(guest, stage, "Trusted Files search confirmation")
+        if not files_search_prompt(guest.ppm_frame(), allow_focused=allow_focused):
+            raise FlowError(f"did not observe the expected search confirmation at {stage}")
+
+    def reopen(stage: str) -> None:
+        guest.keys("esc")
+        s.shot(guest, stage + "-desktop", "Files closed")
+        guest.keys("ret")  # Desktop retains the Files tile selection.
+        s.shot(guest, stage + "-files", "Files reopened")
+
+    def result(stage: str) -> bytes:
+        s.shot(guest, stage, "Files search reply")
+        ppm = guest.ppm_frame()
+        if files_search_prompt(ppm) or files_search_prompt(ppm, allow_focused=True):
+            raise FlowError(f"unexpected search confirmation at {stage}")
+        return ppm
+
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")
+        s.shot(guest, "notes", "Notes opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar", "Calendar opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files", "Files opened")
+        guest.keys("n")
+        guest.pause()
+        guest.type(target)
+        guest.keys("ret")
+        s.shot(guest, "search-fixture", "Search fixture created")
+
+        submit(target)
+        observe_prompt("search-deny")
+        guest.keys("esc")
+        s.shot(guest, "search-dismissed", "Trusted confirmation dismissed")
+        submit(target)
+        denied = result("search-denied")
+
+        reopen("after-denial")
+        submit(target)
+        observe_prompt("search-allow")
+        guest.keys("tab")
+        observe_prompt("search-allow-focused", allow_focused=True)
+        guest.keys("ret")
+        s.shot(guest, "search-accepted", "Trusted confirmation closed after Allow Once")
+        submit(target)
+        matched = result("search-match")
+        submit("m23-no-match")
+        unmatched = result("search-no-match")
+        submit(target)
+        repeated = result("search-match-repeated")
+
+        reopen("after-allow")
+        submit(target)
+        observe_prompt("search-new-launch")
+        guest.keys("esc")
+        return {
+            "M23.06 the dismissed search shows denial": files_search_reply(denied, glyphs, denied=True),
+            "M23.06 allowed search displays the fixture in the result row": (
+                files_search_reply(matched, glyphs, target=target)
+            ),
+            "M23.06 the nonmatching authorized query shows no results": files_search_reply(
+                unmatched, glyphs
+            ),
+            "M23.06 the authorized match repeats without another prompt": (
+                files_search_reply(repeated, glyphs, target=target)
+            ),
+            "M23.06 allow-once does not carry across Files launches": True,
+        }
+    finally:
+        guest.stop()
 
 
 def edits(s: Scenario) -> dict[str, bool]:
@@ -1323,6 +1486,7 @@ INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
+    "files-search-consent": files_search_consent,
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
 }

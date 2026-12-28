@@ -245,6 +245,26 @@ where
         owner.request_profile_snapshot(lease, owners, kind, &admission)
     }
 
+    #[cfg(feature = "linux-notification-owner")]
+    #[allow(dead_code)]
+    pub(super) fn request_notification_snapshot(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotificationSnapshot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        use crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError::Unavailable;
+
+        let mut owner = self.owner.try_lock().map_err(|_| Unavailable)?;
+        let admission = owner
+            .identity_mut()
+            .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
+            .map_err(|_| Unavailable)?;
+        owner.request_notification_snapshot(lease, owners, &admission)
+    }
+
     pub(super) fn request_profile_app_process_root(
         &self,
         lease: SessionLease,

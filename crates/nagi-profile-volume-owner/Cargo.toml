@@ -11,4 +11,5 @@ nagi-service-contract = { path = "../nagi-service-contract", version = "=0.1.0" 
 rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
+nagi-notification-core = { path = "../nagi-notification-core", features = ["snapshot-json"] }
 rustix = { version = "=1.1.4", default-features = false, features = ["process"] }

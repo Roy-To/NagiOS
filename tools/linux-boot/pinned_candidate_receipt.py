@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+    BUNDLE_FILES, evidence, input_acceptance_preflight, require_boot_media, require_fixed_guest_identity,
+    require_guest_check,
     require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
     require_profile_settings,
 )
@@ -40,7 +41,9 @@ def begin(directory, candidate, workflow, run, attempt):
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
-             profile_settings=False):
+             profile_settings=False, notification_reboot=False):
+    if notification_reboot and (not include_home or package_inventory or bootstrap_recovery or profile_settings):
+        raise ValueError("the notification reboot receipt requires its dedicated Home fixture")
     if profile_settings and not include_home:
         raise ValueError("Profile Settings evidence requires the five-app input pair")
     if bootstrap_recovery and not package_inventory:
@@ -63,10 +66,31 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 for name, value in pins.items())
     )
     success = outcome == "success"
+    identity = {"source": start["source"], "artifacts": pins}
+    if notification_reboot:
+        result = flows.get("notification")
+        receipt = {**start, "state": "completed", "outcome": outcome,
+                   "scope": "incomplete", "artifacts": pins if verified else {},
+                   "guest_flows": {"notification": False}, "release_accepted": False}
+        if success:
+            flags = {"same_owner", "read_after_reboot", "dismissal_saved"}
+            expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
+            if (not verified or build.get("notification_reboot") is not True
+                    or set(flows) != {"notification"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != "development_notification_reboot"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or any(result[flag] is not True for flag in flags)):
+                raise ValueError("successful run lacks matching notification reboot evidence")
+            require_fixed_guest_identity(result, identity)
+            require_boot_media(result["boot_media"])
+            receipt.update(scope=result["scope"], guest_flows={"notification": True},
+                           boot_media=result["boot_media"],
+                           notification_reboot={flag: result[flag] for flag in sorted(flags)})
+        write(directory / "completed.json", receipt)
+        return receipt
     if success and (not verified or set(flows) != {"en", "ja"}):
         raise ValueError("successful run lacks matching bundle or guest evidence")
 
-    identity = {"source": start["source"], "artifacts": pins}
     require_flow = require_input_acceptance if include_home else require_guest_check
     scope = "development_guest_input" if include_home else "development_guest"
     outcomes = dict.fromkeys(flows, False)
@@ -147,6 +171,7 @@ def main():
     finish.add_argument("--package-inventory", action="store_true")
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
     finish.add_argument("--profile-settings", action="store_true")
+    finish.add_argument("--notification-reboot", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -168,7 +193,7 @@ def main():
             verify_bundle = input_acceptance_preflight if args.include_home else evidence
             pins = verify_bundle(args.bundle, candidate)["artifacts"]
         flows = {}
-        for locale in ("en", "ja"):
+        for locale in (("notification",) if args.notification_reboot else ("en", "ja")):
             result = args.flows / locale / "result.json"
             try:
                 flows[locale] = read(result)
@@ -183,7 +208,7 @@ def main():
                      build, flows, pins, include_home=args.include_home,
                      package_inventory=args.package_inventory,
                      bootstrap_recovery=args.package_bootstrap_recovery,
-                     profile_settings=args.profile_settings),
+                     profile_settings=args.profile_settings, notification_reboot=args.notification_reboot),
             sort_keys=True,
         ))
 
