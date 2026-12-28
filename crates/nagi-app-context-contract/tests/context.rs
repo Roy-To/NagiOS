@@ -489,6 +489,54 @@ fn restore_or_create_only_accepts_a_confirmed_checkpoint_or_a_fresh_read() {
             .context,
         PublishedContext::default()
     );
+    // A concurrent writer can win between the read and the CAS. The caller
+    // must not bind its losing ID, even when the winning bytes are valid.
+    struct ConflictingStore {
+        current: Option<Snapshot>,
+        winning: Snapshot,
+        writes: usize,
+    }
+
+    impl SnapshotStorage for ConflictingStore {
+        type Error = ();
+
+        fn read(&self, _key: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+            Ok(self.current.clone())
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            _key: ObjectId,
+            expected: Option<Revision>,
+            _bytes: &[u8],
+        ) -> ConditionalWriteOutcome<Self::Error> {
+            assert_eq!(expected, None);
+            self.writes += 1;
+            self.current = Some(self.winning.clone());
+            ConditionalWriteOutcome::Conflict {
+                current_revision: Some(self.winning.revision),
+            }
+        }
+    }
+
+    let mut concurrent = ConflictingStore {
+        current: None,
+        winning: store.current.clone().unwrap(),
+        writes: 0,
+    };
+    assert_eq!(
+        restore_or_create(key, &mut concurrent, OWNER.app, || Ok(AppSessionId(19))),
+        Err(RestoreError::Conflict),
+    );
+    assert_eq!(
+        restore_or_create(key, &mut concurrent, OWNER.app, || panic!(
+            "must use the winning row"
+        ))
+        .unwrap(),
+        saved,
+    );
+    assert_eq!(concurrent.writes, 1);
+
     store.current.as_mut().unwrap().bytes[0] = 0;
     assert_eq!(
         restore_or_create(key, &mut store, OWNER.app, || panic!(
