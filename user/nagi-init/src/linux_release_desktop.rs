@@ -816,11 +816,13 @@ fn launch(
     #[cfg(feature = "linux-files-app")]
     let mut files_consent = None;
     #[cfg(feature = "linux-files-app")]
+    let (files_delete_tx, files_delete_rx) = mpsc::sync_channel(1);
+    #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
         Some((root, channel, child, record)) => {
             let consent = Arc::new(files_owner::SearchConsent::new(record));
             files_consent = Some(Arc::clone(&consent));
-            match files_owner::start(root, channel, child, consent) {
+            match files_owner::start(root, channel, child, consent, files_delete_tx) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -1268,15 +1270,52 @@ fn launch(
             Err(_) => break,
         }
         #[cfg(feature = "linux-files-app")]
-        if let Some(consent) = files_consent.as_ref().filter(|consent| consent.pending()) {
-            if let Some(frame) = &displayed_frame {
+        if let Some(frame) = &displayed_frame {
+            if let Ok(prompt) = files_delete_rx.try_recv() {
                 let mut owner_live = || login_live() && surface_live();
-                let allow = match observe_files_search_consent(
+                let label = files_confirmation_display_label(&prompt.label);
+                let decision = observe_files_confirmation(
                     console,
                     desktop,
                     locale,
                     pointer,
                     &files_consent_session,
+                    FilesConfirmation::Delete(&label),
+                    prompt.deadline,
+                    &mut owner_live,
+                );
+                let _ = prompt.answer.try_send(matches!(decision, Ok(true)));
+                key_input.reset_after_sync_loss();
+                reset_pointer_route(pointer);
+                if decision.is_err()
+                    || present_frame(
+                        console,
+                        desktop,
+                        frame,
+                        &mut login_live,
+                        &mut surface_live,
+                        #[cfg(feature = "linux-home-app")]
+                        None,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+        #[cfg(feature = "linux-files-app")]
+        if let Some(consent) = files_consent.as_ref().filter(|consent| consent.pending()) {
+            if let Some(frame) = &displayed_frame {
+                let mut owner_live = || login_live() && surface_live();
+                let allow = match observe_files_confirmation(
+                    console,
+                    desktop,
+                    locale,
+                    pointer,
+                    &files_consent_session,
+                    FilesConfirmation::Search,
+                    Instant::now() + Duration::from_secs(30),
                     &mut owner_live,
                 ) {
                     Ok(allow) => allow,
@@ -2284,52 +2323,123 @@ const FILES_SEARCH_DENY: crate::ui::Rect = crate::ui::Rect::new(28, 105, 116, 24
 const FILES_SEARCH_ALLOW: crate::ui::Rect = crate::ui::Rect::new(156, 105, 116, 24);
 
 #[cfg(feature = "linux-files-app")]
-fn observe_files_search_consent(
+enum FilesConfirmation<'a> {
+    Search,
+    Delete(&'a str),
+}
+
+#[cfg(feature = "linux-files-app")]
+impl FilesConfirmation<'_> {
+    fn button(&self, choice: files_confirmation::Choice, paginated: bool) -> crate::ui::Rect {
+        use crate::ui::Rect;
+        use files_confirmation::Choice;
+
+        if paginated {
+            let x = match choice {
+                Choice::Deny => 16,
+                Choice::Previous => 90,
+                Choice::Next => 164,
+                Choice::Confirm => 238,
+            };
+            return Rect::new(x, 163, 66, 24);
+        }
+        match (self, choice) {
+            (Self::Search, Choice::Deny) => FILES_SEARCH_DENY,
+            (Self::Search, Choice::Confirm) => FILES_SEARCH_ALLOW,
+            (Self::Delete(_), Choice::Deny) => Rect::new(28, 163, 116, 24),
+            (Self::Delete(_), Choice::Confirm) => Rect::new(156, 163, 116, 24),
+            (_, Choice::Previous | Choice::Next) => unreachable!("single-page confirmation"),
+        }
+    }
+}
+
+#[cfg(feature = "linux-files-app")]
+fn files_confirmation_display_label(label: &str) -> String {
+    let mut visible = String::new();
+    for character in label.chars() {
+        if character == '\\' {
+            visible.push_str("\\\\");
+        } else if character.is_control() || !crate::font::has_glyph(character) {
+            visible.extend(character.escape_unicode());
+        } else {
+            visible.push(character);
+        }
+    }
+    visible
+}
+
+#[cfg(feature = "linux-files-app")]
+fn files_confirmation_lines(text: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut width = 0;
+    for character in text.chars() {
+        let advance = crate::font::advance_for_char(character);
+        if width + advance > 280 {
+            lines.push(String::new());
+            width = 0;
+        }
+        lines.last_mut().expect("one line exists").push(character);
+        width += advance;
+    }
+    lines
+}
+
+#[cfg(feature = "linux-files-app")]
+#[allow(clippy::too_many_arguments)]
+fn observe_files_confirmation(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     locale: nagi_localization::Locale,
     pointer: &mut Option<pointer::PointerDevice>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+    confirmation: FilesConfirmation<'_>,
+    deadline: Instant,
     owner_live: &mut impl FnMut() -> bool,
 ) -> Result<bool, BackendError> {
-    use files_confirmation::{Choice, ConfirmationInput, InputResult};
+    use files_confirmation::{Choice, ConfirmationInput, ConfirmationPages, InputResult};
 
     let mut input = ConfirmationInput::default();
     let mut pointer_position = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    render_files_search_consent(
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let rows = match confirmation {
+        FilesConfirmation::Search => Vec::new(),
+        FilesConfirmation::Delete(label) => {
+            if label.chars().any(char::is_control) {
+                return Ok(false);
+            }
+            files_confirmation_lines(label)
+        }
+    };
+    let mut pages = ConfirmationPages::new(rows.len());
+    render_files_confirmation(
         console,
         desktop,
         locale,
-        input.focused() == Choice::Confirm,
+        input.focused(),
         pointer_position,
+        &confirmation,
+        &pages,
+        &rows,
         owner_live,
     )?;
-    reset_pointer_route(pointer);
-    // Discard any keys queued before this frame became visible. When the
-    // queue cannot be drained promptly, close the prompt without consent.
-    let mut input_ready = false;
-    for _ in 0..128 {
-        match console.next_desktop_input(Duration::ZERO) {
-            Ok(DesktopInput::Idle) => {
-                input_ready = true;
-                break;
-            }
-            Ok(DesktopInput::Key(_) | DesktopInput::Other) => {}
-            Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
-        }
-    }
-    if !input_ready {
+    if !admit_files_confirmation_input(console, pointer) {
         return Ok(false);
     }
 
-    while Instant::now() < deadline && owner_live() && session.check_live().is_ok() {
+    let still_live = |owner_live: &mut dyn FnMut() -> bool| {
+        Instant::now() < deadline && owner_live() && session.check_live().is_ok()
+    };
+    while still_live(owner_live) {
+        let mut redraw = false;
+        let mut page_changed = false;
         if let Some(device) = pointer.as_mut() {
             match device.read_report() {
                 Ok(Some(report)) if !report.reset => {
-                    let previous_pointer = pointer_position;
                     for event in report.events {
                         if let SurfaceInputKind::PointerMotion { x, y } = event {
+                            redraw |= pointer_position != Some((x, y));
                             pointer_position = Some((x, y));
                             continue;
                         }
@@ -2342,63 +2452,106 @@ fn observe_files_search_consent(
                         else {
                             continue;
                         };
-                        let inside = |bounds: crate::ui::Rect| bounds.contains(x.into(), y.into());
-                        let choice = if inside(FILES_SEARCH_ALLOW) {
-                            Some(Choice::Confirm)
-                        } else if inside(FILES_SEARCH_DENY) {
-                            Some(Choice::Deny)
-                        } else {
-                            None
-                        };
-                        if let InputResult::Answer(choice) = input.pointer(pressed, choice) {
-                            return Ok(choice == Choice::Confirm);
+                        let hit = pages.choices().iter().copied().find(|choice| {
+                            confirmation
+                                .button(*choice, pages.progress().is_some())
+                                .contains(x.into(), y.into())
+                        });
+                        if let InputResult::Answer(choice) = input.pointer(pressed, hit) {
+                            match pages.choose(choice) {
+                                InputResult::Answer(answer) => {
+                                    return Ok(answer == Choice::Confirm && still_live(owner_live));
+                                }
+                                InputResult::Redraw => {
+                                    page_changed = true;
+                                    // Remaining clicks in this report predate the new page.
+                                    break;
+                                }
+                                InputResult::Ignore => {}
+                            }
                         }
-                    }
-                    if pointer_position != previous_pointer {
-                        render_files_search_consent(
-                            console,
-                            desktop,
-                            locale,
-                            input.focused() == Choice::Confirm,
-                            pointer_position,
-                            owner_live,
-                        )?;
                     }
                 }
                 Ok(None) => {}
                 Ok(Some(_)) | Err(_) => return Ok(false),
             }
         }
-        match console.next_desktop_input(Duration::from_millis(10)) {
-            Ok(DesktopInput::Key(event)) => match input.key(event.code, event.value) {
-                InputResult::Answer(choice) => return Ok(choice == Choice::Confirm),
-                InputResult::Redraw => render_files_search_consent(
-                    console,
-                    desktop,
-                    locale,
-                    input.focused() == Choice::Confirm,
-                    pointer_position,
-                    owner_live,
-                )?,
-                InputResult::Ignore => {}
-            },
-            Ok(DesktopInput::Idle | DesktopInput::Other) => {}
-            Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
+        // Present any new page before accepting additional keyboard input.
+        if !page_changed {
+            match console.next_desktop_input(Duration::from_millis(10)) {
+                Ok(DesktopInput::Key(event)) => {
+                    let result = input.key(event.code, event.value, pages.choices());
+                    match result {
+                        InputResult::Answer(choice) => match pages.choose(choice) {
+                            InputResult::Answer(answer) => {
+                                return Ok(answer == Choice::Confirm && still_live(owner_live));
+                            }
+                            InputResult::Redraw => {
+                                page_changed = true;
+                            }
+                            InputResult::Ignore => {}
+                        },
+                        InputResult::Redraw => redraw = true,
+                        InputResult::Ignore => {}
+                    }
+                }
+                Ok(DesktopInput::Idle | DesktopInput::Other) => {}
+                Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
+            }
+        }
+        if page_changed {
+            input = ConfirmationInput::default();
+        }
+        if redraw || page_changed {
+            render_files_confirmation(
+                console,
+                desktop,
+                locale,
+                input.focused(),
+                pointer_position,
+                &confirmation,
+                &pages,
+                &rows,
+                owner_live,
+            )?;
+        }
+        if page_changed && !admit_files_confirmation_input(console, pointer) {
+            return Ok(false);
         }
     }
     Ok(false)
 }
 
 #[cfg(feature = "linux-files-app")]
-fn render_files_search_consent(
+fn admit_files_confirmation_input(
+    console: &mut BootOwnerConsole,
+    pointer: &mut Option<pointer::PointerDevice>,
+) -> bool {
+    use files_confirmation::QueuedInput;
+
+    reset_pointer_route(pointer);
+    files_confirmation::discard_queued_input(|| match console.next_desktop_input(Duration::ZERO) {
+        Ok(DesktopInput::Idle) => QueuedInput::Idle,
+        Ok(DesktopInput::Key(_) | DesktopInput::Other) => QueuedInput::Pending,
+        Ok(DesktopInput::SyncLost) | Err(_) => QueuedInput::SyncLost,
+    })
+}
+
+#[cfg(feature = "linux-files-app")]
+#[allow(clippy::too_many_arguments)]
+fn render_files_confirmation(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     locale: nagi_localization::Locale,
-    focused_allow: bool,
+    focused: files_confirmation::Choice,
     pointer_position: Option<(u16, u16)>,
+    confirmation: &FilesConfirmation<'_>,
+    pages: &files_confirmation::ConfirmationPages,
+    rows: &[String],
     owner_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     use crate::ui::Rect;
+    use files_confirmation::Choice;
     use nagi_ui::{color, ColorRole, ThemeMode};
 
     let pixel = |role| color(ThemeMode::Light, role).to_pixel();
@@ -2412,29 +2565,71 @@ fn render_files_search_consent(
             ),
             pixel(ColorRole::Surface),
         );
-        for (y, text) in [
-            (29, nagi_localization::text(locale, "consent.dialog.title")),
-            (48, nagi_localization::text(locale, "desktop.files.title")),
-            (
-                63,
-                nagi_localization::text(locale, "desktop.files.search.label"),
-            ),
-            (80, "search.query + files.search"),
-        ] {
-            painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
-        }
-        for (allow, bounds, key) in [
-            (false, FILES_SEARCH_DENY, "consent.dialog.deny"),
-            (true, FILES_SEARCH_ALLOW, "consent.dialog.allow_once"),
-        ] {
+        let files_locale = match locale {
+            nagi_localization::Locale::JaJp => nagi_files::localization::Locale::JaJp,
+            _ => nagi_files::localization::Locale::EnUs,
+        };
+        let files_label =
+            |key, fallback| nagi_files::localization::text(files_locale, key).unwrap_or(fallback);
+        let confirm_label = match confirmation {
+            FilesConfirmation::Search => {
+                for (y, text) in [
+                    (29, nagi_localization::text(locale, "consent.dialog.title")),
+                    (48, nagi_localization::text(locale, "desktop.files.title")),
+                    (
+                        63,
+                        nagi_localization::text(locale, "desktop.files.search.label"),
+                    ),
+                    (80, "search.query + files.search"),
+                ] {
+                    painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
+                }
+                nagi_localization::text(locale, "consent.dialog.allow_once")
+            }
+            FilesConfirmation::Delete(_) => {
+                let caption = files_label(
+                    "files.confirm.permanent_delete",
+                    "Permanently delete this item?",
+                );
+                for (index, row) in files_confirmation_lines(caption).iter().enumerate() {
+                    painter.text(
+                        18,
+                        8 + 13 * index as i32,
+                        row.as_bytes(),
+                        pixel(ColorRole::TextPrimary),
+                    );
+                }
+                for (index, row) in pages.visible_rows(rows).iter().enumerate() {
+                    painter.text(
+                        18,
+                        43 + 13 * index as i32,
+                        row.as_bytes(),
+                        pixel(ColorRole::TextPrimary),
+                    );
+                }
+                if let Some((current, total)) = pages.progress() {
+                    let progress = format!("{current} / {total}");
+                    painter.text(18, 149, progress.as_bytes(), pixel(ColorRole::TextPrimary));
+                }
+                files_label("files.pointer.permanent_delete", "Erase")
+            }
+        };
+        for &choice in pages.choices() {
+            let bounds = confirmation.button(choice, pages.progress().is_some());
+            let label = match choice {
+                Choice::Deny => nagi_localization::text(locale, "consent.dialog.deny"),
+                Choice::Confirm => confirm_label,
+                Choice::Previous => files_label("files.pointer.previous_page", "Prev"),
+                Choice::Next => files_label("files.pointer.next_page", "Next"),
+            };
             painter.fill(bounds, pixel(ColorRole::SurfaceRaised));
-            if allow == focused_allow {
+            if choice == focused {
                 painter.frame(bounds, pixel(ColorRole::Focus));
             }
             painter.text(
                 bounds.x + 6,
                 bounds.y + 7,
-                nagi_localization::text(locale, key).as_bytes(),
+                label.as_bytes(),
                 pixel(ColorRole::TextPrimary),
             );
         }
