@@ -451,7 +451,20 @@ where
         challenge: ConfirmationChallenge,
         actor: Actor,
     ) -> Result<OperationResult, FilesError> {
-        self.with_operation(|service| service.confirm_permanent_delete(challenge, actor))
+        if actor != Actor::User {
+            return Err(FilesError::new(FilesErrorKind::PermissionRequired));
+        }
+        let (nonce, transaction_id, target) = challenge.binding();
+        // An attempted confirmation is spent even if the provider cannot
+        // enter its operation scope. Retrying requires a new user decision.
+        let pending = self
+            .pending_confirmations
+            .remove(&nonce)
+            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
+        if pending.transaction_id != transaction_id || pending.target != target {
+            return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
+        }
+        self.with_operation(|service| service.confirm_permanent_delete(pending, actor))
     }
 }
 
@@ -1119,21 +1132,10 @@ where
 
     fn confirm_permanent_delete(
         &mut self,
-        challenge: ConfirmationChallenge,
+        pending: PendingConfirmation,
         actor: Actor,
     ) -> Result<OperationResult, FilesError> {
         self.ensure_available()?;
-        if actor != Actor::User {
-            return Err(FilesError::new(FilesErrorKind::PermissionRequired));
-        }
-        let (nonce, transaction_id, target) = challenge.binding();
-        let pending = self
-            .pending_confirmations
-            .remove(&nonce)
-            .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
-        if pending.transaction_id != transaction_id || pending.target != target {
-            return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
-        }
         let item = self
             .provider
             .list_trash()?
@@ -1142,7 +1144,7 @@ where
             .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound))?;
         self.authorize(CapabilityRight::PermanentDelete, &item.original_location)?;
         let mut intent = OperationIntent::new(OperationKind::PermanentDelete, actor);
-        intent.transaction_id = transaction_id;
+        intent.transaction_id = pending.transaction_id;
         intent.source = Some(item.original_location.clone());
         intent.affected.push(item.id);
         intent
@@ -1462,11 +1464,10 @@ mod tests {
         );
 
         service.provider_mut().set_available();
-        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
-        service
-            .confirm_permanent_delete(challenge.clone(), Actor::User)
-            .unwrap();
-        assert!(service.provider().list_trash().unwrap().is_empty());
+        assert_eq!(
+            service.provider().list_trash().unwrap(),
+            vec![trashed.clone()]
+        );
         assert_eq!(
             service
                 .confirm_permanent_delete(challenge, Actor::User)
@@ -1474,6 +1475,15 @@ mod tests {
                 .kind,
             FilesErrorKind::InvalidConfirmation
         );
+        assert_eq!(
+            service.provider().list_trash().unwrap(),
+            vec![trashed.clone()]
+        );
+        let fresh = service.request_permanent_delete(trashed.id).unwrap();
+        service
+            .confirm_permanent_delete(fresh, Actor::User)
+            .unwrap();
+        assert!(service.provider().list_trash().unwrap().is_empty());
     }
 
     #[test]
