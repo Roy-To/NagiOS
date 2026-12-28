@@ -173,6 +173,9 @@ def build_executables(
         if int.from_bytes(path.read_bytes()[24:32], "little") == 0:
             raise RuntimeError(f"{name} has no entry point (see issue #1095)")
     elf = built["init"].read_bytes()
+    has_notification_probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" in elf
+    if has_notification_probe != notification_reboot:
+        raise RuntimeError("PID 1 notification probe does not match the pinned development mode")
     validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
     validate_login_markers(elf, "release")
     return built

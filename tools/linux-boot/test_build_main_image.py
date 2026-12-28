@@ -23,7 +23,8 @@ class HomeImageTests(unittest.TestCase):
             with self.subTest(include_home=include_home, notification_reboot=notification_reboot), \
                  tempfile.TemporaryDirectory() as tmp:
                 elf = Path(tmp) / "fixture.elf"
-                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7)
+                probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" if notification_reboot else b""
+                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + probe)
                 with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
                      mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
                      mock.patch.object(subject, "validate_marker_counts"), \
@@ -43,6 +44,23 @@ class HomeImageTests(unittest.TestCase):
         manifest = repo / "user/nagi-init/manifests/org.nagi.home.manifest"
         self.assertEqual([line for line in manifest.read_text().splitlines()
                           if line.startswith("grant=")], ["grant=apps.discover", "grant=apps.launch"])
+
+
+    def test_notification_fixture_checks_the_linked_probe(self):
+        repo = Path(__file__).resolve().parents[2]
+        for notification_reboot in (False, True):
+            with self.subTest(notification_reboot=notification_reboot), \
+                 tempfile.TemporaryDirectory() as tmp:
+                elf = Path(tmp) / "fixture.elf"
+                unexpected = b"" if notification_reboot else b"NAGI_DEV_NOTIFICATION_REBOOT phase="
+                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + unexpected)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    with self.assertRaisesRegex(RuntimeError, "notification probe does not match"):
+                        subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                  include_home=True,
+                                                  notification_reboot=notification_reboot)
 
 
 class NewcTests(unittest.TestCase):
