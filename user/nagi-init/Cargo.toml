@@ -44,7 +44,7 @@ linux-terminal-app = [
 ]
 # Home on the release Desktop, and PID 1's side of its owner channel. No product
 # build enables it, and no image contains Home.
-linux-home-app = ["desktop-login", "dep:nagi-home-owner-channel", "dep:nagi-notification-core"]
+linux-home-app = ["desktop-login", "dep:nagi-home-owner-channel", "dep:nagi-i18n", "dep:nagi-notification-core"]
 system-service-readiness = []
 production-session = []
 linux-service-action-bridge = [
@@ -112,6 +112,7 @@ nagi-slot-manifest = { path = "../../crates/nagi-slot-manifest", optional = true
 nagi-clipboard = { path = "../nagi-clipboard", optional = true }
 nagi-model-manager = { path = "../nagi-model-manager", optional = true }
 nagi-localization = { path = "../nagi-localization" }
+nagi-i18n = { path = "../../crates/nagi-i18n", optional = true }
 nagi-notification-core = { path = "../../crates/nagi-notification-core", optional = true }
 nagi-package = { path = "../nagi-package" }
 nagi-init-package-provider = { path = "../nagi-init-package-provider" }

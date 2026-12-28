@@ -1,6 +1,8 @@
 //! Desktop-owned notification presentation for one authenticated Home launch.
 
 use crate::ui::{rgba, Painter, Rect};
+use nagi_i18n::{LocaleContext, LocaleId};
+use nagi_localization::Locale;
 use nagi_notification_core::{LifecycleState, NotificationError, NotificationUiView, Timestamp};
 use std::time::{Duration, Instant};
 
@@ -11,8 +13,16 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// A source bound by the Desktop owner for the lifetime of the signed-in
 /// session. Reads must return within the owner's normal input-loop deadline.
 pub(crate) trait HomeNotificationSource {
-    fn read_home_notification(&self) -> Result<Option<NotificationUiView>, NotificationError>;
+    fn read_home_notification(
+        &self,
+        locale: &LocaleContext,
+    ) -> Result<Option<NotificationUiView>, NotificationError>;
     fn monotonic_now(&self) -> Timestamp;
+}
+
+pub(crate) fn presentation_locale(locale: Locale) -> LocaleContext {
+    let locale = LocaleId::parse(locale.code()).expect("supported Desktop locale");
+    LocaleContext::new(locale.clone(), locale)
 }
 
 #[derive(Default)]
@@ -24,11 +34,16 @@ pub(crate) struct HomeNotification {
 impl HomeNotification {
     /// Recheck authorization and dismissal periodically, even without a Home
     /// frame. Clear a timed-out projection locally between those reads.
-    pub(crate) fn poll(&mut self, source: &dyn HomeNotificationSource, now: Instant) -> bool {
+    pub(crate) fn poll(
+        &mut self,
+        source: &dyn HomeNotificationSource,
+        locale: &LocaleContext,
+        now: Instant,
+    ) -> bool {
         if self.next_read.is_some_and(|deadline| now < deadline) {
             return self.clear_expired(source.monotonic_now());
         }
-        let result = source.read_home_notification();
+        let result = source.read_home_notification(locale);
         self.next_read = Some(now + REFRESH_INTERVAL);
         self.refresh(true, source.monotonic_now(), || result)
     }
@@ -205,17 +220,20 @@ mod tests {
 
     #[test]
     fn expiry_requests_repaint_without_waiting_for_another_owner_read() {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
 
         struct Source {
             time: Cell<Timestamp>,
             reads: Cell<u8>,
+            last_locale: RefCell<Option<LocaleContext>>,
         }
         impl HomeNotificationSource for Source {
             fn read_home_notification(
                 &self,
+                locale: &LocaleContext,
             ) -> Result<Option<NotificationUiView>, NotificationError> {
                 self.reads.set(self.reads.get() + 1);
+                self.last_locale.replace(Some(locale.clone()));
                 Ok(Some(projected_notice()))
             }
 
@@ -227,15 +245,26 @@ mod tests {
         let source = Source {
             time: Cell::new(Timestamp(9)),
             reads: Cell::new(0),
+            last_locale: RefCell::new(None),
         };
         let mut notice = HomeNotification::default();
         let start = Instant::now();
-        assert!(notice.poll(&source, start));
+        let english = presentation_locale(Locale::EnUs);
+        assert!(notice.poll(&source, &english, start));
+        assert_eq!(source.last_locale.borrow().as_ref(), Some(&english));
+        assert_eq!(english.system_language.as_str(), "en-US");
         source.time.set(Timestamp(10));
-        assert!(notice.poll(&source, start + Duration::from_millis(1)));
+        assert!(notice.poll(&source, &english, start + Duration::from_millis(1)));
         assert_eq!(source.reads.get(), 1);
         assert!(notice.view.is_none());
-        assert!(!notice.poll(&source, start + REFRESH_INTERVAL));
+        assert!(!notice.poll(&source, &english, start + REFRESH_INTERVAL));
         assert_eq!(source.reads.get(), 2);
+
+        let mut reopened = HomeNotification::default();
+        source.time.set(Timestamp(9));
+        let japanese = presentation_locale(Locale::JaJp);
+        assert!(reopened.poll(&source, &japanese, start + REFRESH_INTERVAL));
+        assert_eq!(source.last_locale.borrow().as_ref(), Some(&japanese));
+        assert_eq!(japanese.system_language.as_str(), "ja-JP");
     }
 }

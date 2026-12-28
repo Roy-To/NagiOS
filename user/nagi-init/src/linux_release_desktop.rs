@@ -14,7 +14,9 @@ use super::{
 };
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
 #[cfg(feature = "linux-home-app")]
-use crate::home_notification::{HomeNotification, HomeNotificationSource, STRIP_HEIGHT};
+use crate::home_notification::{
+    presentation_locale, HomeNotification, HomeNotificationSource, STRIP_HEIGHT,
+};
 use crate::profile_volume_notes_owner::AppStorageOwners;
 #[cfg(feature = "linux-home-app")]
 use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
@@ -639,6 +641,8 @@ fn launch(
     };
     #[cfg(feature = "linux-home-app")]
     let home_notifications = home_notifications.filter(|_| app == AppId::Home);
+    #[cfg(feature = "linux-home-app")]
+    let notification_locale = home_notifications.map(|_| presentation_locale(locale));
     let surface_height = libnagi::SURFACE_HEIGHT as u16;
     #[cfg(feature = "linux-home-app")]
     let surface_height = if home_notifications.is_some() {
@@ -1138,8 +1142,9 @@ fn launch(
             #[cfg(not(feature = "linux-home-app"))]
             let repaint_notice = false;
             #[cfg(feature = "linux-home-app")]
-            let repaint_notice =
-                home_notifications.is_some_and(|source| notice.poll(source, Instant::now()));
+            let repaint_notice = home_notifications
+                .zip(notification_locale.as_ref())
+                .is_some_and(|(source, locale)| notice.poll(source, locale, Instant::now()));
             let cached_frame = if repaint_notice {
                 displayed_frame.as_ref()
             } else {
