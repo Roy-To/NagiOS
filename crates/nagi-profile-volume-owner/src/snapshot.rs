@@ -1933,6 +1933,80 @@ mod tests {
     }
 
     #[test]
+    fn notification_payload_reopens_and_preserves_uncertain_commit_outcomes() {
+        use nagi_notification_core::{
+            snapshot_json, CorruptionCode, NotificationSnapshot, OwnerNotificationSnapshot,
+            PersistenceError, SafeSourceReference, SourceKind, StoreLoad,
+        };
+
+        fn decode(
+            bytes: &[u8],
+        ) -> Result<NotificationSnapshot<SafeSourceReference>, CorruptionCode> {
+            snapshot_json::decode(bytes, |kind, reference| match kind {
+                SourceKind::Application => Ok(reference.clone()),
+                SourceKind::SystemService => Err(CorruptionCode::IntegrityFailure),
+            })
+        }
+
+        let initial = decode(
+            br#"{
+            "schema_version":1,"generation":1,"records":[{
+                "id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+                "source_identity":"app.notes","source_kind":"application",
+                "source_reference":"app.notes","attribution":{"kind":"public_text","text":"Notes"},
+                "title":{"kind":"public_text","text":"Saved"},"body":{"kind":"redacted"},
+                "priority":"normal","severity":"informational","created_at":10,"expires_at":null,
+                "read_state":"unread","lifecycle":"active","grouping_key":null,
+                "actions":[],"delivery":"immediate"
+            }]
+        }"#,
+        )
+        .unwrap();
+        let next = NotificationSnapshot::from_parts(
+            initial.schema_version(),
+            2,
+            initial.records().to_vec(),
+        );
+        let encode = |snapshot: &NotificationSnapshot<SafeSourceReference>| {
+            snapshot_json::encode(snapshot, |source| Ok(source.clone()))
+        };
+        let directory = TestDirectory::new(0o700);
+        let key = ObjectId(12);
+        let mut provider = DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap();
+        OwnerNotificationSnapshot::new(&mut provider, key)
+            .commit(0, &initial, decode, encode)
+            .unwrap();
+        drop(provider);
+
+        let mut provider = DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap();
+        assert_eq!(
+            OwnerNotificationSnapshot::new(&mut provider, key).load(decode),
+            Ok(StoreLoad::Snapshot(initial.clone()))
+        );
+        provider.inject_next_publish_failure_before_rename();
+        assert_eq!(
+            OwnerNotificationSnapshot::new(&mut provider, key).commit(1, &next, decode, encode),
+            Err(PersistenceError::Unavailable)
+        );
+        assert_eq!(
+            OwnerNotificationSnapshot::new(&mut provider, key).load(decode),
+            Ok(StoreLoad::Snapshot(initial))
+        );
+
+        provider.inject_next_directory_sync_failure_after_publish();
+        assert_eq!(
+            OwnerNotificationSnapshot::new(&mut provider, key).commit(1, &next, decode, encode),
+            Err(PersistenceError::OutcomeUnknown)
+        );
+        drop(provider);
+        let mut reopened = DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap();
+        assert_eq!(
+            OwnerNotificationSnapshot::new(&mut reopened, key).load(decode),
+            Ok(StoreLoad::Snapshot(next))
+        );
+    }
+
+    #[test]
     fn pre_publish_update_failure_preserves_existing_snapshot_after_reopen() {
         let directory = TestDirectory::new(0o700);
         let key = ObjectId(0x5052_4550);

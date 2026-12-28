@@ -181,3 +181,6 @@ calendar.pointer.back=Back
 calendar.pointer.edit=Edit
 calendar.pointer.delete=Delete
 calendar.pointer.confirm_delete=Confirm
+desktop.notification.identity.title=Identity service
+desktop.notification.identity.ready=The identity service is ready.
+desktop.notification.redacted=Notification content hidden.

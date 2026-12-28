@@ -491,6 +491,21 @@ pub(crate) mod linux_desktop_surface_entry;
 mod linux_release_desktop;
 
 #[cfg(all(
+    nagi_release_build,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-notification-owner",
+    feature = "system-service-readiness",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_notification_runtime.rs"]
+#[allow(dead_code)]
+mod linux_notification_runtime;
+
+#[cfg(all(
     linux_task24_owner_co_location,
     target_os = "linux",
     target_arch = "x86_64",
