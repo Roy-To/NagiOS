@@ -1164,8 +1164,17 @@ where
             .push(crate::OperationPrecondition::UserConfirmed);
         self.begin_operation(&intent)?;
         let checkpoint = HookStatus::NotApplicable;
-        check_owner()?;
-        match self.provider.permanently_delete(pending.trash_id) {
+        let mut check_owner = Some(check_owner);
+        let mut admit = || {
+            let check = check_owner
+                .take()
+                .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
+            check()
+        };
+        match self
+            .provider
+            .permanently_delete_with_admission(pending.trash_id, &mut admit)
+        {
             Ok(()) => {
                 self.retire_delete_confirmations(pending.trash_id);
                 Ok(self.success(&intent, vec![item.id], checkpoint))

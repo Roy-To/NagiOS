@@ -220,7 +220,19 @@ fn serve(
                             .with_live_session_effect(|| ())
                             .map_err(|_| revoked())
                     },
-                    check_live,
+                    // The provider invokes this inside the C1 scope, just
+                    // before its first unlink. Supervisor serializes admission
+                    // with launch retirement, without holding its lock for I/O.
+                    |deadline| {
+                        crate::supervisor::authorize_launch_and_commit(&consent.record, &[], || {
+                            if Instant::now() >= deadline {
+                                return Err(io::ErrorKind::TimedOut.into());
+                            }
+                            check_child()?;
+                            channel_is_live(channel)
+                        })
+                        .map_err(|_| revoked())
+                    },
                 )
             }
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
@@ -270,7 +282,7 @@ fn confirm_delete<P: FilesystemProvider>(
     trash_id: &str,
     prompts: &mpsc::SyncSender<DeletePrompt>,
     wait_live: impl Fn() -> io::Result<()>,
-    commit_live: impl FnOnce() -> io::Result<()>,
+    commit_live: impl FnOnce(Instant) -> io::Result<()>,
 ) -> Reply {
     let Ok(raw_id) = u128::from_str_radix(trash_id, 16) else {
         return Reply::Rejected;
@@ -320,7 +332,7 @@ fn confirm_delete<P: FilesystemProvider>(
     let result = authorizer.for_target(location, || {
         let challenge = service.request_permanent_delete(id)?;
         service.confirm_permanent_delete_with_check(challenge, Actor::User, || {
-            if Instant::now() >= deadline || commit_live().is_err() {
+            if commit_live(deadline).is_err() {
                 return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
             }
             Ok(())
@@ -478,7 +490,7 @@ mod tests {
                 &trash.id.to_string(),
                 &prompt_tx,
                 || Ok(()),
-                || if live { Ok(()) } else { Err(revoked()) },
+                |_| if live { Ok(()) } else { Err(revoked()) },
             );
             response.join().unwrap();
             assert_eq!(deleted, matches!(reply, Reply::PermanentlyDeleted));

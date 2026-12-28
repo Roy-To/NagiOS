@@ -1250,6 +1250,14 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
+        self.permanently_delete_with_admission(id, &mut || Ok(()))
+    }
+
+    fn permanently_delete_with_admission(
+        &mut self,
+        id: ResourceId,
+        admit: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
         let mut state = self.ensure_state()?;
         self.verify_trash_storage(&state)?;
         let index = state
@@ -1274,8 +1282,26 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata)
                 .at(item.entry.original_location.clone()));
         }
-        self.root.remove_path(&trash_path).map_err(|_| {
-            FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location.clone())
+        let mut denied = None;
+        let mut committed = false;
+        let removal = self.root.remove_path_with_admission(&trash_path, || {
+            if let Err(error) = admit() {
+                denied = Some(error);
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            committed = true;
+            Ok(())
+        });
+        if let Some(error) = denied {
+            return Err(error);
+        }
+        removal.map_err(|error| {
+            if committed {
+                FilesError::new(FilesErrorKind::PartialFailure)
+            } else {
+                map_io_error(error)
+            }
+            .at(item.entry.original_location.clone())
         })?;
         let mut next_trash = state.trash.clone();
         next_trash.remove(index);
@@ -2527,9 +2553,36 @@ mod tests {
                     let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
                     let (sibling_trash, _) = files.trash(&sibling_entry, Actor::User).unwrap();
                     let confirmation = files.request_permanent_delete(folder_trash.id).unwrap();
+                    let mut calls = 0;
+                    let revoked = files
+                        .confirm_permanent_delete_with_check(
+                            confirmation.clone(),
+                            Actor::User,
+                            || {
+                                calls += 1;
+                                Err(FilesError::new(FilesErrorKind::InvalidConfirmation))
+                            },
+                        )
+                        .unwrap_err();
+                    assert_eq!(revoked.kind, FilesErrorKind::InvalidConfirmation);
+                    assert_eq!(calls, 1);
+                    assert!(files.list_trash().unwrap().contains(&folder_trash));
+                    assert_eq!(
+                        files
+                            .confirm_permanent_delete(confirmation, Actor::User)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::InvalidConfirmation
+                    );
+
+                    let confirmation = files.request_permanent_delete(folder_trash.id).unwrap();
                     files
-                        .confirm_permanent_delete(confirmation, Actor::User)
+                        .confirm_permanent_delete_with_check(confirmation, Actor::User, || {
+                            calls += 1;
+                            Ok(())
+                        })
                         .unwrap();
+                    assert_eq!(calls, 2);
                     sibling_trash.id
                 });
 
