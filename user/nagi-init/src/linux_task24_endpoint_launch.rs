@@ -1013,40 +1013,66 @@ pub(super) fn run_release_login(
                     authority
                         .reset_login_failures()
                         .map_err(|_| BackendError::Unavailable)?;
-                    if !lifecycle_ready {
-                        boot.complete_and_publish_identity_ready(
-                            &authority,
-                            attached.lease,
-                            run,
-                            identity_handshakes,
-                            identity_listener,
-                            || {
-                                // The Identity handshake can outlive Login. Check the
-                                // retained pidfd inside the final readiness callback,
-                                // without re-entering lifecycle or Supervisor gates.
-                                login_live.publish_if_live(
-                                    || attached.child.pidfd_is_live(),
-                                    PeerDenial::NotLive,
-                                    || {
-                                        super::publish_lifecycle_ready(&mut lifecycle_ready)
-                                            .map_err(|_| PeerDenial::Unavailable)
-                                    },
-                                )
-                            },
+                    let _readiness = if !lifecycle_ready {
+                        Some(
+                            boot.complete_and_publish_identity_ready(
+                                &authority,
+                                attached.lease,
+                                run,
+                                identity_handshakes,
+                                identity_listener,
+                                || {
+                                    // The Identity handshake can outlive Login. Check the
+                                    // retained pidfd inside the final readiness callback,
+                                    // without re-entering lifecycle or Supervisor gates.
+                                    login_live.publish_if_live(
+                                        || attached.child.pidfd_is_live(),
+                                        PeerDenial::NotLive,
+                                        || {
+                                            super::publish_lifecycle_ready(&mut lifecycle_ready)
+                                                .map_err(|_| PeerDenial::Unavailable)
+                                        },
+                                    )
+                                },
+                            )
+                            .map_err(|error| {
+                                super::log_pid1_stderr(format_args!(
+                                    "nagi-init: release Identity readiness failed ({error:?})"
+                                ));
+                                BackendError::IdentityRejected
+                            })?,
                         )
-                        .map_err(|error| {
-                            super::log_pid1_stderr(format_args!(
-                                "nagi-init: release Identity readiness failed ({error:?})"
-                            ));
-                            BackendError::IdentityRejected
-                        })?;
-                    }
+                    } else {
+                        None
+                    };
                     if !login_live.observe(|| attached.child.is_current()) {
                         return Err(super::linux_release_desktop::release_login_revoked(
                             "after_identity_ready",
                             "login_child",
                         ));
                     }
+                    #[cfg(feature = "linux-notification-owner")]
+                    let notifications = {
+                        use super::linux_notification_runtime::DesktopNotificationOwner;
+
+                        let owner = authority
+                            .request_notification_snapshot(attached.lease, storage)
+                            .ok()
+                            .and_then(|snapshot| {
+                                DesktopNotificationOwner::new(snapshot, attached.lease).ok()
+                            });
+                        if let (Some(owner), Some(readiness)) = (&owner, _readiness) {
+                            if let Err(error) = owner.publish_identity_ready(readiness) {
+                                // READY already committed. An uncertain notification write
+                                // does not replay the lifecycle event or revoke the Desktop.
+                                super::log_pid1_stderr(format_args!(
+                                    "nagi-init: Identity notification {}",
+                                    error.code()
+                                ));
+                            }
+                        }
+                        owner
+                    };
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -1056,7 +1082,7 @@ pub(super) fn run_release_login(
                         blobs,
                         storage,
                         #[cfg(feature = "linux-notification-owner")]
-                        None,
+                        notifications.as_ref(),
                         locale,
                         || {
                             login_live.observe(|| {

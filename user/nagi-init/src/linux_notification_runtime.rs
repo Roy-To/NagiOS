@@ -1,16 +1,21 @@
 //! Notification projection owned by the local Desktop for one C1 Session.
 
-use crate::profile_volume_notes_owner::{AuthorizedNotificationSnapshot, NotificationStoreAccess};
+use super::linux_c3_boot_launch::linux_c1_boot_recovery::AuthenticatedIdentityReady;
+use super::pid1_live_peer_supplier::SessionLease;
+use crate::profile_volume_notes_owner::{
+    AuthorizedNotificationSnapshot, NotificationProfileStore, NotificationStoreAccess,
+};
 use nagi_i18n::LocaleContext;
 use nagi_identity_session::{Clock, LinuxIdentityClock, ProfileId};
 use nagi_notification_core::{
     snapshot_json, ActionAvailability, ActionDescriptor, AdapterFailure, CapabilityDecision,
-    CorruptionCode, LocalizedMessage, NotificationAdapters, NotificationClock, NotificationError,
+    CorruptionCode, InMemoryNotificationPersistence, LocalizedMessage, MutationOutcome,
+    NotificationAdapters, NotificationClock, NotificationContent, NotificationError,
     NotificationId, NotificationIdGenerator, NotificationOperation, NotificationService,
     NotificationSnapshot, NotificationSnapshotCodec, NotificationUiView,
     NullNotificationDiagnostics, PersistenceError, PolicyDecision, PolicyFailureMode, Priority,
-    RedactionBoundary, SafeProfileCorrelation, SafeSourceReference, Sensitivity, Severity,
-    SourceKind, StoreQuota, Timestamp, VerifiedSource,
+    PublishRequest, RedactionBoundary, SafeProfileCorrelation, SafeSourceReference, Sensitivity,
+    Severity, SourceKind, StoreQuota, Timestamp, VerifiedSource,
 };
 use std::cell::RefCell;
 use std::io::Read;
@@ -44,80 +49,167 @@ fn encode_snapshot(
     })
 }
 
+type RuntimeService<Store> =
+    NotificationService<DesktopPolicy, Store, DesktopTime, KernelIds, NullNotificationDiagnostics>;
+type UnboundStore = InMemoryNotificationPersistence<ProfileId, NotificationSource>;
+
 pub(super) struct DesktopNotificationOwner {
     snapshot: RefCell<AuthorizedNotificationSnapshot>,
-    clock: LinuxIdentityClock,
-    correlation: SafeProfileCorrelation,
+    service: RefCell<Option<RuntimeService<UnboundStore>>>,
+    clock: DesktopTime,
+    lease: SessionLease,
+    quota: StoreQuota,
 }
 
 impl DesktopNotificationOwner {
-    pub(super) fn new(snapshot: AuthorizedNotificationSnapshot) -> Result<Self, NotificationError> {
-        let mut entropy = [0; 16];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(&mut entropy))
+    pub(super) fn new(
+        snapshot: AuthorizedNotificationSnapshot,
+        lease: SessionLease,
+    ) -> Result<Self, NotificationError> {
+        let mut quota = StoreQuota {
+            max_profiles: nagi_profile_volume_notes_owner::NOTIFICATION_PROFILE_SLOTS,
+            ..StoreQuota::default()
+        };
+        // Every slot can use its share without relying on another Profile's
+        // actual payload size or allowing total writes above the Data budget.
+        quota.max_store_bytes_per_profile = quota
+            .max_store_bytes_per_profile
+            .min(quota.max_total_store_bytes / quota.max_profiles);
+        let clock = DesktopTime(LinuxIdentityClock::default());
+        let id = KernelIds
+            .next_id()
             .map_err(|_| NotificationError::PolicyUnavailable)?;
-        if entropy == [0; 16] {
-            return Err(NotificationError::PolicyUnavailable);
-        }
+        let adapters = DesktopPolicy {
+            profile: snapshot.profile_id().clone(),
+            correlation: SafeProfileCorrelation::new(*id.as_bytes()),
+        };
+        let service = NotificationService::new(
+            adapters,
+            InMemoryNotificationPersistence::new(quota).map_err(NotificationError::Validation)?,
+            clock.clone(),
+            KernelIds,
+            NullNotificationDiagnostics,
+            quota,
+            PolicyFailureMode::Reject,
+        )
+        .map_err(NotificationError::Validation)?;
+
         Ok(Self {
             snapshot: RefCell::new(snapshot),
-            clock: LinuxIdentityClock::default(),
-            correlation: SafeProfileCorrelation::new(entropy),
+            service: RefCell::new(Some(service)),
+            clock,
+            lease,
+            quota,
         })
     }
 
     pub(super) fn monotonic_now(&self) -> Timestamp {
-        self.clock
-            .try_now()
-            .map_or(Timestamp(u64::MAX), |value| Timestamp(value.get()))
+        self.clock.now()
     }
 
     pub(super) fn read_home_notification(
         &self,
         locale: &LocaleContext,
     ) -> Result<Option<NotificationUiView>, NotificationError> {
+        self.operate(NotificationStoreAccess::Read, |service| {
+            service.read_home_notification(&Caller::Desktop, locale)
+        })
+    }
+
+    pub(super) fn publish_identity_ready(
+        &self,
+        readiness: AuthenticatedIdentityReady,
+    ) -> Result<NotificationId, NotificationError> {
+        if !readiness.matches(self.lease) {
+            return Err(NotificationError::SourceRejected);
+        }
+        let request = PublishRequest::new(
+            NotificationSource::Pid1IdentityLifecycle,
+            localized("desktop.notification.identity.title")?,
+            localized("desktop.notification.identity.ready")?,
+            Priority::Normal,
+            Severity::Informational,
+            None,
+            None,
+            Vec::new(),
+        )
+        .map_err(NotificationError::Validation)?;
+        self.operate(NotificationStoreAccess::Write, |service| {
+            service
+                .publish(&Caller::IdentityReady, request)
+                .map(|outcome| outcome.id)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn mark_read(
+        &self,
+        id: NotificationId,
+    ) -> Result<MutationOutcome, NotificationError> {
+        self.operate(NotificationStoreAccess::Write, |service| {
+            service.mark_read(&Caller::Desktop, id)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn dismiss(&self, id: NotificationId) -> Result<MutationOutcome, NotificationError> {
+        self.operate(NotificationStoreAccess::Write, |service| {
+            service.dismiss(&Caller::Desktop, id)
+        })
+    }
+
+    fn operate<R>(
+        &self,
+        access: NotificationStoreAccess,
+        operation: impl FnOnce(
+            &mut RuntimeService<NotificationProfileStore<'_, '_, NotificationSource>>,
+        ) -> Result<R, NotificationError>,
+    ) -> Result<R, NotificationError> {
         self.clock
+            .0
             .try_now()
             .map_err(|_| NotificationError::PolicyUnavailable)?;
         let mut snapshot = self
             .snapshot
             .try_borrow_mut()
             .map_err(|_| NotificationError::PersistenceUnavailable)?;
-        let adapters = DesktopRead {
-            profile: snapshot.profile_id().clone(),
-            correlation: self.correlation,
-        };
-        let quota = StoreQuota::default();
+        let mut service = self
+            .service
+            .try_borrow_mut()
+            .map_err(|_| NotificationError::PersistenceUnavailable)?;
         snapshot
             .with_store(
-                quota,
-                NotificationStoreAccess::Read,
+                self.quota,
+                access,
                 NotificationSnapshotCodec {
                     decode: decode_snapshot,
                     encode: encode_snapshot,
                 },
                 |store| {
-                    let view = NotificationService::new(
-                        adapters,
-                        store,
-                        ReadTime(&self.clock),
-                        ReadOnlyIds,
-                        NullNotificationDiagnostics,
-                        quota,
-                        PolicyFailureMode::Reject,
-                    )
-                    .map_err(NotificationError::Validation)
-                    .and_then(|mut service| service.read_home_notification(&(), locale));
-                    Ok(view)
+                    let current = service.take().ok_or(PersistenceError::Unavailable)?;
+                    let (restored, result) = current.with_persistence(store, operation);
+                    *service = Some(restored);
+                    Ok(result)
                 },
             )
-            .map_err(|_| NotificationError::PersistenceUnavailable)?
+            .map_err(|error| match error {
+                PersistenceError::QuotaExceeded => NotificationError::CapacityRejected,
+                _ => NotificationError::PersistenceUnavailable,
+            })?
     }
 }
 
-struct ReadTime<'a>(&'a LinuxIdentityClock);
+fn localized(key: &str) -> Result<NotificationContent, NotificationError> {
+    let id = nagi_i18n::MessageId::new(key).map_err(|_| NotificationError::LocalizationRejected)?;
+    LocalizedMessage::new(id, Vec::new())
+        .map(NotificationContent::localized)
+        .map_err(NotificationError::Validation)
+}
 
-impl NotificationClock for ReadTime<'_> {
+#[derive(Clone)]
+struct DesktopTime(LinuxIdentityClock);
+
+impl NotificationClock for DesktopTime {
     fn now(&self) -> Timestamp {
         self.0
             .try_now()
@@ -125,27 +217,35 @@ impl NotificationClock for ReadTime<'_> {
     }
 }
 
-struct ReadOnlyIds;
+struct KernelIds;
 
-impl NotificationIdGenerator for ReadOnlyIds {
+impl NotificationIdGenerator for KernelIds {
     fn next_id(&mut self) -> Result<NotificationId, AdapterFailure> {
-        Err(AdapterFailure::Rejected)
+        let mut entropy = [0; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut entropy))
+            .map_err(|_| AdapterFailure::Unavailable)?;
+        NotificationId::new(entropy).map_err(|_| AdapterFailure::Unavailable)
     }
 }
 
-/// The enclosing snapshot operation has entered the matching live C1 lease.
-/// This projection has no publisher, action, or update authority.
-struct DesktopRead {
+enum Caller {
+    Desktop,
+    IdentityReady,
+}
+
+/// All calls are made inside the snapshot's live C1 effect for this Profile.
+struct DesktopPolicy {
     profile: ProfileId,
     correlation: SafeProfileCorrelation,
 }
 
-impl NotificationAdapters for DesktopRead {
-    type Caller = ();
+impl NotificationAdapters for DesktopPolicy {
+    type Caller = Caller;
     type Profile = ProfileId;
     type Source = NotificationSource;
 
-    fn profile_scope(&mut self, _: &()) -> Result<ProfileId, AdapterFailure> {
+    fn profile_scope(&mut self, _: &Caller) -> Result<ProfileId, AdapterFailure> {
         Ok(self.profile.clone())
     }
 
@@ -155,31 +255,55 @@ impl NotificationAdapters for DesktopRead {
 
     fn authenticate_source(
         &mut self,
-        _: &(),
-        _: &NotificationSource,
+        caller: &Caller,
+        source: &NotificationSource,
     ) -> Result<VerifiedSource<NotificationSource>, AdapterFailure> {
-        Err(AdapterFailure::Rejected)
+        if !matches!(caller, Caller::IdentityReady) {
+            return Err(AdapterFailure::Rejected);
+        }
+        Ok(VerifiedSource::from_identity_adapter(
+            *source,
+            SourceKind::SystemService,
+            localized("desktop.notification.identity.title")
+                .map_err(|_| AdapterFailure::InvalidLocalization)?,
+            SafeSourceReference::new(SOURCE_REFERENCE).map_err(|_| AdapterFailure::Rejected)?,
+        ))
     }
 
     fn revalidate_source(
         &mut self,
-        _: &(),
-        _: &VerifiedSource<NotificationSource>,
+        caller: &Caller,
+        source: &VerifiedSource<NotificationSource>,
     ) -> Result<(), AdapterFailure> {
-        Err(AdapterFailure::Rejected)
+        if matches!(caller, Caller::IdentityReady)
+            && source.kind() == SourceKind::SystemService
+            && source.identity() == &NotificationSource::Pid1IdentityLifecycle
+            && source.diagnostic_reference().as_str() == SOURCE_REFERENCE
+        {
+            Ok(())
+        } else {
+            Err(AdapterFailure::Rejected)
+        }
     }
 
     fn authorize(
         &mut self,
-        _: &(),
+        caller: &Caller,
         profile: &ProfileId,
         _: Option<&VerifiedSource<NotificationSource>>,
         operation: NotificationOperation,
     ) -> CapabilityDecision {
         if profile == &self.profile
             && matches!(
-                operation,
-                NotificationOperation::List | NotificationOperation::Read
+                (caller, operation),
+                (Caller::IdentityReady, NotificationOperation::Publish)
+                    | (
+                        Caller::Desktop,
+                        NotificationOperation::List
+                            | NotificationOperation::Read
+                            | NotificationOperation::MarkRead
+                            | NotificationOperation::Dismiss
+                    )
             )
         {
             CapabilityDecision::allow()
@@ -195,7 +319,7 @@ impl NotificationAdapters for DesktopRead {
         _: Severity,
         _: Timestamp,
     ) -> Result<PolicyDecision, AdapterFailure> {
-        Err(AdapterFailure::Rejected)
+        Ok(PolicyDecision::Permit)
     }
 
     fn validate_localized(&mut self, message: &LocalizedMessage) -> Result<(), AdapterFailure> {

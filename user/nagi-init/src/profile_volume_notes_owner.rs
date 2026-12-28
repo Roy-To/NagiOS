@@ -612,6 +612,19 @@ impl AuthorizedProfileSnapshot {
     }
 }
 
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+pub(crate) type NotificationProfileStore<'a, 'provider, S> =
+    nagi_notification_core::OwnerProfileNotificationStore<
+        'a,
+        dyn SnapshotStorage<Error = SingleObjectSnapshotStorageError<SnapshotStorageError>>
+            + 'provider,
+        nagi_identity_session::ProfileId,
+        S,
+    >;
+
 /// A notification-only snapshot issued for the PID 1 owner's live Session.
 #[cfg(all(
     linux_task24_initial_login_runtime,
@@ -653,13 +666,7 @@ impl AuthorizedNotificationSnapshot {
         access: NotificationStoreAccess,
         codec: nagi_notification_core::NotificationSnapshotCodec<S>,
         operation: impl FnOnce(
-            nagi_notification_core::OwnerProfileNotificationStore<
-                '_,
-                dyn SnapshotStorage<Error = SingleObjectSnapshotStorageError<SnapshotStorageError>>
-                    + '_,
-                nagi_identity_session::ProfileId,
-                S,
-            >,
+            NotificationProfileStore<'_, '_, S>,
         ) -> Result<R, nagi_notification_core::PersistenceError>,
     ) -> Result<R, nagi_notification_core::PersistenceError> {
         use nagi_notification_core::{

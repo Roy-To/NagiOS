@@ -2,9 +2,9 @@
 
 use super::{
     AppStorageKind, FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, CALENDAR_APP_GID,
-    CALENDAR_APP_ID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
-    SETTINGS_APP_ID, SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_ID, TERMINAL_APP_UID,
-    USER_FILES_APP_GID, USER_FILES_APP_UID,
+    CALENDAR_APP_ID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, NOTIFICATION_PROFILE_SLOTS,
+    SETTINGS_APP_GID, SETTINGS_APP_ID, SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_ID,
+    TERMINAL_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 use nagi_model::{ObjectId, UserId};
 use rustix::fs::{
@@ -564,6 +564,20 @@ fn open_profile_root(
 
     let (profile_directory, _) = storage_layout(kind);
     let profiles = private_directory(data, profile_directory)?;
+    if kind == AppStorageKind::Notifications {
+        // Slot admission and writes serialize under the same volume gate.
+        flock(&profiles, FlockOperation::NonBlockingLockExclusive)?;
+        match open_private_directory(&profiles, profile) {
+            Ok(current) => return Ok(current),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        if other_notification_reservations(&profiles, profile, NOTIFICATION_PROFILE_SLOTS)?
+            >= NOTIFICATION_PROFILE_SLOTS
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+    }
     private_directory(&profiles, profile)
 }
 
@@ -598,9 +612,17 @@ pub(super) fn with_notification_reservations<R>(
     let profiles = open_private_directory(data, directory)?;
     flock(&profiles, FlockOperation::NonBlockingLockExclusive)?;
     open_private_directory(&profiles, current_profile)?;
+    let reserved = other_notification_reservations(&profiles, current_profile, limit)?;
+    Ok(write(reserved))
+}
 
+fn other_notification_reservations(
+    profiles: &File,
+    current_profile: &str,
+    limit: usize,
+) -> io::Result<usize> {
     let mut reserved = 0;
-    for entry in Dir::read_from(&profiles)? {
+    for entry in Dir::read_from(profiles)? {
         let entry = entry?;
         let name = entry
             .file_name()
@@ -612,13 +634,13 @@ pub(super) fn with_notification_reservations<R>(
         if !valid_label(name.strip_prefix("profile_").unwrap_or(""), false) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        open_private_directory(&profiles, name)?;
+        open_private_directory(profiles, name)?;
         reserved += 1;
         if reserved == limit {
             break;
         }
     }
-    Ok(write(reserved))
+    Ok(reserved)
 }
 
 pub(super) fn reserve_files_root(
@@ -1769,17 +1791,46 @@ mod tests {
                 .unwrap(),
             1
         );
+        for slot in 3..NOTIFICATION_PROFILE_SLOTS {
+            private_directory(&profiles, &format!("profile_slot_{slot}")).unwrap();
+        }
+        let overflow = open_profile_root(
+            &data,
+            mount,
+            UserId(1),
+            "profile_overflow",
+            "principal_overflow",
+            AppStorageKind::Notifications,
+        )
+        .unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::StorageFull);
+        assert!(!path
+            .join("profile-notifications-v1/profile_overflow")
+            .exists());
+        assert_eq!(
+            with_notification_reservations(
+                &data,
+                mount,
+                "profile_current",
+                NOTIFICATION_PROFILE_SLOTS,
+                |count| count,
+            )
+            .unwrap(),
+            NOTIFICATION_PROFILE_SLOTS - 1,
+        );
         symlink(
             "profile_other",
             path.join("profile-notifications-v1/profile_link"),
         )
         .unwrap();
-        assert!(
-            with_notification_reservations(&data, mount, "profile_current", 4, |_| {
-                panic!("a foreign reservation entered the write scope")
-            })
-            .is_err()
-        );
+        assert!(with_notification_reservations(
+            &data,
+            mount,
+            "profile_current",
+            NOTIFICATION_PROFILE_SLOTS + 1,
+            |_| { panic!("a foreign reservation entered the write scope") }
+        )
+        .is_err());
         drop((profiles, data));
         fs::remove_dir_all(path).unwrap();
     }

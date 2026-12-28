@@ -998,6 +998,9 @@ impl FilesRootScope for ProfileFilesRoot {
     }
 }
 
+/// Maximum number of notification Profile slots on one Data volume.
+pub const NOTIFICATION_PROFILE_SLOTS: usize = 32;
+
 /// Hold the notification volume reservation gate while recording one update.
 /// The callback sees only the number of other reserved slots, not their
 /// identities, contents, or file descriptors.
