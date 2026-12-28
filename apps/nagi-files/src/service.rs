@@ -451,6 +451,17 @@ where
         challenge: ConfirmationChallenge,
         actor: Actor,
     ) -> Result<OperationResult, FilesError> {
+        self.confirm_permanent_delete_with_check(challenge, actor, || Ok(()))
+    }
+
+    /// Complete an owner-held confirmation only while its external owner is
+    /// still current. The check runs inside the provider scope before deletion.
+    pub fn confirm_permanent_delete_with_check(
+        &mut self,
+        challenge: ConfirmationChallenge,
+        actor: Actor,
+        check_owner: impl FnOnce() -> Result<(), FilesError>,
+    ) -> Result<OperationResult, FilesError> {
         if actor != Actor::User {
             return Err(FilesError::new(FilesErrorKind::PermissionRequired));
         }
@@ -464,7 +475,7 @@ where
         if pending.transaction_id != transaction_id || pending.target != target {
             return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
         }
-        self.with_operation(|service| service.confirm_permanent_delete(pending, actor))
+        self.with_operation(|service| service.confirm_permanent_delete(pending, actor, check_owner))
     }
 }
 
@@ -1134,6 +1145,7 @@ where
         &mut self,
         pending: PendingConfirmation,
         actor: Actor,
+        check_owner: impl FnOnce() -> Result<(), FilesError>,
     ) -> Result<OperationResult, FilesError> {
         self.ensure_available()?;
         let item = self
@@ -1152,7 +1164,17 @@ where
             .push(crate::OperationPrecondition::UserConfirmed);
         self.begin_operation(&intent)?;
         let checkpoint = HookStatus::NotApplicable;
-        match self.provider.permanently_delete(pending.trash_id) {
+        let mut check_owner = Some(check_owner);
+        let mut admit = || {
+            let check = check_owner
+                .take()
+                .ok_or_else(|| FilesError::new(FilesErrorKind::InvalidConfirmation))?;
+            check()
+        };
+        match self
+            .provider
+            .permanently_delete_with_admission(pending.trash_id, &mut admit)
+        {
             Ok(()) => {
                 self.retire_delete_confirmations(pending.trash_id);
                 Ok(self.success(&intent, vec![item.id], checkpoint))
@@ -1424,6 +1446,25 @@ mod tests {
         let fresh = service.request_permanent_delete(trashed.id).unwrap();
         service.confirm_permanent_delete(fresh, Actor::User).unwrap();
         assert!(service.provider().list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_confirmation_rechecks_launch_immediately_before_mutation() {
+        let (mut service, trashed) = trash_confirmation_fixture();
+        let challenge = service.request_permanent_delete(trashed.id).unwrap();
+        assert_eq!(
+            service.confirm_permanent_delete_with_check(challenge.clone(), Actor::User, || {
+                Err(FilesError::new(FilesErrorKind::InvalidConfirmation))
+            })
+            .unwrap_err()
+            .kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(
+            service.confirm_permanent_delete(challenge, Actor::User).unwrap_err().kind,
+            FilesErrorKind::InvalidConfirmation
+        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
     }
 
     #[test]
