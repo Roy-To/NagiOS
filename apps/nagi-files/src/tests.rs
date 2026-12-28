@@ -294,6 +294,26 @@ impl FilesystemProvider for ScopedProbeProvider {
 }
 
 #[test]
+fn ordinary_files_dispatch_cannot_permanently_delete() {
+    use crate::owner_channel::{dispatch, Reply, Request};
+
+    let mut service = memory_service();
+    let target = service
+        .provider_mut()
+        .insert_file(&Location::parse("keep.txt").unwrap(), b"retained")
+        .unwrap();
+    let (trashed, _) = service.trash(&target, Actor::User).unwrap();
+    assert!(matches!(
+        dispatch(
+            &mut service,
+            Request::RequestPermanentDelete { trash_id: trashed.id.to_string() }
+        ),
+        Reply::Rejected
+    ));
+    assert_eq!(service.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
 fn rejected_storage_scope_spends_a_permanent_delete_confirmation() {
     let mut provider = ScopedProbeProvider::default();
     let entry = provider

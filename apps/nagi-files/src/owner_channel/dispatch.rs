@@ -112,7 +112,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
                     .collect(),
             }
         }
-        Request::Search { .. } => return None,
+        Request::Search { .. } | Request::RequestPermanentDelete { .. } => return None,
         Request::Read { resource } => {
             let source = checked_source(service, resource)?;
             let (contents, _) = service.open_file(&source, actor).ok()?;

@@ -753,11 +753,13 @@ fn launch(
     #[cfg(feature = "linux-files-app")]
     let mut files_consent = None;
     #[cfg(feature = "linux-files-app")]
+    let (files_delete_tx, files_delete_rx) = mpsc::sync_channel(1);
+    #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
         Some((root, channel, child, record)) => {
             let consent = Arc::new(files_owner::SearchConsent::new(record));
             files_consent = Some(Arc::clone(&consent));
-            match files_owner::start(root, channel, child, consent) {
+            match files_owner::start(root, channel, child, consent, files_delete_tx) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -1174,15 +1176,44 @@ fn launch(
             Err(_) => break,
         }
         #[cfg(feature = "linux-files-app")]
-        if let Some(consent) = files_consent.as_ref().filter(|consent| consent.pending()) {
-            if let Some(frame) = &displayed_frame {
+        if let Some(frame) = &displayed_frame {
+            if let Ok(prompt) = files_delete_rx.try_recv() {
                 let mut owner_live = || login_live() && surface_live();
-                let allow = match observe_files_search_consent(
+                let label = files_confirmation_display_label(&prompt.label);
+                let decision = observe_files_confirmation(
                     console,
                     desktop,
                     locale,
                     pointer,
                     &files_consent_session,
+                    FilesConfirmation::Delete(&label),
+                    prompt.deadline,
+                    &mut owner_live,
+                );
+                let _ = prompt.answer.try_send(matches!(decision, Ok(true)));
+                key_input.reset_after_sync_loss();
+                reset_pointer_route(pointer);
+                if decision.is_err()
+                    || present_frame(console, desktop, frame, &mut login_live, &mut surface_live)
+                        .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+        #[cfg(feature = "linux-files-app")]
+        if let Some(consent) = files_consent.as_ref().filter(|consent| consent.pending()) {
+            if let Some(frame) = &displayed_frame {
+                let mut owner_live = || login_live() && surface_live();
+                let allow = match observe_files_confirmation(
+                    console,
+                    desktop,
+                    locale,
+                    pointer,
+                    &files_consent_session,
+                    FilesConfirmation::Search,
+                    Instant::now() + Duration::from_secs(30),
                     &mut owner_live,
                 ) {
                     Ok(allow) => allow,
@@ -2161,25 +2192,89 @@ const FILES_SEARCH_DENY: crate::ui::Rect = crate::ui::Rect::new(28, 105, 116, 24
 const FILES_SEARCH_ALLOW: crate::ui::Rect = crate::ui::Rect::new(156, 105, 116, 24);
 
 #[cfg(feature = "linux-files-app")]
-fn observe_files_search_consent(
+enum FilesConfirmation<'a> {
+    Search,
+    Delete(&'a str),
+}
+
+#[cfg(feature = "linux-files-app")]
+impl FilesConfirmation<'_> {
+    fn buttons(&self) -> (crate::ui::Rect, crate::ui::Rect) {
+        match self {
+            Self::Search => (FILES_SEARCH_DENY, FILES_SEARCH_ALLOW),
+            Self::Delete(_) => (
+                crate::ui::Rect::new(28, 163, 116, 24),
+                crate::ui::Rect::new(156, 163, 116, 24),
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "linux-files-app")]
+fn files_confirmation_display_label(label: &str) -> String {
+    let mut visible = String::new();
+    for character in label.chars() {
+        if character == '\\' {
+            visible.push_str("\\\\");
+        } else if character.is_control() || !crate::font::has_glyph(character) {
+            visible.extend(character.escape_unicode());
+        } else {
+            visible.push(character);
+        }
+    }
+    visible
+}
+
+#[cfg(feature = "linux-files-app")]
+fn files_confirmation_lines(text: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut width = 0;
+    for character in text.chars() {
+        let advance = crate::font::advance_for_char(character);
+        if width + advance > 280 {
+            lines.push(String::new());
+            width = 0;
+        }
+        lines.last_mut().expect("one line exists").push(character);
+        width += advance;
+    }
+    lines
+}
+
+#[cfg(feature = "linux-files-app")]
+#[allow(clippy::too_many_arguments)]
+fn observe_files_confirmation(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     locale: nagi_localization::Locale,
     pointer: &mut Option<pointer::PointerDevice>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+    confirmation: FilesConfirmation<'_>,
+    deadline: Instant,
     owner_live: &mut impl FnMut() -> bool,
 ) -> Result<bool, BackendError> {
     use files_confirmation::{Choice, ConfirmationInput, InputResult};
 
     let mut input = ConfirmationInput::default();
     let mut pointer_position = None;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    render_files_search_consent(
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    // The trusted screen must show the complete target. Never confirm from
+    // a clipped or control-character-containing label.
+    if let FilesConfirmation::Delete(label) = confirmation {
+        if label.chars().any(char::is_control) || files_confirmation_lines(label).len() > 8 {
+            return Ok(false);
+        }
+    }
+    let (deny, confirm) = confirmation.buttons();
+    render_files_confirmation(
         console,
         desktop,
         locale,
         input.focused() == Choice::Confirm,
         pointer_position,
+        &confirmation,
         owner_live,
     )?;
     reset_pointer_route(pointer);
@@ -2220,9 +2315,9 @@ fn observe_files_search_consent(
                             continue;
                         };
                         let inside = |bounds: crate::ui::Rect| bounds.contains(x.into(), y.into());
-                        let choice = if inside(FILES_SEARCH_ALLOW) {
+                        let choice = if inside(confirm) {
                             Some(Choice::Confirm)
-                        } else if inside(FILES_SEARCH_DENY) {
+                        } else if inside(deny) {
                             Some(Choice::Deny)
                         } else {
                             None
@@ -2232,12 +2327,13 @@ fn observe_files_search_consent(
                         }
                     }
                     if pointer_position != previous_pointer {
-                        render_files_search_consent(
+                        render_files_confirmation(
                             console,
                             desktop,
                             locale,
                             input.focused() == Choice::Confirm,
                             pointer_position,
+                            &confirmation,
                             owner_live,
                         )?;
                     }
@@ -2249,12 +2345,13 @@ fn observe_files_search_consent(
         match console.next_desktop_input(Duration::from_millis(10)) {
             Ok(DesktopInput::Key(event)) => match input.key(event.code, event.value) {
                 InputResult::Answer(choice) => return Ok(choice == Choice::Confirm),
-                InputResult::Redraw => render_files_search_consent(
+                InputResult::Redraw => render_files_confirmation(
                     console,
                     desktop,
                     locale,
                     input.focused() == Choice::Confirm,
                     pointer_position,
+                    &confirmation,
                     owner_live,
                 )?,
                 InputResult::Ignore => {}
@@ -2267,12 +2364,13 @@ fn observe_files_search_consent(
 }
 
 #[cfg(feature = "linux-files-app")]
-fn render_files_search_consent(
+fn render_files_confirmation(
     console: &mut BootOwnerConsole,
     desktop: &C2DesktopSession,
     locale: nagi_localization::Locale,
     focused_allow: bool,
     pointer_position: Option<(u16, u16)>,
+    confirmation: &FilesConfirmation<'_>,
     owner_live: &mut impl FnMut() -> bool,
 ) -> Result<(), BackendError> {
     use crate::ui::Rect;
@@ -2289,20 +2387,57 @@ fn render_files_search_consent(
             ),
             pixel(ColorRole::Surface),
         );
-        for (y, text) in [
-            (29, nagi_localization::text(locale, "consent.dialog.title")),
-            (48, nagi_localization::text(locale, "desktop.files.title")),
+        let confirm_label = match confirmation {
+            FilesConfirmation::Search => {
+                for (y, text) in [
+                    (29, nagi_localization::text(locale, "consent.dialog.title")),
+                    (48, nagi_localization::text(locale, "desktop.files.title")),
+                    (
+                        63,
+                        nagi_localization::text(locale, "desktop.files.search.label"),
+                    ),
+                    (80, "search.query + files.search"),
+                ] {
+                    painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
+                }
+                nagi_localization::text(locale, "consent.dialog.allow_once")
+            }
+            FilesConfirmation::Delete(label) => {
+                let locale = match locale {
+                    nagi_localization::Locale::JaJp => nagi_files::localization::Locale::JaJp,
+                    _ => nagi_files::localization::Locale::EnUs,
+                };
+                let caption =
+                    nagi_files::localization::text(locale, "files.confirm.permanent_delete")
+                        .unwrap_or("Permanently delete this item?");
+                for (index, row) in files_confirmation_lines(caption).iter().enumerate() {
+                    painter.text(
+                        18,
+                        8 + 13 * index as i32,
+                        row.as_bytes(),
+                        pixel(ColorRole::TextPrimary),
+                    );
+                }
+                for (index, row) in files_confirmation_lines(label).iter().enumerate() {
+                    painter.text(
+                        18,
+                        43 + 14 * index as i32,
+                        row.as_bytes(),
+                        pixel(ColorRole::TextPrimary),
+                    );
+                }
+                nagi_files::localization::text(locale, "files.pointer.permanent_delete")
+                    .unwrap_or("Erase")
+            }
+        };
+        let (deny, confirm) = confirmation.buttons();
+        for (allow, bounds, label) in [
             (
-                63,
-                nagi_localization::text(locale, "desktop.files.search.label"),
+                false,
+                deny,
+                nagi_localization::text(locale, "consent.dialog.deny"),
             ),
-            (80, "search.query + files.search"),
-        ] {
-            painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
-        }
-        for (allow, bounds, key) in [
-            (false, FILES_SEARCH_DENY, "consent.dialog.deny"),
-            (true, FILES_SEARCH_ALLOW, "consent.dialog.allow_once"),
+            (true, confirm, confirm_label),
         ] {
             painter.fill(bounds, pixel(ColorRole::SurfaceRaised));
             if allow == focused_allow {
@@ -2311,7 +2446,7 @@ fn render_files_search_consent(
             painter.text(
                 bounds.x + 6,
                 bounds.y + 7,
-                nagi_localization::text(locale, key).as_bytes(),
+                label.as_bytes(),
                 pixel(ColorRole::TextPrimary),
             );
         }

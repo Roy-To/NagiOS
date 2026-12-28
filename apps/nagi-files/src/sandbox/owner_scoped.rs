@@ -1262,9 +1262,21 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.root
             .validate_tree_mounts(&trash_path)
             .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
-        self.root
-            .remove_path(&trash_path)
-            .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
+        let live = self.root.metadata(&trash_path).map_err(map_io_error)?;
+        // The mount check above protects the Data volume. Only the inode
+        // half of ResourceId is stable if Linux renumbers it after reboot.
+        let expected_kind = match item.entry.kind {
+            EntryKind::File => FilesRootEntryKind::RegularFile,
+            EntryKind::Folder => FilesRootEntryKind::Directory,
+            _ => return Err(FilesError::new(FilesErrorKind::CorruptMetadata)),
+        };
+        if live.inode != item.entry.id.0 as u64 || live.kind != expected_kind {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata)
+                .at(item.entry.original_location.clone()));
+        }
+        self.root.remove_path(&trash_path).map_err(|_| {
+            FilesError::new(FilesErrorKind::PartialFailure).at(item.entry.original_location.clone())
+        })?;
         let mut next_trash = state.trash.clone();
         next_trash.remove(index);
         let previous_tags = state.tags.remove(&id);
