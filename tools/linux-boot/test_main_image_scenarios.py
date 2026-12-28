@@ -196,6 +196,35 @@ class FilesSearchConsentTests(unittest.TestCase):
         fixture.boot.return_value.stop.assert_called_once_with()
 
 
+class FilesPublicResultTests(unittest.TestCase):
+    def test_only_fixed_development_checks_leave_the_private_result(self):
+        for scenario, names in scenarios.FILES_PUBLIC_CHECKS.items():
+            with self.subTest(scenario=scenario):
+                raw = {
+                    "source": SOURCE, "scope": "development_guest", "scenario": scenario,
+                    "passed": True, "release_accepted": False,
+                    "checks": dict.fromkeys(names, True),
+                    "info": {"private": "/tmp/private-fixture.raw"},
+                }
+                public = scenarios.files_public_result(scenario, SOURCE, raw)
+                self.assertTrue(public["passed"])
+                self.assertEqual(public["checks"], raw["checks"])
+                self.assertNotIn("private-fixture", json.dumps(public))
+                raw["checks"]["unexpected"] = True
+                rejected = scenarios.files_public_result(scenario, SOURCE, raw)
+                self.assertFalse(rejected["passed"])
+                self.assertEqual(rejected["checks"], dict.fromkeys(names, False))
+
+    def test_failure_diagnostics_and_unverified_source_are_not_public(self):
+        scenario = "files-delete-confirmation"
+        raw = {"source": "2" * 40, "passed": True, "error": "/tmp/private-fixture.raw"}
+        public = scenarios.files_public_result(scenario, SOURCE, raw)
+        self.assertFalse(public["passed"])
+        self.assertIsNone(public["source"])
+        self.assertFalse(public["release_accepted"])
+        self.assertNotIn("private-fixture", json.dumps(public))
+
+
 class ScenarioEvidenceTests(unittest.TestCase):
     def test_files_move_requires_the_same_inode(self):
         source = "z-m23-source"

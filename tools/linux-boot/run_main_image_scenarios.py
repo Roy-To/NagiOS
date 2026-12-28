@@ -1551,6 +1551,48 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
     return result
 
 
+FILES_PUBLIC_CHECKS = {
+    "files-search-consent": (
+        "M23.06 the dismissed search shows denial",
+        "M23.06 allowed search displays the fixture in the result row",
+        "M23.06 the nonmatching authorized query shows no results",
+        "M23.06 the authorized match repeats without another prompt",
+        "M23.06 allow-once does not carry across Files launches",
+    ),
+    "files-delete-confirmation": (
+        "M23.02 denial preserves both fixture entries and bytes",
+        "M23.01 confirmation removes only the selected trash entry",
+    ),
+}
+
+
+def files_public_result(scenario: str, expected_source: str, result: dict) -> dict:
+    source_matches = (
+        re.fullmatch(r"[0-9a-f]{40}", expected_source) is not None
+        and result.get("source") == expected_source
+    )
+    names = FILES_PUBLIC_CHECKS[scenario]
+    received = result.get("checks")
+    valid_checks = isinstance(received, dict) and set(received) == set(names) and all(
+        type(received[name]) is bool for name in names
+    )
+    checks = {name: received[name] if valid_checks else False for name in names}
+    passed = (
+        source_matches and result.get("scope") == "development_guest"
+        and result.get("scenario") == scenario and valid_checks
+        and result.get("passed") is True and result.get("release_accepted") is False
+        and not result.get("error") and not result.get("cleanup failures") and all(checks.values())
+    )
+    return {
+        "scope": "development_guest",
+        "scenario": scenario,
+        "source": expected_source if source_matches else None,
+        "release_accepted": False,
+        "passed": passed,
+        "checks": checks,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
@@ -1558,7 +1600,11 @@ def main() -> None:
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--source", help="expected bundle source commit for a pinned run")
+    parser.add_argument("--files-public-result", action="store_true",
+                        help="retain only the source and fixed Files development checks")
     args = parser.parse_args()
+    if args.files_public_result and args.scenario not in FILES_PUBLIC_CHECKS:
+        parser.error("--files-public-result requires a Files confirmation scenario")
     args.output.mkdir(mode=0o700)
     expected_source = args.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
@@ -1566,6 +1612,11 @@ def main() -> None:
     result = run_scenario(
         args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
     )
+    if args.files_public_result:
+        public = files_public_result(args.scenario, expected_source, result)
+        (args.output / "public-result.json").write_text(json.dumps(public, indent=2) + "\n")
+        print("Files development checks finished.")
+        sys.exit(0 if public["passed"] else 1)
     print(json.dumps({key: result.get(key)
                       for key in ("scenario", "locale", "passed", "checks", "error")}))
     sys.exit(exit_code(args.scenario, result))
