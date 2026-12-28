@@ -526,8 +526,10 @@ pub(crate) use nagi_profile_volume_notes_owner::{
 #[cfg(linux_task24_initial_login_runtime)]
 #[derive(Clone, Copy)]
 pub(crate) enum ProfileSnapshotKind {
-    // The Desktop Activity owner uses this when Home delivery is wired.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(all(nagi_release_build, feature = "linux-notes-app")),
+        allow(dead_code)
+    )]
     Activity,
     Settings,
     Calendar,

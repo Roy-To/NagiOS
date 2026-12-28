@@ -480,7 +480,14 @@ fn launch(
             session
                 .with_live_session_effect(|| ())
                 .map_err(|_| BackendError::Revoked)?;
-            notes_attachment = Some((Arc::clone(&attachment), session));
+            let activity = authority
+                .request_profile_snapshot(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
+                )
+                .ok();
+            notes_attachment = Some((Arc::clone(&attachment), session, activity));
             super::ProcessFilesystemPolicy::brokered_notes_with_owner_channel(attachment)
                 .map_err(|_| BackendError::TransportFailure)?
         }
@@ -683,8 +690,15 @@ fn launch(
     };
     #[cfg(feature = "linux-notes-app")]
     let notes_broker_input = match notes_attachment {
-        Some((attachment, session)) => match surface.c3_pidfd().duplicate_for_authority() {
-            Ok(child) => Some((attachment, session, child)),
+        Some((attachment, session, activity)) => match surface.c3_pidfd().duplicate_for_authority()
+        {
+            Ok(child) => Some((
+                attachment,
+                session,
+                child,
+                *surface.c3_owner().launch_record(),
+                activity,
+            )),
             Err(_) => return Err(abort_surface_setup(console, children, surface)),
         },
         None => None,
@@ -914,8 +928,15 @@ fn launch(
     let home_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
-        Some(((attachment, session, child), channel)) => {
-            match notes_owner::start(attachment, session, channel.into_stream(), child) {
+        Some(((attachment, session, child, record, activity), channel)) => {
+            match notes_owner::start(
+                attachment,
+                session,
+                channel.into_stream(),
+                child,
+                record,
+                activity,
+            ) {
                 Ok(broker) => Some(broker),
                 Err(owner) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
