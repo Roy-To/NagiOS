@@ -41,7 +41,10 @@ def begin(directory, candidate, workflow, run, attempt):
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
-             profile_settings=False, notification_reboot=False):
+             profile_settings=False, notification_reboot=False, package_bootstrap_interrupt=False):
+    if package_bootstrap_interrupt and any((include_home, package_inventory, bootstrap_recovery,
+                                            profile_settings, notification_reboot)):
+        raise ValueError("the package bootstrap interruption receipt requires its dedicated base fixture")
     if notification_reboot and (not include_home or package_inventory or bootstrap_recovery or profile_settings):
         raise ValueError("the notification reboot receipt requires its dedicated Home fixture")
     if profile_settings and not include_home:
@@ -67,6 +70,38 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     )
     success = outcome == "success"
     identity = {"source": start["source"], "artifacts": pins}
+    if package_bootstrap_interrupt:
+        result = flows.get("package-interrupt")
+        receipt = {
+            "source": start["source"], "workflow_source": start["workflow_source"],
+            "run_id": run, "run_attempt": attempt, "state": "completed", "outcome": outcome,
+            "scope": "incomplete", "artifacts": pins if verified else {},
+            "guest_flows": {"package-interrupt": False}, "release_accepted": False,
+        }
+        if success:
+            flags = {"index_staged_before_cut", "package_bootstrap_recovered",
+                     "same_data_inventory_preserved"}
+            scope = "development_package_bootstrap_interrupt"
+            expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
+            if (not verified or build.get("package_bootstrap_interrupt") is not True
+                    or set(flows) != {"package-interrupt"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != scope
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or any(result[flag] is not True for flag in flags)):
+                raise ValueError("successful run lacks matching package bootstrap interruption evidence")
+            require_fixed_guest_identity(result, identity)
+            media = result["boot_media"]
+            if not isinstance(media, dict) or set(media) != {
+                "interrupted_boot", "initial_boot", "same_data_reboot",
+            }:
+                raise ValueError("expected three package bootstrap boot-media observations")
+            for devices in media.values():
+                if devices != ["system", "data"]:
+                    raise ValueError("unexpected package bootstrap boot media")
+            receipt.update(scope=scope, guest_flows={"package-interrupt": True}, boot_media=media,
+                           package_bootstrap_interrupt={flag: result[flag] for flag in sorted(flags)})
+        write(directory / "completed.json", receipt)
+        return receipt
     if notification_reboot:
         result = flows.get("notification")
         receipt = {**start, "state": "completed", "outcome": outcome,
@@ -172,6 +207,7 @@ def main():
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
     finish.add_argument("--profile-settings", action="store_true")
     finish.add_argument("--notification-reboot", action="store_true")
+    finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -193,7 +229,12 @@ def main():
             verify_bundle = input_acceptance_preflight if args.include_home else evidence
             pins = verify_bundle(args.bundle, candidate)["artifacts"]
         flows = {}
-        for locale in (("notification",) if args.notification_reboot else ("en", "ja")):
+        routes = ("en", "ja")
+        if args.notification_reboot:
+            routes = ("notification",)
+        if args.package_bootstrap_interrupt:
+            routes = ("package-interrupt",)
+        for locale in routes:
             result = args.flows / locale / "result.json"
             try:
                 flows[locale] = read(result)
@@ -203,14 +244,13 @@ def main():
                 if args.outcome == "success":
                     raise
                 flows[locale] = None
-        print(json.dumps(
-            complete(args.directory, args.run, args.attempt, args.outcome,
-                     build, flows, pins, include_home=args.include_home,
-                     package_inventory=args.package_inventory,
-                     bootstrap_recovery=args.package_bootstrap_recovery,
-                     profile_settings=args.profile_settings, notification_reboot=args.notification_reboot),
-            sort_keys=True,
-        ))
+        complete(args.directory, args.run, args.attempt, args.outcome,
+                 build, flows, pins, include_home=args.include_home,
+                 package_inventory=args.package_inventory,
+                 bootstrap_recovery=args.package_bootstrap_recovery,
+                 profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
+                 package_bootstrap_interrupt=args.package_bootstrap_interrupt)
+        print("Wrote pinned candidate completion receipt.")
 
 
 if __name__ == "__main__":

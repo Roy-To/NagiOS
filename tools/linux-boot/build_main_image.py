@@ -126,10 +126,12 @@ def app_packages(include_home: bool):
 
 def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
-    notification_reboot: bool = False,
+    notification_reboot: bool = False, package_bootstrap_interrupt: bool = False,
 ) -> dict[str, Path]:
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
+    if package_bootstrap_interrupt and include_home:
+        raise ValueError("the package bootstrap interruption fixture requires the base image")
     sysroot = run(["rustc", f"+{TOOLCHAIN}", "--print", "sysroot"], capture_output=True,
                   text=True).stdout.strip()
     libdir = run(["rustc", f"+{TOOLCHAIN}", "--print", "target-libdir", "--target", TARGET],
@@ -168,6 +170,9 @@ def build_executables(
     if notification_reboot:
         features += ",linux-notification-owner"
         cfgs.extend(("--cfg", "nagi_dev_notification_reboot"))
+    if package_bootstrap_interrupt:
+        features += ",linux-dev-package-bootstrap-interruption"
+        cfgs.extend(("--cfg", "nagi_dev_package_bootstrap_interrupt"))
     built["init"] = cargo_build(repo, "user/nagi-init/Cargo.toml", "nagi-init", features, pid1, cfgs)
     for name, path in built.items():
         if int.from_bytes(path.read_bytes()[24:32], "little") == 0:
@@ -176,6 +181,9 @@ def build_executables(
     has_notification_probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" in elf
     if has_notification_probe != notification_reboot:
         raise RuntimeError("PID 1 notification probe does not match the pinned development mode")
+    has_package_pause = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" in elf
+    if has_package_pause != package_bootstrap_interrupt:
+        raise RuntimeError("PID 1 package bootstrap pause does not match the pinned development mode")
     validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
     validate_login_markers(elf, "release")
     return built
@@ -201,7 +209,7 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
 
 
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
-          notification_reboot: bool = False) -> None:
+          notification_reboot: bool = False, package_bootstrap_interrupt: bool = False) -> None:
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     if include_home and not (repo / HOME_APP[1]).is_file():
@@ -214,7 +222,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         public = work / "test-public.raw"
         public.write_bytes(signer.public)
         built = build_executables(repo, work, public, include_home=include_home,
-                                  notification_reboot=notification_reboot)
+                                  notification_reboot=notification_reboot,
+                                  package_bootstrap_interrupt=package_bootstrap_interrupt)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -289,6 +298,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
     if notification_reboot:
         record["notification_reboot"] = True
+    if package_bootstrap_interrupt:
+        record["package_bootstrap_interrupt"] = True
     (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
@@ -302,12 +313,17 @@ def main() -> None:
                         help="include Home for the pinned five-app development input check")
     parser.add_argument("--notification-reboot", action="store_true",
                         help="enable the notification receipt probe in the Home development image")
+    parser.add_argument("--package-bootstrap-interrupt", action="store_true",
+                        help="pause the fresh package store after syncing its first staging index")
     args = parser.parse_args()
+    if args.package_bootstrap_interrupt and args.include_home:
+        parser.error("--package-bootstrap-interrupt requires the base image")
     if args.notification_reboot and not args.include_home:
         parser.error("--notification-reboot requires --include-home")
     args.work.mkdir(mode=0o700)
     build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve(),
-          include_home=args.include_home, notification_reboot=args.notification_reboot)
+          include_home=args.include_home, notification_reboot=args.notification_reboot,
+          package_bootstrap_interrupt=args.package_bootstrap_interrupt)
 
 
 if __name__ == "__main__":
