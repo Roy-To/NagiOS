@@ -1275,7 +1275,7 @@ def main() -> None:
             "scope": "development_guest",
             "scenario": "notes-activity",
             "locale": args.locale,
-            "source": expected_source,
+            "source": result.get("source") if result.get("source") == expected_source else None,
             "release_accepted": False,
             "passed": result.get("passed") is True,
             "checks": {key: checks.get(key) is True for key in (
@@ -1286,8 +1286,9 @@ def main() -> None:
             )},
         }
         (args.output / "public-result.json").write_text(json.dumps(fields, indent=2) + "\n")
-    print(json.dumps({key: result.get(key)
-                      for key in ("scenario", "locale", "passed", "checks", "error")}))
+    else:
+        print(json.dumps({key: result.get(key)
+                          for key in ("scenario", "locale", "passed", "checks", "error")}))
     sys.exit(exit_code(args.scenario, result))
 
 

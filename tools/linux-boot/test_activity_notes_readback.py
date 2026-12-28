@@ -1,8 +1,12 @@
 """Host-only checks of the development Activity reader."""
 import hashlib
+import io
+import json
 import struct
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 from pathlib import Path
 
@@ -186,6 +190,32 @@ class ActivityReadbackTests(unittest.TestCase):
         self.assertTrue(all(step["sha256"] for step in scenario.steps))
         self.assertTrue(all(call.kwargs["require_stable"] for call in guest.settle.call_args_list))
         guest.type.assert_any_call("activity")
+
+
+    def test_public_result_withholds_unverified_source_and_private_diagnostics(self):
+        from run_main_image_scenarios import main
+
+        source = "1" * 40
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "output"
+            args = ["runner", scratch, str(output), "--scenario", "notes-activity",
+                    "--locale", "en", "--source", source, "--public-result"]
+            stdout = io.StringIO()
+            result = {"passed": False, "error": "private diagnostic",
+                      "checks": {"unrecognized observation": True}}
+            with (patch.object(sys, "argv", args),
+                  patch("run_main_image_scenarios.run_scenario", return_value=result),
+                  redirect_stdout(stdout), self.assertRaises(SystemExit) as exit_status):
+                main()
+            self.assertEqual(exit_status.exception.code, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            public = json.loads((output / "public-result.json").read_text())
+            self.assertIsNone(public["source"])
+            self.assertFalse(public["passed"])
+            self.assertFalse(public["release_accepted"])
+            self.assertEqual(len(public["checks"]), 4)
+            self.assertFalse(any(public["checks"].values()))
+            self.assertNotIn("error", public)
 
 
 if __name__ == "__main__":
