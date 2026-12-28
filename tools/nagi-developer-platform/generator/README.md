@@ -21,6 +21,22 @@ python3 tools/nagi-developer-platform/generator/generate.py create ...同じ引�
 ```
 
 `--root` は出力を受け取るcheckout（`sdk/rust/Cargo.toml` が必要）。既定はこのrepo。
+
+repoの外に作る場合は `--sdk-rev` にSDKの**完全なcommit SHA**（小文字40桁）を渡す。
+`--root` は既存の任意のdirectoryでよく、`Cargo.toml` はこのrepositoryのGit参照になる。
+短いSHA・branch・tagは拒否する。
+
+```sh
+python3 tools/nagi-developer-platform/generator/generate.py create --root <repo外の既存directory> \
+  --app-id com.example.level-zero --package-name level-zero \
+  --name-en "Level Zero" --name-ja "レベルゼロ" --output-dir level-zero --sdk-rev <40桁のSHA>
+cd <repo外の既存directory>/level-zero && cargo build --lib
+```
+
+このGit参照は、DEC-046でPROVISIONALとされた方式。生成時にはSHAの実在を確認しない。
+入力の検査には手元のcheckoutのschemaを使うので、SHAのSDKと食い違うことがある。
+repo外でのbuildは [external_build.py](../validation/README.md) が確認する。
+
 結果はJSON1行（`created` / `planned` / `failed`）。終了値は成功0、失敗1。
 結果に絶対pathは含めない。Python APIは `generate.plan(...)` / `generate.generate(...)`。
 
@@ -148,5 +164,5 @@ directory差し替え（空・既定mode／中身あり／group書込み可／sy
 
 ## 未実施
 
-実validatorによるManifest検証（本worktreeではvalidator未準備のためskip）、生成物の
-Rust build/test、SDK正式配布方式との接続、Nagi target上の動作は未実施・未証明。
+package作成、SDK正式配布方式との接続、Nagi target上の動作は未実施・未証明。
+repo外でのRust buildと実validatorによるManifest検証は、hostでだけ確認した。

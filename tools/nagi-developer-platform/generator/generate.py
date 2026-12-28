@@ -141,7 +141,9 @@ def _preflight(inputs, dest_root, source_root, contract):
     parts = PurePosixPath(output_dir).parts
     root_fd = _open_root(dest_root)
     try:
-        _check_sdk_present(root_fd, contract["sdkReference"])
+        # A commit-pinned SDK comes from Git, so the root needs no checkout.
+        if "sdk_rev" not in inputs:
+            _check_sdk_present(root_fd, contract["sdkReference"])
         parent_fd = _walk_directories(root_fd, parts[:-1], "output_parent")
     except BaseException:
         os.close(root_fd)
@@ -249,7 +251,8 @@ def generate(inputs, dest_root, source_root=REPO_ROOT, contract=None):
     """Create the Level 0 template in a new directory `dest_root/inputs["output_dir"]`.
 
     `source_root` supplies the contract's schema; `dest_root` is the selected
-    checkout that receives the output and must contain the SDK.
+    checkout that receives the output and must contain the SDK. With
+    `inputs["sdk_rev"]` it can be any directory, also outside a checkout.
 
     Nothing is ever deleted, renamed or overwritten. On failure the objects this
     run created stay in place and are reported (`created` / `left_behind`;
@@ -363,19 +366,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "create"))
     parser.add_argument("--root", default=str(REPO_ROOT),
-                        help="checkout that receives the output (must contain sdk/rust)")
+                        help="checkout that receives the output (must contain sdk/rust), "
+                             "or any directory with --sdk-rev")
     parser.add_argument("--app-id", required=True)
     parser.add_argument("--package-name", required=True)
     parser.add_argument("--name-en", required=True, help="display name en-US")
     parser.add_argument("--name-ja", required=True, help="display name ja-JP")
-    parser.add_argument("--output-dir", required=True, help="new repo-relative directory")
+    parser.add_argument("--output-dir", required=True, help="new directory, relative to --root")
     parser.add_argument("--app-version")
+    parser.add_argument("--sdk-rev", metavar="SHA",
+                        help="depend on the public SDK in Git at this full commit SHA")
     args = parser.parse_args(argv)
     inputs = {"app_id": args.app_id, "package_name": args.package_name,
               "display_name": {"en-US": args.name_en, "ja-JP": args.name_ja},
               "output_dir": args.output_dir}
     if args.app_version is not None:
         inputs["app_version"] = args.app_version
+    if args.sdk_rev is not None:
+        inputs["sdk_rev"] = args.sdk_rev
     try:
         result = (plan if args.action == "plan" else generate)(inputs, args.root)
     except GenerationError as error:

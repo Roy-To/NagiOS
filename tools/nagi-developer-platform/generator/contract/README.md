@@ -20,6 +20,7 @@
 | `output_dir` | 必須。明示指定したrepo相対の新規directory。絶対path、`.`、`..`、空segment、backslash、drive指定、制御文字は拒否 |
 | `app_version` | 既定 `0.1.0`。正本schemaのsemantic version制約を参照、最大256文字 |
 | `sdk_version` | 既定 `0.1.0`。選択checkoutのSDK Cargo package版のみを許容 |
+| `sdk_rev` | 任意。小文字40桁の完全なcommit SHA。指定するとSDKをGit参照で固定する（repo外のproject用） |
 | `profile` | 既定・唯一の構成 `host-contract-library` |
 
 未知入力は拒否する。権限、任意依存、任意template／shell command、force上書きの入力はない。
@@ -46,6 +47,8 @@ JSONにコメントfieldを追加しない。他の生成物にはgenerated表�
 - SDK参照情報は `level0.json.sdkReference` に集約する。`repoPath` から出力先までの
   相対pathを `contract.py::sdk_dependency` だけで計算する。templateにSDKの場所を埋め込まない。
   配送方式変更時はこのadapterとdataを差し替える。registry／Git依存へ自動fallbackしない。
+- `sdk_rev` を指定したときだけ `level0.json.externalSdkReference`（DEC-046のPROVISIONAL方式）を使う。
+  branch・tag・短いSHAは固定にならないため拒否する。
 - repo全体の選択checkoutを保持する。SDKは `nagi-model` をrepo相対で参照するため、
   `sdk/rust` 単独コピーでは足りない。path依存自体はrevisionをpinしない。
   revision選択は呼出側の責務で、未確認の公開crateや外部配布済みSDKを仮定しない。

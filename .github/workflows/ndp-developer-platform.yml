@@ -17,6 +17,8 @@ on:
       - user/nagi-ui/**
       - sdk/**
       - samples/**
+      # The pinned toolchain used to build the generated template.
+      - rust-toolchain.toml
       # Evidence cited by the NDP-08 tool table.
       - nagi
       - Cargo.toml
@@ -45,6 +47,8 @@ on:
       - user/nagi-ui/**
       - sdk/**
       - samples/**
+      # The pinned toolchain used to build the generated template.
+      - rust-toolchain.toml
       # Evidence cited by the NDP-08 tool table.
       - nagi
       - Cargo.toml

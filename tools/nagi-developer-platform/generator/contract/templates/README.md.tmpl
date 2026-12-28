@@ -5,10 +5,7 @@ metadata and a no_std Rust library. Display names are in manifest.json, with
 en-US and ja-JP and en-US fallback. No UI strings or translation engine are
 implemented by this template.
 
-PROVISIONAL: the SDK dependency uses a relative path into the caller-selected
-repository checkout. Keep that checkout and its transitive crates available.
-No published SDK or external distribution/pin scheme is assumed. The SDK Cargo
-package version and the manifest SDK contract version are independent numbers.
+${sdk_note}
 
 manifest.json is App SDK JSON v1 metadata, separate from the M16 .xapp manifest.
 The native entrypoint is a reserved package-relative locator. No executable at

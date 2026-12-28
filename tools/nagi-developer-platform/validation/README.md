@@ -154,6 +154,30 @@ manifest and no process starts; they are not evidence of the real validator. The
 that runs the real `nagi-pkg` is skipped with a reason when the binary is not built;
 a skip is not a pass. Host result only, not Nagi target acceptance.
 
+## Template build outside the repository
+
+`external_build.py` generates the Level 0 template into a private temporary directory,
+with the SDK pinned to a full commit SHA, and runs `cargo build --lib` there. It checks
+that the build resolved only `nagi-sdk` and `nagi-model` from that commit, then validates
+the generated Manifest with Stage 1.
+
+```sh
+python3 tools/nagi-developer-platform/validation/external_build.py              # no network
+python3 tools/nagi-developer-platform/validation/external_build.py --rev <SHA>  # real SDK repository
+```
+
+Without `--rev`, the commit comes from a temporary Git repository holding only the two
+public SDK crates of this checkout, including uncommitted changes. The generated
+`Cargo.toml` keeps the real repository URL. Cargo uses a temporary home directory, and
+caller settings such as `RUSTFLAGS` are not passed on.
+
+`status: passed` means that the build and the Manifest check passed. A missing Cargo, Git
+or `nagi-pkg` is `unavailable`. `package` is always `not_run`: `nagi-pkg build-hello`
+packages only the Hello Nagi identity, and `build-signed` signs with the first-party
+Developer Preview key, which the template contract does not allow. The template also
+produces a library, not an entrypoint artifact. This is a host result, not Nagi target
+acceptance.
+
 ## 仮定（PROVISIONAL）
 
 - Generator connection (NDP-09c): the default scaffold inputs and manifest file name are
