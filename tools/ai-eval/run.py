@@ -164,9 +164,13 @@ def run(name, server):
                         print("ERROR130", k, type(exc).__name__)
                         errors.append(k)
                 for task in tasks:
-                    measure(task)
+                    if task[0].startswith("P"):
+                        query = task[1].replace("関数def f(xs):のみ出力し説明・Markdown・importは不要。",
+                                                "入力xsに対して次の処理を行う関数を実装してください。"
+                                                "名前はf、引数はxsです。関数の本体とreturn文を含む、"
+                                                "そのまま動く完全なコードを書いてください。説明・Markdown・importは不要です。")
+                        measure((task[0], query, None))
                 print("RSS130", bench.memory_status(proc.pid)["VmHWM"])
-                measure(probe(url, name))
                 print("LONGRSS130", bench.memory_status(proc.pid)["VmHWM"])
             finally:
                 if proc.poll() is None:

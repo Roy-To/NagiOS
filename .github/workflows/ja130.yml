@@ -1,4 +1,4 @@
-name: Minagi Japanese 130 host comparison
+name: Minagi ELYZA Python wording check
 
 on:
   pull_request:
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [granite, q06, q17, q4, q8, elyza]
+        model: [elyza]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
