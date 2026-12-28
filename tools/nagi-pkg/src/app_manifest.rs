@@ -30,7 +30,7 @@ pub fn load_manifest(path: &Path) -> Result<ValidatedManifest, String> {
     with_manifest_contract(path, summarize_manifest)
 }
 
-fn with_manifest_contract<T>(
+pub(super) fn with_manifest_contract<T>(
     path: &Path,
     consume: impl FnOnce(&AppManifestContract<'_>) -> Result<T, String>,
 ) -> Result<T, String> {

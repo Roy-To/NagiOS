@@ -7,6 +7,7 @@ import re
 from main_image_evidence import (
     BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
     require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
+    require_profile_settings,
 )
 
 from package_inventory_observation import require_inventory_readback
@@ -38,7 +39,10 @@ def begin(directory, candidate, workflow, run, attempt):
 
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
-             include_home=False, package_inventory=False, bootstrap_recovery=False):
+             include_home=False, package_inventory=False, bootstrap_recovery=False,
+             profile_settings=False):
+    if profile_settings and not include_home:
+        raise ValueError("Profile Settings evidence requires the five-app input pair")
     if bootstrap_recovery and not package_inventory:
         raise ValueError("bootstrap recovery requires package inventory readback")
     if outcome not in OUTCOMES:
@@ -116,6 +120,13 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             require_identity_lifecycle_report(report, paired=include_home)
             observations[locale] = report
         receipt["identity_lifecycle"] = observations
+    if success and profile_settings:
+        observations = {}
+        for locale, result in flows.items():
+            report = result.get("profile_settings")
+            require_profile_settings(report, locale, paired=True)
+            observations[locale] = report
+        receipt["profile_settings"] = observations
     write(directory / "completed.json", receipt)
     return receipt
 
@@ -135,6 +146,7 @@ def main():
     finish.add_argument("--include-home", action="store_true")
     finish.add_argument("--package-inventory", action="store_true")
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
+    finish.add_argument("--profile-settings", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -170,7 +182,8 @@ def main():
             complete(args.directory, args.run, args.attempt, args.outcome,
                      build, flows, pins, include_home=args.include_home,
                      package_inventory=args.package_inventory,
-                     bootstrap_recovery=args.package_bootstrap_recovery),
+                     bootstrap_recovery=args.package_bootstrap_recovery,
+                     profile_settings=args.profile_settings),
             sort_keys=True,
         ))
 
