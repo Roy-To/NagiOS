@@ -334,6 +334,12 @@ fn drive(
     }
 }
 
+fn is_activity_query(query: &str, locale: Locale) -> bool {
+    let query = query.trim();
+    query.eq_ignore_ascii_case("activity")
+        || query == LocalizationCatalog.resolve("search.category.activity", locale)
+}
+
 struct LatestActivity {
     locale: Locale,
     event: Mutex<Option<EventId>>,
@@ -348,7 +354,10 @@ impl SearchProvider for LatestActivity {
         }
     }
 
-    fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+    fn search(&self, query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        if !is_activity_query(&query.raw_query, self.locale) {
+            return Ok(Vec::new());
+        }
         let event = *self.event.lock().map_err(|_| ProviderError::Unavailable)?;
         Ok(event
             .into_iter()
@@ -385,6 +394,7 @@ struct Session {
     capabilities: CapabilityContext,
     activity: Arc<LatestActivity>,
     activity_due: bool,
+    activity_answer_pending: bool,
     owner: Option<OwnerLink>,
     keys: Keys,
     home: HomeScreen,
@@ -430,6 +440,7 @@ impl Session {
             capabilities,
             activity,
             activity_due: false,
+            activity_answer_pending: false,
             owner,
             keys: Keys::default(),
             home: HomeScreen::new(locale),
@@ -459,15 +470,10 @@ impl Session {
         }
         // Ask only when the user searches for Activity. Ordinary app searches
         // never wait for or disclose a request for Activity in the background.
-        let activity_requested = self.search.as_ref().is_some_and(|search| {
-            let query = search.query().trim();
-            query.eq_ignore_ascii_case("activity")
-                || query == LocalizationCatalog.resolve("search.category.activity", self.locale)
-        });
-        if self.activity_due && activity_requested {
+        if self.activity_due && self.is_searching_activity() {
             if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.is_waiting()) {
                 self.activity_due = false;
-                owner.ask_for_activity();
+                self.activity_answer_pending = owner.ask_for_activity();
             }
         }
         if std::mem::take(&mut self.search_due) {
@@ -504,6 +510,20 @@ impl Session {
         Some(image)
     }
 
+    fn is_searching_activity(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|search| is_activity_query(search.query(), self.locale))
+    }
+
+    fn reset_activity_search(&mut self) {
+        self.activity_due = self.owner.is_some();
+        self.activity_answer_pending = false;
+        if let Ok(mut event) = self.activity.event.lock() {
+            *event = None;
+        }
+    }
+
     fn read_apps(&mut self) {
         let snapshot = self
             .controller
@@ -530,6 +550,11 @@ impl Session {
                 self.search_due = self.search.is_some();
             }
             owner::Event::ActivitySettled(event) => {
+                if !std::mem::take(&mut self.activity_answer_pending)
+                    || !self.is_searching_activity()
+                {
+                    return None;
+                }
                 if let Ok(mut current) = self.activity.event.lock() {
                     *current = event.and_then(|event| EventId::new(event).ok());
                 }
@@ -683,11 +708,8 @@ impl Session {
             HomeKeyAction::OpenSearch(_) => {
                 let mut search = SearchScreen::new(self.locale);
                 search.set_surface(self.size.0, self.size.1);
-                if let Ok(mut event) = self.activity.event.lock() {
-                    *event = None;
-                }
                 self.search = Some(search);
-                self.activity_due = self.owner.is_some();
+                self.reset_activity_search();
             }
             HomeKeyAction::Launch(action) => return self.open(action),
             HomeKeyAction::Close => return Some(SessionEnd::Closed),
@@ -697,6 +719,7 @@ impl Session {
     }
 
     fn apply_to_search(&mut self, press: Press) -> Option<SessionEnd> {
+        let was_activity = self.is_searching_activity();
         let search = self.search.as_mut()?;
         let key = match press {
             Press::Text(character) => {
@@ -712,11 +735,17 @@ impl Session {
         match search.handle_key(key) {
             SearchKeyAction::Ignored => return None,
             SearchKeyAction::Redraw => {}
-            SearchKeyAction::Search => self.search_due = true,
+            SearchKeyAction::Search => {
+                self.search_due = true;
+                if was_activity != self.is_searching_activity() {
+                    self.reset_activity_search();
+                }
+            }
             SearchKeyAction::Open(action) => return self.open(action),
             SearchKeyAction::Close => {
                 self.search = None;
                 self.search_due = false;
+                self.reset_activity_search();
             }
         }
         self.draw_due = true;
@@ -724,6 +753,10 @@ impl Session {
     }
 
     fn open(&mut self, action: TypedAction) -> Option<SessionEnd> {
+        if matches!(action, TypedAction::OpenActivityEvent { .. }) && !self.is_searching_activity()
+        {
+            return None;
+        }
         let Some(owner) = self.owner.as_mut() else {
             return Some(SessionEnd::Action(action));
         };
@@ -800,6 +833,30 @@ mod tests {
             end.receive(&mut pid_one).unwrap(),
             HomeOperation::LatestActivity
         );
+        // Leave the Activity query while its answer is still outstanding.
+        assert_eq!(session.apply_to_search(Press::Backspace), None);
+        session.search.as_mut().unwrap().set_query("Notes");
+        assert!(session.settle().is_some());
+        end.reply(&mut pid_one, &HomeResult::LatestNotesEdit { event_id: 41 })
+            .unwrap();
+        assert_eq!(receive(&mut session), None);
+        assert!(session.activity.event.lock().unwrap().is_none());
+        assert_eq!(
+            session.open(TypedAction::OpenActivityEvent {
+                event_id: EventId::new(41).unwrap()
+            }),
+            None
+        );
+        assert!(session.search.as_ref().unwrap().frame().rows.is_empty());
+
+        session.search.as_mut().unwrap().set_query("Activity");
+        session.search_due = true;
+        session.draw_due = true;
+        assert!(session.settle().is_some());
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::LatestActivity
+        );
         end.reply(&mut pid_one, &HomeResult::LatestNotesEdit { event_id: 42 })
             .unwrap();
         assert_eq!(receive(&mut session), None);
@@ -827,6 +884,25 @@ mod tests {
         end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
         assert_eq!(receive(&mut session), Some(SessionEnd::Opened));
         assert!(!session.owner.take().unwrap().finish());
+    }
+
+    #[test]
+    fn a_projected_activity_event_is_not_a_normal_notes_search_result() {
+        let provider = LatestActivity {
+            locale: Locale::EnUs,
+            event: Mutex::new(Some(EventId::new(42).unwrap())),
+        };
+        let query = |text| {
+            SearchQuery::new(
+                text,
+                crate::search::SearchRequestId(1),
+                SearchContext::default(),
+                CapabilityContext::default(),
+                Locale::EnUs,
+            )
+        };
+        assert_eq!(provider.search(&query("activity")).unwrap().len(), 1);
+        assert!(provider.search(&query("notes")).unwrap().is_empty());
     }
 
     #[test]
