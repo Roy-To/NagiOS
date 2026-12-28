@@ -526,14 +526,14 @@ pub(crate) use nagi_profile_volume_notes_owner::{
 #[cfg(linux_task24_initial_login_runtime)]
 #[derive(Clone, Copy)]
 pub(crate) enum ProfileSnapshotKind {
+    // The Desktop Activity owner uses this when Home delivery is wired.
+    #[allow(dead_code)]
+    Activity,
     Settings,
     Calendar,
     // The notification service will select this after authenticated registration.
     #[allow(dead_code)]
     Notifications,
-    // Used by the Desktop Activity owner after Home delivery is connected.
-    #[allow(dead_code)]
-    Activity,
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -973,15 +973,7 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let storage = match kind {
-            ProfileSnapshotKind::Settings => {
-                self.attach_session_profile(caller, identity, AppStorageKind::Settings)?;
-                ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
-            }
-            ProfileSnapshotKind::Calendar => {
-                self.attach_session_profile(caller, identity, AppStorageKind::Calendar)?;
-                ProfileSnapshotStorage::open_calendar(self.inner.calendar().issue_bundle()?)
-            }
-            ProfileSnapshotKind::Notifications | ProfileSnapshotKind::Activity => {
+            ProfileSnapshotKind::Activity => {
                 use ProfileVolumeNotesOwnerError::Unavailable;
 
                 if identity.kind() != SessionKind::LocalUser {
@@ -991,16 +983,7 @@ impl AppStorageOwners {
                 let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
                 let profile = identity.profile_id().as_str();
                 let principal = identity.principal_id().as_str();
-                let (owner, open_snapshot): (_, fn(_) -> _) = match kind {
-                    ProfileSnapshotKind::Notifications => (
-                        self.inner.notifications(),
-                        ProfileSnapshotStorage::open_notifications,
-                    ),
-                    ProfileSnapshotKind::Activity => {
-                        (self.inner.activity(), ProfileSnapshotStorage::open_activity)
-                    }
-                    _ => unreachable!("an app snapshot has its own admission path"),
-                };
+                let owner = self.inner.activity();
                 if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
                     owner.attach_linux_profile(
                         &boot_volume.directory,
@@ -1015,7 +998,42 @@ impl AppStorageOwners {
                 bundle.validate_scope(principal, profile)?;
                 bundle
                     .validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
-                open_snapshot(bundle)
+                ProfileSnapshotStorage::open_activity(bundle)
+            }
+            ProfileSnapshotKind::Settings => {
+                self.attach_session_profile(caller, identity, AppStorageKind::Settings)?;
+                ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
+            }
+            ProfileSnapshotKind::Calendar => {
+                self.attach_session_profile(caller, identity, AppStorageKind::Calendar)?;
+                ProfileSnapshotStorage::open_calendar(self.inner.calendar().issue_bundle()?)
+            }
+            ProfileSnapshotKind::Notifications => {
+                use ProfileVolumeNotesOwnerError::Unavailable;
+
+                if identity.kind() != SessionKind::LocalUser {
+                    return Err(Unavailable);
+                }
+                let user = identity.user_id().ok_or(Unavailable)?;
+                let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
+                let profile = identity.profile_id().as_str();
+                let principal = identity.principal_id().as_str();
+                let owner = self.inner.notifications();
+                if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
+                    owner.attach_linux_profile(
+                        &boot_volume.directory,
+                        boot_volume.identity.mount_id,
+                        boot_volume.identity.notes_app_root_data_identity_sha256(),
+                        user.to_model(),
+                        profile,
+                        principal,
+                    )?;
+                }
+                let bundle = owner.issue_bundle()?;
+                bundle.validate_scope(principal, profile)?;
+                bundle
+                    .validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
+                ProfileSnapshotStorage::open_notifications(bundle)
             }
         }?;
         Ok(AuthorizedProfileSnapshot {
