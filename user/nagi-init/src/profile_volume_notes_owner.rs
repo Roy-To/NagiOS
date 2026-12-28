@@ -526,6 +526,13 @@ pub(crate) use nagi_profile_volume_notes_owner::{
 #[cfg(linux_task24_initial_login_runtime)]
 #[derive(Clone, Copy)]
 pub(crate) enum ProfileSnapshotKind {
+    #[cfg_attr(
+        not(all(nagi_release_build, feature = "linux-notes-app")),
+        allow(dead_code)
+    )]
+    Activity,
+    #[allow(dead_code)]
+    LogicalSessions,
     Settings,
     Calendar,
 }
@@ -1093,6 +1100,41 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let storage = match kind {
+            ProfileSnapshotKind::Activity | ProfileSnapshotKind::LogicalSessions => {
+                use ProfileVolumeNotesOwnerError::Unavailable;
+
+                if identity.kind() != SessionKind::LocalUser {
+                    return Err(Unavailable);
+                }
+                let user = identity.user_id().ok_or(Unavailable)?;
+                let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
+                let profile = identity.profile_id().as_str();
+                let principal = identity.principal_id().as_str();
+                let owner = if matches!(kind, ProfileSnapshotKind::Activity) {
+                    self.inner.activity()
+                } else {
+                    self.inner.logical_sessions()
+                };
+                if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
+                    owner.attach_linux_profile(
+                        &boot_volume.directory,
+                        boot_volume.identity.mount_id,
+                        boot_volume.identity.notes_app_root_data_identity_sha256(),
+                        user.to_model(),
+                        profile,
+                        principal,
+                    )?;
+                }
+                let bundle = owner.issue_bundle()?;
+                bundle.validate_scope(principal, profile)?;
+                bundle
+                    .validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
+                if matches!(kind, ProfileSnapshotKind::Activity) {
+                    ProfileSnapshotStorage::open_activity(bundle)
+                } else {
+                    ProfileSnapshotStorage::open_logical_sessions(bundle)
+                }
+            }
             ProfileSnapshotKind::Settings => {
                 self.attach_session_profile(caller, identity, AppStorageKind::Settings)?;
                 ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
