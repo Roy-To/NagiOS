@@ -545,6 +545,8 @@ class Flow:
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
         self.open_app(guest, app, advance=advance)
+        if app == "home" and self.home_notification_display:
+            guest.wait_for_home_notification(self.locale)
         stable = require_stable or self.pointer_launch or self.include_home
         return self.shot(guest, name, step, require_stable=stable)
 
@@ -593,10 +595,8 @@ class Flow:
         self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
 
     def exercise_home(self, guest: Guest) -> None:
-        self.open_app(guest, "home", advance=True)
-        if self.home_notification_display:
-            guest.wait_for_home_notification(self.locale)
-        before = self.shot(guest, "home", "Home opened", require_stable=True)
+        before = self.opened_app(guest, "home", "home", "Home opened", advance=True,
+                                 require_stable=True)
         search_button = guest.home_footer()
         if self.pointer_launch:
             self.click_after_stable_frame(guest, search_button)
