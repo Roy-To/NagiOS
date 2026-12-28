@@ -52,6 +52,10 @@ use pidfd_liveness::{application_child_state_from_poll, ApplicationChildState};
 #[path = "linux_release_files_owner.rs"]
 mod files_owner;
 
+#[cfg(feature = "linux-files-app")]
+#[path = "linux_release_files_confirmation.rs"]
+mod files_confirmation;
+
 #[cfg(feature = "linux-notes-app")]
 #[path = "linux_release_notes_owner.rs"]
 mod notes_owner;
@@ -2165,18 +2169,16 @@ fn observe_files_search_consent(
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
     owner_live: &mut impl FnMut() -> bool,
 ) -> Result<bool, BackendError> {
-    use libnagi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB};
+    use files_confirmation::{Choice, ConfirmationInput, InputResult};
 
-    let mut focused_allow = false;
-    let mut pressed_enter = false;
-    let mut pressed_button = None;
+    let mut input = ConfirmationInput::default();
     let mut pointer_position = None;
     let deadline = Instant::now() + Duration::from_secs(30);
     render_files_search_consent(
         console,
         desktop,
         locale,
-        focused_allow,
+        input.focused() == Choice::Confirm,
         pointer_position,
         owner_live,
     )?;
@@ -2219,19 +2221,14 @@ fn observe_files_search_consent(
                         };
                         let inside = |bounds: crate::ui::Rect| bounds.contains(x.into(), y.into());
                         let choice = if inside(FILES_SEARCH_ALLOW) {
-                            Some(true)
+                            Some(Choice::Confirm)
                         } else if inside(FILES_SEARCH_DENY) {
-                            Some(false)
+                            Some(Choice::Deny)
                         } else {
                             None
                         };
-                        if pressed {
-                            pressed_enter = false;
-                            pressed_button = choice;
-                        } else if let Some(allow) = pressed_button.take() {
-                            if choice == Some(allow) {
-                                return Ok(allow);
-                            }
+                        if let InputResult::Answer(choice) = input.pointer(pressed, choice) {
+                            return Ok(choice == Choice::Confirm);
                         }
                     }
                     if pointer_position != previous_pointer {
@@ -2239,7 +2236,7 @@ fn observe_files_search_consent(
                             console,
                             desktop,
                             locale,
-                            focused_allow,
+                            input.focused() == Choice::Confirm,
                             pointer_position,
                             owner_live,
                         )?;
@@ -2250,23 +2247,17 @@ fn observe_files_search_consent(
             }
         }
         match console.next_desktop_input(Duration::from_millis(10)) {
-            Ok(DesktopInput::Key(event)) => match (event.code, event.value) {
-                (INPUT_KEY_ESCAPE, 1) => return Ok(false),
-                (INPUT_KEY_TAB, 1) => {
-                    pressed_enter = false;
-                    focused_allow = !focused_allow;
-                    render_files_search_consent(
-                        console,
-                        desktop,
-                        locale,
-                        focused_allow,
-                        pointer_position,
-                        owner_live,
-                    )?;
-                }
-                (INPUT_KEY_ENTER, 1) => pressed_enter = true,
-                (INPUT_KEY_ENTER, 0) if pressed_enter => return Ok(focused_allow),
-                _ => {}
+            Ok(DesktopInput::Key(event)) => match input.key(event.code, event.value) {
+                InputResult::Answer(choice) => return Ok(choice == Choice::Confirm),
+                InputResult::Redraw => render_files_search_consent(
+                    console,
+                    desktop,
+                    locale,
+                    input.focused() == Choice::Confirm,
+                    pointer_position,
+                    owner_live,
+                )?,
+                InputResult::Ignore => {}
             },
             Ok(DesktopInput::Idle | DesktopInput::Other) => {}
             Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
