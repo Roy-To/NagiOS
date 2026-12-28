@@ -37,6 +37,10 @@
 
 [DEC-122 — 端末能力適応型Supervisor Councilと独立したOSセキュリティ](DEC-122-adaptive-supervisor-council-security.md)を追加。CouncilをローカルLLMネイティブな追加審査層として活用し、**重要Action・不審な指示へのセキュリティ審査を主目的**として日常的な回答の深掘りに常時合議しない方針、端末Resourceに応じたSupervisor数・運用の柔軟性、OS中核セキュリティの独立を高水準**CONFIRMED**として記録。高度な調査へのCloud LLM利用は選択肢とし、DEC-002の事前許可・Offline-firstを維持。重大／致命的変更の合議ルール、低スペックのCouncil省略または重大案件のみ直列3回推論、技術・提供版は**PROVISIONAL**。DEC-074の長期・後順位と0.3／初期0.4の既存Gateは維持。
 
+## 0.2のアプリ導入・削除（2026-12-28）
+
+**変更履歴（2026-12-28）** — [DEC-017](DEC-017-third-party-developer-ecosystem.md)に、インストールとアンインストールは本人確認・承認後にAIが実行できる方針をCONFIRMEDとして記録。
+
 ## Implementation Readiness — 50項目の未決詳細棚卸し（2026-11-17）
 
 [DEC-111：実装準備の未決詳細仕分けと条件付き判断](DEC-111-implementation-readiness-triage.md) により、Foundation 35項目＋PX 15項目の高水準方針の後続として、**実装上の障害になる判断だけを必要な工程で先に扱う**運用をCONFIRMED。一次分類は **E：技術担当が先行23件、V：比較・実測待ち5件、U：機能有効化／公開前の製品判断8件、R：詳細後回し14件**。区分と順序はREVIEW NOTE／PROVISIONALであり、各DECの高水準CONFIRMED、PX進捗、Foundationの推奨優先度、既存Release／Activation／Acceptance Gateや担当・実装着手権限を変えない。
@@ -189,7 +193,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-014 | [Workspace自動保存・Checkpoint・履歴・復元／端末移行・同期／PX-03との整合](DEC-014-workspace-state-checkpoints.md) | CONFIRMED（既存Workspace自動保存・履歴・復元本人選択・現行権限／Handoff分離、PX-03の高水準接続）／PROVISIONAL（Projectビューからの一覧・検索／復元導線・技術・性能・版） | 2026-11-17 |
 | DEC-015 | [`builder` Roleの初期Nagi実行・切替・別会話継続・追加依頼分類](DEC-015-builder-role-review.md) | CONFIRMED（Role名／初期実行C／自動切替C／会話継続C／追加・別件依頼C）／PROVISIONAL（Runtime・Queue詳細） | 2026-11-05 |
 | DEC-016 | [`builder`のScope内自律実行・リスク別完了・追加指示の承認境界](DEC-016-builder-autonomy-risk-based-completion.md) | CONFIRMED（自律B／完了判定C／再試行C／追加指示分類Cと承認・Scope制限）／PROVISIONAL（実装詳細） | 2026-11-05 |
-| DEC-017 | [Nagi Native開発・移植・公開SDK／配布基盤・共通Package契約とPX-13／14／15](DEC-017-third-party-developer-ecosystem.md) | CONFIRMED（従前のNative専用・既存IDE・SDK／移植支援・1.0開発者／配布目標、PX-13 Cloud AI橋渡し・統合IDE後順位、PX-14開発・移植／検証B＋将来C、Rust／C／C++重点・統合診断・機械可読APIと文書・外部Package配布／初期カタログ型Store、10/12統合SDK B・共通Package論理契約、PX-15実用1.0 B＋将来総合OS C、0.1 XAPP v1総量1,048,576 B）／PROVISIONAL（ABI／wrapper・言語別対応範囲・Cloud／CLI・将来Package実形式／署名方式／鍵信頼運用・カタログ運用・1.0必須範囲／性能／提供版） | 2026-12-02 |
+| DEC-017 | [Nagi Native開発・移植・公開SDK／配布基盤・共通Package契約とPX-13／14／15](DEC-017-third-party-developer-ecosystem.md) | CONFIRMED（0.2のAIによるアプリ導入・削除時の本人承認、従前のNative専用・既存IDE・SDK／移植支援・1.0開発者／配布目標、PX-13 Cloud AI橋渡し・統合IDE後順位、PX-14開発・移植／検証B＋将来C、Rust／C／C++重点・統合診断・機械可読APIと文書・外部Package配布／初期カタログ型Store、10/12統合SDK B・共通Package論理契約、PX-15実用1.0 B＋将来総合OS C、0.1 XAPP v1総量1,048,576 B）／PROVISIONAL（ABI／wrapper・言語別対応範囲・Cloud／CLI・将来Package実形式／署名方式／鍵信頼運用・カタログ運用・1.0必須範囲／性能／提供版） | 2026-12-28 |
 | DEC-018 | [`builder`の隔離編集と条件付き自動反映](DEC-018-builder-isolated-edit-conditional-apply.md) | CONFIRMED（隔離編集C、正式アプリ更新は別承認・DEC-035）／PROVISIONAL（実装詳細） | 2026-11-05 |
 | DEC-019 | [`builder`作業データの状態別整理](DEC-019-builder-work-data-cleanup.md) | CONFIRMED（整理C・初期Nagi Role切替）／PROVISIONAL（保持期間等） | 2026-11-05 |
 | DEC-020 | [AIのOS操作経路・適応型推論と人間優先の資源配分／5/12 Model Runtime B](DEC-020-ai-os-interaction-path.md) | CONFIRMED（0.2の純正アプリのAI操作、Context／Event・前景優先、8GB級の実用性目標と0.3完成前の先行評価、PX-06・`builder` Resource待機継続C、標準契約と手動固定を尊重する適応型モデル選択、将来のRole／Task別選択と実行分離）／PROVISIONAL（追加モデル・backend・配布・ルーティング・UI、Queue／Scheduler・並列度、性能・実装・版） | 2026-12-28 |
