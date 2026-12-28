@@ -18,6 +18,11 @@ use crate::profile_volume_notes_owner::{
     AuthorizedAppStorageSessionGuard, AuthorizedNotesAttachment,
 };
 
+// Consumed when the Activity provider is connected to the Notes lifecycle.
+#[allow(dead_code)]
+#[path = "linux_release_notes_owner/activity_snapshot.rs"]
+mod activity_snapshot;
+
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 const WRITE_CHUNK: usize = 16 * 1024;
