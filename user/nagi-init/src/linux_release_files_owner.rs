@@ -24,14 +24,80 @@ const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
+/// One Desktop-owned decision for the exact child whose Files broker uses it.
+/// It has no persistence or child-accessible setter.
+pub(super) struct SearchConsent {
+    record: LaunchRecord,
+    state: crate::supervisor::FilesSearchConsentState,
+}
+
+impl SearchConsent {
+    pub(super) fn new(record: LaunchRecord) -> Self {
+        Self {
+            record,
+            state: crate::supervisor::FilesSearchConsentState::default(),
+        }
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.state.pending()
+    }
+
+    pub(super) fn dismiss(&self) {
+        self.state.dismiss();
+    }
+
+    pub(super) fn allow_once(
+        &self,
+        session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+        child_live: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
+        session
+            .with_live_session_effect(|| {
+                self.with_declarations(|| {
+                    if child_live() && self.state.allow_once() {
+                        Ok(())
+                    } else {
+                        Err(revoked())
+                    }
+                })
+            })
+            .map_err(|_| revoked())?
+    }
+
+    fn request_if_needed(&self) -> io::Result<()> {
+        self.with_declarations(|| {
+            self.state.request();
+            self.allowed()
+        })
+    }
+
+    fn allowed(&self) -> io::Result<()> {
+        if self.state.allowed() {
+            Ok(())
+        } else {
+            Err(revoked())
+        }
+    }
+
+    fn with_declarations<T>(&self, apply: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        crate::supervisor::with_files_search_declarations(&self.record, apply).map_err(|error| {
+            match error {
+                crate::supervisor::LaunchCommitError::Commit(error) => error,
+                _ => revoked(),
+            }
+        })
+    }
+}
+
 pub(super) fn start(
     root: AuthorizedFilesRoot,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
-    record: LaunchRecord,
+    consent: Arc<SearchConsent>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        let _ = serve(root, channel, &child, stopped, &record);
+        let _ = serve(root, channel, &child, stopped, &consent);
     })
 }
 
@@ -40,7 +106,7 @@ fn serve(
     channel: &UnixStream,
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
-    record: &LaunchRecord,
+    consent: &SearchConsent,
 ) -> io::Result<()> {
     let session = root.broker_session_guard();
     let mut service = FilesService::new(
@@ -94,10 +160,7 @@ fn serve(
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
                     check_listing()?;
-                    crate::supervisor::authorize_files_search_and_commit(record, || {
-                        Ok::<_, io::Error>(())
-                    })
-                    .map_err(|_| revoked())
+                    consent.request_if_needed()
                 })
             }
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
@@ -120,12 +183,10 @@ fn serve(
                     if search_results {
                         // OwnerWorker sets this socket nonblocking. Linearize
                         // each chunk with revoke under the existing registry gate.
-                        crate::supervisor::authorize_files_search_and_commit(record, write).map_err(
-                            |error| match error {
-                                crate::supervisor::LaunchCommitError::Commit(error) => error,
-                                _ => revoked(),
-                            },
-                        )
+                        consent.with_declarations(|| {
+                            consent.allowed()?;
+                            write()
+                        })
                     } else {
                         write()
                     }

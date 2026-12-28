@@ -655,44 +655,37 @@ impl LaunchRegistry {
         app_session_id: AppSessionId,
         capability: &[u8],
     ) -> GrantCheck {
-        self.check_grant_with_lifetime(app_id, app_session_id, capability, false)
-    }
-
-    /// Check a capability whose caller accepts only consent for this launch.
-    /// An existing persistent allowance cannot authorize this operation.
-    pub fn check_launch_only_grant(
-        &self,
-        app_id: AppId,
-        app_session_id: AppSessionId,
-        capability: &[u8],
-    ) -> GrantCheck {
-        self.check_grant_with_lifetime(app_id, app_session_id, capability, true)
-    }
-
-    fn check_grant_with_lifetime(
-        &self,
-        app_id: AppId,
-        app_session_id: AppSessionId,
-        capability: &[u8],
-        launch_only: bool,
-    ) -> GrantCheck {
-        if !self.is_live(app_id, app_session_id) {
-            return GrantCheck::NotLive;
-        }
-        if !self
-            .manifest(app_id)
-            .is_some_and(|manifest| manifest.grants(capability))
-        {
-            return GrantCheck::NotDeclared;
+        if let Err(check) = self.check_live_grant_declaration(app_id, app_session_id, capability) {
+            return check;
         }
         match self.consent(app_id, capability) {
-            Some(GrantDecision::Allow) if !launch_only => GrantCheck::Granted,
+            Some(GrantDecision::Allow) => GrantCheck::Granted,
             Some(GrantDecision::AllowOnce(session)) if session == app_session_id => {
                 GrantCheck::Granted
             }
             Some(GrantDecision::Deny) => GrantCheck::Denied,
             _ => GrantCheck::ConsentRequired,
         }
+    }
+
+    /// Validate the live launch and requested capability before evaluating
+    /// a caller's separately scoped consent.
+    pub fn check_live_grant_declaration(
+        &self,
+        app_id: AppId,
+        app_session_id: AppSessionId,
+        capability: &[u8],
+    ) -> Result<(), GrantCheck> {
+        if !self.is_live(app_id, app_session_id) {
+            return Err(GrantCheck::NotLive);
+        }
+        if !self
+            .manifest(app_id)
+            .is_some_and(|manifest| manifest.grants(capability))
+        {
+            return Err(GrantCheck::NotDeclared);
+        }
+        Ok(())
     }
 
     pub fn has_grant(
