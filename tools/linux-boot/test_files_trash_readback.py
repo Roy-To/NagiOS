@@ -15,7 +15,7 @@ class FilesTrashReadbackTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.tree = Path(scratch.name)
-        profile = self.tree / "profile-files-v1" / "fixture"
+        profile = self.tree / "profile-files-v1" / "profile_fixture"
         self.internal = profile / "root" / ".nagi-files"
         self.trash = self.internal / "trash"
         self.rows = []
@@ -26,8 +26,9 @@ class FilesTrashReadbackTests(unittest.TestCase):
             self.rows.append(
                 f"{rid:032x}\t100\td\t-\t{name.encode().hex()}\t{stored.encode().hex()}\n"
             )
-        (profile / "files-root.v2").write_text(
-            "NAGI-FILES-PROFILE-2\n0000000000000001\nfixture\nprincipal\n"
+        self.reservation = profile / "files-root.v2"
+        self.reservation.write_text(
+            "NAGI-FILES-PROFILE-2\n0000000000000001\nprofile_fixture\nuser:1\n"
             "000000000000000a\n" + "1" * 64 + "\n"
         )
         self.index = self.internal / "trash-index-v1"
@@ -62,6 +63,18 @@ class FilesTrashReadbackTests(unittest.TestCase):
             self.assertEqual(captured, _read_fixture(self.tree, captured.volume_id))
             self.assertEqual(len(captured.volume_id), 16)
             self.assertEqual(sha256(image.read_bytes()).digest(), digest)
+
+    def test_reservation_accepts_owner_labels_and_rejects_invalid_principals(self):
+        original = self.reservation.read_text()
+        for valid in ("user:1", "user:profile.fixture"):
+            with self.subTest(valid=valid):
+                self.reservation.write_text(original.replace("user:1", valid))
+                self.assertEqual(len(_read_fixture(self.tree, b"volume").entries), 2)
+        for invalid in ("user:/fixture", "user:bad name", "user:" + "a" * 124, ""):
+            with self.subTest(invalid=invalid):
+                self.reservation.write_text(original.replace("user:1", invalid))
+                with self.assertRaises(DataError):
+                    _read_fixture(self.tree, b"volume")
 
     def test_index_removal_without_directory_removal_is_rejected(self):
         self.index.write_text(self.rows[1])

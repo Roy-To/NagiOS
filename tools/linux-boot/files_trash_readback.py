@@ -44,14 +44,14 @@ def _read(parent: Path, name: str, limit: int) -> bytes:
 def _read_fixture(tree: Path, volume_id: bytes) -> FilesTrashReadback:
     profiles = _directory(tree, "profile-files-v1")
     names = [path.name for path in profiles.iterdir()]
-    if len(names) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", names[0]):
+    if len(names) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", names[0]):
         raise DataError("expected exactly one Files fixture profile")
     profile = _directory(profiles, names[0])
     reservation = _read(profile, "files-root.v2", 512)
     fields = reservation.decode("ascii").splitlines()
     if (len(fields) != 6 or fields[0] != "NAGI-FILES-PROFILE-2"
             or fields[2] != profile.name or not re.fullmatch(r"[0-9a-f]{16}", fields[1])
-            or not re.fullmatch(r"[A-Za-z0-9_-]+", fields[3])
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", fields[3])
             or not re.fullmatch(r"[0-9a-f]{16}", fields[4])
             or not re.fullmatch(r"[0-9a-f]{64}", fields[5])):
         raise DataError("invalid Files root reservation in fixture")
