@@ -272,8 +272,61 @@ def files_search_prompt(frame: bytes, *, allow_focused: bool = False) -> bool:
     )
 
 
+def files_ascii_glyphs() -> dict[str, tuple[int, ...]]:
+    # The Files surface uses this same tracked 7x9, MSB-first ASCII table.
+    font = Path(__file__).resolve().parents[2] / "user/nagi-init/src/font_japanese_generated.rs"
+    table = font.read_text().split("const APP_SMALL_ASCII_GLYPHS_7X9:", 1)[1].split("];", 1)[0]
+    return {
+        chr(int(character, 16)): tuple(int(row, 16) for row in re.findall(r"0x[0-9a-f]+", rows))
+        for character, rows in re.findall(r"\(\s*(0x[0-9a-f]+),\s*\[([^\]]+)\]", table)
+    }
+
+
+def files_search_caption(
+    pixel: Callable[[int, int], bytes],
+    glyphs: dict[str, tuple[int, ...]],
+    text: str,
+    top: int,
+    *,
+    full_row: bool = False,
+) -> bool:
+    ink = bytes((77, 94, 101))
+    canvas = bytes((243, 247, 247))
+    width = 308 if full_row else len(text) * 7
+    for row in range(9):
+        expected = [
+            ink if glyphs[character][row] & (1 << (6 - column)) else canvas
+            for character in text for column in range(7)
+        ]
+        expected.extend([canvas] * (width - len(expected)))
+        if any(pixel(6 + column, top + row) != color for column, color in enumerate(expected)):
+            return False
+    return True
+
+
+def files_search_reply(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], *, target: str | None = None,
+    denied: bool = False,
+) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    # In the 320x200 owner view the normal pointer strip uses 40 pixels,
+    # leaving 160. The overlay uses 16 pixels for its caption and 12 per row.
+    if target is not None:
+        return (
+            files_search_caption(pixel, glyphs, "Top search results", 134, full_row=True)
+            and files_search_caption(pixel, glyphs, target, 146, full_row=True)
+        )
+    if denied:
+        # The full permission sentence exceeds the caption width.
+        return files_search_caption(pixel, glyphs, "You do not have permission", 146)
+    return files_search_caption(pixel, glyphs, "No matching files or folders", 146, full_row=True)
+
+
 def files_search_consent(s: Scenario) -> dict[str, bool]:
     target = "m23-seed"
+    glyphs = files_ascii_glyphs()
     guest = s.boot()
 
     def submit(query: str) -> None:
@@ -295,11 +348,11 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         s.shot(guest, stage + "-files", "Files reopened")
 
     def result(stage: str) -> bytes:
-        frame = s.shot(guest, stage, "Files search reply")
+        s.shot(guest, stage, "Files search reply")
         ppm = guest.ppm_frame()
         if files_search_prompt(ppm) or files_search_prompt(ppm, allow_focused=True):
             raise FlowError(f"unexpected search confirmation at {stage}")
-        return frame
+        return ppm
 
     try:
         s.register(guest)
@@ -346,10 +399,16 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         observe_prompt("search-new-launch")
         guest.keys("esc")
         return {
-            "M23.06 denial and a nonmatching authorized query differ from the match": (
-                matched != denied and matched != unmatched and denied != unmatched
+            "M23.06 the dismissed search shows denial": files_search_reply(denied, glyphs, denied=True),
+            "M23.06 allowed search displays the fixture in the result row": (
+                files_search_reply(matched, glyphs, target=target)
             ),
-            "M23.06 the authorized match repeats without another prompt": matched == repeated,
+            "M23.06 the nonmatching authorized query shows no results": files_search_reply(
+                unmatched, glyphs
+            ),
+            "M23.06 the authorized match repeats without another prompt": (
+                files_search_reply(repeated, glyphs, target=target)
+            ),
             "M23.06 allow-once does not carry across Files launches": True,
         }
     finally:

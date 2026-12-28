@@ -43,6 +43,18 @@ def search_prompt_frame(focused=28, *, capability_caption=True, button_y=105):
     return b"P6\n320 200\n255\n" + pixels
 
 
+def search_reply_frame(*lines):
+    glyphs = scenarios.files_ascii_glyphs()
+    pixels = bytearray(bytes((243, 247, 247)) * 320 * 200)
+    for top, message in lines:
+        for cell, character in enumerate(message):
+            for y, row in enumerate(glyphs[character]):
+                for x in range(7):
+                    if row & (64 >> x):
+                        offset = ((top + y) * 320 + 6 + cell * 7 + x) * 3
+                        pixels[offset:offset + 3] = bytes((77, 94, 101))
+    return b"P6\n320 200\n255\n" + pixels
+
 class FilesSearchConsentTests(unittest.TestCase):
     def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
         deny = search_prompt_frame()
@@ -58,40 +70,39 @@ class FilesSearchConsentTests(unittest.TestCase):
         ):
             self.assertFalse(scenarios.files_search_prompt(other))
 
-    def scenario(self):
+    def scenario(self, *, matched=None, reopened=None):
         fixture = Mock()
-        frames = {
-            "search-denied": b"denied",
-            "search-match": b"match",
-            "search-no-match": b"no-match",
-            "search-match-repeated": b"match",
-        }
-        fixture.shot.side_effect = lambda guest, stage, description: frames.get(stage, b"other")
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
+        result = search_reply_frame((134, "Top search results"), (146, "m23-seed"))
+        rejected = search_reply_frame((146, "You do not have permission"))
+        empty = search_reply_frame((146, "No matching files or folders"))
         fixture.boot.return_value.ppm_frame.side_effect = [
-            deny, b"other", deny, allow, b"other", b"other", b"other", deny,
+            deny, rejected, deny, allow, result if matched is None else matched,
+            empty, result, deny if reopened is None else reopened,
         ]
-        return fixture, frames
+        return fixture
 
     def test_checks_deny_allow_once_and_confirm_again_after_reopen(self):
-        fixture, _ = self.scenario()
+        fixture = self.scenario()
         self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
         fixture.boot.assert_called_once_with()
         fixture.boot.return_value.stop.assert_called_once_with()
 
-    def test_rejects_a_match_indistinguishable_from_denial(self):
-        fixture, frames = self.scenario()
-        frames["search-denied"] = frames["search-match"]
-        self.assertFalse(all(scenarios.files_search_consent(fixture).values()))
+    def test_rejects_an_empty_result_when_the_query_text_is_visible(self):
+        empty = search_reply_frame((82, "m23-seed"), (134, "Top search results"))
+        fixture = self.scenario(matched=empty)
+        result = scenarios.files_search_consent(fixture)
+        self.assertFalse(result["M23.06 allowed search displays the fixture in the result row"])
+
+    def test_rejects_a_different_name_in_the_same_result_row(self):
+        other = search_reply_frame((134, "Top search results"), (146, "m23-reed"))
+        fixture = self.scenario(matched=other)
+        result = scenarios.files_search_consent(fixture)
+        self.assertFalse(result["M23.06 allowed search displays the fixture in the result row"])
 
     def test_missing_reopened_prompt_fails_and_still_stops_the_guest(self):
-        fixture, _ = self.scenario()
-        deny = search_prompt_frame()
-        allow = search_prompt_frame(156)
-        fixture.boot.return_value.ppm_frame.side_effect = [
-            deny, b"other", deny, allow, b"other", b"other", b"other", b"other",
-        ]
+        fixture = self.scenario(reopened=b"invalid")
         with self.assertRaisesRegex(scenarios.FlowError, "search-new-launch"):
             scenarios.files_search_consent(fixture)
         fixture.boot.return_value.stop.assert_called_once_with()
