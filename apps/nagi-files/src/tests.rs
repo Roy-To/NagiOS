@@ -293,6 +293,7 @@ impl FilesystemProvider for ScopedProbeProvider {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn ordinary_files_dispatch_cannot_permanently_delete() {
     use crate::owner_channel::{dispatch, Reply, Request};
