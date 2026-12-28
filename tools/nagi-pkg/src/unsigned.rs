@@ -1,11 +1,16 @@
 //! Host-only projection of a single third-party SDK payload to unsigned XAPP v1.
+//!
+//! Before creating a new output file, decode the buffer and compare the projected
+//! manifest and original payload. No additional sections or grants are allowed.
+//! This checks serialization only. Payload semantics and runtime compatibility
+//! require separate validation.
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
 use nagi_package::{
-    build_xapp, PackageView, MAX_ENTRY_BYTES, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_PACKAGE_BYTES,
-    MAX_VERSION_BYTES,
+    build_xapp, PackageManifest, PackageView, MAX_ENTRY_BYTES, MAX_ID_BYTES, MAX_NAME_BYTES,
+    MAX_PACKAGE_BYTES, MAX_VERSION_BYTES,
 };
 use nagi_sdk::app_contract::{AppManifestContract, AppOrigin};
 
@@ -56,17 +61,48 @@ fn project(app: &AppManifestContract<'_>) -> Result<String, String> {
     ))
 }
 
+// Compare the decoded container against the original projection and input,
+// before creating any output. This is not a trust or launch check.
+fn verify(
+    package: PackageView<'_>,
+    expected: PackageManifest,
+    payload: &[u8],
+) -> Result<(), String> {
+    let actual = package.manifest();
+    for (field, matches) in [
+        ("id", actual.id() == expected.id()),
+        ("name", actual.name() == expected.name()),
+        ("version", actual.version() == expected.version()),
+        ("entry", actual.entry() == expected.entry()),
+        (
+            "surfaces",
+            actual.supports_surfaces() == expected.supports_surfaces(),
+        ),
+        ("payload", package.executable() == payload),
+        ("resources", package.resources().is_empty()),
+        ("schemas", package.schemas().is_empty()),
+        ("license", package.license().is_empty()),
+        ("signature", package.signature().is_empty()),
+        ("grants", actual.grants().next().is_none()),
+    ] {
+        if !matches {
+            return Err(format!("verify XAPP: {field} mismatch"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build(manifest: &Path, payload: &Path, output: &Path) -> Result<(), String> {
     let metadata = with_manifest_contract(manifest, project)?;
+    let expected =
+        PackageManifest::parse(metadata.as_bytes()).map_err(|e| format!("project XAPP: {e:?}"))?;
     let bytes =
         read_bounded_file(payload, MAX_PACKAGE_BYTES).map_err(|e| format!("read payload: {e}"))?;
     let mut buf = vec![0; MAX_PACKAGE_BYTES];
     let size = build_xapp(metadata.as_bytes(), &bytes, &[], &[], &[], &[], &mut buf)
         .map_err(|e| format!("encode XAPP: {e:?}"))?;
     let package = PackageView::parse(&buf[..size]).map_err(|e| format!("verify XAPP: {e:?}"))?;
-    if !package.signature().is_empty() || package.manifest().grants().next().is_some() {
-        return Err("unexpected signature or grant".into());
-    }
+    verify(package, expected, &bytes)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -123,6 +159,89 @@ mod tests {
     }
 
     #[test]
+    fn verify_rejects_well_formed_substitutions_before_writing() {
+        let metadata = "id=app\nname=Demo\nversion=1\nentry=demo\n";
+        let expected = PackageManifest::parse(metadata.as_bytes()).unwrap();
+        let mut output = vec![0; MAX_PACKAGE_BYTES];
+        for (field, from, to) in [
+            ("id", "id=app", "id=bad"),
+            ("entry", "entry=demo", "entry=other"),
+            ("name", "Demo", "Other"),
+            ("version", "version=1", "version=2"),
+            ("surfaces", "", "surfaces=compact\n"),
+            ("payload", "", ""),
+            ("grants", "", "grant=storage.read\n"),
+            ("resources", "", ""),
+            ("schemas", "", ""),
+            ("license", "", ""),
+            ("signature", "", ""),
+        ] {
+            let changed = if from.is_empty() {
+                format!("{metadata}{to}")
+            } else {
+                metadata.replace(from, to)
+            };
+            let section = |name| if field == name { &b"x"[..] } else { &[] };
+            let size = build_xapp(
+                changed.as_bytes(),
+                if field == "payload" { b"bad" } else { b"abc" },
+                section("resources"),
+                section("schemas"),
+                section("license"),
+                if field == "signature" { &[0; 64] } else { &[] },
+                &mut output,
+            )
+            .unwrap();
+            let view = PackageView::parse(&output[..size]).unwrap();
+            assert_eq!(
+                verify(view, expected, b"abc").unwrap_err(),
+                format!("verify XAPP: {field} mismatch")
+            );
+        }
+    }
+
+    #[test]
+    fn exact_total_limit_and_input_preservation() {
+        let root = std::env::temp_dir().join(format!("nagi-size-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let manifest = root.join("manifest.json");
+        let payload = root.join("payload");
+        let output = root.join("output");
+        let copy = root.join("copy");
+        let original = sample().to_string();
+        fs::write(&manifest, &original).unwrap();
+        fs::write(&payload, [255]).unwrap();
+        assert!(build(&manifest, &payload, &manifest).is_err());
+        assert!(build(&manifest, &payload, &payload).is_err());
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+        assert_eq!(fs::read(&payload).unwrap(), [255]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&payload, &output).unwrap();
+            assert!(build(&manifest, &payload, &output).is_err());
+            assert_eq!(fs::read(&payload).unwrap(), [255]);
+            fs::remove_file(&output).unwrap();
+        }
+        build(&manifest, &payload, &output).unwrap();
+        let overhead = fs::read(&output).unwrap().len() - 1;
+        fs::remove_file(&output).unwrap();
+        let limit = MAX_PACKAGE_BYTES - overhead;
+        fs::write(&payload, vec![255; limit + 1]).unwrap();
+        assert!(build(&manifest, &payload, &output).is_err());
+        assert!(!output.exists());
+        fs::write(&payload, vec![255; limit]).unwrap();
+        build(&manifest, &payload, &output).unwrap();
+        build(&manifest, &payload, &copy).unwrap();
+        let bytes = fs::read(&output).unwrap();
+        assert_eq!(bytes.len(), MAX_PACKAGE_BYTES);
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        for path in [output, copy, payload, manifest] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn level_zero_round_trip_and_rejections() {
         let root = std::env::temp_dir().join(format!("nagi-pkg-build-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -167,6 +286,14 @@ mod tests {
             assert!(run().is_err(), "{pointer}");
             assert!(!output.exists());
         }
+        let mut resources = sample();
+        resources["resources"] = json!([
+            {"id":"icons.first", "uri":"appres://icons/first.svg"},
+            {"id":"icons.second", "uri":"appres://icons/second.svg"}
+        ]);
+        fs::write(&manifest, resources.to_string()).unwrap();
+        assert!(run().unwrap_err().contains("only a single payload"));
+        assert!(!output.exists());
         fs::write(&manifest, sample().to_string()).unwrap();
         for size in [0, MAX_PACKAGE_BYTES, MAX_PACKAGE_BYTES + 1] {
             fs::write(&payload, vec![0; size]).unwrap();
