@@ -8,12 +8,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind, VerticalWheel,
 };
+use nagi_history::activity::EventId;
 use nagi_home_owner_channel::HomeApp as OwnerApp;
 use nagi_model::AppId;
 use nagi_ui::interaction::KeyCode;
@@ -22,13 +23,18 @@ use crate::home::HomeData;
 use crate::registry::{
     AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
+use crate::search::{
+    ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate, SearchCategory,
+    SearchIdentity, SearchProvider, SearchQuery, SearchText,
+};
 use crate::surface::{
     draw_home_with_targets, draw_with_targets, FooterTarget, RowTarget, SearchImage,
 };
 use crate::{
-    AppRegistry, CapabilityContext, CapabilityId, HomeController, HomeDataSource, HomeError,
-    HomeKeyAction, HomeScreen, Locale, LocalizationCatalog, RegistryError, SearchContext,
-    SearchCoordinator, SearchKey, SearchKeyAction, SearchScreen, TypedAction,
+    ActionAvailability, AppRegistry, CapabilityContext, CapabilityId, HomeController,
+    HomeDataSource, HomeError, HomeKeyAction, HomeScreen, Locale, LocalizationCatalog,
+    RegistryError, SearchContext, SearchCoordinator, SearchKey, SearchKeyAction, SearchScreen,
+    TypedAction,
 };
 
 mod keys;
@@ -328,11 +334,57 @@ fn drive(
     }
 }
 
+struct LatestActivity {
+    locale: Locale,
+    event: Mutex<Option<EventId>>,
+}
+
+impl SearchProvider for LatestActivity {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderDescriptor {
+            id: ProviderId::new("home.activity").expect("static provider ID"),
+            priority: 0,
+            required_capability: None,
+        }
+    }
+
+    fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchCandidate>, ProviderError> {
+        let event = *self.event.lock().map_err(|_| ProviderError::Unavailable)?;
+        Ok(event
+            .into_iter()
+            .map(|event_id| SearchCandidate {
+                identity: SearchIdentity::Activity(event_id),
+                category: SearchCategory::Activity,
+                text: SearchText {
+                    title: LocalizationCatalog.resolve("app.notes", self.locale),
+                    subtitle: Some(
+                        LocalizationCatalog.resolve("search.category.activity", self.locale),
+                    ),
+                    content: None,
+                    tags: vec!["Activity".to_owned()],
+                },
+                modified_at_unix_seconds: None,
+                workspace_ids: Vec::new(),
+                visibility_capability: None,
+                action: Some(SearchAction {
+                    action: TypedAction::OpenActivityEvent { event_id },
+                    required_capability: None,
+                    availability: ActionAvailability::Ready,
+                }),
+                preview: None,
+                is_fixture: false,
+            })
+            .collect())
+    }
+}
+
 struct Session {
     size: (u16, u16),
     locale: Locale,
     controller: HomeController,
     capabilities: CapabilityContext,
+    activity: Arc<LatestActivity>,
+    activity_due: bool,
     owner: Option<OwnerLink>,
     keys: Keys,
     home: HomeScreen,
@@ -360,11 +412,15 @@ impl Session {
         capabilities: CapabilityContext,
     ) -> Self {
         let app_search = AppSearchProvider::new(Arc::clone(&registry), false);
+        let activity = Arc::new(LatestActivity {
+            locale,
+            event: Mutex::new(None),
+        });
         let controller = HomeController::new(
             registry,
             Arc::new(NoWorkspaces),
             Arc::new(SearchCoordinator::new(PROVIDER_TIMEOUT, MAX_RESULTS)),
-            vec![Arc::new(app_search)],
+            vec![Arc::new(app_search), activity.clone()],
             false,
         );
         Self {
@@ -372,6 +428,8 @@ impl Session {
             locale,
             controller,
             capabilities,
+            activity,
+            activity_due: false,
             owner,
             keys: Keys::default(),
             home: HomeScreen::new(locale),
@@ -398,6 +456,19 @@ impl Session {
         // The first picture shows the list, or that it could not be read.
         if !self.drawn && self.owner.as_ref().is_some_and(OwnerLink::is_waiting) {
             return None;
+        }
+        // Ask only when the user searches for Activity. Ordinary app searches
+        // never wait for or disclose a request for Activity in the background.
+        let activity_requested = self.search.as_ref().is_some_and(|search| {
+            let query = search.query().trim();
+            query.eq_ignore_ascii_case("activity")
+                || query == LocalizationCatalog.resolve("search.category.activity", self.locale)
+        });
+        if self.activity_due && activity_requested {
+            if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.is_waiting()) {
+                self.activity_due = false;
+                owner.ask_for_activity();
+            }
         }
         if std::mem::take(&mut self.search_due) {
             self.run_search();
@@ -457,6 +528,13 @@ impl Session {
                 self.read_apps();
                 // Search may have been opened during the wait, without apps.
                 self.search_due = self.search.is_some();
+            }
+            owner::Event::ActivitySettled(event) => {
+                if let Ok(mut current) = self.activity.event.lock() {
+                    *current = event.and_then(|event| EventId::new(event).ok());
+                }
+                self.search_due = self.search.is_some();
+                self.draw_due = true;
             }
             owner::Event::Opened => return Some(SessionEnd::Opened),
             owner::Event::NotOpened(app_id) => self.show_not_opened(app_id),
@@ -605,7 +683,11 @@ impl Session {
             HomeKeyAction::OpenSearch(_) => {
                 let mut search = SearchScreen::new(self.locale);
                 search.set_surface(self.size.0, self.size.1);
+                if let Ok(mut event) = self.activity.event.lock() {
+                    *event = None;
+                }
                 self.search = Some(search);
+                self.activity_due = self.owner.is_some();
             }
             HomeKeyAction::Launch(action) => return self.open(action),
             HomeKeyAction::Close => return Some(SessionEnd::Closed),
@@ -642,15 +724,32 @@ impl Session {
     }
 
     fn open(&mut self, action: TypedAction) -> Option<SessionEnd> {
-        let TypedAction::LaunchApp { app_id } = action else {
-            return Some(SessionEnd::Action(action));
-        };
         let Some(owner) = self.owner.as_mut() else {
             return Some(SessionEnd::Action(action));
         };
-        // Until the owner answers, Home stays usable and asks nothing else.
-        if !owner.is_waiting() && !owner.ask_to_open(app_id) {
-            self.show_not_opened(app_id);
+        if owner.is_waiting() {
+            return None;
+        }
+        match action {
+            TypedAction::LaunchApp { app_id } => {
+                if !owner.ask_to_open(app_id) {
+                    self.show_not_opened(app_id);
+                }
+            }
+            TypedAction::OpenActivityEvent { event_id } => {
+                if let Ok(mut event) = self.activity.event.lock() {
+                    if *event != Some(event_id) {
+                        return None;
+                    }
+                    *event = None;
+                } else {
+                    return None;
+                }
+                if !owner.ask_to_open_activity(event_id.get()) {
+                    self.show_not_opened(AppId::from_identifier(b"org.nagi.notes"));
+                }
+            }
+            _ => return Some(SessionEnd::Action(action)),
         }
         None
     }
@@ -659,6 +758,76 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_opens_only_the_activity_event_projected_by_the_owner() {
+        use nagi_home_owner_channel::{HomeOperation, HomeResult, OwnerEnd};
+
+        let (home, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (sender, answers) = mpsc::sync_channel(4);
+        let owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::JaJp,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut end = OwnerEnd::new();
+        let receive = |session: &mut Session| {
+            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected an owner answer");
+            };
+            session.receive_answer(answer)
+        };
+
+        assert!(session.settle().is_none());
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(&mut pid_one, &HomeResult::Apps { apps: Vec::new() })
+            .unwrap();
+        assert_eq!(receive(&mut session), None);
+        assert!(session.settle().is_some());
+
+        assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+        session.search.as_mut().unwrap().set_query("Activity");
+        session.search_due = true;
+        assert!(session.settle().is_some());
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::LatestActivity
+        );
+        end.reply(&mut pid_one, &HomeResult::LatestNotesEdit { event_id: 42 })
+            .unwrap();
+        assert_eq!(receive(&mut session), None);
+        assert!(session.settle().is_some());
+        assert_eq!(session.search.as_ref().unwrap().frame().rows.len(), 1);
+        assert_eq!(
+            session.open(TypedAction::OpenActivityEvent {
+                event_id: EventId::new(99).unwrap()
+            }),
+            None
+        );
+        assert_eq!(
+            session.apply_to_search(Press::Navigation(KeyCode::ArrowDown)),
+            None
+        );
+        assert!(session.settle().is_some());
+        assert_eq!(
+            session.apply_to_search(Press::Navigation(KeyCode::Enter)),
+            None
+        );
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenActivity { event_id: 42 }
+        );
+        end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+        assert_eq!(receive(&mut session), Some(SessionEnd::Opened));
+        assert!(!session.owner.take().unwrap().finish());
+    }
 
     #[test]
     fn home_wheel_reveals_an_app_beyond_the_drawn_rows_without_opening_it() {
