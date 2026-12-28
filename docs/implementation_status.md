@@ -141,6 +141,18 @@ Contract and workflow coverage was added in
 adapters were updated to match. The Host tests were not run in this update;
 product Linux and QEMU were not run.
 
+## Unsigned XAPP host tools — 2026-12-28
+
+Status: `PARTIAL`. The generic unsigned build synchronizes staged output
+before publishing it with a no-overwrite hard link. Tests cover partial
+writes, sync failure, competing publishers, cleanup and input preservation.
+Host inspection reports malformed headers, length mismatches and invalid
+metadata with bounded reads. A Linux x86-64 host passed 59 locked package
+tests, formatting, Clippy and the official Hello Nagi host round trip. The
+existing ELF size test requires Settings and Calendar artifacts. Reproduction
+commands are in [Unsigned XAPP builds](../tools/nagi-pkg/UNSIGNED.md).
+macOS host and Minagi target acceptance remain open.
+
 ## Packages and SDK — 2026-12-26
 
 Status: **PARTIAL for 0.2-M17/M21 package, SDK and notification authority;

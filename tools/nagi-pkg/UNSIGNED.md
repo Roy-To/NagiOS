@@ -97,9 +97,25 @@ A successful run exits zero and prints a JSON summary with
 
 The check compares both unsigned packaging paths against the actual NAPP
 from the SDK sample. The legacy sample has extra surface declarations and a
-license section, so the two containers need not be byte-identical. It also
-checks that a modified payload fails comparison and that a second build
-cannot overwrite the existing unsigned output.
+license section. The check also covers repeated builds, Unicode paths with
+spaces, read-only input files, malformed sample payloads, refusal to overwrite
+the generic build's output, and the exact and exceeded 1 MiB XAPP limit.
+On POSIX hosts without destination write access it tests a read-only directory.
 
-This runs the host tools only. It neither installs nor launches the sample.
-The Level 0 library still needs its own entrypoint payload.
+Run the package checks from the repository root on Linux or macOS:
+
+```sh
+rustup show
+cargo fetch --locked --manifest-path tools/nagi-pkg/Cargo.toml
+cargo test --locked --manifest-path tools/nagi-pkg/Cargo.toml --target-dir out/ndp-host/target
+cargo fmt --manifest-path tools/nagi-pkg/Cargo.toml -- --check
+cargo clippy --locked --manifest-path tools/nagi-pkg/Cargo.toml --target-dir out/ndp-host/target --all-targets -- -D warnings
+python3 -B tools/nagi-pkg/check_hello.py
+```
+
+On macOS, run on a local volume that supports hard links to verify publication,
+cleanup, and read-only directory behavior on that host. The workflow in
+`.github/workflows/ndp-developer-platform.yml` runs these package checks and
+the existing NDP host checks on Linux. The Level 0 library still needs its own
+entrypoint payload. Installation and launch on Minagi are separate target
+acceptance steps.
