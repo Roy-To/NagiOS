@@ -255,6 +255,14 @@ class Guest:
         finally:
             path.unlink(missing_ok=True)
 
+    def wait_for_home_notification(self, locale: str, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if has_home_notification(self.ppm_frame(), locale):
+                return
+            time.sleep(0.25)
+        raise FlowError("Home did not display both localized notification lines")
+
     def wait_for_dark_settings(self, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -301,6 +309,29 @@ class Guest:
                 self.process.kill()
                 self.process.wait()
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+
+
+HOME_NOTIFICATION_LINES = {
+    "en": ("Identity service", "The identity service is ready."),
+    "ja": ("本人確認サービス", "本人確認サービスの準備ができました。"),
+}
+
+
+def has_home_notification(frame: bytes, locale: str) -> bool:
+    pixel = l9_surface_pixels(frame)
+    if pixel is None or not all(pixel(319, y) == bytes((28, 36, 46)) for y in range(176, 200)):
+        return False
+    cell = 7 if locale == "en" else 10
+    title, body = HOME_NOTIFICATION_LINES[locale]
+    for line, top, ink in ((title, 178, bytes((241, 244, 248))),
+                           (body, 189, bytes((211, 221, 232)))):
+        painted = {
+            (x - 4) // cell
+            for y in range(top, top + 9) for x in range(4, 316) if pixel(x, y) == ink
+        }
+        if painted != {index for index, char in enumerate(line) if char != " "}:
+            return False
+    return True
 
 
 def home_footer_point(frame: bytes) -> tuple[int, int]:
@@ -414,12 +445,16 @@ class Flow:
                  pointer_launch: bool = False, include_home: bool = False,
                  source: str | None = None,
                  inventory_inputs: tuple[Path, Path] | None = None,
-                 bootstrap_recovery: bool = False, profile_settings: bool = False) -> None:
+                 bootstrap_recovery: bool = False, profile_settings: bool = False,
+                 home_notification_display: bool = False) -> None:
+        if home_notification_display and not (include_home and profile_settings):
+            raise ValueError("Home notification evidence requires Home and Profile Settings")
         self.bundle, self.output, self.locale = bundle, output, locale
         self.source = source
         self.inventory_inputs = inventory_inputs
         self.bootstrap_recovery = bootstrap_recovery
         self.profile_settings = profile_settings
+        self.home_notification_display = home_notification_display
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
@@ -508,8 +543,10 @@ class Flow:
         self.shot(guest, "unlock-after-sign-out", "Unlock after sign-out")
 
     def exercise_home(self, guest: Guest) -> None:
-        before = self.opened_app(guest, "home", "home", "Home opened", advance=True,
-                                 require_stable=True)
+        self.open_app(guest, "home", advance=True)
+        if self.home_notification_display:
+            guest.wait_for_home_notification(self.locale)
+        before = self.shot(guest, "home", "Home opened", require_stable=True)
         search_button = guest.home_footer()
         if self.pointer_launch:
             self.click_after_stable_frame(guest, search_button)
@@ -527,6 +564,8 @@ class Flow:
         # Home currently closes with Escape even when Search was used by pointer.
         guest.keys("esc")
         self.shot(guest, "home-closed", "Home closed with Escape", require_stable=True)
+        if self.home_notification_display and has_home_notification(guest.ppm_frame(), self.locale):
+            raise FlowError("the Home notification stayed visible after closing Home")
         self.home_close_input = "escape"
         self.home_search_observed = True
 
@@ -723,6 +762,10 @@ class Flow:
             else:
                 identity = evidence(self.bundle, expected_source)
             result.update(identity)
+            if self.home_notification_display:
+                build = json.loads((self.bundle / "build.json").read_text())
+                if build.get("home_notification_display") is not True:
+                    raise FlowError("the pinned bundle does not enable Home notifications")
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
             # Keep the original open so its inode cannot be recycled while
@@ -802,6 +845,8 @@ class Flow:
             if self.profile_settings:
                 saved, reopened = settings_readbacks
                 result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
+            if self.home_notification_display:
+                result["home_notification_display"] = True
             result["passed"] = True
         except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as error:
             result["passed"] = False
@@ -827,7 +872,8 @@ class Flow:
 def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     include_home: bool = False, source: str | None = None,
                     inventory_inputs: tuple[Path, Path] | None = None,
-                    bootstrap_recovery: bool = False, profile_settings: bool = False) -> dict:
+                    bootstrap_recovery: bool = False, profile_settings: bool = False,
+                    home_notification_display: bool = False) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     media_by_route = {}
@@ -837,12 +883,14 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     inventories = {}
     lifecycle = {}
     settings_by_route = {}
+    notification_by_route = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
         observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
                         include_home=include_home, source=source, inventory_inputs=inventory_inputs,
-                        bootstrap_recovery=bootstrap_recovery, profile_settings=profile_settings).run()
+                        bootstrap_recovery=bootstrap_recovery, profile_settings=profile_settings,
+                        home_notification_display=home_notification_display).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -876,6 +924,10 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 readback = observed.get("profile_settings")
                 require_profile_settings(readback, locale, paired=False)
                 settings_by_route[route] = readback
+            if home_notification_display:
+                if observed.get("home_notification_display") is not True:
+                    raise ValueError("missing Home notification display evidence")
+                notification_by_route[route] = True
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -897,6 +949,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
         paired["identity_lifecycle"] = lifecycle
     if profile_settings and paired["passed"]:
         paired["profile_settings"] = settings_by_route
+    if home_notification_display and paired["passed"]:
+        paired["home_notification_display"] = notification_by_route
     if include_home:
         paired["boot_media"] = media_by_route
         paired["criteria"] = criteria
@@ -925,7 +979,11 @@ def main() -> None:
                         help="seed the fresh Data clone with an interrupted bootstrap fixture")
     parser.add_argument("--profile-settings", action="store_true",
                         help="exercise Profile Settings and verify the saved choices across reboot")
+    parser.add_argument("--home-notification-display", action="store_true",
+                        help="verify the localized Home notification after changing Profile Settings")
     args = parser.parse_args()
+    if args.home_notification_display and not (args.include_home and args.profile_settings and args.both_inputs):
+        parser.error("--home-notification-display requires --include-home --profile-settings --both-inputs")
     if args.package_bootstrap_recovery and not args.package_inventory:
         parser.error("--package-bootstrap-recovery needs --package-inventory")
     inventory_inputs = tuple(path.resolve() for path in args.package_inventory) if args.package_inventory else None
@@ -935,7 +993,8 @@ def main() -> None:
         result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home,
                                  source=args.source, inventory_inputs=inventory_inputs,
                                  bootstrap_recovery=args.package_bootstrap_recovery,
-                                 profile_settings=args.profile_settings)
+                                 profile_settings=args.profile_settings,
+                                 home_notification_display=args.home_notification_display)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
         result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,

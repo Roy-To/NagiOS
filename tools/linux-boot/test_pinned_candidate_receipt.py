@@ -108,6 +108,27 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(result["release_accepted"])
 
+            display_path = path / "home-notification-display"
+            display_path.mkdir()
+            begin(display_path, source, "2" * 40, 101, 1)
+            display_build = dict(build, home_notification_display=True)
+            opts = dict(include_home=True, profile_settings=True, home_notification_display=True)
+            with self.assertRaisesRegex(ValueError, "each locale and input route"):
+                complete(display_path, 101, 1, "success", display_build, flows, pins, **opts)
+            for flow in flows.values():
+                flow["home_notification_display"] = {"keyboard": True, "pointer": True}
+            missing = deepcopy(flows)
+            del missing["ja"]["home_notification_display"]["pointer"]
+            with self.assertRaisesRegex(ValueError, "each locale and input route"):
+                complete(display_path, 101, 1, "success", display_build, missing, pins, **opts)
+            with self.assertRaisesRegex(ValueError, "missing its mode"):
+                complete(display_path, 101, 1, "success", build, flows, pins, **opts)
+            result = complete(display_path, 101, 1, "success", display_build, flows, pins, **opts)
+            self.assertEqual(result["home_notification_display"], {
+                locale: flows[locale]["home_notification_display"] for locale in flows
+            })
+            self.assertFalse(result["release_accepted"])
+
             path = path / "inventory"
             path.mkdir()
             begin(path, source, "2" * 40, 101, 1)
