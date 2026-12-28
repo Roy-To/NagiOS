@@ -42,6 +42,7 @@ fn storage_layout(kind: AppStorageKind) -> (&'static str, &'static str) {
         AppStorageKind::Calendar => ("profile-calendar-v1", "NAGI-CALENDAR-PROFILE-1"),
         AppStorageKind::Terminal => ("profile-terminal-v1", "NAGI-TERMINAL-PROFILE-1"),
         AppStorageKind::UserFiles => ("profile-files-v1", "NAGI-FILES-PROFILE-1"),
+        AppStorageKind::Activity => ("profile-activity-v1", "NAGI-ACTIVITY-PROFILE-1"),
         AppStorageKind::Notifications => {
             ("profile-notifications-v1", "NAGI-NOTIFICATIONS-PROFILE-1")
         }
@@ -176,7 +177,7 @@ pub(super) fn reserve(
                 },
             )?)
         }
-        AppStorageKind::Notifications => None,
+        AppStorageKind::Notifications | AppStorageKind::Activity => None,
         AppStorageKind::UserFiles => return Err(io::ErrorKind::InvalidInput.into()),
     };
     profile_root.sync_all()?;
@@ -2734,6 +2735,7 @@ mod tests {
             (Settings, "profile-settings-v1", "NAGI-SETTINGS-PROFILE-1"),
             (Calendar, "profile-calendar-v1", "NAGI-CALENDAR-PROFILE-1"),
             (Terminal, "profile-terminal-v1", "NAGI-TERMINAL-PROFILE-1"),
+            (Activity, "profile-activity-v1", "NAGI-ACTIVITY-PROFILE-1"),
             (
                 Notifications,
                 "profile-notifications-v1",

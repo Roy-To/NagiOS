@@ -40,6 +40,7 @@ pub enum AppStorageKind {
     Terminal,
     UserFiles,
     Notifications,
+    Activity,
 }
 
 /// Linux identity assigned to the only app currently allowed to receive the
@@ -462,6 +463,7 @@ pub struct AppStorageOwners {
     terminal: ProfileVolumeAppOwner,
     user_files: ProfileVolumeAppOwner,
     notifications: ProfileVolumeAppOwner,
+    activity: ProfileVolumeAppOwner,
 }
 
 impl AppStorageOwners {
@@ -473,6 +475,7 @@ impl AppStorageOwners {
             terminal: ProfileVolumeAppOwner::pending_for(AppStorageKind::Terminal),
             user_files: ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles),
             notifications: ProfileVolumeAppOwner::pending_for(AppStorageKind::Notifications),
+            activity: ProfileVolumeAppOwner::pending_for(AppStorageKind::Activity),
         }
     }
 
@@ -499,6 +502,11 @@ impl AppStorageOwners {
     /// The notification store is attached lazily by its same-Session PID 1 owner.
     pub fn notifications(&mut self) -> &mut ProfileVolumeAppOwner {
         &mut self.notifications
+    }
+
+    /// The authenticated Desktop owner attaches the Activity snapshot lazily.
+    pub fn activity(&mut self) -> &mut ProfileVolumeAppOwner {
+        &mut self.activity
     }
 
     pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 4] {
@@ -550,6 +558,7 @@ impl AppStorageOwners {
         result
             .and(transition(&mut self.user_files))
             .and(transition(&mut self.notifications))
+            .and(transition(&mut self.activity))
     }
 }
 
@@ -1038,6 +1047,13 @@ impl ProfileSnapshotStorage {
         bundle: ProfileVolumeNotesBundle,
     ) -> Result<Self, ProfileVolumeNotesOwnerError> {
         bundle.validate_kind(AppStorageKind::Notifications)?;
+        Self::open(bundle)
+    }
+
+    pub fn open_activity(
+        bundle: ProfileVolumeNotesBundle,
+    ) -> Result<Self, ProfileVolumeNotesOwnerError> {
+        bundle.validate_kind(AppStorageKind::Activity)?;
         Self::open(bundle)
     }
 
@@ -1588,6 +1604,11 @@ mod tests {
         owners.settings = attach(AppStorageKind::Settings, "settings", "profile");
         owners.calendar = attach(AppStorageKind::Calendar, "calendar", "profile");
         *owners.notifications() = attach(AppStorageKind::Notifications, "notifications", "profile");
+        *owners.activity() = attach(AppStorageKind::Activity, "activity", "profile");
+        assert!(matches!(
+            ProfileSnapshotStorage::open_activity(owners.notifications().issue_bundle().unwrap()),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
         assert!(matches!(
             ProfileSnapshotStorage::open_notifications(owners.calendar().issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
@@ -1627,7 +1648,16 @@ mod tests {
         first(&mut notifications, b"notifications");
         drop(notifications);
         let mut notifications = open_notifications(&mut owners);
+        let mut activity =
+            ProfileSnapshotStorage::open_activity(owners.activity().issue_bundle().unwrap())
+                .unwrap();
+        first(&mut activity, b"activity");
+        drop(activity);
+        let mut activity =
+            ProfileSnapshotStorage::open_activity(owners.activity().issue_bundle().unwrap())
+                .unwrap();
         for (storage, expected) in [
+            (&mut activity, &b"activity"[..]),
             (&mut notifications, &b"notifications"[..]),
             (&mut settings, &b"settings"[..]),
             (&mut calendar, &b"calendar"[..]),
@@ -1660,13 +1690,18 @@ mod tests {
         );
         let mut next = ProfileSnapshotStorage::open_notifications(next_bundle).unwrap();
         first(&mut next, b"next notifications");
-        for storage in [&mut settings, &mut calendar, &mut notifications] {
+        for storage in [
+            &mut settings,
+            &mut calendar,
+            &mut notifications,
+            &mut activity,
+        ] {
             assert_eq!(
                 storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
                 Err(ProfileVolumeNotesOwnerError::Ended),
             );
         }
-        drop((settings, calendar, notifications, next, owners));
+        drop((settings, calendar, notifications, activity, next, owners));
         fs::remove_dir_all(path).unwrap();
     }
 
