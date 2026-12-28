@@ -2,6 +2,8 @@ name: NDP Developer Platform host checks
 
 # Runs only when Nagi Developer Platform (NDP) code, its tests or the tools its
 # tests read change. Host-only results: no Nagi target acceptance is implied.
+# tests/developer-platform/tooling/test_workflow_paths.py fails when a file the
+# checks read is missing below, or when the two `paths` lists differ.
 on:
   pull_request:
     branches: [main]
@@ -17,6 +19,8 @@ on:
       - user/nagi-ui/**
       - sdk/**
       - samples/**
+      # The pinned toolchain used to build the generated template.
+      - rust-toolchain.toml
       # Evidence cited by the NDP-08 tool table.
       - nagi
       - Cargo.toml
@@ -32,7 +36,7 @@ on:
       - user/nagi-home-search/**
       - user/nagi-init-package-provider/**
   push:
-    branches: [main, codex/ndp-host-integration-v2]
+    branches: [main, "codex/ndp-integration-*"]
     paths:
       - .github/workflows/ndp-developer-platform.yml
       - tools/nagi-developer-platform/**
@@ -45,6 +49,8 @@ on:
       - user/nagi-ui/**
       - sdk/**
       - samples/**
+      # The pinned toolchain used to build the generated template.
+      - rust-toolchain.toml
       # Evidence cited by the NDP-08 tool table.
       - nagi
       - Cargo.toml
@@ -90,7 +96,7 @@ jobs:
           PY
           clang --version | head -n 1
       - name: Install pinned host toolchain
-        run: rustup toolchain install nightly-2025-08-01 --profile minimal
+        run: rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt --component clippy
       - name: Put pinned toolchain on PATH
         run: echo "$HOME/.rustup/toolchains/nightly-2025-08-01-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
       - name: Build the real Manifest validator (locked)
@@ -98,6 +104,17 @@ jobs:
           cargo build --locked --manifest-path tools/nagi-pkg/Cargo.toml \
             --target-dir out/ndp-host/target
           test -x out/ndp-host/target/debug/nagi-pkg
+      - name: Run package unit and CLI integration tests (locked)
+        run: |
+          cargo test --locked --manifest-path tools/nagi-pkg/Cargo.toml \
+            --target-dir out/ndp-host/target
+      - name: Check package formatting and Clippy (locked)
+        run: |
+          cargo fmt --manifest-path tools/nagi-pkg/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path tools/nagi-pkg/Cargo.toml \
+            --target-dir out/ndp-host/target --all-targets -- -D warnings
+      - name: Round-trip the SDK Hello Nagi sample without launching it
+        run: python3 -B tools/nagi-pkg/check_hello.py
       - name: Run every NDP unittest directory
         run: |
           set -euo pipefail

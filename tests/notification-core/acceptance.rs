@@ -725,10 +725,12 @@ fn home_selects_one_visible_notification_in_the_callers_profile() {
         ),
     );
     let viewer = caller("A");
+    let before = store.load_attempts.get();
     let view = service
         .read_home_notification(&viewer, &locale())
         .unwrap()
         .unwrap();
+    assert_eq!(store.load_attempts.get(), before + 1);
     assert_eq!(view.id, urgent);
     assert!(view.title.starts_with("notify.test.title@ja-JP"));
     assert_eq!(
@@ -755,10 +757,12 @@ fn home_selects_one_visible_notification_in_the_callers_profile() {
         .borrow_mut()
         .denied
         .push(NotificationOperation::List);
+    let before_denied = store.load_attempts.get();
     assert_eq!(
         service.read_home_notification(&viewer, &locale()),
         Err(NotificationError::PermissionDenied)
     );
+    assert_eq!(store.load_attempts.get(), before_denied);
     shared.0.borrow_mut().denied.clear();
     service.dismiss(&viewer, first).unwrap();
     assert_eq!(service.read_home_notification(&viewer, &locale()), Ok(None));
@@ -4258,6 +4262,100 @@ fn reopening_preserves_notification_order_at_the_same_timestamp() {
 }
 
 #[test]
+fn home_keeps_unobserved_time_bound_rows_hidden_when_clock_continuity_is_unproven() {
+    let quota = StoreQuota::default();
+    let (mut service, adapters, clock, store, _) = make_service(quota);
+    let retained = publish(&mut service, "A", expiry_request(None));
+    clock.set(101);
+    let expiring = publish(&mut service, "A", expiry_request(Some(Timestamp(120))));
+    adapters.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(105)));
+    let deferred = publish(&mut service, "A", expiry_request(None));
+    let saved = store.snapshot("A").unwrap();
+    drop(service);
+
+    // The previous owner stopped at 101 without observing expiry at 120.
+    // On restart a wall clock rolled back to 110 would show the expiring row.
+    let mut persistence = TestStore::new(quota);
+    persistence.inner.inject_snapshot("A".into(), saved.clone());
+    let (mut reopened, _, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(110);
+    assert!(reopened.ui_view(&caller("A"), expiring, &locale()).is_ok());
+    assert!(reopened.ui_view(&caller("A"), deferred, &locale()).is_ok());
+
+    let visible = reopened
+        .read_home_without_clock_continuity(&caller("A"), &locale())
+        .unwrap()
+        .unwrap();
+    assert_eq!(visible.id, retained);
+    assert_eq!(after.snapshot("A").unwrap(), saved);
+    assert_eq!(after.commit_attempts.get(), 0);
+}
+
+#[cfg(feature = "snapshot-json")]
+#[test]
+fn home_expiry_is_durable_before_reopen_with_an_earlier_clock() {
+    let quota = StoreQuota::default();
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let still_visible = publish(&mut service, "A", expiry_request(None));
+    let expired = publish(&mut service, "A", expiry_request(Some(Timestamp(120))));
+    assert_eq!(
+        service.mark_read(&caller("A"), still_visible),
+        Ok(MutationOutcome::Changed)
+    );
+    publish(&mut service, "B", expiry_request(Some(Timestamp(120))));
+    let original = store.snapshot("A").unwrap();
+    let foreign = store.snapshot("B").unwrap();
+    let initial_commits = store.commit_attempts.get();
+
+    clock.set(119);
+    service
+        .read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(119))
+        .unwrap();
+    assert_eq!(store.commit_attempts.get(), initial_commits);
+
+    clock.set(120);
+    store.fail_next_commit.set(true);
+    assert_eq!(
+        service.read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(120)),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(store.snapshot("A").unwrap(), original);
+
+    let projected = service
+        .read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(120))
+        .unwrap()
+        .unwrap();
+    assert_eq!(projected.id, still_visible);
+    assert_eq!(projected.read_state, ReadState::Read);
+    let committed = store.snapshot("A").unwrap();
+    assert_eq!(committed.generation(), original.generation() + 1);
+    assert!(committed
+        .records()
+        .iter()
+        .all(|record| record.id() != expired));
+    assert_eq!(store.snapshot("B").unwrap(), foreign);
+
+    let bytes = snapshot_json::encode(&committed, |source| {
+        SafeSourceReference::new(source.clone()).map_err(|_| PersistenceError::Corrupt)
+    })
+    .unwrap();
+    let reopened =
+        snapshot_json::decode(&bytes, |_, source| Ok(source.as_str().to_string())).unwrap();
+    let mut persistence = TestStore::new(quota);
+    persistence.inner.inject_snapshot("A".into(), reopened);
+    let (mut restarted, _, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(110);
+    assert_eq!(
+        restarted.read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(110)),
+        Ok(Some(projected))
+    );
+    assert_eq!(after.commit_attempts.get(), 0);
+    assert_eq!(after.snapshot("A").unwrap(), committed);
+}
+
+#[test]
 fn notification_that_expires_while_stopped_stays_hidden_after_reopen() {
     let quota = StoreQuota::default();
     let (mut service, shared, _, store, _) = make_service(quota);
@@ -4331,4 +4429,187 @@ fn notification_that_expires_while_stopped_stays_hidden_after_reopen() {
         .is_empty());
     assert_eq!(after_restart.snapshot("A"), Some(cleaned));
     assert_eq!(after_restart.commit_attempts.get(), 0);
+}
+
+#[cfg(feature = "snapshot-json")]
+#[test]
+fn json_body_preserves_notification_operations_on_reopen() {
+    use nagi_model::ObjectId;
+    use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+
+    #[derive(Default)]
+    struct OwnerSnapshot(Option<Snapshot>);
+
+    impl SnapshotStorage for OwnerSnapshot {
+        type Error = ();
+
+        fn read(&self, object: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+            assert_eq!(object, ObjectId(7));
+            Ok(self.0.clone())
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            object: ObjectId,
+            expected: Option<Revision>,
+            bytes: &[u8],
+        ) -> ConditionalWriteOutcome<Self::Error> {
+            assert_eq!(object, ObjectId(7));
+            let current = self.0.as_ref().map(|snapshot| snapshot.revision);
+            if expected != current {
+                return ConditionalWriteOutcome::Conflict {
+                    current_revision: current,
+                };
+            }
+            let revision = Revision::new(current.map_or(1, |previous| previous.get() + 1)).unwrap();
+            self.0 = Some(Snapshot::new(revision, bytes.to_vec()));
+            ConditionalWriteOutcome::Applied { revision }
+        }
+    }
+
+    fn resolve(kind: SourceKind, key: &SafeSourceReference) -> Result<String, CorruptionCode> {
+        if kind == SourceKind::Application && key.as_str() == "app.notes" {
+            Ok(key.as_str().into())
+        } else {
+            Err(CorruptionCode::IntegrityFailure)
+        }
+    }
+
+    type JsonFixtureService<'a> = NotificationService<
+        MockAdapters,
+        OwnerProfileNotificationStore<'a, OwnerSnapshot, String, String>,
+        FakeClock,
+        SequenceIds,
+        NullNotificationDiagnostics,
+    >;
+
+    fn service<'a>(media: &'a mut OwnerSnapshot, profile: &'a String) -> JsonFixtureService<'a> {
+        let quota = StoreQuota::default();
+        let codec = NotificationSnapshotCodec {
+            decode: |bytes| snapshot_json::decode(bytes, resolve),
+            encode: |snapshot| {
+                snapshot_json::encode(snapshot, |identity| {
+                    SafeSourceReference::new(identity).map_err(|_| PersistenceError::Corrupt)
+                })
+            },
+        };
+        let store = OwnerProfileNotificationStore::new(
+            OwnerNotificationSnapshot::new(media, ObjectId(7)),
+            profile,
+            quota,
+            StoreUsage::default(),
+            codec,
+        )
+        .unwrap();
+        NotificationService::new(
+            MockAdapters(Shared::new()),
+            store,
+            FakeClock::new(100),
+            SequenceIds::increasing(1),
+            NullNotificationDiagnostics,
+            quota,
+            PolicyFailureMode::Reject,
+        )
+        .unwrap()
+    }
+
+    let profile = String::from("A");
+    let mut media = OwnerSnapshot::default();
+    let id = {
+        let mut app = service(&mut media, &profile);
+        let id = app
+            .publish(
+                &caller("A"),
+                request(
+                    "app.notes",
+                    localized("notify.test.title"),
+                    sensitive_text("private fixture"),
+                    Priority::Normal,
+                    Some(Timestamp(150)),
+                    Some(GroupingKey::new("notes").unwrap()),
+                    vec![action("notes.open")],
+                ),
+            )
+            .unwrap()
+            .id;
+        assert_eq!(
+            app.query(&caller("A"), NotificationQuery::default())
+                .unwrap()[0]
+                .id,
+            id
+        );
+        assert_eq!(
+            app.mark_read(&caller("A"), id),
+            Ok(MutationOutcome::Changed)
+        );
+        id
+    };
+    let after_read = media.0.clone().unwrap();
+    let decoded = snapshot_json::decode(&after_read.bytes, resolve).unwrap();
+    assert_eq!(decoded.generation(), 2);
+    assert_eq!(decoded.records()[0].body(), &NotificationContent::Redacted);
+    assert_eq!(decoded.records()[0].expires_at(), Some(Timestamp(150)));
+    assert_eq!(
+        decoded.records()[0].actions()[0].id().as_str(),
+        "notes.open"
+    );
+    assert!(!String::from_utf8(after_read.bytes)
+        .unwrap()
+        .contains("private fixture"));
+
+    {
+        let mut reopened = service(&mut media, &profile);
+        let rows = reopened
+            .query(&caller("A"), NotificationQuery::default())
+            .unwrap();
+        assert_eq!((rows[0].id, rows[0].read_state), (id, ReadState::Read));
+        assert!(reopened
+            .query(&caller("B"), NotificationQuery::default())
+            .is_err());
+        assert_eq!(
+            reopened.dismiss(&caller("A"), id),
+            Ok(MutationOutcome::Changed)
+        );
+    }
+    let saved = media.0.unwrap();
+    let dismissed = snapshot_json::decode(&saved.bytes, resolve).unwrap();
+    assert_eq!(dismissed.generation(), 3);
+    assert_eq!(dismissed.records()[0].id(), id);
+    assert_eq!(
+        dismissed.records()[0].lifecycle(),
+        LifecycleState::Dismissed
+    );
+
+    let mut malformed: serde_json::Value = serde_json::from_slice(&saved.bytes).unwrap();
+    malformed["records"][0]["unknown"] = serde_json::Value::Bool(true);
+    assert_eq!(
+        snapshot_json::decode(&serde_json::to_vec(&malformed).unwrap(), resolve),
+        Err(CorruptionCode::MalformedSnapshot)
+    );
+}
+
+#[test]
+fn sequential_owner_scopes_keep_the_notification_id_source() {
+    let quota = StoreQuota::default();
+    let (service, _, _, _, _) = make_service(quota);
+    let notice = || {
+        request(
+            "app.notes",
+            public_text("Saved"),
+            public_text("Body"),
+            Priority::Normal,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+    let (service, first) = service.with_persistence(TestStore::new(quota), |scoped| {
+        scoped.publish(&caller("A"), notice()).unwrap().id
+    });
+    let (_, second) = service.with_persistence(TestStore::new(quota), |scoped| {
+        scoped.publish(&caller("A"), notice()).unwrap().id
+    });
+
+    assert_eq!(first.as_bytes(), &1u128.to_be_bytes());
+    assert_eq!(second.as_bytes(), &2u128.to_be_bytes());
 }

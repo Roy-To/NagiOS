@@ -56,8 +56,9 @@ Nagi OS全体の内部サービスの不存在を断定しない。`contract_onl
 
 ## 仮定（PROVISIONAL）
 
-- PT-01正規契約は未確定。今回の入力はPR #91 report v1の手書きfixtureであり、
-  本物のscannerからの接続成功とはしない。line・evidence等の仮定と上限は
+- PT-01正規契約は未確定。このディレクトリの試験の入力はPR #91 report v1の
+  手書きfixtureである。実scannerの出力での確認は`common/test_conformance.py`にある（自作fixture限定）。
+  line・evidence等の仮定と上限は
   [共通README](../common/README.md)に記録した。共通adapterは正本schemaではない。
 - `windows-api/windows-header/win32/windows-crt/dotnet`を未知候補のcategoryとして
   暫定使用する。実際のenum値の確認は残る。既知aliasはcategoryにかかわらず照合する。

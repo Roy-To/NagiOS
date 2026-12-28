@@ -1250,6 +1250,14 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
+        self.permanently_delete_with_admission(id, &mut || Ok(()))
+    }
+
+    fn permanently_delete_with_admission(
+        &mut self,
+        id: ResourceId,
+        admit: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
         let mut state = self.ensure_state()?;
         self.verify_trash_storage(&state)?;
         let index = state
@@ -1262,9 +1270,39 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.root
             .validate_tree_mounts(&trash_path)
             .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
-        self.root
-            .remove_path(&trash_path)
-            .map_err(|error| map_io_error(error).at(item.entry.original_location.clone()))?;
+        let live = self.root.metadata(&trash_path).map_err(map_io_error)?;
+        // The mount check above protects the Data volume. Only the inode
+        // half of ResourceId is stable if Linux renumbers it after reboot.
+        let expected_kind = match item.entry.kind {
+            EntryKind::File => FilesRootEntryKind::RegularFile,
+            EntryKind::Folder => FilesRootEntryKind::Directory,
+            _ => return Err(FilesError::new(FilesErrorKind::CorruptMetadata)),
+        };
+        if live.inode != item.entry.id.0 as u64 || live.kind != expected_kind {
+            return Err(FilesError::new(FilesErrorKind::CorruptMetadata)
+                .at(item.entry.original_location.clone()));
+        }
+        let mut denied = None;
+        let mut committed = false;
+        let removal = self.root.remove_path_with_admission(&trash_path, || {
+            if let Err(error) = admit() {
+                denied = Some(error);
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            committed = true;
+            Ok(())
+        });
+        if let Some(error) = denied {
+            return Err(error);
+        }
+        removal.map_err(|error| {
+            if committed {
+                FilesError::new(FilesErrorKind::PartialFailure)
+            } else {
+                map_io_error(error)
+            }
+            .at(item.entry.original_location.clone())
+        })?;
         let mut next_trash = state.trash.clone();
         next_trash.remove(index);
         let previous_tags = state.tags.remove(&id);
@@ -2509,16 +2547,59 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let sibling_id = with_files_service(root, rights.clone(), |files| {
+                let (folder_id, sibling_id) = with_files_service(root, rights.clone(), |files| {
                     let folder_entry = files.metadata(&folder).unwrap();
                     let sibling_entry = files.metadata(&sibling).unwrap();
                     let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
                     let (sibling_trash, _) = files.trash(&sibling_entry, Actor::User).unwrap();
                     let confirmation = files.request_permanent_delete(folder_trash.id).unwrap();
-                    files
-                        .confirm_permanent_delete(confirmation, Actor::User)
+                    let mut calls = 0;
+                    let revoked = files
+                        .confirm_permanent_delete_with_check(
+                            confirmation.clone(),
+                            Actor::User,
+                            || {
+                                calls += 1;
+                                Err(FilesError::new(FilesErrorKind::InvalidConfirmation))
+                            },
+                        )
+                        .unwrap_err();
+                    assert_eq!(revoked.kind, FilesErrorKind::InvalidConfirmation);
+                    assert_eq!(calls, 1);
+                    assert!(files.list_trash().unwrap().contains(&folder_trash));
+                    assert_eq!(
+                        files
+                            .confirm_permanent_delete(confirmation, Actor::User)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::InvalidConfirmation
+                    );
+                    (folder_trash.id, sibling_trash.id)
+                });
+
+                root.with_active_root(|view| {
+                    let trash_dir = internal_path(TRASH_DIR);
+                    let entries = view.list(&trash_dir).unwrap();
+                    assert_eq!(entries.len(), 2);
+                    let trashed_folder = entries
+                        .iter()
+                        .find(|entry| resource_id(entry.metadata) == folder_id)
                         .unwrap();
-                    sibling_trash.id
+                    let child = trash_dir.join(&trashed_folder.name).join("nested/remove.txt");
+                    assert_eq!(read_file(&view, &child).unwrap(), b"remove");
+                })
+                .unwrap();
+
+                with_files_service(root, rights.clone(), |files| {
+                    let confirmation = files.request_permanent_delete(folder_id).unwrap();
+                    let mut calls = 0;
+                    files
+                        .confirm_permanent_delete_with_check(confirmation, Actor::User, || {
+                            calls += 1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(calls, 1);
                 });
 
                 root.with_active_root(|view| {

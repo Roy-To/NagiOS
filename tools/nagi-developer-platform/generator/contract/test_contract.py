@@ -206,6 +206,27 @@ class Level0ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sdk_dependency(dict(ref, adapter="registry"), "app")
 
+    def test_external_dependency_is_pinned_to_a_full_commit(self):
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        inside, outside = preview(self.inputs), preview(dict(self.inputs, sdk_rev=revision))
+        self.assertIn('nagi-sdk = { git = "https://github.com/Roy-To/NagiOS", rev = "'
+                      + revision + '" }\n', outside["Cargo.toml"])
+        self.assertNotIn("path = \"..", outside["Cargo.toml"])
+        self.assertIn("full commit SHA", outside["README.md"])
+        self.assertNotIn("relative path into", outside["README.md"])
+        self.assertIn("relative path into", inside["README.md"])
+        self.assertEqual({path for path in inside if inside[path] != outside[path]},
+                         {"Cargo.toml", "README.md"})
+        for bad in ("main", "v0.1.0", revision[:12], revision.upper(), revision + "0",
+                    revision + "\n", None, 1):
+            with self.subTest(sdk_rev=repr(bad)), self.assertRaises(ValueError):
+                preview(dict(self.inputs, sdk_rev=bad))
+        with self.assertRaises(ValueError):
+            sdk_dependency(self.contract["externalSdkReference"], "app")
+        inner, outer = self.contract["sdkReference"], self.contract["externalSdkReference"]
+        self.assertEqual((inner["package"], inner["packageVersion"], "PROVISIONAL"),
+                         (outer["package"], outer["packageVersion"], outer["status"]))
+
     def test_output_inventory_is_explicit_deterministic_and_has_no_side_effects(self):
         before = copy.deepcopy(self.inputs)
         # Read-only preview must not acquire writer responsibilities.

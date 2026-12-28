@@ -41,6 +41,16 @@ UI_INVALID_FIXTURE = "ui_invalid"
 # See README.md in `evaluation/app_linux`.
 APP_LINUX_FIXTURE = "app_linux"
 APP_LINUX_API_PLATFORM = "linux"
+# PROVISIONAL C++ source fixture (NDP-A028): one small self-made Windows `.cpp` (std::string
+# plus Win32 calls). Only the Windows API diagnosis runs on it (its own handwritten
+# report-v1 snapshot); the Linux diagnosis and the UI checks are `unsupported`. Stage 2
+# builds approved portable C fixtures only, so the C++ input is `unsupported_language` and
+# no compiler starts. See README.md in `evaluation/windows_cpp`.
+CPP_FIXTURE = "windows_cpp"
+CPP_API_PLATFORM = "windows"
+CPP_API_BASENAME = "read_prefix_text"
+CPP_SOURCE = EVALUATION / CPP_FIXTURE / (CPP_API_BASENAME + ".cpp")
+CPP_EVIDENCE = API_EVIDENCE / CPP_FIXTURE / (CPP_API_BASENAME + ".report-v1.json")
 UI_PATHS = tuple(EVALUATION / "ui" / name for name in (
     "task_panel.ui", "gtk_minimal.ui", "gtk3_task_panel.ui", "gtk4_task_panel.ui",
     "xaml_minimal.xaml", "wpf_task_panel.xaml", "winui_task_panel.xaml",
@@ -59,7 +69,7 @@ UI_FIXTURE_PATHS = {
     UI_INVALID_FIXTURE: (EVALUATION / "ui_invalid" / "panel_layout.qml",),
 }
 FIXTURES = ("portable", "windows", "linux", "ui", MIXED_FIXTURE, APP_FIXTURE,
-            UI_UNSUPPORTED_FIXTURE, APP_LINUX_FIXTURE, UI_INVALID_FIXTURE)
+            UI_UNSUPPORTED_FIXTURE, APP_LINUX_FIXTURE, UI_INVALID_FIXTURE, CPP_FIXTURE)
 # Fixtures that reuse another fixture's API case: {fixture: the one platform it diagnoses}.
 APP_API_FIXTURES = {APP_FIXTURE: APP_API_PLATFORM, APP_LINUX_FIXTURE: APP_LINUX_API_PLATFORM}
 PORTABLE_TARGET = "portable-summary"
@@ -126,6 +136,9 @@ REASON_DESCRIPTIONS = {
     "timeout": "A tool exceeded its time limit.",
     "io_error": "A file system error occurred.",
     "invalid_xml": "The file is not valid XML.",
+    "unsupported_language": "The input source language is not supported by the host build "
+                            "stage; only approved C fixtures are built, so the C++ input "
+                            "was not compiled or run.",
 }
 # PROVISIONAL allowlist of reason codes that are intentionally shown as the code
 # alone. Empty today: every reason in the four fixture reports has a description.
@@ -211,7 +224,10 @@ def api_case_paths(fixture, platform):
     A platform fixture diagnoses its own case only; the mixed fixture diagnoses its one
     source for every platform in API_CASES, each with that platform's snapshot; the
     app_windows fixture diagnoses the windows case only and app_linux the linux case only.
+    The C++ fixture (NDP-A028) diagnoses its `.cpp` source for windows only.
     """
+    if fixture == CPP_FIXTURE:
+        return (CPP_SOURCE, CPP_EVIDENCE) if platform == CPP_API_PLATFORM else None
     if platform in API_CASES and (fixture == platform or (
             APP_API_FIXTURES.get(fixture) == platform)):
         # An app fixture reuses its platform case (same source and snapshot).
@@ -477,6 +493,10 @@ def stage2_diagnostic_details(diagnostics, names):
 
 
 def host_build(fixture):
+    if fixture == CPP_FIXTURE:
+        # PROVISIONAL (NDP-A028): fail closed. Stage 2 only builds the approved portable C
+        # fixture, so a C++ input is reported without reading it or starting any process.
+        return check("unsupported", "unsupported_language", (CPP_SOURCE,), {"sources": 1})
     if fixture != "portable":
         return check("unsupported", "no_approved_stage2_target_for_fixture")
     try:

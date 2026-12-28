@@ -14,7 +14,9 @@ project相対pathの完全一致allowlistを受け、変更不可の`Finding` tu
 `origin/codex/0.2-developer-tooling:tools/nagi-cli/src/porting.rs`（636行）を
 読み取りのみで確認し、出力schemaの事実だけを[`pr91_schema.json`](pr91_schema.json)
 （データ）に記録した。scannerのコードはコピーせず、nagi-cliはbuild・実行していない。
-実scannerの出力ではなく、ソースの出力規則から手で組んだfixtureによる適合検査である。
+当時は実scannerの出力ではなく、ソースの出力規則から手で組んだfixtureによる適合検査だった。
+2026-12-28に、mainへ移植したscannerの実出力（`scanner_*`）でもstrict検査と診断を確認した（host限定）。
+category別のtokenは移植後のscannerに合わせ、nagi-cliの単体テストが両者の一致を検査する。
 検査は`pt01_conformance.py`（`check_report`、偏差は固定code）と
 `adapt_report_v1(..., strict=True)`。既定はこれまで通りの寛容なprojection。
 
@@ -40,13 +42,23 @@ project相対pathの完全一致allowlistを受け、変更不可の`Finding` tu
   部分一致で、コメントや文字列中の出現も報告する。このため診断側のコメント・文字列除外は
   実reportでは作用せず、`no_code_evidence`にもならない（evidenceは常にtoken語彙）。
   コメント／文字列だけの出現かを後から判別するにはPT-01側の拡張（source位置の根拠）が必要。
-- **Windows rulesの到達性。** 実scannerのtoken語彙のうちWindows rulesに一致するのは
-  `CreateProcess`（今回`WIN-PROCESS`のaliasへ追加）と`CreateThread`のみ。
+- **rulesの到達性。** scannerのtoken語彙からWindows rulesに届くのは、`windows.h`、
+  `CreateFile`／`CreateFileA`／`CreateFileW`、`ReadFile`、`CreateProcess`、`CreateThread`。
   `WSAStartup`/`LoadLibrary(`/`_WIN32`はruleがなく`not_classified`になる。
-  CreateFileW/ReadFile/レジストリ/UI/CRT/.NETは実scannerが検出しないため、実reportからは
-  rulesへ到達しない（既存の`read_prefix`等は合成入力の試験）。
+  `WriteFile`・`CloseHandle`・レジストリ・UI・CRT・.NETは、scannerがまだ検出しない。
+  Linuxは`inotify_*`の呼び出しと`inotify_event`が`LNX-INOTIFY`に届く。`sys/inotify.h`などの
+  headerは、evidenceが`sys/`や`unistd.h`というtokenだけなので、ruleには届かない。
   scannerのcategoryにはWindows専用区分がなく、`windows_categories`は実在しない値のまま
-  （`unknown_api`は実reportでは出ない）。token→ruleの追加は別task（担当path内で可能だが範囲外）。
+  （`unknown_api`は実reportでは出ない）。
+- **追加したAPI名の照合。** 上の`windows.h`・`CreateFile*`・`ReadFile`・`inotify_*`は、
+  自作の`readFile()`などを拾わないよう、大文字小文字を区別する識別子単位で照合する
+  （headerだけは`#include`の対象名と、大文字小文字を無視して完全一致）。
+  そのためマクロや文字列から組み立てた名前は拾わない。コメント中の出現は従来どおり報告する。
+  それ以外のtokenは、従来の部分一致のまま。
+- **Rustのlink指定。** `build.rs`の`cargo:rustc-link-lib`（`cargo::`も同じ）と、ソースの
+  `#[link(...)]`を`os-contract`として報告する。library名は`dependencies`に載せず、ruleもないので
+  診断は`not_classified`になる。`cargo:rustc-link-arg`、`cargo:rustc-flags`、
+  `#[cfg_attr(..., link(...))]`、`.cargo/config.toml`での指定はまだ検出しない。
 - **truncatedの伝播。** `completeness(data)`で`analysis.truncated`は取得できるが、
   windows/linuxの診断出力にはまだ含めていない（出力形式を変えるため別判断）。
   truncatedなreportではfindingの不在は未使用を意味しない。
@@ -59,9 +71,8 @@ project相対pathの完全一致allowlistを受け、変更不可の`Finding` tu
 - 接続根拠はユーザーが今回指定したPR #91
   `codex/0.2-developer-tooling:tools/nagi-cli/src/porting.rs` と、worktree内の
   [開始記録](../../../../docs/development/co-developer-starter-kit/START_AUTHORIZATION.md)
-  にある過去の読取結果。今回は上記の通り実装を静的に読んで照合したが、実scannerは
-  build・実行していないため、実出力との直接接続試験はできていない。
-  正規PT-01入力は未確定。fixtureはsource規則から手で組んだものである。
+  にある過去の読取結果。NDP-04dでは実装を静的に読んで照合した。
+  実出力との接続は、自作fixture 3件（`scanner_*`）だけで確認している。
 - rootはobject、`schema_version` は整数`1`、`findings` はarrayと仮定する。
   findingは`category/path/line/evidence/review_status`の5項目を必須とする。
   categoryとreview_statusは1〜128文字のASCII識別子（英数と`_.:-`）、

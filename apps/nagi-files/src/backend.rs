@@ -349,6 +349,16 @@ pub trait FilesystemProvider {
         self.restore(id)
     }
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError>;
+
+    /// Admit the one-use operation at the provider's deletion boundary.
+    fn permanently_delete_with_admission(
+        &mut self,
+        id: ResourceId,
+        admit: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
+        admit()?;
+        self.permanently_delete(id)
+    }
 }
 
 #[cfg(test)]

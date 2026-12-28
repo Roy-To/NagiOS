@@ -154,6 +154,32 @@ manifest and no process starts; they are not evidence of the real validator. The
 that runs the real `nagi-pkg` is skipped with a reason when the binary is not built;
 a skip is not a pass. Host result only, not Nagi target acceptance.
 
+## Template build outside the repository
+
+`external_build.py` generates the Level 0 template into a private temporary directory,
+with the SDK pinned to a full commit SHA, and runs `cargo build --lib` there. It checks
+that the build resolved only `nagi-sdk` and `nagi-model` from that commit, then validates
+the generated Manifest with Stage 1.
+
+```sh
+python3 tools/nagi-developer-platform/validation/external_build.py              # no network
+python3 tools/nagi-developer-platform/validation/external_build.py --rev <SHA>  # real SDK repository
+```
+
+Without `--rev`, the commit comes from a temporary Git repository holding only the two
+public SDK crates of this checkout, including uncommitted changes. The generated
+`Cargo.toml` keeps the real repository URL. Cargo uses a temporary home directory, and
+caller settings such as `RUSTFLAGS` are not passed on.
+
+`status: passed` means that the build and the Manifest check passed. A missing Cargo, Git
+or `nagi-pkg` is `unavailable`. `package` stays `not_run` with `package_reason` set to
+`no_entrypoint_payload`. The template builds a library. It supplies no entrypoint
+artifact for [unsigned XAPP packaging](../../nagi-pkg/UNSIGNED.md).
+
+A separate host test passes the generator's manifest and synthetic bytes to
+`nagi-pkg build` and reads the container back with `nagi-pkg info`. It never
+executes those bytes or changes the template's package or target status.
+
 ## 仮定（PROVISIONAL）
 
 - Generator connection (NDP-09c): the default scaffold inputs and manifest file name are
@@ -214,7 +240,8 @@ From the checkout root, select `portable`, `windows`, `linux`, `ui`, `mixed`
 API + WPF XAML in one project), `ui_unsupported` (PROVISIONAL, one UI file in an
 unsupported format), `app_linux` (PROVISIONAL, Linux C API + GTK Builder XML in one
 project), `ui_invalid` (PROVISIONAL, one QML-like UI file that is not XML; its `ui_analysis`
-is `failed`, so the CLI exits 1) or `all`.
+is `failed`, so the CLI exits 1), `windows_cpp` (PROVISIONAL, one C++ `.cpp` source with
+Win32 calls; its Stage 2 is `unsupported` with `unsupported_language`, exit 0) or `all`.
 JSON is the default. Markdown summarizes the same report fields on stdout.
 
 ```sh
@@ -267,7 +294,7 @@ an unlisted reason stays code-only.
 
 **PROVISIONAL all-fixture matrix.** `--fixture all` runs `build_report` for
 `portable`, `windows`, `linux`, `ui`, `mixed` (NDP-A017), `app_windows` (NDP-A018) and
-`ui_unsupported` (NDP-A019), `app_linux` (NDP-A020) and `ui_invalid` (NDP-A021; the first four are unchanged and keep their order) and adds a fixture x check
+`ui_unsupported` (NDP-A019), `app_linux` (NDP-A020), `ui_invalid` (NDP-A021) and `windows_cpp` (NDP-A028; the first four are unchanged and keep their order) and adds a fixture x check
 overview.
 JSON has the same `version`, `approval`, `recorded_at`, `scope` and
 `target_acceptance` fields (`fixture` is `all`), the unchanged per-fixture
@@ -281,7 +308,7 @@ each unchanged single-fixture Markdown report. The exit code follows the
 existing rule over every check of every fixture: 1 if any check `failed`,
 0 for other completed runs, 2 for invalid arguments. Since `ui_invalid`
 (NDP-A021) has a `failed` check on purpose, `--fixture all` currently exits 1.
-Output is capped at the single-report limit times the number of fixtures (nine).
+Output is capped at the single-report limit times the number of fixtures (ten).
 
 Limits: the matrix only aggregates host runs of the self-made fixtures. A tool
 or compiler that is missing stays `not_run` and is never shown as passed. It is
@@ -479,6 +506,39 @@ reports, and 2 for invalid arguments.
   and `contracts/` are unchanged, no QML support is added, and the file is never loaded by
   Qt/QML, compiled, rendered or run. Host static reading only, not Nagi target acceptance
   (`target_acceptance` stays `not_run`), not a contract.
+- `windows_cpp` fixture (PROVISIONAL, NDP-A028; additive, the JSON and order of the nine
+  existing fixtures are unchanged and `windows_cpp` is appended last). Why: every fixture
+  source was C (`.c`), so how a C++ (`.cpp`) input appears in a whole report was not pinned.
+  `report.py` has a new fixture name `windows_cpp` and routing (`CPP_FIXTURE`, `CPP_SOURCE`,
+  `CPP_EVIDENCE`, one branch in `api_case_paths` and one in `host_build`): one self-made
+  file, `tests/developer-platform/evaluation/windows_cpp/read_prefix_text.cpp` (`std::string`,
+  `std::wstring`, `windows.h`, `CreateFileW`, `GetFileSizeEx`, `ReadFile`, `CloseHandle`;
+  provenance in its README), read through its own handwritten report-v1 snapshot
+  `tests/developer-platform/api/windows_cpp/read_prefix_text.report-v1.json` and the existing
+  Windows diagnosis; nothing was copied from or built for any external project. Pinned result
+  (`test_report_windows_cpp.py`, CLI exit code 0): `windows_diagnosis` is `passed` with five
+  rows (four `unsupported` rules and one unresolved row for `GetFileSizeEx`, a real Win32
+  API the bundled rules do not list), each with its line number, and Markdown `## API gaps`
+  lists them; `linux_diagnosis` and the UI checks are `unsupported`; `stage_2` is
+  `unsupported` with the new reason `unsupported_language` (input path = the `.cpp`,
+  `counts.sources` = 1, no `steps`, no `diagnostics`). Stage 2 fails closed: `host_build`
+  returns before reading targets, looking up `clang` or starting any process, and the digest
+  approval in `stage2.py` still covers only the portable C fixture. `REASON_DESCRIPTIONS`
+  gains `unsupported_language` with a plain-language note that appears in the Overview and
+  in the `--fixture all` reason list. The exit code is still decided only by `failed`
+  checks, so an `unsupported`-only report exits 0 (`--fixture all` still exits 1 because of
+  `ui_invalid`). `--fixture all` has ten fixtures and the output cap is ten times the
+  single-report limit; the size table above, `FIXTURES`, the evaluation README fixture count
+  and the existing count assertions were updated (none removed or weakened).
+  Assumptions (PROVISIONAL) and limits: the name, the reason code and its text, the
+  routing and the exit-code rule are provisional and may be replaced. The API diagnosis is
+  lexical evidence matching over a handwritten snapshot; it is **not a full C++ parse** (no
+  templates, overloads, macros, namespaces or `#ifdef` evaluation, and a name match is a
+  candidate, not proof of a call). The `.cpp` file is never compiled, linked or run, only the
+  approved portable C fixture is built on the host, and there is no C++ toolchain support.
+  Host static reading only; not Nagi target acceptance (`target_acceptance` stays `not_run`),
+  not a contract, and `contracts/` is untouched. The drift test covers this snapshot
+  (`test_report_windows_cpp.py` calls `test_api_snapshot_drift.drift_problems`).
 - The fixture list and portable target in `stages.json` select input paths.
   Stage 2 uses the content approval in the trusted adapter before starting
   clang. The adapters reject symlinks and path escapes and leave declared
@@ -609,9 +669,9 @@ reports, and 2 for invalid arguments.
   real, unstubbed `report.main()` and measure the UTF-8 bytes of its captured stdout,
   and fail if a fixture grows past that. The ratio is a PROVISIONAL assumption chosen
   to leave room for growth, not an approved contract; adjust the constant in the test
-  if the format legitimately grows. Measured on 2026-11-27 (9 fixtures; macOS arm64 host,
+  if the format legitimately grows. Measured on 2026-12-28 (10 fixtures; macOS arm64 host,
   Python 3.9.6; UTF-8 bytes of `main()` stdout). `ui_invalid` and `all` exited 1 and the
-  other eight fixtures exited 0: the exit code only reflects `failed` checks (the
+  other nine fixtures exited 0: the exit code only reflects `failed` checks (the
   `ui_invalid` report contains one, and `all` inherits it), never `report_output_limit`,
   and the headroom tests accept 0 or 1:
 
@@ -626,7 +686,8 @@ reports, and 2 for invalid arguments.
   | `ui_unsupported` | 131072 | 4644 (3.5%) | 2919 (2.2%) |
   | `app_linux` | 131072 | 9848 (7.5%) | 4910 (3.7%) |
   | `ui_invalid` | 131072 | 4592 (3.5%) | 2851 (2.2%) |
-  | `all` | 1179648 | 116674 (9.9%) | 49157 (4.2%) |
+  | `windows_cpp` | 131072 | 4770 (3.6%) | 2965 (2.3%) |
+  | `all` | 1310720 | 124671 (9.5%) | 53354 (4.1%) |
 
   The largest single output is `ui` JSON at 25.5% of its limit. These numbers are a
   host-only snapshot, not a contract, and will drift as fixtures change; the test,

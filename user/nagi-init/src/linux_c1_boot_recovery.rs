@@ -511,6 +511,15 @@ impl AuthenticatedBootService<'_> {
 }
 
 #[cfg(all(
+    nagi_release_build,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner",
+    feature = "system-service-readiness"
+))]
+pub(in crate::linux_init) use identity_ready::AuthenticatedIdentityReady;
+
+#[cfg(all(
     linux_task24_owner_co_location,
     linux_task24_initial_login_runtime,
     feature = "desktop-login",
@@ -528,6 +537,20 @@ mod identity_ready {
     use std::io;
     use std::time::{Duration, Instant};
 
+    /// Produced only after committing READY for the registered Identity
+    /// instance on the exact attached Session.
+    pub(in crate::linux_init) struct AuthenticatedIdentityReady {
+        #[cfg(feature = "linux-notification-owner")]
+        lease: SessionLease,
+    }
+
+    #[cfg(feature = "linux-notification-owner")]
+    impl AuthenticatedIdentityReady {
+        pub(in crate::linux_init) fn matches(self, lease: SessionLease) -> bool {
+            self.lease == lease
+        }
+    }
+
     impl AuthenticatedBootService<'_> {
         /// Complete the exact Identity handshake before publishing PID 1 READY.
         /// Control I/O stays outside the C1/C3 effect gates.
@@ -539,7 +562,7 @@ mod identity_ready {
             handshakes: &BootIdentityHandshakes<'_>,
             listener: &PendingIdentityListener,
             publish_ready: impl FnOnce() -> Result<(), PeerDenial>,
-        ) -> Result<(), PeerDenial> {
+        ) -> Result<AuthenticatedIdentityReady, PeerDenial> {
             let plan = run
                 .identity_ready
                 .as_ref()
@@ -607,7 +630,10 @@ mod identity_ready {
                     self.recovery_admission(),
                     crate::linux_init::linux_service_lifecycle_log::Observation::Ready,
                 );
-                Ok(())
+                Ok(AuthenticatedIdentityReady {
+                    #[cfg(feature = "linux-notification-owner")]
+                    lease: attached,
+                })
             })
         }
 
@@ -674,14 +700,16 @@ mod task24 {
                     run.run_owner.run(),
                     &run.instances,
                 );
-            self.boot.complete_and_publish_identity_ready(
-                &self.identity,
-                attached,
-                run,
-                &handshakes,
-                listener,
-                publish_ready,
-            )
+            self.boot
+                .complete_and_publish_identity_ready(
+                    &self.identity,
+                    attached,
+                    run,
+                    &handshakes,
+                    listener,
+                    publish_ready,
+                )
+                .map(|_| ())
         }
     }
 
@@ -1257,6 +1285,23 @@ where
             owners,
             crate::profile_volume_notes_owner::ProfileSnapshotKind::Calendar,
         )
+    }
+
+    #[cfg(all(
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        feature = "linux-notification-owner"
+    ))]
+    #[allow(dead_code)]
+    pub(in crate::linux_init) fn request_notification_snapshot(
+        &self,
+        lease: super::super::pid1_live_peer_supplier::SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotificationSnapshot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.identity.request_notification_snapshot(lease, owners)
     }
 
     #[cfg(all(linux_task24_owner_co_location, feature = "desktop-login"))]

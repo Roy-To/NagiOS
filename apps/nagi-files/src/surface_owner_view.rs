@@ -247,6 +247,7 @@ impl OwnerView {
                     (103, "files.pointer.previous_item", populated),
                     (108, "files.pointer.next_item", populated),
                     (28, "files.pointer.restore", populated),
+                    (111, "files.pointer.permanent_delete", populated),
                 ],
             );
         } else {
@@ -656,6 +657,21 @@ impl OwnerView {
                         .collect::<io::Result<Vec<_>>>()?,
                 );
                 return Ok(());
+            }
+            BrokeredFilesKeyAction::RequestPermanentDelete(id) => {
+                // Only this request waits for the separate trusted Desktop
+                // prompt. Keep the ordinary owner channel deadline elsewhere.
+                let previous = self.channel.read_timeout()?;
+                self.channel
+                    .set_read_timeout(Some(std::time::Duration::from_secs(40)))?;
+                let reply = self.request(Request::RequestPermanentDelete {
+                    trash_id: id.to_string(),
+                });
+                self.channel.set_read_timeout(previous)?;
+                return match reply? {
+                    Reply::PermanentlyDeleted => self.refresh_trash(),
+                    _ => Err(unexpected()),
+                };
             }
             BrokeredFilesKeyAction::Duplicate => Request::Duplicate {
                 resource: reference()?,

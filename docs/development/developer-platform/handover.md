@@ -88,8 +88,8 @@ PR番号の振られていない分の詳細は `git show` で確認する。
   - **実validatorが無い環境**: 上記4件はskipになる設計だが、その環境での件数は今回測っていない（未検証）。
   skipは合格ではない。今回の実validatorの受理はhost結果で、Nagi target受入ではない。
 - **生成物**: 雛形のcrate build・実行・署名・install・起動は未実施。
-- **API診断の入力**: NDP-04/05はPT-01の手書きfixtureで検証しており、実scanner出力との接続は未試験
-  （PR #91の実装はこのcheckoutに無い）。
+- **API診断の入力**: NDP-04/05は主にPT-01の手書きfixtureで検証している。実scanner（`nagi port readiness`）の
+  出力は、自作fixture 3件（Windows・Linux・混在）でだけ確認した。実アプリの出力では未試験。
 - **UI**: renderer、実event、IME、a11y service、GTK/Qtの実instance化は未実施。
 - **評価**: 手動baseline、ローカルLLM補助、外部開発AIとの比較、能動作業時間、速度比は未実施・未測定。
   実測は1台・1セッションのみで、速度比や移植成功は主張できない。
@@ -124,7 +124,7 @@ PR番号の振られていない分の詳細は `git show` で確認する。
 どれも依頼であり、承認や合意が得られたことを示すものではない。
 
 - **PT-01 owner**: 正規のreport入力（schema、enum値、line/evidenceの扱い）を教えてほしい。
-  確定後は `api/common/pt01_report.py` を差し替える。実scannerの出力で一度試験したい。
+  確定後は `api/common/pt01_report.py` を差し替える。
 - **SDK owner**: 外部app向けのSDK配送・pin方式（現在はrepo内path依存の仮定）と、最小Manifestの外部参照の可否。
   `sdk/rust/Cargo.toml` の存在確認をstand-inにしている箇所の扱い。
 - **UI owner**: `ui/mapping/rules.json` の部品対応・layout再設計の確認、`contract_snapshot.json` の更新手順、
@@ -162,7 +162,7 @@ python3 -B tools/nagi-developer-platform/validation/report.py --fixture mixed --
 ```
 
 対象は自作のrepository fixtureだけ。`--fixture` に選べる名前（`report.FIXTURES`）は
-`portable`、`windows`、`linux`、`ui`、`mixed`、`app_windows`、`ui_unsupported`、`app_linux`、`ui_invalid` と、全件を並べる `all`。
+`portable`、`windows`、`linux`、`ui`、`mixed`、`app_windows`、`ui_unsupported`、`app_linux`、`ui_invalid`、`windows_cpp` と、全件を並べる `all`。
 fixtureを追加したら、この節にも名前を足す（`tests/developer-platform/evaluation/test_handover_report.py` が記録漏れを検知する）。
 
 **statusの意味**:
@@ -177,7 +177,7 @@ fixtureを追加したら、この節にも名前を足す（`tests/developer-pl
 Stage 3 とNagi target受入（`target_acceptance`）は**常に `not_run`**。結果はhost限定で、Nagi target受入ではない。
 hostの `clang` もNagiのtoolchainを代表しない。`not_run` や `unsupported` を合格として読まない。
 
-**未検証**: 実scannerの出力、実 `nagi-pkg` との接続は未検証。API診断は手書きfixture（PT-01 report v1の仮接続）で、
+**未検証**: このレポートは実scannerを呼び出さず、実 `nagi-pkg` との接続も未検証。API診断は手書きfixture（PT-01 report v1の仮接続）で、
 Stage 1の実validatorは構築済みの環境でだけ使われ、無い場合は `not_run`（第3節）。
 
 **PROVISIONAL**: 形式（JSON version 1、Markdown、overview、fixture routing）はPROVISIONALで、承認されていない。

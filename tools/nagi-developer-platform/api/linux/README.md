@@ -62,8 +62,9 @@ declaration_or_definition/identifier`）、分類、理由、実在ファイル�
 
 ## 仮定（PROVISIONAL）
 
-- PT-01正規契約は未確定。入力はPR #91 report v1の手書きfixtureであり、本物のscannerからの
-  接続成功とはしない。line・evidence等の仮定と上限は[共通README](../common/README.md)。
+- PT-01正規契約は未確定。このディレクトリの試験の入力はPR #91 report v1の手書きfixtureである。
+  実scannerの出力での確認は`common/test_conformance.py`にある（自作fixture限定）。
+  line・evidence等の仮定と上限は[共通README](../common/README.md)。
   共通adapterは正本schemaではなく、`adapter=`引数で差し替えられる。
 - `linux-api/linux-header/posix/posix-api/posix-header/gtk/glib/qt`を未知候補のcategoryと
   して暫定使用する。実際のenum値は未確認。既知名はcategoryにかかわらず照合する。

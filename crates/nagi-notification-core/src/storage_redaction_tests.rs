@@ -291,3 +291,76 @@ fn migrated_snapshot_with_plain_non_public_value_is_never_committed() {
         query_restored(0, leak);
     }
 }
+
+#[cfg(feature = "snapshot-json")]
+#[test]
+fn json_payload_rejects_plain_non_public_values_on_both_sides() {
+    use crate::snapshot_json;
+
+    let reference =
+        |source: &String| SafeSourceReference::new(source).map_err(|_| PersistenceError::Corrupt);
+    for leaking in leaking_records() {
+        let snapshot =
+            NotificationSnapshot::from_parts(NOTIFICATION_STORE_SCHEMA_VERSION, 1, vec![leaking]);
+        assert_eq!(
+            snapshot_json::encode(&snapshot, reference),
+            Err(PersistenceError::Corrupt)
+        );
+    }
+
+    let mut safe = record(1);
+    safe.title = NotificationContent::Localized(message(Sensitivity::Public));
+    let snapshot =
+        NotificationSnapshot::from_parts(NOTIFICATION_STORE_SCHEMA_VERSION, 1, vec![safe]);
+    let bytes = snapshot_json::encode(&snapshot, reference).unwrap();
+    fn decode(bytes: &[u8]) -> Result<NotificationSnapshot<String>, CorruptionCode> {
+        snapshot_json::decode(bytes, |_, source| Ok(source.as_str().into()))
+    }
+    assert_eq!(decode(&bytes), Ok(snapshot));
+    let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    body["records"][0]["title"]["message"]["arguments"][0]["sensitivity"] =
+        serde_json::json!("sensitive");
+    assert_eq!(
+        decode(&serde_json::to_vec(&body).unwrap()),
+        Err(CorruptionCode::MalformedSnapshot)
+    );
+    body["schema_version"] = serde_json::json!(NOTIFICATION_STORE_SCHEMA_VERSION + 1);
+    assert_eq!(
+        decode(&serde_json::to_vec(&body).unwrap()),
+        Err(CorruptionCode::UnsupportedEncoding)
+    );
+}
+
+#[test]
+fn owner_scope_replacement_preserves_read_only_recovery() {
+    let quota = StoreQuota::default();
+    let corrupt = RestoredStore(NotificationSnapshot::from_parts(
+        NOTIFICATION_STORE_SCHEMA_VERSION,
+        1,
+        vec![leaking_records().remove(0)],
+    ));
+    let initial = InMemoryNotificationPersistence::new(quota).unwrap();
+    let service = NotificationService::new(
+        Adapters,
+        initial,
+        Clock,
+        Ids,
+        NullNotificationDiagnostics,
+        quota,
+        PolicyFailureMode::Reject,
+    )
+    .unwrap();
+    let (service, corrupt_result) = service.with_persistence(corrupt, |scoped| {
+        scoped.query(&(), NotificationQuery::default())
+    });
+    assert_eq!(corrupt_result, Err(NotificationError::CorruptState));
+    let repaired = RestoredStore(NotificationSnapshot::from_parts(
+        NOTIFICATION_STORE_SCHEMA_VERSION,
+        1,
+        vec![record(9)],
+    ));
+    let (_, next_result) = service.with_persistence(repaired, |scoped| {
+        scoped.query(&(), NotificationQuery::default())
+    });
+    assert_eq!(next_result, Err(NotificationError::RecoveryReadOnly));
+}

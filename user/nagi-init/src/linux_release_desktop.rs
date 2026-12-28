@@ -5,6 +5,8 @@ use super::linux_desktop_surface_entry::{
     C2DesktopApplicationChannelCloseState, C2DesktopApplicationSurface, C2DesktopRetireError,
     C2DesktopSession, C2DesktopSurfaceReaper,
 };
+#[cfg(feature = "linux-notification-owner")]
+use super::linux_notification_runtime::DesktopNotificationOwner;
 use super::linux_owner_registration_console::{BootOwnerConsole, DesktopInput};
 use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
 use super::linux_x86_64_process::LinuxProcessOs;
@@ -13,6 +15,10 @@ use super::{
     C3ApplicationProcessIdentity, ProcessLifecycle, ServiceExitStatus,
 };
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
+#[cfg(feature = "linux-home-app")]
+use crate::home_notification::{
+    presentation_locale, HomeNotification, HomeNotificationSource, STRIP_HEIGHT,
+};
 use crate::profile_volume_notes_owner::AppStorageOwners;
 #[cfg(feature = "linux-home-app")]
 use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
@@ -51,6 +57,10 @@ use pidfd_liveness::{application_child_state_from_poll, ApplicationChildState};
 #[cfg(feature = "linux-files-app")]
 #[path = "linux_release_files_owner.rs"]
 mod files_owner;
+
+#[cfg(feature = "linux-files-app")]
+#[path = "linux_release_files_confirmation.rs"]
+mod files_confirmation;
 
 #[cfg(feature = "linux-notes-app")]
 #[path = "linux_release_notes_owner.rs"]
@@ -136,6 +146,27 @@ impl From<BackendError> for AppLaunchError {
     }
 }
 
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notification-owner",
+    feature = "linux-settings-surface"
+))]
+impl HomeNotificationSource for DesktopNotificationOwner {
+    fn read_home_notification(
+        &self,
+        locale: &nagi_i18n::LocaleContext,
+    ) -> Result<
+        Option<nagi_notification_core::NotificationUiView>,
+        nagi_notification_core::NotificationError,
+    > {
+        DesktopNotificationOwner::read_home_notification(self, locale)
+    }
+
+    fn monotonic_now(&self) -> nagi_notification_core::Timestamp {
+        DesktopNotificationOwner::monotonic_now(self)
+    }
+}
+
 pub(super) fn run(
     console: &mut BootOwnerConsole,
     boot: &AuthenticatedBootService<'_>,
@@ -144,6 +175,7 @@ pub(super) fn run(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
+    #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
     locale: nagi_localization::Locale,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
@@ -159,6 +191,11 @@ pub(super) fn run(
     let mut settings = saved_settings::SessionSettings::new(locale);
     #[cfg(feature = "linux-settings-surface")]
     apply_saved_settings(&mut model, &mut settings, authority, login_lease, storage);
+    #[cfg(all(
+        feature = "linux-notification-owner",
+        not(all(feature = "linux-home-app", feature = "linux-settings-surface"))
+    ))]
+    let _ = notifications;
     let mut pointer = pointer::PointerDevice::open(
         libnagi::SURFACE_WIDTH as u16,
         libnagi::SURFACE_HEIGHT as u16,
@@ -234,6 +271,22 @@ pub(super) fn run(
                         placement_id = placement_id
                             .checked_add(1)
                             .ok_or(BackendError::Unavailable)?;
+                        #[cfg(all(
+                            feature = "linux-home-app",
+                            feature = "linux-notification-owner",
+                            feature = "linux-settings-surface"
+                        ))]
+                        let allowed_notifications = notifications
+                            .filter(|_| app == AppId::Home && settings.home_notifications_enabled())
+                            .map(|source| source as &dyn HomeNotificationSource);
+                        #[cfg(all(
+                            feature = "linux-home-app",
+                            not(all(
+                                feature = "linux-notification-owner",
+                                feature = "linux-settings-surface"
+                            ))
+                        ))]
+                        let allowed_notifications = None;
                         let chosen = match launch(
                             app,
                             placement_id,
@@ -249,6 +302,8 @@ pub(super) fn run(
                             pointer,
                             #[cfg(feature = "linux-settings-surface")]
                             settings.publisher(),
+                            #[cfg(feature = "linux-home-app")]
+                            allowed_notifications,
                             || {
                                 login_live()
                                     && matches!(
@@ -420,6 +475,7 @@ fn launch(
     #[cfg(feature = "linux-settings-surface")] settings_publisher: mpsc::SyncSender<
         ConfirmedSettingsCommit,
     >,
+    #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<Option<AppId>, AppLaunchError> {
     let id = STARTABLE
@@ -627,10 +683,21 @@ fn launch(
             return Err(error.into());
         }
     };
+    #[cfg(feature = "linux-home-app")]
+    let home_notifications = home_notifications.filter(|_| app == AppId::Home);
+    #[cfg(feature = "linux-home-app")]
+    let notification_locale = home_notifications.map(|_| presentation_locale(locale));
+    let surface_height = libnagi::SURFACE_HEIGHT as u16;
+    #[cfg(feature = "linux-home-app")]
+    let surface_height = if home_notifications.is_some() {
+        surface_height - STRIP_HEIGHT
+    } else {
+        surface_height
+    };
     let mut surface = match desktop.attach_c3_application_handoff(
         handoff,
         libnagi::SURFACE_WIDTH as u16,
-        libnagi::SURFACE_HEIGHT as u16,
+        surface_height,
     ) {
         Ok(surface) => surface,
         Err(mut failure) => {
@@ -747,9 +814,15 @@ fn launch(
         return Err(BackendError::IdentityRejected.into());
     }
     #[cfg(feature = "linux-files-app")]
+    let mut files_consent = None;
+    #[cfg(feature = "linux-files-app")]
+    let (files_delete_tx, files_delete_rx) = mpsc::sync_channel(1);
+    #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
         Some((root, channel, child, record)) => {
-            match files_owner::start(root, channel, child, record) {
+            let consent = Arc::new(files_owner::SearchConsent::new(record));
+            files_consent = Some(Arc::clone(&consent));
+            match files_owner::start(root, channel, child, consent, files_delete_tx) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -944,6 +1017,8 @@ fn launch(
     let worker_bounds = Arc::clone(&displayed_bounds);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
+    #[cfg(feature = "linux-files-app")]
+    let files_consent_session = Arc::clone(&worker_session);
     let worker = match worker::start_with_input(server, |start| {
         std::thread::Builder::new()
             .name("nagi-app-surface".into())
@@ -1044,6 +1119,8 @@ fn launch(
     let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
+    #[cfg(feature = "linux-home-app")]
+    let mut notice = HomeNotification::default();
     #[cfg(linux_dev_terminal_session_end)]
     let mut test_revocation = crate::terminal_session_end_entry::RevokeWhileOpen::new(
         crate::terminal_session_end_entry::selected().ok().flatten(),
@@ -1099,9 +1176,14 @@ fn launch(
         }
         // `false` closes the app.
         let show_frame = || {
-            let Some(frame) = frames.take() else {
+            let next_frame = frames.take();
+            #[cfg(feature = "linux-home-app")]
+            let has_notice_source = home_notifications.is_some();
+            #[cfg(not(feature = "linux-home-app"))]
+            let has_notice_source = false;
+            if next_frame.is_none() && !has_notice_source {
                 return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
-            };
+            }
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
                 || application_child_state(&reaper) != ApplicationChildState::Live
@@ -1110,6 +1192,20 @@ fn launch(
                 frames.mark_terminal();
                 return false;
             }
+            #[cfg(not(feature = "linux-home-app"))]
+            let repaint_notice = false;
+            #[cfg(feature = "linux-home-app")]
+            let repaint_notice = home_notifications
+                .zip(notification_locale.as_ref())
+                .is_some_and(|(source, locale)| notice.poll(source, locale, Instant::now()));
+            let cached_frame = if repaint_notice {
+                displayed_frame.as_ref()
+            } else {
+                None
+            };
+            let Some(frame) = next_frame.as_ref().or(cached_frame) else {
+                return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
+            };
             {
                 // Publish the dimensions in the same critical section as the
                 // visible update. The worker routes raw pointer reports under
@@ -1118,8 +1214,16 @@ fn launch(
                     return false;
                 };
                 *bounds = None;
-                if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live)
-                    .is_err()
+                if present_frame(
+                    console,
+                    desktop,
+                    frame,
+                    &mut login_live,
+                    &mut surface_live,
+                    #[cfg(feature = "linux-home-app")]
+                    home_notifications.map(|source| (&notice, source)),
+                )
+                .is_err()
                 {
                     return false;
                 }
@@ -1131,8 +1235,10 @@ fn launch(
                 frames.mark_terminal();
                 return false;
             }
-            prepare_pointer_for_displayed_frame(pointer, displayed_frame.is_some());
-            displayed_frame = Some(frame);
+            if let Some(frame) = next_frame {
+                prepare_pointer_for_displayed_frame(pointer, displayed_frame.is_some());
+                displayed_frame = Some(frame);
+            }
             true
         };
         // Once an app is held, Home gets no more keys and shows no new frame.
@@ -1162,6 +1268,86 @@ fn launch(
                 continue;
             }
             Err(_) => break,
+        }
+        #[cfg(feature = "linux-files-app")]
+        if let Some(frame) = &displayed_frame {
+            if let Ok(prompt) = files_delete_rx.try_recv() {
+                let mut owner_live = || login_live() && surface_live();
+                let label = files_confirmation_display_label(&prompt.label);
+                let decision = observe_files_confirmation(
+                    console,
+                    desktop,
+                    locale,
+                    pointer,
+                    &files_consent_session,
+                    FilesConfirmation::Delete(&label),
+                    prompt.deadline,
+                    &mut owner_live,
+                );
+                let _ = prompt.answer.try_send(matches!(decision, Ok(true)));
+                key_input.reset_after_sync_loss();
+                reset_pointer_route(pointer);
+                if decision.is_err()
+                    || present_frame(
+                        console,
+                        desktop,
+                        frame,
+                        &mut login_live,
+                        &mut surface_live,
+                        #[cfg(feature = "linux-home-app")]
+                        None,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+        #[cfg(feature = "linux-files-app")]
+        if let Some(consent) = files_consent.as_ref().filter(|consent| consent.pending()) {
+            if let Some(frame) = &displayed_frame {
+                let mut owner_live = || login_live() && surface_live();
+                let allow = match observe_files_confirmation(
+                    console,
+                    desktop,
+                    locale,
+                    pointer,
+                    &files_consent_session,
+                    FilesConfirmation::Search,
+                    Instant::now() + Duration::from_secs(30),
+                    &mut owner_live,
+                ) {
+                    Ok(allow) => allow,
+                    Err(_) => {
+                        consent.dismiss();
+                        break;
+                    }
+                };
+                if !allow
+                    || consent
+                        .allow_once(&files_consent_session, &mut owner_live)
+                        .is_err()
+                {
+                    consent.dismiss();
+                }
+                key_input.reset_after_sync_loss();
+                reset_pointer_route(pointer);
+                if present_frame(
+                    console,
+                    desktop,
+                    frame,
+                    &mut login_live,
+                    &mut surface_live,
+                    #[cfg(feature = "linux-home-app")]
+                    None,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
         }
         // Keys already read precede the next pointer report. Do not read
         // another keyboard or pointer batch while this report is pending.
@@ -1234,8 +1420,16 @@ fn launch(
                         frames.mark_terminal();
                         break;
                     }
-                    if present_frame(console, desktop, frame, &mut login_live, &mut surface_live)
-                        .is_err()
+                    if present_frame(
+                        console,
+                        desktop,
+                        frame,
+                        &mut login_live,
+                        &mut surface_live,
+                        #[cfg(feature = "linux-home-app")]
+                        home_notifications.map(|source| (&notice, source)),
+                    )
+                    .is_err()
                     {
                         break;
                     }
@@ -2084,6 +2278,10 @@ fn present_frame(
     frame: &SurfaceFrame,
     login_live: &mut impl FnMut() -> bool,
     surface_live: &mut impl FnMut() -> bool,
+    #[cfg(feature = "linux-home-app")] notice: Option<(
+        &HomeNotification,
+        &dyn HomeNotificationSource,
+    )>,
 ) -> Result<(), BackendError> {
     let width = usize::from(frame.width);
     console.prepare_session_frame(|painter| {
@@ -2103,11 +2301,346 @@ fn present_frame(
                 color,
             );
         }
+        #[cfg(feature = "linux-home-app")]
+        if let Some((notice, source)) = notice {
+            notice.paint(
+                painter,
+                libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
+                libnagi::SURFACE_WIDTH as u16,
+                source.monotonic_now(),
+            );
+        }
     });
     // Both the login owner and app surface must remain live before staging
     // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
     commit_session_frame(console, desktop, &mut owners_live)
+}
+
+#[cfg(feature = "linux-files-app")]
+const FILES_SEARCH_DENY: crate::ui::Rect = crate::ui::Rect::new(28, 105, 116, 24);
+#[cfg(feature = "linux-files-app")]
+const FILES_SEARCH_ALLOW: crate::ui::Rect = crate::ui::Rect::new(156, 105, 116, 24);
+
+#[cfg(feature = "linux-files-app")]
+enum FilesConfirmation<'a> {
+    Search,
+    Delete(&'a str),
+}
+
+#[cfg(feature = "linux-files-app")]
+impl FilesConfirmation<'_> {
+    fn button(&self, choice: files_confirmation::Choice, paginated: bool) -> crate::ui::Rect {
+        use crate::ui::Rect;
+        use files_confirmation::Choice;
+
+        if paginated {
+            let x = match choice {
+                Choice::Deny => 16,
+                Choice::Previous => 90,
+                Choice::Next => 164,
+                Choice::Confirm => 238,
+            };
+            return Rect::new(x, 163, 66, 24);
+        }
+        match (self, choice) {
+            (Self::Search, Choice::Deny) => FILES_SEARCH_DENY,
+            (Self::Search, Choice::Confirm) => FILES_SEARCH_ALLOW,
+            (Self::Delete(_), Choice::Deny) => Rect::new(28, 163, 116, 24),
+            (Self::Delete(_), Choice::Confirm) => Rect::new(156, 163, 116, 24),
+            (_, Choice::Previous | Choice::Next) => unreachable!("single-page confirmation"),
+        }
+    }
+}
+
+#[cfg(feature = "linux-files-app")]
+fn files_confirmation_display_label(label: &str) -> String {
+    let mut visible = String::new();
+    for character in label.chars() {
+        if character == '\\' {
+            visible.push_str("\\\\");
+        } else if character.is_control() || !crate::font::has_glyph(character) {
+            visible.extend(character.escape_unicode());
+        } else {
+            visible.push(character);
+        }
+    }
+    visible
+}
+
+#[cfg(feature = "linux-files-app")]
+fn files_confirmation_lines(text: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut width = 0;
+    for character in text.chars() {
+        let advance = crate::font::advance_for_char(character);
+        if width + advance > 280 {
+            lines.push(String::new());
+            width = 0;
+        }
+        lines.last_mut().expect("one line exists").push(character);
+        width += advance;
+    }
+    lines
+}
+
+#[cfg(feature = "linux-files-app")]
+#[allow(clippy::too_many_arguments)]
+fn observe_files_confirmation(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+    locale: nagi_localization::Locale,
+    pointer: &mut Option<pointer::PointerDevice>,
+    session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+    confirmation: FilesConfirmation<'_>,
+    deadline: Instant,
+    owner_live: &mut impl FnMut() -> bool,
+) -> Result<bool, BackendError> {
+    use files_confirmation::{Choice, ConfirmationInput, ConfirmationPages, InputResult};
+
+    let mut input = ConfirmationInput::default();
+    let mut pointer_position = None;
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let rows = match confirmation {
+        FilesConfirmation::Search => Vec::new(),
+        FilesConfirmation::Delete(label) => {
+            if label.chars().any(char::is_control) {
+                return Ok(false);
+            }
+            files_confirmation_lines(label)
+        }
+    };
+    let mut pages = ConfirmationPages::new(rows.len());
+    render_files_confirmation(
+        console,
+        desktop,
+        locale,
+        input.focused(),
+        pointer_position,
+        &confirmation,
+        &pages,
+        &rows,
+        owner_live,
+    )?;
+    if !admit_files_confirmation_input(console, pointer) {
+        return Ok(false);
+    }
+
+    let still_live = |owner_live: &mut dyn FnMut() -> bool| {
+        Instant::now() < deadline && owner_live() && session.check_live().is_ok()
+    };
+    while still_live(owner_live) {
+        let mut redraw = false;
+        let mut page_changed = false;
+        if let Some(device) = pointer.as_mut() {
+            match device.read_report() {
+                Ok(Some(report)) if !report.reset => {
+                    for event in report.events {
+                        if let SurfaceInputKind::PointerMotion { x, y } = event {
+                            redraw |= pointer_position != Some((x, y));
+                            pointer_position = Some((x, y));
+                            continue;
+                        }
+                        let SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed,
+                            x,
+                            y,
+                        } = event
+                        else {
+                            continue;
+                        };
+                        let hit = pages.choices().iter().copied().find(|choice| {
+                            confirmation
+                                .button(*choice, pages.progress().is_some())
+                                .contains(x.into(), y.into())
+                        });
+                        if let InputResult::Answer(choice) = input.pointer(pressed, hit) {
+                            match pages.choose(choice) {
+                                InputResult::Answer(answer) => {
+                                    return Ok(answer == Choice::Confirm && still_live(owner_live));
+                                }
+                                InputResult::Redraw => {
+                                    page_changed = true;
+                                    // Remaining clicks in this report predate the new page.
+                                    break;
+                                }
+                                InputResult::Ignore => {}
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => return Ok(false),
+            }
+        }
+        // Present any new page before accepting additional keyboard input.
+        if !page_changed {
+            match console.next_desktop_input(Duration::from_millis(10)) {
+                Ok(DesktopInput::Key(event)) => {
+                    let result = input.key(event.code, event.value, pages.choices());
+                    match result {
+                        InputResult::Answer(choice) => match pages.choose(choice) {
+                            InputResult::Answer(answer) => {
+                                return Ok(answer == Choice::Confirm && still_live(owner_live));
+                            }
+                            InputResult::Redraw => {
+                                page_changed = true;
+                            }
+                            InputResult::Ignore => {}
+                        },
+                        InputResult::Redraw => redraw = true,
+                        InputResult::Ignore => {}
+                    }
+                }
+                Ok(DesktopInput::Idle | DesktopInput::Other) => {}
+                Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
+            }
+        }
+        if page_changed {
+            input = ConfirmationInput::default();
+        }
+        if redraw || page_changed {
+            render_files_confirmation(
+                console,
+                desktop,
+                locale,
+                input.focused(),
+                pointer_position,
+                &confirmation,
+                &pages,
+                &rows,
+                owner_live,
+            )?;
+        }
+        if page_changed && !admit_files_confirmation_input(console, pointer) {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "linux-files-app")]
+fn admit_files_confirmation_input(
+    console: &mut BootOwnerConsole,
+    pointer: &mut Option<pointer::PointerDevice>,
+) -> bool {
+    use files_confirmation::QueuedInput;
+
+    reset_pointer_route(pointer);
+    files_confirmation::discard_queued_input(|| match console.next_desktop_input(Duration::ZERO) {
+        Ok(DesktopInput::Idle) => QueuedInput::Idle,
+        Ok(DesktopInput::Key(_) | DesktopInput::Other) => QueuedInput::Pending,
+        Ok(DesktopInput::SyncLost) | Err(_) => QueuedInput::SyncLost,
+    })
+}
+
+#[cfg(feature = "linux-files-app")]
+#[allow(clippy::too_many_arguments)]
+fn render_files_confirmation(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+    locale: nagi_localization::Locale,
+    focused: files_confirmation::Choice,
+    pointer_position: Option<(u16, u16)>,
+    confirmation: &FilesConfirmation<'_>,
+    pages: &files_confirmation::ConfirmationPages,
+    rows: &[String],
+    owner_live: &mut impl FnMut() -> bool,
+) -> Result<(), BackendError> {
+    use crate::ui::Rect;
+    use files_confirmation::Choice;
+    use nagi_ui::{color, ColorRole, ThemeMode};
+
+    let pixel = |role| color(ThemeMode::Light, role).to_pixel();
+    console.prepare_session_frame(|painter| {
+        painter.fill(
+            Rect::new(
+                0,
+                0,
+                libnagi::SURFACE_WIDTH as i32,
+                libnagi::SURFACE_HEIGHT as i32,
+            ),
+            pixel(ColorRole::Surface),
+        );
+        let files_locale = match locale {
+            nagi_localization::Locale::JaJp => nagi_files::localization::Locale::JaJp,
+            _ => nagi_files::localization::Locale::EnUs,
+        };
+        let files_label =
+            |key, fallback| nagi_files::localization::text(files_locale, key).unwrap_or(fallback);
+        let confirm_label = match confirmation {
+            FilesConfirmation::Search => {
+                for (y, text) in [
+                    (29, nagi_localization::text(locale, "consent.dialog.title")),
+                    (48, nagi_localization::text(locale, "desktop.files.title")),
+                    (
+                        63,
+                        nagi_localization::text(locale, "desktop.files.search.label"),
+                    ),
+                    (80, "search.query + files.search"),
+                ] {
+                    painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
+                }
+                nagi_localization::text(locale, "consent.dialog.allow_once")
+            }
+            FilesConfirmation::Delete(_) => {
+                let caption = files_label(
+                    "files.confirm.permanent_delete",
+                    "Permanently delete this item?",
+                );
+                for (index, row) in files_confirmation_lines(caption).iter().enumerate() {
+                    painter.text(
+                        18,
+                        8 + 13 * index as i32,
+                        row.as_bytes(),
+                        pixel(ColorRole::TextPrimary),
+                    );
+                }
+                for (index, row) in pages.visible_rows(rows).iter().enumerate() {
+                    painter.text(
+                        18,
+                        43 + 13 * index as i32,
+                        row.as_bytes(),
+                        pixel(ColorRole::TextPrimary),
+                    );
+                }
+                if let Some((current, total)) = pages.progress() {
+                    let progress = format!("{current} / {total}");
+                    painter.text(18, 149, progress.as_bytes(), pixel(ColorRole::TextPrimary));
+                }
+                files_label("files.pointer.permanent_delete", "Erase")
+            }
+        };
+        for &choice in pages.choices() {
+            let bounds = confirmation.button(choice, pages.progress().is_some());
+            let label = match choice {
+                Choice::Deny => nagi_localization::text(locale, "consent.dialog.deny"),
+                Choice::Confirm => confirm_label,
+                Choice::Previous => files_label("files.pointer.previous_page", "Prev"),
+                Choice::Next => files_label("files.pointer.next_page", "Next"),
+            };
+            painter.fill(bounds, pixel(ColorRole::SurfaceRaised));
+            if choice == focused {
+                painter.frame(bounds, pixel(ColorRole::Focus));
+            }
+            painter.text(
+                bounds.x + 6,
+                bounds.y + 7,
+                label.as_bytes(),
+                pixel(ColorRole::TextPrimary),
+            );
+        }
+        if let Some((x, y)) = pointer_position {
+            let (x, y) = (i32::from(x), i32::from(y));
+            let ink = pixel(ColorRole::TextPrimary);
+            painter.fill(Rect::new(x, y, 2, 9), ink);
+            painter.fill(Rect::new(x, y, 7, 2), ink);
+        }
+    });
+    commit_session_frame(console, desktop, owner_live)
 }
 
 fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {

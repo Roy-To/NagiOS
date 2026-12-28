@@ -145,6 +145,11 @@ pub(crate) fn advance_for_char(character: char) -> i32 {
     }
 }
 
+#[cfg(all(target_os = "linux", nagi_release_build, feature = "linux-files-app"))]
+pub(crate) fn has_glyph(character: char) -> bool {
+    glyph_for_char(character).is_some()
+}
+
 fn glyph_for_char(character: char) -> Option<Glyph> {
     if character.is_ascii() {
         let byte = character as u8;
