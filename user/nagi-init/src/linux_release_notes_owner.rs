@@ -70,15 +70,45 @@ impl HomeNotesActivity {
             .then_some(HomeActivitySelection(selection)))
     }
 
-    fn has_live_note(&self, target: ObjectId) -> Result<bool, ()> {
-        use nagi_notes::NoteStore;
-
-        Ok(self
-            .notes
-            .load(target)
-            .map_err(|_| ())?
-            .is_some_and(|note| note.id == target && !note.deleted))
+    pub(super) fn resolve_selection(
+        &self,
+        selection: &HomeActivitySelection,
+        event_id: u64,
+    ) -> Option<ObjectId> {
+        let requested = nagi_history::activity::EventId::new(event_id).ok()?;
+        if requested != selection.0.id() {
+            return None;
+        }
+        let current = self
+            .activity
+            .lock()
+            .ok()?
+            .with_storage(|key, storage| activity_snapshot::lookup(key, storage, requested))
+            .ok()?
+            .ok()??;
+        let target = selection.0.resolve(requested, &current)?;
+        self.has_live_note(target).ok()?.then_some(target)
     }
+
+    fn has_live_note(&self, target: ObjectId) -> Result<bool, ()> {
+        load_live_note(&self.notes, target).map_err(|_| ())
+    }
+}
+
+pub(super) fn has_live_note(attachment: &Arc<AuthorizedNotesAttachment>, target: ObjectId) -> bool {
+    let store = ProfileNotesObjectStore::new(C1NotesObjectAccess {
+        attachment: Arc::clone(attachment),
+    });
+    load_live_note(&store, target).unwrap_or(false)
+}
+
+fn load_live_note(
+    store: &impl nagi_notes::NoteStore,
+    target: ObjectId,
+) -> Result<bool, StoreError> {
+    Ok(store
+        .load(target)?
+        .is_some_and(|note| note.id == target && !note.deleted))
 }
 
 const POLL_SLICE: Duration = Duration::from_millis(25);

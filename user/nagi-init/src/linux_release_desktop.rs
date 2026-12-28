@@ -41,6 +41,18 @@ use std::time::{Duration, Instant};
 #[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
 compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
 
+#[derive(Clone, Copy)]
+struct ApplicationLaunch {
+    app: AppId,
+    note: Option<nagi_model::ObjectId>,
+}
+
+impl ApplicationLaunch {
+    fn app(app: AppId) -> Self {
+        Self { app, note: None }
+    }
+}
+
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -98,7 +110,7 @@ type AppSettingsBroker = Option<settings_owner::SettingsBroker>;
 #[cfg(not(feature = "linux-settings-surface"))]
 type AppSettingsBroker = ();
 #[cfg(feature = "linux-home-app")]
-type AppHomeBroker = Option<home_owner::HomeBroker<AppId>>;
+type AppHomeBroker = Option<home_owner::HomeBroker<ApplicationLaunch>>;
 #[cfg(not(feature = "linux-home-app"))]
 type AppHomeBroker = ();
 
@@ -229,13 +241,14 @@ pub(super) fn run(
             }
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
-                let mut open = |app| {
+                let mut open = |requested: ApplicationLaunch| {
+                    let app = requested.app;
                     let chosen = with_application_pointer_route(&mut pointer, |pointer| {
                         placement_id = placement_id
                             .checked_add(1)
                             .ok_or(BackendError::Unavailable)?;
                         let chosen = match launch(
-                            app,
+                            requested,
                             placement_id,
                             &desktop,
                             authority,
@@ -287,9 +300,9 @@ pub(super) fn run(
                 };
                 // Without Home there is never a second app.
                 #[cfg(feature = "linux-home-app")]
-                home_owner::launching::open_in_turn(app, &mut open)?;
+                home_owner::launching::open_in_turn(ApplicationLaunch::app(app), &mut open)?;
                 #[cfg(not(feature = "linux-home-app"))]
-                let _: Option<AppId> = open(app)?;
+                let _: Option<ApplicationLaunch> = open(ApplicationLaunch::app(app))?;
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
@@ -405,7 +418,7 @@ fn check_desktop_liveness(
 /// app that the user chose in Home, and `None` for every other app.
 #[allow(clippy::too_many_arguments)]
 fn launch(
-    app: AppId,
+    requested: ApplicationLaunch,
     placement_id: u64,
     desktop: &C2DesktopSession,
     authority: &BootLoginIssuer<'_>,
@@ -421,7 +434,8 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     mut login_live: impl FnMut() -> bool,
-) -> Result<Option<AppId>, AppLaunchError> {
+) -> Result<Option<ApplicationLaunch>, AppLaunchError> {
+    let app = requested.app;
     let id = STARTABLE
         .iter()
         .find_map(|(startable, id)| (*startable == app).then_some(*id))
@@ -478,6 +492,11 @@ fn launch(
                 .map_err(|_| BackendError::IdentityRejected)?
                 .0;
             let attachment = Arc::new(attachment);
+            if let Some(target) = requested.note {
+                if !notes_owner::has_live_note(&attachment, target) {
+                    return Err(BackendError::Unavailable.into());
+                }
+            }
             let session = attachment.broker_session_guard();
             session
                 .with_live_session_effect(|| ())
@@ -629,7 +648,7 @@ fn launch(
         &[],
         filesystem_policy,
         locale,
-        None,
+        requested.note,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
@@ -1182,7 +1201,17 @@ fn launch(
         #[cfg(feature = "linux-home-app")]
         let Some(sent) = home_owner::launching::take_turn(
             &home_choice,
-            |id| openable(id, home_record.as_ref()?, &package_security, &bytes),
+            |destination| {
+                use home_owner::choice::Destination;
+
+                let (id, note) = match destination {
+                    Destination::App(id) => (id.as_str(), None),
+                    #[cfg(feature = "linux-notes-app")]
+                    Destination::Note(target) => ("org.nagi.notes", Some(*target)),
+                };
+                let app = openable(id, home_record.as_ref()?, &package_security, &bytes)?;
+                Some(ApplicationLaunch { app, note })
+            },
             show_frame,
             || key_input.flush_with(|key| send_app_key(&input_tx, key)),
         ) else {
