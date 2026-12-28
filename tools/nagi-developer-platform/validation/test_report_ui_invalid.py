@@ -162,11 +162,12 @@ class UiInvalidReportTests(unittest.TestCase):
         self.assertEqual(code, 1)
         everything = json.loads(output)
         summary = everything["summary"]
-        self.assertEqual(summary["fixtures"], [*EXISTING_FIXTURES, FIXTURE])
+        # NDP-A028 appended `windows_cpp` after `ui_invalid`.
+        self.assertEqual(summary["fixtures"], [*EXISTING_FIXTURES, FIXTURE, "windows_cpp"])
         self.assertEqual(summary["fixtures"], list(report.FIXTURES))
         self.assertEqual(list(everything["reports"]), summary["fixtures"])
         self.assertEqual(report.FIXTURES[:len(EXISTING_FIXTURES)], EXISTING_FIXTURES)
-        self.assertEqual(summary["total"], 9 * len(summary["checks"]))
+        self.assertEqual(summary["total"], 10 * len(summary["checks"]))
         self.assertEqual(summary["matrix"][FIXTURE]["ui_analysis"],
                          {"status": "failed", "reason": "file_failed"})
         self.assertEqual(summary["matrix"][FIXTURE]["ui_mapping"],
@@ -197,19 +198,19 @@ class UiInvalidReportTests(unittest.TestCase):
         self.assertLessEqual(len(markdown.encode()), report.MAX_REPORT_BYTES * len(report.FIXTURES))
 
     def test_all_output_limit_follows_the_fixture_count(self):
-        self.assertEqual(len(report.FIXTURES), 9)
+        self.assertEqual(len(report.FIXTURES), 10)
         code, output = self.run_main("--fixture", "all")
         self.assertEqual(code, 1)
         size = len(output.encode("utf-8"))
         self.assertLessEqual(size, report.MAX_REPORT_BYTES * len(report.FIXTURES))
-        # A per-report cap just large enough for nine reports lets the output through; a cap
-        # just below `size / 9` rejects it, so the limit is the cap times the fixture count.
-        with patch.object(report, "MAX_REPORT_BYTES", math.ceil(size / 9) + 1024):
+        # A per-report cap just large enough for ten reports lets the output through; a cap
+        # just below `size / 10` rejects it, so the limit is the cap times the fixture count.
+        with patch.object(report, "MAX_REPORT_BYTES", math.ceil(size / 10) + 1024):
             code, again = self.run_main("--fixture", "all")
         self.assertEqual(code, 1)
         self.assertTrue(again.startswith("{"))
         err = io.StringIO()
-        with patch.object(report, "MAX_REPORT_BYTES", size // 9 - 1024), \
+        with patch.object(report, "MAX_REPORT_BYTES", size // 10 - 1024), \
                 contextlib.redirect_stderr(err):
             code, refused = self.run_main("--fixture", "all")
         self.assertEqual((code, refused), (1, ""))
