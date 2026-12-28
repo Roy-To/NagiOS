@@ -2,6 +2,24 @@
 
 use libnagi::{INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB};
 
+#[derive(Clone, Copy)]
+pub(super) enum QueuedInput {
+    Idle,
+    Pending,
+    SyncLost,
+}
+
+pub(super) fn discard_queued_input(mut read: impl FnMut() -> QueuedInput) -> bool {
+    for _ in 0..128 {
+        match read() {
+            QueuedInput::Idle => return true,
+            QueuedInput::Pending => {}
+            QueuedInput::SyncLost => return false,
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Choice {
     #[default]
@@ -122,6 +140,26 @@ mod tests {
     use super::*;
 
     const SINGLE_PAGE: &[Choice] = &[Choice::Deny, Choice::Confirm];
+
+    #[test]
+    fn modal_discards_pending_inputs_and_rejects_sync_loss_or_a_full_queue() {
+        use QueuedInput::{Idle, Pending, SyncLost};
+
+        let mut pending_then_idle = [Pending, Pending, Idle, SyncLost].into_iter();
+        assert!(discard_queued_input(|| pending_then_idle.next().unwrap()));
+        assert!(matches!(pending_then_idle.next(), Some(SyncLost)));
+
+        let mut lost = [Pending, SyncLost, Idle].into_iter();
+        assert!(!discard_queued_input(|| lost.next().unwrap()));
+        assert!(matches!(lost.next(), Some(Idle)));
+
+        let mut reads = 0;
+        assert!(!discard_queued_input(|| {
+            reads += 1;
+            Pending
+        }));
+        assert_eq!(reads, 128);
+    }
 
     #[test]
     fn confirmation_requires_reaching_the_last_page_in_order() {

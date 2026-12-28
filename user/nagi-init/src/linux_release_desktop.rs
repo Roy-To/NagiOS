@@ -2297,7 +2297,10 @@ fn observe_files_confirmation(
         return Ok(false);
     }
 
-    while Instant::now() < deadline && owner_live() && session.check_live().is_ok() {
+    let still_live = |owner_live: &mut dyn FnMut() -> bool| {
+        Instant::now() < deadline && owner_live() && session.check_live().is_ok()
+    };
+    while still_live(owner_live) {
         let mut redraw = false;
         let mut page_changed = false;
         if let Some(device) = pointer.as_mut() {
@@ -2325,7 +2328,9 @@ fn observe_files_confirmation(
                         });
                         if let InputResult::Answer(choice) = input.pointer(pressed, hit) {
                             match pages.choose(choice) {
-                                InputResult::Answer(answer) => return Ok(answer == Choice::Confirm),
+                                InputResult::Answer(answer) => {
+                                    return Ok(answer == Choice::Confirm && still_live(owner_live));
+                                }
                                 InputResult::Redraw => {
                                     page_changed = true;
                                     // Remaining clicks in this report predate the new page.
@@ -2347,7 +2352,9 @@ fn observe_files_confirmation(
                     let result = input.key(event.code, event.value, pages.choices());
                     match result {
                         InputResult::Answer(choice) => match pages.choose(choice) {
-                            InputResult::Answer(answer) => return Ok(answer == Choice::Confirm),
+                            InputResult::Answer(answer) => {
+                                return Ok(answer == Choice::Confirm && still_live(owner_live));
+                            }
                             InputResult::Redraw => {
                                 page_changed = true;
                             }
@@ -2389,16 +2396,14 @@ fn admit_files_confirmation_input(
     console: &mut BootOwnerConsole,
     pointer: &mut Option<pointer::PointerDevice>,
 ) -> bool {
+    use files_confirmation::QueuedInput;
+
     reset_pointer_route(pointer);
-    // Discard input already queued before the new confirmation page.
-    for _ in 0..128 {
-        match console.next_desktop_input(Duration::ZERO) {
-            Ok(DesktopInput::Idle) => return true,
-            Ok(DesktopInput::Key(_) | DesktopInput::Other) => {}
-            Ok(DesktopInput::SyncLost) | Err(_) => return false,
-        }
-    }
-    false
+    files_confirmation::discard_queued_input(|| match console.next_desktop_input(Duration::ZERO) {
+        Ok(DesktopInput::Idle) => QueuedInput::Idle,
+        Ok(DesktopInput::Key(_) | DesktopInput::Other) => QueuedInput::Pending,
+        Ok(DesktopInput::SyncLost) | Err(_) => QueuedInput::SyncLost,
+    })
 }
 
 #[cfg(feature = "linux-files-app")]
