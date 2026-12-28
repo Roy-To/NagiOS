@@ -1,0 +1,84 @@
+"""Read the owner-reserved Activity reference on a stopped development disk."""
+
+from __future__ import annotations
+
+import re
+import struct
+from pathlib import Path
+
+from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree, read_tree
+
+ACTIVITY_MAGIC = b"NAGNOTE1"
+ACTIVITY_ROW = struct.Struct("<QQQQqI")
+MAX_EVENTS = 128
+MAX_SNAPSHOT_BYTES = SNAPSHOT_HEADER.size + len(ACTIVITY_MAGIC) + MAX_EVENTS * ACTIVITY_ROW.size
+
+
+def latest_notes_target(profile: Path) -> tuple[int, str]:
+    """Return the last Activity EventId and the exact Notes ObjectId it names."""
+    marker = profile / "reservation.v1"
+    objects = profile / "objects"
+    if any(path.is_symlink() for path in (profile, marker, objects)):
+        raise DataError("Activity owner path must not be a symbolic link")
+    if not marker.is_file() or not objects.is_dir():
+        raise DataError("missing Activity owner reservation")
+    with marker.open("rb") as stream:
+        binding = stream.read(513)
+    fields = binding.splitlines()
+    if (len(binding) > 512 or len(fields) != 5 or not binding.endswith(b"\n")
+            or fields[0] != b"NAGI-ACTIVITY-PROFILE-1"
+            or fields[2] != profile.name.encode()
+            or not fields[3]
+            or any(not re.fullmatch(rb"[0-9a-f]{16}", fields[index])
+                   or int(fields[index], 16) == 0 for index in (1, 4))):
+        raise DataError("invalid Activity owner reservation")
+    snapshot = objects / f"snapshot-{fields[4].decode('ascii')}"
+    if snapshot.is_symlink() or not snapshot.is_file():
+        raise DataError("reserved Activity snapshot is missing")
+    with snapshot.open("rb") as stream:
+        stored = stream.read(MAX_SNAPSHOT_BYTES + 1)
+    if not SNAPSHOT_HEADER.size < len(stored) <= MAX_SNAPSHOT_BYTES:
+        raise DataError("invalid Activity snapshot size")
+    magic, revision, length = SNAPSHOT_HEADER.unpack_from(stored)
+    if magic != SNAPSHOT_MAGIC or revision == 0 or length != len(stored) - SNAPSHOT_HEADER.size:
+        raise DataError("invalid Activity snapshot envelope")
+    body = stored[SNAPSHOT_HEADER.size:]
+    payload = body[len(ACTIVITY_MAGIC):]
+    if not body.startswith(ACTIVITY_MAGIC) or not payload or len(payload) % ACTIVITY_ROW.size:
+        raise DataError("invalid Notes Activity payload")
+    target = 0
+    for _, _, _, target, _, nanos in ACTIVITY_ROW.iter_unpack(payload):
+        if target == 0 or nanos >= 1_000_000_000:
+            raise DataError("invalid Notes Activity record")
+    return len(payload) // ACTIVITY_ROW.size, f"{target:016x}"
+
+
+def check_saved_activity(image: Path, expected_title: str, expected_body: str) -> bool:
+    """Check the stored reference and two distinct live notes on one profile.
+
+    The caller must separately witness the Home selection and resulting Notes
+    surface. A matching disk snapshot alone proves no UI action.
+    """
+    with read_data_tree(image) as (tree, fsck_code, fixed):
+        if fixed:
+            raise DataError("Activity readback requires undamaged Data")
+        root = tree / "profile-activity-v1"
+        if root.is_symlink() or not root.is_dir():
+            raise DataError("missing Activity storage")
+        profiles = sorted(root.iterdir())
+        if len(profiles) != 1 or not profiles[0].is_dir():
+            raise DataError("expected one development Activity profile")
+        _, target = latest_notes_target(profiles[0])
+        notes_root = tree / "profile-notes-v1"
+        if notes_root.is_symlink() or not notes_root.is_dir():
+            raise DataError("missing Notes storage")
+        notes_profiles = sorted(notes_root.iterdir())
+        if (len(notes_profiles) != 1 or notes_profiles[0].is_symlink()
+                or notes_profiles[0].name != profiles[0].name or not notes_profiles[0].is_dir()):
+            raise DataError("Activity and Notes must belong to the same development profile")
+        records = read_tree(tree, fsck_code, fixed)
+        note = records.notes.get(target)
+        expected_note = records.note(expected_title)
+        return (note is not None and note is expected_note and not note.deleted
+                and note.revision > 1 and note.body == expected_body
+                and any(key != target and not other.deleted for key, other in records.notes.items()))
