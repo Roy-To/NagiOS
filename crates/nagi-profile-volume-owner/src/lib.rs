@@ -41,6 +41,7 @@ pub enum AppStorageKind {
     UserFiles,
     Notifications,
     Activity,
+    LogicalSessions,
 }
 
 /// Linux identity assigned to the only app currently allowed to receive the
@@ -464,6 +465,7 @@ pub struct AppStorageOwners {
     user_files: ProfileVolumeAppOwner,
     notifications: ProfileVolumeAppOwner,
     activity: ProfileVolumeAppOwner,
+    logical_sessions: ProfileVolumeAppOwner,
 }
 
 impl AppStorageOwners {
@@ -476,6 +478,7 @@ impl AppStorageOwners {
             user_files: ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles),
             notifications: ProfileVolumeAppOwner::pending_for(AppStorageKind::Notifications),
             activity: ProfileVolumeAppOwner::pending_for(AppStorageKind::Activity),
+            logical_sessions: ProfileVolumeAppOwner::pending_for(AppStorageKind::LogicalSessions),
         }
     }
 
@@ -507,6 +510,11 @@ impl AppStorageOwners {
     /// The authenticated Desktop owner attaches the Activity snapshot lazily.
     pub fn activity(&mut self) -> &mut ProfileVolumeAppOwner {
         &mut self.activity
+    }
+
+    /// The authenticated Desktop owner attaches logical-session storage lazily.
+    pub fn logical_sessions(&mut self) -> &mut ProfileVolumeAppOwner {
+        &mut self.logical_sessions
     }
 
     pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 4] {
@@ -559,6 +567,7 @@ impl AppStorageOwners {
             .and(transition(&mut self.user_files))
             .and(transition(&mut self.notifications))
             .and(transition(&mut self.activity))
+            .and(transition(&mut self.logical_sessions))
     }
 }
 
@@ -1054,6 +1063,13 @@ impl ProfileSnapshotStorage {
         bundle: ProfileVolumeNotesBundle,
     ) -> Result<Self, ProfileVolumeNotesOwnerError> {
         bundle.validate_kind(AppStorageKind::Activity)?;
+        Self::open(bundle)
+    }
+
+    pub fn open_logical_sessions(
+        bundle: ProfileVolumeNotesBundle,
+    ) -> Result<Self, ProfileVolumeNotesOwnerError> {
+        bundle.validate_kind(AppStorageKind::LogicalSessions)?;
         Self::open(bundle)
     }
 
@@ -1605,6 +1621,23 @@ mod tests {
         owners.calendar = attach(AppStorageKind::Calendar, "calendar", "profile");
         *owners.notifications() = attach(AppStorageKind::Notifications, "notifications", "profile");
         *owners.activity() = attach(AppStorageKind::Activity, "activity", "profile");
+        *owners.logical_sessions() = attach(
+            AppStorageKind::LogicalSessions,
+            "logical-sessions",
+            "profile",
+        );
+        assert!(matches!(
+            ProfileSnapshotStorage::open_logical_sessions(
+                owners.activity().issue_bundle().unwrap()
+            ),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
+        assert!(matches!(
+            ProfileSnapshotStorage::open_logical_sessions(
+                owners.notifications().issue_bundle().unwrap()
+            ),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
         assert!(matches!(
             ProfileSnapshotStorage::open_activity(owners.notifications().issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
@@ -1656,7 +1689,18 @@ mod tests {
         let mut activity =
             ProfileSnapshotStorage::open_activity(owners.activity().issue_bundle().unwrap())
                 .unwrap();
+        let open_sessions = |owners: &mut AppStorageOwners| {
+            ProfileSnapshotStorage::open_logical_sessions(
+                owners.logical_sessions().issue_bundle().unwrap(),
+            )
+            .unwrap()
+        };
+        let mut logical_sessions = open_sessions(&mut owners);
+        first(&mut logical_sessions, b"logical-sessions");
+        drop(logical_sessions);
+        let mut logical_sessions = open_sessions(&mut owners);
         for (storage, expected) in [
+            (&mut logical_sessions, &b"logical-sessions"[..]),
             (&mut activity, &b"activity"[..]),
             (&mut notifications, &b"notifications"[..]),
             (&mut settings, &b"settings"[..]),
@@ -1695,13 +1739,22 @@ mod tests {
             &mut calendar,
             &mut notifications,
             &mut activity,
+            &mut logical_sessions,
         ] {
             assert_eq!(
                 storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
                 Err(ProfileVolumeNotesOwnerError::Ended),
             );
         }
-        drop((settings, calendar, notifications, activity, next, owners));
+        drop((
+            settings,
+            calendar,
+            notifications,
+            activity,
+            logical_sessions,
+            next,
+            owners,
+        ));
         fs::remove_dir_all(path).unwrap();
     }
 
