@@ -74,23 +74,32 @@ pub(super) fn lookup(
 /// from an event that passed that launch's visibility filter.
 pub(super) struct DisplayedNotesEdit {
     event: ActivityEvent,
+    target: ObjectId,
 }
 
 impl DisplayedNotesEdit {
     pub(super) fn from_visible(event: ActivityEvent) -> Option<Self> {
-        notes_target(&event)?;
-        Some(Self { event })
+        let target = notes_target(&event)?;
+        Some(Self { event, target })
+    }
+
+    pub(super) fn id(&self) -> EventId {
+        self.event.id()
+    }
+
+    pub(super) fn target(&self) -> ObjectId {
+        self.target
     }
 
     pub(super) fn resolve(&self, requested: EventId, current: &ActivityEvent) -> Option<ObjectId> {
         if self.event.id() != requested || self.event != *current {
             return None;
         }
-        notes_target(current)
+        Some(self.target)
     }
 }
 
-pub(super) fn notes_target(event: &ActivityEvent) -> Option<ObjectId> {
+fn notes_target(event: &ActivityEvent) -> Option<ObjectId> {
     use nagi_history::activity::{ActionKind, EventResult};
     use nagi_model::AppId;
 
@@ -167,6 +176,8 @@ mod tests {
         let other = snapshot.append(edit).unwrap();
         let current = snapshot.get(selected).unwrap();
         let displayed = DisplayedNotesEdit::from_visible(current).unwrap();
+        assert_eq!(displayed.id(), selected);
+        assert_eq!(displayed.target(), edit.note);
         assert_eq!(displayed.resolve(selected, &current), Some(edit.note));
         assert_eq!(displayed.resolve(other, &current), None);
         assert_eq!(

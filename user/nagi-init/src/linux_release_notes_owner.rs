@@ -24,6 +24,16 @@ use crate::profile_volume_notes_owner::{
 mod activity_snapshot;
 
 #[cfg(feature = "linux-home-app")]
+pub(super) struct HomeActivitySelection(activity_snapshot::DisplayedNotesEdit);
+
+#[cfg(feature = "linux-home-app")]
+impl HomeActivitySelection {
+    pub(super) fn event_id(&self) -> u64 {
+        self.0.id().get()
+    }
+}
+
+#[cfg(feature = "linux-home-app")]
 pub(super) struct HomeNotesActivity {
     activity: std::sync::Mutex<AuthorizedProfileSnapshot>,
     notes: ProfileNotesObjectStore<C1NotesObjectAccess>,
@@ -43,9 +53,7 @@ impl HomeNotesActivity {
         }
     }
 
-    pub(super) fn latest_visible(&self) -> Result<Option<u64>, ()> {
-        use nagi_notes::NoteStore;
-
+    pub(super) fn latest_visible(&self) -> Result<Option<HomeActivitySelection>, ()> {
         let event = self
             .activity
             .lock()
@@ -56,11 +64,20 @@ impl HomeNotesActivity {
         let Some(event) = event else {
             return Ok(None);
         };
-        let target = activity_snapshot::notes_target(&event).ok_or(())?;
-        let note = self.notes.load(target).map_err(|_| ())?;
-        Ok(note
-            .filter(|note| note.id == target && !note.deleted)
-            .map(|_| event.id().get()))
+        let selection = activity_snapshot::DisplayedNotesEdit::from_visible(event).ok_or(())?;
+        Ok(self
+            .has_live_note(selection.target())?
+            .then_some(HomeActivitySelection(selection)))
+    }
+
+    fn has_live_note(&self, target: ObjectId) -> Result<bool, ()> {
+        use nagi_notes::NoteStore;
+
+        Ok(self
+            .notes
+            .load(target)
+            .map_err(|_| ())?
+            .is_some_and(|note| note.id == target && !note.deleted))
     }
 }
 

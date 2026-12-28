@@ -187,7 +187,9 @@ impl<App: Copy, Session: LiveSession> HomeOwner<App, Session> {
             .filter(|_| self.permits(grants::DISCOVER))
         {
             return match activity.latest_visible() {
-                Ok(Some(event_id)) => HomeResult::LatestNotesEdit { event_id },
+                Ok(Some(selection)) => HomeResult::LatestNotesEdit {
+                    event_id: selection.event_id(),
+                },
                 Ok(None) => HomeResult::NoActivity,
                 Err(()) => HomeResult::ActivityUnavailable,
             };
