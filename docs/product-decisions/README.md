@@ -25,6 +25,10 @@
 
 [DEC-124 — Nagi System Skills](DEC-124-nagi-system-skills.md)、[DEC-125 — AI稼働状況パネル](DEC-125-ai-operations-status-panel.md)、[DEC-010 — Workspace手動表示モード](DEC-010-intent-first-adaptive-ui.md)の3案をユーザーが明示的に採用。高水準の製品方針は**CONFIRMED**、Skill Schema・対象表示項目・モード一覧・実装・版・Acceptanceは**PROVISIONAL**。Omarchyは参考事例であり、既存Distribution／Desktopや自由なシェル実行経路の採用ではない。正規Public Action／Permission、AIなしの通常GUI、DEC-123のLinux版Developer Previewと既存Release／Activation Gateを維持。
 
+## AlbertのWebフォーム操作代行（2026-12-28）
+
+**変更履歴（2026-12-28）** — [DEC-131](DEC-131-albert-web-form-delegation.md)を追加。0.2は確認後の送信・予約までを含むB、Cは0.3以降。購入・決済の確定は本人が行う。
+
 ## Supervisor Councilの将来方針（2026-11-22）
 
 [DEC-122 — 端末能力適応型Supervisor Councilと独立したOSセキュリティ](DEC-122-adaptive-supervisor-council-security.md)を追加。CouncilをローカルLLMネイティブな追加審査層として活用し、**重要Action・不審な指示へのセキュリティ審査を主目的**として日常的な回答の深掘りに常時合議しない方針、端末Resourceに応じたSupervisor数・運用の柔軟性、OS中核セキュリティの独立を高水準**CONFIRMED**として記録。高度な調査へのCloud LLM利用は選択肢とし、DEC-002の事前許可・Offline-firstを維持。重大／致命的変更の合議ルール、低スペックのCouncil省略または重大案件のみ直列3回推論、技術・提供版は**PROVISIONAL**。DEC-074の長期・後順位と0.3／初期0.4の既存Gateは維持。
@@ -290,6 +294,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-128 | [Nagi Searchの適応型検索（B案）](DEC-128-nagi-search-adaptive-retrieval.md) | CONFIRMED（Nagi独自のSearch Service／Provider、軽量検索優先、必要時のローカル意味検索、検索前の権限適用と正本分離）／PROVISIONAL（技術・API・精度・性能・閾値・版） | 2026-11-25 |
 | DEC-129 | [Minagi for Windows / Minagi for Mac](DEC-129-minagi-desktop-apps.md) | CONFIRMED（独立アプリ・共通化・Profile継続・将来Linux展開の方向）／PROVISIONAL（先行公開・OSS化・技術・版） | 2026-12-20 |
 | DEC-130 | [Terminal 0.2 の範囲と権限の境界](DEC-130-terminal-0.2-scope.md) | CONFIRMED（0.2必須、組み込みコマンドのみ、利用者ファイルに触れない、入力履歴を保存しない、NIPC v1から開始、日本語入力は共通の入力経路のあと、表示名Terminal、設計書の案の採用、保存領域のための保存形式の追加）／PROVISIONAL（0.2より後の範囲・Wayland移行時期） | 2026-12-23 |
+| DEC-131 | [AlbertのWebフォーム操作代行と購入・決済の本人操作](DEC-131-albert-web-form-delegation.md) | CONFIRMED（0.2はB、Cは0.3以降、購入・決済の最終操作は本人のみ）／PROVISIONAL（実装・UI・受入詳細） | 2026-12-28 |
 
 
 端末間連携の接続方針（2026-11-16追加）:
