@@ -14,6 +14,36 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_notification_completion_requires_only_the_fixed_public_evidence(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "notification_reboot": True, **pins}
+            begin(path, source, "2" * 40, 120, 1)
+            flow = {"scope": "development_notification_reboot", "source": source,
+                    "artifacts": pins, "passed": True, "release_accepted": False,
+                    "same_owner": True, "read_after_reboot": True, "dismissal_saved": True,
+                    "boot_media": BOOT_MEDIA["keyboard"]}
+            for bad in (dict(flow, private_id="must not publish"),
+                        dict(flow, source="3" * 40),
+                        dict(flow, boot_media={}),
+                        dict(flow, read_after_reboot=False)):
+                with self.assertRaises(ValueError):
+                    complete(path, 120, 1, "success", build, {"notification": bad}, pins,
+                             include_home=True, notification_reboot=True)
+
+            receipt = complete(path, 120, 1, "success", build, {"notification": flow}, pins,
+                               include_home=True, notification_reboot=True)
+            self.assertEqual(receipt["scope"], "development_notification_reboot")
+            self.assertEqual(receipt["guest_flows"], {"notification": True})
+            self.assertEqual(receipt["notification_reboot"], {
+                "dismissal_saved": True, "read_after_reboot": True, "same_owner": True,
+            })
+            self.assertFalse(receipt["release_accepted"])
+
     def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
         from copy import deepcopy
         from main_image_evidence import BUNDLE_FILES
