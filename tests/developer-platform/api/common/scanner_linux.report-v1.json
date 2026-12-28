@@ -1,0 +1,51 @@
+{
+  "analysis": {
+    "bytes_read": 432,
+    "conclusion": "requires-review",
+    "directories_visited": 1,
+    "entries_visited": 1,
+    "files_scanned": 1,
+    "truncated": false
+  },
+  "dependencies": [],
+  "detected_languages": [
+    "c"
+  ],
+  "findings": [
+    {
+      "category": "os-contract",
+      "evidence": "matched tokens: sys/",
+      "line": 2,
+      "path": "watch_changes.c",
+      "review_status": "requires-review"
+    },
+    {
+      "category": "os-contract",
+      "evidence": "matched tokens: unistd.h",
+      "line": 3,
+      "path": "watch_changes.c",
+      "review_status": "requires-review"
+    },
+    {
+      "category": "os-contract",
+      "evidence": "matched tokens: inotify_init1(",
+      "line": 5,
+      "path": "watch_changes.c",
+      "review_status": "requires-review"
+    },
+    {
+      "category": "os-contract",
+      "evidence": "matched tokens: inotify_add_watch(",
+      "line": 7,
+      "path": "watch_changes.c",
+      "review_status": "requires-review"
+    }
+  ],
+  "limitations": [
+    "This heuristic scan does not establish Nagi compatibility or POSIX/ABI compatibility.",
+    "Dependency versions, licenses, transitive dependencies, and runtime behavior require separate review.",
+    "A host build or package validation does not prove that an application installs or runs on Nagi OS."
+  ],
+  "manifests": [],
+  "schema_version": 1
+}
