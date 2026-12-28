@@ -14,7 +14,6 @@ It also requires the `pull_request` and `push` filters to be the same list.
 """
 
 import ast
-import json
 import os
 import re
 import shutil
@@ -227,28 +226,23 @@ def validator_crates():
     return sorted(seen)
 
 
-def cargo_resolved_crates():
-    """Local crates in Cargo's own resolve for tools/nagi-pkg, or None when
-    Cargo or the offline crate cache is not available."""
-    cargo = shutil.which("cargo")
-    if cargo is None:
-        return None
-    try:
-        done = subprocess.run(
-            [cargo, "metadata", "--locked", "--offline", "--format-version", "1",
-             "--manifest-path", str(REPO_ROOT / VALIDATOR_CRATE / "Cargo.toml")],
-            capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if done.returncode != 0:
-        return None
-    root = REPO_ROOT.resolve()
-    crates = set()
-    for package in json.loads(done.stdout)["packages"]:
-        if package.get("source") is None:
-            crate = Path(package["manifest_path"]).resolve().parent
-            crates.add(crate.relative_to(root).as_posix())
-    return sorted(crates)
+def package_name(crate):
+    """`name` of the [package] table in a crate's Cargo.toml."""
+    manifest = (REPO_ROOT / crate / "Cargo.toml").read_text(encoding="utf-8")
+    table = manifest.split("[package]", 1)[1].split("\n[", 1)[0]
+    return re.search(r'^\s*name\s*=\s*"([^"]+)"', table, re.MULTILINE).group(1)
+
+
+def locked_local_packages():
+    """Names of the local (source-less) packages in tools/nagi-pkg/Cargo.lock.
+    CI builds with --locked, so this is the resolve the validator build uses."""
+    lock = (REPO_ROOT / VALIDATOR_CRATE / "Cargo.lock").read_text(encoding="utf-8")
+    names = []
+    for block in lock.split("[[package]]")[1:]:
+        name = re.search(r'^name\s*=\s*"([^"]+)"', block, re.MULTILINE)
+        if name and not re.search(r'^source\s*=', block, re.MULTILINE):
+            names.append(name.group(1))
+    return sorted(names)
 
 
 class WorkflowPathsTests(unittest.TestCase):
@@ -297,16 +291,9 @@ class WorkflowPathsTests(unittest.TestCase):
         self.assertIn(VALIDATOR_CRATE, crates)
         self.assert_all_covered(crates, "crates of the Stage 1 validator build")
 
-    def test_static_crate_list_matches_cargo(self):
-        resolved = cargo_resolved_crates()
-        if resolved is None:
-            # CI installs the pinned toolchain and builds nagi-pkg first, so
-            # Cargo must answer there; a skip would hide a broken check.
-            self.assertNotEqual(os.environ.get("GITHUB_ACTIONS"), "true",
-                                "cargo metadata failed in CI")
-            self.skipTest("cargo metadata is not available offline here; the static crate "
-                          "list was not cross-checked")
-        self.assertEqual(validator_crates(), resolved)
+    def test_static_crate_list_matches_the_lockfile(self):
+        self.assertEqual(sorted(package_name(c) for c in validator_crates()),
+                         locked_local_packages())
 
 
 class HelperTests(unittest.TestCase):
