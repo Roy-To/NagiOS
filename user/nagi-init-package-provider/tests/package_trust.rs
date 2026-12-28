@@ -530,6 +530,32 @@ fn release_index_bootstrap_recovers_staging_without_resetting_used_store() {
     fs::remove_file(&index_path).unwrap();
     assert!(reopened.initialize_empty_index().is_err());
     assert!(!index_path.exists());
+
+    // An interrupted first-install staging file must not make a used store
+    // look fresh when its committed index is missing.
+    fs::write(&staging, b"interrupted").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(reopened.initialize_empty_index().is_err());
+    assert!(!index_path.exists());
+    assert_eq!(fs::read(&staging).unwrap(), b"interrupted");
+
+    fs::write(&index_path, &expected_bytes).unwrap();
+    fs::set_permissions(&index_path, fs::Permissions::from_mode(0o600)).unwrap();
+    reopened.initialize_empty_index().unwrap();
+    let restored = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&key),
+        policy,
+        &reopened,
+        &reopened,
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .read_installed_system_service_package(b"org.nagi.fixture", &reopened)
+            .unwrap(),
+        bytes
+    );
+    assert_eq!(fs::read(&index_path).unwrap(), expected_bytes);
 }
 
 #[test]
