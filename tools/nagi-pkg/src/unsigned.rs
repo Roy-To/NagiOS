@@ -92,7 +92,9 @@ fn verify(
     Ok(())
 }
 
-pub(super) fn build(manifest: &Path, payload: &Path, output: &Path) -> Result<(), String> {
+// All three operations use the same validated serialization. No output file
+// is opened here, and the manifest and payload are each read just once.
+fn encode(manifest: &Path, payload: &Path) -> Result<(Vec<u8>, usize), String> {
     let metadata = with_manifest_contract(manifest, project)?;
     let expected =
         PackageManifest::parse(metadata.as_bytes()).map_err(|e| format!("project XAPP: {e:?}"))?;
@@ -103,12 +105,42 @@ pub(super) fn build(manifest: &Path, payload: &Path, output: &Path) -> Result<()
         .map_err(|e| format!("encode XAPP: {e:?}"))?;
     let package = PackageView::parse(&buf[..size]).map_err(|e| format!("verify XAPP: {e:?}"))?;
     verify(package, expected, &bytes)?;
+    buf.truncate(size);
+    Ok((buf, bytes.len()))
+}
+
+pub(super) fn plan(manifest: &Path, payload: &Path) -> Result<(), String> {
+    let (bytes, payload_bytes) = encode(manifest, payload)?;
+    let size = bytes.len();
+    let summary = serde_json::json!({
+        "schema_version": 1,
+        "package_bytes": size,
+        "payload_bytes": payload_bytes,
+        "overhead_bytes": size - payload_bytes,
+        "remaining_bytes": MAX_PACKAGE_BYTES - size,
+    });
+    writeln!(std::io::stdout().lock(), "{summary}").map_err(|e| format!("write output: {e}"))
+}
+
+pub(super) fn compare(manifest: &Path, payload: &Path, saved: &Path) -> Result<(), String> {
+    let (expected, _) = encode(manifest, payload)?;
+    let actual =
+        read_bounded_file(saved, MAX_PACKAGE_BYTES).map_err(|e| format!("read package: {e}"))?;
+    if actual != expected {
+        return Err("package differs from the unsigned build".into());
+    }
+    writeln!(std::io::stdout().lock(), "unsigned XAPP bytes match")
+        .map_err(|e| format!("write output: {e}"))
+}
+
+pub(super) fn build(manifest: &Path, payload: &Path, output: &Path) -> Result<(), String> {
+    let (buf, _) = encode(manifest, payload)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)
         .map_err(|e| format!("create output: {e}"))?;
-    file.write_all(&buf[..size])
+    file.write_all(&buf)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("write failed; output may be incomplete: {e}"))
 }

@@ -125,3 +125,93 @@ fn section_lengths_are_not_trust_claims() {
             "resources_bytes":1,"schemas_bytes":2,"license_bytes":3,"signature_bytes":64,"grant_count":1})
     );
 }
+
+fn inputs(label: &str) -> Scratch {
+    let dir = Scratch::new(label);
+    fs::write(
+        dir.0.join("app.json"),
+        include_bytes!("../../../samples/hello-nagi/manifest.json"),
+    )
+    .unwrap();
+    fs::write(dir.0.join("data"), [255, 0, 1]).unwrap();
+    dir
+}
+
+#[test]
+fn plan_predicts_the_complete_size_without_creating_output() {
+    let dir = inputs("plan");
+    let plan = dir.run(&["plan", "app.json", "data"]);
+    assert!(plan.status.success() && plan.stderr.is_empty(), "{plan:?}");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    let summary: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let overhead = summary["overhead_bytes"].as_u64().unwrap() as usize;
+    assert!(dir
+        .run(&["build", "app.json", "data", "demo"])
+        .status
+        .success());
+    let size = fs::read(dir.0.join("demo")).unwrap().len();
+    assert_eq!(size, overhead + 3);
+    assert_eq!(
+        summary,
+        json!({"schema_version":1,"payload_bytes":3,"package_bytes":size,
+        "overhead_bytes":overhead,"remaining_bytes":MAX_PACKAGE_BYTES-size})
+    );
+    let limit = MAX_PACKAGE_BYTES - overhead;
+    fs::write(dir.0.join("data"), vec![0; limit]).unwrap();
+    let exact = dir.run(&["plan", "app.json", "data"]);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&exact.stdout).unwrap()["remaining_bytes"],
+        0
+    );
+    fs::write(dir.0.join("data"), vec![0; limit + 1]).unwrap();
+    dir.rejects(&["plan", "app.json", "data"], 1);
+    dir.rejects(&["build", "app.json", "data", "too-big"], 1);
+    assert!(!dir.0.join("too-big").exists());
+}
+
+#[test]
+fn compare_checks_saved_bytes_including_reserved_header_and_payload() {
+    let dir = inputs("compare");
+    let args = ["compare", "app.json", "data", "saved file"];
+    assert!(dir
+        .run(&["build", "app.json", "data", "saved file"])
+        .status
+        .success());
+    let saved = dir.0.join("saved file");
+    let original = fs::read(&saved).unwrap();
+    let ok = dir.run(&args);
+    assert!(ok.status.success() && ok.stderr.is_empty());
+    assert_eq!(ok.stdout, b"unsigned XAPP bytes match\n");
+    for offset in [0, 22, original.len() - 1] {
+        let mut changed = original.clone();
+        changed[offset] ^= 1;
+        fs::write(&saved, &changed).unwrap();
+        dir.rejects(&args, 1);
+        assert_eq!(fs::read(&saved).unwrap(), changed);
+    }
+    fs::write(&saved, &original).unwrap();
+    fs::write(dir.0.join("data"), [254, 0, 1]).unwrap();
+    dir.rejects(&args, 1);
+    fs::write(dir.0.join("data"), [255, 0, 1]).unwrap();
+    let path = dir.0.join("app.json");
+    let mut app: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    app["version"] = json!("1.2.3");
+    fs::write(path, app.to_string()).unwrap();
+    dir.rejects(&args, 1);
+    assert_eq!(fs::read(saved).unwrap(), original);
+}
+
+#[test]
+fn plan_and_compare_reject_invalid_inputs_without_writing() {
+    let dir = inputs("errors");
+    dir.rejects(&["compare", "app.json", "data"], 2);
+    dir.rejects(&["plan", "app.json", "data", "PRIVATE"], 2);
+    dir.rejects(&["compare", "app.json", "data", "PRIVATE"], 1);
+    assert!(!dir.0.join("PRIVATE").exists());
+    fs::write(dir.0.join("PRIVATE"), vec![0; MAX_PACKAGE_BYTES + 1]).unwrap();
+    dir.rejects(&["compare", "app.json", "data", "PRIVATE"], 1);
+    fs::write(dir.0.join("data"), []).unwrap();
+    dir.rejects(&["plan", "app.json", "data"], 1);
+    fs::write(dir.0.join("app.json"), b"{").unwrap();
+    dir.rejects(&["plan", "app.json", "data"], 1);
+}
