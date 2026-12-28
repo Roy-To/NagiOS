@@ -27,11 +27,12 @@ def read_reservation(profile: Path, heading: bytes) -> tuple[tuple[bytes, ...], 
         raise DataError("missing owner reservation")
     with marker.open("rb") as stream:
         binding = stream.read(513)
-    fields = binding.splitlines()
+    fields = binding[:-1].split(b"\n")
     if (len(binding) > 512 or len(fields) != 5 or not binding.endswith(b"\n")
             or fields[0] != heading
             or fields[2] != profile.name.encode()
-            or not fields[3]
+            or not re.fullmatch(rb"profile_[A-Za-z0-9_-]{1,128}", fields[2])
+            or not re.fullmatch(rb"[A-Za-z0-9_:.\-]{1,128}", fields[3])
             or any(not re.fullmatch(rb"[0-9a-f]{16}", fields[index])
                    or int(fields[index], 16) == 0 for index in (1, 4))):
         raise DataError("invalid owner reservation")

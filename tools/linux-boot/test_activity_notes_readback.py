@@ -59,6 +59,16 @@ class ActivityReadbackTests(unittest.TestCase):
                 snapshot.write_bytes(malformed)
                 with self.assertRaises(DataError):
                     latest_notes_target(profile)
+            snapshot.write_bytes(store(ACTIVITY_MAGIC + first + latest))
+            original_marker = marker.read_bytes()
+            for invalid_marker in (
+                original_marker.replace(b"\n", b"\r\n"),
+                original_marker.replace(b"principal", b"invalid principal"),
+            ):
+                marker.write_bytes(invalid_marker)
+                with self.assertRaises(DataError):
+                    latest_notes_target(profile)
+            marker.write_bytes(original_marker)
             snapshot.rename(objects / "retained-reserved-snapshot")
             with self.assertRaises(DataError):
                 latest_notes_target(profile)
