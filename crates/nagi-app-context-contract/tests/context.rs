@@ -418,3 +418,83 @@ fn clearing_a_selection_keeps_the_document_and_stops_selection_checks() {
     assert_eq!(current.context, document_only);
     assert_eq!(current.session.id, LOGICAL);
 }
+
+#[test]
+fn restore_or_create_only_accepts_a_confirmed_checkpoint_or_a_fresh_read() {
+    use nagi_app_context_contract::checkpoint::{restore_or_create, RestoreError};
+    use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+
+    struct Store {
+        current: Option<Snapshot>,
+        writes: usize,
+        lose_reply: bool,
+    }
+
+    impl SnapshotStorage for Store {
+        type Error = ();
+
+        fn read(&self, key: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+            assert_eq!(key, ObjectId(OWNER.profile.get()));
+            Ok(self.current.clone())
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            key: ObjectId,
+            expected: Option<Revision>,
+            bytes: &[u8],
+        ) -> ConditionalWriteOutcome<Self::Error> {
+            assert_eq!(key, ObjectId(OWNER.profile.get()));
+            assert_eq!(
+                expected,
+                self.current.as_ref().map(|snapshot| snapshot.revision)
+            );
+            self.writes += 1;
+            let revision = Revision::new(expected.map_or(1, |old| old.get() + 1)).unwrap();
+            self.current = Some(Snapshot::new(revision, bytes.to_vec()));
+            if self.lose_reply {
+                ConditionalWriteOutcome::OutcomeUnknown { error: () }
+            } else {
+                ConditionalWriteOutcome::Applied { revision }
+            }
+        }
+    }
+
+    let key = ObjectId(OWNER.profile.get());
+    let mut store = Store {
+        current: None,
+        writes: 0,
+        lose_reply: true,
+    };
+    assert_eq!(
+        restore_or_create(key, &mut store, OWNER.app, || Ok(LOGICAL)),
+        Err(RestoreError::OutcomeUnknown)
+    );
+    assert_eq!(store.writes, 1);
+    let saved =
+        restore_or_create(key, &mut store, OWNER.app, || panic!("must use readback")).unwrap();
+    assert_eq!(saved.id, LOGICAL);
+    assert_eq!(saved.scope, OWNER);
+    assert_eq!(store.writes, 1);
+
+    store.lose_reply = false;
+    let second = restore_or_create(key, &mut store, AppId(9), || Ok(AppSessionId(11))).unwrap();
+    assert_eq!(second.scope.app, AppId(9));
+    assert_eq!(store.writes, 2);
+    let resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+    assert_eq!(
+        resumed
+            .acquire(ContextFields::Objects, |_, _| true)
+            .unwrap()
+            .context,
+        PublishedContext::default()
+    );
+    store.current.as_mut().unwrap().bytes[0] = 0;
+    assert_eq!(
+        restore_or_create(key, &mut store, OWNER.app, || panic!(
+            "must reject corrupt state"
+        )),
+        Err(RestoreError::Invalid(CheckpointError::Invalid))
+    );
+    assert_eq!(store.writes, 2);
+}

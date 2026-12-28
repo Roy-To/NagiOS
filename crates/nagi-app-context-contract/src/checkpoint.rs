@@ -1,7 +1,8 @@
 //! Bounded logical checkpoints for one owner-issued profile reservation.
 
 use crate::{AppScope, LogicalSession};
-use nagi_model::{AppId, AppSessionId};
+use nagi_model::{AppId, AppSessionId, ObjectId};
+use nagi_persistence_contract::{ConditionalWriteOutcome, SnapshotStorage};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
@@ -15,6 +16,51 @@ pub enum CheckpointError {
     ForeignProfile,
     Full,
     Conflict,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    Invalid(CheckpointError),
+    Unavailable,
+    Conflict,
+    OutcomeUnknown,
+}
+
+/// The authenticated owner supplies the reserved storage object and the
+/// verified app. The reservation is the numeric scope in the checkpoint.
+pub fn restore_or_create(
+    key: ObjectId,
+    storage: &mut dyn SnapshotStorage<Error = impl Sized>,
+    app: AppId,
+    allocate_id: impl FnOnce() -> Result<AppSessionId, RestoreError>,
+) -> Result<LogicalSession, RestoreError> {
+    let profile = NonZeroU64::new(key.0)
+        .filter(|_| app.0 != 0)
+        .ok_or(RestoreError::Invalid(CheckpointError::Invalid))?;
+    let current = storage.read(key).map_err(|_| RestoreError::Unavailable)?;
+    let mut checkpoints = match &current {
+        Some(snapshot) => {
+            ProfileCheckpoints::decode(profile, &snapshot.bytes).map_err(RestoreError::Invalid)?
+        }
+        None => ProfileCheckpoints::empty(profile),
+    };
+    if let Some(session) = checkpoints.session(app) {
+        return Ok(session);
+    }
+
+    let session = LogicalSession {
+        scope: AppScope { profile, app },
+        id: allocate_id()?,
+    };
+    checkpoints.insert(session).map_err(RestoreError::Invalid)?;
+    let expected = current.map(|snapshot| snapshot.revision);
+    match storage.compare_and_replace(key, expected, &checkpoints.encode()) {
+        ConditionalWriteOutcome::Applied { revision } if Some(revision) != expected => Ok(session),
+        ConditionalWriteOutcome::Conflict { .. } => Err(RestoreError::Conflict),
+        ConditionalWriteOutcome::NotApplied { .. } => Err(RestoreError::Unavailable),
+        ConditionalWriteOutcome::OutcomeUnknown { .. }
+        | ConditionalWriteOutcome::Applied { .. } => Err(RestoreError::OutcomeUnknown),
+    }
 }
 
 /// Each app has one immutable logical identity for this profile reservation.
