@@ -1,3 +1,4 @@
+use nagi_app_context_contract::checkpoint::{CheckpointError, ProfileCheckpoints};
 use nagi_app_context_contract::*;
 use nagi_model::{AppId, AppSessionId, ExecutionInstanceId, ObjectId};
 use std::num::NonZeroU64;
@@ -17,6 +18,44 @@ const SELECTION: ObjectRevision = ObjectRevision {
     object: ObjectId(7),
     revision: NonZeroU64::MIN,
 };
+
+#[test]
+fn durable_checkpoint_contains_only_owner_scope_and_immutable_logical_ids() {
+    let mut checkpoints = ProfileCheckpoints::empty(OWNER.profile);
+    let saved = ContextSession::open(OWNER, LOGICAL, OLD).checkpoint();
+    assert_eq!(checkpoints.insert(saved), Ok(true));
+    assert_eq!(checkpoints.insert(saved), Ok(false));
+    assert_eq!(
+        checkpoints.insert(LogicalSession {
+            id: AppSessionId(8),
+            ..saved
+        }),
+        Err(CheckpointError::Conflict),
+    );
+    let bytes = checkpoints.encode();
+    let reload = ProfileCheckpoints::decode(OWNER.profile, &bytes).unwrap();
+    assert_eq!(bytes.len(), 32);
+    assert_eq!(reload.session(OWNER.app), Some(saved));
+    assert_eq!(reload.session(AppId(9)), None);
+    assert!(matches!(
+        ProfileCheckpoints::decode(NonZeroU64::new(2).unwrap(), &bytes),
+        Err(CheckpointError::ForeignProfile)
+    ));
+    let mut unknown = bytes.clone();
+    unknown[0] = 0;
+    for invalid in [&unknown[..], &bytes[..bytes.len() - 1]] {
+        assert!(matches!(
+            ProfileCheckpoints::decode(OWNER.profile, invalid),
+            Err(CheckpointError::Invalid)
+        ));
+    }
+    let mut duplicate = bytes.clone();
+    duplicate.extend_from_slice(&bytes[16..]);
+    assert!(matches!(
+        ProfileCheckpoints::decode(OWNER.profile, &duplicate),
+        Err(CheckpointError::Invalid)
+    ));
+}
 
 #[test]
 fn restart_restores_the_logical_session_without_restoring_live_context() {
