@@ -16,6 +16,22 @@ fn main() {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| usage("missing command"));
     match command.as_str() {
+        "plan" | "compare" => {
+            let paths: Vec<PathBuf> = env::args_os().skip(2).map(PathBuf::from).collect();
+            let result = match (command.as_str(), paths.as_slice()) {
+                ("plan", [manifest, payload]) => unsigned::plan(manifest, payload),
+                ("compare", [manifest, payload, saved]) => {
+                    unsigned::compare(manifest, payload, saved)
+                }
+                _ => usage(
+                    "expected plan <manifest> <payload> or compare <manifest> <payload> <package>",
+                ),
+            };
+            if let Err(error) = result {
+                eprintln!("{command} failed: {error}");
+                std::process::exit(1);
+            }
+        }
         "build" => {
             let paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
             let [manifest, payload, output] = paths.as_slice() else {
@@ -49,7 +65,7 @@ fn main() {
 }
 
 fn usage(message: &str) -> ! {
-    eprintln!("{message}\nusage: nagi-pkg build <manifest.json> <payload> <output> | build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info [--json | --] <package> | manifest validate <manifest.json>");
+    eprintln!("{message}\nusage: nagi-pkg plan <manifest.json> <payload> | compare <manifest.json> <payload> <package> | build <manifest.json> <payload> <output> | build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info [--json | --] <package> | manifest validate <manifest.json>");
     std::process::exit(2)
 }
 
