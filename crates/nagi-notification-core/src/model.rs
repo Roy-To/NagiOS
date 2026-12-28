@@ -34,9 +34,19 @@ impl NotificationId {
 }
 
 /// Monotonic milliseconds from the injected clock.
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(transparent))]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Timestamp(pub u64);
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Priority {
     Low,
@@ -56,6 +66,11 @@ impl Priority {
     }
 }
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Severity {
     Informational,
@@ -65,6 +80,11 @@ pub enum Severity {
     Critical,
 }
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Sensitivity {
     Public,
@@ -386,6 +406,11 @@ impl ActionDescriptor {
     }
 }
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceKind {
     Application,
@@ -474,12 +499,22 @@ impl<S> VerifiedSource<S> {
     }
 }
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadState {
     Unread,
     Read,
 }
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "snapshot-json", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LifecycleState {
     Active,
@@ -487,6 +522,14 @@ pub enum LifecycleState {
     Dismissed,
 }
 
+#[cfg_attr(
+    feature = "snapshot-json",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    feature = "snapshot-json",
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryState {
     Immediate,

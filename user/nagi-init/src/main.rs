@@ -259,6 +259,12 @@ mod linux_task24_files_keys;
 ))]
 mod ui_console;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-home-app"
+))]
+mod home_notification;
 #[cfg(all(target_os = "nagi", feature = "isolated-process-acceptance"))]
 mod isolated_process;
 #[cfg(any(

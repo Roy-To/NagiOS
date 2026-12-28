@@ -181,3 +181,6 @@ calendar.pointer.back=戻る
 calendar.pointer.edit=編集
 calendar.pointer.delete=削除
 calendar.pointer.confirm_delete=削除する
+desktop.notification.identity.title=本人確認サービス
+desktop.notification.identity.ready=本人確認サービスの準備ができました。
+desktop.notification.redacted=通知の内容は非表示です。
