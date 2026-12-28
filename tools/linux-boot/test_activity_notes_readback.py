@@ -3,6 +3,7 @@ import hashlib
 import struct
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from activity_notes_readback import (
@@ -142,6 +143,36 @@ class ActivityReadbackTests(unittest.TestCase):
             self.assertFalse(all(outcome.values()))
         with self.assertRaises(DataError):
             observe(b"")
+
+    def test_scenario_requires_stable_screen_and_stops_before_readback(self):
+        from run_main_image_scenarios import notes_activity
+
+        guest = Mock()
+        screen_captures = iter((b"initial", b"original", b"after edit", b"comparison",
+                                b"target", b"home", b"search", b"query",
+                                b"selected", b"target"))
+        guest.settle.side_effect = lambda _, **options: (
+            b"pointer ready" if options.get("accept_unchanged") else next(screen_captures)
+        )
+        guest.run = Path("fixture-run")
+        scenario = Mock(steps=[], output=Path("fixture-output"), data=Path("fixture-data"))
+        scenario.boot.return_value = guest
+        seen = []
+
+        def readback(image, title, body):
+            self.assertEqual((image, title, body),
+                             (scenario.data, "Activity target", "edited activity body"))
+            guest.stop.assert_called_once_with()
+            seen.append(True)
+            return True
+
+        with patch("run_main_image_scenarios.check_saved_activity", side_effect=readback):
+            self.assertTrue(all(notes_activity(scenario).values()))
+        self.assertEqual(seen, [True])
+        self.assertEqual(len(scenario.steps), 10)
+        self.assertTrue(all(step["sha256"] for step in scenario.steps))
+        self.assertTrue(all(call.kwargs["require_stable"] for call in guest.settle.call_args_list))
+        guest.type.assert_any_call("activity")
 
 
 if __name__ == "__main__":
