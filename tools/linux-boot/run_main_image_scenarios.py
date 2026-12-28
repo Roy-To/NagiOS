@@ -1257,7 +1257,11 @@ def main() -> None:
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--source", help="expected bundle source commit for a pinned run")
+    parser.add_argument("--public-result", action="store_true",
+                        help="write a fixed-field Notes Activity result for artifact upload")
     args = parser.parse_args()
+    if args.public_result and args.scenario != "notes-activity":
+        parser.error("--public-result requires --scenario notes-activity")
     args.output.mkdir(mode=0o700)
     expected_source = args.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
@@ -1265,6 +1269,23 @@ def main() -> None:
     result = run_scenario(
         args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
     )
+    if args.public_result:
+        checks = result.get("checks", {})
+        fields = {
+            "scope": "development_guest",
+            "scenario": "notes-activity",
+            "locale": args.locale,
+            "source": expected_source,
+            "release_accepted": False,
+            "passed": result.get("passed") is True,
+            "checks": {key: checks.get(key) is True for key in (
+                "Activity target matches the saved edited Notes object",
+                "edited and comparison Notes screens differ",
+                "Activity search differs from both Notes screens",
+                "Activity opens the edited Notes screen",
+            )},
+        }
+        (args.output / "public-result.json").write_text(json.dumps(fields, indent=2) + "\n")
     print(json.dumps({key: result.get(key)
                       for key in ("scenario", "locale", "passed", "checks", "error")}))
     sys.exit(exit_code(args.scenario, result))
