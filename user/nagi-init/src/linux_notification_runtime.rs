@@ -119,8 +119,10 @@ impl DesktopNotificationOwner {
             .try_now()
             .map(|time| Timestamp(time.get()))
             .map_err(|_| NotificationError::PolicyUnavailable)?;
-        let view = self.operate(NotificationStoreAccess::Write, |service| {
-            service.read_home_after_reconciling_expiry(&Caller::Desktop, locale, observed)
+        // LinuxIdentityClock clamps a running instance's samples. It cannot
+        // establish continuity with the clock used by a previous Data owner.
+        let view = self.operate(NotificationStoreAccess::Read, |service| {
+            service.read_home_without_clock_continuity(&Caller::Desktop, locale)
         })?;
         self.home_observed.set(observed);
         Ok(view)
@@ -372,7 +374,6 @@ impl NotificationAdapters for DesktopPolicy {
                             | NotificationOperation::Read
                             | NotificationOperation::MarkRead
                             | NotificationOperation::Dismiss
-                            | NotificationOperation::CleanupExpired
                     )
             )
         {

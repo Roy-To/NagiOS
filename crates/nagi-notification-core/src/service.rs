@@ -1029,6 +1029,21 @@ where
         self.home_projection(caller, &profile, &snapshot, locale, None)
     }
 
+    /// Project only immediate, non-expiring records when the owner cannot
+    /// establish clock continuity with the stored snapshot. Keep all stored
+    /// records intact until expiry and delivery can be evaluated safely.
+    pub fn read_home_without_clock_continuity(
+        &mut self,
+        caller: &A::Caller,
+        locale: &LocaleContext,
+    ) -> Result<Option<NotificationUiView>, NotificationError> {
+        let (profile, mut snapshot) = self.load_list_snapshot(caller)?;
+        snapshot.records_mut().retain(|record| {
+            record.expires_at().is_none() && record.delivery() == DeliveryState::Immediate
+        });
+        self.home_projection(caller, &profile, &snapshot, locale, None)
+    }
+
     /// Retire observed expirations before a presentation owner shows their
     /// absence. A later process can then neither redisplay those records after
     /// a time rollback nor report a failed retirement as a successful read.

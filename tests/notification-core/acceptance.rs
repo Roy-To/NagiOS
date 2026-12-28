@@ -4261,6 +4261,37 @@ fn reopening_preserves_notification_order_at_the_same_timestamp() {
     assert_eq!(after_restart.commit_attempts.get(), 0);
 }
 
+#[test]
+fn home_keeps_unobserved_time_bound_rows_hidden_when_clock_continuity_is_unproven() {
+    let quota = StoreQuota::default();
+    let (mut service, adapters, clock, store, _) = make_service(quota);
+    let retained = publish(&mut service, "A", expiry_request(None));
+    clock.set(101);
+    let expiring = publish(&mut service, "A", expiry_request(Some(Timestamp(120))));
+    adapters.0.borrow_mut().policy = Ok(PolicyDecision::DeferUntil(Timestamp(105)));
+    let deferred = publish(&mut service, "A", expiry_request(None));
+    let saved = store.snapshot("A").unwrap();
+    drop(service);
+
+    // The previous owner stopped at 101 without observing expiry at 120.
+    // On restart a wall clock rolled back to 110 would show the expiring row.
+    let mut persistence = TestStore::new(quota);
+    persistence.inner.inject_snapshot("A".into(), saved.clone());
+    let (mut reopened, _, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(110);
+    assert!(reopened.ui_view(&caller("A"), expiring, &locale()).is_ok());
+    assert!(reopened.ui_view(&caller("A"), deferred, &locale()).is_ok());
+
+    let visible = reopened
+        .read_home_without_clock_continuity(&caller("A"), &locale())
+        .unwrap()
+        .unwrap();
+    assert_eq!(visible.id, retained);
+    assert_eq!(after.snapshot("A").unwrap(), saved);
+    assert_eq!(after.commit_attempts.get(), 0);
+}
+
 #[cfg(feature = "snapshot-json")]
 #[test]
 fn home_expiry_is_durable_before_reopen_with_an_earlier_clock() {
