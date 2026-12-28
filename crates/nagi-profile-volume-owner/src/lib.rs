@@ -1595,6 +1595,71 @@ mod tests {
     }
 
     #[test]
+    fn logical_session_reopens_from_the_owner_reserved_file_after_logout() {
+        use nagi_app_context_contract::checkpoint::restore_or_create;
+        use nagi_app_context_contract::{
+            ContextError, ContextFields, ContextSession, PublishedContext,
+        };
+        use nagi_model::{AppSessionId, ExecutionInstanceId};
+        use std::fs::{self, DirBuilder, File};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let path =
+            std::env::temp_dir().join(format!("nagi-logical-session-owner-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let attach = |key, profile| {
+            ProfileVolumeAppOwner::verified_fixture_for(
+                AppStorageKind::LogicalSessions,
+                "principal",
+                profile,
+                File::open(&path).unwrap().into(),
+                ObjectId(key),
+            )
+        };
+        let open = |owner: &ProfileVolumeAppOwner| {
+            ProfileSnapshotStorage::open_logical_sessions(owner.issue_bundle().unwrap()).unwrap()
+        };
+        let app = nagi_model::AppId::from_identifier(b"org.nagi.notes");
+        let mut owner = attach(42, "profile_fixture");
+        let mut storage = open(&owner);
+        let first = storage
+            .with_active_snapshot(|key, storage| {
+                restore_or_create(key, storage, app, || Ok(AppSessionId(7)))
+            })
+            .unwrap()
+            .unwrap();
+        owner.end().unwrap();
+        assert_eq!(
+            storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
+            Err(ProfileVolumeNotesOwnerError::Ended),
+        );
+        drop((storage, owner));
+
+        let owner = attach(42, "profile_fixture");
+        let mut reopened = open(&owner);
+        let saved = reopened
+            .with_active_snapshot(|key, storage| {
+                restore_or_create(key, storage, app, || panic!("persisted ID was lost"))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, first);
+        let mut resumed =
+            ContextSession::resume(saved, first.scope, ExecutionInstanceId(2)).unwrap();
+        assert_eq!(
+            resumed.publish(ExecutionInstanceId(1), PublishedContext::default()),
+            Err(ContextError::StaleExecution),
+        );
+        let view = resumed
+            .acquire(ContextFields::Objects, |_, _| true)
+            .unwrap();
+        assert_eq!(view.session.id, AppSessionId(7));
+        assert_eq!(view.context, PublishedContext::default());
+        drop((reopened, owner));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn snapshots_stay_separate_across_reopen_and_logout() {
         use std::fs::{self, File};
         use std::os::unix::fs::PermissionsExt;
