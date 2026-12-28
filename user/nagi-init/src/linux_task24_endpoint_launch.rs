@@ -1055,6 +1055,8 @@ pub(super) fn run_release_login(
                         package.owner,
                         blobs,
                         storage,
+                        #[cfg(feature = "linux-notification-owner")]
+                        None,
                         locale,
                         || {
                             login_live.observe(|| {

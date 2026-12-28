@@ -5,11 +5,7 @@ use super::linux_desktop_surface_entry::{
     C2DesktopApplicationChannelCloseState, C2DesktopApplicationSurface, C2DesktopRetireError,
     C2DesktopSession, C2DesktopSurfaceReaper,
 };
-#[cfg(all(
-    feature = "linux-home-app",
-    feature = "linux-notification-owner",
-    feature = "linux-settings-surface"
-))]
+#[cfg(feature = "linux-notification-owner")]
 use super::linux_notification_runtime::DesktopNotificationOwner;
 use super::linux_owner_registration_console::{BootOwnerConsole, DesktopInput};
 use super::linux_task24_endpoint_launch::{revoke_login_record, BootLoginIssuer};
@@ -175,6 +171,7 @@ pub(super) fn run(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
+    #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
     locale: nagi_localization::Locale,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
@@ -191,11 +188,10 @@ pub(super) fn run(
     #[cfg(feature = "linux-settings-surface")]
     apply_saved_settings(&mut model, &mut settings, authority, login_lease, storage);
     #[cfg(all(
-        feature = "linux-home-app",
         feature = "linux-notification-owner",
-        feature = "linux-settings-surface"
+        not(all(feature = "linux-home-app", feature = "linux-settings-surface"))
     ))]
-    let mut home_notifications = None;
+    let _ = notifications;
     let mut pointer = pointer::PointerDevice::open(
         libnagi::SURFACE_WIDTH as u16,
         libnagi::SURFACE_HEIGHT as u16,
@@ -276,22 +272,9 @@ pub(super) fn run(
                             feature = "linux-notification-owner",
                             feature = "linux-settings-surface"
                         ))]
-                        let allowed_notifications =
-                            if app == AppId::Home && settings.home_notifications_enabled() {
-                                if home_notifications.is_none() {
-                                    home_notifications = authority
-                                        .request_notification_snapshot(login_lease, storage)
-                                        .ok()
-                                        .and_then(|snapshot| {
-                                            DesktopNotificationOwner::new(snapshot).ok()
-                                        });
-                                }
-                                home_notifications
-                                    .as_ref()
-                                    .map(|source| source as &dyn HomeNotificationSource)
-                            } else {
-                                None
-                            };
+                        let allowed_notifications = notifications
+                            .filter(|_| app == AppId::Home && settings.home_notifications_enabled())
+                            .map(|source| source as &dyn HomeNotificationSource);
                         #[cfg(all(
                             feature = "linux-home-app",
                             not(all(
