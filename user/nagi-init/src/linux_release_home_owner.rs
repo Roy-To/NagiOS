@@ -142,6 +142,7 @@ fn serve<App: Copy, Session: LiveSession>(
                 }
                 HomeResult::OpenRefused
             }
+            HomeOperation::OpenActivity { .. } => HomeResult::OpenRefused,
             HomeOperation::Search { targets, .. } => HomeResult::Found {
                 items: Vec::new(),
                 unavailable: targets,

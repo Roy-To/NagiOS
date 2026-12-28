@@ -659,3 +659,46 @@ fn a_stream_error_never_looks_like_a_call_that_sent_nothing() {
         owner.reply(&mut failing_flush(), &unavailable).unwrap_err(),
     );
 }
+
+#[test]
+fn activity_open_uses_only_an_event_selector_and_its_own_version() {
+    let request = r#"{"version":2,"request_id":1,"operation":"open_activity","event_id":42}"#;
+    let operation = HomeOperation::OpenActivity { event_id: 42 };
+    let mut home = HomeEnd::new();
+    let mut request_bytes = Vec::new();
+    home.send(&mut request_bytes, &operation).unwrap();
+    assert_eq!(
+        json(&request_bytes),
+        serde_json::from_str::<serde_json::Value>(request).unwrap()
+    );
+
+    let mut owner = OwnerEnd::new();
+    assert_eq!(
+        owner.receive(&mut Cursor::new(request_bytes)).unwrap(),
+        operation
+    );
+    let mut reply = Vec::new();
+    owner.reply(&mut reply, &HomeResult::OpenRefused).unwrap();
+    assert_eq!(json(&reply)["version"], 2);
+    assert_eq!(
+        home.receive(&mut Cursor::new(reply)).unwrap(),
+        Some(HomeResult::OpenRefused)
+    );
+
+    for invalid in [
+        request.replace(r#""version":2"#, r#""version":1"#),
+        request.replace(r#""event_id":42"#, r#""event_id":0"#),
+        request.replace(r#""event_id":42"#, r#""event_id":42,"object_id":42"#),
+        OPEN.replace(r#""version":1"#, r#""version":2"#),
+    ] {
+        assert_invalid(receive(&frame(&invalid)), &invalid);
+    }
+
+    let mut wire = Wire::new(frame(
+        r#"{"version":1,"request_id":1,"result":"open_accepted"}"#,
+    ));
+    assert_invalid(
+        HomeEnd::new().call(&mut wire, &operation),
+        "v1 Activity reply",
+    );
+}
