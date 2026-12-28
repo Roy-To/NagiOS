@@ -214,6 +214,11 @@ def measure(server, model, cache, threads=2, prompts=PROMPTS, output_limit=64, e
                 prompt = template.get("prompt") if isinstance(template, dict) else None
                 if not isinstance(prompt, str) or not prompt.strip():
                     raise RuntimeError("invalid templated prompt from llama-server")
+                if capture:
+                    # IBM Granite 4.2 documented non-thinking generation prefix.
+                    if not prompt.rstrip().endswith(("<think>", "<think></think>")):
+                        raise RuntimeError("unexpected Granite assistant prefix")
+                    prompt = prompt[:prompt.rindex("<think>")] + "<think></think>"
                 metrics = (completion(url, prompt, output_limit, capture=True) if capture
                            else completion(url, prompt, output_limit))
                 metrics.update(prompt=label, sequence=len(results) + 1)

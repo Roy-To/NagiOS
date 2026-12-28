@@ -83,7 +83,8 @@ def retrieve(folder, spec):
 
 def run(server):
     failed = []
-    for name, spec in MODELS.items():
+    for name in ("granite",):
+        spec = MODELS[name]
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)

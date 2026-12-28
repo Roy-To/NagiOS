@@ -37,7 +37,7 @@ jobs:
             echo "Expected a static AVX2 executable" >&2
             exit 1
           fi
-      - name: Compare three verified GGUF models on synthetic Japanese tasks
+      - name: Repeat Granite with the non-thinking assistant prefix
         if: github.head_ref == 'bench/ja-os-code-20261228'
         run: |
           set -euo pipefail
