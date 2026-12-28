@@ -420,6 +420,17 @@ class FilesInodeView:
     filesystem_uuid: bytes
 
 
+def read_files_volume_id(image: Path) -> bytes:
+    with image.open("rb") as stream:
+        stream.seek(1024)
+        superblock = stream.read(0x78)
+    filesystem_uuid = superblock[0x68:0x78]
+    if (superblock[0x38:0x3a] != b"\x53\xef"
+            or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
+        raise DataError("Files readback requires a valid ext4 identity")
+    return filesystem_uuid
+
+
 def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
     """Read the Files root identity and directory inodes from a fresh copy."""
     with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
@@ -429,13 +440,7 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
         if fsck.returncode > 1 or repairs(fsck.stdout):
             raise DataError("Files inode readback requires an undamaged ext4 image")
 
-        with scratch.open("rb") as stream:
-            stream.seek(1024)
-            superblock = stream.read(0x78)
-        filesystem_uuid = superblock[0x68:0x78]
-        if (superblock[0x38:0x3a] != b"\x53\xef"
-                or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
-            raise DataError("Files inode readback requires a valid ext4 identity")
+        filesystem_uuid = read_files_volume_id(scratch)
 
         def directories(path: str) -> dict[str, int]:
             listing = subprocess.run(

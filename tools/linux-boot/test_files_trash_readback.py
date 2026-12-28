@@ -1,0 +1,79 @@
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from files_trash_readback import _read_fixture, compare_files_deletion, read_files_trash
+from main_image_data import DataError
+
+
+class FilesTrashReadbackTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.tree = Path(scratch.name)
+        profile = self.tree / "profile-files-v1" / "fixture"
+        self.internal = profile / "root" / ".nagi-files"
+        self.trash = self.internal / "trash"
+        self.rows = []
+        for name, stored, rid in (("target", "1-100", 11), ("keep", "2-100", 12)):
+            path = self.trash / stored / "nested"
+            path.mkdir(parents=True)
+            (path / "proof.txt").write_text(name)
+            self.rows.append(
+                f"{rid:032x}\t100\td\t-\t{name.encode().hex()}\t{stored.encode().hex()}\n"
+            )
+        (profile / "files-root.v2").write_text(
+            "NAGI-FILES-PROFILE-2\n0000000000000001\nfixture\nprincipal\n"
+            "000000000000000a\n" + "1" * 64 + "\n"
+        )
+        self.index = self.internal / "trash-index-v1"
+        self.index.write_text("".join(self.rows))
+
+    def test_both_entries_are_preserved_until_only_target_is_deleted(self):
+        before = _read_fixture(self.tree, b"volume")
+        denied = _read_fixture(self.tree, b"volume")
+        (self.trash / "1-100/nested/proof.txt").unlink()
+        (self.trash / "1-100/nested").rmdir()
+        (self.trash / "1-100").rmdir()
+        self.index.write_text(self.rows[1])
+        deleted = _read_fixture(self.tree, b"volume")
+
+        self.assertTrue(all(compare_files_deletion(before, denied, deleted, "target", "keep").values()))
+        foreign = replace(deleted, volume_id=b"other")
+        self.assertFalse(any(compare_files_deletion(before, denied, foreign, "target", "keep").values()))
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
+        "requires ext4 host tools",
+    )
+    def test_stopped_ext4_readback_keeps_the_input_byte_identical(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            image = Path(scratch) / "fixture.raw"
+            subprocess.run(
+                ["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(self.tree), str(image), "8M"],
+                check=True, capture_output=True,
+            )
+            digest = sha256(image.read_bytes()).digest()
+            captured = read_files_trash(image)
+            self.assertEqual(captured, _read_fixture(self.tree, captured.volume_id))
+            self.assertEqual(len(captured.volume_id), 16)
+            self.assertEqual(sha256(image.read_bytes()).digest(), digest)
+
+    def test_index_removal_without_directory_removal_is_rejected(self):
+        self.index.write_text(self.rows[1])
+        with self.assertRaises(DataError):
+            _read_fixture(self.tree, b"volume")
+
+    def test_denial_requires_payload_readback(self):
+        before = _read_fixture(self.tree, b"volume")
+        (self.trash / "1-100/nested/proof.txt").write_text("different")
+        denied = _read_fixture(self.tree, b"volume")
+        self.assertFalse(any(compare_files_deletion(before, denied, denied, "target", "keep").values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
