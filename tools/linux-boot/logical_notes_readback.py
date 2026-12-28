@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import struct
 from dataclasses import dataclass, field
@@ -90,3 +91,27 @@ def logical_notes_from_tree(tree: Path) -> LogicalNotesReadback:
     if logical_id is None:
         raise DataError("Notes logical session was not stored")
     return LogicalNotesReadback(binding, logical_id)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Compare Notes logical identity on two stopped development Data images."
+    )
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.before.samefile(args.after):
+            parser.exit(1, "FAIL: supply two distinct Data captures.\n")
+        before = read_logical_notes(args.before)
+        after = read_logical_notes(args.after)
+    except (DataError, OSError):
+        parser.exit(1, "FAIL: could not read both logical-session captures.\n")
+    if before != after:
+        parser.exit(1, "FAIL: Notes logical identity or owner reservation changed.\n")
+    print("PASS: same Notes logical identity and owner reservation.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
