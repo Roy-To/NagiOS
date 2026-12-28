@@ -2547,7 +2547,7 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let sibling_id = with_files_service(root, rights.clone(), |files| {
+                let (folder_id, sibling_id) = with_files_service(root, rights.clone(), |files| {
                     let folder_entry = files.metadata(&folder).unwrap();
                     let sibling_entry = files.metadata(&sibling).unwrap();
                     let (folder_trash, _) = files.trash(&folder_entry, Actor::User).unwrap();
@@ -2574,16 +2574,32 @@ mod tests {
                             .kind,
                         FilesErrorKind::InvalidConfirmation
                     );
+                    (folder_trash.id, sibling_trash.id)
+                });
 
-                    let confirmation = files.request_permanent_delete(folder_trash.id).unwrap();
+                root.with_active_root(|view| {
+                    let trash_dir = internal_path(TRASH_DIR);
+                    let entries = view.list(&trash_dir).unwrap();
+                    assert_eq!(entries.len(), 2);
+                    let trashed_folder = entries
+                        .iter()
+                        .find(|entry| resource_id(entry.metadata) == folder_id)
+                        .unwrap();
+                    let child = trash_dir.join(&trashed_folder.name).join("nested/remove.txt");
+                    assert_eq!(read_file(&view, &child).unwrap(), b"remove");
+                })
+                .unwrap();
+
+                with_files_service(root, rights.clone(), |files| {
+                    let confirmation = files.request_permanent_delete(folder_id).unwrap();
+                    let mut calls = 0;
                     files
                         .confirm_permanent_delete_with_check(confirmation, Actor::User, || {
                             calls += 1;
                             Ok(())
                         })
                         .unwrap();
-                    assert_eq!(calls, 2);
-                    sibling_trash.id
+                    assert_eq!(calls, 1);
                 });
 
                 root.with_active_root(|view| {
