@@ -1,4 +1,4 @@
-//! Version 1 of the channel between the Home app and its PID 1 owner.
+//! The channel between the Home app and its PID 1 owner.
 //!
 //! Home asks for the apps it may show, searches files and notes, and names the
 //! app the user chose. The messages carry no user, profile, Session or path:
@@ -20,9 +20,9 @@ use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 
-/// The only version either side accepts. There is no negotiation.
+/// The version of the app and search operations. There is no negotiation.
 pub const VERSION: u32 = 1;
-const ACTIVITY_OPEN_VERSION: u32 = 2;
+const ACTIVITY_VERSION: u32 = 2;
 /// The largest frame, including its four-byte length.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// The package inventory holds no more than this.
@@ -42,6 +42,7 @@ pub enum HomeOperation {
     OpenApp {
         id: String,
     },
+    LatestActivity,
     OpenActivity {
         event_id: u64,
     },
@@ -59,6 +60,12 @@ pub enum HomeResult {
     },
     /// The list could not be read. This is not an empty list.
     AppsUnavailable,
+    /// A visible Notes edit, with no title or resource ID on this channel.
+    LatestNotesEdit {
+        event_id: u64,
+    },
+    NoActivity,
+    ActivityUnavailable,
     /// The owner will start the app once Home has exited. It ends the channel.
     OpenAccepted,
     OpenRefused,
@@ -157,6 +164,10 @@ enum WireRequest {
         request_id: u64,
         id: String,
     },
+    LatestActivity {
+        version: u32,
+        request_id: u64,
+    },
     OpenActivity {
         version: u32,
         request_id: u64,
@@ -179,6 +190,19 @@ enum WireReply {
         apps: Vec<HomeApp>,
     },
     AppsUnavailable {
+        version: u32,
+        request_id: u64,
+    },
+    LatestNotesEdit {
+        version: u32,
+        request_id: u64,
+        event_id: u64,
+    },
+    NoActivity {
+        version: u32,
+        request_id: u64,
+    },
+    ActivityUnavailable {
         version: u32,
         request_id: u64,
     },
@@ -255,8 +279,12 @@ impl HomeEnd {
                 request_id,
                 id: id.clone(),
             },
+            HomeOperation::LatestActivity => WireRequest::LatestActivity {
+                version: ACTIVITY_VERSION,
+                request_id,
+            },
             HomeOperation::OpenActivity { event_id } => WireRequest::OpenActivity {
-                version: ACTIVITY_OPEN_VERSION,
+                version: ACTIVITY_VERSION,
                 request_id,
                 event_id: *event_id,
             },
@@ -394,6 +422,19 @@ impl OwnerEnd {
                 version,
                 request_id,
             }),
+            HomeResult::LatestNotesEdit { event_id } => encode_frame(&WireReply::LatestNotesEdit {
+                version,
+                request_id,
+                event_id: *event_id,
+            }),
+            HomeResult::NoActivity => encode_frame(&WireReply::NoActivity {
+                version,
+                request_id,
+            }),
+            HomeResult::ActivityUnavailable => encode_frame(&WireReply::ActivityUnavailable {
+                version,
+                request_id,
+            }),
             HomeResult::OpenAccepted => encode_frame(&WireReply::OpenAccepted {
                 version,
                 request_id,
@@ -428,6 +469,12 @@ fn answers(operation: &HomeOperation, result: &HomeResult) -> bool {
                 HomeResult::Apps { .. } | HomeResult::AppsUnavailable
             )
         }
+        HomeOperation::LatestActivity => matches!(
+            result,
+            HomeResult::LatestNotesEdit { .. }
+                | HomeResult::NoActivity
+                | HomeResult::ActivityUnavailable
+        ),
         HomeOperation::OpenApp { .. } | HomeOperation::OpenActivity { .. } => {
             matches!(result, HomeResult::OpenAccepted | HomeResult::OpenRefused)
         }
@@ -454,6 +501,10 @@ fn read_request(reader: &mut impl Read) -> io::Result<(u64, HomeOperation)> {
             request_id,
             id,
         } => (version, request_id, HomeOperation::OpenApp { id }),
+        WireRequest::LatestActivity {
+            version,
+            request_id,
+        } => (version, request_id, HomeOperation::LatestActivity),
         WireRequest::OpenActivity {
             version,
             request_id,
@@ -495,6 +546,23 @@ fn read_reply(
             version,
             request_id,
         } => (version, request_id, HomeResult::AppsUnavailable),
+        WireReply::LatestNotesEdit {
+            version,
+            request_id,
+            event_id,
+        } => (
+            version,
+            request_id,
+            HomeResult::LatestNotesEdit { event_id },
+        ),
+        WireReply::NoActivity {
+            version,
+            request_id,
+        } => (version, request_id, HomeResult::NoActivity),
+        WireReply::ActivityUnavailable {
+            version,
+            request_id,
+        } => (version, request_id, HomeResult::ActivityUnavailable),
         WireReply::OpenAccepted {
             version,
             request_id,
@@ -530,14 +598,14 @@ fn read_reply(
 
 fn request_version(operation: &HomeOperation) -> u32 {
     match operation {
-        HomeOperation::OpenActivity { .. } => ACTIVITY_OPEN_VERSION,
+        HomeOperation::LatestActivity | HomeOperation::OpenActivity { .. } => ACTIVITY_VERSION,
         _ => VERSION,
     }
 }
 
 fn check_operation(operation: &HomeOperation) -> io::Result<()> {
     match operation {
-        HomeOperation::ListApps => Ok(()),
+        HomeOperation::ListApps | HomeOperation::LatestActivity => Ok(()),
         HomeOperation::OpenApp { id } => check(is_app_id(id)),
         HomeOperation::OpenActivity { event_id } => check((1..u64::MAX).contains(event_id)),
         HomeOperation::Search { text, targets } => check(
@@ -575,7 +643,12 @@ fn check_result(result: &HomeResult) -> io::Result<()> {
                     && unavailable.iter().all(|target| count(*target) == 0),
             )
         }
-        HomeResult::AppsUnavailable | HomeResult::OpenAccepted | HomeResult::OpenRefused => Ok(()),
+        HomeResult::LatestNotesEdit { event_id } => check((1..u64::MAX).contains(event_id)),
+        HomeResult::AppsUnavailable
+        | HomeResult::NoActivity
+        | HomeResult::ActivityUnavailable
+        | HomeResult::OpenAccepted
+        | HomeResult::OpenRefused => Ok(()),
     }
 }
 

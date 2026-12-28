@@ -702,3 +702,56 @@ fn activity_open_uses_only_an_event_selector_and_its_own_version() {
         "v1 Activity reply",
     );
 }
+
+#[test]
+fn latest_activity_projects_only_the_event_selector() {
+    let request = r#"{"version":2,"request_id":1,"operation":"latest_activity"}"#;
+    let reply = r#"{"version":2,"request_id":1,"result":"latest_notes_edit","event_id":42}"#;
+    let mut request_bytes = Vec::new();
+    let mut home = HomeEnd::new();
+    home.send(&mut request_bytes, &HomeOperation::LatestActivity)
+        .unwrap();
+    assert_eq!(json(&request_bytes), json(&frame(request)));
+
+    let mut owner = OwnerEnd::new();
+    assert_eq!(
+        owner.receive(&mut Cursor::new(request_bytes)).unwrap(),
+        HomeOperation::LatestActivity
+    );
+    let mut reply_bytes = Vec::new();
+    assert_eq!(
+        owner
+            .reply(
+                &mut reply_bytes,
+                &HomeResult::LatestNotesEdit { event_id: 0 }
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let result = HomeResult::LatestNotesEdit { event_id: 42 };
+    owner.reply(&mut reply_bytes, &result).unwrap();
+    assert_eq!(json(&reply_bytes), json(&frame(reply)));
+    assert_eq!(
+        home.receive(&mut Cursor::new(reply_bytes)).unwrap(),
+        Some(result)
+    );
+
+    assert_invalid(
+        receive(&frame(&request.replace(r#""version":2"#, r#""version":1"#))),
+        "v1 latest activity request",
+    );
+    for invalid in [
+        reply.replace(r#""version":2"#, r#""version":1"#),
+        reply.replace(r#""event_id":42"#, r#""event_id":42,"object_id":"note""#),
+        reply.replace(r#""request_id":1"#, r#""request_id":2"#),
+    ] {
+        assert_invalid(
+            HomeEnd::new().call(
+                &mut Wire::new(frame(&invalid)),
+                &HomeOperation::LatestActivity,
+            ),
+            &invalid,
+        );
+    }
+}
