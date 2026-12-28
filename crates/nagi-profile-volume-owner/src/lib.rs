@@ -41,6 +41,7 @@ pub enum AppStorageKind {
     UserFiles,
     Notifications,
     Activity,
+    LogicalSessions,
 }
 
 /// Linux identity assigned to the only app currently allowed to receive the
@@ -464,6 +465,7 @@ pub struct AppStorageOwners {
     user_files: ProfileVolumeAppOwner,
     notifications: ProfileVolumeAppOwner,
     activity: ProfileVolumeAppOwner,
+    logical_sessions: ProfileVolumeAppOwner,
 }
 
 impl AppStorageOwners {
@@ -476,6 +478,7 @@ impl AppStorageOwners {
             user_files: ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles),
             notifications: ProfileVolumeAppOwner::pending_for(AppStorageKind::Notifications),
             activity: ProfileVolumeAppOwner::pending_for(AppStorageKind::Activity),
+            logical_sessions: ProfileVolumeAppOwner::pending_for(AppStorageKind::LogicalSessions),
         }
     }
 
@@ -507,6 +510,11 @@ impl AppStorageOwners {
     /// The authenticated Desktop owner attaches the Activity snapshot lazily.
     pub fn activity(&mut self) -> &mut ProfileVolumeAppOwner {
         &mut self.activity
+    }
+
+    /// The authenticated Desktop owner attaches logical-session storage lazily.
+    pub fn logical_sessions(&mut self) -> &mut ProfileVolumeAppOwner {
+        &mut self.logical_sessions
     }
 
     pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 4] {
@@ -559,6 +567,7 @@ impl AppStorageOwners {
             .and(transition(&mut self.user_files))
             .and(transition(&mut self.notifications))
             .and(transition(&mut self.activity))
+            .and(transition(&mut self.logical_sessions))
     }
 }
 
@@ -1077,6 +1086,13 @@ impl ProfileSnapshotStorage {
         bundle: ProfileVolumeNotesBundle,
     ) -> Result<Self, ProfileVolumeNotesOwnerError> {
         bundle.validate_kind(AppStorageKind::Activity)?;
+        Self::open(bundle)
+    }
+
+    pub fn open_logical_sessions(
+        bundle: ProfileVolumeNotesBundle,
+    ) -> Result<Self, ProfileVolumeNotesOwnerError> {
+        bundle.validate_kind(AppStorageKind::LogicalSessions)?;
         Self::open(bundle)
     }
 
@@ -1602,6 +1618,71 @@ mod tests {
     }
 
     #[test]
+    fn logical_session_reopens_from_the_owner_reserved_file_after_logout() {
+        use nagi_app_context_contract::checkpoint::restore_or_create;
+        use nagi_app_context_contract::{
+            ContextError, ContextFields, ContextSession, PublishedContext,
+        };
+        use nagi_model::{AppSessionId, ExecutionInstanceId};
+        use std::fs::{self, DirBuilder, File};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let path =
+            std::env::temp_dir().join(format!("nagi-logical-session-owner-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let attach = |key, profile| {
+            ProfileVolumeAppOwner::verified_fixture_for(
+                AppStorageKind::LogicalSessions,
+                "principal",
+                profile,
+                File::open(&path).unwrap().into(),
+                ObjectId(key),
+            )
+        };
+        let open = |owner: &ProfileVolumeAppOwner| {
+            ProfileSnapshotStorage::open_logical_sessions(owner.issue_bundle().unwrap()).unwrap()
+        };
+        let app = nagi_model::AppId::from_identifier(b"org.nagi.notes");
+        let mut owner = attach(42, "profile_fixture");
+        let mut storage = open(&owner);
+        let first = storage
+            .with_active_snapshot(|key, storage| {
+                restore_or_create(key, storage, app, || Ok(AppSessionId(7)))
+            })
+            .unwrap()
+            .unwrap();
+        owner.end().unwrap();
+        assert_eq!(
+            storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
+            Err(ProfileVolumeNotesOwnerError::Ended),
+        );
+        drop((storage, owner));
+
+        let owner = attach(42, "profile_fixture");
+        let mut reopened = open(&owner);
+        let saved = reopened
+            .with_active_snapshot(|key, storage| {
+                restore_or_create(key, storage, app, || panic!("persisted ID was lost"))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, first);
+        let mut resumed =
+            ContextSession::resume(saved, first.scope, ExecutionInstanceId(2)).unwrap();
+        assert_eq!(
+            resumed.publish(ExecutionInstanceId(1), PublishedContext::default()),
+            Err(ContextError::StaleExecution),
+        );
+        let view = resumed
+            .acquire(ContextFields::Objects, |_, _| true)
+            .unwrap();
+        assert_eq!(view.session.id, AppSessionId(7));
+        assert_eq!(view.context, PublishedContext::default());
+        drop((reopened, owner));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn snapshots_stay_separate_across_reopen_and_logout() {
         use std::fs::{self, File};
         use std::os::unix::fs::PermissionsExt;
@@ -1628,6 +1709,23 @@ mod tests {
         owners.calendar = attach(AppStorageKind::Calendar, "calendar", "profile");
         *owners.notifications() = attach(AppStorageKind::Notifications, "notifications", "profile");
         *owners.activity() = attach(AppStorageKind::Activity, "activity", "profile");
+        *owners.logical_sessions() = attach(
+            AppStorageKind::LogicalSessions,
+            "logical-sessions",
+            "profile",
+        );
+        assert!(matches!(
+            ProfileSnapshotStorage::open_logical_sessions(
+                owners.activity().issue_bundle().unwrap()
+            ),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
+        assert!(matches!(
+            ProfileSnapshotStorage::open_logical_sessions(
+                owners.notifications().issue_bundle().unwrap()
+            ),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
         assert!(matches!(
             ProfileSnapshotStorage::open_activity(owners.notifications().issue_bundle().unwrap()),
             Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
@@ -1679,7 +1777,18 @@ mod tests {
         let mut activity =
             ProfileSnapshotStorage::open_activity(owners.activity().issue_bundle().unwrap())
                 .unwrap();
+        let open_sessions = |owners: &mut AppStorageOwners| {
+            ProfileSnapshotStorage::open_logical_sessions(
+                owners.logical_sessions().issue_bundle().unwrap(),
+            )
+            .unwrap()
+        };
+        let mut logical_sessions = open_sessions(&mut owners);
+        first(&mut logical_sessions, b"logical-sessions");
+        drop(logical_sessions);
+        let mut logical_sessions = open_sessions(&mut owners);
         for (storage, expected) in [
+            (&mut logical_sessions, &b"logical-sessions"[..]),
             (&mut activity, &b"activity"[..]),
             (&mut notifications, &b"notifications"[..]),
             (&mut settings, &b"settings"[..]),
@@ -1718,13 +1827,22 @@ mod tests {
             &mut calendar,
             &mut notifications,
             &mut activity,
+            &mut logical_sessions,
         ] {
             assert_eq!(
                 storage.with_active_snapshot(|_, _| -> () { panic!("ended provider invoked") }),
                 Err(ProfileVolumeNotesOwnerError::Ended),
             );
         }
-        drop((settings, calendar, notifications, activity, next, owners));
+        drop((
+            settings,
+            calendar,
+            notifications,
+            activity,
+            logical_sessions,
+            next,
+            owners,
+        ));
         fs::remove_dir_all(path).unwrap();
     }
 

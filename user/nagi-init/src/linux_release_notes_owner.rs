@@ -3,12 +3,14 @@
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use nagi_app_context_contract::checkpoint::{restore_or_create, RestoreError};
+use nagi_app_context_contract::ContextSession;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
-use nagi_model::ObjectId;
+use nagi_model::{AppSessionId, ExecutionInstanceId, ObjectId};
 use nagi_notes::owner_channel as wire;
 use nagi_notes::{NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore, StoreError};
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, SnapshotStorage};
@@ -115,6 +117,18 @@ const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 const WRITE_CHUNK: usize = 16 * 1024;
 const NOTES_OBJECT_BUDGET: Duration = Duration::from_secs(2);
+
+// Desktop placement numbering restarts on each login. Context execution
+// identities must remain distinct for the full lifetime of the PID 1 owner.
+static NEXT_CONTEXT_EXECUTION: AtomicU64 = AtomicU64::new(1);
+
+fn next_context_execution(counter: &AtomicU64) -> Option<ExecutionInstanceId> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .filter(|id| *id != 0)
+        .map(ExecutionInstanceId)
+}
 
 pub(super) type NotesBroker = super::worker::files::OwnerWorker<NotesOwner>;
 
@@ -236,14 +250,65 @@ pub(super) fn start(
     child: SpawnedProcessPidfd,
     record: libnagi::launch::LaunchRecord,
     mut activity: Option<AuthorizedProfileSnapshot>,
+    mut logical_sessions: Option<AuthorizedProfileSnapshot>,
 ) -> Result<NotesBroker, Arc<NotesOwner>> {
     let owner = NotesOwner {
         store: ProfileNotesObjectStore::new(C1NotesObjectAccess { attachment }),
         session,
     };
     NotesBroker::start(owner, channel, move |owner, channel, stopped| {
+        let mut context = logical_sessions
+            .as_mut()
+            .and_then(|snapshot| restore_launch_context(snapshot, record, &child, stopped));
         let _ = serve(owner, channel, &child, stopped, record, activity.as_mut());
+        if let Some((execution, context)) = context.as_mut() {
+            let _ = context.detach(*execution);
+        }
     })
+}
+
+fn restore_launch_context(
+    snapshot: &mut AuthorizedProfileSnapshot,
+    record: libnagi::launch::LaunchRecord,
+    child: &SpawnedProcessPidfd,
+    stopped: &AtomicBool,
+) -> Option<(ExecutionInstanceId, ContextSession)> {
+    if record.app_session_id.0 == 0 || record.process_id != child.identity().process_id() {
+        return None;
+    }
+    snapshot
+        .with_storage(|key, storage| {
+            let live = || !stopped.load(Ordering::Acquire) && child_is_live(child).is_ok();
+            if !live() {
+                return None;
+            }
+            let saved = restore_or_create(key, storage, record.app_id, || {
+                if !live() {
+                    return Err(RestoreError::Unavailable);
+                }
+                allocate_logical_session_id()
+            })
+            .ok()?;
+            if !live() {
+                return None;
+            }
+            let execution = next_context_execution(&NEXT_CONTEXT_EXECUTION)?;
+            let context = ContextSession::resume(saved, saved.scope, execution).ok()?;
+            Some((execution, context))
+        })
+        .ok()?
+}
+
+fn allocate_logical_session_id() -> Result<AppSessionId, RestoreError> {
+    let mut bytes = [0; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|_| RestoreError::Unavailable)?;
+    let id = u64::from_le_bytes(bytes);
+    if id == 0 {
+        return Err(RestoreError::Unavailable);
+    }
+    Ok(AppSessionId(id))
 }
 
 fn serve(
@@ -594,6 +659,17 @@ mod tests {
                 })
                 .map_err(|_| StoreError::SessionGateRejected)?
         }
+    }
+
+    #[test]
+    fn context_execution_ids_cannot_be_reused_or_wrap() {
+        let next = AtomicU64::new(1);
+        assert_eq!(next_context_execution(&next), Some(ExecutionInstanceId(1)));
+        assert_eq!(next_context_execution(&next), Some(ExecutionInstanceId(2)));
+
+        let exhausted = AtomicU64::new(u64::MAX);
+        assert_eq!(next_context_execution(&exhausted), None);
+        assert_eq!(next_context_execution(&exhausted), None);
     }
 
     #[test]

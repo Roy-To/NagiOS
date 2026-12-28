@@ -1,3 +1,4 @@
+use nagi_app_context_contract::checkpoint::{CheckpointError, ProfileCheckpoints};
 use nagi_app_context_contract::*;
 use nagi_model::{AppId, AppSessionId, ExecutionInstanceId, ObjectId};
 use std::num::NonZeroU64;
@@ -17,6 +18,44 @@ const SELECTION: ObjectRevision = ObjectRevision {
     object: ObjectId(7),
     revision: NonZeroU64::MIN,
 };
+
+#[test]
+fn durable_checkpoint_contains_only_owner_scope_and_immutable_logical_ids() {
+    let mut checkpoints = ProfileCheckpoints::empty(OWNER.profile);
+    let saved = ContextSession::open(OWNER, LOGICAL, OLD).checkpoint();
+    assert_eq!(checkpoints.insert(saved), Ok(true));
+    assert_eq!(checkpoints.insert(saved), Ok(false));
+    assert_eq!(
+        checkpoints.insert(LogicalSession {
+            id: AppSessionId(8),
+            ..saved
+        }),
+        Err(CheckpointError::Conflict),
+    );
+    let bytes = checkpoints.encode();
+    let reload = ProfileCheckpoints::decode(OWNER.profile, &bytes).unwrap();
+    assert_eq!(bytes.len(), 32);
+    assert_eq!(reload.session(OWNER.app), Some(saved));
+    assert_eq!(reload.session(AppId(9)), None);
+    assert!(matches!(
+        ProfileCheckpoints::decode(NonZeroU64::new(2).unwrap(), &bytes),
+        Err(CheckpointError::ForeignProfile)
+    ));
+    let mut unknown = bytes.clone();
+    unknown[0] = 0;
+    for invalid in [&unknown[..], &bytes[..bytes.len() - 1]] {
+        assert!(matches!(
+            ProfileCheckpoints::decode(OWNER.profile, invalid),
+            Err(CheckpointError::Invalid)
+        ));
+    }
+    let mut duplicate = bytes.clone();
+    duplicate.extend_from_slice(&bytes[16..]);
+    assert!(matches!(
+        ProfileCheckpoints::decode(OWNER.profile, &duplicate),
+        Err(CheckpointError::Invalid)
+    ));
+}
 
 #[test]
 fn restart_restores_the_logical_session_without_restoring_live_context() {
@@ -378,4 +417,132 @@ fn clearing_a_selection_keeps_the_document_and_stops_selection_checks() {
     );
     assert_eq!(current.context, document_only);
     assert_eq!(current.session.id, LOGICAL);
+}
+
+#[test]
+fn restore_or_create_only_accepts_a_confirmed_checkpoint_or_a_fresh_read() {
+    use nagi_app_context_contract::checkpoint::{restore_or_create, RestoreError};
+    use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
+
+    struct Store {
+        current: Option<Snapshot>,
+        writes: usize,
+        lose_reply: bool,
+    }
+
+    impl SnapshotStorage for Store {
+        type Error = ();
+
+        fn read(&self, key: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+            assert_eq!(key, ObjectId(OWNER.profile.get()));
+            Ok(self.current.clone())
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            key: ObjectId,
+            expected: Option<Revision>,
+            bytes: &[u8],
+        ) -> ConditionalWriteOutcome<Self::Error> {
+            assert_eq!(key, ObjectId(OWNER.profile.get()));
+            assert_eq!(
+                expected,
+                self.current.as_ref().map(|snapshot| snapshot.revision)
+            );
+            self.writes += 1;
+            let revision = Revision::new(expected.map_or(1, |old| old.get() + 1)).unwrap();
+            self.current = Some(Snapshot::new(revision, bytes.to_vec()));
+            if self.lose_reply {
+                ConditionalWriteOutcome::OutcomeUnknown { error: () }
+            } else {
+                ConditionalWriteOutcome::Applied { revision }
+            }
+        }
+    }
+
+    let key = ObjectId(OWNER.profile.get());
+    let mut store = Store {
+        current: None,
+        writes: 0,
+        lose_reply: true,
+    };
+    assert_eq!(
+        restore_or_create(key, &mut store, OWNER.app, || Ok(LOGICAL)),
+        Err(RestoreError::OutcomeUnknown)
+    );
+    assert_eq!(store.writes, 1);
+    let saved =
+        restore_or_create(key, &mut store, OWNER.app, || panic!("must use readback")).unwrap();
+    assert_eq!(saved.id, LOGICAL);
+    assert_eq!(saved.scope, OWNER);
+    assert_eq!(store.writes, 1);
+
+    store.lose_reply = false;
+    let second = restore_or_create(key, &mut store, AppId(9), || Ok(AppSessionId(11))).unwrap();
+    assert_eq!(second.scope.app, AppId(9));
+    assert_eq!(store.writes, 2);
+    let resumed = ContextSession::resume(saved, OWNER, NEW).unwrap();
+    assert_eq!(
+        resumed
+            .acquire(ContextFields::Objects, |_, _| true)
+            .unwrap()
+            .context,
+        PublishedContext::default()
+    );
+    // A concurrent writer can win between the read and the CAS. The caller
+    // must not bind its losing ID, even when the winning bytes are valid.
+    struct ConflictingStore {
+        current: Option<Snapshot>,
+        winning: Snapshot,
+        writes: usize,
+    }
+
+    impl SnapshotStorage for ConflictingStore {
+        type Error = ();
+
+        fn read(&self, _key: ObjectId) -> Result<Option<Snapshot>, Self::Error> {
+            Ok(self.current.clone())
+        }
+
+        fn compare_and_replace(
+            &mut self,
+            _key: ObjectId,
+            expected: Option<Revision>,
+            _bytes: &[u8],
+        ) -> ConditionalWriteOutcome<Self::Error> {
+            assert_eq!(expected, None);
+            self.writes += 1;
+            self.current = Some(self.winning.clone());
+            ConditionalWriteOutcome::Conflict {
+                current_revision: Some(self.winning.revision),
+            }
+        }
+    }
+
+    let mut concurrent = ConflictingStore {
+        current: None,
+        winning: store.current.clone().unwrap(),
+        writes: 0,
+    };
+    assert_eq!(
+        restore_or_create(key, &mut concurrent, OWNER.app, || Ok(AppSessionId(19))),
+        Err(RestoreError::Conflict),
+    );
+    assert_eq!(
+        restore_or_create(key, &mut concurrent, OWNER.app, || panic!(
+            "must use the winning row"
+        ))
+        .unwrap(),
+        saved,
+    );
+    assert_eq!(concurrent.writes, 1);
+
+    store.current.as_mut().unwrap().bytes[0] = 0;
+    assert_eq!(
+        restore_or_create(key, &mut store, OWNER.app, || panic!(
+            "must reject corrupt state"
+        )),
+        Err(RestoreError::Invalid(CheckpointError::Invalid))
+    );
+    assert_eq!(store.writes, 2);
 }
