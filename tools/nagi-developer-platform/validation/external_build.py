@@ -11,9 +11,9 @@ public SDK crates of this checkout, so nothing is downloaded and an undeclared
 dependency on the rest of Nagi fails the build. `--rev SHA` fetches that commit from
 the real SDK repository instead.
 
-No package is built: `nagi-pkg` has no command that packages a third-party
-application without signing it as a first-party component. Installation and launch
-on Nagi are not attempted. Host results are not Nagi target acceptance.
+The template builds a library and supplies no entrypoint payload for unsigned
+packaging. Installation and launch on Nagi are not attempted. Host results are
+not Nagi target acceptance.
 """
 import argparse
 import json
@@ -94,7 +94,7 @@ def check_external(revision=None, timeout=300, cancel=None):
     result = {"stage": 2, "check": "external_template_build", "scope": "host_build_only",
               "sdk_source": "local_snapshot" if revision is None else "git", "built": False,
               "manifest": "not_run", "package": "not_run",
-              "package_reason": "no_unsigned_third_party_package_command",
+              "package_reason": "no_entrypoint_payload",
               "target_acceptance": "not_run"}
     if revision is not None and re.fullmatch("[0-9a-f]{40}", revision) is None:
         return {**result, "status": "failed", "reason": "full_sdk_commit_sha_required"}
