@@ -279,6 +279,8 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["scope"], "incomplete")
 
     def test_unreadable_guest_result_still_allows_an_incomplete_receipt(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
         from unittest.mock import patch
         from pinned_candidate_receipt import main
 
@@ -293,8 +295,10 @@ class PinnedReceiptTests(unittest.TestCase):
             argv = ["receipt", "complete", str(receipts), "106", "1",
                     "--outcome", "failed", "--bundle", str(path / "bundle"),
                     "--flows", str(flows)]
-            with patch("sys.argv", argv):
+            stdout = StringIO()
+            with patch("sys.argv", argv), redirect_stdout(stdout):
                 main()
+            self.assertEqual(stdout.getvalue(), "Wrote pinned candidate completion receipt.\n")
             result = json.loads((receipts / "completed.json").read_text())
             self.assertEqual(result["outcome"], "failed")
             self.assertEqual(result["guest_flows"], {"ja": False})

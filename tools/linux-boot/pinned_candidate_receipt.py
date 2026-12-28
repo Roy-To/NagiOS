@@ -215,15 +215,13 @@ def main():
                 if args.outcome == "success":
                     raise
                 flows[locale] = None
-        print(json.dumps(
-            complete(args.directory, args.run, args.attempt, args.outcome,
-                     build, flows, pins, include_home=args.include_home,
-                     package_inventory=args.package_inventory,
-                     bootstrap_recovery=args.package_bootstrap_recovery,
-                     profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
-                     home_notification_display=args.home_notification_display),
-            sort_keys=True,
-        ))
+        complete(args.directory, args.run, args.attempt, args.outcome,
+                 build, flows, pins, include_home=args.include_home,
+                 package_inventory=args.package_inventory,
+                 bootstrap_recovery=args.package_bootstrap_recovery,
+                 profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
+                 home_notification_display=args.home_notification_display)
+        print("Wrote pinned candidate completion receipt.")
 
 
 if __name__ == "__main__":
