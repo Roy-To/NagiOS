@@ -422,6 +422,72 @@ pub(crate) fn authorize_launch_and_commit<E>(
     .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
 }
 
+/// Tracks one Desktop-confirmed deletion bound to the exact Files launch.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+pub(crate) struct FilesDeleteAdmission {
+    launch: LaunchRecord,
+    started: bool,
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+impl FilesDeleteAdmission {
+    pub(crate) fn new(launch: LaunchRecord) -> Self {
+        Self {
+            launch,
+            started: false,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    ))]
+    pub(crate) fn start(
+        &mut self,
+        check_current: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), LaunchCommitError<std::io::Error>> {
+        with_registry(|registry| self.start_in_registry(registry, check_current))
+            .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
+    }
+
+    fn start_in_registry(
+        &mut self,
+        registry: &LaunchRegistry,
+        check_current: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), LaunchCommitError<std::io::Error>> {
+        let launch = self.launch;
+        authorize_launch_set_in_registry(registry, &[(&launch, &[])], || {
+            if self.started {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            check_current()?;
+            // Commit before releasing the registry lock used by retirement.
+            // No filesystem work or I/O is allowed in this state transition.
+            self.started = true;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish<T>(self, result: T) -> Option<T> {
+        self.started.then_some(result)
+    }
+}
+
 /// Record an authenticated user's decision for `app_id`'s use of
 /// `capability`. This is the OS-owned consent path; launched processes have
 /// no route to it.
@@ -907,6 +973,46 @@ mod tests {
             check(&registry, &record),
             Err(LaunchCommitError::RecordMismatch)
         ));
+    }
+
+    #[test]
+    fn files_delete_admission_commits_at_most_once_and_orders_with_launch_exit() {
+        for retire_first in [true, false] {
+            let mut registry = LaunchRegistry::new();
+            let (_, record) =
+                launch_with_once_grant(&mut registry, b"org.nagi.files", 73, PLACEMENT);
+            let mut deletion = FilesDeleteAdmission::new(record);
+
+            if retire_first {
+                assert!(record_exit_if_matches_in_registry(
+                    &mut registry,
+                    73,
+                    &record
+                ));
+                assert!(matches!(
+                    deletion.start_in_registry(&registry, || panic!("retired launch checked")),
+                    Err(LaunchCommitError::RecordMismatch)
+                ));
+                assert_eq!(deletion.finish("deleted"), None);
+                continue;
+            }
+
+            assert!(matches!(
+                deletion.start_in_registry(&registry, || Err(std::io::ErrorKind::TimedOut.into())),
+                Err(LaunchCommitError::Commit(_))
+            ));
+            assert!(deletion.start_in_registry(&registry, || Ok(())).is_ok());
+            assert!(matches!(
+                deletion.start_in_registry(&registry, || panic!("confirmation reused")),
+                Err(LaunchCommitError::Commit(_))
+            ));
+            assert!(record_exit_if_matches_in_registry(
+                &mut registry,
+                73,
+                &record
+            ));
+            assert_eq!(deletion.finish("deleted"), Some("deleted"));
+        }
     }
 
     #[test]

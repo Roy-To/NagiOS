@@ -149,6 +149,16 @@ impl FilesRootView<'_> {
         linux_data::remove_files_path(self.directory, relative)
     }
 
+    /// Admit a recursive deletion exactly once, just before its first unlink.
+    /// The admission callback finishes before any mutation or sync.
+    pub fn remove_path_with_admission(
+        &self,
+        relative: &Path,
+        admit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        linux_data::remove_files_path_with_admission(self.directory, relative, admit)
+    }
+
     /// Recursively copy a file or directory tree. Cancellation removes the
     /// partial destination; symlinks and cross-mount traversal fail closed.
     pub fn copy_path(

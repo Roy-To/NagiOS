@@ -1064,10 +1064,15 @@ pub(super) fn validate_files_tree(root: &impl AsFd, relative: &Path) -> io::Resu
     validate_files_tree_at(root, mount_id, relative)
 }
 
-fn remove_files_path_at(root: &impl AsFd, mount_id: u64, relative: &Path) -> io::Result<()> {
+fn remove_files_path_at(
+    root: &impl AsFd,
+    mount_id: u64,
+    relative: &Path,
+    admit: &mut Option<impl FnOnce() -> io::Result<()>>,
+) -> io::Result<()> {
     let (parent, name) = files_parent_and_name(root, mount_id, relative)?;
     let metadata = files_symlink_metadata_at(root, mount_id, relative)?;
-    if metadata.kind == FilesRootEntryKind::Directory {
+    let flags = if metadata.kind == FilesRootEntryKind::Directory {
         let directory = open_files_directory(root, mount_id, relative)?;
         for entry in Dir::read_from(&directory)? {
             let entry = entry?;
@@ -1079,25 +1084,38 @@ fn remove_files_path_at(root: &impl AsFd, mount_id: u64, relative: &Path) -> io:
                 root,
                 mount_id,
                 &relative.join(std::ffi::OsStr::from_bytes(child_name.to_bytes())),
+                admit,
             )?;
         }
-        unlinkat(&parent, &name, AtFlags::REMOVEDIR)?;
+        AtFlags::REMOVEDIR
     } else if matches!(
         metadata.kind,
         FilesRootEntryKind::RegularFile | FilesRootEntryKind::Symlink
     ) {
-        unlinkat(&parent, &name, AtFlags::empty())?;
+        AtFlags::empty()
     } else {
         return Err(io::ErrorKind::Unsupported.into());
+    };
+    if let Some(admit) = admit.take() {
+        admit()?;
     }
+    unlinkat(&parent, &name, flags)?;
     Ok(())
 }
 
 pub(super) fn remove_files_path(root: &impl AsFd, relative: &Path) -> io::Result<()> {
+    remove_files_path_with_admission(root, relative, || Ok(()))
+}
+
+pub(super) fn remove_files_path_with_admission(
+    root: &impl AsFd,
+    relative: &Path,
+    admit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mount_id = files_mount_id(root)?;
     validate_files_path(relative, false)?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-    remove_files_path_at(root, mount_id, relative)?;
+    remove_files_path_at(root, mount_id, relative, &mut Some(admit))?;
     sync_files_directory_at(root, mount_id, parent)
 }
 
@@ -1211,7 +1229,7 @@ pub(super) fn copy_files_path(
         &mut destination_created,
     );
     if result.is_err() && destination_created {
-        remove_files_path_at(root, mount_id, destination)
+        remove_files_path_at(root, mount_id, destination, &mut Some(|| Ok(())))
             .map_err(|_| io::Error::other("copy failed and partial destination cleanup failed"))?;
         let parent = destination.parent().unwrap_or_else(|| Path::new(""));
         sync_files_directory_at(root, mount_id, parent)?;
