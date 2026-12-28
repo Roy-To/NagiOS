@@ -51,7 +51,7 @@
 
 ## 隔離環境でのスクリプト実行（2026-12-28）
 
-**変更履歴（2026-12-28）** — [DEC-132](DEC-132-isolated-script-execution.md)を追加。0.2はOS連携型B、0.3〜0.4は高度な自律実行型Cとする。同日、名前とアイコンを付けて保存した個人用ツールをHomeとアプリ一覧から起動できる仕様も0.2でCONFIRMEDとした。
+**変更履歴（2026-12-28）** — [DEC-132](DEC-132-isolated-script-execution.md)を追加。0.2はOS連携型B、0.3〜0.4は高度な自律実行型Cとする。同日、名前とアイコンを付けて保存した個人用ツールをHomeとアプリ一覧から起動できる仕様も0.2でCONFIRMEDとした。Nagiによるアイコンの自動提案、利用者による変更、通常アプリと同じお気に入り登録・検索・並べ替えも確定。
 
 ## Product & Experienceの優先15項目（2026-11-17、仕様検討用）
 
@@ -306,7 +306,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-128 | [Nagi Searchの適応型検索（B案）](DEC-128-nagi-search-adaptive-retrieval.md) | CONFIRMED（Nagi独自のSearch Service／Provider、軽量検索優先、必要時のローカル意味検索、検索前の権限適用と正本分離）／PROVISIONAL（技術・API・精度・性能・閾値・版） | 2026-11-25 |
 | DEC-129 | [Minagi for Windows / Minagi for Mac](DEC-129-minagi-desktop-apps.md) | CONFIRMED（独立アプリ・共通化・Profile継続・将来Linux展開の方向）／PROVISIONAL（先行公開・OSS化・技術・版） | 2026-12-20 |
 | DEC-130 | [Terminal 0.2 の範囲と権限の境界](DEC-130-terminal-0.2-scope.md) | CONFIRMED（0.2必須、組み込みコマンドのみ、利用者ファイルに触れない、入力履歴を保存しない、NIPC v1から開始、日本語入力は共通の入力経路のあと、表示名Terminal、設計書の案の採用、保存領域のための保存形式の追加）／PROVISIONAL（0.2より後の範囲・Wayland移行時期） | 2026-12-23 |
-| DEC-132 | [隔離環境でのスクリプト実行と再利用](DEC-132-isolated-script-execution.md) | CONFIRMED（0.2はOS連携型B、個人用ツールの保存・Homeとアプリ一覧からの起動、0.3〜0.4はC）／PROVISIONAL（UI・実装詳細） | 2026-12-28 |
+| DEC-132 | [隔離環境でのスクリプト実行と再利用](DEC-132-isolated-script-execution.md) | CONFIRMED（0.2はOS連携型B、個人用ツールの保存・Homeとアプリ一覧からの起動・アイコン提案と変更・お気に入り登録・検索・並べ替え、0.3〜0.4はC）／PROVISIONAL（UI・実装詳細） | 2026-12-28 |
 
 
 端末間連携の接続方針（2026-11-16追加）:
