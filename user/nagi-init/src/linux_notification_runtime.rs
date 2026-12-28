@@ -17,7 +17,7 @@ use nagi_notification_core::{
     PublishRequest, RedactionBoundary, SafeProfileCorrelation, SafeSourceReference, Sensitivity,
     Severity, SourceKind, StoreQuota, Timestamp, VerifiedSource,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 
 const SOURCE_REFERENCE: &str = "nagi.identity";
@@ -57,6 +57,7 @@ pub(super) struct DesktopNotificationOwner {
     snapshot: RefCell<AuthorizedNotificationSnapshot>,
     service: RefCell<Option<RuntimeService<UnboundStore>>>,
     clock: DesktopTime,
+    home_observed: Cell<Timestamp>,
     lease: SessionLease,
     quota: StoreQuota,
 }
@@ -98,22 +99,31 @@ impl DesktopNotificationOwner {
             snapshot: RefCell::new(snapshot),
             service: RefCell::new(Some(service)),
             clock,
+            home_observed: Cell::new(Timestamp(0)),
             lease,
             quota,
         })
     }
 
     pub(super) fn monotonic_now(&self) -> Timestamp {
-        self.clock.now()
+        self.home_observed.get()
     }
 
     pub(super) fn read_home_notification(
         &self,
         locale: &LocaleContext,
     ) -> Result<Option<NotificationUiView>, NotificationError> {
-        self.operate(NotificationStoreAccess::Read, |service| {
-            service.read_home_notification(&Caller::Desktop, locale)
-        })
+        let observed = self
+            .clock
+            .0
+            .try_now()
+            .map(|time| Timestamp(time.get()))
+            .map_err(|_| NotificationError::PolicyUnavailable)?;
+        let view = self.operate(NotificationStoreAccess::Write, |service| {
+            service.read_home_after_reconciling_expiry(&Caller::Desktop, locale, observed)
+        })?;
+        self.home_observed.set(observed);
+        Ok(view)
     }
 
     pub(super) fn publish_identity_ready(
@@ -303,6 +313,7 @@ impl NotificationAdapters for DesktopPolicy {
                             | NotificationOperation::Read
                             | NotificationOperation::MarkRead
                             | NotificationOperation::Dismiss
+                            | NotificationOperation::CleanupExpired
                     )
             )
         {

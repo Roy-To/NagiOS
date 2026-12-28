@@ -4261,6 +4261,69 @@ fn reopening_preserves_notification_order_at_the_same_timestamp() {
     assert_eq!(after_restart.commit_attempts.get(), 0);
 }
 
+#[cfg(feature = "snapshot-json")]
+#[test]
+fn home_expiry_is_durable_before_reopen_with_an_earlier_clock() {
+    let quota = StoreQuota::default();
+    let (mut service, _, clock, store, _) = make_service(quota);
+    let still_visible = publish(&mut service, "A", expiry_request(None));
+    let expired = publish(&mut service, "A", expiry_request(Some(Timestamp(120))));
+    assert_eq!(
+        service.mark_read(&caller("A"), still_visible),
+        Ok(MutationOutcome::Changed)
+    );
+    publish(&mut service, "B", expiry_request(Some(Timestamp(120))));
+    let original = store.snapshot("A").unwrap();
+    let foreign = store.snapshot("B").unwrap();
+    let initial_commits = store.commit_attempts.get();
+
+    clock.set(119);
+    service
+        .read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(119))
+        .unwrap();
+    assert_eq!(store.commit_attempts.get(), initial_commits);
+
+    clock.set(120);
+    store.fail_next_commit.set(true);
+    assert_eq!(
+        service.read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(120)),
+        Err(NotificationError::PersistenceUnavailable)
+    );
+    assert_eq!(store.snapshot("A").unwrap(), original);
+
+    let projected = service
+        .read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(120))
+        .unwrap()
+        .unwrap();
+    assert_eq!(projected.id, still_visible);
+    assert_eq!(projected.read_state, ReadState::Read);
+    let committed = store.snapshot("A").unwrap();
+    assert_eq!(committed.generation(), original.generation() + 1);
+    assert!(committed
+        .records()
+        .iter()
+        .all(|record| record.id() != expired));
+    assert_eq!(store.snapshot("B").unwrap(), foreign);
+
+    let bytes = snapshot_json::encode(&committed, |source| {
+        SafeSourceReference::new(source.clone()).map_err(|_| PersistenceError::Corrupt)
+    })
+    .unwrap();
+    let reopened =
+        snapshot_json::decode(&bytes, |_, source| Ok(source.as_str().to_string())).unwrap();
+    let mut persistence = TestStore::new(quota);
+    persistence.inner.inject_snapshot("A".into(), reopened);
+    let (mut restarted, _, clock, after, _) =
+        service_with(quota, PolicyFailureMode::Reject, persistence);
+    clock.set(110);
+    assert_eq!(
+        restarted.read_home_after_reconciling_expiry(&caller("A"), &locale(), Timestamp(110)),
+        Ok(Some(projected))
+    );
+    assert_eq!(after.commit_attempts.get(), 0);
+    assert_eq!(after.snapshot("A").unwrap(), committed);
+}
+
 #[test]
 fn notification_that_expires_while_stopped_stays_hidden_after_reopen() {
     let quota = StoreQuota::default();
