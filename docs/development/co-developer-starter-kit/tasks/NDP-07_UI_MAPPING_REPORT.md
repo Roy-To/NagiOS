@@ -1,6 +1,6 @@
 # NDP-07 — UI対応表と未対応レポート
 
-状態: PROPOSED / NOT STARTED。PT-04。NDP-06の利用可能な出力、UI ownerとの接続点、担当pathの承認が必要。
+状態: 担当確定（Core Developer、2026-11-15）/ PARTIAL（host限定、PROVISIONAL。根拠は末尾の「実績・根拠」節）。PT-04。NDP-06の利用可能な出力、UI ownerとの接続点、担当pathの承認が必要。
 
 ## 目的
 
@@ -29,5 +29,16 @@ NDP-06の実出力を使うmapping/reportテストと、対応・不足を説明
 ## 次
 
 不足部品・input/backend・公開APIの改善案をUI ownerへ返す。NDP-11で再設計工数と未対応の比較に使う。
+
+## 実績・根拠
+
+- [map_ui.py](../../../../tools/nagi-developer-platform/ui/mapping/map_ui.py) はNDP-06の解析結果を [rules.json](../../../../tools/nagi-developer-platform/ui/mapping/rules.json) とNagi UI契約に照合し、部品の対応候補と不足をJSONまたはMarkdownで出力する。詳細は [ui/mapping/README.md](../../../../tools/nagi-developer-platform/ui/mapping/README.md) を参照。
+- 2026-12-27のhostテスト48件成功（Python 3.9.6、skip 0件）。[test_mapping.py](../../../../tools/nagi-developer-platform/ui/mapping/test_mapping.py) と [test_mapping_xaml.py](../../../../tools/nagi-developer-platform/ui/mapping/test_mapping_xaml.py) でQt Designer・GTK Builder・XAMLの対応候補と未接続のイベントを確認。Nagi上の描画・操作は未検証。
+
+- 実PT-01 scanner接続は未実施。
+- 実`nagi-pkg`によるパッケージ作成は未実施。
+- Nagi target受入は未実施。
+
+Core Developerからrunnerへの委任に基づく判断（PROVISIONAL）。統合branchの実装とhostテストは確認できたが、上記の接続・パッケージ作成・受入が残るため、状態はhost限定のPARTIALとする。権限や安全境界は変えず、受入後に記録を見直す。
 
 共通: [規則](../03_COMMON_RULES.md)、[権限](../04_SCOPE_AND_AUTHORITY.md)。

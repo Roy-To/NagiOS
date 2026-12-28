@@ -5,7 +5,7 @@ use nagi_localization::Locale;
 use nagi_model::ObjectId;
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
 use nagi_settings_watch_contract::{
-    Changes, Cursor, Language, ModelPreference, Settings, SettingsWatch, Update,
+    Changes, Cursor, Language, ModelPreference, RevisionExhausted, Settings, SettingsWatch, Update,
 };
 use nagi_ui::ThemeMode;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -142,6 +142,34 @@ pub(crate) struct SettingsStore<S: SettingsSnapshotScope> {
     observed: ObservedPreferences,
 }
 
+/// Effective fields from one confirmed owner write. The connection supplies
+/// the Profile; this observation carries no caller, root, or storage handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConfirmedSettingsCommit {
+    revision: u64,
+    locale: Option<Locale>,
+    notifications: bool,
+    model: ModelPreference,
+}
+
+impl ConfirmedSettingsCommit {
+    pub(crate) fn from_applied(revision: u64, bytes: &[u8]) -> Option<Self> {
+        let saved = decode(bytes).ok()?;
+        if saved.revision.get() != revision {
+            return None;
+        }
+        Some(Self {
+            revision,
+            locale: (!saved.invalid_locale).then_some(saved.preferences.locale),
+            notifications: saved.preferences.notifications_enabled.unwrap_or(false),
+            model: saved
+                .preferences
+                .model_preference
+                .unwrap_or(ModelPreference::Automatic),
+        })
+    }
+}
+
 /// One ordered view of the committed values for an owner-issued scope. The
 /// owner must discard the observer when its Profile or incarnation changes.
 pub(crate) struct ProfileSettingsWatch<S: SettingsSnapshotScope> {
@@ -186,6 +214,13 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
     }
 
     pub(crate) fn refresh_preferences(&mut self) -> Result<ReadPreferences, PreferencesError> {
+        self.refresh_confirmed(&[])
+    }
+
+    pub(crate) fn refresh_confirmed(
+        &mut self,
+        commits: &[ConfirmedSettingsCommit],
+    ) -> Result<ReadPreferences, PreferencesError> {
         let exhausted = PreferencesError::Invalid(DecodeError::RevisionExhausted);
         if self.exhausted {
             return Err(exhausted);
@@ -193,14 +228,16 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         let read = self.store.reload()?;
         let effective = self.store.observed_profile_settings(self.fallback_locale)?;
         let revision = self.store.observed_storage_revision();
-        let changes = if self.storage_revision.checked_add(1) == Some(revision) {
-            [
-                Update::Language(effective.language),
-                Update::Notifications(effective.notifications),
-                Update::Model(effective.model),
-            ]
-            .into_iter()
-            .try_for_each(|update| self.changes.apply(update).map(|_| ()))
+        let mut fallback_locale = self.fallback_locale;
+        let changes = if let Some((sequence, last_locale)) =
+            self.confirmed_sequence(commits, revision)?
+        {
+            fallback_locale = last_locale;
+            sequence
+                .into_iter()
+                .try_for_each(|value| self.apply_observation(value))
+        } else if self.storage_revision.checked_add(1) == Some(revision) {
+            self.apply_observation(effective)
         } else if revision != self.storage_revision || effective != self.changes.snapshot().settings
         {
             self.changes.replace_after_gap(effective)
@@ -212,8 +249,60 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
             return Err(exhausted);
         }
         self.storage_revision = revision;
-        self.fallback_locale = stored_locale(read, self.fallback_locale);
+        self.fallback_locale = stored_locale(read, fallback_locale);
         Ok(read)
+    }
+
+    fn apply_observation(&mut self, effective: Settings) -> Result<(), RevisionExhausted> {
+        [
+            Update::Language(effective.language),
+            Update::Notifications(effective.notifications),
+            Update::Model(effective.model),
+        ]
+        .into_iter()
+        .try_for_each(|update| self.changes.apply(update).map(|_| ()))
+    }
+
+    fn confirmed_sequence(
+        &self,
+        commits: &[ConfirmedSettingsCommit],
+        final_revision: u64,
+    ) -> Result<Option<(Vec<Settings>, Locale)>, PreferencesError> {
+        if commits.is_empty() {
+            return Ok(None);
+        }
+        let mut revision = self.storage_revision;
+        let mut locale = self.fallback_locale;
+        let mut updates = Vec::with_capacity(commits.len());
+        for commit in commits {
+            if revision.checked_add(1) != Some(commit.revision) {
+                return Ok(None);
+            }
+            revision = commit.revision;
+            locale = commit.locale.unwrap_or(locale);
+            updates.push(Settings {
+                language: watch_language(locale),
+                notifications: commit.notifications,
+                model: commit.model,
+            });
+        }
+        // Confirm the journal against an authorized read. If the last record
+        // is missing or the owner has restored a different snapshot, publish
+        // no intermediate values from the journal.
+        if revision == final_revision
+            && updates.last() == Some(&self.store.observed_profile_settings(locale)?)
+        {
+            Ok(Some((updates, locale)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn watch_language(locale: Locale) -> Language {
+    match locale {
+        Locale::EnUs => Language::EnUs,
+        Locale::JaJp => Language::JaJp,
     }
 }
 
@@ -299,10 +388,7 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
             .filter(|value| !value.invalid_locale)
             .map_or(fallback_locale, |value| value.preferences.locale);
         Ok(Settings {
-            language: match locale {
-                Locale::EnUs => Language::EnUs,
-                Locale::JaJp => Language::JaJp,
-            },
+            language: watch_language(locale),
             notifications: saved
                 .as_ref()
                 .and_then(|value| value.preferences.notifications_enabled)

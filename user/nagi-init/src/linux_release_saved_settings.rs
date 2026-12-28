@@ -3,12 +3,13 @@
 use std::io;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use nagi_localization::Locale;
 
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
 use crate::settings_store::preferences::{
-    Preferences, PreferencesError, ProfileSettingsWatch, ReadPreferences,
+    ConfirmedSettingsCommit, Preferences, PreferencesError, ProfileSettingsWatch, ReadPreferences,
 };
 
 // Cursors live only inside the authenticated Desktop owner process. Within
@@ -18,17 +19,26 @@ static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 pub(super) struct SessionSettings {
     current: Preferences,
     watch: Option<ProfileSettingsWatch<AuthorizedProfileSnapshot>>,
+    committed: Receiver<ConfirmedSettingsCommit>,
+    publisher: SyncSender<ConfirmedSettingsCommit>,
 }
 
 impl SessionSettings {
     pub(super) fn new(locale: Locale) -> Self {
+        let (publisher, committed) = sync_channel(32);
         Self {
             current: Preferences {
                 locale,
                 theme: nagi_ui::ThemeMode::Light,
             },
             watch: None,
+            committed,
+            publisher,
         }
+    }
+
+    pub(super) fn publisher(&self) -> SyncSender<ConfirmedSettingsCommit> {
+        self.publisher.clone()
     }
 
     pub(super) fn refresh(
@@ -37,8 +47,9 @@ impl SessionSettings {
         login_locale: impl FnOnce() -> Option<Locale>,
         mirror: impl FnOnce(Locale) -> io::Result<()>,
     ) -> Preferences {
+        let commits: Vec<_> = self.committed.try_iter().collect();
         let saved = if let Some(watch) = self.watch.as_mut() {
-            let observed = watch.refresh_preferences();
+            let observed = watch.refresh_confirmed(&commits);
             if observed.is_err() {
                 self.watch = None;
             }
