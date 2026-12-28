@@ -208,7 +208,8 @@ fn serve(
                     })
                     .map_err(|_| revoked())
                 };
-                confirm_delete(
+                let mut admission = crate::supervisor::FilesDeleteAdmission::new(consent.record);
+                let reply = confirm_delete(
                     &mut service,
                     &authorizer,
                     &trash_id,
@@ -224,16 +225,23 @@ fn serve(
                     // before its first unlink. Supervisor serializes admission
                     // with launch retirement, without holding its lock for I/O.
                     |deadline| {
-                        crate::supervisor::authorize_launch_and_commit(&consent.record, &[], || {
-                            if Instant::now() >= deadline {
-                                return Err(io::ErrorKind::TimedOut.into());
-                            }
-                            check_child()?;
-                            channel_is_live(channel)
-                        })
-                        .map_err(|_| revoked())
+                        admission
+                            .start(|| {
+                                if Instant::now() >= deadline {
+                                    return Err(io::ErrorKind::TimedOut.into());
+                                }
+                                check_child()?;
+                                channel_is_live(channel)
+                            })
+                            .map_err(|_| revoked())
                     },
-                )
+                );
+                match reply {
+                    Reply::PermanentlyDeleted | Reply::ReconciliationRequired => {
+                        admission.finish(reply).unwrap_or(Reply::Rejected)
+                    }
+                    _ => reply,
+                }
             }
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
         })?;
