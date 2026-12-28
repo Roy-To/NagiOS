@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "detected_languages": ["c++"],
+  "manifests": [],
+  "dependencies": [],
+  "analysis": {},
+  "findings": [
+    {"category": "windows-header", "path": "read_prefix_text.cpp", "line": 2, "evidence": "#include <windows.h>", "review_status": "needs_review"},
+    {"category": "windows-api", "path": "read_prefix_text.cpp", "line": 7, "evidence": "    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,", "review_status": "needs_review"},
+    {"category": "windows-api", "path": "read_prefix_text.cpp", "line": 11, "evidence": "    GetFileSizeEx(file, &length);", "review_status": "needs_review"},
+    {"category": "windows-api", "path": "read_prefix_text.cpp", "line": 13, "evidence": "    ReadFile(file, &text[0], capacity, &size, NULL);", "review_status": "needs_review"},
+    {"category": "windows-api", "path": "read_prefix_text.cpp", "line": 14, "evidence": "    CloseHandle(file);", "review_status": "needs_review"}
+  ],
+  "limitations": ["Handwritten interim report fixture (C++ source), not scanner output. Source: tests/developer-platform/evaluation/windows_cpp/read_prefix_text.cpp"]
+}

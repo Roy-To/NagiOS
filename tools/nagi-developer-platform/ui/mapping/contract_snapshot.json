@@ -1,0 +1,57 @@
+{
+  "description": "Generated read-only evidence snapshot for provisional NDP-07 rules; refresh only after source review. Not an SDK version or support promise.",
+  "package_version": "0.1.0",
+  "enumerate": [
+    {"dir": "user/nagi-ui/src", "suffix": ".rs"}
+  ],
+  "files": [
+    {
+      "path": "docs/architecture/ui-design-system.md",
+      "sha256": "be48ce3b6dc5159de465c9030b45e0e558d0b1903f59a661c550ec14d704c33d"
+    },
+    {
+      "path": "user/nagi-ui/Cargo.toml",
+      "sha256": "5f24923a94edf6abe4d860b220277bad3d6f4db5683a40a28fd35d494c2c415b"
+    },
+    {
+      "path": "user/nagi-ui/src/accessibility.rs",
+      "sha256": "efe32963d100ef1beb760dcd00c8e504b6e18b68593e6767793af06e78b86acb"
+    },
+    {
+      "path": "user/nagi-ui/src/command_palette.rs",
+      "sha256": "774279c41acbb0c30a16a4332595e4826c73760a807b3700565bdc17c51ef045"
+    },
+    {
+      "path": "user/nagi-ui/src/dialog.rs",
+      "sha256": "b0880855a70b720b5612689b2bbb6b7818bb7de4bcb02e4ff53a0ec44609ced8"
+    },
+    {
+      "path": "user/nagi-ui/src/focus.rs",
+      "sha256": "551d0f12820389cd6d17381e1561288c4633bfb97a1f3a954c5282c24ff72992"
+    },
+    {
+      "path": "user/nagi-ui/src/interaction.rs",
+      "sha256": "aba0f240d287953d01157eff0f4f534691706b49f186a9d74ef7690fc1d12402"
+    },
+    {
+      "path": "user/nagi-ui/src/layout.rs",
+      "sha256": "7fcdb6ac8fd5c45fa303eb4272c9c0396bfb6fb6f40695dcd14bf7ad1d381a5a"
+    },
+    {
+      "path": "user/nagi-ui/src/lib.rs",
+      "sha256": "6c2b016e6f3ae89db92f4b67e92ac8c51e642a75e4b458e16e478925b849c58d"
+    },
+    {
+      "path": "user/nagi-ui/src/outline.rs",
+      "sha256": "10bfcc586f8dadd799d76e12c320b33b28d1825a514778b2b45845a8cc78a1fa"
+    },
+    {
+      "path": "user/nagi-ui/src/text.rs",
+      "sha256": "ee931160817a497de8f53364dbdea1296655913820c70298a35e231c5da31f24"
+    },
+    {
+      "path": "user/nagi-ui/src/tokens.rs",
+      "sha256": "a0c046743f779430979ab39be7ac8bfa8d10426be9b39a8f1f3e4c7067ba27e3"
+    }
+  ]
+}

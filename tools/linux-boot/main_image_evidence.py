@@ -25,6 +25,29 @@ IDENTITY_LIFECYCLE_BOOTS = ("initial_boot", "same_data_reboot")
 INPUT_ROUTES = ("keyboard", "pointer")
 
 
+def require_profile_settings(report, locale, *, paired):
+    """Check the public fields of the development Profile Settings readback."""
+    expected = {
+        "language": {"en": "en-US", "ja": "ja-JP"}[locale],
+        "notifications": True,
+        "model": "standard",
+        "theme": "dark",
+        "same_data_reboot": True,
+    }
+    if paired:
+        if not isinstance(report, dict) or set(report) != set(INPUT_ROUTES):
+            raise ValueError("expected Profile Settings readback for both input routes")
+        readbacks = report.values()
+    else:
+        readbacks = (report,)
+    for readback in readbacks:
+        if (not isinstance(readback, dict) or set(readback) != set(expected) | {"revision"}
+                or type(readback["revision"]) is not int or readback["revision"] < 1
+                or any(type(readback[key]) is not type(value) or readback[key] != value
+                       for key, value in expected.items())):
+            raise ValueError("invalid Profile Settings readback after same-Data reboot")
+
+
 def identity_lifecycle(serial):
     """Summarize one boot's fixed Identity service launch without copying serial text."""
     observations = [

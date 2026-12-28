@@ -8,8 +8,8 @@
 > **2026-11-12 方針変更:** 本書の「独自カーネルの強みを活かす」というカーネル選択の前提のみ、[DEC-042](DEC-042-linux-kernel-transition.md)によりSUPERSEDED。Linuxカーネルへの方針転換はCONFIRMED。AI coding優先・段階的公開API統合・開発者／配布目標は維持し、Linuxアプリの無変更互換性、ユーザーランド、移行時期は承認されていない。 旧本文は履歴として保持し、本注記がカーネル選択について優先する。既存実装仕様・ADR・Release / Activation Gateは変更しない。
 
 
-**状態:** CONFIRMED（既存のNagi Native Apps専用・公開SDK／段階的統合・移植支援・1.0開発者／配布基盤目標、PX-13のLocal LLMとCloud AI橋渡し優先・高度統合IDE後順位、PX-14の一貫した移植／検証B＋将来の継続保守／配布C、Rust／C／C++重点・統合診断・AIが参照しやすい公開契約・外部Package配布と初期カタログ型Store、10/12の統合SDK・Nagi App Package共通論理契約、PX-15の実用1.0 B＋将来の総合OS Cとの高水準整合）／PROVISIONAL（ABI／wrapper・言語別対応範囲・Cloud接続・Package実形式／署名方式／鍵信頼運用・カタログ運用・1.0必須範囲・性能／Acceptance・版／時期）\
-**最終合意日:** 2026-11-25（PX-14の詳細合意と10/12 Nagi SDK・Package B案）\
+**状態:** CONFIRMED（0.2のAIによるアプリ導入・削除時の本人承認、既存のNagi Native Apps専用・公開SDK／段階的統合・移植支援・1.0開発者／配布基盤目標、PX-13のLocal LLMとCloud AI橋渡し優先・高度統合IDE後順位、PX-14の一貫した移植／検証B＋将来の継続保守／配布C、Rust／C／C++重点・統合診断・AIが参照しやすい公開契約・外部Package配布と初期カタログ型Store、10/12の統合SDK・Nagi App Package共通論理契約、PX-15の実用1.0 B＋将来の総合OS Cとの高水準整合）／PROVISIONAL（ABI／wrapper・言語別対応範囲・Cloud接続・Package実形式／署名方式／鍵信頼運用・カタログ運用・1.0必須範囲・性能／Acceptance・版／時期）\
+**最終合意日:** 2026-12-28（AIによるアプリ導入・削除）／2026-11-25（PX-14の詳細合意と10/12 Nagi SDK・Package B案）\
 **対象:** 0.1の先行準備、0.2 Platform Foundation、0.3 Personal Agent、および1.0に向けた開発者・配布環境  
 **関連:** DEC-001、DEC-007、[0.2 Platform Foundation仕様](https://github.com/Roy-To/NagiOS/blob/main/docs/Nagi_OS_0.2_Codex_Implementation_Spec.md)、[純正ソフトウェア実装仕様](https://github.com/Roy-To/NagiOS/blob/main/docs/NAGI_FIRST_PARTY_SOFTWARE_IMPLEMENTATION_SPEC.md)、[0.3改訂ロードマップ](roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md)、[DEC-036（builder製アプリ共有・公開）](DEC-036-builder-app-sharing-and-publication.md), [DEC-041（アンインストール）](DEC-041-builder-app-uninstall-and-data-deletion.md), [DEC-071（初心者向けApp制作）](DEC-071-nagi-native-app-creation-experience.md)
 
@@ -282,3 +282,14 @@ does not settle the format of future Package implementations.
 ## 関連決定の参照注記（2026-11-21）
 
 - [DEC-114](DEC-114-web-use-developer-linux-environment-and-app-compat-message.md) — 一般向けのアプリ実行・配布はNagi Native Apps専用とし、明示的に有効化した開発者モードの隔離Linux環境を開発用途に限った例外とする。
+
+## 0.2のAIによるアプリのインストール・アンインストール（2026-12-28）
+
+**CONFIRMED** — AIは、対象アプリと実行する操作を利用者本人に示し、本人が確認して承認した後に、OSの正規の経路でインストールまたはアンインストールを実行できる。どの自律性設定でもこの承認を必要とする。
+
+- 既存のパッケージ検証、権限判定、[外部由来の内容を扱う際の確認](DEC-113-untrusted-content-and-prompt-injection.md)を維持する。
+- アンインストールの承認を、関連データの完全削除への包括的な承認として扱わない。[DEC-041](DEC-041-builder-app-uninstall-and-data-deletion.md)の削除範囲と[DEC-075](DEC-075-builder-app-trial-and-installation.md)の試用・正式導入の区別を維持する。
+
+**PROVISIONAL** — 確認画面の詳細と実装方法は未確定。スクリプト実行の許可範囲は別途検討する。
+
+**変更履歴（2026-12-28）** — 本人承認後にAIがアプリのインストール・アンインストールを実行できる方針を確定。
