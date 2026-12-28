@@ -512,7 +512,14 @@ fn launch(
                     crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
                 )
                 .ok();
-            notes_attachment = Some((Arc::clone(&attachment), session, activity));
+            let logical_sessions = authority
+                .request_profile_snapshot(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileSnapshotKind::LogicalSessions,
+                )
+                .ok();
+            notes_attachment = Some((Arc::clone(&attachment), session, activity, logical_sessions));
             super::ProcessFilesystemPolicy::brokered_notes_with_owner_channel(attachment)
                 .map_err(|_| BackendError::TransportFailure)?
         }
@@ -731,17 +738,19 @@ fn launch(
     };
     #[cfg(feature = "linux-notes-app")]
     let notes_broker_input = match notes_attachment {
-        Some((attachment, session, activity)) => match surface.c3_pidfd().duplicate_for_authority()
-        {
-            Ok(child) => Some((
-                attachment,
-                session,
-                child,
-                *surface.c3_owner().launch_record(),
-                activity,
-            )),
-            Err(_) => return Err(abort_surface_setup(console, children, surface)),
-        },
+        Some((attachment, session, activity, logical_sessions)) => {
+            match surface.c3_pidfd().duplicate_for_authority() {
+                Ok(child) => Some((
+                    attachment,
+                    session,
+                    child,
+                    *surface.c3_owner().launch_record(),
+                    activity,
+                    logical_sessions,
+                )),
+                Err(_) => return Err(abort_surface_setup(console, children, surface)),
+            }
+        }
         None => None,
     };
     #[cfg(feature = "linux-calendar-app")]
@@ -975,7 +984,7 @@ fn launch(
     let home_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
-        Some(((attachment, session, child, record, activity), channel)) => {
+        Some(((attachment, session, child, record, activity, logical_sessions), channel)) => {
             match notes_owner::start(
                 attachment,
                 session,
@@ -983,6 +992,7 @@ fn launch(
                 child,
                 record,
                 activity,
+                logical_sessions,
             ) {
                 Ok(broker) => Some(broker),
                 Err(owner) => {

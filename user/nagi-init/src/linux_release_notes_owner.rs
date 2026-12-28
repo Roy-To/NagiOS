@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use nagi_app_context_contract::checkpoint::{restore_or_create, RestoreError};
+use nagi_app_context_contract::ContextSession;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
-use nagi_model::ObjectId;
+use nagi_model::{AppSessionId, ExecutionInstanceId, ObjectId};
 use nagi_notes::owner_channel as wire;
 use nagi_notes::{NotesObjectAccess, NotesObjectIo, ProfileNotesObjectStore, StoreError};
 use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, SnapshotStorage};
@@ -236,14 +238,68 @@ pub(super) fn start(
     child: SpawnedProcessPidfd,
     record: libnagi::launch::LaunchRecord,
     mut activity: Option<AuthorizedProfileSnapshot>,
+    mut logical_sessions: Option<AuthorizedProfileSnapshot>,
 ) -> Result<NotesBroker, Arc<NotesOwner>> {
     let owner = NotesOwner {
         store: ProfileNotesObjectStore::new(C1NotesObjectAccess { attachment }),
         session,
     };
     NotesBroker::start(owner, channel, move |owner, channel, stopped| {
+        let mut context = logical_sessions
+            .as_mut()
+            .and_then(|snapshot| restore_launch_context(snapshot, record, &child, stopped));
         let _ = serve(owner, channel, &child, stopped, record, activity.as_mut());
+        if let Some(context) = context.as_mut() {
+            let _ = context.detach(ExecutionInstanceId(record.app_session_id.0));
+        }
     })
+}
+
+fn restore_launch_context(
+    snapshot: &mut AuthorizedProfileSnapshot,
+    record: libnagi::launch::LaunchRecord,
+    child: &SpawnedProcessPidfd,
+    stopped: &AtomicBool,
+) -> Option<ContextSession> {
+    if record.app_session_id.0 == 0 || record.process_id != child.identity().process_id() {
+        return None;
+    }
+    snapshot
+        .with_storage(|key, storage| {
+            let live = || !stopped.load(Ordering::Acquire) && child_is_live(child).is_ok();
+            if !live() {
+                return None;
+            }
+            let saved = restore_or_create(key, storage, record.app_id, || {
+                if !live() {
+                    return Err(RestoreError::Unavailable);
+                }
+                allocate_logical_session_id()
+            })
+            .ok()?;
+            if !live() {
+                return None;
+            }
+            ContextSession::resume(
+                saved,
+                saved.scope,
+                ExecutionInstanceId(record.app_session_id.0),
+            )
+            .ok()
+        })
+        .ok()?
+}
+
+fn allocate_logical_session_id() -> Result<AppSessionId, RestoreError> {
+    let mut bytes = [0; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|_| RestoreError::Unavailable)?;
+    let id = u64::from_le_bytes(bytes);
+    if id == 0 {
+        return Err(RestoreError::Unavailable);
+    }
+    Ok(AppSessionId(id))
 }
 
 fn serve(

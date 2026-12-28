@@ -26,7 +26,7 @@ linux-files-app = [
 ]
 # Product Notes consumer. Notes persistence is brokered to PID 1 over one
 # C3-issued child channel and is never mounted into the app filesystem.
-linux-notes-app = ["desktop-login", "dep:nagi-notes"]
+linux-notes-app = ["desktop-login", "dep:nagi-notes", "dep:nagi-app-context-contract"]
 # Product Calendar consumer. The normal Desktop supplies an already-issued
 # app-scoped snapshot handle; this feature does not create an app launcher or
 # alter process authorization.
@@ -105,6 +105,7 @@ bench = false
 [dependencies]
 libnagi = { path = "../libnagi" }
 nagi-audio = { path = "../nagi-audio" }
+nagi-app-context-contract = { path = "../../crates/nagi-app-context-contract", optional = true }
 nagi-history = { path = "../nagi-history" }
 nagi-model = { path = "../../crates/nagi-model" }
 nagi-fat32 = { path = "../../crates/nagi-fat32", optional = true }
