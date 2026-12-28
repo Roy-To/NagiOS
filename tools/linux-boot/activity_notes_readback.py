@@ -62,6 +62,27 @@ def latest_notes_target(profile: Path) -> tuple[int, str]:
     return len(payload) // ACTIVITY_ROW.size, f"{target:016x}"
 
 
+def notes_activity_observations(
+    *, edited_note: bytes, comparison_note: bytes, search_before_selection: bytes,
+    opened_from_activity: bytes, saved_reference_matches: bool,
+) -> dict[str, bool]:
+    """Combine stopped-disk readback and separately captured stable UI states."""
+    screens = (edited_note, comparison_note, search_before_selection, opened_from_activity)
+    if any(not screen for screen in screens):
+        raise DataError("missing Activity screen evidence")
+    return {
+        "Activity target matches the saved edited Notes object": saved_reference_matches is True,
+        "edited and comparison Notes screens differ": edited_note != comparison_note,
+        "Activity search differs from both Notes screens": (
+            search_before_selection not in (edited_note, comparison_note)
+        ),
+        "Activity opens the edited Notes screen": (
+            opened_from_activity == edited_note
+            and opened_from_activity not in (comparison_note, search_before_selection)
+        ),
+    }
+
+
 def check_saved_activity(image: Path, expected_title: str, expected_body: str) -> bool:
     """Check the stored reference and two distinct live notes on one profile.
 

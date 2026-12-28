@@ -7,6 +7,7 @@ from pathlib import Path
 
 from activity_notes_readback import (
     ACTIVITY_MAGIC, ACTIVITY_ROW, activity_matches_notes, latest_notes_target,
+    notes_activity_observations,
 )
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from test_run_main_audit_checks import profile_record
@@ -121,6 +122,26 @@ class ActivityReadbackTests(unittest.TestCase):
             notes.rename(notes.with_name("profile_other"))
             with self.assertRaises(DataError):
                 check()
+
+    def test_disk_match_alone_cannot_claim_an_activity_ui_open(self):
+        def observe(opened, *, search=b"search", comparison=b"other", disk=True):
+            return notes_activity_observations(
+                edited_note=b"edited", comparison_note=comparison,
+                search_before_selection=search, opened_from_activity=opened,
+                saved_reference_matches=disk,
+            )
+
+        self.assertTrue(all(observe(b"edited").values()))
+        for outcome in (
+            observe(b"search"),
+            observe(b"other"),
+            observe(b"edited", search=b"edited"),
+            observe(b"edited", comparison=b"edited"),
+            observe(b"edited", disk=False),
+        ):
+            self.assertFalse(all(outcome.values()))
+        with self.assertRaises(DataError):
+            observe(b"")
 
 
 if __name__ == "__main__":
