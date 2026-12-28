@@ -1294,8 +1294,16 @@ fn launch(
                 }
                 key_input.reset_after_sync_loss();
                 reset_pointer_route(pointer);
-                if present_frame(console, desktop, frame, &mut login_live, &mut surface_live)
-                    .is_err()
+                if present_frame(
+                    console,
+                    desktop,
+                    frame,
+                    &mut login_live,
+                    &mut surface_live,
+                    #[cfg(feature = "linux-home-app")]
+                    None,
+                )
+                .is_err()
                 {
                     break;
                 }
