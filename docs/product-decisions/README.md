@@ -125,6 +125,10 @@ PR #133〜#140のFoundation #6〜#35に関する方針を、先行する#1〜#5�
 
 ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIONAL`かを分け、該当DECファイルと索引を更新して**このリポジトリにcommitし、確認できた場合だけ「保存済み」**と報告する。認証情報・個人情報・ユーザー名入りのパス・チャット識別子は書かない。
 
+## 端末適応型モデル選択（2026-12-28）
+
+**変更履歴（2026-12-28）** — [DEC-020](DEC-020-ai-os-interaction-path.md)で、端末資源と作業内容に合わせたモデル構成を最終形にし、0.2から基本機能を搭載することを確定。追加モデル・切替条件は未確定。
+
 ## 8GB RAM級での軽快な純正アプリと実用的ローカルAI連携（2026-11-16）
 
 [DEC-020 — AIのOS操作経路と計算資源](DEC-020-ai-os-interaction-path.md)へ、RAM 8GB級の限られた端末でも純正アプリの日常操作と必要十分な軽量・量子化ローカルLLMによるアプリ間AI連携が**実用的に共存することを目指す**製品目標を追記。単なる起動確認ではなく前景UIの応答性とAI Taskの品質を実測する方針を再確認した。モデル選択・入替えとNagiのMemory継続、AI不在時の通常操作、Permissionと既存Release／Activation境界を維持する。8GBでの快適動作は**未実証**で、代表端末・実測数値・モデル構成・適用版はPROVISIONAL。本記録は性能保証でも実装完了でもない。
@@ -196,7 +200,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-017 | [Nagi Native開発・移植・公開SDK／配布基盤・共通Package契約とPX-13／14／15](DEC-017-third-party-developer-ecosystem.md) | CONFIRMED（0.2のAIによるアプリ導入・削除時の本人承認、従前のNative専用・既存IDE・SDK／移植支援・1.0開発者／配布目標、PX-13 Cloud AI橋渡し・統合IDE後順位、PX-14開発・移植／検証B＋将来C、Rust／C／C++重点・統合診断・機械可読APIと文書・外部Package配布／初期カタログ型Store、10/12統合SDK B・共通Package論理契約、PX-15実用1.0 B＋将来総合OS C、0.1 XAPP v1総量1,048,576 B）／PROVISIONAL（ABI／wrapper・言語別対応範囲・Cloud／CLI・将来Package実形式／署名方式／鍵信頼運用・カタログ運用・1.0必須範囲／性能／提供版） | 2026-12-28 |
 | DEC-018 | [`builder`の隔離編集と条件付き自動反映](DEC-018-builder-isolated-edit-conditional-apply.md) | CONFIRMED（隔離編集C、正式アプリ更新は別承認・DEC-035）／PROVISIONAL（実装詳細） | 2026-11-05 |
 | DEC-019 | [`builder`作業データの状態別整理](DEC-019-builder-work-data-cleanup.md) | CONFIRMED（整理C・初期Nagi Role切替）／PROVISIONAL（保持期間等） | 2026-11-05 |
-| DEC-020 | [AIのOS操作経路・適応型推論と人間優先の資源配分／5/12 Model Runtime B](DEC-020-ai-os-interaction-path.md) | CONFIRMED（0.2の純正アプリのAI操作、Context／Event・前景優先、8GB級の実用性目標と0.3完成前の先行評価、PX-06・`builder` Resource待機継続C、標準契約と手動固定を尊重する適応型モデル選択、将来のRole／Task別選択と実行分離）／PROVISIONAL（追加モデル・backend・配布・ルーティング・UI、Queue／Scheduler・並列度、性能・実装・版） | 2026-12-28 |
+| DEC-020 | [AIのOS操作経路・適応型推論と人間優先の資源配分／5/12 Model Runtime B](DEC-020-ai-os-interaction-path.md) | CONFIRMED（0.2の端末適応型モデル選択の基本機能と純正アプリのAI操作、Context／Event・前景優先、8GB級の実用性目標と0.3完成前の先行評価、PX-06・`builder` Resource待機継続C、標準契約と手動固定を尊重する適応型モデル選択、将来のRole／Task別選択と実行分離）／PROVISIONAL（追加モデル・backend・配布・ルーティング・UI、Queue／Scheduler・並列度、性能・実装・版） | 2026-12-28 |
 | DEC-021 | [0.5〜1.0ロードマップ・PX-11／13／14／15の高水準完成方向](DEC-021-roadmap-0.5-1.0.md) | CONFIRMED（Minagi OS 1.0のメインPC利用基準、既存一般公開品質・開発者／配布目標、PX-11品質重視純正アプリB＋将来C・11/12の1.0実用化方針、PX-13 Cloud橋渡し優先・高度IDE後順位、PX-14開発者／移植B＋将来C、PX-15実用1.0 B＋将来総合OS C、6領域・純正拡充・後続可能範囲）／PROVISIONAL（個別必須アプリ・優先／最小機能候補・E2E・Target／Hardware・数値・具体技術／公開手順・提供版／順序） | 2026-12-20 |
 | DEC-022 | [`builder`の中断・再起動後の作業復旧](DEC-022-builder-interrupted-task-recovery.md) | CONFIRMED（復旧C、資源待機とクラッシュ復旧の区別、初期Nagi Role切替）／PROVISIONAL（技術詳細） | 2026-11-05 |
 | DEC-023 | [作業・データ中心のOS基本思想](DEC-023-work-data-centric-os.md) | CONFIRMED（作業中心・従来操作・Permissionの維持）／PROVISIONAL（連携方式・適用版） | 2026-11-05 |
