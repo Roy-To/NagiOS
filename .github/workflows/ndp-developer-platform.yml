@@ -104,6 +104,10 @@ jobs:
           cargo build --locked --manifest-path tools/nagi-pkg/Cargo.toml \
             --target-dir out/ndp-host/target
           test -x out/ndp-host/target/debug/nagi-pkg
+      - name: Run package unit and CLI integration tests (locked)
+        run: |
+          cargo test --locked --manifest-path tools/nagi-pkg/Cargo.toml \
+            --target-dir out/ndp-host/target
       - name: Run every NDP unittest directory
         run: |
           set -euo pipefail
