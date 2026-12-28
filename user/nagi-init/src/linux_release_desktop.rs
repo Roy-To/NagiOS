@@ -13,6 +13,10 @@ use super::{
     C3ApplicationProcessIdentity, ProcessLifecycle, ServiceExitStatus,
 };
 use crate::desktop_shell_model::{AppId, ShellAction, ShellModel};
+#[cfg(feature = "linux-home-app")]
+use crate::home_notification::{
+    presentation_locale, HomeNotification, HomeNotificationSource, STRIP_HEIGHT,
+};
 use crate::profile_volume_notes_owner::AppStorageOwners;
 #[cfg(feature = "linux-home-app")]
 use crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard;
@@ -145,6 +149,7 @@ pub(super) fn run(
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
     locale: nagi_localization::Locale,
+    #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<UserLogout, BackendError> {
     eprintln!("nagi-init: release Desktop entered");
@@ -234,6 +239,17 @@ pub(super) fn run(
                         placement_id = placement_id
                             .checked_add(1)
                             .ok_or(BackendError::Unavailable)?;
+                        #[cfg(feature = "linux-home-app")]
+                        let allowed_notifications = home_notifications.filter(|_| {
+                            #[cfg(feature = "linux-settings-surface")]
+                            {
+                                app == AppId::Home && settings.home_notifications_enabled()
+                            }
+                            #[cfg(not(feature = "linux-settings-surface"))]
+                            {
+                                false
+                            }
+                        });
                         let chosen = match launch(
                             app,
                             placement_id,
@@ -249,6 +265,8 @@ pub(super) fn run(
                             pointer,
                             #[cfg(feature = "linux-settings-surface")]
                             settings.publisher(),
+                            #[cfg(feature = "linux-home-app")]
+                            allowed_notifications,
                             || {
                                 login_live()
                                     && matches!(
@@ -420,6 +438,7 @@ fn launch(
     #[cfg(feature = "linux-settings-surface")] settings_publisher: mpsc::SyncSender<
         ConfirmedSettingsCommit,
     >,
+    #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
     mut login_live: impl FnMut() -> bool,
 ) -> Result<Option<AppId>, AppLaunchError> {
     let id = STARTABLE
@@ -627,10 +646,21 @@ fn launch(
             return Err(error.into());
         }
     };
+    #[cfg(feature = "linux-home-app")]
+    let home_notifications = home_notifications.filter(|_| app == AppId::Home);
+    #[cfg(feature = "linux-home-app")]
+    let notification_locale = home_notifications.map(|_| presentation_locale(locale));
+    let surface_height = libnagi::SURFACE_HEIGHT as u16;
+    #[cfg(feature = "linux-home-app")]
+    let surface_height = if home_notifications.is_some() {
+        surface_height - STRIP_HEIGHT
+    } else {
+        surface_height
+    };
     let mut surface = match desktop.attach_c3_application_handoff(
         handoff,
         libnagi::SURFACE_WIDTH as u16,
-        libnagi::SURFACE_HEIGHT as u16,
+        surface_height,
     ) {
         Ok(surface) => surface,
         Err(mut failure) => {
@@ -1044,6 +1074,8 @@ fn launch(
     let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
     let mut keyboard_sync_losses = 0u64;
+    #[cfg(feature = "linux-home-app")]
+    let mut notice = HomeNotification::default();
     #[cfg(linux_dev_terminal_session_end)]
     let mut test_revocation = crate::terminal_session_end_entry::RevokeWhileOpen::new(
         crate::terminal_session_end_entry::selected().ok().flatten(),
@@ -1099,9 +1131,14 @@ fn launch(
         }
         // `false` closes the app.
         let show_frame = || {
-            let Some(frame) = frames.take() else {
+            let next_frame = frames.take();
+            #[cfg(feature = "linux-home-app")]
+            let has_notice_source = home_notifications.is_some();
+            #[cfg(not(feature = "linux-home-app"))]
+            let has_notice_source = false;
+            if next_frame.is_none() && !has_notice_source {
                 return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
-            };
+            }
             if !login_live()
                 || reaper.c1_session_is_live().is_err()
                 || application_child_state(&reaper) != ApplicationChildState::Live
@@ -1110,6 +1147,20 @@ fn launch(
                 frames.mark_terminal();
                 return false;
             }
+            #[cfg(not(feature = "linux-home-app"))]
+            let repaint_notice = false;
+            #[cfg(feature = "linux-home-app")]
+            let repaint_notice = home_notifications
+                .zip(notification_locale.as_ref())
+                .is_some_and(|(source, locale)| notice.poll(source, locale, Instant::now()));
+            let cached_frame = if repaint_notice {
+                displayed_frame.as_ref()
+            } else {
+                None
+            };
+            let Some(frame) = next_frame.as_ref().or(cached_frame) else {
+                return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
+            };
             {
                 // Publish the dimensions in the same critical section as the
                 // visible update. The worker routes raw pointer reports under
@@ -1118,8 +1169,16 @@ fn launch(
                     return false;
                 };
                 *bounds = None;
-                if present_frame(console, desktop, &frame, &mut login_live, &mut surface_live)
-                    .is_err()
+                if present_frame(
+                    console,
+                    desktop,
+                    frame,
+                    &mut login_live,
+                    &mut surface_live,
+                    #[cfg(feature = "linux-home-app")]
+                    home_notifications.map(|source| (&notice, source)),
+                )
+                .is_err()
                 {
                     return false;
                 }
@@ -1131,8 +1190,10 @@ fn launch(
                 frames.mark_terminal();
                 return false;
             }
-            prepare_pointer_for_displayed_frame(pointer, displayed_frame.is_some());
-            displayed_frame = Some(frame);
+            if let Some(frame) = next_frame {
+                prepare_pointer_for_displayed_frame(pointer, displayed_frame.is_some());
+                displayed_frame = Some(frame);
+            }
             true
         };
         // Once an app is held, Home gets no more keys and shows no new frame.
@@ -1234,8 +1295,16 @@ fn launch(
                         frames.mark_terminal();
                         break;
                     }
-                    if present_frame(console, desktop, frame, &mut login_live, &mut surface_live)
-                        .is_err()
+                    if present_frame(
+                        console,
+                        desktop,
+                        frame,
+                        &mut login_live,
+                        &mut surface_live,
+                        #[cfg(feature = "linux-home-app")]
+                        home_notifications.map(|source| (&notice, source)),
+                    )
+                    .is_err()
                     {
                         break;
                     }
@@ -2084,6 +2153,10 @@ fn present_frame(
     frame: &SurfaceFrame,
     login_live: &mut impl FnMut() -> bool,
     surface_live: &mut impl FnMut() -> bool,
+    #[cfg(feature = "linux-home-app")] notice: Option<(
+        &HomeNotification,
+        &dyn HomeNotificationSource,
+    )>,
 ) -> Result<(), BackendError> {
     let width = usize::from(frame.width);
     console.prepare_session_frame(|painter| {
@@ -2101,6 +2174,15 @@ fn present_frame(
             painter.fill(
                 crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
                 color,
+            );
+        }
+        #[cfg(feature = "linux-home-app")]
+        if let Some((notice, source)) = notice {
+            notice.paint(
+                painter,
+                libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
+                libnagi::SURFACE_WIDTH as u16,
+                source.monotonic_now(),
             );
         }
     });

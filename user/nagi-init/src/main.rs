@@ -382,6 +382,12 @@ mod system_update;
     any(target_os = "nagi", all(target_os = "linux", target_arch = "x86_64"))
 ))]
 mod ui;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-home-app"
+))]
+mod home_notification;
 #[cfg(all(target_os = "nagi", feature = "m9-window"))]
 mod window;
 
