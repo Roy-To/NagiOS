@@ -236,11 +236,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["fixture"], "all")
         self.assertEqual(result["target_acceptance"], "not_run")
         # NDP-A017 appended the PROVISIONAL `mixed` fixture, NDP-A018 `app_windows`,
-        # NDP-A019 `ui_unsupported`, NDP-A020 `app_linux` and NDP-A021 `ui_invalid`; the
-        # first four keep their order.
+        # NDP-A019 `ui_unsupported`, NDP-A020 `app_linux`, NDP-A021 `ui_invalid` and
+        # NDP-A028 `windows_cpp`; the first four keep their order.
         self.assertEqual(summary["fixtures"],
                          ["portable", "windows", "linux", "ui", "mixed", "app_windows",
-                          "ui_unsupported", "app_linux", "ui_invalid"])
+                          "ui_unsupported", "app_linux", "ui_invalid", "windows_cpp"])
         self.assertEqual(list(result["reports"]), summary["fixtures"])
         self.assertEqual(summary["total"], len(summary["fixtures"]) * len(summary["checks"]))
         for fixture, individual in result["reports"].items():
@@ -733,8 +733,9 @@ class ReportTests(unittest.TestCase):
         self.assertIn("API gaps", parts["app_windows"])
         self.assertIn("API gaps", parts["app_linux"])
         self.assertNotIn("API gaps", parts["ui_invalid"])
-        # windows, linux, mixed, app_windows, app_linux
-        self.assertEqual(markdown.count("## API gaps"), 5)
+        self.assertIn("- windows_diagnosis line 7 · `CreateFileW` · unsupported", parts["windows_cpp"])
+        # windows, linux, mixed, app_windows, app_linux, windows_cpp
+        self.assertEqual(markdown.count("## API gaps"), 6)
         self.assertLessEqual(len(markdown.encode()), report.MAX_REPORT_BYTES * len(report.FIXTURES))
 
     def stage2_with_diagnostics(self, diagnostics, status="failed", reason="compile_failed"):

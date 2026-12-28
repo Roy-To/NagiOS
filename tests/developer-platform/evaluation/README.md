@@ -15,15 +15,16 @@ Repository license terms remain unchanged.
 | app_windows/ (README only) | PROVISIONAL (NDP-A018): a small Windows-flavoured project made of `windows/read_prefix.c` and `ui/wpf_task_panel.xaml`, so the migration report shows API gaps and UI row/axis gaps together | Static only; routed by `report.py --fixture app_windows`, nothing copied, no compilation, XAML not loaded; Stage 3 `not_run` |
 | ui_unsupported/panel_layout.xml | PROVISIONAL (NDP-A019): a three-element self-made UI layout whose XML root is none of Qt/GTK/XAML, so the migration report shows `unsupported_format` (analysis `unsupported`, mapping `not_run`) | Static only; routed by `report.py --fixture ui_unsupported`; no new format analysed, nothing rendered; Stage 3 `not_run` |
 | ui_invalid/panel_layout.qml | PROVISIONAL (NDP-A021): a four-line self-made QML-like text that is not XML, so the migration report shows `invalid_xml` (analysis `failed`, mapping `not_run`, CLI exit 1) next to the `unsupported` case above | Static only; routed by `report.py --fixture ui_invalid`; not loaded by Qt/QML, nothing rendered; Stage 3 `not_run` |
+| windows_cpp/read_prefix_text.cpp | PROVISIONAL (NDP-A028): one self-made C++ (`.cpp`) file with `std::string` and Win32 calls (windows.h, CreateFileW, an unknown `GetFileSizeEx`, ReadFile, CloseHandle), so the migration report shows a C++ input: API rows with line numbers and Stage 2 `unsupported` (`unsupported_language`, CLI exit 0) | Static only; read by `report.py --fixture windows_cpp` through the handwritten snapshot `api/windows_cpp/read_prefix_text.report-v1.json`; never compiled, no clang run, not a C++ parse, not scanner output |
 | controls/text_only.c | OS API names appear only in comments and a string | Negative control: lexical evidence is not proof of calls |
 | ui/task_panel.ui | Qt widget/layout hierarchy, English/Japanese text, accessibility label, tab order, declared clicked/addTask connection | XML input only; addTask has no implementation, no rendering/input/runtime validation |
 | ui/gtk_minimal.ui | Minimal GTK Builder button, Unicode label and translation attribute | Original synthetic XML only; no GTK instantiation |
 | ui/gtk3_task_panel.ui | GTK 3 nested objects, GtkBox packing, accessible object, property binding and declared signal | Static source facts; AtkObject remains an unknown class; no handler or binding execution |
 | ui/gtk4_task_panel.ui | GTK 4 GtkGrid child layout, accessibility declarations, binding expression and signal | Static source facts; no resource, expression, rendering or runtime validation |
 
-Migration report fixture count: 9 (`report.py --fixture all`, in this order:
+Migration report fixture count: 10 (`report.py --fixture all`, in this order:
 `portable`, `windows`, `linux`, `ui`, `mixed`, `app_windows`, `ui_unsupported`,
-`app_linux`, `ui_invalid`). This is the validation report's fixture list, not the
+`app_linux`, `ui_invalid`, `windows_cpp`). This is the validation report's fixture list, not the
 host-check suite size below; `test_report_ui_invalid.py` checks it against
 `report.FIXTURES`.
 

@@ -132,11 +132,11 @@ class AppWindowsReportTests(unittest.TestCase):
         result = json.loads(output)
         summary = result["summary"]
         # NDP-A019 appended `ui_unsupported` after `app_windows`; NDP-A020 `app_linux`;
-        # NDP-A021 `ui_invalid`.
-        self.assertEqual(len(report.FIXTURES), 9)
+        # NDP-A021 `ui_invalid`; NDP-A028 `windows_cpp`.
+        self.assertEqual(len(report.FIXTURES), 10)
         self.assertEqual(summary["fixtures"], list(report.FIXTURES))
         self.assertEqual(summary["fixtures"][5], "app_windows")
-        self.assertEqual(summary["total"], 9 * len(summary["checks"]))
+        self.assertEqual(summary["total"], 10 * len(summary["checks"]))
         for status in report.CHECK_STATUSES:
             self.assertEqual(summary["counts"][status], sum(
                 item["overview"]["counts"][status] for item in result["reports"].values()))
