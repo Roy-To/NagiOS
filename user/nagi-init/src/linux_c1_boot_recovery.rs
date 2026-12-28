@@ -1259,6 +1259,23 @@ where
         )
     }
 
+    #[cfg(all(
+        linux_task24_owner_co_location,
+        feature = "desktop-login",
+        feature = "linux-notification-owner"
+    ))]
+    #[allow(dead_code)]
+    pub(in crate::linux_init) fn request_notification_snapshot(
+        &self,
+        lease: super::super::pid1_live_peer_supplier::SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedNotificationSnapshot,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.identity.request_notification_snapshot(lease, owners)
+    }
+
     #[cfg(all(linux_task24_owner_co_location, feature = "desktop-login"))]
     pub(in crate::linux_init) fn request_files_root(
         &self,
