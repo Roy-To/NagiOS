@@ -47,7 +47,7 @@ For example, `XAPP v1 id: 65 bytes, limit 64, excess 1` means the identifier is 
 
 ## Scope
 
-Only third-party, single-payload manifests are supported. Resources, icons, services, intents and capability requests are rejected. The XAPP contains no grants or signature. Existing outputs are never overwritten. The complete package must fit in 1 MiB, including the header and manifest. Discard partial output after a write error.
+Only third-party, single-payload manifests are supported. Resources, icons, services, intents and capability requests are rejected. The XAPP contains no grants or signature. Existing outputs are never overwritten. The complete package must fit in 1 MiB, including the header and manifest. The destination filesystem must support hard links. The builder writes and synchronizes a temporary file before publishing it at the requested path. Write and sync failures leave the requested path unused.
 
 A successful build verifies the container only. Signing, installation, payload validity and runtime acceptance remain separate.
 
