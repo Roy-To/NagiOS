@@ -8,6 +8,10 @@
 **管理場所:** `docs/product-decisions/`  
 **対象:** 0.2以降の製品判断（実装前の要求を含む）
 
+## 共同開発者の裁量と並行作業（2026-12-28）
+
+**変更履歴（2026-12-28）** — [DEC-046](DEC-046-co-developer-governance.md)に、担当内の独自機能追加と双方の暫定判断をCONFIRMEDとして追記。判断待ちの間も独立した作業を続け、異なる案は統合前に比較する。担当範囲・統合権限・受入条件は維持する。
+
 ## Linux 0.2 実装仕様の改訂レビュー（2026-11-25）
 
 **REVIEW NOTE / PROVISIONAL** — [改訂 Draft](../Nagi_OS_0.2_Linux_Implementation_Spec_Draft.md)と[旧 §32 受入条件の対応表](../Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md)。
@@ -206,7 +210,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-043 | [Linuxカーネル + Nagi専用ユーザーランドと独立OS方針](DEC-043-nagi-userland-independent-os.md) | CONFIRMED（製品方針、後続DEC-017のNagi Nativeアプリ環境）／PROVISIONAL（具体構成・移植方式・Package・移行・ライセンス） | 2026-11-13 |
 | DEC-044 | [Linux移行開発の開始承認と並列開発](DEC-044-linux-migration-development-authorization.md) | CONFIRMED（限定開発承認）／実行場所・個別構成は各割当で確認 | 2026-11-12 |
 | DEC-045 | [Porting Toolkit PT-01〜06とPX-13 Local／Cloud橋渡し・PX-14統合開発者体験](DEC-045-nagi-porting-toolkit.md) | CONFIRMED（Windows／Linux重点・PT-01〜06・非AI診断／Target受入分離、PX-13 Cloud開発AI・人間との橋渡し優先、PX-14移植／検証の統合B＋将来保守／配布C）／PROVISIONAL（初期対象・Framework／CLI・Cloud Provider／署名／Package・性能・担当・版） | 2026-11-17 |
-| DEC-046 | [共同開発者の役割と担当領域の自律性](DEC-046-co-developer-governance.md)／[PT-02〜PT-06担当案](../development/CO_DEVELOPER_ALLOCATION_PROPOSAL.md) | CONFIRMED（役割分担、NDP-01〜12の担当、NDP-10の開始条件、NDPの統合・登録・UI対応先・Stage 2範囲、PT-01の担当）／PROVISIONAL（repo外のSDK参照）／未決定（権限） | 2026-12-27 |
+| DEC-046 | [共同開発者の役割と担当領域の自律性](DEC-046-co-developer-governance.md)／[PT-02〜PT-06担当案](../development/CO_DEVELOPER_ALLOCATION_PROPOSAL.md) | CONFIRMED（役割分担、裁量と双方の暫定判断、NDP-01〜12の担当、NDP-10の開始条件、NDPの統合・登録・UI対応先・Stage 2範囲、PT-01の担当）／PROVISIONAL（repo外のSDK参照）／未決定（権限） | 2026-12-28 |
 | DEC-047 | [Linux移行レーンの作業場所・操作許可・統合先](DEC-047-linux-migration-workspaces-and-integration.md) | CONFIRMED（lane別worktree・操作範囲・統合先） | 2026-11-14 |
 | DEC-048 | [DeepSeekによるNagiコード等レビューへの継続承認](DEC-048-deepseek-review-authorization.md) | CONFIRMED（全lane・全payloadのDeepSeekレビュー承認） | 2026-11-14 |
 | DEC-049 | [速度優先の開発手続き](DEC-049-development-process-speed-priority.md) | CONFIRMED（開発手続きの速度優先・継続制約） | 2026-11-14 |
