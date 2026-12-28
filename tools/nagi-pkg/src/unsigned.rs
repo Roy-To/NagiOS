@@ -15,7 +15,11 @@ use nagi_package::{
 };
 use nagi_sdk::app_contract::{AppManifestContract, AppOrigin};
 
-use crate::{app_manifest::with_manifest_contract, read_bounded_file};
+use crate::{
+    app_manifest::with_manifest_contract,
+    info::{parse_package, read_package},
+    read_host_input, XAPP_V1_HEADER_BYTES,
+};
 
 fn project(app: &AppManifestContract<'_>) -> Result<String, String> {
     if app.identity.origin() != AppOrigin::ThirdParty {
@@ -99,9 +103,10 @@ fn encode(manifest: &Path, payload: &Path) -> Result<(Vec<u8>, usize), String> {
     let metadata = with_manifest_contract(manifest, project)?;
     let expected =
         PackageManifest::parse(metadata.as_bytes()).map_err(|e| format!("project XAPP: {e:?}"))?;
-    let bytes =
-        read_bounded_file(payload, MAX_PACKAGE_BYTES).map_err(|e| format!("read payload: {e}"))?;
-    let mut buf = vec![0; MAX_PACKAGE_BYTES];
+    let overhead = XAPP_V1_HEADER_BYTES + metadata.len();
+    let bytes = read_host_input(payload, MAX_PACKAGE_BYTES - overhead)
+        .map_err(|e| format!("read payload: {e}"))?;
+    let mut buf = vec![0; overhead + bytes.len()];
     let size = build_xapp(metadata.as_bytes(), &bytes, &[], &[], &[], &[], &mut buf)
         .map_err(|e| format!("encode XAPP: {e:?}"))?;
     let package = PackageView::parse(&buf[..size]).map_err(|e| format!("verify XAPP: {e:?}"))?;
@@ -125,8 +130,8 @@ pub(super) fn plan(manifest: &Path, payload: &Path) -> Result<(), String> {
 
 pub(super) fn compare(manifest: &Path, payload: &Path, saved: &Path) -> Result<(), String> {
     let (expected, _) = encode(manifest, payload)?;
-    let actual =
-        read_bounded_file(saved, MAX_PACKAGE_BYTES).map_err(|e| format!("read package: {e}"))?;
+    let actual = read_package(saved)?;
+    parse_package(&actual)?;
     if actual != expected {
         return Err("package differs from the unsigned build".into());
     }

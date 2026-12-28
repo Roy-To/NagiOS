@@ -23,7 +23,8 @@ creates no output file. Its single JSON object has integer fields
 or changes to the inputs between commands.
 
 `compare` encodes the two current inputs and checks every saved byte, including
-the header, against this tool's unsigned output. It never writes to the inputs
+the header, against this tool's unsigned output. An invalid saved container
+gets the same structural diagnostic as `info`. It never writes to the inputs
 or saved file. Success prints `unsigned XAPP bytes match`. Differences in SDK
 fields omitted by the projection cannot be detected. A differently encoded
 container can fail this comparison even if it parses. Matching bytes establish
@@ -73,7 +74,9 @@ object contains the following fields. Key order is unspecified.
 The schema version refers to this display format. Section lengths and declared
 grant counts imply no signature verification, trust, authority or launchability.
 Usage errors exit 2. Unreadable, oversized or malformed input exits 1 with
-diagnostics on stderr. JSON mode also rejects non-UTF-8 output fields.
+diagnostics on stderr. The diagnostic distinguishes a short header, bad magic
+or version, inconsistent section lengths, oversized packages and invalid
+metadata. JSON mode also rejects non-UTF-8 output fields.
 
 ## Run the real Hello Nagi sample on a host
 

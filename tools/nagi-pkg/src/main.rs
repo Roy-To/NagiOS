@@ -12,9 +12,16 @@ mod app_manifest;
 mod info;
 mod unsigned;
 
+const XAPP_V1_HEADER_BYTES: usize = 24;
+
 fn main() {
     let mut args = env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| usage("missing command"));
+    let command = env::args_os()
+        .nth(1)
+        .unwrap_or_else(|| usage("missing command"))
+        .into_string()
+        .unwrap_or_else(|_| usage("unknown command"));
+    args.next();
     match command.as_str() {
         "plan" | "compare" => {
             let paths: Vec<PathBuf> = env::args_os().skip(2).map(PathBuf::from).collect();
@@ -239,6 +246,48 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
 fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
     read_bounded(&mut file, limit)
+}
+
+// The host inspection paths size their buffer from the opened file. The
+// metadata is only a hint. Reads still detect EOF, growth and oversize inputs.
+fn read_host_input(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let hint = file.metadata()?.len();
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("input exceeds the {limit}-byte limit"),
+        )
+    };
+    if hint > limit as u64 {
+        return Err(too_large());
+    }
+
+    let mut bytes = vec![0; hint as usize];
+    let mut length = 0;
+    loop {
+        if length == bytes.len() {
+            let mut next = [0];
+            if read_retrying_interrupts(&mut file, &mut next)? == 0 {
+                return Ok(bytes);
+            }
+            if length == limit {
+                return Err(too_large());
+            }
+            let new_len = (length * 2).max(4096).min(limit);
+            bytes.reserve_exact(new_len - length);
+            bytes.resize(new_len, 0);
+            bytes[length] = next[0];
+            length += 1;
+        } else {
+            let count = read_retrying_interrupts(&mut file, &mut bytes[length..])?;
+            if count == 0 {
+                bytes.truncate(length);
+                return Ok(bytes);
+            }
+            length += count;
+        }
+    }
 }
 
 fn read_retrying_interrupts(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
