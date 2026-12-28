@@ -491,3 +491,61 @@ fn consecutive_confirmed_saves_replay_in_owner_order_after_one_authorized_read()
         ]
     );
 }
+
+#[test]
+fn a_confirmed_sequence_that_disagrees_with_storage_never_replays_intermediate_values() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(11).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let before = watch.snapshot().unwrap();
+    let first_revision = watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    let first = watch.store.scope.storage.snapshot.as_ref().unwrap();
+    let first_commit =
+        ConfirmedSettingsCommit::from_applied(first_revision.get(), &first.bytes).unwrap();
+    let (_, different_final) = super::super::codec::encode_update(
+        Some(&first.bytes),
+        Locale::EnUs,
+        ThemeMode::Light,
+        Some(ProfileChoiceUpdate::Model(ModelPreference::Lite)),
+    )
+    .unwrap();
+
+    let final_revision = watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(false))
+        .unwrap();
+    let different_commit =
+        ConfirmedSettingsCommit::from_applied(final_revision.get(), &different_final).unwrap();
+    watch
+        .refresh_confirmed(&[first_commit, different_commit])
+        .unwrap();
+
+    let Changes::Resnapshot(replacement) = watch.changes.changes_since(before.cursor) else {
+        panic!("a differing authorized read must replace the old cursor");
+    };
+    assert_ne!(replacement.cursor, before.cursor);
+    assert_eq!(replacement.settings, before.settings);
+    assert_eq!(
+        watch.changes_since(replacement.cursor),
+        Ok(Changes::Events(vec![]))
+    );
+
+    watch
+        .store
+        .save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        )
+        .unwrap();
+    let Changes::Events(events) = watch.changes_since(replacement.cursor).unwrap() else {
+        panic!("a later authorized change must continue from the replacement cursor");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].update, Update::Model(ModelPreference::Lite));
+}
