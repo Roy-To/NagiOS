@@ -4,15 +4,15 @@
 use std::time::Instant;
 
 use super::super::ApplicationChildState;
-use super::choice::{Choice, ExitWait};
+use super::choice::{Choice, Destination, ExitWait};
 
 /// Answers Home's question, if there is one. `true` once a choice is held.
 pub(crate) fn answer_question<App: Copy>(
     choice: &Choice<App>,
-    check: impl FnOnce(&str) -> Option<App>,
+    check: impl FnOnce(&Destination) -> Option<App>,
 ) -> bool {
-    if let Some((number, id)) = choice.question() {
-        choice.answer(number, check(&id), Instant::now());
+    if let Some((number, destination)) = choice.question() {
+        choice.answer(number, check(&destination), Instant::now());
     }
     choice.is_held()
 }
@@ -25,7 +25,7 @@ pub(crate) fn answer_question<App: Copy>(
 /// and no more keys, or `show_frame` returned `false`.
 pub(crate) fn take_turn<App: Copy, Sent>(
     choice: &Choice<App>,
-    mut check: impl FnMut(&str) -> Option<App>,
+    mut check: impl FnMut(&Destination) -> Option<App>,
     show_frame: impl FnOnce() -> bool,
     send_keys: impl FnOnce() -> Sent,
 ) -> Option<Sent> {

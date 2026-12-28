@@ -30,7 +30,7 @@ pub(super) mod launching;
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;
 
-use choice::{Choice, Verdict};
+use choice::{Choice, Destination, Verdict};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 /// For a request that has begun to arrive.
@@ -55,6 +55,8 @@ pub(super) struct HomeOwner<App, Session> {
     grant: Box<dyn Fn(&[u8]) -> GrantCheck + Send + Sync>,
     choice: Arc<Choice<App>>,
     session: Session,
+    #[cfg(feature = "linux-notes-app")]
+    activity: Option<super::notes_owner::HomeNotesActivity>,
 }
 
 pub(super) fn start<App: Copy + Send + 'static>(
@@ -64,6 +66,7 @@ pub(super) fn start<App: Copy + Send + 'static>(
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
     HomeBroker::start(
         HomeOwner {
@@ -74,6 +77,8 @@ pub(super) fn start<App: Copy + Send + 'static>(
             }),
             choice,
             session,
+            #[cfg(feature = "linux-notes-app")]
+            activity,
         },
         channel,
         move |owner, socket, stopped| {
@@ -116,6 +121,8 @@ fn serve<App: Copy, Session: LiveSession>(
         next_may_come: true,
     };
     let mut end = OwnerEnd::new();
+    #[cfg(feature = "linux-notes-app")]
+    let mut displayed = None;
     loop {
         io.check_owner()?;
         if !io.poll_socket(libc::POLLIN, POLL_SLICE)? {
@@ -129,18 +136,44 @@ fn serve<App: Copy, Session: LiveSession>(
         let result = match operation {
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
-                let accepted = owner.ask_to_open(&io, id)?;
-                let reply_started = Instant::now();
-                io.deadline = reply_started + ANSWER_LIMIT;
-                if accepted {
-                    if !owner.choice.begin_delivery(reply_started, ANSWER_LIMIT) {
-                        return Err(unavailable());
-                    }
-                    end.reply(&mut io, &HomeResult::OpenAccepted)?;
-                    owner.choice.answer_written(Instant::now());
+                if owner.reply_to_open(&mut io, &mut end, Some(Destination::App(id)))? {
                     return Ok(());
                 }
-                HomeResult::OpenRefused
+                continue;
+            }
+            HomeOperation::LatestActivity => {
+                #[cfg(feature = "linux-notes-app")]
+                {
+                    let (reply, next_displayed) = owner.latest_activity();
+                    end.reply(&mut io, &reply)?;
+                    displayed = next_displayed;
+                    continue;
+                }
+                #[cfg(not(feature = "linux-notes-app"))]
+                HomeResult::ActivityUnavailable
+            }
+            HomeOperation::OpenActivity { event_id } => {
+                #[cfg(feature = "linux-notes-app")]
+                {
+                    let target = displayed.take().and_then(|selection| {
+                        if !owner.permits(grants::DISCOVER) || !owner.permits(grants::LAUNCH) {
+                            return None;
+                        }
+                        owner
+                            .activity
+                            .as_ref()?
+                            .resolve_selection(&selection, event_id)
+                    });
+                    if owner.reply_to_open(&mut io, &mut end, target.map(Destination::Note))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                #[cfg(not(feature = "linux-notes-app"))]
+                {
+                    let _ = event_id;
+                    HomeResult::OpenRefused
+                }
             }
             HomeOperation::Search { targets, .. } => HomeResult::Found {
                 items: Vec::new(),
@@ -172,14 +205,60 @@ impl<App: Copy, Session: LiveSession> HomeOwner<App, Session> {
         }
     }
 
-    /// Whether the launch thread holds the choice. An error ends the channel
-    /// without an answer.
-    fn ask_to_open(&self, io: &OwnerIo<'_, Session>, id: String) -> io::Result<bool> {
-        if !self.permits(grants::LAUNCH) {
-            return Ok(false);
+    #[cfg(feature = "linux-notes-app")]
+    fn latest_activity(
+        &self,
+    ) -> (
+        HomeResult,
+        Option<super::notes_owner::HomeActivitySelection>,
+    ) {
+        let activity = self
+            .activity
+            .as_ref()
+            .filter(|_| self.permits(grants::DISCOVER));
+        match activity.map(|activity| activity.latest_visible()) {
+            Some(Ok(Some(selection))) => (
+                HomeResult::LatestNotesEdit {
+                    event_id: selection.event_id(),
+                },
+                Some(selection),
+            ),
+            Some(Ok(None)) => (HomeResult::NoActivity, None),
+            _ => (HomeResult::ActivityUnavailable, None),
         }
+    }
+
+    fn reply_to_open(
+        &self,
+        io: &mut OwnerIo<'_, Session>,
+        end: &mut OwnerEnd,
+        destination: Option<Destination>,
+    ) -> io::Result<bool> {
+        let accepted = match destination {
+            Some(destination) if self.permits(grants::LAUNCH) => {
+                self.ask_to_open(io, destination)?
+            }
+            _ => false,
+        };
+        let reply_started = Instant::now();
+        io.deadline = reply_started + ANSWER_LIMIT;
+        if accepted {
+            if !self.choice.begin_delivery(reply_started, ANSWER_LIMIT) {
+                return Err(unavailable());
+            }
+            end.reply(io, &HomeResult::OpenAccepted)?;
+            self.choice.answer_written(Instant::now());
+        } else {
+            end.reply(io, &HomeResult::OpenRefused)?;
+        }
+        Ok(accepted)
+    }
+
+    fn ask_to_open(&self, io: &OwnerIo<'_, Session>, destination: Destination) -> io::Result<bool> {
+        io.check_owner()?;
+        io.check_order()?;
         let deadline = Instant::now() + CHECK_LIMIT;
-        let number = self.choice.ask(id).ok_or_else(unavailable)?;
+        let number = self.choice.ask(destination).ok_or_else(unavailable)?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let verdict = if remaining.is_zero() {

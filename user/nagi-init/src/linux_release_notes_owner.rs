@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_model::ObjectId;
@@ -15,8 +15,101 @@ use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, SnapshotStora
 use nagi_profile_volume_notes_owner::{SingleObjectSnapshotStorageError, SnapshotStorageError};
 
 use crate::profile_volume_notes_owner::{
-    AuthorizedAppStorageSessionGuard, AuthorizedNotesAttachment,
+    AuthorizedAppStorageSessionGuard, AuthorizedNotesAttachment, AuthorizedProfileSnapshot,
 };
+
+// Consumed when the Activity provider is connected to the Notes lifecycle.
+#[allow(dead_code)]
+#[path = "linux_release_notes_owner/activity_snapshot.rs"]
+mod activity_snapshot;
+
+#[cfg(feature = "linux-home-app")]
+pub(super) struct HomeActivitySelection(activity_snapshot::DisplayedNotesEdit);
+
+#[cfg(feature = "linux-home-app")]
+impl HomeActivitySelection {
+    pub(super) fn event_id(&self) -> u64 {
+        self.0.id().get()
+    }
+}
+
+#[cfg(feature = "linux-home-app")]
+pub(super) struct HomeNotesActivity {
+    activity: std::sync::Mutex<AuthorizedProfileSnapshot>,
+    notes: ProfileNotesObjectStore<C1NotesObjectAccess>,
+}
+
+#[cfg(feature = "linux-home-app")]
+impl HomeNotesActivity {
+    pub(super) fn new(
+        snapshot: AuthorizedProfileSnapshot,
+        notes: AuthorizedNotesAttachment,
+    ) -> Self {
+        Self {
+            activity: std::sync::Mutex::new(snapshot),
+            notes: ProfileNotesObjectStore::new(C1NotesObjectAccess {
+                attachment: Arc::new(notes),
+            }),
+        }
+    }
+
+    pub(super) fn latest_visible(&self) -> Result<Option<HomeActivitySelection>, ()> {
+        let event = self
+            .activity
+            .lock()
+            .map_err(|_| ())?
+            .with_storage(|key, storage| activity_snapshot::latest(key, storage))
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        let selection = activity_snapshot::DisplayedNotesEdit::from_visible(event).ok_or(())?;
+        Ok(self
+            .has_live_note(selection.target())?
+            .then_some(HomeActivitySelection(selection)))
+    }
+
+    pub(super) fn resolve_selection(
+        &self,
+        selection: &HomeActivitySelection,
+        event_id: u64,
+    ) -> Option<ObjectId> {
+        let requested = nagi_history::activity::EventId::new(event_id).ok()?;
+        if requested != selection.0.id() {
+            return None;
+        }
+        let current = self
+            .activity
+            .lock()
+            .ok()?
+            .with_storage(|key, storage| activity_snapshot::lookup(key, storage, requested))
+            .ok()?
+            .ok()??;
+        let target = selection.0.resolve(requested, &current)?;
+        self.has_live_note(target).ok()?.then_some(target)
+    }
+
+    fn has_live_note(&self, target: ObjectId) -> Result<bool, ()> {
+        load_live_note(&self.notes, target).map_err(|_| ())
+    }
+}
+
+pub(super) fn has_live_note(attachment: &Arc<AuthorizedNotesAttachment>, target: ObjectId) -> bool {
+    let store = ProfileNotesObjectStore::new(C1NotesObjectAccess {
+        attachment: Arc::clone(attachment),
+    });
+    load_live_note(&store, target).unwrap_or(false)
+}
+
+fn load_live_note(
+    store: &impl nagi_notes::NoteStore,
+    target: ObjectId,
+) -> Result<bool, StoreError> {
+    Ok(store
+        .load(target)?
+        .is_some_and(|note| note.id == target && !note.deleted))
+}
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
@@ -141,13 +234,15 @@ pub(super) fn start(
     session: AuthorizedAppStorageSessionGuard,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    record: libnagi::launch::LaunchRecord,
+    mut activity: Option<AuthorizedProfileSnapshot>,
 ) -> Result<NotesBroker, Arc<NotesOwner>> {
     let owner = NotesOwner {
         store: ProfileNotesObjectStore::new(C1NotesObjectAccess { attachment }),
         session,
     };
     NotesBroker::start(owner, channel, move |owner, channel, stopped| {
-        let _ = serve(owner, channel, &child, stopped);
+        let _ = serve(owner, channel, &child, stopped, record, activity.as_mut());
     })
 }
 
@@ -156,6 +251,8 @@ fn serve(
     channel: &UnixStream,
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
+    record: libnagi::launch::LaunchRecord,
+    mut activity: Option<&mut AuthorizedProfileSnapshot>,
 ) -> io::Result<()> {
     let check_child = || revalidate_request_owner(owner, channel, child, stopped);
     let mut initialized = false;
@@ -182,10 +279,50 @@ fn serve(
             &mut initialized,
             || revalidate_request_owner(owner, channel, child, stopped),
             || owner.store.ensure_initialized(),
-            |request| wire::dispatch(&owner.store, request),
+            |request| {
+                wire::dispatch_observing_commit(&owner.store, request, |expected, note| {
+                    if expected == 0 || note.deleted {
+                        return;
+                    }
+                    if let Some(activity) = activity.as_deref_mut() {
+                        if check_child().is_ok() {
+                            record_edit(activity, record, note.id);
+                        }
+                    }
+                })
+            },
             |frame| write_frame(owner, channel, child, stopped, frame),
         )?;
     }
+}
+
+fn record_edit(
+    snapshot: &mut AuthorizedProfileSnapshot,
+    record: libnagi::launch::LaunchRecord,
+    note: ObjectId,
+) {
+    use nagi_history::activity::{ActorId, Timestamp};
+    use nagi_history::activity_notes_snapshot::NotesEdit;
+
+    let Some(time) = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|time| {
+            Timestamp::new(i64::try_from(time.as_secs()).ok()?, time.subsec_nanos()).ok()
+        })
+    else {
+        return;
+    };
+    let edit = NotesEdit {
+        actor: ActorId(record.app_id.0),
+        app_session: record.app_session_id,
+        node: record.node_id,
+        note,
+        time,
+    };
+    // The Notes commit has returned and released its C1 effect. Enter the
+    // same Session for Activity separately and never retry an uncertain write.
+    let _ = snapshot.with_storage(|key, storage| activity_snapshot::append(key, storage, edit));
 }
 
 fn dispatch_and_reply(
