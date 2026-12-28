@@ -8,6 +8,12 @@ on:
       - 'crates/nagi-notification-core/**'
       - 'crates/nagi-i18n/**'
       - 'tests/notification-core/**'
+      - 'crates/nagi-profile-volume-owner/Cargo.toml'
+      - 'crates/nagi-profile-volume-owner/Cargo.lock'
+      - 'crates/nagi-profile-volume-owner/src/snapshot.rs'
+      - 'tools/linux-boot/main_image_data.py'
+      - 'tools/linux-boot/notification_snapshot_receipt.py'
+      - 'tools/linux-boot/test_notification_snapshot_receipt.py'
       - '.cargo/config.toml'
       - 'rust-toolchain.toml'
   push:
@@ -17,6 +23,12 @@ on:
       - 'crates/nagi-notification-core/**'
       - 'crates/nagi-i18n/**'
       - 'tests/notification-core/**'
+      - 'crates/nagi-profile-volume-owner/Cargo.toml'
+      - 'crates/nagi-profile-volume-owner/Cargo.lock'
+      - 'crates/nagi-profile-volume-owner/src/snapshot.rs'
+      - 'tools/linux-boot/main_image_data.py'
+      - 'tools/linux-boot/notification_snapshot_receipt.py'
+      - 'tools/linux-boot/test_notification_snapshot_receipt.py'
       - '.cargo/config.toml'
       - 'rust-toolchain.toml'
 
@@ -38,6 +50,15 @@ jobs:
       - name: Check standalone notification formatting
         run: cargo +nightly-2025-08-01 fmt --manifest-path crates/nagi-notification-core/Cargo.toml -- --check
       - name: Lint standalone notification targets
-        run: cargo +nightly-2025-08-01 clippy --manifest-path crates/nagi-notification-core/Cargo.toml --all-targets --locked -- -D warnings
-      - name: Test standalone notification crate
-        run: cargo +nightly-2025-08-01 test --manifest-path crates/nagi-notification-core/Cargo.toml --locked
+        run: cargo +nightly-2025-08-01 clippy --manifest-path crates/nagi-notification-core/Cargo.toml --all-targets --features snapshot-json --locked -- -D warnings
+      - name: Test the notification core and the opt-in snapshot body
+        run: cargo +nightly-2025-08-01 test --manifest-path crates/nagi-notification-core/Cargo.toml --features snapshot-json --locked
+      - name: Test notification recovery through the Profile snapshot provider
+        run: cargo +nightly-2025-08-01 test --manifest-path crates/nagi-profile-volume-owner/Cargo.toml --locked notification_payload_reopens_and_preserves_uncertain_commit_outcomes
+      - name: Test notification reboot receipts with synthetic Data images
+        working-directory: tools/linux-boot
+        run: |
+          for tool in mke2fs e2fsck debugfs; do
+            command -v "$tool"
+          done
+          python3 -B -m unittest -v test_notification_snapshot_receipt

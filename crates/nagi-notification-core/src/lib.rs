@@ -7,6 +7,8 @@
 mod model;
 mod owner_snapshot;
 mod service;
+#[cfg(feature = "snapshot-json")]
+pub mod snapshot_json;
 #[cfg(test)]
 mod storage_redaction_tests;
 mod store;

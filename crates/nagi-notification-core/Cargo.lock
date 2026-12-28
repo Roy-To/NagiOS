@@ -33,6 +33,8 @@ dependencies = [
  "nagi-i18n",
  "nagi-model",
  "nagi-persistence-contract",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
