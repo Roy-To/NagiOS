@@ -117,6 +117,19 @@ class GenerationTests(GeneratorTestCase):
         self.assertIn('nagi-sdk = { path = "../../sdk/rust" }',
                       (out / "Cargo.toml").read_text(encoding="utf-8"))
 
+    def test_pinned_sdk_allows_a_directory_without_a_checkout(self):
+        self.assertEqual(self.reason(root=self.outside).code, "sdk_checkout_not_found")
+        inputs = valid_inputs(output_dir="level-zero", sdk_rev="a" * 40)
+        self.assertEqual(gen.plan(inputs, self.outside)["status"], "planned")
+        self.assertEqual(tree(self.outside), {})
+        gen.generate(inputs, self.outside)
+        self.assertIn('rev = "' + "a" * 40 + '"',
+                      (self.outside / "level-zero/Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(self.reason(inputs, self.outside).code, "output_exists")
+        short = valid_inputs(output_dir="other", sdk_rev="a" * 12)
+        self.assertEqual(self.reason(short, self.outside).code, "invalid_template_input:sdk_rev")
+        self.assertFalse((self.outside / "other").exists())
+
     def test_generated_manifest_satisfies_schema_root_requirements(self):
         gen.generate(valid_inputs(), self.root)
         manifest = json.loads((self.root / "samples/level-zero/manifest.json")

@@ -29,12 +29,23 @@ def _relative_directory(value):
     return PurePosixPath(value)
 
 
-def sdk_dependency(reference, output_dir):
+def sdk_reference(contract, inputs):
+    """The SDK delivery for these inputs: a commit pin when `sdk_rev` is given."""
+    return contract["externalSdkReference" if "sdk_rev" in inputs else "sdkReference"]
+
+
+def sdk_dependency(reference, output_dir, sdk_rev=None):
     """Single adapter for SDK delivery. Paths are lexical repo-relative paths.
 
     Replacing the delivery scheme changes this function/reference data only;
     templates and the manifest do not embed an SDK location.
     """
+    if reference["adapter"] == "git-rev":
+        # A short SHA, branch or tag can move or be ambiguous; only a full SHA pins.
+        if not isinstance(sdk_rev, str) or re.fullmatch("[0-9a-f]{40}", sdk_rev) is None:
+            raise ValueError("full_sdk_commit_sha_required")
+        return '{} = {{ git = {}, rev = {} }}'.format(
+            reference["package"], json.dumps(reference["git"]), json.dumps(sdk_rev))
     if reference["adapter"] != "repo-path":
         raise ValueError("unsupported_sdk_reference_adapter")
     sdk_path = _relative_directory(reference["repoPath"])
@@ -61,6 +72,8 @@ def normalize_inputs(inputs, contract=None, repo_root=REPO_ROOT):
     for key, rule in contract["inputs"].items():
         if key not in inputs and rule.get("required"):
             raise ValueError("missing_template_input:" + key)
+        if key not in inputs and rule.get("optional"):
+            continue
         value = inputs.get(key, rule.get("default"))
         if rule["type"] == "repo-relative-directory":
             _relative_directory(value)
@@ -113,7 +126,10 @@ def preview(inputs, contract=None, repo_root=REPO_ROOT):
     """
     contract = load_contract() if contract is None else contract
     values = normalize_inputs(inputs, contract, repo_root)
-    values["sdk_dependency"] = sdk_dependency(contract["sdkReference"], values["output_dir"])
+    reference = sdk_reference(contract, values)
+    values["sdk_dependency"] = sdk_dependency(reference, values["output_dir"],
+                                              values.get("sdk_rev"))
+    values["sdk_note"] = "\n".join(reference["readmeNote"])
     result = {}
     for output in contract["outputs"]:
         if "data" in output:
