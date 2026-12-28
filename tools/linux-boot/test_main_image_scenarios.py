@@ -158,16 +158,18 @@ class FilesSearchConsentTests(unittest.TestCase):
         ):
             self.assertFalse(scenarios.files_search_prompt(other))
 
-    def scenario(self, *, matched=None, reopened=None):
+    def scenario(self, *, matched=None, reopened=None, trashed=None):
         fixture = Mock()
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
         result = search_reply_frame((134, "Top search results"), (146, "m23-seed"))
         rejected = search_reply_frame((146, "You do not have permission"))
         empty = search_reply_frame((146, "No matching files or folders"))
+        updated = search_reply_frame((134, "Top search results"), (146, "m23-renamed"))
         fixture.boot.return_value.ppm_frame.side_effect = [
             deny, rejected, deny, allow, result if matched is None else matched,
-            empty, result, deny if reopened is None else reopened,
+            empty, result, empty, updated, empty if trashed is None else trashed,
+            updated, deny if reopened is None else reopened,
         ]
         return fixture
 
@@ -188,6 +190,13 @@ class FilesSearchConsentTests(unittest.TestCase):
         fixture = self.scenario(matched=other)
         result = scenarios.files_search_consent(fixture)
         self.assertFalse(result["M23.06 allowed search displays the fixture in the result row"])
+
+    def test_rejects_a_stale_search_row_while_the_folder_is_in_trash(self):
+        stale = search_reply_frame((134, "Top search results"), (146, "m23-renamed"))
+        fixture = self.scenario(trashed=stale)
+        result = scenarios.files_search_consent(fixture)
+        self.assertFalse(result["M19.03 search excludes the trashed folder"])
+        self.assertTrue(result["M19.03 search finds the restored folder"])
 
     def test_missing_reopened_prompt_fails_and_still_stops_the_guest(self):
         fixture = self.scenario(reopened=b"invalid")

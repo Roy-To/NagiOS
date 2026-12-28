@@ -475,6 +475,7 @@ def files_search_reply(
 
 def files_search_consent(s: Scenario) -> dict[str, bool]:
     target = "m23-seed"
+    renamed = "m23-renamed"
     glyphs = files_ascii_glyphs()
     guest = s.boot()
 
@@ -543,8 +544,31 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         submit(target)
         repeated = result("search-match-repeated")
 
-        reopen("after-allow")
+        guest.keys("home", "f2")
+        guest.pause()
+        s.replace(guest, target, renamed)
+        guest.keys("ret")
+        s.shot(guest, "search-fixture-renamed", "Renamed the fixture through Files")
         submit(target)
+        old_name = result("search-old-name")
+        submit(renamed)
+        new_name = result("search-new-name")
+
+        guest.keys("home", "delete")
+        s.shot(guest, "search-fixture-trashed", "Moved the renamed fixture to the trash")
+        submit(renamed)
+        trashed = result("search-trashed")
+        guest.keys("t")
+        s.shot(guest, "search-fixture-trash", "Opened Files trash")
+        guest.keys("ret")  # The one fixture is selected.
+        s.shot(guest, "search-fixture-restored", "Restored the renamed fixture")
+        guest.keys("t")
+        guest.pause()
+        submit(renamed)
+        restored = result("search-restored")
+
+        reopen("after-allow")
+        submit(renamed)
         observe_prompt("search-new-launch")
         guest.keys("esc")
         return {
@@ -559,6 +583,14 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
                 files_search_reply(repeated, glyphs, target=target)
             ),
             "M23.06 allow-once does not carry across Files launches": True,
+            "M19.03 search follows the new name and drops the old name": (
+                files_search_reply(old_name, glyphs)
+                and files_search_reply(new_name, glyphs, target=renamed)
+            ),
+            "M19.03 search excludes the trashed folder": files_search_reply(trashed, glyphs),
+            "M19.03 search finds the restored folder": (
+                files_search_reply(restored, glyphs, target=renamed)
+            ),
         }
     finally:
         guest.stop()
@@ -1558,6 +1590,9 @@ FILES_PUBLIC_CHECKS = {
         "M23.06 the nonmatching authorized query shows no results",
         "M23.06 the authorized match repeats without another prompt",
         "M23.06 allow-once does not carry across Files launches",
+        "M19.03 search follows the new name and drops the old name",
+        "M19.03 search excludes the trashed folder",
+        "M19.03 search finds the restored folder",
     ),
     "files-delete-confirmation": (
         "M23.02 denial preserves both fixture entries and bytes",
