@@ -12,7 +12,7 @@ from logical_notes_readback import read_logical_notes
 from main_image_data import DataError
 from main_image_evidence import input_acceptance_preflight
 from notification_snapshot_receipt import pin_notification_data
-from run_main_image_flow import DISPLAY_READY, Flow, Guest
+from run_main_image_flow import DISPLAY_READY, Flow, Guest, item_kept
 
 
 def run(bundle: Path, scratch: Path, source: str) -> dict:
@@ -33,14 +33,16 @@ def run(bundle: Path, scratch: Path, source: str) -> dict:
                 guest.boot_media(bundle)
                 if boot == 1:
                     flow.register_and_unlock(guest)
-                    flow.opened_app(guest, "notes", "notes-first", "Opened Notes")
+                    before_input = flow.opened_app(guest, "notes", "notes-first", "Opened Notes")
                     flow.exercise_notes(guest)
+                    flow.reopen(guest, "notes")
                 else:
                     guest.wait_for(DISPLAY_READY, 120)
                     flow.unlock(guest, "after reboot")
-                    flow.opened_app(guest, "notes", "notes-reopened", "Reopened Notes")
-                guest.keys("esc")
-                guest.pause()
+                    reopened = flow.opened_app(guest, "notes", "notes-after-boot", "Reopened Notes")
+                    if not item_kept(reopened, flow.reopened["notes"], before_input):
+                        raise DataError("Notes did not reopen the saved document")
+                    flow.close_to_desktop(guest, "notes")
             finally:
                 guest.stop()
             if guest.process.returncode != 0:
@@ -56,6 +58,7 @@ def run(bundle: Path, scratch: Path, source: str) -> dict:
         "source": source,
         "release_accepted": False,
         "same_data": True,
+        "saved_note_reopened": True,
         "same_owner_and_logical_id": True,
     }
 
