@@ -4,9 +4,10 @@
 //! manifest and original payload. No additional sections or grants are allowed.
 //! This checks serialization only. Payload semantics and runtime compatibility
 //! require separate validation.
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nagi_package::{
     build_xapp, PackageManifest, PackageView, MAX_ENTRY_BYTES, MAX_ID_BYTES, MAX_NAME_BYTES,
@@ -14,7 +15,11 @@ use nagi_package::{
 };
 use nagi_sdk::app_contract::{AppManifestContract, AppOrigin};
 
-use crate::{app_manifest::with_manifest_contract, read_bounded_file};
+use crate::{
+    app_manifest::with_manifest_contract,
+    info::{parse_package, read_package},
+    read_host_input, XAPP_V1_HEADER_BYTES,
+};
 
 fn project(app: &AppManifestContract<'_>) -> Result<String, String> {
     if app.identity.origin() != AppOrigin::ThirdParty {
@@ -98,9 +103,10 @@ fn encode(manifest: &Path, payload: &Path) -> Result<(Vec<u8>, usize), String> {
     let metadata = with_manifest_contract(manifest, project)?;
     let expected =
         PackageManifest::parse(metadata.as_bytes()).map_err(|e| format!("project XAPP: {e:?}"))?;
-    let bytes =
-        read_bounded_file(payload, MAX_PACKAGE_BYTES).map_err(|e| format!("read payload: {e}"))?;
-    let mut buf = vec![0; MAX_PACKAGE_BYTES];
+    let overhead = XAPP_V1_HEADER_BYTES + metadata.len();
+    let bytes = read_host_input(payload, MAX_PACKAGE_BYTES - overhead)
+        .map_err(|e| format!("read payload: {e}"))?;
+    let mut buf = vec![0; overhead + bytes.len()];
     let size = build_xapp(metadata.as_bytes(), &bytes, &[], &[], &[], &[], &mut buf)
         .map_err(|e| format!("encode XAPP: {e:?}"))?;
     let package = PackageView::parse(&buf[..size]).map_err(|e| format!("verify XAPP: {e:?}"))?;
@@ -124,8 +130,8 @@ pub(super) fn plan(manifest: &Path, payload: &Path) -> Result<(), String> {
 
 pub(super) fn compare(manifest: &Path, payload: &Path, saved: &Path) -> Result<(), String> {
     let (expected, _) = encode(manifest, payload)?;
-    let actual =
-        read_bounded_file(saved, MAX_PACKAGE_BYTES).map_err(|e| format!("read package: {e}"))?;
+    let actual = read_package(saved)?;
+    parse_package(&actual)?;
     if actual != expected {
         return Err("package differs from the unsigned build".into());
     }
@@ -135,24 +141,134 @@ pub(super) fn compare(manifest: &Path, payload: &Path, saved: &Path) -> Result<(
 
 pub(super) fn build(manifest: &Path, payload: &Path, output: &Path) -> Result<(), String> {
     let (buf, _) = encode(manifest, payload)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .map_err(|e| format!("create output: {e}"))?;
-    file.write_all(&buf)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("write failed; output may be incomplete: {e}"))
+    publish(output, &buf, File::write_all, File::sync_all)
+}
+
+fn publish(
+    output: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(), String> {
+    let parent = output.parent().ok_or("output must name a file")?;
+    let stage =
+        StagingDir::create(parent, output.file_name()).map_err(|e| format!("stage output: {e}"))?;
+    let path = stage.0.join("package");
+    let mut file = File::create_new(&path).map_err(|e| format!("stage output: {e}"))?;
+    write(&mut file, bytes).map_err(|e| format!("write output: {e}"))?;
+    sync(&file).map_err(|e| format!("sync output: {e}"))?;
+    drop(file);
+
+    // Both paths are on the destination filesystem. A hard link publishes
+    // the complete file atomically and fails if any destination entry exists.
+    fs::hard_link(path, output).map_err(|e| format!("publish output: {e}"))
+}
+
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn create(parent: &Path, output_name: Option<&std::ffi::OsStr>) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".nagi-pkg-{}-{sequence}", std::process::id()));
+            if path.file_name() == output_name {
+                continue;
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("package"));
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    use std::fs;
 
     fn sample() -> Value {
         serde_json::from_str(include_str!("../../../samples/hello-nagi/manifest.json")).unwrap()
+    }
+
+    #[test]
+    fn failed_write_or_sync_does_not_publish_and_cleans_staging() {
+        let root = StagingDir::create(&std::env::temp_dir(), None).unwrap();
+        let output = root.0.join("output");
+        let input = root.0.join("input");
+        fs::write(&input, b"original input").unwrap();
+        let bytes = fs::read(&input).unwrap();
+        let injected = || io::Error::other("injected I/O failure");
+
+        let error = publish(
+            &output,
+            &bytes,
+            |file, data| {
+                file.write_all(&data[..2])?;
+                assert!(!output.exists());
+                Err(injected())
+            },
+            |_| panic!("must not sync after a failed write"),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("write output:"));
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+
+        let error = publish(&output, &bytes, File::write_all, |file| {
+            assert_eq!(file.metadata()?.len(), bytes.len() as u64);
+            assert!(!output.exists());
+            Err(injected())
+        })
+        .unwrap_err();
+        assert!(error.starts_with("sync output:"));
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        fs::remove_file(input).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_publish_only_links_one_complete_file() {
+        let root = StagingDir::create(&std::env::temp_dir(), None).unwrap();
+        let output = root.0.join("output");
+        let barrier = std::sync::Barrier::new(2);
+        let publish_candidate = |bytes: &[u8]| {
+            publish(&output, bytes, File::write_all, |file| {
+                let result = file.sync_all();
+                barrier.wait();
+                result
+            })
+        };
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(|| publish_candidate(b"first candidate"));
+            let second = scope.spawn(|| publish_candidate(b"second candidate"));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let winner: &[u8] = if results[0].is_ok() {
+            b"first candidate"
+        } else {
+            b"second candidate"
+        };
+        assert_eq!(fs::read(&output).unwrap(), winner);
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        fs::remove_file(output).unwrap();
     }
 
     #[test]

@@ -140,6 +140,12 @@ impl FilesystemProvider for ScopedProbeProvider {
         Self: Sized,
     {
         self.scopes.fetch_add(1, Ordering::Relaxed);
+        if !matches!(
+            self.inner.availability(),
+            crate::ProviderAvailability::Available
+        ) {
+            return Err(crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
+        }
         operation(self)
     }
 
@@ -285,6 +291,51 @@ impl FilesystemProvider for ScopedProbeProvider {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.permanently_delete(id)
     }
+}
+
+#[test]
+fn rejected_storage_scope_spends_a_permanent_delete_confirmation() {
+    let mut provider = ScopedProbeProvider::default();
+    let entry = provider
+        .inner
+        .insert_file(&Location::parse("confirm.txt").unwrap(), b"retain")
+        .unwrap();
+    let mut service = FilesService::new(provider, full_capabilities());
+    let (trashed, _) = service.trash(&entry, Actor::User).unwrap();
+    let confirmation = service.request_permanent_delete(trashed.id).unwrap();
+    let observed = service.provider().primitive_calls.load(Ordering::Relaxed);
+
+    service.provider_mut().inner.set_unavailable("scope refused");
+    assert_eq!(
+        service
+            .confirm_permanent_delete(confirmation.clone(), Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::ProviderUnavailable
+    );
+    assert_eq!(
+        service.provider().primitive_calls.load(Ordering::Relaxed),
+        observed
+    );
+
+    service.provider_mut().inner.set_available();
+    assert_eq!(
+        service
+            .confirm_permanent_delete(confirmation, Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidConfirmation
+    );
+    assert_eq!(
+        service.provider().primitive_calls.load(Ordering::Relaxed),
+        observed
+    );
+
+    let (restored, _) = service.restore(trashed.id, Actor::User).unwrap();
+    assert_eq!(
+        service.open_file(&restored, Actor::User).unwrap().0,
+        b"retain"
+    );
 }
 
 #[test]

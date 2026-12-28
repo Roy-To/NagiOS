@@ -22,12 +22,13 @@ impl Scratch {
             .unwrap()
     }
 
-    fn rejects(&self, args: &[&str], code: i32) {
+    fn rejects(&self, args: &[&str], code: i32) -> String {
         let out = self.run(args);
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         assert!(out.stdout.is_empty());
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(!err.is_empty() && !err.contains("panicked") && !err.contains("PRIVATE"));
+        err
     }
 }
 
@@ -214,4 +215,100 @@ fn plan_and_compare_reject_invalid_inputs_without_writing() {
     dir.rejects(&["plan", "app.json", "data"], 1);
     fs::write(dir.0.join("app.json"), b"{").unwrap();
     dir.rejects(&["plan", "app.json", "data"], 1);
+}
+
+#[test]
+fn info_and_compare_diagnose_corrupt_containers_without_echoing_bytes() {
+    let dir = inputs("corruption");
+    let saved = dir.0.join("PRIVATE");
+    assert!(dir
+        .run(&["build", "app.json", "data", "PRIVATE"])
+        .status
+        .success());
+    let valid = fs::read(&saved).unwrap();
+    let mutate = |offset: usize, replacement: &[u8]| {
+        let mut changed = valid.clone();
+        changed[offset..offset + replacement.len()].copy_from_slice(replacement);
+        changed
+    };
+    for (bytes, diagnostic) in [
+        (valid[..23].to_vec(), "truncated XAPP header"),
+        (mutate(0, b"NOPE"), "invalid XAPP magic"),
+        (mutate(4, &[2, 0]), "unsupported XAPP format version"),
+        (
+            valid[..valid.len() - 1].to_vec(),
+            "section sizes do not match file length",
+        ),
+        (
+            [valid.as_slice(), b"PRIVATE"].concat(),
+            "section sizes do not match file length",
+        ),
+        (
+            mutate(10, &u32::MAX.to_le_bytes()),
+            "declared XAPP size exceeds",
+        ),
+        (mutate(24, b"PRIVATE"), "invalid XAPP metadata"),
+        (
+            vec![0; MAX_PACKAGE_BYTES + 1],
+            "input exceeds the 1048576-byte limit",
+        ),
+    ] {
+        fs::write(&saved, &bytes).unwrap();
+        for args in [
+            &["info", "PRIVATE"][..],
+            &["info", "--json", "PRIVATE"],
+            &["compare", "app.json", "data", "PRIVATE"],
+        ] {
+            let error = dir.rejects(args, 1);
+            assert!(error.contains(diagnostic), "{error:?}");
+        }
+        assert_eq!(fs::read(&saved).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn plan_and_compare_report_invalid_metadata_and_bounded_payloads() {
+    let dir = inputs("bad-inputs");
+    assert!(dir
+        .run(&["build", "app.json", "data", "saved"])
+        .status
+        .success());
+    let manifest = dir.0.join("app.json");
+    let original = fs::read(&manifest).unwrap();
+    let payload = dir.0.join("data");
+    let saved = dir.0.join("saved");
+    let saved_bytes = fs::read(&saved).unwrap();
+    for args in [
+        &["plan", "app.json", "data"][..],
+        &["compare", "app.json", "data", "saved"],
+    ] {
+        fs::write(&manifest, br#"{"PRIVATE": "#).unwrap();
+        assert!(dir.rejects(args, 1).contains("manifest"));
+        fs::write(&manifest, &original).unwrap();
+        fs::write(&payload, []).unwrap();
+        assert!(dir.rejects(args, 1).contains("EmptyExecutable"));
+        fs::write(&payload, vec![0; MAX_PACKAGE_BYTES]).unwrap();
+        assert!(dir.rejects(args, 1).contains("byte limit"));
+    }
+    assert_eq!(fs::read(saved).unwrap(), saved_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_command_exits_with_usage() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nagi-pkg"))
+        .arg(std::ffi::OsStr::from_bytes(b"PRIVATE\xFF"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.starts_with(
+            "unknown command
+"
+        ) && !error.contains("PRIVATE")
+    );
 }

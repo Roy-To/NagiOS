@@ -64,6 +64,10 @@ use pidfd_liveness::{application_child_state_from_poll, ApplicationChildState};
 #[path = "linux_release_files_owner.rs"]
 mod files_owner;
 
+#[cfg(feature = "linux-files-app")]
+#[path = "linux_release_files_confirmation.rs"]
+mod files_confirmation;
+
 #[cfg(feature = "linux-notes-app")]
 #[path = "linux_release_notes_owner.rs"]
 mod notes_owner;
@@ -799,9 +803,13 @@ fn launch(
         return Err(BackendError::IdentityRejected.into());
     }
     #[cfg(feature = "linux-files-app")]
+    let mut files_consent = None;
+    #[cfg(feature = "linux-files-app")]
     let files_broker = match files_broker_input {
         Some((root, channel, child, record)) => {
-            match files_owner::start(root, channel, child, record) {
+            let consent = Arc::new(files_owner::SearchConsent::new(record));
+            files_consent = Some(Arc::clone(&consent));
+            match files_owner::start(root, channel, child, consent) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -1005,6 +1013,8 @@ fn launch(
     let worker_bounds = Arc::clone(&displayed_bounds);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
+    #[cfg(feature = "linux-files-app")]
+    let files_consent_session = Arc::clone(&worker_session);
     let worker = match worker::start_with_input(server, |start| {
         std::thread::Builder::new()
             .name("nagi-app-surface".into())
@@ -1233,6 +1243,41 @@ fn launch(
                 continue;
             }
             Err(_) => break,
+        }
+        #[cfg(feature = "linux-files-app")]
+        if let Some(consent) = files_consent.as_ref().filter(|consent| consent.pending()) {
+            if let Some(frame) = &displayed_frame {
+                let mut owner_live = || login_live() && surface_live();
+                let allow = match observe_files_search_consent(
+                    console,
+                    desktop,
+                    locale,
+                    pointer,
+                    &files_consent_session,
+                    &mut owner_live,
+                ) {
+                    Ok(allow) => allow,
+                    Err(_) => {
+                        consent.dismiss();
+                        break;
+                    }
+                };
+                if !allow
+                    || consent
+                        .allow_once(&files_consent_session, &mut owner_live)
+                        .is_err()
+                {
+                    consent.dismiss();
+                }
+                key_input.reset_after_sync_loss();
+                reset_pointer_route(pointer);
+                if present_frame(console, desktop, frame, &mut login_live, &mut surface_live)
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
         }
         // Keys already read precede the next pointer report. Do not read
         // another keyboard or pointer batch while this report is pending.
@@ -2179,6 +2224,176 @@ fn present_frame(
     // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
     commit_session_frame(console, desktop, &mut owners_live)
+}
+
+#[cfg(feature = "linux-files-app")]
+const FILES_SEARCH_DENY: crate::ui::Rect = crate::ui::Rect::new(28, 105, 116, 24);
+#[cfg(feature = "linux-files-app")]
+const FILES_SEARCH_ALLOW: crate::ui::Rect = crate::ui::Rect::new(156, 105, 116, 24);
+
+#[cfg(feature = "linux-files-app")]
+fn observe_files_search_consent(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+    locale: nagi_localization::Locale,
+    pointer: &mut Option<pointer::PointerDevice>,
+    session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+    owner_live: &mut impl FnMut() -> bool,
+) -> Result<bool, BackendError> {
+    use files_confirmation::{Choice, ConfirmationInput, InputResult};
+
+    let mut input = ConfirmationInput::default();
+    let mut pointer_position = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    render_files_search_consent(
+        console,
+        desktop,
+        locale,
+        input.focused() == Choice::Confirm,
+        pointer_position,
+        owner_live,
+    )?;
+    reset_pointer_route(pointer);
+    // Discard any keys queued before this frame became visible. When the
+    // queue cannot be drained promptly, close the prompt without consent.
+    let mut input_ready = false;
+    for _ in 0..128 {
+        match console.next_desktop_input(Duration::ZERO) {
+            Ok(DesktopInput::Idle) => {
+                input_ready = true;
+                break;
+            }
+            Ok(DesktopInput::Key(_) | DesktopInput::Other) => {}
+            Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
+        }
+    }
+    if !input_ready {
+        return Ok(false);
+    }
+
+    while Instant::now() < deadline && owner_live() && session.check_live().is_ok() {
+        if let Some(device) = pointer.as_mut() {
+            match device.read_report() {
+                Ok(Some(report)) if !report.reset => {
+                    let previous_pointer = pointer_position;
+                    for event in report.events {
+                        if let SurfaceInputKind::PointerMotion { x, y } = event {
+                            pointer_position = Some((x, y));
+                            continue;
+                        }
+                        let SurfaceInputKind::PointerButton {
+                            button: 1,
+                            pressed,
+                            x,
+                            y,
+                        } = event
+                        else {
+                            continue;
+                        };
+                        let inside = |bounds: crate::ui::Rect| bounds.contains(x.into(), y.into());
+                        let choice = if inside(FILES_SEARCH_ALLOW) {
+                            Some(Choice::Confirm)
+                        } else if inside(FILES_SEARCH_DENY) {
+                            Some(Choice::Deny)
+                        } else {
+                            None
+                        };
+                        if let InputResult::Answer(choice) = input.pointer(pressed, choice) {
+                            return Ok(choice == Choice::Confirm);
+                        }
+                    }
+                    if pointer_position != previous_pointer {
+                        render_files_search_consent(
+                            console,
+                            desktop,
+                            locale,
+                            input.focused() == Choice::Confirm,
+                            pointer_position,
+                            owner_live,
+                        )?;
+                    }
+                }
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => return Ok(false),
+            }
+        }
+        match console.next_desktop_input(Duration::from_millis(10)) {
+            Ok(DesktopInput::Key(event)) => match input.key(event.code, event.value) {
+                InputResult::Answer(choice) => return Ok(choice == Choice::Confirm),
+                InputResult::Redraw => render_files_search_consent(
+                    console,
+                    desktop,
+                    locale,
+                    input.focused() == Choice::Confirm,
+                    pointer_position,
+                    owner_live,
+                )?,
+                InputResult::Ignore => {}
+            },
+            Ok(DesktopInput::Idle | DesktopInput::Other) => {}
+            Ok(DesktopInput::SyncLost) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "linux-files-app")]
+fn render_files_search_consent(
+    console: &mut BootOwnerConsole,
+    desktop: &C2DesktopSession,
+    locale: nagi_localization::Locale,
+    focused_allow: bool,
+    pointer_position: Option<(u16, u16)>,
+    owner_live: &mut impl FnMut() -> bool,
+) -> Result<(), BackendError> {
+    use crate::ui::Rect;
+    use nagi_ui::{color, ColorRole, ThemeMode};
+
+    let pixel = |role| color(ThemeMode::Light, role).to_pixel();
+    console.prepare_session_frame(|painter| {
+        painter.fill(
+            Rect::new(
+                0,
+                0,
+                libnagi::SURFACE_WIDTH as i32,
+                libnagi::SURFACE_HEIGHT as i32,
+            ),
+            pixel(ColorRole::Surface),
+        );
+        for (y, text) in [
+            (29, nagi_localization::text(locale, "consent.dialog.title")),
+            (48, nagi_localization::text(locale, "desktop.files.title")),
+            (
+                63,
+                nagi_localization::text(locale, "desktop.files.search.label"),
+            ),
+            (80, "search.query + files.search"),
+        ] {
+            painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
+        }
+        for (allow, bounds, key) in [
+            (false, FILES_SEARCH_DENY, "consent.dialog.deny"),
+            (true, FILES_SEARCH_ALLOW, "consent.dialog.allow_once"),
+        ] {
+            painter.fill(bounds, pixel(ColorRole::SurfaceRaised));
+            if allow == focused_allow {
+                painter.frame(bounds, pixel(ColorRole::Focus));
+            }
+            painter.text(
+                bounds.x + 6,
+                bounds.y + 7,
+                nagi_localization::text(locale, key).as_bytes(),
+                pixel(ColorRole::TextPrimary),
+            );
+        }
+        if let Some((x, y)) = pointer_position {
+            let (x, y) = (i32::from(x), i32::from(y));
+            let ink = pixel(ColorRole::TextPrimary);
+            painter.fill(Rect::new(x, y, 2, 9), ink);
+            painter.fill(Rect::new(x, y, 7, 2), ink);
+        }
+    });
+    commit_session_frame(console, desktop, owner_live)
 }
 
 fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {

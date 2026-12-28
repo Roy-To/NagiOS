@@ -23,7 +23,8 @@ creates no output file. Its single JSON object has integer fields
 or changes to the inputs between commands.
 
 `compare` encodes the two current inputs and checks every saved byte, including
-the header, against this tool's unsigned output. It never writes to the inputs
+the header, against this tool's unsigned output. An invalid saved container
+gets the same structural diagnostic as `info`. It never writes to the inputs
 or saved file. Success prints `unsigned XAPP bytes match`. Differences in SDK
 fields omitted by the projection cannot be detected. A differently encoded
 container can fail this comparison even if it parses. Matching bytes establish
@@ -47,7 +48,7 @@ For example, `XAPP v1 id: 65 bytes, limit 64, excess 1` means the identifier is 
 
 ## Scope
 
-Only third-party, single-payload manifests are supported. Resources, icons, services, intents and capability requests are rejected. The XAPP contains no grants or signature. Existing outputs are never overwritten. The complete package must fit in 1 MiB, including the header and manifest. Discard partial output after a write error.
+Only third-party, single-payload manifests are supported. Resources, icons, services, intents and capability requests are rejected. The XAPP contains no grants or signature. Existing outputs are never overwritten. The complete package must fit in 1 MiB, including the header and manifest. The destination filesystem must support hard links. The builder writes and synchronizes a temporary file before publishing it at the requested path. Write and sync failures leave the requested path unused.
 
 A successful build verifies the container only. Signing, installation, payload validity and runtime acceptance remain separate.
 
@@ -73,7 +74,9 @@ object contains the following fields. Key order is unspecified.
 The schema version refers to this display format. Section lengths and declared
 grant counts imply no signature verification, trust, authority or launchability.
 Usage errors exit 2. Unreadable, oversized or malformed input exits 1 with
-diagnostics on stderr. JSON mode also rejects non-UTF-8 output fields.
+diagnostics on stderr. The diagnostic distinguishes a short header, bad magic
+or version, inconsistent section lengths, oversized packages and invalid
+metadata. JSON mode also rejects non-UTF-8 output fields.
 
 ## Run the real Hello Nagi sample on a host
 
@@ -94,9 +97,25 @@ A successful run exits zero and prints a JSON summary with
 
 The check compares both unsigned packaging paths against the actual NAPP
 from the SDK sample. The legacy sample has extra surface declarations and a
-license section, so the two containers need not be byte-identical. It also
-checks that a modified payload fails comparison and that a second build
-cannot overwrite the existing unsigned output.
+license section. The check also covers repeated builds, Unicode paths with
+spaces, read-only input files, malformed sample payloads, refusal to overwrite
+the generic build's output, and the exact and exceeded 1 MiB XAPP limit.
+On POSIX hosts without destination write access it tests a read-only directory.
 
-This runs the host tools only. It neither installs nor launches the sample.
-The Level 0 library still needs its own entrypoint payload.
+Run the package checks from the repository root on Linux or macOS:
+
+```sh
+rustup show
+cargo fetch --locked --manifest-path tools/nagi-pkg/Cargo.toml
+cargo test --locked --manifest-path tools/nagi-pkg/Cargo.toml --target-dir out/ndp-host/target
+cargo fmt --manifest-path tools/nagi-pkg/Cargo.toml -- --check
+cargo clippy --locked --manifest-path tools/nagi-pkg/Cargo.toml --target-dir out/ndp-host/target --all-targets -- -D warnings
+python3 -B tools/nagi-pkg/check_hello.py
+```
+
+On macOS, run on a local volume that supports hard links to verify publication,
+cleanup, and read-only directory behavior on that host. The workflow in
+`.github/workflows/ndp-developer-platform.yml` runs these package checks and
+the existing NDP host checks on Linux. The Level 0 library still needs its own
+entrypoint payload. Installation and launch on Minagi are separate target
+acceptance steps.
