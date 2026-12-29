@@ -505,6 +505,7 @@ mod tests {
     #[test]
     fn visible_continuation_omits_the_id_of_a_workspace_that_is_hidden() {
         let private = CapabilityId::new("workspaces.private.read").unwrap();
+        let open = CapabilityId::new("workspaces.open").unwrap();
         let hidden_workspace = WorkspaceId(99);
         let other_workspace = WorkspaceId(42);
         let visible_item = super::ContinuationReference {
@@ -530,7 +531,7 @@ mod tests {
                 related_object_count: 1,
                 last_active_unix_seconds: None,
                 visibility_capability: Some(private.clone()),
-                open_capability: None,
+                open_capability: Some(open.clone()),
             }),
             continuations: vec![visible_item.clone(), other_item.clone()],
         };
@@ -546,7 +547,7 @@ mod tests {
         let visible = home
             .snapshot(
                 crate::Locale::EnUs,
-                CapabilityContext::from_visible_grants([private]),
+                CapabilityContext::from_visible_grants([private, open.clone()]),
             )
             .unwrap();
         assert_eq!(
@@ -554,6 +555,27 @@ mod tests {
             hidden_workspace
         );
         assert_eq!(visible.continuations, vec![visible_item, other_item]);
+        assert_eq!(
+            visible.quick_actions[0].action,
+            Some(crate::TypedAction::OpenWorkspace {
+                workspace_id: hidden_workspace,
+            })
+        );
+        assert_eq!(
+            visible.quick_actions[0].availability,
+            crate::ActionAvailability::HostPreviewOnly
+        );
+
+        // Dropping visibility must clear a previously readable workspace
+        // and its launch target even while the open grant remains.
+        let revoked = home
+            .snapshot(
+                crate::Locale::EnUs,
+                CapabilityContext::from_visible_grants([open]),
+            )
+            .unwrap();
+        assert_eq!(revoked, hidden);
+        assert_eq!(revoked.quick_actions[0].action, None);
     }
 
     #[test]
