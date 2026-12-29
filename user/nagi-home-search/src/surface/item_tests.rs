@@ -72,8 +72,23 @@ fn every_state_is_read_with_its_own_role_and_message() {
                 "search.no_results",
             ),
         ] {
+            let mut screen = screen;
             let items = check(&screen, locale);
-            assert_eq!(items.len(), 2, "{key}");
+            let close = items
+                .last()
+                .filter(|item| item.node.name.as_str() == "search.key_close")
+                .expect("Search close shortcut follows the status and results");
+            assert_eq!(close.node.role, AccessibleRole::Command);
+            assert!(!close.node.focusable);
+            assert!(!close.node.state.disabled);
+            let label = text(locale, close.node.name.as_str());
+            let image = draw(&screen.frame(), 320, 200);
+            assert!(find(&image, &label, ColorRole::TextSecondary).is_some());
+            assert_eq!(
+                screen.handle_key(SearchKey::Navigation(KeyCode::Escape)),
+                SearchKeyAction::Close
+            );
+            assert_eq!(items.len(), 3, "{key}");
             assert_eq!(items[0].node, field_node(&screen.frame()));
             assert_eq!(read(&items[0]), screen.query());
             assert_eq!(items[1].node.role, role);
