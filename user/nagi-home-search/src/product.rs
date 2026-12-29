@@ -878,10 +878,18 @@ mod tests {
             home.status,
             LocalizationCatalog.resolve("home.open_refused", Locale::EnUs)
         );
+        assert!(
+            !session.owner.as_ref().unwrap().is_waiting(),
+            "a refusal must not automatically queue another launch"
+        );
 
         assert_eq!(
             session.apply_to_home(Press::Navigation(KeyCode::Enter)),
             None
+        );
+        assert!(
+            session.owner.as_ref().unwrap().is_waiting(),
+            "Enter must queue a fresh launch"
         );
         assert_eq!(
             end.receive(&mut pid_one).unwrap(),
