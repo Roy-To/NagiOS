@@ -138,7 +138,10 @@ fn resource_open_names_the_target_and_opaque_object_in_its_own_version() {
         "version": 3, "request_id": 1, "operation": "open_search_object",
         "target": "notes", "object_id": "note-07"
     });
-    assert_eq!(messages(&request), [expected.clone()]);
+    assert_eq!(
+        messages(&request).as_slice(),
+        std::slice::from_ref(&expected)
+    );
     assert_eq!(owner.receive(&mut Cursor::new(request)).unwrap(), operation);
     let mut reply = Vec::new();
     owner.reply(&mut reply, &HomeResult::OpenRefused).unwrap();
