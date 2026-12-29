@@ -453,3 +453,67 @@ fn desktop_language(locale: &LocaleContext) -> nagi_localization::Locale {
         _ => nagi_localization::Locale::EnUs,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_policy_keeps_operations_inside_its_bound_profile() {
+        use NotificationOperation::*;
+
+        let bound = ProfileId::new("profile_notice_owner").unwrap();
+        let other = ProfileId::new("profile_notice_other").unwrap();
+        let mut policy = DesktopPolicy {
+            profile: bound.clone(),
+            correlation: SafeProfileCorrelation::new([7; 16]),
+        };
+        let source = NotificationSource::Pid1IdentityLifecycle;
+        assert!(policy
+            .authenticate_source(&Caller::Desktop, &source)
+            .is_err());
+        let verified = policy
+            .authenticate_source(&Caller::IdentityReady, &source)
+            .unwrap();
+        assert!(policy
+            .revalidate_source(&Caller::Desktop, &verified)
+            .is_err());
+        assert!(policy
+            .revalidate_source(&Caller::IdentityReady, &verified)
+            .is_ok());
+
+        for (operation, for_desktop, for_identity) in [
+            (Publish, false, true),
+            (List, true, false),
+            (Read, true, false),
+            (MarkRead, true, false),
+            (Acknowledge, false, false),
+            (Dismiss, true, false),
+            (Export, false, false),
+            (ResolveAction, false, false),
+            (CleanupExpired, false, false),
+        ] {
+            for (caller, allowed) in [
+                (Caller::Desktop, for_desktop),
+                (Caller::IdentityReady, for_identity),
+            ] {
+                assert_eq!(policy.profile_scope(&caller).unwrap(), bound);
+                let expected = if allowed {
+                    CapabilityDecision::allow()
+                } else {
+                    CapabilityDecision::deny()
+                };
+                assert_eq!(
+                    policy.authorize(&caller, &bound, Some(&verified), operation),
+                    expected,
+                    "{operation:?}"
+                );
+                assert_eq!(
+                    policy.authorize(&caller, &other, Some(&verified), operation),
+                    CapabilityDecision::deny(),
+                    "{operation:?}"
+                );
+            }
+        }
+    }
+}
