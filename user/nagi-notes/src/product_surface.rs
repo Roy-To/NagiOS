@@ -1032,7 +1032,11 @@ impl NotesProductView {
             }
             Err(error) => {
                 self.write_outcome_unknown = matches!(error, crate::StoreError::OutcomeUnknown);
-                self.restore_notice = Some("product.restore_rejected");
+                self.restore_notice = Some(if self.write_outcome_unknown {
+                    "product.save_unconfirmed_reopen"
+                } else {
+                    "product.restore_rejected"
+                });
                 ProductInputOutcome::SaveRejected
             }
         }
@@ -3359,6 +3363,15 @@ mod tests {
 
     #[test]
     fn previous_revision_restore_requires_a_drawn_confirmation_and_exact_revision() {
+        check_previous_revision_restore(false);
+    }
+
+    #[test]
+    fn previous_revision_restore_displays_uncertainty_at_the_first_failed_reply() {
+        check_previous_revision_restore(true);
+    }
+
+    fn check_previous_revision_restore(reply_unknown: bool) {
         use super::INPUT_KEY_PREVIOUS_REVISION;
         use crate::owner_channel::{self as wire, OwnerChannelNoteStore, Reply, Request};
         let (app, mut owner) = UnixStream::pair().unwrap();
@@ -3373,7 +3386,9 @@ mod tests {
         let current = store.commit(&current, 1).unwrap();
         let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
         view.restore_owner = Some(channel);
+        let owner_store = store.clone();
         let thread = std::thread::spawn(move || {
+            let store = owner_store;
             let preview = wire::read_request(&mut owner).unwrap();
             assert!(matches!(
                 preview,
@@ -3392,7 +3407,13 @@ mod tests {
             let mut restored = first;
             restored.revision = current.revision;
             let restored = store.commit(&restored, 2).unwrap();
-            let reply: Reply = wire::restored(&restored, false);
+            let reply = if reply_unknown {
+                Reply::Rejected {
+                    error: wire::WireStoreError::OutcomeUnknown,
+                }
+            } else {
+                wire::restored(&restored, false)
+            };
             wire::write_reply(&mut owner, &reply).unwrap();
         });
         assert_eq!(
@@ -3406,17 +3427,24 @@ mod tests {
         let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
         view.draw(&mut canvas);
         assert!(view.revision_restore.as_ref().unwrap().shown);
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::Refresh
-        );
-        assert_eq!(view.selected_document.as_ref().unwrap().revision, 3);
-        assert_eq!(view.selected_document.as_ref().unwrap().title, "Old title");
-        assert_eq!(
-            view.restore_notice,
-            Some("product.restore_activity_unconfirmed")
-        );
+        let outcome = view.apply_input(key(INPUT_KEY_ENTER, true));
         thread.join().unwrap();
+        let saved = store.load(id).unwrap().unwrap();
+        assert_eq!((saved.revision, saved.title.as_str()), (3, "Old title"));
+        if reply_unknown {
+            assert_eq!(outcome, ProductInputOutcome::SaveRejected);
+            assert!(view.write_outcome_unknown);
+            assert!(!view.can_preview_revision());
+            assert_eq!(view.selected_document.as_ref().unwrap().revision, 2);
+            assert_eq!(view.restore_notice, Some("product.save_unconfirmed_reopen"));
+        } else {
+            assert_eq!(outcome, ProductInputOutcome::Refresh);
+            assert_eq!(view.selected_document.as_ref(), Some(&saved));
+            assert_eq!(
+                view.restore_notice,
+                Some("product.restore_activity_unconfirmed")
+            );
+        }
     }
 
     #[test]
