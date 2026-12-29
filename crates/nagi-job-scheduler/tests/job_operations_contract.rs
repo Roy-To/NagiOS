@@ -1118,6 +1118,36 @@ fn registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen
 }
 
 #[test]
+fn queued_registered_host_worker_does_not_start_after_authority_is_denied() {
+    let mut harness = Harness::new();
+    let (handler, starts, reaps) =
+        register_host_worker(&harness, "sample_job_worker_process", None);
+    let denied = harness.enqueue(JobRequest::new(handler.clone()));
+    harness.authority.deny_handler.store(true, Ordering::SeqCst);
+
+    harness.scheduler.dispatch_one().unwrap();
+    let denied_state = JobState::Failed(JobFailureCode::PermissionDenied);
+    assert_eq!(harness.inspect(&denied).state(), &denied_state);
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(reaps.load(Ordering::SeqCst), 0);
+
+    harness
+        .authority
+        .deny_handler
+        .store(false, Ordering::SeqCst);
+    harness.reopen_scheduler();
+    let fresh = harness.enqueue(JobRequest::new(handler));
+    let DispatchResult::Completed(completion) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("newly authorized Host worker must complete");
+    };
+    assert_eq!(completion.id(), &fresh);
+    assert_eq!(completion.state(), &JobState::Succeeded);
+    assert_eq!(harness.inspect(&denied).state(), &denied_state);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(reaps.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 #[ignore = "launched by the registered Host cancellation test"]
 fn sample_registered_worker_waits_for_cancellation() {
     std::thread::sleep(SAMPLE_WORKER_TIMEOUT);
