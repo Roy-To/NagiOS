@@ -1399,10 +1399,7 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
     let occupied: HashSet<&str> = entries
         .iter()
         .map(|entry| entry.name.as_str())
-        .filter(|name| {
-            name.strip_prefix(base)
-                .is_some_and(|rest| rest.starts_with(" copy "))
-        })
+        .filter(|name| name.strip_prefix(base).is_some_and(|rest| rest.starts_with(" copy ")))
         .collect();
     for index in 2..=1000 {
         let name = make_name(&format!("copy {index}"))?;
@@ -1441,12 +1438,8 @@ mod tests {
         let mut service = FilesService::new(
             InMemoryProvider::new(),
             CapabilitySet::from_grants(
-                [
-                    CapabilityRight::Delete,
-                    CapabilityRight::Restore,
-                    CapabilityRight::PermanentDelete,
-                ]
-                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+                [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
             ),
         );
         let source = service
@@ -1473,23 +1466,15 @@ mod tests {
                 .kind,
             FilesErrorKind::PermissionDenied
         );
-        assert_eq!(
-            service.provider().list_trash().unwrap(),
-            vec![trashed.clone()]
-        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![trashed.clone()]);
 
         service.authorizer = allowed;
         assert_eq!(
-            service
-                .confirm_permanent_delete(challenge, Actor::User)
-                .unwrap_err()
-                .kind,
+            service.confirm_permanent_delete(challenge, Actor::User).unwrap_err().kind,
             FilesErrorKind::InvalidConfirmation
         );
         let fresh = service.request_permanent_delete(trashed.id).unwrap();
-        service
-            .confirm_permanent_delete(fresh, Actor::User)
-            .unwrap();
+        service.confirm_permanent_delete(fresh, Actor::User).unwrap();
         assert!(service.provider().list_trash().unwrap().is_empty());
     }
 
@@ -1498,12 +1483,11 @@ mod tests {
         let (mut service, trashed) = trash_confirmation_fixture();
         let challenge = service.request_permanent_delete(trashed.id).unwrap();
         assert_eq!(
-            service
-                .confirm_permanent_delete_with_check(challenge.clone(), Actor::User, || {
-                    Err(FilesError::new(FilesErrorKind::InvalidConfirmation))
-                })
-                .unwrap_err()
-                .kind,
+            service.confirm_permanent_delete_with_check(challenge.clone(), Actor::User, || {
+                Err(FilesError::new(FilesErrorKind::InvalidConfirmation))
+            })
+            .unwrap_err()
+            .kind,
             FilesErrorKind::InvalidConfirmation
         );
         assert_eq!(
@@ -1531,17 +1515,11 @@ mod tests {
                 .kind,
             FilesErrorKind::InvalidConfirmation
         );
-        assert_eq!(
-            service.provider().list_trash().unwrap(),
-            vec![retrashed.clone()]
-        );
+        assert_eq!(service.provider().list_trash().unwrap(), vec![retrashed.clone()]);
         let (restored_again, _) = service.restore(retrashed.id, Actor::User).unwrap();
         assert_eq!(restored_again.id, restored.id);
         assert_eq!(
-            service
-                .provider()
-                .read_file(&restored_again.child_location(), 32)
-                .unwrap(),
+            service.provider().read_file(&restored_again.child_location(), 32).unwrap(),
             b"report"
         );
     }
@@ -1587,19 +1565,12 @@ mod tests {
         let mut service = FilesService::new(
             InMemoryProvider::new(),
             CapabilitySet::from_grants(
-                [
-                    CapabilityRight::Delete,
-                    CapabilityRight::Restore,
-                    CapabilityRight::PermanentDelete,
-                ]
-                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+                [CapabilityRight::Delete, CapabilityRight::Restore, CapabilityRight::PermanentDelete]
+                    .map(|right| CapabilityGrant::allow(Location::root(), right)),
             ),
         );
         let original = Location::parse("restore.txt").unwrap();
-        let source = service
-            .provider_mut()
-            .insert_file(&original, b"restore")
-            .unwrap();
+        let source = service.provider_mut().insert_file(&original, b"restore").unwrap();
         let other = service
             .provider_mut()
             .insert_file(&Location::parse("other.txt").unwrap(), b"other")
@@ -1619,10 +1590,7 @@ mod tests {
             FilesErrorKind::Conflict
         );
         assert_eq!(service.pending_confirmations.len(), 3);
-        assert_eq!(
-            service.provider.metadata(&original).unwrap().id,
-            replacement.id
-        );
+        assert_eq!(service.provider.metadata(&original).unwrap().id, replacement.id);
         service
             .provider_mut()
             .rename(&original, &FileName::parse("replacement.txt").unwrap())
@@ -1633,12 +1601,7 @@ mod tests {
         assert_eq!(restored.child_location(), original);
         assert_eq!(service.pending_confirmations.len(), 1);
         assert_eq!(
-            service
-                .pending_confirmations
-                .values()
-                .next()
-                .unwrap()
-                .trash_id,
+            service.pending_confirmations.values().next().unwrap().trash_id,
             other_trash.id
         );
     }
@@ -1693,12 +1656,7 @@ mod tests {
         );
         assert_eq!(service.pending_confirmations.len(), 1);
         assert_eq!(
-            service
-                .pending_confirmations
-                .values()
-                .next()
-                .unwrap()
-                .trash_id,
+            service.pending_confirmations.values().next().unwrap().trash_id,
             other_trash.id
         );
         assert_eq!(service.provider.list_trash().unwrap(), vec![other_trash]);

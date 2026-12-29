@@ -1997,15 +1997,10 @@ mod tests {
         files: &mut crate::FilesService<P, A>,
         request: crate::owner_channel::Request,
     ) -> crate::owner_channel::Reply {
-        use crate::owner_channel::{
-            dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST,
-        };
+        use crate::owner_channel::{dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST};
 
         let request = encode_message(&request, MAX_REQUEST).unwrap();
-        let reply = dispatch(
-            files,
-            read_message(request.as_slice(), MAX_REQUEST).unwrap(),
-        );
+        let reply = dispatch(files, read_message(request.as_slice(), MAX_REQUEST).unwrap());
         let reply = encode_message(&reply, MAX_REPLY).unwrap();
         read_message(reply.as_slice(), MAX_REPLY).unwrap()
     }
@@ -2144,10 +2139,7 @@ mod tests {
                             Reply::Rejected
                         ));
                         assert_eq!(files.read_file(&occupied).unwrap(), b"keep destination");
-                        assert_eq!(
-                            files.metadata(&old_copy_path).unwrap().id.to_string(),
-                            copy.id
-                        );
+                        assert_eq!(files.metadata(&old_copy_path).unwrap().id.to_string(), copy.id);
                         let Reply::Changed { entry: moved } = owner_channel_round_trip(
                             files,
                             Request::Move {
@@ -2543,9 +2535,7 @@ mod tests {
                             name: Some("recovered.txt".into()),
                         },
                     );
-                    assert!(
-                        matches!(reply, Reply::Changed { entry } if entry.id == id.to_string())
-                    );
+                    assert!(matches!(reply, Reply::Changed { entry } if entry.id == id.to_string()));
                     assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
                     assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
                     assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
@@ -2616,9 +2606,7 @@ mod tests {
                         .iter()
                         .find(|entry| resource_id(entry.metadata) == folder_id)
                         .unwrap();
-                    let child = trash_dir
-                        .join(&trashed_folder.name)
-                        .join("nested/remove.txt");
+                    let child = trash_dir.join(&trashed_folder.name).join("nested/remove.txt");
                     assert_eq!(read_file(&view, &child).unwrap(), b"remove");
                 })
                 .unwrap();
