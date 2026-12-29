@@ -1569,6 +1569,47 @@ fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
             .map(|result| &result.action),
         Some(Some(TypedAction::OpenCheckpoint { checkpoint_id: found })) if *found == checkpoint_id
     ));
+
+    use nagi_history::activity::{ActivityTimeRange, TemporalActivitySearch, TransactionId};
+    let state = host.history.state.lock().unwrap();
+    let query = ActivityQuery::default()
+        .transaction(TransactionId(operation.transaction_id.0))
+        .target(snapshots[0].object_id)
+        .action(ActionKind::ObjectMoved);
+    let viewer = crate::PREVIEW_USER;
+    let mut events = state.activity.search(query, viewer, &PreviewActivityPolicy);
+    let event = events.next().expect("Files rename is in Activity");
+    assert!(events.next().is_none());
+    assert_eq!(event.result(), EventResult::Succeeded);
+    assert_eq!(event.checkpoint_before(), Some(checkpoint_id));
+    let checkpoint = state
+        .checkpoints
+        .get_visible(checkpoint_id, viewer, &PreviewCheckpointPolicy)
+        .expect("the prior Files checkpoint is visible");
+    assert_eq!(checkpoint.created_at().nanos(), event.occurred_at().nanos());
+    assert!(checkpoint.created_at() <= event.occurred_at());
+
+    let timestamp = event.occurred_at();
+    let before = Timestamp::new(timestamp.seconds() - 1, 0).unwrap();
+    let after = Timestamp::new(timestamp.seconds() + 1, 0).unwrap();
+    let excludes_rename = query.time_range(ActivityTimeRange::new(before, timestamp).unwrap());
+    let includes_rename = query.time_range(ActivityTimeRange::new(timestamp, after).unwrap());
+    assert!(state
+        .activity
+        .search(excludes_rename, viewer, &PreviewActivityPolicy)
+        .next()
+        .is_none());
+    let mut within = state
+        .activity
+        .search(includes_rename, viewer, &PreviewActivityPolicy);
+    assert_eq!(within.next().map(ActivityEvent::id), Some(event.id()));
+    assert!(within.next().is_none());
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert!(state
+        .activity
+        .search(includes_rename, other_user, &PreviewActivityPolicy)
+        .next()
+        .is_none());
 }
 
 #[test]
