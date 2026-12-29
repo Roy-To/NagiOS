@@ -666,10 +666,13 @@ fn sdk_update_recovers_after_the_installer_process_exits() {
         };
 
         let reopened = Installer::open(&root.0).unwrap();
-        reopened.recover().unwrap();
-        reopened.recover().unwrap();
-        assert_eq!(reopened.installed(APP).unwrap(), Some(old.clone()));
-        assert_eq!(reopened.installed(PEER).unwrap(), Some(peer.clone()));
+        // Listing is the first operation after the child exits.
+        let recovered = reopened.inventory().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered.get(APP), Some(&old));
+        assert_eq!(recovered.get(PEER), Some(&peer));
+        assert_eq!(recovered.pending_cleanup_app_ids().count(), 0);
+        assert_eq!(reopened.inventory().unwrap(), recovered);
         assert_eq!(
             fs::read(reopened.package_path(&old).unwrap().join(ENTRY)).unwrap(),
             b"1.0.0"
@@ -683,10 +686,24 @@ fn sdk_update_recovers_after_the_installer_process_exits() {
         let updated = reopened.install(sdk_package("2.0.0")).unwrap();
         drop(reopened);
         let reopened = Installer::open(&root.0).unwrap();
-        assert_eq!(reopened.installed(APP).unwrap(), Some(updated.clone()));
-        assert_eq!(reopened.installed(PEER).unwrap(), Some(peer));
+        let after_update = reopened.inventory().unwrap();
+        assert_eq!(after_update.len(), 2);
+        assert_eq!(after_update.get(APP), Some(&updated));
+        assert_eq!(after_update.get(PEER), Some(&peer));
+        let updated_directory = reopened.package_path(&updated).unwrap();
+        assert_eq!(fs::read(updated_directory.join(ENTRY)).unwrap(), b"2.0.0");
+        let uninstall = reopened.uninstall(APP).unwrap();
+        assert_eq!(uninstall.removed_version, updated.version);
+        assert!(uninstall.package_files_removed);
+        drop(reopened);
+        let reopened = Installer::open(&root.0).unwrap();
+        let after_uninstall = reopened.inventory().unwrap();
+        assert_eq!(after_uninstall.len(), 1);
+        assert_eq!(after_uninstall.get(PEER), Some(&peer));
+        assert!(!updated_directory.exists());
+        assert_eq!(after_uninstall.pending_cleanup_app_ids().count(), 0);
         assert_eq!(
-            fs::read(reopened.package_path(&updated).unwrap().join(ENTRY)).unwrap(),
+            fs::read(reopened.package_path(&peer).unwrap().join(ENTRY)).unwrap(),
             b"2.0.0"
         );
         assert_eq!(fs::read(&note).unwrap(), b"saved after the interruption");
