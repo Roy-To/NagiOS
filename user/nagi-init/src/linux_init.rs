@@ -9654,6 +9654,29 @@ fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.terminal")
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop")
+))]
+fn application_surface_arguments<'a>(
+    app_id: &nagi_model::AppId,
+    locale: nagi_localization::Locale,
+    note_selector: Option<&'a str>,
+) -> Result<([&'a str; 4], usize), BackendError> {
+    if let Some(selector) = note_selector {
+        if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.notes") {
+            return Err(BackendError::ProtocolViolation);
+        }
+        return Ok((["--locale", locale.code(), "--open-note", selector], 4));
+    }
+    let count = if app_receives_system_locale_argument(app_id) {
+        2
+    } else {
+        0
+    };
+    Ok((["--locale", locale.code(), "", ""], count))
+}
+
 /// Spawn a package through the existing Supervisor registry. The caller must
 /// authenticate this exact package bytes using the production trust input and
 /// confirmed installation inventory before calling. `PackageInspection` can
@@ -9673,6 +9696,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     required_grants: &[&[u8]],
     filesystem_policy: ProcessFilesystemPolicy,
     locale: nagi_localization::Locale,
+    note_target: Option<nagi_model::ObjectId>,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
@@ -9789,17 +9813,14 @@ where
             BackendError::IdentityRejected
         })?;
 
-    let locale_arguments = ["--locale", locale.code()];
-    let arguments = if app_receives_system_locale_argument(&app_id) {
-        locale_arguments.as_slice()
-    } else {
-        &[]
-    };
+    let note_selector = note_target.map(|id| id.0.to_string());
+    let (arguments, argument_count) =
+        application_surface_arguments(&app_id, locale, note_selector.as_deref())?;
     let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
             executable,
-            arguments,
+            arguments: &arguments[..argument_count],
             execution_identity,
             endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
             filesystem_policy,
@@ -15836,6 +15857,21 @@ mod tests {
         assert!(app_receives_system_locale_argument(&terminal));
         assert!(!app_receives_system_locale_argument(&identity));
         assert!(!app_receives_system_locale_argument(&other_settings));
+    }
+
+    #[test]
+    fn activity_launch_arguments_are_only_available_for_notes() {
+        let notes = AppId::from_identifier(b"org.nagi.notes");
+        let files = AppId::from_identifier(b"org.nagi.files");
+        let locale = nagi_localization::Locale::EnUs;
+        let (args, count) = application_surface_arguments(&notes, locale, Some("42")).unwrap();
+        assert_eq!(&args[..count], ["--locale", "en-US", "--open-note", "42"]);
+        assert!(matches!(
+            application_surface_arguments(&files, locale, Some("42")),
+            Err(BackendError::ProtocolViolation)
+        ));
+        let (args, count) = application_surface_arguments(&files, locale, None).unwrap();
+        assert_eq!(&args[..count], ["--locale", "en-US"]);
     }
 
     #[test]

@@ -14,8 +14,8 @@ fn main() {
             process::exit(1);
         }
     };
-    let Some(locale) = launch_locale(std::env::args_os().skip(1)) else {
-        eprintln!("nagi-notes: expected a system locale of en-US or ja-JP");
+    let Some((locale, note)) = launch_options(std::env::args_os().skip(1)) else {
+        eprintln!("nagi-notes: invalid Desktop launch options");
         process::exit(1);
     };
     let store = match OwnerChannelNoteStore::new(owner) {
@@ -25,11 +25,14 @@ fn main() {
             process::exit(1);
         }
     };
-    if let Err(error) = nagi_notes::product_surface::run_product_surface_session_with_store(
-        surface,
-        locale,
-        Some(store),
-    ) {
+    use nagi_notes::product_surface::{
+        run_product_surface_session_opening_note, run_product_surface_session_with_store,
+    };
+    let result = match note {
+        Some(note) => run_product_surface_session_opening_note(surface, locale, store, note),
+        None => run_product_surface_session_with_store(surface, locale, Some(store)),
+    };
+    if let Err(error) = result {
         eprintln!("nagi-notes: Desktop surface session: {error}");
         process::exit(1);
     }
@@ -69,28 +72,38 @@ unsafe fn take_c3_stream(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn launch_locale(
+fn launch_options(
     mut arguments: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<nagi_notes::Locale> {
+) -> Option<(nagi_notes::Locale, Option<nagi_notes::ObjectId>)> {
     use std::ffi::OsStr;
 
     if arguments.next().as_deref() != Some(OsStr::new("--locale")) {
         return None;
     }
-    let locale = arguments.next()?;
-    if arguments.next().is_some() {
-        return None;
-    }
-    match locale.to_str()? {
-        "en-US" => Some(nagi_notes::Locale::EnUs),
-        "ja-JP" => Some(nagi_notes::Locale::JaJp),
-        _ => None,
-    }
+    let locale = match arguments.next()?.to_str()? {
+        "en-US" => nagi_notes::Locale::EnUs,
+        "ja-JP" => nagi_notes::Locale::JaJp,
+        _ => return None,
+    };
+    let target = match arguments.next() {
+        None => None,
+        Some(flag) if flag == OsStr::new("--open-note") => {
+            let selector = arguments.next()?;
+            let selector = selector.to_str()?;
+            let id = selector.parse::<u64>().ok()?;
+            if id.to_string() != selector || arguments.next().is_some() {
+                return None;
+            }
+            Some(nagi_notes::ObjectId(id))
+        }
+        Some(_) => return None,
+    };
+    Some((locale, target))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::launch_locale;
+    use super::launch_options;
     use nagi_notes::Locale;
     use std::ffi::OsString;
 
@@ -123,8 +136,28 @@ mod tests {
             (&["--locale", "ja-JP", "extra"][..], None),
         ] {
             assert_eq!(
-                launch_locale(arguments.iter().copied().map(OsString::from)),
-                expected
+                launch_options(arguments.iter().copied().map(OsString::from)),
+                expected.map(|locale| (locale, None))
+            );
+        }
+    }
+
+    #[test]
+    fn product_launch_requires_one_canonical_note_selector() {
+        for (suffix, expected) in [
+            (&["--open-note", "42"][..], Some(nagi_notes::ObjectId(42))),
+            (&["--open-note"][..], None),
+            (&["--open-note", "+42"][..], None),
+            (&["--open-note", "042"][..], None),
+            (&["--open-note", "18446744073709551616"][..], None),
+            (&["--open-note", "42", "--open-note", "43"][..], None),
+        ] {
+            let args = ["--locale", "en-US"]
+                .into_iter()
+                .chain(suffix.iter().copied());
+            assert_eq!(
+                launch_options(args.map(OsString::from)),
+                expected.map(|id| (Locale::EnUs, Some(id))),
             );
         }
     }

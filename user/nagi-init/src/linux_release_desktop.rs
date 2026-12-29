@@ -47,6 +47,18 @@ use std::time::{Duration, Instant};
 #[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
 compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
 
+#[derive(Clone, Copy)]
+struct ApplicationLaunch {
+    app: AppId,
+    note: Option<nagi_model::ObjectId>,
+}
+
+impl ApplicationLaunch {
+    fn app(app: AppId) -> Self {
+        Self { app, note: None }
+    }
+}
+
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -108,7 +120,7 @@ type AppSettingsBroker = Option<settings_owner::SettingsBroker>;
 #[cfg(not(feature = "linux-settings-surface"))]
 type AppSettingsBroker = ();
 #[cfg(feature = "linux-home-app")]
-type AppHomeBroker = Option<home_owner::HomeBroker<AppId>>;
+type AppHomeBroker = Option<home_owner::HomeBroker<ApplicationLaunch>>;
 #[cfg(not(feature = "linux-home-app"))]
 type AppHomeBroker = ();
 
@@ -266,7 +278,8 @@ pub(super) fn run(
             }
             ShellAction::Logout => return Ok(UserLogout(())),
             ShellAction::Launch(app) => {
-                let mut open = |app| {
+                let mut open = |requested: ApplicationLaunch| {
+                    let app = requested.app;
                     let chosen = with_application_pointer_route(&mut pointer, |pointer| {
                         placement_id = placement_id
                             .checked_add(1)
@@ -288,7 +301,7 @@ pub(super) fn run(
                         ))]
                         let allowed_notifications = None;
                         let chosen = match launch(
-                            app,
+                            requested,
                             placement_id,
                             &desktop,
                             authority,
@@ -342,9 +355,9 @@ pub(super) fn run(
                 };
                 // Without Home there is never a second app.
                 #[cfg(feature = "linux-home-app")]
-                home_owner::launching::open_in_turn(app, &mut open)?;
+                home_owner::launching::open_in_turn(ApplicationLaunch::app(app), &mut open)?;
                 #[cfg(not(feature = "linux-home-app"))]
-                let _: Option<AppId> = open(app)?;
+                let _: Option<ApplicationLaunch> = open(ApplicationLaunch::app(app))?;
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
             }
         }
@@ -460,7 +473,7 @@ fn check_desktop_liveness(
 /// app that the user chose in Home, and `None` for every other app.
 #[allow(clippy::too_many_arguments)]
 fn launch(
-    app: AppId,
+    requested: ApplicationLaunch,
     placement_id: u64,
     desktop: &C2DesktopSession,
     authority: &BootLoginIssuer<'_>,
@@ -477,7 +490,8 @@ fn launch(
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
     mut login_live: impl FnMut() -> bool,
-) -> Result<Option<AppId>, AppLaunchError> {
+) -> Result<Option<ApplicationLaunch>, AppLaunchError> {
+    let app = requested.app;
     let id = STARTABLE
         .iter()
         .find_map(|(startable, id)| (*startable == app).then_some(*id))
@@ -502,6 +516,8 @@ fn launch(
     let mut files_owner_channel = None;
     #[cfg(feature = "linux-notes-app")]
     let mut notes_attachment = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+    let mut home_activity = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
@@ -532,11 +548,30 @@ fn launch(
                 .map_err(|_| BackendError::IdentityRejected)?
                 .0;
             let attachment = Arc::new(attachment);
+            if let Some(target) = requested.note {
+                if !notes_owner::has_live_note(&attachment, target) {
+                    return Err(BackendError::Unavailable.into());
+                }
+            }
             let session = attachment.broker_session_guard();
             session
                 .with_live_session_effect(|| ())
                 .map_err(|_| BackendError::Revoked)?;
-            notes_attachment = Some((Arc::clone(&attachment), session));
+            let activity = authority
+                .request_profile_snapshot(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
+                )
+                .ok();
+            let logical_sessions = authority
+                .request_profile_snapshot(
+                    login_lease,
+                    storage,
+                    crate::profile_volume_notes_owner::ProfileSnapshotKind::LogicalSessions,
+                )
+                .ok();
+            notes_attachment = Some((Arc::clone(&attachment), session, activity, logical_sessions));
             super::ProcessFilesystemPolicy::brokered_notes_with_owner_channel(attachment)
                 .map_err(|_| BackendError::TransportFailure)?
         }
@@ -625,6 +660,22 @@ fn launch(
         }
         #[cfg(feature = "linux-home-app")]
         AppId::Home => {
+            #[cfg(feature = "linux-notes-app")]
+            {
+                home_activity = authority
+                    .request_profile_snapshot(
+                        login_lease,
+                        storage,
+                        crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
+                    )
+                    .ok()
+                    .and_then(|snapshot| {
+                        let (notes, _, _) = authority
+                            .request_notes_attachment(login_lease, storage)
+                            .ok()?;
+                        Some(notes_owner::HomeNotesActivity::new(snapshot, notes))
+                    });
+            }
             let session = authority
                 .desktop_session_revalidation(login_lease)
                 .map(AuthorizedAppStorageSessionGuard::without_storage)
@@ -660,6 +711,7 @@ fn launch(
         &[],
         filesystem_policy,
         locale,
+        requested.note,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
@@ -749,10 +801,19 @@ fn launch(
     };
     #[cfg(feature = "linux-notes-app")]
     let notes_broker_input = match notes_attachment {
-        Some((attachment, session)) => match surface.c3_pidfd().duplicate_for_authority() {
-            Ok(child) => Some((attachment, session, child)),
-            Err(_) => return Err(abort_surface_setup(console, children, surface)),
-        },
+        Some((attachment, session, activity, logical_sessions)) => {
+            match surface.c3_pidfd().duplicate_for_authority() {
+                Ok(child) => Some((
+                    attachment,
+                    session,
+                    child,
+                    *surface.c3_owner().launch_record(),
+                    activity,
+                    logical_sessions,
+                )),
+                Err(_) => return Err(abort_surface_setup(console, children, surface)),
+            }
+        }
         None => None,
     };
     #[cfg(feature = "linux-calendar-app")]
@@ -961,6 +1022,8 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
+                #[cfg(feature = "linux-notes-app")]
+                home_activity,
             ) {
                 Ok(broker) => (Some(broker), None),
                 Err(owner) => {
@@ -986,8 +1049,16 @@ fn launch(
     let home_broker = ();
     #[cfg(feature = "linux-notes-app")]
     let notes_broker = match notes_broker_input.zip(owner_channel) {
-        Some(((attachment, session, child), channel)) => {
-            match notes_owner::start(attachment, session, channel.into_stream(), child) {
+        Some(((attachment, session, child, record, activity, logical_sessions), channel)) => {
+            match notes_owner::start(
+                attachment,
+                session,
+                channel.into_stream(),
+                child,
+                record,
+                activity,
+                logical_sessions,
+            ) {
                 Ok(broker) => Some(broker),
                 Err(owner) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -1246,7 +1317,17 @@ fn launch(
         #[cfg(feature = "linux-home-app")]
         let Some(sent) = home_owner::launching::take_turn(
             &home_choice,
-            |id| openable(id, home_record.as_ref()?, &package_security, &bytes),
+            |destination| {
+                use home_owner::choice::Destination;
+
+                let (id, note) = match destination {
+                    Destination::App(id) => (id.as_str(), None),
+                    #[cfg(feature = "linux-notes-app")]
+                    Destination::Note(target) => ("org.nagi.notes", Some(*target)),
+                };
+                let app = openable(id, home_record.as_ref()?, &package_security, &bytes)?;
+                Some(ApplicationLaunch { app, note })
+            },
             show_frame,
             || key_input.flush_with(|key| send_app_key(&input_tx, key)),
         ) else {

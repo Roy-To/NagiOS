@@ -98,18 +98,31 @@ pub fn run_product_surface_session_with_store(
     locale: Locale,
     store: Option<Arc<dyn NoteStore>>,
 ) -> io::Result<()> {
-    run_surface_session(stream, locale, store, Instant::now)
+    run_surface_session(stream, locale, store, None, Instant::now)
+}
+
+/// Opens the exact live note selected by the authenticated Desktop owner.
+/// The launch target is a selector. The inherited store still authorizes the read.
+pub fn run_product_surface_session_opening_note(
+    stream: UnixStream,
+    locale: Locale,
+    store: Arc<dyn NoteStore>,
+    target: ObjectId,
+) -> io::Result<()> {
+    run_surface_session(stream, locale, Some(store), Some(target), Instant::now)
 }
 
 fn run_surface_session(
     stream: UnixStream,
     locale: Locale,
     store: Option<Arc<dyn NoteStore>>,
+    target: Option<ObjectId>,
     now: impl Fn() -> Instant,
 ) -> io::Result<()> {
+    let has_store = store.is_some();
     let mut adapter = NotesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
-    if store.is_some() {
+    if has_store {
         adapter
             .negotiate_launched_pointer_wheel()
             .map_err(surface_error)?;
@@ -117,11 +130,12 @@ fn run_surface_session(
     let mut canvas = NotesProductCanvas::for_assignment(ready.max_width, ready.max_height)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty Notes surface bounds"))?;
     let (mut presenter, mut input, cancel) = adapter.into_split().map_err(surface_error)?;
-    let mut view = match store {
-        Some(store) => NotesProductView::with_store(locale, store),
-        None => NotesProductView::new(locale),
+    let mut view = match (store, target) {
+        (Some(store), Some(target)) => NotesProductView::opening_note(locale, store, target)?,
+        (Some(store), None) => NotesProductView::with_store(locale, store),
+        (None, None) => NotesProductView::new(locale),
+        (None, Some(_)) => return Err(note_target_unavailable()),
     };
-
     let (sender, events) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
     let reader = thread::Builder::new()
         .name("nagi-notes-surface-input".to_owned())
@@ -155,6 +169,13 @@ fn run_surface_session(
         .and(result)
         .and(cancel_result)
         .and(reader_result)
+}
+
+fn note_target_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Notes launch target is unavailable",
+    )
 }
 
 /// Applies the keys in the order they came. Text that is already waiting is
@@ -440,6 +461,38 @@ impl NotesProductView {
         view.store = Some(store);
         view.reload_notes(None);
         view
+    }
+
+    fn opening_note(
+        locale: Locale,
+        store: Arc<dyn NoteStore>,
+        target: ObjectId,
+    ) -> io::Result<Self> {
+        let mut notes = store.list(false).map_err(|_| note_target_unavailable())?;
+        notes.retain(|summary| !summary.deleted);
+        let mut matches = notes
+            .iter()
+            .enumerate()
+            .filter(|(_, summary)| summary.id == target);
+        let (selected_index, summary) = matches.next().ok_or_else(note_target_unavailable)?;
+        if matches.next().is_some() {
+            return Err(note_target_unavailable());
+        }
+
+        // Resolve the current document again after listing. A retired note may
+        // still have a readable historical revision.
+        let note = store
+            .load(target)
+            .map_err(|_| note_target_unavailable())?
+            .filter(|note| note.id == target && !note.deleted && note.revision == summary.revision)
+            .ok_or_else(note_target_unavailable)?;
+        let mut view = Self::new(locale);
+        view.store = Some(store);
+        view.notes = notes;
+        view.selected_index = selected_index;
+        view.selected_document = Some(note);
+        view.storage_state = ProductStorageState::Ready;
+        Ok(view)
     }
 
     /// Reads the list and selects the note with `wanted`. If there is none, the
@@ -2969,6 +3022,82 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn opening_a_note_selects_only_the_current_live_target() {
+        let store = Arc::new(InMemoryNoteStore::new());
+        let target = NoteDocument::new(ObjectId(1), "Selected", Timestamp(1));
+        let mut target = store.commit(&target, 0).unwrap();
+        let other = NoteDocument::new(ObjectId(2), "Other", Timestamp(2));
+        store.commit(&other, 0).unwrap();
+        target.title = "Current revision".to_owned();
+        let mut target = store.commit(&target, target.revision).unwrap();
+
+        let view = NotesProductView::opening_note(Locale::EnUs, store.clone(), target.id).unwrap();
+        assert_eq!(view.notes[view.selected_index].id, target.id);
+        assert_eq!(view.selected_document.as_ref(), Some(&target));
+
+        let missing = NotesProductView::opening_note(Locale::EnUs, store.clone(), ObjectId(3));
+        assert_eq!(
+            missing.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        target.deleted = true;
+        store.commit(&target, target.revision).unwrap();
+        let deleted = NotesProductView::opening_note(Locale::EnUs, store, target.id);
+        assert_eq!(
+            deleted.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn opening_a_note_does_not_use_a_revision_from_a_stale_listing() {
+        struct StaleListing {
+            store: InMemoryNoteStore,
+            listed: Vec<crate::NoteSummary>,
+        }
+
+        impl NoteStore for StaleListing {
+            fn list(&self, _: bool) -> Result<Vec<crate::NoteSummary>, StoreError> {
+                Ok(self.listed.clone())
+            }
+
+            fn load(&self, id: ObjectId) -> Result<Option<NoteDocument>, StoreError> {
+                self.store.load(id)
+            }
+
+            fn load_revision(
+                &self,
+                _: ObjectId,
+                _: u64,
+            ) -> Result<Option<NoteDocument>, StoreError> {
+                panic!("opening a selected target must not read historical revisions")
+            }
+
+            fn commit(&self, _: &NoteDocument, _: u64) -> Result<NoteDocument, StoreError> {
+                panic!("opening a selected target must not write")
+            }
+        }
+
+        let store = InMemoryNoteStore::new();
+        let original = NoteDocument::new(ObjectId(1), "Selected", Timestamp(1));
+        let mut saved = store.commit(&original, 0).unwrap();
+        let listed = store.list(false).unwrap();
+        saved.deleted = true;
+        store.commit(&saved, saved.revision).unwrap();
+
+        let result = NotesProductView::opening_note(
+            Locale::EnUs,
+            Arc::new(StaleListing { store, listed }),
+            original.id,
+        );
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
 
     struct CountingNoteStore {
         inner: InMemoryNoteStore,

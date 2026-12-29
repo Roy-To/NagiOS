@@ -340,6 +340,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-app-context-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-model",
+ "nagi-persistence-contract",
+]
+
+[[package]]
 name = "nagi-audio"
 version = "0.1.0"
 dependencies = [
@@ -518,6 +526,7 @@ dependencies = [
  "nagi-abi",
  "nagi-account-credential",
  "nagi-action-ipc",
+ "nagi-app-context-contract",
  "nagi-audio",
  "nagi-c2-accepted-connection-proof-contract",
  "nagi-calendar-core",

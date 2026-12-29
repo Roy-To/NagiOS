@@ -6,6 +6,8 @@
 use nagi_model::{AppId, AppSessionId, ExecutionInstanceId, ObjectId};
 use std::num::NonZeroU64;
 
+pub mod checkpoint;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppScope {
     pub profile: NonZeroU64,
