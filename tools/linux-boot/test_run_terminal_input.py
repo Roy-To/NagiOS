@@ -1,10 +1,11 @@
 """Host-only checks for the dedicated Terminal guest runner."""
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import run_terminal_input as subject
 
@@ -22,6 +23,22 @@ def frame(rows):
     return b"P6\n320 200\n255\n" + pixels
 
 
+def desktop_frame(ink, paper, *, title="Minagi", base=None):
+    font = subject.desktop_ascii_glyphs()
+    prefix = b"P6\n320 200\n255\n"
+    pixels = bytearray((base or frame([]))[len(prefix):])
+    for y in range(16):
+        start = y * 320 * 3
+        pixels[start:start + 320 * 3] = paper * 320
+    for index, char in enumerate(title):
+        for row, bits in enumerate(font[char]):
+            for column in range(6):
+                if bits & (1 << (5 - column)):
+                    offset = ((6 + row) * 320 + 8 + 7 * index + column) * 3
+                    pixels[offset:offset + 3] = ink
+    return prefix + pixels
+
+
 class TerminalInputTests(unittest.TestCase):
     def test_witness_must_be_a_terminal_output_row(self):
         font = subject.files_ascii_glyphs()
@@ -35,16 +52,28 @@ class TerminalInputTests(unittest.TestCase):
         ))
         self.assertFalse(subject.terminal_row(b"invalid ppm", font, witness))
 
+    def test_desktop_header_requires_the_brand_in_a_desktop_palette(self):
+        font = subject.desktop_ascii_glyphs()
+        for ink, paper in (
+            (bytes((25, 37, 43)), bytes((232, 239, 239))),
+            (bytes((237, 243, 246)), bytes((11, 17, 26))),
+        ):
+            with self.subTest(ink=ink):
+                self.assertEqual(subject.desktop_header(desktop_frame(ink, paper), font), (ink, paper))
+                self.assertIsNone(subject.desktop_header(desktop_frame(ink, paper, title="Unlock"), font))
+        self.assertIsNone(subject.desktop_header(desktop_frame(subject.INK, subject.PAPER), font))
+
     def test_terminal_disappearance_does_not_prove_desktop_return(self):
-        font = subject.files_ascii_glyphs()
-        desktop = frame([(6, subject.INK, "Nagi OS")])
-        identity = subject.desktop_header(desktop)
-        self.assertIsNotNone(identity)
-        self.assertTrue(subject.desktop_returned(desktop, identity, font))
-        self.assertFalse(subject.desktop_returned(frame([]), identity, font))
-        self.assertFalse(subject.desktop_returned(b"invalid image", identity, font))
-        both = frame([(6, subject.INK, "Nagi OS"), (16, subject.INK, "nsh>")])
-        self.assertFalse(subject.desktop_returned(both, identity, font))
+        desktop_font = subject.desktop_ascii_glyphs()
+        terminal_font = subject.files_ascii_glyphs()
+        ink, paper = bytes((25, 37, 43)), bytes((232, 239, 239))
+        desktop = desktop_frame(ink, paper)
+        expected = (ink, paper)
+        self.assertTrue(subject.desktop_returned(desktop, expected, desktop_font, terminal_font))
+        for unrelated in (frame([]), b"invalid image", desktop_frame(ink, paper, title="Unlock")):
+            self.assertFalse(subject.desktop_returned(unrelated, expected, desktop_font, terminal_font))
+        both = desktop_frame(ink, paper, base=frame([(16, subject.INK, "nsh>")]))
+        self.assertFalse(subject.desktop_returned(both, expected, desktop_font, terminal_font))
 
     def test_listing_after_a_workspace_error_cannot_be_credited(self):
         font = subject.files_ascii_glyphs()
@@ -64,6 +93,94 @@ class TerminalInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(subject.FlowError, "does not contain Terminal"):
                     subject.run(bundle, "source")
                 exercise.assert_not_called()
+
+    def test_both_launch_routes_reuse_data_and_only_create_the_directory_on_first_boot(self):
+        ink, paper = bytes((25, 37, 43)), bytes((232, 239, 239))
+        desktop = desktop_frame(ink, paper)
+        prompt = frame([(4, subject.INK, "nsh>")])
+        echoed = frame([(16, subject.INK, "  terminal-ready")])
+        listed = frame([(28, subject.INK, f"  {subject.ITEM}/")])
+        for route in ("keyboard", "pointer"):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as work:
+                bundle = Path(work)
+                scratch = bundle / "guest"
+                scratch.mkdir()
+                template = b"synthetic Data template"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
+                guests = [Mock(), Mock()]
+                for guest in guests:
+                    guest.boot_media.return_value = ["system", "data"]
+                    guest.ppm_frame.side_effect = [desktop, prompt, echoed, listed, desktop]
+
+                data = scratch / "data.raw"
+
+                def store_witness():
+                    with data.open("ab") as handle:
+                        handle.write(b" plus the first boot's write")
+
+                guests[0].stop.side_effect = store_witness
+                with patch.object(subject, "Guest", side_effect=guests) as guest_factory, \
+                     patch.object(subject, "Flow") as flow:
+                    report = subject.exercise(bundle, scratch, identity, "ja", route)
+
+                flow.assert_called_once_with(bundle, scratch, "ja")
+                flow.return_value.register_and_unlock.assert_called_once_with(guests[0])
+                flow.return_value.unlock.assert_called_once_with(guests[1], "after reboot with the same Data")
+                self.assertEqual(guest_factory.call_args_list, [call(bundle, scratch, 1), call(bundle, scratch, 2)])
+                self.assertEqual(data.read_bytes(), template + b" plus the first boot's write")
+                self.assertEqual(report, {
+                    "boot_media": {
+                        "initial_boot": ["system", "data"],
+                        "same_data_reboot": ["system", "data"],
+                    },
+                    "input_and_reopen": True,
+                })
+                self.assertEqual(guests[0].type.call_args_list, [
+                    call("echo terminal-ready"), call(f"mkdir {subject.ITEM}"), call("ls"), call("exit"),
+                ])
+                self.assertEqual(guests[1].type.call_args_list, [
+                    call("echo terminal-ready"), call("ls"), call("exit"),
+                ])
+                for guest in guests:
+                    guest.stop.assert_called_once_with()
+                    keys = [call("ret")] * guest.type.call_count
+                    if route == "pointer":
+                        guest.move_pointer.assert_called_once_with(*subject.TERMINAL_TILE)
+                        guest.click_pointer.assert_called_once_with()
+                    else:
+                        guest.move_pointer.assert_not_called()
+                        guest.click_pointer.assert_not_called()
+                        keys.insert(0, call("tab", "tab", "tab", "tab", "ret"))
+                    self.assertEqual(guest.keys.call_args_list, keys)
+
+    def test_a_missing_or_replaced_data_copy_prevents_the_second_boot(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace), tempfile.TemporaryDirectory() as work:
+                bundle = Path(work)
+                scratch = bundle / "guest"
+                scratch.mkdir()
+                data = scratch / "data.raw"
+                template = b"synthetic Data template"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
+
+                def change_data_path():
+                    if replace:
+                        next_file = scratch / "replacement.raw"
+                        next_file.write_bytes(template)
+                        next_file.replace(data)
+                    else:
+                        data.unlink()
+
+                with patch.object(subject, "Guest") as guest, \
+                     patch.object(subject, "Flow"), \
+                     patch.object(subject, "wait_for_frame", return_value=True):
+                    guest.return_value.stop.side_effect = change_data_path
+                    with self.assertRaisesRegex(subject.FlowError, "original Terminal Data copy"):
+                        subject.exercise(bundle, scratch, identity, "en", "keyboard")
+                    guest.assert_called_once_with(bundle, scratch, 1)
+                    guest.return_value.stop.assert_called_once()
 
     def test_all_routes_and_locales_are_required_for_success(self):
         with tempfile.TemporaryDirectory() as work:
