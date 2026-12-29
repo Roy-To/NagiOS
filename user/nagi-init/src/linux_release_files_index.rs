@@ -92,7 +92,10 @@ fn read_committed_candidates(
     visibility: impl VisibilityFilter,
 ) -> io::Result<Option<CommittedFilesCandidates>> {
     match root.with_search_index_directory(|index| {
-        let backend = GuestSnapshotBackend::new(FilesIndexSnapshot(index));
+        let backend =
+            GuestSnapshotBackend::reopen_fenced(FilesIndexSnapshot(index)).map_err(|error| {
+                io::Error::other(format!("could not settle Files search index: {error:?}"))
+            })?;
         let (search, generation) = SearchService::open_with_committed_generation(
             backend,
             FilesIndexVisibility(visibility),
@@ -130,8 +133,8 @@ fn commit_index_records(
     let bytes = encode_metadata_records(records)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
     root.with_search_index_directory(|index| {
-        GuestSnapshotBackend::new(FilesIndexSnapshot(index))
-            .write_snapshot(&bytes)
+        GuestSnapshotBackend::reopen_fenced(FilesIndexSnapshot(index))
+            .and_then(|mut backend| backend.write_snapshot(&bytes))
             .map_err(|error| {
                 io::Error::other(format!("could not commit Files search index: {error:?}"))
             })

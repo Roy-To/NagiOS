@@ -355,6 +355,43 @@ fn semantic_store_and_direct_backend_block_uncertain_commits() {
 }
 
 #[test]
+fn reopening_fences_the_previous_manifest_before_loading_or_selecting_a_slot() {
+    let files = Files::new();
+    let mut previous = GuestSnapshotBackend::new(files.clone());
+    previous.write_snapshot(b"confirmed").unwrap();
+    files.arm(Fault::ManifestAfter);
+    assert_eq!(
+        previous.write_snapshot(b"pending"),
+        Err(BackendError::RecoveryRequired)
+    );
+    drop(previous);
+
+    let image = files.image();
+    assert_ne!(image.0, image.1);
+    let (writes, removes, flushes) = files.effects();
+    files.0.lock().unwrap().deny_flush = true;
+    assert!(matches!(
+        GuestSnapshotBackend::reopen_fenced(files.clone()),
+        Err(BackendError::RecoveryRequired)
+    ));
+    assert_eq!(files.image(), image);
+    assert_eq!(files.effects(), (writes, removes, flushes + 1));
+
+    files.0.lock().unwrap().deny_flush = false;
+    let mut recovered = GuestSnapshotBackend::reopen_fenced(files.clone()).unwrap();
+    assert_eq!(files.image(), (image.0, image.0));
+    assert_eq!(
+        recovered.load_committed_snapshot().unwrap(),
+        Some((2, b"pending".to_vec()))
+    );
+    recovered.write_snapshot(b"confirmed next").unwrap();
+    assert_eq!(
+        recovered.load_committed_snapshot().unwrap(),
+        Some((3, b"confirmed next".to_vec()))
+    );
+}
+
+#[test]
 fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation() {
     fn restart(files: &Files) -> GuestSnapshotBackend<Files> {
         // Discard volatile writes without giving the old backend a recovery flush.

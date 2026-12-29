@@ -88,6 +88,14 @@ impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
         }
     }
 
+    /// Reopen a store after a prior instance may have left a visible but
+    /// unsynced manifest. The caller must hold exclusive ownership from this
+    /// fence through slot selection and any subsequent commit.
+    pub fn reopen_fenced(mut files: F) -> Result<Self, BackendError> {
+        files.flush().map_err(|_| BackendError::RecoveryRequired)?;
+        Ok(Self::new(files))
+    }
+
     /// Consume the backend, including its local recovery latch. The owner must
     /// preserve any unresolved recovery requirement when reusing the store.
     pub fn into_file_store(self) -> F {
