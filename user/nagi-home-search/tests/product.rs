@@ -248,6 +248,24 @@ fn an_owner_listing_that_is_unavailable_is_not_an_empty_list() {
     }
 }
 
+// The app launch fixtures answer resource searches with an empty result.
+fn next_app_operation(end: &mut OwnerEnd, socket: &mut UnixStream) -> HomeOperation {
+    loop {
+        match end.receive(socket).unwrap() {
+            HomeOperation::Search { .. } => end
+                .reply(
+                    socket,
+                    &HomeResult::Found {
+                        items: Vec::new(),
+                        unavailable: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            operation => return operation,
+        }
+    }
+}
+
 #[test]
 fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
     let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
@@ -262,7 +280,7 @@ fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
         )
         .unwrap();
         assert_eq!(
-            end.receive(&mut pidd_one).unwrap(),
+            next_app_operation(&mut end, &mut pidd_one),
             HomeOperation::OpenApp {
                 id: "org.nagi.files".to_owned(),
             }
@@ -419,7 +437,7 @@ fn owner_that_never_answers_an_open(
             owner_app("org.nagi.files", "Files"),
         ];
         end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
-        let open = end.receive(&mut pid_one).unwrap();
+        let open = next_app_operation(&mut end, &mut pid_one);
         assert!(matches!(open, HomeOperation::OpenApp { .. }));
         asked.send(()).unwrap();
         match silence {
@@ -989,7 +1007,7 @@ fn open_search_result_after_list_refresh(pointer: bool) {
     }
     let id = "org.nagi.files".to_owned();
     assert_eq!(
-        end.receive(&mut pid_one).unwrap(),
+        next_app_operation(&mut end, &mut pid_one),
         HomeOperation::OpenApp { id }
     );
     end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
@@ -1513,7 +1531,7 @@ fn assert_pointer_open_after_search_refusal(retry_same_app: bool) {
             (next_app, HomeResult::OpenAccepted),
         ] {
             assert_eq!(
-                end.receive(&mut pid_one).unwrap(),
+                next_app_operation(&mut end, &mut pid_one),
                 HomeOperation::OpenApp { id: id.to_owned() }
             );
             end.reply(&mut pid_one, &result).unwrap();
@@ -1651,7 +1669,7 @@ fn late_home_owner_listing_populates_only_the_current_search_query() {
     desktop.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 640) - 2);
     desktop.frame();
     assert_eq!(
-        end.receive(&mut pid_one).unwrap(),
+        next_app_operation(&mut end, &mut pid_one),
         HomeOperation::OpenApp {
             id: "org.nagi.notes".to_owned()
         }

@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nagi_home_owner_channel::{HomeEnd, HomeOperation, HomeResult};
+use nagi_home_owner_channel::{FoundItem, HomeEnd, HomeOperation, HomeResult, SearchTarget};
 use nagi_model::AppId;
 
 use super::{registered_apps, Incoming, RegisteredApps};
 use crate::registry::AppDescriptor;
+use crate::search::SearchRequestId;
 use crate::{AppRegistry, RegistryError};
 
 /// How long Home waits for the app list. The first wait counts from the start
@@ -29,6 +30,8 @@ const LIST_LIMIT: Duration = Duration::from_secs(2);
 /// Longer than PID 1 may take, so Home does not report an open that PID 1
 /// accepted in time as failed.
 const OPEN_LIMIT: Duration = Duration::from_secs(3);
+// Both resource providers have a two-second budget plus reply delivery.
+const SEARCH_LIMIT: Duration = Duration::from_secs(5);
 
 /// What came of one request. Any error has ended the channel.
 pub(super) type Answer = io::Result<HomeResult>;
@@ -37,6 +40,11 @@ pub(super) enum Event {
     /// The registry now has the list, or has none to give.
     AppsSettled,
     ActivitySettled(Option<u64>),
+    SearchSettled {
+        request: SearchRequestId,
+        items: Vec<FoundItem>,
+        unavailable: Vec<SearchTarget>,
+    },
     Opened,
     NotOpened(AppId),
 }
@@ -50,6 +58,7 @@ struct Request {
 enum Waiting {
     Apps,
     Activity,
+    Search(SearchRequestId),
     Open(AppId),
 }
 
@@ -140,6 +149,10 @@ impl OwnerLink {
         self.waiting.is_some()
     }
 
+    pub(super) fn is_searching_resources(&self) -> bool {
+        matches!(self.waiting, Some(Waiting::Search(_)))
+    }
+
     /// Whether the list was asked for. It is not when it is known already, or
     /// when the owner cannot be asked.
     pub(super) fn ask_for_apps(&mut self) -> bool {
@@ -186,6 +199,37 @@ impl OwnerLink {
         asked
     }
 
+    pub(super) fn ask_for_resources(&mut self, request: SearchRequestId, text: String) -> bool {
+        let targets = [SearchTarget::Files, SearchTarget::Notes]
+            .into_iter()
+            .filter(|target| {
+                self.apps
+                    .identifier(AppId::from_identifier(target.owner_app_id().as_bytes()))
+                    .is_some()
+            })
+            .collect::<Vec<_>>();
+        !targets.is_empty()
+            && self.ask(
+                HomeOperation::Search { text, targets },
+                Instant::now() + SEARCH_LIMIT,
+                Waiting::Search(request),
+            )
+    }
+
+    pub(super) fn ask_to_open_resource(&mut self, item: &FoundItem) -> bool {
+        let target = item.kind.target();
+        let asked = self.ask(
+            HomeOperation::OpenSearchObject {
+                target,
+                object_id: item.object_id.clone(),
+            },
+            Instant::now() + OPEN_LIMIT,
+            Waiting::Open(AppId::from_identifier(target.owner_app_id().as_bytes())),
+        );
+        self.open_unanswered |= asked;
+        asked
+    }
+
     fn ask(&mut self, operation: HomeOperation, deadline: Instant, waiting: Waiting) -> bool {
         let request = Request {
             operation,
@@ -214,6 +258,17 @@ impl OwnerLink {
                 _ => None,
             };
             return Event::ActivitySettled(event);
+        }
+        if let Some(Waiting::Search(request)) = waiting {
+            let (items, unavailable) = match answer {
+                Ok(HomeResult::Found { items, unavailable }) => (items, unavailable),
+                _ => (Vec::new(), Vec::new()),
+            };
+            return Event::SearchSettled {
+                request,
+                items,
+                unavailable,
+            };
         }
         let Some(Waiting::Open(app_id)) = waiting else {
             if let Ok(HomeResult::Apps { apps }) = answer {
