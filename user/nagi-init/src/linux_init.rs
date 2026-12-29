@@ -15573,7 +15573,7 @@ mod linux_process_resource_tests {
     #[test]
     fn shared_reaper_races_lifecycle_and_idle_wait_with_mixed_out_of_order_children() {
         let _idle_reaper = IdleReaperGuard::start();
-        let first_image = endpoint_writer_elf_with_exit_code(17);
+        let first_image = endpoint_writer_elf_with_exit_code(0);
         let second_image = endpoint_writer_elf_with_exit_code(29);
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
         let first_pid = table
@@ -15588,13 +15588,15 @@ mod linux_process_resource_tests {
                 no_revoke,
             )
             .unwrap();
+        let mut optional = launch_for_service(
+            "tracked-second",
+            &second_image,
+            ProcessEndpointPolicy::InheritedPeerChannel,
+        );
+        optional.required = false;
         let second_pid = table
             .spawn(
-                launch_for_service(
-                    "tracked-second",
-                    &second_image,
-                    ProcessEndpointPolicy::InheritedPeerChannel,
-                ),
+                optional,
                 || false,
                 |_| Ok(TEST_RECORD + 1),
                 no_revoke,
@@ -15636,13 +15638,16 @@ mod linux_process_resource_tests {
                         exit_code: Some(29),
                         signal: None,
                     },
-                required: true,
+                required: false,
             } => {}
             _ => panic!("out-of-order tracked child status was misrouted"),
         }
         assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
         assert_eq!(table.active_len(), 1);
+        assert_eq!(table.live_record(second_pid), None);
 
+        // Prove the required peer still exchanges messages and exits
+        // normally after the optional child's exact nonzero exit.
         first_endpoint.write_all(b"R").unwrap();
         first_endpoint.read_exact(&mut marker).unwrap();
         assert_eq!(&marker, b"READY");
@@ -15652,7 +15657,7 @@ mod linux_process_resource_tests {
                 service: "tracked-first",
                 status:
                     ServiceExitStatus {
-                        exit_code: Some(17),
+                        exit_code: Some(0),
                         signal: None,
                     },
                 required: true,
