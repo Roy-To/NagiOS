@@ -119,6 +119,27 @@ class SameBootEvidenceTests(unittest.TestCase):
         self.assertFalse(run.checks["host QEMU RSS is bounded within one boot"])
         self.assertFalse(run.checks["host QEMU descriptors return to their baseline"])
 
+    def test_descriptor_kind_changes_can_be_visible_with_a_stable_total(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 1)
+        guest = Mock(last=b"desktop")
+        guest.settle.side_effect = [b"app", b"desktop"] * 12
+        run.start = Mock(return_value=(guest, {}))
+        samples = ([(100, {"pipe": 2, "socket": 1})] * 9
+                   + [(100, {"pipe": 1, "socket": 2})] * 4)
+        with patch("run_main_image_longrun.qemu_resources", side_effect=samples):
+            run.same_boot_part()
+        self.assertTrue(run.checks["host QEMU descriptors return to their baseline"])
+        self.assertEqual(run.same_boot_descriptor_trends(), {
+            "pipe": {"early_median": 2, "late_counts": [1, 1, 1, 1]},
+            "socket": {"early_median": 1, "late_counts": [2, 2, 2, 2]},
+        })
+
+    def test_descriptor_kind_trends_require_both_complete_windows(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 1)
+        run.same_boot_samples = [{"cycle": cycle, "rss_kib": 100, "open_fds": 1,
+                                  "fd_kinds": {"socket": 1}} for cycle in range(12)]
+        self.assertIsNone(run.same_boot_descriptor_trends())
+
 
 class LongRunBootTests(unittest.TestCase):
     def test_registration_failure_reaps_guest_and_keeps_original_error(self):

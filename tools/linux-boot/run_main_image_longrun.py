@@ -405,6 +405,22 @@ class LongRun:
             and late_descriptors[-1] <= descriptor_baseline
         )
 
+    def same_boot_descriptor_trends(self) -> dict | None:
+        if [sample["cycle"] for sample in self.same_boot_samples] != list(range(13)):
+            return None
+        early = [sample["fd_kinds"] for sample in self.same_boot_samples[4:8]]
+        late = [sample["fd_kinds"] for sample in self.same_boot_samples[9:13]]
+        kinds = sorted({kind for counts in early + late for kind in counts})
+        # Category changes can be hidden by the total. Keep this diagnostic
+        # separate from the existing pass/fail check on total descriptors.
+        return {
+            kind: {
+                "early_median": statistics.median(counts.get(kind, 0) for counts in early),
+                "late_counts": [counts.get(kind, 0) for counts in late],
+            }
+            for kind in kinds
+        }
+
     def run(self, expected_source: str, *, measure_same_boot: bool = False) -> dict:
         s = self.s
         s.run.mkdir(mode=0o700, parents=True)
@@ -440,6 +456,9 @@ class LongRun:
             if measure_same_boot:
                 result["same_boot_host_qemu_samples"] = self.same_boot_samples
                 result["same_boot_workload"] = "desktop_activation_and_return"
+                trends = self.same_boot_descriptor_trends()
+                if trends is not None:
+                    result["same_boot_host_qemu_fd_kind_trends"] = trends
             for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
                 (s.run / leftover).unlink(missing_ok=True)
             for log in s.run.glob("serial-boot*.log"):
