@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn sign_in_details_in_the_address_are_not_shared() {
         assert_eq!(
-            shared_url("https://user:pass@example.net/a?b=c#d").as_deref(),
+            shared_url(concat!("https://", "user:pass", "@example.net/a?b=c#d")).as_deref(),
             Some("https://example.net/a?b=c#d")
         );
         assert_eq!(

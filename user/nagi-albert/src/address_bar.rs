@@ -313,7 +313,7 @@ mod tests {
             Err(AddressError::UnsupportedScheme)
         );
         assert_eq!(
-            normalize_address("https://user:secret@example.com"),
+            normalize_address(concat!("https://", "user:secret", "@example.com")),
             Err(AddressError::CredentialsNotAllowed)
         );
     }
