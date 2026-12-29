@@ -310,7 +310,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M19.01 | 一部 | 固定 `f94fe25a` の統合Hostでは日本語の完全一致が前方・部分一致より先に並び、型付き操作で同じFiles資源の内容を読めた。[Files専用の英語開発ゲスト票](https://github.com/Roy-To/NagiOS/actions/runs/52433258966/artifacts/18109062310)（候補 `cea9d139`、attempt 1）では、同意後に既知の合成フォルダ名を検索し、一致候補の表示と非一致時の空結果を確認 | Linux製品で日本語の完全一致と検索結果を開く操作、Home Searchの実providerを確認する |
 | M19.02 | 一部 | `notes_search_policy_filters_before_candidate_text_is_returned`、`files_search_respects_the_service_capability_authorizer` | 存在そのものが漏れないことを target で確かめる |
-| M19.03 | 一部 | `files_rename_trash_and_restore_replace_search_candidates`、`notes_update_and_delete_replace_search_candidates` | target での差分更新 |
+| M19.03 | 一部 | `files_rename_trash_and_restore_replace_search_candidates`、`notes_update_and_delete_replace_search_candidates`。[固定Files検索の開発ゲスト票](https://github.com/Roy-To/NagiOS/actions/runs/52433258966/artifacts/18109062310)（`cea9d139`、attempt 1）で、改名前の結果の消失、改名後の一致、ごみ箱中の除外、復元後の再表示を確認 | 製品の共有索引で、Files と Notes の変更が反映されることを確かめる |
 | M19.04 | 一部 | `activity_and_checkpoint_results_keep_distinct_canonical_identity` | 時間で絞る照会の試験 |
 | M19.05 | 一部 | `apps/nagi-files` の `workspace_action_adds_a_reference_without_moving_the_file` | 検索基盤の Workspace として target で確かめる |
 | M19.06 | ある（Host のみ） | `user/nagi-search` の `basic_lexical_search_works_when_the_semantic_provider_is_disabled` が、埋め込み provider の Unavailable と lexical 検索の成功を同じ試験で確かめる（#1181。実行: L） | なし（Host のみ） |
@@ -355,12 +355,12 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M23.01 | 一部 | `apps/nagi-files`（Host）。起動試験では、作成（フォルダ、B1）と、edits の場面の名前の変更・ごみ箱へ移す・復元（B2）を、Data から読み戻して target で確かめた | 複製・移動・完全削除を target で確かめる（複製は #1109 で製品の画面に出たが、起動試験にはない） |
+| M23.01 | 一部 | 開発起動でフォルダ作成（B1）、改名・ごみ箱・復元（B2）を Data から読戻し。[固定Files複製・移動の開発ゲスト票](https://github.com/Roy-To/NagiOS/actions/runs/52160927660/artifacts/17997370526)（`3fd0c26c`、attempt 1）で複製の別 inode と移動前後のパスを確認 | 通常の確認画面で完全削除を拒否した場合の保持と、承認後の対象だけの消失を、停止後の同じ Data で確かめる |
 | M23.02 | ある | `permanent_delete_requires_a_bound_one_use_confirmation`、`sandbox_permanent_delete_requires_confirmation_and_removes_trash_data`（実行: CI） | なし（Host のみ） |
-| M23.03 | 一部 | `memory_copy_move_and_rename_preserve_expected_identity` | target での確認 |
+| M23.03 | 一部 | `memory_copy_move_and_rename_preserve_expected_identity`。[固定Files複製・移動の開発ゲスト票](https://github.com/Roy-To/NagiOS/actions/runs/52160927660/artifacts/17997370526)（`3fd0c26c`、attempt 1）で同一 ext4 ボリューム内の移動前後の inode 一致を確認 | Linux 製品で対象の型付き資源 ID が移動後も一致することを確認する |
 | M23.04 | ある（Host のみ） | `apps/nagi-files/tests/context_handoff.rs` の `files_selection_requires_owner_mapping_and_a_fresh_context_read_grant` が、mapped resource だけを publish し、unmapped を拒否し、再起動後の stale execution を拒否し、新しい grant で再取得できることを1/1で確かめる（実行: H） | なし（Host のみ） |
 | M23.05 | ある | `workspace_action_adds_a_reference_without_moving_the_file`（実行: CI） | なし（Host のみ） |
-| M23.06 | 一部 | `search_filters_inaccessible_resources_and_keeps_metadata_only_results` | target での確認 |
+| M23.06 | 一部 | `search_filters_inaccessible_resources_and_keeps_metadata_only_results`。[固定Files検索の開発ゲスト票](https://github.com/Roy-To/NagiOS/actions/runs/52433258966/artifacts/18109062310)（`cea9d139`、attempt 1）では、拒否後の結果非表示、許可後の表示、同じ Files 起動での再検索、別の Files 起動での再同意を確認 | ログアウト・OS 再起動後の再同意と、別プロファイルから資源の存在が漏れないことを Linux 製品で確かめる |
 | M23.07 | 一部 | `activity_and_wayback_hooks_receive_transaction_and_truthful_reversibility`、`agent_mutation_fails_closed_when_activity_is_unavailable` | target での確認 |
 | M23.08 | 一部 | `checkpoint_failure_is_visible_and_does_not_fake_checkpoint_success`、`files_read_authorized_rename_captures_a_real_wayback_snapshot` | target での確認 |
 
