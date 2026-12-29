@@ -793,6 +793,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn home_and_search_list_and_open_only_apps_returned_by_the_owner() {
+        use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+
+        let (home, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (sender, answers) = mpsc::sync_channel(4);
+        let owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut end = OwnerEnd::new();
+        let receive = |session: &mut Session| {
+            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected an owner answer");
+            };
+            session.receive_answer(answer)
+        };
+
+        assert!(session.settle().is_none());
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        assert!(session.settle().is_none());
+        assert!(session.home.frame().rows.is_empty());
+
+        let app_id = "org.nagi.registry-fixture";
+        let app_name = "Registry Example";
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![HomeApp::from_manifest(app_id, app_name.as_bytes())],
+            },
+        )
+        .unwrap();
+        assert_eq!(receive(&mut session), None);
+        assert!(session.settle().is_some());
+
+        let home = session.home.frame();
+        assert_eq!(home.rows.len(), 1);
+        assert_eq!(
+            home.rows[0].app_id,
+            AppId::from_identifier(app_id.as_bytes())
+        );
+        assert_eq!(home.rows[0].name, app_name);
+
+        assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+        for letter in "registry".chars() {
+            assert_eq!(session.apply_to_search(Press::Text(letter)), None);
+        }
+        assert!(session.settle().is_some());
+        let search = session.search.as_ref().unwrap().frame();
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(search.rows[0].title, app_name);
+        assert!(search.rows[0].can_open);
+
+        assert_eq!(
+            session.apply_to_search(Press::Navigation(KeyCode::ArrowDown)),
+            None
+        );
+        assert!(session.settle().is_some());
+        assert_eq!(
+            session.apply_to_search(Press::Navigation(KeyCode::Enter)),
+            None
+        );
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: app_id.to_owned()
+            }
+        );
+        end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+        assert_eq!(receive(&mut session), Some(SessionEnd::Opened));
+        assert!(!session.owner.take().unwrap().finish());
+    }
+
+    #[test]
     fn search_opens_only_the_activity_event_projected_by_the_owner() {
         use nagi_home_owner_channel::{HomeOperation, HomeResult, OwnerEnd};
 
