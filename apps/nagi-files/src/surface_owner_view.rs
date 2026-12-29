@@ -2295,7 +2295,7 @@ mod tests {
                         contents: b"second report".to_vec(),
                     },
                 ),
-                ("first-report", 1, Reply::Rejected),
+                ("reports/…", 1, Reply::Rejected),
             ] {
                 let Request::Search { query } = read_message(&mut owner, MAX_REQUEST).unwrap()
                 else {
@@ -2310,12 +2310,15 @@ mod tests {
                         kind: crate::owner_channel::Kind::File,
                         size: Some(0),
                     };
-                let hits = Reply::SearchResults {
-                    entries: vec![
+                let entries = if id == 1 {
+                    vec![make_entry(ResourceId(1), "…", "reports")]
+                } else {
+                    vec![
                         make_entry(ResourceId(1), "first-report", ""),
                         make_entry(ResourceId(2), "second-report", "nested"),
-                    ],
+                    ]
                 };
+                let hits = Reply::SearchResults { entries };
                 owner
                     .write_all(&encode_message(&hits, MAX_REPLY).unwrap())
                     .unwrap();

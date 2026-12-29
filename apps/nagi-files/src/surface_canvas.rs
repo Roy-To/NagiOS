@@ -162,14 +162,15 @@ fn text_scale(typography: TypeRole) -> i32 {
 }
 
 /// A clipped path is actionable only if the caption paints part of its
-/// basename. A painted parent or an ellipsis cannot identify the file.
+/// basename. The ellipsis appended by the painter is separate from that
+/// prefix, so an ellipsis in the actual filename can still be selected.
 pub(crate) fn caption_shows_filename(path: &str, width: i32) -> bool {
     let filename_start = path.rfind('/').map_or(0, |slash| slash + 1);
     let (shown, _) = fit_line(path, width / text_scale(TypeRole::Caption));
     shown.get(filename_start..).is_some_and(|filename| {
-        filename.chars().any(|character| {
-            character != ELLIPSIS && glyph(character).rows.iter().any(|&row| row != 0)
-        })
+        filename
+            .chars()
+            .any(|character| glyph(character).rows.iter().any(|&row| row != 0))
     })
 }
 
@@ -515,11 +516,15 @@ mod tests {
     fn filename_visibility_matches_the_rendered_caption_prefix() {
         use super::{caption_shows_filename, glyph, ELLIPSIS};
 
+        let ellipsis = ELLIPSIS.to_string();
+        let width = i32::from(glyph(ELLIPSIS).width);
+        assert!(crate::FileName::parse(&ellipsis).is_ok());
+        assert_ne!(paint(&ellipsis, width), paint("", width));
+        assert!(caption_shows_filename(&ellipsis, width));
+
         for name in ["report.txt", "報告.txt"] {
             assert_eq!(paint(name, 1), paint("", 1));
             assert!(!caption_shows_filename(name, 1));
-            let ellipsis = ELLIPSIS.to_string();
-            let width = i32::from(glyph(ELLIPSIS).width);
             assert_eq!(paint(name, width), paint(&ellipsis, width));
             assert!(!caption_shows_filename(name, width));
             assert!(caption_shows_filename(name, 100));
