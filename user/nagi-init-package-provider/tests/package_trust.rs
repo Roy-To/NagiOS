@@ -767,6 +767,24 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
 
 #[test]
 fn persistent_update_retry_keeps_the_old_generation_until_the_index_commits() {
+    assert_persistent_update_retry(|_, _, _| {});
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_reclaims_interrupted_update_before_the_same_signed_update_retries() {
+    assert_persistent_update_retry(|blobs, digest, mut staged| {
+        blobs.reclaim_unreferenced_at_boot().unwrap();
+        assert!(matches!(
+            blobs.read_immutable(digest, &mut staged),
+            Err(nagi_init_package_provider::package_trust::InstalledPackageBlobError::Unavailable)
+        ));
+    });
+}
+
+fn assert_persistent_update_retry(
+    before_restore: impl FnOnce(&LinuxInstalledPackagePersistence, &[u8; 32], Vec<u8>),
+) {
     let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
     let trusted_key = key.verifying_key().to_bytes();
     let previous = signed_package(MANIFEST, &key);
@@ -800,6 +818,7 @@ fn persistent_update_retry_keeps_the_old_generation_until_the_index_commits() {
 
     let mut blobs = persistence.open_adapter();
     let mut index = persistence.open_adapter();
+    before_restore(&blobs, &update_digest, vec![0; update.len()]);
     let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
         Some(&trusted_key),
         policy,
@@ -809,7 +828,7 @@ fn persistent_update_retry_keeps_the_old_generation_until_the_index_commits() {
     .unwrap();
     assert_eq!(
         owner.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
-        Ok(previous)
+        Ok(previous.clone())
     );
     assert_eq!(durable_index_snapshot(&persistence), before);
 
@@ -820,9 +839,32 @@ fn persistent_update_retry_keeps_the_old_generation_until_the_index_commits() {
     let committed = records.into_iter().flatten().next().unwrap();
     assert_eq!(committed.generation(), 2);
     assert_eq!(committed.signed_package_sha256(), &update_digest);
+    drop((owner, blobs, index));
+
+    let blobs = persistence.open_adapter();
+    let index = persistence.open_adapter();
+    let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trusted_key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .expect("restore the committed update after another reopen");
+    let installed = reopened
+        .read_installed_system_service_package(b"org.nagi.fixture", &blobs)
+        .unwrap();
+    assert_eq!(installed, update);
+    let captured = reopened
+        .capture_for_system_service(&installed, b"org.nagi.fixture")
+        .unwrap();
+    assert_eq!(captured.generation(), 2);
+    assert_eq!(captured.signed_package_sha256(), &update_digest);
+    assert!(reopened
+        .lease_for_system_service_dispatch(&captured)
+        .is_ok());
     assert_eq!(
-        owner.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
-        Ok(update)
+        reopened.capture(&previous, b"org.nagi.fixture"),
+        Err(PackageServiceSessionOwnerError::InstalledPackageBytesMismatch)
     );
 }
 
