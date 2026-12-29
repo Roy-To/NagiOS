@@ -5,12 +5,14 @@ use std::{io, os::unix::net::UnixStream};
 use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, VerticalWheel};
 use nagi_ui::{ColorRole, TypeRole};
 
-use crate::key_input::{BrokeredFilesKeyAction, FilesKeyAction, FilesKeys};
+use crate::key_input::{
+    BrokeredFilesKeyAction, FilesKeyAction, FilesKeys, DOWN, ENTER, ESC, KEYPAD_ENTER, UP,
+};
 use crate::localization::Locale;
 use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
 use crate::{
-    FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, ResourceId, TrashEntry,
-    ViewLoadState,
+    EntryKind, FileEntry, FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, ResourceId,
+    TrashEntry, ViewLoadState,
 };
 
 use super::InputDisposition;
@@ -32,7 +34,9 @@ pub(super) struct OwnerView {
     focus_generation: Option<u64>,
     trash: Vec<TrashEntry>,
     preview: Vec<String>,
-    search_results: Option<Vec<String>>,
+    search_results: Option<Vec<FileEntry>>,
+    search_focus: Option<usize>,
+    search_rows: Vec<(usize, FilesCanvasRect)>,
     rejected: bool,
     reconciliation_required: bool,
     copy_conflict: bool,
@@ -55,6 +59,8 @@ impl OwnerView {
             trash: Vec::new(),
             preview: Vec::new(),
             search_results: None,
+            search_focus: None,
+            search_rows: Vec::new(),
             rejected: false,
             reconciliation_required: false,
             copy_conflict: false,
@@ -173,6 +179,7 @@ impl OwnerView {
             || width < POINTER_FULL_WIDTH
             || self.keys.name_input().is_some()
             || self.keys.in_trash()
+            || self.search_results.is_some()
         {
             1
         } else {
@@ -209,6 +216,34 @@ impl OwnerView {
                 locale,
                 &[(crate::key_input::ESC, "files.pointer.close", true)],
             );
+            return;
+        }
+        if self.search_results.is_some() {
+            let focused = self.search_focus.is_some()
+                && self
+                    .search_rows
+                    .iter()
+                    .any(|(row, _)| Some(*row) == self.search_focus);
+            let controls = [
+                (ESC, "files.pointer.back", true),
+                (
+                    UP,
+                    "files.pointer.previous_item",
+                    !self.search_rows.is_empty(),
+                ),
+                (
+                    DOWN,
+                    "files.pointer.next_item",
+                    !self.search_rows.is_empty(),
+                ),
+                (ENTER, "files.pointer.open", focused),
+            ];
+            let count = if width < POINTER_FULL_WIDTH {
+                1
+            } else {
+                controls.len()
+            };
+            self.draw_pointer_row(canvas, width, y, locale, &controls[..count]);
             return;
         }
         if width < POINTER_FULL_WIDTH {
@@ -464,6 +499,9 @@ impl OwnerView {
                             pressed: true,
                         },
                     }
+                } else if let Some(index) = self.search_row_at(x, y) {
+                    self.search_focus = Some(index);
+                    return Ok(InputDisposition::StateChanged);
                 } else if let Some(id) = self.trash_row_at(x, y) {
                     let result = self.select_trash_row(id);
                     if result == InputDisposition::StateChanged {
@@ -481,6 +519,11 @@ impl OwnerView {
             pressed: true,
         } = &kind
         {
+            if self.search_results.is_some()
+                && matches!(*code, ESC | UP | DOWN | ENTER | KEYPAD_ENTER)
+            {
+                return self.search_result_key(*code);
+            }
             if self.keys.name_input().is_none() && !self.keys.in_trash() {
                 let focused_row = app
                     .state
@@ -521,7 +564,7 @@ impl OwnerView {
         self.resource_scroll = None;
         self.wheel = VerticalWheel::default();
         self.preview.clear();
-        self.search_results = None;
+        self.clear_search_results();
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -565,7 +608,7 @@ impl OwnerView {
             (None, Some(cursor))
         };
         self.preview.clear();
-        self.search_results = None;
+        self.clear_search_results();
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -599,6 +642,85 @@ impl OwnerView {
         })
     }
 
+    fn search_row_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.search_results.as_ref()?;
+        self.search_rows.iter().find_map(|&(index, rect)| {
+            ((rect.x..rect.x + rect.width).contains(&x)
+                && (rect.y..rect.y + rect.height).contains(&y))
+            .then_some(index)
+        })
+    }
+
+    fn search_result_key(&mut self, code: u16) -> io::Result<InputDisposition> {
+        if code == ESC {
+            self.clear_search_results();
+            return Ok(InputDisposition::StateChanged);
+        }
+        if matches!(code, UP | DOWN) {
+            let next = if code == UP {
+                self.search_rows
+                    .iter()
+                    .rev()
+                    .find(|(index, _)| self.search_focus.is_none_or(|focus| *index < focus))
+            } else {
+                self.search_rows
+                    .iter()
+                    .find(|(index, _)| Some(*index) > self.search_focus)
+            };
+            if let Some(&(index, _)) = next {
+                self.search_focus = Some(index);
+                return Ok(InputDisposition::StateChanged);
+            }
+            return Ok(InputDisposition::Unchanged);
+        }
+        let Some(index) = self
+            .search_focus
+            .filter(|index| self.search_rows.iter().any(|(row, _)| row == index))
+        else {
+            return Ok(InputDisposition::Unchanged);
+        };
+        let entry = self
+            .search_results
+            .as_ref()
+            .and_then(|results| results.get(index))
+            .ok_or_else(unexpected)?;
+        let reference = Reference {
+            location: entry.child_location().as_str().to_owned(),
+            id: entry.id.to_string(),
+        };
+        self.clear_search_results();
+        self.preview.clear();
+        match self.open_preview(reference) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => self.rejected = true,
+            Err(error) => return Err(error),
+        }
+        Ok(InputDisposition::StateChanged)
+    }
+
+    fn clear_search_results(&mut self) {
+        self.search_results = None;
+        self.search_focus = None;
+        self.search_rows.clear();
+    }
+
+    fn open_preview(&mut self, resource: Reference) -> io::Result<()> {
+        let Reply::Read { contents } = self.request(Request::Read { resource })? else {
+            return Err(unexpected());
+        };
+        self.preview = String::from_utf8_lossy(&contents)
+            .lines()
+            .take(7)
+            .map(|line| {
+                line.chars()
+                    .filter(|character| !character.is_control())
+                    .take(100)
+                    .collect()
+            })
+            .collect();
+        Ok(())
+    }
+
     fn select_trash_row(&mut self, id: ResourceId) -> InputDisposition {
         if self.keys.select_trash(&self.trash, id) {
             self.rejected = false;
@@ -630,7 +752,7 @@ impl OwnerView {
         };
         app.state.select(id, false).map_err(|_| unexpected())?;
         self.preview.clear();
-        self.search_results = None;
+        self.clear_search_results();
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -658,12 +780,13 @@ impl OwnerView {
                 else {
                     return Err(unexpected());
                 };
+                self.search_focus = None;
+                self.search_rows.clear();
                 self.search_results = Some(
                     entries
                         .into_iter()
                         .map(|entry| entry.into_file())
-                        .map(|entry| entry.map(|entry| entry.child_location().as_str().to_owned()))
-                        .collect::<io::Result<Vec<_>>>()?,
+                        .collect::<io::Result<_>>()?,
                 );
                 return Ok(());
             }
@@ -715,25 +838,7 @@ impl OwnerView {
                 FilesKeyAction::RejectSymlink => {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
-                FilesKeyAction::OpenFile => {
-                    let Reply::Read { contents } = self.request(Request::Read {
-                        resource: reference()?,
-                    })?
-                    else {
-                        return Err(unexpected());
-                    };
-                    self.preview = String::from_utf8_lossy(&contents)
-                        .lines()
-                        .take(7)
-                        .map(|line| {
-                            line.chars()
-                                .filter(|character| !character.is_control())
-                                .take(100)
-                                .collect()
-                        })
-                        .collect();
-                    return Ok(());
-                }
+                FilesKeyAction::OpenFile => return self.open_preview(reference()?),
                 FilesKeyAction::CreateFolder(name) => Request::Create {
                     parent: app.state.location.as_str().to_owned(),
                     name: name.as_str().to_owned(),
@@ -855,7 +960,9 @@ impl OwnerView {
         locale: Locale,
     ) -> i32 {
         self.trash_pointer_rows.clear();
+        self.search_rows.clear();
         let mut drawn_trash = Vec::new();
+        let mut drawn_search = Vec::new();
         let active_overlay = self.reconciliation_required
             || self.keys.name_input().is_some()
             || self.keys.in_trash();
@@ -930,10 +1037,15 @@ impl OwnerView {
                 let capacity = ((height - MIN_PANE_HEIGHT_WITH_FOCUSED_ROW - OVERLAY_CAPTION_HEIGHT)
                     / OVERLAY_LINE_HEIGHT)
                     .clamp(0, MAX_TRASH_VISIBLE_LINES as i32) as usize;
-                (
-                    "files.owner.search_results",
-                    results.iter().take(capacity).cloned().collect(),
-                )
+                let lines = results
+                    .iter()
+                    .take(capacity)
+                    .map(|entry| {
+                        drawn_search.push(entry.kind == EntryKind::File);
+                        entry.child_location().as_str().to_owned()
+                    })
+                    .collect();
+                ("files.owner.search_results", lines)
             }
         } else if !self.preview.is_empty() {
             (
@@ -954,6 +1066,7 @@ impl OwnerView {
         if !active_overlay
             && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
         {
+            self.search_focus = None;
             return height;
         }
         let top = (height - overlay_height).max(0);
@@ -967,6 +1080,7 @@ impl OwnerView {
             TypeRole::Caption,
             ColorRole::TextSecondary,
         );
+
         for (index, line) in lines.iter().enumerate() {
             let row = FilesCanvasRect::new(
                 6,
@@ -974,6 +1088,14 @@ impl OwnerView {
                 width - 12,
                 OVERLAY_LINE_HEIGHT,
             );
+            if drawn_search.get(index) == Some(&true)
+                && crate::surface_canvas::caption_shows_filename(line, row.width)
+            {
+                self.search_rows.push((index, row));
+                if self.search_focus == Some(index) {
+                    canvas.frame_rect(row, ColorRole::Focus);
+                }
+            }
             canvas.text(row, line, TypeRole::Caption, ColorRole::TextSecondary);
             if let Some(&id) = drawn_trash.get(index) {
                 if row.width > 0 && row.y + row.height <= height {
@@ -981,6 +1103,9 @@ impl OwnerView {
                 }
             }
         }
+        self.search_focus = self
+            .search_focus
+            .filter(|index| self.search_rows.iter().any(|(row, _)| row == index));
         top
     }
 }
@@ -2156,6 +2281,155 @@ mod tests {
         assert!(view.rejected);
         assert!(!canvas.texts.iter().any(|text| text.contains("report")));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn search_result_preview_reads_the_selected_owner_reference_and_clears_denial() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            for (filename, id, reply) in [
+                (
+                    "nested/second-report",
+                    2,
+                    Reply::Read {
+                        contents: b"second report".to_vec(),
+                    },
+                ),
+                ("reports/…", 1, Reply::Rejected),
+            ] {
+                let Request::Search { query } = read_message(&mut owner, MAX_REQUEST).unwrap()
+                else {
+                    panic!("expected the search query");
+                };
+                assert_eq!(query, "r");
+                let make_entry =
+                    |id: ResourceId, name: &str, parent: &str| crate::owner_channel::Entry {
+                        id: id.to_string(),
+                        name: name.into(),
+                        parent: parent.into(),
+                        kind: crate::owner_channel::Kind::File,
+                        size: Some(0),
+                    };
+                let entries = if id == 1 {
+                    vec![make_entry(ResourceId(1), "…", "reports")]
+                } else {
+                    vec![
+                        make_entry(ResourceId(1), "first-report", ""),
+                        make_entry(ResourceId(2), "second-report", "nested"),
+                    ]
+                };
+                let hits = Reply::SearchResults { entries };
+                owner
+                    .write_all(&encode_message(&hits, MAX_REPLY).unwrap())
+                    .unwrap();
+                let Request::Read { resource } = read_message(&mut owner, MAX_REQUEST).unwrap()
+                else {
+                    panic!("expected Read for the selected search result");
+                };
+                assert_eq!(resource.location, filename);
+                assert_eq!(resource.id, ResourceId(id).to_string());
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            }
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        let mut canvas = OverlayCanvas::default();
+        for code in [crate::key_input::F3, 19, ENTER] {
+            view.on_input(&mut app, key_input(code)).unwrap();
+        }
+        view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
+        assert_eq!(
+            view.on_input(&mut app, key_input(ENTER)).unwrap(),
+            InputDisposition::Unchanged,
+            "submitting the search must not also start a read"
+        );
+        view.on_input(&mut app, key_input(DOWN)).unwrap();
+        assert_eq!(view.search_focus, Some(0));
+        view.on_input(&mut app, key_input(DOWN)).unwrap();
+        assert_eq!(view.search_focus, Some(1));
+        for width in [13, 17] {
+            let top = view.draw_overlay(&mut canvas, width, 200, Locale::EnUs);
+            assert!(view.search_rows.is_empty());
+            let row = FilesCanvasRect::new(6, top + 14, width - 12, OVERLAY_LINE_HEIGHT);
+            assert_eq!(
+                view.on_input(&mut app, pointer_input(row)).unwrap(),
+                InputDisposition::Unchanged
+            );
+            for code in [DOWN, ENTER] {
+                assert_eq!(
+                    view.on_input(&mut app, key_input(code)).unwrap(),
+                    InputDisposition::Unchanged
+                );
+            }
+        }
+        // The root file has text at this width. The nested hit shows only its
+        // parent path, so it is still unavailable to pointer and keyboard focus.
+        view.draw_overlay(&mut canvas, 67, 200, Locale::EnUs);
+        assert_eq!(
+            view.search_rows
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        view.draw_overlay(&mut canvas, 320, 70, Locale::EnUs);
+        assert_eq!(
+            view.on_input(&mut app, key_input(ENTER)).unwrap(),
+            InputDisposition::Unchanged
+        );
+        view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
+        view.on_input(&mut app, key_input(UP)).unwrap();
+        assert_eq!(view.search_focus, Some(1));
+        view.on_input(&mut app, key_input(UP)).unwrap();
+        assert_eq!(view.search_focus, Some(0));
+        let (_, second_row) = view.search_rows[1];
+        view.on_input(&mut app, pointer_input(second_row)).unwrap();
+        view.on_input(&mut app, key_input(KEYPAD_ENTER)).unwrap();
+        assert_eq!(view.preview, ["second report"]);
+        assert!(app.state.selected.is_empty());
+
+        for code in [crate::key_input::F3, 19, ENTER] {
+            view.on_input(&mut app, key_input(code)).unwrap();
+        }
+        view.draw_overlay(&mut canvas, 320, 200, Locale::JaJp);
+        view.on_input(&mut app, key_input(DOWN)).unwrap();
+        view.on_input(&mut app, key_input(ENTER)).unwrap();
+        assert!(view.rejected);
+        assert!(view.preview.is_empty());
+        assert!(view.search_results.is_none());
+        assert!(app.state.selected.is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dismissing_empty_search_results_returns_to_the_file_list() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        let mut canvas = OverlayCanvas::default();
+        view.search_results = Some(Vec::new());
+        assert_eq!(
+            view.on_input(&mut app, key_input(ESC)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.search_results.is_none());
+
+        view.search_results = Some(Vec::new());
+        view.draw_pointer_controls(&mut canvas, &app, 220, 200, Locale::JaJp);
+        let [(ESC, back)] = view.pointer_controls.as_slice() else {
+            panic!("compact search overlay must show Back");
+        };
+        assert_eq!(
+            view.on_input(&mut app, pointer_input(*back)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.search_results.is_none());
+        assert_eq!(
+            view.on_input(&mut app, key_input(ESC)).unwrap(),
+            InputDisposition::Close
+        );
     }
 
     #[test]

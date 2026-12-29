@@ -491,6 +491,22 @@ def files_search_caption(
     return True
 
 
+# At 320x200, the normal pointer strip is 40px and the dedicated search
+# strip is 20px. The result heading is 12px above its only result row.
+FILES_SEARCH_LEGACY_HEADING = 134
+FILES_SEARCH_TOOLBAR_HEADING = 154
+
+
+def files_search_match(
+    pixel: Callable[[int, int], bytes], glyphs: dict[str, tuple[int, ...]],
+    target: str, heading: int,
+) -> bool:
+    return (
+        files_search_caption(pixel, glyphs, "Top search results", heading, full_row=True)
+        and files_search_caption(pixel, glyphs, target, heading + 12, full_row=True)
+    )
+
+
 def files_search_reply(
     frame: bytes, glyphs: dict[str, tuple[int, ...]], *, target: str | None = None,
     denied: bool = False,
@@ -498,17 +514,20 @@ def files_search_reply(
     pixel = flow.l9_surface_pixels(frame)
     if pixel is None:
         return False
-    # In the 320x200 owner view the normal pointer strip uses 40 pixels,
-    # leaving 160. The overlay uses 16 pixels for its caption and 12 per row.
+    headings = (FILES_SEARCH_LEGACY_HEADING, FILES_SEARCH_TOOLBAR_HEADING)
     if target is not None:
-        return (
-            files_search_caption(pixel, glyphs, "Top search results", 134, full_row=True)
-            and files_search_caption(pixel, glyphs, target, 146, full_row=True)
-        )
+        return any(files_search_match(pixel, glyphs, target, heading) for heading in headings)
     if denied:
-        # The full permission sentence exceeds the caption width.
-        return files_search_caption(pixel, glyphs, "You do not have permission", 146)
-    return files_search_caption(pixel, glyphs, "No matching files or folders", 146, full_row=True)
+        # A denial dismisses results and retains the ordinary pointer strip.
+        return files_search_caption(
+            pixel, glyphs, "You do not have permission", FILES_SEARCH_LEGACY_HEADING + 12
+        )
+    return any(
+        files_search_caption(
+            pixel, glyphs, "No matching files or folders", heading + 12, full_row=True
+        )
+        for heading in headings
+    )
 
 
 FILES_SEARCH_OBSERVATIONS = (
@@ -623,6 +642,12 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         submit(renamed)
         restored = result("search-restored")
 
+        restored_pixels = flow.l9_surface_pixels(restored)
+        if restored_pixels is not None and files_search_match(
+            restored_pixels, glyphs, renamed, FILES_SEARCH_TOOLBAR_HEADING
+        ):
+            guest.keys("esc")
+            s.shot(guest, "after-allow-search-dismissed", "Files returned to its list")
         reopen("after-allow")
         submit(renamed)
         observe_prompt("search-new-launch")
