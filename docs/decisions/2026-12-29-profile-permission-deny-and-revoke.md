@@ -31,9 +31,12 @@ validate the retained directory and lock and sync the directory while holding
 its exclusive lock. The provider that encountered an uncertain write refuses a
 policy read, even when inspection can see the published bytes. A fresh provider
 can establish a confirmed read without retrying the write.
-The Settings caller and live authorization path still need integration. The
-caller must serialize decisions and their protected effects with policy
-changes and hold the exact live Session throughout.
+PID 1 issues a dedicated permission handle only from the authenticated
+interactive admission and selected Data mount. The handle holds the exact live
+Session across each restriction or confirmed allowed effect. Generic Profile
+snapshot issuance refuses this kind. Wiring the trusted Settings command and
+the normal authorization callers is a separate step; they must still enforce
+all of the operation's existing gates.
 Acceptance also requires a fixed Linux image to demonstrate an allowed
 control request, explicit denial and revocation, continued refusal after a
 restart on the same Data, and isolation from a different Profile.

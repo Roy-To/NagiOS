@@ -621,6 +621,67 @@ impl AuthorizedProfileSnapshot {
     }
 }
 
+/// Restricted access to the permission object for one authenticated Session.
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    linux_task24_owner_co_location,
+    feature = "desktop-login"
+))]
+pub(crate) struct AuthorizedPermissionPolicy(AuthorizedProfileSnapshot);
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    linux_task24_owner_co_location,
+    feature = "desktop-login"
+))]
+#[allow(
+    dead_code,
+    reason = "used when the trusted Settings and enforcement callers are wired"
+)]
+impl AuthorizedPermissionPolicy {
+    /// The composing owner must already have authorized this policy change.
+    pub(crate) fn restrict(
+        &mut self,
+        registry: nagi_profile_volume_notes_owner::permission_contract::CapabilityRegistry,
+        request: &nagi_profile_volume_notes_owner::permission_contract::AccessRequest,
+        change: nagi_profile_volume_notes_owner::PermissionPolicyChange,
+        now: nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp,
+    ) -> Result<
+        nagi_profile_volume_notes_owner::PermissionPolicyOutcome,
+        ProfileVolumeNotesOwnerError,
+    > {
+        self.0
+            .revalidation
+            .with_live_session_effect(|| {
+                self.0
+                    .storage
+                    .restrict_permission(registry, request, change, now)
+            })
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
+
+    /// Keep the live Session and confirmed policy throughout an authorized effect.
+    /// The composing owner remains responsible for the operation's other gates.
+    pub(crate) fn with_allowed_effect<R>(
+        &self,
+        registry: nagi_profile_volume_notes_owner::permission_contract::CapabilityRegistry,
+        request: &nagi_profile_volume_notes_owner::permission_contract::AccessRequest,
+        context: &nagi_profile_volume_notes_owner::permission_contract::EvaluationContext,
+        effect: impl FnOnce() -> R,
+    ) -> Result<Option<R>, ProfileVolumeNotesOwnerError> {
+        self.0
+            .revalidation
+            .with_live_session_effect(|| {
+                self.0
+                    .storage
+                    .with_permission_decision(registry, request, context, |decision| {
+                        decision.is_allowed().then(effect)
+                    })
+            })
+            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
+}
+
 #[cfg(all(
     linux_task24_initial_login_runtime,
     feature = "linux-notification-owner"
@@ -1092,8 +1153,42 @@ impl AppStorageOwners {
         })
     }
 
+    #[cfg(all(
+        linux_task24_initial_login_runtime,
+        linux_task24_owner_co_location,
+        feature = "desktop-login"
+    ))]
+    pub(crate) fn issue_permission_policy_for_attached_session(
+        &mut self,
+        caller: &C1AuthenticatedInteractiveCaller,
+        identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    ) -> Result<AuthorizedPermissionPolicy, ProfileVolumeNotesOwnerError> {
+        self.issue_snapshot_inner(
+            caller,
+            identity,
+            revalidation,
+            ProfileSnapshotKind::PermissionPolicy,
+        )
+        .map(AuthorizedPermissionPolicy)
+    }
+
     #[cfg(linux_task24_initial_login_runtime)]
     pub(crate) fn issue_snapshot_for_attached_session(
+        &mut self,
+        caller: &C1AuthenticatedInteractiveCaller,
+        identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+        kind: ProfileSnapshotKind,
+    ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
+        if matches!(kind, ProfileSnapshotKind::PermissionPolicy) {
+            return Err(ProfileVolumeNotesOwnerError::Unavailable);
+        }
+        self.issue_snapshot_inner(caller, identity, revalidation, kind)
+    }
+
+    #[cfg(linux_task24_initial_login_runtime)]
+    fn issue_snapshot_inner(
         &mut self,
         caller: &C1AuthenticatedInteractiveCaller,
         identity: &ResolvedIdentity,
@@ -1115,10 +1210,9 @@ impl AppStorageOwners {
                 let profile = identity.profile_id().as_str();
                 let principal = identity.principal_id().as_str();
                 let (owner, open): (_, fn(_) -> _) = match kind {
-                    ProfileSnapshotKind::Activity => (
-                        self.inner.activity(),
-                        ProfileSnapshotStorage::open_activity,
-                    ),
+                    ProfileSnapshotKind::Activity => {
+                        (self.inner.activity(), ProfileSnapshotStorage::open_activity)
+                    }
                     ProfileSnapshotKind::LogicalSessions => (
                         self.inner.logical_sessions(),
                         ProfileSnapshotStorage::open_logical_sessions,

@@ -32,6 +32,7 @@ pub use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot,
 pub use snapshot::{SingleObjectSnapshotStorageError, SnapshotStorageError};
 
 mod permission_policy;
+pub use nagi_capability as permission_contract;
 pub use permission_policy::{PermissionPolicyChange, PermissionPolicyOutcome};
 
 /// The storage namespace selected by the profile-volume owner.
