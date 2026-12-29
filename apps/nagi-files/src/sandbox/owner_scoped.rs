@@ -2425,6 +2425,7 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_durable_search_does_not_substitute_a_same_name_replacement() {
+        use crate::owner_channel::{dispatch_search, Reference, Reply, Request};
         use crate::{CapabilityRight, FilesSearchProvider};
 
         let name = Path::new("report.txt");
@@ -2493,6 +2494,24 @@ mod tests {
                         original.resource_id,
                     );
 
+                    let Reply::SearchResults { entries } =
+                        dispatch_search(files, "report", &mut || Ok(()))
+                    else {
+                        panic!("the Files owner must return the current result");
+                    };
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].name, "report.txt");
+                    let current_read = || Request::Read {
+                        resource: Reference {
+                            location: entries[0].name.clone(),
+                            id: entries[0].id.clone(),
+                        },
+                    };
+                    assert!(matches!(
+                        owner_channel_round_trip(files, current_read()),
+                        Reply::Read { contents } if contents == b"original"
+                    ));
+
                     let mut checks = 0;
                     let found = search
                         .search_durable(files, &directory, "report", 1, &mut || {
@@ -2519,6 +2538,10 @@ mod tests {
                             .kind,
                         FilesErrorKind::Conflict,
                     );
+                    assert!(matches!(
+                        owner_channel_round_trip(files, current_read()),
+                        Reply::Rejected
+                    ));
                     assert_identity_unassigned();
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
@@ -2530,6 +2553,25 @@ mod tests {
                             .id,
                         replacement.id
                     );
+                    let Reply::SearchResults { entries } =
+                        dispatch_search(files, "report", &mut || Ok(()))
+                    else {
+                        panic!("a fresh Files search must return the replacement");
+                    };
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].id, replacement.id.to_string());
+                    assert!(matches!(
+                        owner_channel_round_trip(
+                            files,
+                            Request::Read {
+                                resource: Reference {
+                                    location: entries[0].name.clone(),
+                                    id: entries[0].id.clone(),
+                                },
+                            },
+                        ),
+                        Reply::Read { contents } if contents == b"replacement"
+                    ));
                 });
             },
         );
