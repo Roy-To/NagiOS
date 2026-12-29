@@ -5,12 +5,15 @@ on:
     paths:
       - ".github/workflows/m21-sdk-linux-product.yml"
       - "samples/hello-nagi/**"
+      - "sdk/rust/**"
+      - "tests/m21-sdk-host/fixtures/linux_guest.rs"
       - "tools/linux-boot/build_main_image.py"
       - "tools/linux-boot/main_image_evidence.py"
       - "tools/linux-boot/package_inventory_observation.py"
       - "tools/linux-boot/pinned_candidate_receipt.py"
       - "tools/linux-boot/run_main_image_flow.py"
       - "tools/linux-boot/run_sdk_sample.py"
+      - "tools/linux-boot/test_m21_sdk_linux_product_workflow.py"
       - "user/nagi-init-package-provider/**"
       - "user/nagi-init/src/linux_release_desktop.rs"
       - "user/nagi-init/src/linux_task24_endpoint_launch.rs"
@@ -21,12 +24,15 @@ on:
     paths:
       - ".github/workflows/m21-sdk-linux-product.yml"
       - "samples/hello-nagi/**"
+      - "sdk/rust/**"
+      - "tests/m21-sdk-host/fixtures/linux_guest.rs"
       - "tools/linux-boot/build_main_image.py"
       - "tools/linux-boot/main_image_evidence.py"
       - "tools/linux-boot/package_inventory_observation.py"
       - "tools/linux-boot/pinned_candidate_receipt.py"
       - "tools/linux-boot/run_main_image_flow.py"
       - "tools/linux-boot/run_sdk_sample.py"
+      - "tools/linux-boot/test_m21_sdk_linux_product_workflow.py"
       - "user/nagi-init-package-provider/**"
       - "user/nagi-init/src/linux_release_desktop.rs"
       - "user/nagi-init/src/linux_task24_endpoint_launch.rs"
@@ -55,6 +61,7 @@ jobs:
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
+          python3 -B -m unittest discover -s tools/linux-boot -p test_m21_sdk_linux_product_workflow.py
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
           rustup toolchain install nightly-2025-08-01 --profile minimal \
