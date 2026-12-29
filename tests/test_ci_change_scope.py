@@ -163,11 +163,11 @@ class ChangeScopeTests(unittest.TestCase):
                 text = (workflow_dir / name).read_text(encoding="utf-8")
                 concurrency = yaml_block(text, "concurrency:")
                 self.assertIn(
-                    "group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+                    "group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}",
                     concurrency,
                 )
                 self.assertIn(
-                    "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+                    "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
                     concurrency,
                 )
 
@@ -184,11 +184,11 @@ class ChangeScopeTests(unittest.TestCase):
                     continue
                 concurrency = yaml_block(job, "    concurrency:")
                 self.assertIn(
-                    "group: nagi-ci-" + job_name + "-${{ github.event.pull_request.number || github.run_id }}",
+                    "group: nagi-ci-" + job_name + "-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}",
                     concurrency,
                 )
                 self.assertIn(
-                    "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+                    "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
                     concurrency,
                 )
 
