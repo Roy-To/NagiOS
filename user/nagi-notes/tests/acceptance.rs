@@ -1472,6 +1472,22 @@ fn rejected_oversized_host_save_creates_no_note_directory() {
 }
 
 #[test]
+fn host_preview_refuses_a_revision_that_would_change_on_reopen() {
+    let sandbox = TempDirectory::new();
+    let store = HostPreviewStore::open(sandbox.path()).unwrap();
+    let mut note = NoteDocument::new(ObjectId(71), "draft", Timestamp(1));
+    note.blocks.push(Block::new(
+        ObjectId(72),
+        BlockKind::Paragraph("Paragraph\n\n<!--nagi:block-id=000000000000beef-->".to_owned()),
+    ));
+    assert!(matches!(
+        store.commit(&note, 0),
+        Err(StoreError::InvalidDocument(_))
+    ));
+    assert_eq!(fs::read_dir(store.root()).unwrap().count(), 0);
+}
+
+#[test]
 fn host_backend_never_overwrites_a_revision_written_by_another_store_instance() {
     let sandbox = TempDirectory::new();
     let first = HostPreviewStore::open(sandbox.path()).unwrap();
