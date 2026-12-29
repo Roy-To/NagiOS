@@ -6,7 +6,10 @@ The Notes profile owner restores an exact saved revision as a new revision of
 the same live note. The existing compare-and-swap checks the current revision
 and the previous version remains available for recovery. A restore is an
 explicit user operation. Ordinary edits, deletion and trash recovery keep their
-current meanings.
+current meanings. The Notes reader previews the immediately preceding saved
+revision on the existing surface and accepts confirmation only once the
+question and document identity are visible. The request carries the exact
+displayed note and both revisions on the existing authenticated Notes channel.
 
 The existing profile Activity reservation records a confirmed restore as
 `ObjectRestored`. A successful Notes write and an Activity append are separate

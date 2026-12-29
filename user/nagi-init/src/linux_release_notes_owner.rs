@@ -354,11 +354,14 @@ fn serve(
                     let Some(time) = activity_time() else {
                         return wire::rejected(StoreError::Unavailable);
                     };
+                    let restored_at = (time.seconds() as u64)
+                        .saturating_mul(1_000)
+                        .saturating_add(u64::from(time.nanos() / 1_000_000));
                     return match owner.store.restore_saved_revision(
                         ObjectId(id),
                         saved_revision,
                         expected_revision,
-                        nagi_notes::Timestamp(time.seconds() as u64),
+                        nagi_notes::Timestamp(restored_at),
                     ) {
                         Ok(note) => {
                             let activity_recorded = check_child().is_ok()
