@@ -1042,11 +1042,26 @@ def seed_files_deletion_bodies(image: Path) -> None:
     The caller owns the stopped synthetic Data image. The Files reservation and
     trash state stay untouched so the later guest enters through the owner.
     """
-    root, uid, gid = files_root(image)
-    if (not re.fullmatch(r"/profile-files-v1/profile_[A-Za-z0-9_-]{1,128}/root", root)
-            or not uid.isdecimal() or not gid.isdecimal()):
-        raise DataError("invalid Files deletion fixture root")
-    with read_data_tree(image) as (tree, _, fixed):
+    root = ""
+    owners: dict[str, tuple[str, str]] = {}
+
+    def read_owners(copy: Path) -> None:
+        nonlocal root
+        root, _, _ = files_root(copy)
+        if not re.fullmatch(r"/profile-files-v1/profile_[A-Za-z0-9_-]{1,128}/root", root):
+            raise DataError("invalid Files deletion fixture root")
+        for line in debugfs(copy, f"ls -p {root}").splitlines():
+            entry = re.fullmatch(r"/[1-9][0-9]*/04[0-7]{4}/([0-9]+)/([0-9]+)/([^/]+)//", line)
+            if entry and entry[3] in FILES_DELETE_BODIES:
+                if entry[3] in owners:
+                    raise DataError("duplicate Files deletion fixture folder")
+                owners[entry[3]] = (entry[1], entry[2])
+        if owners.keys() != FILES_DELETE_BODIES.keys():
+            raise DataError("could not read the owners of the Files deletion fixture folders")
+
+    # Replay only on the verification copy until both folders are validated.
+    # The private profile directory and the app's Files folders have different owners.
+    with read_data_tree(image, validate_image=read_owners) as (tree, _, fixed):
         if fixed:
             raise DataError("damaged Data before Files fixture preparation")
         fixture_root = tree / root.lstrip("/")
@@ -1058,6 +1073,7 @@ def seed_files_deletion_bodies(image: Path) -> None:
         raise DataError("damaged Data before Files fixture preparation")
     with tempfile.TemporaryDirectory(prefix="minagi-delete-seed-") as scratch:
         for name, body in FILES_DELETE_BODIES.items():
+            uid, gid = owners[name]
             source = Path(scratch) / name
             source.write_bytes(body)
             nested = f"{root}/{name}/nested"
