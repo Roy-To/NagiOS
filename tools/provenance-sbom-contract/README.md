@@ -120,8 +120,12 @@ target directory. Moving the second checkout to a different absolute path
 produced a different ELF with the same pinned toolchain and flags.
 
 From an existing clone that contains the pinned commit, put rustup's tool
-proxies on PATH and use the installed nightly and x86-64 musl target. Set
-`NAGI_REBUILD_SCRATCH_ROOT` to a scratch directory on the approved build disk. This Bash example keeps both artifacts
+proxies on PATH and use the installed nightly and x86-64 musl target. Before
+either measured build, populate the Cargo cache with the locked dependencies
+for the pinned revision's CLI or PID 1 manifest and x86-64 musl target, using
+`cargo fetch --locked --target x86_64-unknown-linux-musl --manifest-path <manifest>`
+in a checkout of that revision. Set `NAGI_REBUILD_SCRATCH_ROOT` to a scratch
+directory on the approved build disk. This Bash example keeps both artifacts
 and removes only the temporary worktree it creates for each build.
 
 ```bash
