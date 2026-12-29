@@ -3,7 +3,10 @@
 
 use std::io;
 
-use nagi_files::{DurableResourceId, Location};
+use nagi_files::{
+    CapabilityAuthorizer, DurableResourceId, DurableSearchRecord, FilesError, FilesSearchProvider,
+    FilesService, FilesystemProvider, Location,
+};
 use nagi_model::AppId;
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
@@ -18,6 +21,40 @@ const FILES_DURABLE_ID: &str = "files.durable_id";
 struct IndexedFilesReference {
     location: Location,
     owner_id: DurableResourceId,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct CommittedFilesCandidates {
+    generation: u64,
+    references: Vec<IndexedFilesReference>,
+}
+
+impl CommittedFilesCandidates {
+    /// Consume the handle-free index result after releasing the index lock.
+    /// The Files service applies its current session-bound owner policy.
+    fn recheck<P: FilesystemProvider, A: CapabilityAuthorizer>(
+        self,
+        files: &mut FilesService<P, A>,
+        query: &str,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<(u64, Vec<DurableSearchRecord>), FilesError> {
+        check_active()?;
+        let provider = FilesSearchProvider::default();
+        let mut results = Vec::new();
+        for entry in self.references {
+            if let Some(hit) = provider.recheck_indexed_candidate(
+                files,
+                &entry.location,
+                entry.owner_id,
+                query,
+                check_active,
+            )? {
+                results.push(hit);
+            }
+        }
+        check_active()?;
+        Ok((self.generation, results))
+    }
 }
 
 fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesReference> {
@@ -41,7 +78,7 @@ fn read_committed_candidates(
     access: AccessContext,
     query: &SearchQuery,
     visibility: impl VisibilityFilter,
-) -> io::Result<Option<(u64, Vec<IndexedFilesReference>)>> {
+) -> io::Result<Option<CommittedFilesCandidates>> {
     match root.with_search_index_directory(|index| {
         let backend = GuestSnapshotBackend::new(FilesIndexSnapshot(index));
         let (search, generation) =
@@ -59,7 +96,10 @@ fn read_committed_candidates(
             .iter()
             .filter_map(|hit| indexed_files_reference(&hit.record))
             .collect();
-        Ok(Some((generation, references)))
+        Ok(Some(CommittedFilesCandidates {
+            generation,
+            references,
+        }))
     }) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         result => result,
@@ -242,17 +282,36 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(reopened.generation, 2);
     assert_eq!(
-        reopened,
-        (
-            2,
-            vec![IndexedFilesReference {
-                location: Location::parse("second name").unwrap(),
-                owner_id: DurableResourceId::from_owner_id("00000000000000000000000000000051")
-                    .unwrap(),
-            }],
-        )
+        reopened.references,
+        vec![IndexedFilesReference {
+            location: Location::parse("second name").unwrap(),
+            owner_id: DurableResourceId::from_owner_id("00000000000000000000000000000051").unwrap(),
+        }]
     );
+
+    let mut files = FilesService::new(
+        nagi_files::InMemoryProvider::new(),
+        nagi_files::CapabilitySet::from_grants([]),
+    );
+    let mut live_checks = 0;
+    let (generation, visible) = reopened
+        .recheck(&mut files, "name", &mut || {
+            root.with_active_root(|root| root.with_search_index_directory(|_| Ok(())))
+                .unwrap()
+                .unwrap();
+            live_checks += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(generation, 2);
+    assert!(
+        visible.is_empty(),
+        "current Files permissions deny the indexed reference"
+    );
+    assert!(live_checks > 1);
+
     let denied = root
         .with_active_root(|root| {
             read_committed_candidates(&root, denied, &query, FixtureVisibility)
@@ -260,8 +319,14 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(denied, (2, Vec::new()));
-    root.with_active_root(|root| root.with_search_index_directory(|_| Ok(())))
-        .unwrap()
-        .unwrap();
+    assert_eq!(denied.generation, 2);
+    assert!(denied.references.is_empty());
+    let error = denied
+        .recheck(&mut files, "name", &mut || {
+            Err(FilesError::new(
+                nagi_files::FilesErrorKind::PermissionDenied,
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, nagi_files::FilesErrorKind::PermissionDenied);
 }
