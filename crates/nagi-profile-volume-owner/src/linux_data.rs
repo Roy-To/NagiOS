@@ -981,31 +981,38 @@ fn files_entry_id_rejects_unknown_version_zero_and_wrong_length() {
     assert!(decode_files_entry_id(&record).is_err());
 }
 
-pub(super) fn durable_files_entry_id(root: &impl AsFd, relative: &Path) -> io::Result<u128> {
+pub(super) fn durable_files_entry_id(
+    root: &impl AsFd,
+    relative: &Path,
+    expected: FilesRootMetadata,
+) -> io::Result<u128> {
     use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
     use rustix::rand::{getrandom, GetRandomFlags};
 
     validate_files_path(relative, false)?;
     let mount_id = files_mount_id(root)?;
-    let expected = files_symlink_metadata_at(root, mount_id, relative)?;
     if !matches!(
         expected.kind,
         FilesRootEntryKind::RegularFile | FilesRootEntryKind::Directory
     ) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let fd = openat2(
-        root,
-        relative,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-        files_resolve_flags(),
-    )?;
+    // Resolve metadata again before the data open. In particular, do not
+    // open a final symlink, socket, or special inode as a regular file.
+    let current = files_symlink_metadata_at(root, mount_id, relative)?;
+    let key = |metadata: FilesRootMetadata| (metadata.kind, metadata.device, metadata.inode);
+    if key(current) != key(expected) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if expected.kind == FilesRootEntryKind::Directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    let fd = openat2(root, relative, flags, Mode::empty(), files_resolve_flags())?;
     require_files_mount(&fd, mount_id)?;
     let stat = statx_fd(&fd)?;
     let actual = files_metadata(&stat);
-    if (actual.kind, actual.device, actual.inode)
-        != (expected.kind, expected.device, expected.inode)
+    if key(actual) != key(expected)
         || (actual.kind == FilesRootEntryKind::RegularFile && stat.stx_nlink != 1)
     {
         return Err(io::ErrorKind::InvalidData.into());
