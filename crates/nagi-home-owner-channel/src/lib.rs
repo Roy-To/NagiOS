@@ -85,6 +85,16 @@ pub enum SearchTarget {
     Notes,
 }
 
+impl SearchTarget {
+    /// The application that owns the resources of this target in version 1.
+    pub const fn owner_app_id(self) -> &'static str {
+        match self {
+            Self::Files => "org.nagi.files",
+            Self::Notes => "org.nagi.notes",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FoundKind {
@@ -117,6 +127,7 @@ pub struct FoundItem {
     /// `None` when it is not known. It is `null` on the wire, never left out.
     #[serde(deserialize_with = "Option::deserialize")]
     pub modified_unix_seconds: Option<u64>,
+    /// Must name the application that owns this kind of resource.
     pub app_id: String,
 }
 
@@ -656,7 +667,7 @@ fn is_found_item(item: &FoundItem) -> bool {
     is_id(&item.object_id, MAX_OBJECT_ID_BYTES)
         && item.title.len() <= MAX_FOUND_TEXT_BYTES
         && item.location.len() <= MAX_FOUND_TEXT_BYTES
-        && is_app_id(&item.app_id)
+        && item.app_id == item.kind.target().owner_app_id()
 }
 
 fn all_different(targets: &[SearchTarget]) -> bool {

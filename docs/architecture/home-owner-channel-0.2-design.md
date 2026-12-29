@@ -89,6 +89,7 @@ F-2 と同じ枠を使う。1通の上限は 64 KiB（長さの4バイトを含�
 | `items` | 対象ごとに 40 件まで。題名と場所は各 256 バイトまで。文字の途中では切らず、切ったら `*_cut` を `true` にする |
 | `object_id` | 1〜64 バイトの、`id`（3.2）と同じ文字だけの文字列。Home は中身を解釈しない（S-1） |
 | `kind` | `file`・`folder`・`note` のどれか。`file` と `folder` は対象 `files`、`note` は対象 `notes` の結果（S-2） |
+| `app_id` | `file`／`folder` は `org.nagi.files`、`note` は `org.nagi.notes`。送受信とも、対象と所有アプリが食い違う応答を拒否する |
 | `modified_unix_seconds` | 0 以上の整数。わからないときは `null` にする。欄は省かない（S-3） |
 | 応答の全体 | 64 KiB に入らないときは、順位の低い結果から除く |
 | 見えないもの | 黙って除く。件数も出さない |
