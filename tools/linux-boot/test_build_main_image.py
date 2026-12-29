@@ -19,8 +19,11 @@ from boot_acceptance import _parse_newc_records
 class HomeImageTests(unittest.TestCase):
     def test_home_package_and_pid1_switch_are_only_used_for_the_five_app_image(self):
         repo = Path(__file__).resolve().parents[2]
-        for include_home, notification_reboot in ((False, False), (True, False), (True, True)):
-            with self.subTest(include_home=include_home, notification_reboot=notification_reboot), \
+        for include_home, notification_reboot, home_notification_display in (
+            (False, False, False), (True, False, False), (True, True, False), (True, False, True)
+        ):
+            with self.subTest(include_home=include_home, notification_reboot=notification_reboot,
+                              home_notification_display=home_notification_display), \
                  tempfile.TemporaryDirectory() as tmp:
                 elf = Path(tmp) / "fixture.elf"
                 probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" if notification_reboot else b""
@@ -32,14 +35,16 @@ class HomeImageTests(unittest.TestCase):
                      mock.patch.object(subject, "check_rustflags"):
                     built = subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
                                                       include_home=include_home,
-                                                      notification_reboot=notification_reboot)
+                                                      notification_reboot=notification_reboot,
+                                                      home_notification_display=home_notification_display)
                 self.assertEqual("home.xapp" in built, include_home)
                 self.assertEqual(any(call.args[2] == "nagi-home-product" for call in cargo.call_args_list),
                                  include_home)
                 init = cargo.call_args.args
                 self.assertEqual("linux-home-app" in init[3].split(","), include_home)
                 self.assertEqual("nagi_dev_home_input_acceptance" in init[5], include_home)
-                self.assertEqual("linux-notification-owner" in init[3].split(","), notification_reboot)
+                self.assertEqual("linux-notification-owner" in init[3].split(","),
+                                 notification_reboot or home_notification_display)
                 self.assertEqual("nagi_dev_notification_reboot" in init[5], notification_reboot)
         manifest = repo / "user/nagi-init/manifests/org.nagi.home.manifest"
         self.assertEqual([line for line in manifest.read_text().splitlines()
@@ -61,6 +66,50 @@ class HomeImageTests(unittest.TestCase):
                         subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
                                                   include_home=True,
                                                   notification_reboot=notification_reboot)
+
+
+    def test_notification_display_requires_both_localized_lines_in_the_home_strip(self):
+        for locale, cell in (("en", 7), ("ja", 10)):
+            with self.subTest(locale=locale):
+                pixels = bytearray(320 * 200 * 3)
+
+                def set_pixel(x, y, color):
+                    start = (y * 320 + x) * 3
+                    pixels[start:start + 3] = color
+
+                def frame():
+                    return b"P6\n320 200\n255\n" + pixels
+
+                for y in range(176, 200):
+                    set_pixel(319, y, bytes((28, 36, 46)))
+                expected = flow.HOME_NOTIFICATION_ROWS[locale]
+                for (top, ink), rows in zip(flow.HOME_NOTIFICATION_INK, expected):
+                    for y, row in enumerate(rows, start=top):
+                        for bit in range(row.bit_length()):
+                            if row & (1 << bit):
+                                set_pixel(4 + bit, y, ink)
+                self.assertTrue(flow.has_home_notification(frame(), locale))
+                self.assertFalse(flow.has_home_notification(frame(), "ja" if locale == "en" else "en"))
+
+                correct = pixels[:]
+                # Swap the first two glyphs without changing the occupied cells.
+                for y in range(178, 187):
+                    start = (y * 320 + 4) * 3
+                    middle = start + cell * 3
+                    end = middle + cell * 3
+                    pixels[start:end] = pixels[middle:end] + pixels[start:middle]
+                self.assertFalse(flow.has_home_notification(frame(), locale))
+                self.assertTrue(flow.home_notification_strip_visible(flow.l9_surface_pixels(frame())))
+                pixels[:] = correct
+                for y in range(189, 198):
+                    start = (y * 320 + 4) * 3
+                    pixels[start:start + (316 - 4) * 3] = bytes((316 - 4) * 3)
+                self.assertFalse(flow.has_home_notification(frame(), locale))
+
+                for y in range(176, 200):
+                    set_pixel(319, y, bytes(3))
+                self.assertFalse(flow.home_notification_strip_visible(flow.l9_surface_pixels(frame())))
+        self.assertFalse(flow.has_home_notification(b"", "en"))
 
 
 class NewcTests(unittest.TestCase):
@@ -399,9 +448,10 @@ class KeySwapTests(unittest.TestCase):
             work.mkdir()
             seen = []
 
-            def fail(_repo, _work, public, *, include_home, notification_reboot):
+            def fail(_repo, _work, public, *, include_home, notification_reboot, home_notification_display):
                 self.assertFalse(include_home)
                 self.assertFalse(notification_reboot)
+                self.assertFalse(home_notification_display)
                 seen.append((key.read_bytes(), public.read_bytes()))
                 raise RuntimeError("stop")
 
