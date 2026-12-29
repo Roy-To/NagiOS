@@ -235,6 +235,7 @@ enum WorkerResult {
     WrongExecution,
     WrongJob,
     WrongAttempt,
+    NotStartedOnce,
     UnconfirmedStart,
     CancelledAndReaped,
     UnconfirmedReap,
@@ -270,11 +271,15 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
     ) -> Result<Self::Execution, WorkerStartError> {
         assert_eq!(*registration, 9);
         assert!(!cancellation.is_cancelled());
-        self.starts.fetch_add(1, Ordering::SeqCst);
-        if matches!(self.result, WorkerResult::UnconfirmedStart) {
-            return Err(WorkerStartError::OutcomeUnknown(
-                JobFailureCode::HandlerUnavailable,
-            ));
+        let prior_starts = self.starts.fetch_add(1, Ordering::SeqCst);
+        match self.result {
+            WorkerResult::NotStartedOnce if prior_starts == 0 => {
+                return Err(WorkerStartError::NotStarted(JobFailureCode::Transient));
+            }
+            WorkerResult::UnconfirmedStart => {
+                return Err(WorkerStartError::OutcomeUnknown(JobFailureCode::Transient));
+            }
+            _ => {}
         }
         Ok(TestExecution {
             slot: *registration,
@@ -305,7 +310,7 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
             exit: WorkerExit::Completed,
         };
         match self.result {
-            WorkerResult::Exact => {}
+            WorkerResult::Exact | WorkerResult::NotStartedOnce => {}
             WorkerResult::CancelledAndReaped => completion.exit = WorkerExit::Cancelled,
             WorkerResult::UnconfirmedReap => return Err(JobFailureCode::HandlerUnavailable),
             WorkerResult::WrongExecution => completion.execution.slot += 1,
@@ -353,7 +358,6 @@ fn registered_worker_only_accepts_the_reserved_execution_completion() {
         (WorkerResult::WrongExecution, recovery_required.clone()),
         (WorkerResult::WrongJob, recovery_required.clone()),
         (WorkerResult::WrongAttempt, recovery_required.clone()),
-        (WorkerResult::UnconfirmedStart, recovery_required.clone()),
     ] {
         let harness = Harness::new();
         let (handler, starts) = register_managed_worker(&harness, result, None);
@@ -366,6 +370,53 @@ fn registered_worker_only_accepts_the_reserved_execution_completion() {
         );
         assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn registered_worker_retries_only_when_the_supervisor_confirms_no_start() {
+    let policy = RetryPolicy::new(
+        2,
+        DurationMillis(5),
+        DurationMillis(5),
+        1_000,
+        [JobFailureCode::Transient],
+        RetryTerminalAction::Failed,
+    )
+    .unwrap();
+
+    let mut confirmed = Harness::new();
+    let (handler, starts) = register_managed_worker(&confirmed, WorkerResult::NotStartedOnce, None);
+    let job = confirmed.enqueue(JobRequest::new(handler).with_retry_policy(policy.clone()));
+    confirmed.scheduler.dispatch_one().unwrap();
+    assert_eq!(confirmed.inspect(&job).state(), &JobState::RetryWait);
+    assert_eq!(confirmed.inspect(&job).attempt_count(), 1);
+    confirmed.reopen_scheduler();
+    assert_eq!(
+        confirmed.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    confirmed.clock.advance(DurationMillis(5));
+    confirmed.scheduler.dispatch_one().unwrap();
+    assert_eq!(confirmed.inspect(&job).state(), &JobState::Succeeded);
+    assert_eq!(confirmed.inspect(&job).attempt_count(), 2);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+    let mut unknown = Harness::new();
+    let (handler, starts) = register_managed_worker(&unknown, WorkerResult::UnconfirmedStart, None);
+    let job = unknown.enqueue(JobRequest::new(handler).with_retry_policy(policy));
+    let recovery = JobState::RecoveryRequired(JobFailureCode::Transient);
+    unknown.scheduler.dispatch_one().unwrap();
+    assert_eq!(unknown.inspect(&job).state(), &recovery);
+    unknown.reopen_scheduler();
+    unknown.clock.advance(DurationMillis(5));
+    assert_eq!(
+        unknown.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(unknown.inspect(&job).state(), &recovery);
+    assert_eq!(unknown.inspect(&job).attempt_count(), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
