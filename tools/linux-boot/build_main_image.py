@@ -144,6 +144,8 @@ def build_executables(
     notification_reboot: bool = False, home_notification_display: bool = False,
     package_bootstrap_interrupt: bool = False, sdk_sample: bool = False,
 ) -> dict[str, Path]:
+    if sdk_sample and (package_bootstrap_interrupt or notification_reboot or home_notification_display):
+        raise ValueError("the SDK sample requires a separate development run")
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
@@ -236,6 +238,8 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
           package_bootstrap_interrupt: bool = False, sdk_sample: bool = False) -> None:
+    if sdk_sample and (package_bootstrap_interrupt or notification_reboot or home_notification_display):
+        raise ValueError("the SDK sample requires a separate development run")
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:

@@ -42,6 +42,12 @@ class SdkSampleImageTests(unittest.TestCase):
                         self.assertEqual(sample.call_count, int(enabled))
                         self.assertEqual("nagi_dev_sdk_sample" in cargo.call_args.args[5], enabled)
 
+    def test_sdk_sample_requires_a_separate_development_run(self):
+        repo = Path(__file__).resolve().parents[2]
+        for mode in ("package_bootstrap_interrupt", "notification_reboot", "home_notification_display"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "separate development run"):
+                subject.build_executables(repo, repo, repo, sdk_sample=True, **{mode: True})
+
     def test_native_manifest_matches_the_public_sample_projection(self):
         repo = Path(__file__).resolve().parents[2]
         sdk = json.loads((repo / "samples/hello-nagi/manifest.json").read_text())
