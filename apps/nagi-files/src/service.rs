@@ -1268,6 +1268,14 @@ where
         if intent.reversibility != Reversibility::Reversible {
             return HookStatus::NotApplicable;
         }
+        // Workspace membership is restored by the Workspace owner. A Files
+        // snapshot contains file bytes and cannot recover the prior membership.
+        if matches!(
+            intent.kind,
+            OperationKind::AddToWorkspace | OperationKind::RemoveFromWorkspace
+        ) {
+            return HookStatus::Unavailable;
+        }
         if self.checkpoint.is_none() {
             return HookStatus::Unavailable;
         }
