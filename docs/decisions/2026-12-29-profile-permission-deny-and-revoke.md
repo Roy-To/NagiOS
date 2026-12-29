@@ -24,7 +24,11 @@ An older system without this owner path cannot enforce the new decisions.
 Keep the dedicated snapshot intact and require a compatible system to reopen
 it. Reverting cannot be counted as satisfying the restart guarantee.
 
-The first implementation slice supplies the exact-match revoke transaction.
+The owner adapter uses the exact-match revoke transaction and applies each
+restriction with one compare-and-replace on the reserved object. It returns
+conflict, unavailable, and unknown outcomes to the caller. The Settings caller,
+live authorization read path, and handling of unknown durability still need
+product integration.
 Acceptance also requires a fixed Linux image to demonstrate an allowed
 control request, explicit denial and revocation, continued refusal after a
 restart on the same Data, and isolation from a different Profile.

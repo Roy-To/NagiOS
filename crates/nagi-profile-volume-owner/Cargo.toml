@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+nagi-capability = { path = "../nagi-capability", version = "=0.2.0" }
 nagi-model = { path = "../nagi-model" }
 nagi-persistence-contract = { path = "../nagi-persistence-contract", version = "=0.1.0" }
 nagi-service-contract = { path = "../nagi-service-contract", version = "=0.1.0" }

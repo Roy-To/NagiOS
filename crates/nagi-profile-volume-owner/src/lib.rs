@@ -31,6 +31,9 @@ mod snapshot;
 pub use nagi_persistence_contract::{ConditionalWriteOutcome, Revision, Snapshot, SnapshotStorage};
 pub use snapshot::{SingleObjectSnapshotStorageError, SnapshotStorageError};
 
+mod permission_policy;
+pub use permission_policy::{PermissionPolicyChange, PermissionPolicyOutcome};
+
 /// The storage namespace selected by the profile-volume owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppStorageKind {
