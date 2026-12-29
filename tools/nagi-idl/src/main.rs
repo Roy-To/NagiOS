@@ -140,9 +140,25 @@ fn usage(message: &str) -> ! {
 }
 
 fn declaration_tokens(text: &str) -> impl Iterator<Item = &str> {
+    const PUNCTUATION: [char; 8] = ['{', '}', '(', ')', ',', ':', ';', '='];
     text.lines().flat_map(|line| {
-        let declaration = line.split_once("//").map_or(line, |(code, _)| code);
-        declaration.split_ascii_whitespace()
+        let mut remaining = line.split_once("//").map_or(line, |(code, _)| code);
+        std::iter::from_fn(move || {
+            remaining = remaining.trim_ascii_start();
+            if remaining.is_empty() {
+                return None;
+            }
+            let end = match remaining
+                .find(|ch: char| ch.is_ascii_whitespace() || PUNCTUATION.contains(&ch))
+            {
+                Some(0) => 1,
+                Some(index) => index,
+                None => remaining.len(),
+            };
+            let (token, rest) = remaining.split_at(end);
+            remaining = rest;
+            Some(token)
+        })
     })
 }
 
@@ -163,10 +179,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_spacing_around_punctuation_without_changing_the_declaration() {
+        let reformatted = SOURCE_IDL
+            .replace("fn application_open(", "fn application_open ( ")
+            .replace(": ", " : ")
+            .replace(", ", " , ")
+            .replace(" = ", "=")
+            .replace(";", " ;");
+        assert_ne!(reformatted, SOURCE_IDL);
+        assert!(declaration_tokens(&reformatted).eq(declaration_tokens(APPLICATION_V1_IDL)));
+    }
+
+    #[test]
     fn rejects_changes_that_the_fixed_bindings_do_not_encode() {
         for (previous, changed) in [
             ("application@1", "application@10"),
             ("app_id: u64", "app_id: u32"),
+            ("app_id: u64", "app_id u64"),
+            ("app_id: u64", "app _id: u64"),
             ("logical_width: u16", "logical_width: u32"),
             ("Expanded = 2", "Expanded = 3"),
             ("touch: bool;", "touch: bool;\n    extra: bool;"),
