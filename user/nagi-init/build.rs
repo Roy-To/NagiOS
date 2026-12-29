@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_home_input_acceptance)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_notification_reboot)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_package_bootstrap_interrupt)");
+    println!("cargo:rustc-check-cfg=cfg(nagi_dev_sdk_sample)");
     // Cargo reports custom profiles that inherit dev as "debug" here.
     let profile = env::var("PROFILE").expect("Cargo PROFILE");
     if env::var_os("CARGO_FEATURE_LINUX_FILES_DESKTOP").is_some() && profile != "debug" {
