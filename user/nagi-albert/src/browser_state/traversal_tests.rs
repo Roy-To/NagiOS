@@ -248,6 +248,27 @@ fn back_from_a_page_without_a_visit_returns_to_the_page_before_it() {
 }
 
 #[test]
+fn submitting_a_blank_address_displays_it_without_changing_visits() {
+    let (mut state, _) = visited(&[ONE, TWO]);
+    let request = back(&mut state).unwrap();
+    finish(&mut state, &request);
+
+    state.address_bar_mut().focus();
+    state.address_bar_mut().set_text("about:blank").unwrap();
+    let blank = press(&mut state, BrowserChromeAction::SubmitAddress).unwrap();
+    assert_eq!(blank.url, "about:blank");
+    finish(&mut state, &blank);
+
+    assert_eq!(state.address_bar().text(), "about:blank");
+    assert_eq!(history_urls(&state), [ONE, TWO]);
+    assert_eq!(url(forward(&mut state)), None);
+    let request = back(&mut state).unwrap();
+    assert_eq!(request.url, ONE);
+    finish(&mut state, &request);
+    assert_eq!(url(forward(&mut state)).as_deref(), Some(TWO));
+}
+
+#[test]
 fn a_page_without_a_visit_does_not_cost_the_forward_pages() {
     let (mut state, tab) = visited(&[ONE, TWO]);
     let request = back(&mut state).unwrap();

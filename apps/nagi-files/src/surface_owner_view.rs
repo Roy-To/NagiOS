@@ -29,6 +29,7 @@ const POINTER_NEXT_PAGE: u16 = 109;
 pub(super) struct OwnerView {
     channel: UnixStream,
     keys: FilesKeys,
+    focus_generation: Option<u64>,
     trash: Vec<TrashEntry>,
     preview: Vec<String>,
     search_results: Option<Vec<String>>,
@@ -50,6 +51,7 @@ impl OwnerView {
         Self {
             channel,
             keys: FilesKeys::for_brokered_view(),
+            focus_generation: None,
             trash: Vec::new(),
             preview: Vec::new(),
             search_results: None,
@@ -76,14 +78,16 @@ impl OwnerView {
         self.keys.name_input()
     }
 
-    /// Whether this record can change only the open name editor before the
-    /// next frame. Releases are inert here apart from Shift, and neither can
-    /// submit an owner request or close the surface.
+    /// Whether this record belongs to the current focus and can change only
+    /// the open name editor. Shift releases can update the modifier state.
+    /// Batched input cannot submit an owner request or close the surface.
     pub(super) fn accepts_waiting_name_input(&self, input: &SurfaceInputEvent) -> bool {
         let SurfaceInputKind::Key { code, pressed } = input.kind else {
             return false;
         };
-        self.keys.name_input().is_some() && (!pressed || self.keys.only_edits_name(code))
+        self.focus_generation == Some(input.focus_generation)
+            && self.keys.name_input().is_some()
+            && (!pressed || self.keys.only_edits_name(code))
     }
 
     fn load_page(
@@ -404,6 +408,11 @@ impl OwnerView {
         app: &mut FilesApp,
         input: SurfaceInputEvent,
     ) -> io::Result<InputDisposition> {
+        let previous = self.focus_generation.replace(input.focus_generation);
+        if previous != Some(input.focus_generation) {
+            // A Shift release could have gone to a different surface.
+            self.keys.clear_shift();
+        }
         if self.reconciliation_required {
             let disposition = match input.kind {
                 SurfaceInputKind::PointerButton {
@@ -1534,6 +1543,33 @@ mod tests {
             view.trash_pointer_rows.is_empty(),
             "the name editor covered the old trash row"
         );
+    }
+
+    #[test]
+    fn files_name_editor_resets_shift_and_stops_batching_on_new_focus() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        let press = |code, focus_generation| SurfaceInputEvent {
+            focus_generation,
+            ..key_input(code)
+        };
+
+        view.on_input(&mut app, press(49, 1)).unwrap(); // Open the new-folder editor.
+        view.on_input(&mut app, press(42, 1)).unwrap(); // Left Shift stays held.
+        assert!(view.accepts_waiting_name_input(&press(30, 1)));
+        view.on_input(&mut app, press(30, 1)).unwrap();
+        assert_eq!(view.name_input(), Some(("A", false)));
+
+        let first_new_focus = press(18, 2);
+        assert!(!view.accepts_waiting_name_input(&first_new_focus));
+        view.on_input(&mut app, first_new_focus).unwrap();
+        assert_eq!(view.name_input(), Some(("Ae", false)));
+
+        view.on_input(&mut app, press(54, 2)).unwrap(); // New Right Shift applies.
+        assert!(view.accepts_waiting_name_input(&press(49, 2)));
+        view.on_input(&mut app, press(49, 2)).unwrap();
+        assert_eq!(view.name_input(), Some(("AeN", false)));
     }
 
     #[test]

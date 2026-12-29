@@ -108,20 +108,25 @@ def evidence(bundle, expected_source):
     return {"source": expected_source, "artifacts": artifacts}
 
 
-def input_acceptance_preflight(bundle, expected_source):
-    """Check the fixed bundle contains the five app files before any guest boot."""
-    identity = evidence(bundle, expected_source)
+def system_app_packages(bundle):
+    """Return nonempty regular package filenames from the fixed System image."""
     listing = subprocess.run(
         ["debugfs", "-R", "ls -p /", str(bundle / "system.raw")],
         check=True, capture_output=True, text=True, timeout=20,
     )
     # debugfs -p uses slash-delimited inode/mode/uid/gid/name/size records.
     regular_file = re.compile(r"/\d+/10[0-7]{4}/\d+/\d+/([^/]+)/[1-9]\d*/")
-    present = {
+    return {
         entry.group(1)
         for line in listing.stdout.splitlines()
         if (entry := regular_file.fullmatch(line))
     }
+
+
+def input_acceptance_preflight(bundle, expected_source):
+    """Check the fixed bundle contains the five app files before any guest boot."""
+    identity = evidence(bundle, expected_source)
+    present = system_app_packages(bundle)
     missing = [name for name in INPUT_ACCEPTANCE_PACKAGES if name not in present]
     if missing:
         raise ValueError("System image needs nonempty application files: " + ", ".join(missing))

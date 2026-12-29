@@ -44,7 +44,8 @@ class SdkSampleImageTests(unittest.TestCase):
 
     def test_sdk_sample_requires_a_separate_development_run(self):
         repo = Path(__file__).resolve().parents[2]
-        for mode in ("package_bootstrap_interrupt", "notification_reboot", "home_notification_display"):
+        for mode in ("package_bootstrap_interrupt", "notification_reboot",
+                     "home_notification_display", "include_terminal"):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "separate development run"):
                 subject.build_executables(repo, repo, repo, sdk_sample=True, **{mode: True})
 
@@ -120,6 +121,36 @@ class HomeImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires the base image"):
             subject.build_executables(repo, repo, repo,
                                       include_home=True, package_bootstrap_interrupt=True)
+
+    def test_terminal_has_no_grants_and_requires_the_development_opt_in(self):
+        repo = Path(__file__).resolve().parents[2]
+        for include_terminal in (False, True):
+            with self.subTest(include_terminal=include_terminal), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                elf = work / "fixture.elf"
+                elf.write_bytes(bytes(24) + bytes([1]) + bytes(7))
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                     mock.patch.object(subject, "validate_marker_counts"), \
+                     mock.patch.object(subject, "validate_login_markers"), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    built = subject.build_executables(
+                        repo, work, work / "public", include_terminal=include_terminal,
+                    )
+                self.assertEqual("terminal.xapp" in built, include_terminal)
+                init = cargo.call_args.args
+                self.assertEqual("linux-terminal-app" in init[3].split(","), include_terminal)
+                self.assertEqual("nagi_dev_terminal_input_acceptance" in init[5], include_terminal)
+        packages = subject.app_packages(include_home=False, include_terminal=True)
+        _, manifest, _, binary, _ = next(app for app in packages if app[0] == "terminal.xapp")
+        self.assertEqual(binary, "nagi-terminal-product")
+        fields = (repo / manifest).read_text().splitlines()
+        self.assertIn("id=org.nagi.terminal", fields)
+        self.assertIn("entry=nagi-terminal-product", fields)
+        self.assertEqual([line for line in fields if line.startswith("grant=")], [])
+        with self.assertRaisesRegex(ValueError, "requires the base image"):
+            subject.build_executables(repo, repo, repo, include_terminal=True,
+                                      package_bootstrap_interrupt=True)
 
     def test_notification_fixture_checks_the_linked_probe(self):
         repo = Path(__file__).resolve().parents[2]
@@ -519,7 +550,8 @@ class KeySwapTests(unittest.TestCase):
             seen = []
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
-                     home_notification_display, package_bootstrap_interrupt, sdk_sample):
+                     home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample):
+                self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)
                 self.assertFalse(notification_reboot)

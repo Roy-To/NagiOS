@@ -817,6 +817,50 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_reclaim_can_retry_after_rejecting_an_untrusted_orphan() {
+        use super::{blob_name, InstalledPackageDigestIndex, InstalledPackageDigestIndexError};
+        use std::os::unix::fs::symlink;
+
+        let path = test_path("boot-reclaim-retry");
+        fs::create_dir(&path).unwrap();
+        let root = File::open(&path).unwrap();
+        let owner_uid = root.metadata().unwrap().uid();
+        let mut persistence =
+            LinuxInstalledPackagePersistence::from_trusted_directory(root, owner_uid).unwrap();
+        persistence.replace_snapshot(&[]).unwrap();
+
+        let orphan = path.join(blob_name(&[1; 32]));
+        fs::write(&orphan, b"unreferenced body").unwrap();
+        fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
+        let unrelated = path.join("unrelated");
+        fs::write(&unrelated, b"unrelated data").unwrap();
+        let untrusted = path.join(blob_name(&[2; 32]));
+        symlink(&unrelated, &untrusted).unwrap();
+
+        assert_eq!(
+            persistence.reclaim_unreferenced_at_boot(),
+            Err(InstalledPackageDigestIndexError::Failed)
+        );
+        assert_eq!(fs::read(&orphan).unwrap(), b"unreferenced body");
+        assert!(fs::symlink_metadata(&untrusted).unwrap().is_symlink());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated data");
+
+        fs::remove_file(&untrusted).unwrap();
+        drop(persistence);
+        let reopened = LinuxInstalledPackagePersistence::from_trusted_directory(
+            File::open(&path).unwrap(),
+            owner_uid,
+        )
+        .unwrap();
+        reopened.reclaim_unreferenced_at_boot().unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated data");
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn trusted_directory_lock_uses_private_regular_file() {
         let path = test_path("lock-test");

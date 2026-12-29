@@ -6,12 +6,11 @@
 
 use super::{
     codec::ProfileChoiceUpdate,
-    panel::{SettingsAction, SettingsPanel, SettingsStatus},
+    panel::{ProfileChoices, SettingsAction, SettingsPanel, SettingsStatus},
     preferences::{Preferences, PreferencesError, ReadPreferences},
 };
 use nagi_localization::Locale;
 use nagi_persistence_contract::Revision;
-use nagi_settings_watch_contract::Settings;
 use nagi_ui::ThemeMode;
 
 #[cfg(all(target_os = "linux", feature = "m10-desktop"))]
@@ -33,7 +32,7 @@ pub(crate) enum PasswordResult {
 pub(crate) trait PreferencesPersistence {
     fn reload(&mut self) -> Result<ReadPreferences, PreferencesError>;
     fn save(&mut self, preferences: Preferences) -> Result<Revision, PreferencesError>;
-    fn profile_choices(&self, _fallback: Locale) -> Option<Settings> {
+    fn profile_choices(&self, _fallback: Locale) -> Option<ProfileChoices> {
         None
     }
     fn save_profile_choice(
@@ -56,8 +55,13 @@ impl<S: super::preferences::SettingsSnapshotScope> PreferencesPersistence
         super::preferences::SettingsStore::save(self, preferences)
     }
 
-    fn profile_choices(&self, fallback: Locale) -> Option<Settings> {
-        self.observed_profile_settings(fallback).ok()
+    fn profile_choices(&self, fallback: Locale) -> Option<ProfileChoices> {
+        let settings = self.observed_profile_settings(fallback).ok()?;
+        Some(ProfileChoices {
+            notifications: settings.notifications,
+            model: settings.model,
+            notification_focus: self.observed_notification_focus().ok()?,
+        })
     }
 
     fn save_profile_choice(
@@ -84,7 +88,7 @@ pub(crate) struct SettingsSession<'a, S: PreferencesPersistence> {
     runtime: SettingsRuntime<'a, S>,
     preferences: Preferences,
     store: Option<S>,
-    profile_choices: Option<Settings>,
+    profile_choices: Option<ProfileChoices>,
     status: SettingsStatus,
 }
 

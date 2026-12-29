@@ -246,7 +246,10 @@ mod tests {
     };
     use nagi_sdk::AppId;
 
-    use super::{read_frame, write_frame, FrameError, FIXED_HEADER_BYTES, MAGIC};
+    use super::{
+        read_frame, write_frame, FrameError, FIXED_HEADER_BYTES, MAGIC, MAX_IPC_PAYLOAD_BYTES,
+        MAX_PAYLOAD_TYPE_BYTES,
+    };
 
     fn request() -> IpcEnvelope<'static> {
         IpcEnvelope {
@@ -328,6 +331,30 @@ mod tests {
             let decoded = IpcEnvelope::decode(&frame).unwrap();
             assert_eq!(decoded, *expected);
         }
+        assert!(read_frame(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn maximum_frame_roundtrips_without_consuming_the_next_reply() {
+        let payload = vec![42; MAX_IPC_PAYLOAD_BYTES];
+        let mut payload_type = "a".repeat(MAX_PAYLOAD_TYPE_BYTES - 2);
+        payload_type.push_str("@1");
+        let maximum = IpcEnvelope {
+            payload_type: &payload_type,
+            payload: &payload,
+            ..request()
+        };
+        let following = response();
+        let mut bytes = Vec::new();
+        let boundary = write_frame(&mut bytes, &maximum).unwrap();
+        write_frame(&mut bytes, &following).unwrap();
+
+        let mut reader = Cursor::new(bytes);
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(IpcEnvelope::decode(&frame).unwrap(), maximum);
+        assert_eq!(reader.position(), boundary as u64);
+        let frame = read_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(IpcEnvelope::decode(&frame).unwrap(), following);
         assert!(read_frame(&mut reader).unwrap().is_none());
     }
 

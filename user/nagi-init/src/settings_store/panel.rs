@@ -6,7 +6,8 @@ use libnagi::{
     INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
 use nagi_localization::Locale;
-use nagi_settings_watch_contract::{ModelPreference, Settings};
+use nagi_settings_watch_contract::ModelPreference;
+use nagi_ui::focus::{FocusDirection, FocusManager, FocusTarget};
 use nagi_ui::ThemeMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +40,7 @@ enum Row {
     Close,
     Profile,
     Notifications,
+    NotificationFocus,
     Model,
     Back,
 }
@@ -53,7 +55,12 @@ const ROWS: [Row; 8] = [
     Row::Close,
     Row::Profile,
 ];
-const PROFILE_ROWS: [Row; 3] = [Row::Notifications, Row::Model, Row::Back];
+const PROFILE_ROWS: [Row; 4] = [
+    Row::Notifications,
+    Row::Model,
+    Row::NotificationFocus,
+    Row::Back,
+];
 
 pub(crate) const ROWS_TOP: i32 = 24;
 pub(crate) const ROW_LEFT: i32 = 8;
@@ -62,18 +69,25 @@ pub(crate) const ROW_HEIGHT: i32 = 18;
 pub(crate) const ROW_STEP: i32 = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProfileChoices {
+    pub(crate) notifications: bool,
+    pub(crate) model: ModelPreference,
+    pub(crate) notification_focus: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SettingsPanel {
-    focus: usize,
+    focus: FocusManager<{ ROWS.len() }>,
     preferences: Preferences,
     status: SettingsStatus,
-    profile_choices: Option<Settings>,
+    profile_choices: Option<ProfileChoices>,
     profile_page: bool,
 }
 
 impl SettingsPanel {
     pub(crate) fn new(preferences: Preferences) -> Self {
         Self {
-            focus: 0,
+            focus: row_focus(ROWS.len() - 1, 0),
             preferences,
             status: SettingsStatus::Idle,
             profile_choices: None,
@@ -87,12 +101,13 @@ impl SettingsPanel {
         self.status = SettingsStatus::Idle;
     }
 
-    pub(crate) fn show_profile_choices(&mut self, choices: Option<Settings>) {
+    pub(crate) fn show_profile_choices(&mut self, choices: Option<ProfileChoices>) {
         self.profile_choices = choices;
         if choices.is_none() {
             self.profile_page = false;
-            self.focus = self.focus.min(ROWS.len() - 2);
         }
+        let visible = self.rows().len();
+        self.focus = row_focus(visible, self.focus().min(visible - 1));
     }
 
     fn rows(&self) -> &'static [Row] {
@@ -106,7 +121,7 @@ impl SettingsPanel {
     }
 
     pub(crate) fn focus(&self) -> usize {
-        self.focus
+        usize::from(self.focus.focused().unwrap_or(0))
     }
 
     pub(crate) fn pointer_row(&self, x: u16, y: u16) -> Option<usize> {
@@ -144,6 +159,17 @@ impl SettingsPanel {
                 ("settings.profile.notifications-on", false)
             }
             Row::Notifications => ("settings.profile.notifications-off", false),
+            Row::NotificationFocus => (
+                if self
+                    .profile_choices
+                    .is_some_and(|value| value.notification_focus)
+                {
+                    "settings.profile.notification-focus-on"
+                } else {
+                    "settings.profile.notification-focus-off"
+                },
+                false,
+            ),
             Row::Model => (
                 match self.profile_choices.map(|value| value.model) {
                     Some(ModelPreference::Standard) => "settings.profile.model-standard",
@@ -163,17 +189,16 @@ impl SettingsPanel {
         if event.event_type != INPUT_EVENT_KEY || event.value != 1 {
             return SettingsAction::Ignored;
         }
-        let rows = self.rows();
         match event.code {
             INPUT_KEY_TAB | INPUT_KEY_DOWN => {
-                self.focus = (self.focus + 1) % rows.len();
+                self.focus.advance(FocusDirection::Forward);
                 SettingsAction::Redraw
             }
             INPUT_KEY_UP => {
-                self.focus = (self.focus + rows.len() - 1) % rows.len();
+                self.focus.advance(FocusDirection::Backward);
                 SettingsAction::Redraw
             }
-            INPUT_KEY_ENTER | INPUT_KEY_SPACE => self.activate(rows[self.focus]),
+            INPUT_KEY_ENTER | INPUT_KEY_SPACE => self.activate(self.rows()[self.focus()]),
             INPUT_KEY_ESCAPE => SettingsAction::Close,
             _ => SettingsAction::Ignored,
         }
@@ -183,10 +208,10 @@ impl SettingsPanel {
         let Some(index) = self.pointer_row(x, y) else {
             return SettingsAction::Ignored;
         };
-        if self.focus == index {
+        if self.focus() == index {
             return SettingsAction::Ignored;
         }
-        self.focus = index;
+        self.focus.focus(index as u16);
         SettingsAction::Redraw
     }
 
@@ -194,13 +219,16 @@ impl SettingsPanel {
         let Some(index) = self.pointer_row(x, y) else {
             return SettingsAction::Ignored;
         };
-        self.focus = index;
+        self.focus.focus(index as u16);
         self.activate(self.rows()[index])
     }
 
     fn activate(&mut self, row: Row) -> SettingsAction {
         if self.status == SettingsStatus::ReloadRequired
-            && matches!(row, Row::Notifications | Row::Model)
+            && matches!(
+                row,
+                Row::Notifications | Row::NotificationFocus | Row::Model
+            )
         {
             return SettingsAction::Ignored;
         }
@@ -215,18 +243,26 @@ impl SettingsPanel {
             Row::Close => return SettingsAction::Close,
             Row::Profile => {
                 self.profile_page = true;
-                self.focus = 0;
+                self.focus = row_focus(self.rows().len(), 0);
                 return SettingsAction::Redraw;
             }
             Row::Back => {
                 self.profile_page = false;
-                self.focus = ROWS.len() - 1;
+                self.focus = row_focus(self.rows().len(), ROWS.len() - 1);
                 return SettingsAction::Redraw;
             }
             Row::Notifications => {
                 return match self.profile_choices {
                     Some(settings) => SettingsAction::SaveProfileChoice(
                         ProfileChoiceUpdate::Notifications(!settings.notifications),
+                    ),
+                    None => SettingsAction::Ignored,
+                };
+            }
+            Row::NotificationFocus => {
+                return match self.profile_choices {
+                    Some(settings) => SettingsAction::SaveProfileChoice(
+                        ProfileChoiceUpdate::NotificationFocus(!settings.notification_focus),
                     ),
                     None => SettingsAction::Ignored,
                 };
@@ -296,6 +332,15 @@ impl SettingsPanel {
         };
         painter.text(8, status_top, label(error), pixel(ColorRole::Danger));
     }
+}
+
+/// Rows use visible positions as focus IDs and rebuild the scope on a page change.
+fn row_focus(visible: usize, focused: usize) -> FocusManager<{ ROWS.len() }> {
+    let mut focus = FocusManager::new(std::array::from_fn(|index| {
+        FocusTarget::new(index as u16, index < visible)
+    }));
+    focus.focus(focused as u16);
+    focus
 }
 
 fn row_at(x: u16, y: u16, rows: usize) -> Option<usize> {

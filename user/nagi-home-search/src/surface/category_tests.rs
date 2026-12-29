@@ -161,9 +161,11 @@ fn a_narrow_surface_shortens_the_name_or_leaves_the_strip_out() {
             for height in [1, 40, 90, 200] {
                 draw(&frame, width, height);
             }
-            let image = draw(&frame, width, 200);
+            let (image, targets) = draw_with_targets(&frame, width, 200, None);
             let strip = find(&image, &start, ColorRole::TextPrimary).is_some();
             assert_eq!(strip, width >= 76, "{locale:?} {width}");
+            assert_eq!(targets.categories.is_empty(), !strip, "{locale:?} {width}");
+            assert_eq!(targets.field.is_some(), width > 16, "{locale:?} {width}");
             // Exactly one of the field and the strip has the focus frame.
             let field = pixel(&image, 8, 25) == Some(rgba(ColorRole::Focus))
                 || pixel(&image, 8, 5) == Some(rgba(ColorRole::Focus));
@@ -385,11 +387,11 @@ fn a_search_result_without_a_readable_title_does_not_draw_a_focus_outline() {
     );
     let mut frame = screen.frame();
     let (width, height) = (50, 200);
-    let (unselected, unselected_targets, _) = draw_with_targets(&frame, width, height, None);
-    assert!(unselected_targets.is_empty());
+    let (unselected, unselected_targets) = draw_with_targets(&frame, width, height, None);
+    assert!(unselected_targets.rows.is_empty());
     frame.rows[0].selected = true;
-    let (selected, selected_targets, _) = draw_with_targets(&frame, width, height, None);
-    assert!(selected_targets.is_empty());
+    let (selected, selected_targets) = draw_with_targets(&frame, width, height, None);
+    assert!(selected_targets.rows.is_empty());
     assert!(!selected.shows_selection);
     assert!(
         selected.rgba8 == unselected.rgba8,

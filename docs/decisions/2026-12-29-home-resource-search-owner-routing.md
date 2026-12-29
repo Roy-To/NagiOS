@@ -23,6 +23,14 @@ authorization before opening. A new search or closing Home discards the
 previous results. Until a provider supplies those results, the operation
 returns the ordinary `open_refused` reply.
 
+The channel records only target and opaque ID for items actually written in
+the last completed Search reply. The frame size can exclude items from the
+provider's candidate list. New Search requests clear those prior IDs before
+any result arrives, including when a later command overtakes the Search.
+Owners check the outstanding request against the returned IDs before resolving
+the resource. An unlisted ID receives the usual refusal regardless of its
+existence.
+
 ## Scope and verification
 
 This change gives the existing Search response a fixed destination mapping.

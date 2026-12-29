@@ -23,7 +23,8 @@ use nagi_localization::Locale;
 use nagi_sdk::AppId;
 
 use settings_store::{
-    codec::ProfileChoiceUpdate, preferences::PreferencesError, runtime::PreferencesPersistence,
+    codec::ProfileChoiceUpdate, panel::ProfileChoices, preferences::PreferencesError,
+    runtime::PreferencesPersistence,
 };
 
 /// Fixed product identity signed into `org.nagi.settings.manifest`.
@@ -58,7 +59,7 @@ impl PreferencesPersistence for ProductSettingsProvider {
         }
     }
 
-    fn profile_choices(&self, fallback: Locale) -> Option<nagi_settings_watch_contract::Settings> {
+    fn profile_choices(&self, fallback: Locale) -> Option<ProfileChoices> {
         match self {
             Self::Unavailable => None,
             Self::OwnerChannel(provider) => provider.profile_choices(fallback),

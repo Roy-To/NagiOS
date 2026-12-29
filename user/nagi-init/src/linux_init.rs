@@ -90,6 +90,9 @@ mod linux_mount_prerequisites;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_service_lifecycle_log.rs"]
 mod linux_service_lifecycle_log;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux_service_restart_budget.rs"]
+mod linux_service_restart_budget;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use linux_mount_prerequisites::VerifiedDataRoot;
 #[cfg(all(target_arch = "x86_64", feature = "m10-desktop"))]
@@ -15618,7 +15621,7 @@ mod linux_process_resource_tests {
     #[test]
     fn shared_reaper_races_lifecycle_and_idle_wait_with_mixed_out_of_order_children() {
         let _idle_reaper = IdleReaperGuard::start();
-        let first_image = endpoint_writer_elf_with_exit_code(17);
+        let first_image = endpoint_writer_elf_with_exit_code(0);
         let second_image = endpoint_writer_elf_with_exit_code(29);
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
         let first_pid = table
@@ -15633,61 +15636,73 @@ mod linux_process_resource_tests {
                 no_revoke,
             )
             .unwrap();
-        let second_pid = table
-            .spawn(
-                launch_for_service(
-                    "tracked-second",
-                    &second_image,
-                    ProcessEndpointPolicy::InheritedPeerChannel,
-                ),
-                || false,
-                |_| Ok(TEST_RECORD + 1),
-                no_revoke,
-            )
-            .unwrap();
-
         let first_resources = table.take_live_endpoint(first_pid, TEST_RECORD).unwrap();
-        let second_resources = table
-            .take_live_endpoint(second_pid, TEST_RECORD + 1)
-            .unwrap();
         let mut first_endpoint = std::fs::File::from(first_resources.endpoint);
-        let mut second_endpoint = std::fs::File::from(second_resources.endpoint);
         let mut marker = [0u8; 5];
         first_endpoint.read_exact(&mut marker).unwrap();
-        assert_eq!(&marker, b"HELLO");
-        second_endpoint.read_exact(&mut marker).unwrap();
         assert_eq!(&marker, b"HELLO");
 
         let untracked_child = spawn_untracked_child_fixture();
         wait_for_untracked_child_reaped(untracked_child.process_id);
         std::fs::remove_file(untracked_child.executable_path).unwrap();
-        assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
-        assert_eq!(
-            table.live_record(second_pid).copied(),
-            Some(TEST_RECORD + 1)
-        );
 
-        // The second launch exits first while PID-1 idle reaping runs beside
-        // ProcessLifecycle::poll. The ticket must receive its own exact status.
-        second_endpoint.write_all(b"R").unwrap();
-        second_endpoint.read_exact(&mut marker).unwrap();
-        assert_eq!(&marker, b"READY");
-        second_endpoint.write_all(b"Q").unwrap();
-        match wait_for_next_event(&mut table) {
-            LifecycleEvent::ServiceExited {
-                service: "tracked-second",
-                status:
-                    ServiceExitStatus {
-                        exit_code: Some(29),
-                        signal: None,
-                    },
-                required: true,
-            } => {}
-            _ => panic!("out-of-order tracked child status was misrouted"),
+        use super::linux_service_restart_budget::restart_budget::{
+            Decision, RestartBudget, StopReason,
+        };
+        use std::time::Duration;
+
+        let mut budget = RestartBudget::new(Duration::ZERO, 2, Duration::from_secs(5));
+        for (attempt, expected) in [
+            Decision::Restart,
+            Decision::Restart,
+            Decision::Stop(StopReason::Count),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let record = TEST_RECORD + 1 + attempt as u32;
+            let mut optional = launch_for_service(
+                "tracked-second",
+                &second_image,
+                ProcessEndpointPolicy::InheritedPeerChannel,
+            );
+            optional.required = false;
+            let pid = table
+                .spawn(optional, || false, |_| Ok(record), no_revoke)
+                .unwrap();
+            let resources = table.take_live_endpoint(pid, record).unwrap();
+            let mut endpoint = std::fs::File::from(resources.endpoint);
+            endpoint.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"HELLO");
+            endpoint.write_all(b"R").unwrap();
+            endpoint.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"READY");
+            endpoint.write_all(b"Q").unwrap();
+
+            match wait_for_next_event(&mut table) {
+                LifecycleEvent::ServiceExited {
+                    service: "tracked-second",
+                    status:
+                        ServiceExitStatus {
+                            exit_code: Some(29),
+                            signal: None,
+                        },
+                    required: false,
+                } => {}
+                _ => panic!("out-of-order tracked child status was misrouted"),
+            }
+            assert_eq!(table.live_record(pid), None);
+            assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
+            assert_eq!(table.active_len(), 1);
+            let decision = budget.after_crash(Duration::from_secs(attempt as u64 + 1));
+            assert_eq!(decision, expected);
+            if matches!(decision, Decision::Stop(_)) {
+                break;
+            }
         }
-        assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
-        assert_eq!(table.active_len(), 1);
-
+        assert!(table.poll(no_revoke).unwrap().is_none());
+        // Prove the required peer still exchanges messages and exits
+        // normally after the optional child's exact nonzero exit.
         first_endpoint.write_all(b"R").unwrap();
         first_endpoint.read_exact(&mut marker).unwrap();
         assert_eq!(&marker, b"READY");
@@ -15697,7 +15712,7 @@ mod linux_process_resource_tests {
                 service: "tracked-first",
                 status:
                     ServiceExitStatus {
-                        exit_code: Some(17),
+                        exit_code: Some(0),
                         signal: None,
                     },
                 required: true,

@@ -8,7 +8,11 @@ on:
       - rust-toolchain.toml
       - apps/nagi-files/**
       - crates/nagi-abi/**
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-home-owner-channel/**
       - crates/nagi-model/**
+      - crates/nagi-nipc-v1-stream/**
+      - sdk/rust/**
       - tests/first-party-integration/**
       - user/libnagi/**
       - user/nagi-history/**
@@ -26,7 +30,11 @@ on:
       - rust-toolchain.toml
       - apps/nagi-files/**
       - crates/nagi-abi/**
+      - crates/nagi-desktop-surface-contract/**
+      - crates/nagi-home-owner-channel/**
       - crates/nagi-model/**
+      - crates/nagi-nipc-v1-stream/**
+      - sdk/rust/**
       - tests/first-party-integration/**
       - user/libnagi/**
       - user/nagi-history/**
