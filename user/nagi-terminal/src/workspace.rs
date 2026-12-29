@@ -52,22 +52,27 @@ pub type Result<T> = std::result::Result<T, WorkspaceError>;
 /// Joins `input` onto the logical `cwd` and normalizes it. `..` at the root
 /// stays at the root.
 pub fn resolve(cwd: &str, input: &str) -> Result<String> {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = Vec::new();
+    let mut pending_parents = 0;
+    let mut path_bytes = 0;
     let base = if input.starts_with('/') { "" } else { cwd };
-    for part in base.split('/').chain(input.split('/')) {
+    // Walk backwards so canceled components never occupy the output budget.
+    for part in input.rsplit('/').chain(base.rsplit('/')) {
         match part {
             "" | "." => {}
-            ".." => {
-                parts.pop();
+            ".." => pending_parents += 1,
+            _ if pending_parents > 0 => pending_parents -= 1,
+            name => {
+                path_bytes += name.len() + 1;
+                if parts.len() == MAX_DEPTH || path_bytes > MAX_PATH_BYTES {
+                    return Err(WorkspaceError::PathTooLong);
+                }
+                parts.push(name);
             }
-            name => parts.push(name),
         }
     }
-    let path = format!("/{}", parts.join("/"));
-    if parts.len() > MAX_DEPTH || path.len() > MAX_PATH_BYTES {
-        return Err(WorkspaceError::PathTooLong);
-    }
-    Ok(path)
+    parts.reverse();
+    Ok(format!("/{}", parts.join("/")))
 }
 
 /// Operations on the storage area, given as normalized logical paths.
@@ -106,8 +111,9 @@ impl DirWorkspace {
         Self { root }
     }
 
-    /// The host path, refusing any existing component that is a link.
+    /// Maps a logical path into the area and refuses links along that path.
     fn host(&self, path: &str) -> Result<PathBuf> {
+        let path = resolve("/", path)?;
         let mut host = self.root.clone();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             host.push(part);
