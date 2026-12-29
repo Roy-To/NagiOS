@@ -503,11 +503,13 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 mount,
                 &[0x73; 32],
                 UserId(73),
-                "profile",
-                "principal",
+                "profile_files_search_index",
+                "principal_files_search_index",
             )
-            .unwrap();
-        let root = owner.issue_files_root().unwrap();
+            .expect("attach the Files search index fixture to the Data profile");
+        let root = owner
+            .issue_files_root()
+            .expect("issue the fixture's Files root");
         (owner, root)
     }
 
