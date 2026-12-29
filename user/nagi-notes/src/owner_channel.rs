@@ -389,18 +389,19 @@ pub fn write_reply(writer: &mut impl Write, reply: &Reply) -> io::Result<()> {
     write_message(writer, reply, MAX_REPLY)
 }
 
-/// Encode a bounded reply frame. If a valid owner result cannot fit in the
-/// existing reply limit, replace it with the existing `Unavailable` result;
-/// this keeps the wire schema and the maximum frame size unchanged.
+/// Encode a bounded reply frame. A result that cannot fit is unavailable
+/// for a read. For a completed mutation the caller must read back the
+/// document to resolve what was saved.
 pub fn encode_reply_frame_or_unavailable(reply: &Reply) -> io::Result<Vec<u8>> {
     let mut frame = Vec::new();
     match write_reply(&mut frame, reply) {
         Ok(()) => Ok(frame),
         Err(error) if error.kind() == io::ErrorKind::InvalidData && frame.is_empty() => {
-            let rejected = Reply::Rejected {
-                error: WireStoreError::Unavailable,
+            let error = match reply {
+                Reply::Committed { .. } | Reply::Restored { .. } => WireStoreError::OutcomeUnknown,
+                _ => WireStoreError::Unavailable,
             };
-            write_reply(&mut frame, &rejected)?;
+            write_reply(&mut frame, &Reply::Rejected { error })?;
             Ok(frame)
         }
         Err(error) => Err(error),
@@ -917,6 +918,28 @@ mod tests {
         assert_eq!(store.load(ObjectId(0x2401)), Err(StoreError::Unavailable));
         assert!(store.list(false).unwrap().is_empty());
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn owner_channel_oversized_completed_mutations_require_readback() {
+        let document = "x".repeat(MAX_REPLY);
+        for reply in [
+            Reply::Committed {
+                document: document.clone(),
+            },
+            Reply::Restored {
+                document,
+                activity_recorded: true,
+            },
+        ] {
+            let frame = encode_reply_frame_or_unavailable(&reply).unwrap();
+            assert!(matches!(
+                read_message::<Reply>(&mut frame.as_slice(), MAX_REPLY).unwrap(),
+                Reply::Rejected {
+                    error: WireStoreError::OutcomeUnknown
+                }
+            ));
+        }
     }
 
     #[test]
