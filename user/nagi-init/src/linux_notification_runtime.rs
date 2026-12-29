@@ -516,4 +516,87 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn desktop_policy_rejects_unapproved_localization_before_home_projection() {
+        use nagi_i18n::{LocaleId, MessageId};
+        use nagi_notification_core::{ArgumentValue, LocalizedArgument};
+
+        struct FixedClock;
+
+        impl NotificationClock for FixedClock {
+            fn now(&self) -> Timestamp {
+                Timestamp(1)
+            }
+        }
+
+        let quota = StoreQuota::default();
+        let mut service = NotificationService::new(
+            DesktopPolicy {
+                profile: ProfileId::new("profile_notice_owner").unwrap(),
+                correlation: SafeProfileCorrelation::new([7; 16]),
+            },
+            UnboundStore::new(quota).unwrap(),
+            FixedClock,
+            KernelIds,
+            NullNotificationDiagnostics,
+            quota,
+            PolicyFailureMode::Reject,
+        )
+        .unwrap();
+
+        let title = "desktop.notification.identity.title";
+        let ready = "desktop.notification.identity.ready";
+        let request = |body| {
+            PublishRequest::new(
+                NotificationSource::Pid1IdentityLifecycle,
+                localized(title).unwrap(),
+                body,
+                Priority::Normal,
+                Severity::Informational,
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let accepted = service
+            .publish(&Caller::IdentityReady, request(localized(ready).unwrap()))
+            .unwrap();
+        let private_argument = LocalizedArgument::new(
+            "detail",
+            ArgumentValue::Text("sample private note".into()),
+            Sensitivity::Personal,
+        )
+        .unwrap();
+        let with_argument =
+            LocalizedMessage::new(MessageId::new(ready).unwrap(), vec![private_argument]).unwrap();
+
+        for rejected in [
+            localized("desktop.notification.redacted").unwrap(),
+            NotificationContent::localized(with_argument),
+        ] {
+            assert!(matches!(
+                service.publish(&Caller::IdentityReady, request(rejected)),
+                Err(NotificationError::LocalizationRejected)
+            ));
+        }
+
+        for (tag, catalog) in [
+            ("en-US", nagi_localization::Locale::EnUs),
+            ("ja-JP", nagi_localization::Locale::JaJp),
+        ] {
+            let locale = LocaleId::parse(tag).unwrap();
+            let view = service
+                .read_home_without_clock_continuity(
+                    &Caller::Desktop,
+                    &LocaleContext::new(locale.clone(), locale),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.id, accepted.id);
+            assert_eq!(view.title, nagi_localization::text(catalog, title));
+            assert_eq!(view.body, nagi_localization::text(catalog, ready));
+        }
+    }
 }
