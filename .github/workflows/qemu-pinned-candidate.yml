@@ -15,6 +15,10 @@ on:
         description: Verify Files duplicate and move on the five-app development bundle
         default: false
         type: boolean
+      files_search_consent:
+        description: Verify Files search confirmation and renewal on the five-app development bundle
+        default: false
+        type: boolean
       package_inventory:
         description: Read back the fixed built-in package store after both boots
         default: false
@@ -51,6 +55,7 @@ jobs:
       CANDIDATE: ${{ inputs.candidate }}
       FIVE_APP_INPUT: ${{ inputs.five_app_input }}
       FILES_MOVE: ${{ inputs.files_move }}
+      FILES_SEARCH_CONSENT: ${{ inputs.files_search_consent }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
       PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
       PROFILE_SETTINGS: ${{ inputs.profile_settings }}
@@ -65,11 +70,12 @@ jobs:
           set -euo pipefail
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]]
+          [[ "$FILES_SEARCH_CONSENT" != true || "$FIVE_APP_INPUT" == true ]]
           [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]]
           [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]]
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then
             [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]]
-            [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]]
+            [[ "$FILES_SEARCH_CONSENT" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]]
           fi
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -90,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
-          if [[ "$FILES_MOVE" == true ]]; then
+          if [[ "$FILES_MOVE" == true || "$FILES_SEARCH_CONSENT" == true ]]; then
             python3 -B -m unittest discover -s tools/linux-boot -p test_main_image_scenarios.py
           fi
           sudo apt-get update
@@ -185,6 +191,20 @@ jobs:
           path: ${{ runner.temp }}/files-move/result.json
           if-no-files-found: error
           retention-days: 14
+      - name: Verify Files search consent across launches
+        id: files_search_consent
+        if: inputs.files_search_consent && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/files-search-consent" --scenario files-search-consent --locale en --source "$CANDIDATE"
+      - name: Retain only the Files search consent result
+        if: '!cancelled() && inputs.files_search_consent && steps.files_search_consent.outcome != ''skipped'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: files-search-consent-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/files-search-consent/result.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Record the completed outcome
         if: '!cancelled()'
         run: |
@@ -194,7 +214,8 @@ jobs:
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then
             if [[ "${{ steps.notification.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
-            if [[ "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ]]; then
+            if [[ ( "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ) &&
+                  ( "$FILES_SEARCH_CONSENT" != true || "${{ steps.files_search_consent.outcome }}" == success ) ]]; then
               outcome=success
             fi
           fi
