@@ -65,7 +65,7 @@ from activity_notes_readback import (
 )
 from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
 from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
-from main_image_evidence import evidence
+from main_image_evidence import evidence, require_boot_media
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
 )
@@ -650,6 +650,73 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         }
     finally:
         guest.stop()
+
+
+def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
+    """Require fresh trusted consent after rebooting the same Data copy."""
+    if s.locale != "en":
+        raise FlowError("Files consent reboot uses the existing English pixel witnesses")
+    target = "m23-reboot"
+    glyphs = files_ascii_glyphs()
+    media = {}
+
+    def require_frame(guest: Guest, stage: str, predicate) -> None:
+        s.shot(guest, stage, "Files reboot consent evidence")
+        if not predicate(guest.ppm_frame()):
+            raise FlowError(f"missing Files consent reboot evidence at {stage}")
+
+    def submit(guest: Guest) -> None:
+        guest.keys("f3")
+        guest.pause()
+        guest.type(target)
+        guest.pause()
+        guest.keys("ret")
+
+    def allow_and_observe_match(guest: Guest, phase: str) -> None:
+        submit(guest)
+        require_frame(guest, phase + "-confirm", files_search_prompt)
+        guest.keys("tab")
+        require_frame(guest, phase + "-allow-focused",
+                      lambda frame: files_search_prompt(frame, allow_focused=True))
+        guest.keys("ret")
+        require_frame(guest, phase + "-confirm-closed", lambda frame: (
+            flow.l9_surface_pixels(frame) is not None
+            and not files_search_prompt(frame)
+            and not files_search_prompt(frame, allow_focused=True)
+        ))
+        submit(guest)
+        require_frame(guest, phase + "-match",
+                      lambda frame: files_search_reply(frame, glyphs, target=target))
+
+    for phase in ("initial_boot", "same_data_reboot"):
+        guest = s.boot()
+        try:
+            media[phase] = guest.boot_media(s.bundle)
+            if phase == "initial_boot":
+                s.register(guest)
+            else:
+                guest.wait_for(DISPLAY_READY, 120)
+            s.unlock(guest, phase + "-unlock")
+            guest.keys("tab")  # From the default Notes tile to Calendar.
+            guest.pause()
+            next_app(guest)  # Then to Files, using the existing app input path.
+            s.shot(guest, phase + "-files", "Files opened")
+            if phase == "initial_boot":
+                guest.keys("n")
+                guest.pause()
+                guest.type(target)
+                guest.keys("ret")
+                s.shot(guest, "reboot-search-fixture", "Created the search fixture")
+            allow_and_observe_match(guest, phase)
+        finally:
+            guest.stop()
+        s.verify_data_identity()
+    require_boot_media(media)
+    s.info["Files consent reboot media"] = media
+    return {
+        "M23.06 the same saved folder needs fresh consent after reboot": True,
+        "M23.06 the saved folder is visible after fresh consent": True,
+    }
 
 
 def edits(s: Scenario) -> dict[str, bool]:
@@ -1683,6 +1750,7 @@ INTERMITTENT = {"fast-typing"}
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
     "files-search-consent": files_search_consent,
+    "files-search-consent-reboot": files_search_consent_reboot,
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
     "notes-activity": notes_activity,
@@ -1750,6 +1818,10 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
 
 
 FILES_PUBLIC_CHECKS = {
+    "files-search-consent-reboot": (
+        "M23.06 the same saved folder needs fresh consent after reboot",
+        "M23.06 the saved folder is visible after fresh consent",
+    ),
     "files-search-consent": (
         "M23.06 the dismissed search shows denial",
         "M23.06 allowed search displays the fixture in the result row",
@@ -1798,6 +1870,16 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
             name: source_matches and isinstance(recorded, dict) and recorded.get(name) is True
             for name in FILES_SEARCH_OBSERVATIONS
         }
+    if scenario == "files-search-consent-reboot":
+        recorded = result.get("recorded")
+        media = recorded.get("Files consent reboot media") if isinstance(recorded, dict) else None
+        try:
+            require_boot_media(media)
+        except ValueError:
+            public["passed"] = False
+        else:
+            if public["passed"]:
+                public["boot_media"] = media
     if scenario == "files-delete-confirmation":
         recorded = result.get("recorded")
         stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None
