@@ -36,7 +36,8 @@ interactive admission and selected Data mount. The handle holds the exact live
 Session across each restriction or confirmed allowed effect. Generic Profile
 snapshot issuance refuses this kind. Wiring the trusted Settings command and
 the normal authorization callers is a separate step; they must still enforce
-all of the operation's existing gates.
+all of the operation's existing gates. This read-only gate refuses a selected
+one-shot grant because it cannot durably consume the grant.
 Acceptance also requires a fixed Linux image to demonstrate an allowed
 control request, explicit denial and revocation, continued refusal after a
 restart on the same Data, and isolation from a different Profile.

@@ -4,7 +4,7 @@ use crate::{
 };
 use nagi_capability::{
     AccessRequest, CapabilityRegistry, Decision, EvaluationContext, GrantId, GrantLifetime,
-    GrantSource, InMemoryPolicyStore, PermissionEvaluator, UnixTimestamp,
+    GrantSource, InMemoryPolicyStore, PermissionEvaluator, PolicyStore, UnixTimestamp,
 };
 use nagi_model::ObjectId;
 
@@ -60,6 +60,8 @@ impl ProfileSnapshotStorage {
     /// policy changes. An error must stop the protected operation. The caller
     /// holds the exact live Session and checks its other authorization
     /// requirements. The effect must not re-enter this provider or its owner.
+    /// A selected one-shot grant cannot authorize an effect here, because
+    /// this read-only gate cannot durably consume it.
     pub fn with_permission_decision<R>(
         &self,
         registry: CapabilityRegistry,
@@ -74,9 +76,23 @@ impl ProfileSnapshotStorage {
                 .with_confirmed_snapshot(self.bundle.object_id(), |snapshot| {
                     let (_, store) =
                         decode_policy(snapshot).ok_or(ProfileVolumeNotesOwnerError::Unavailable)?;
-                    Ok(effect(
-                        PermissionEvaluator::new(registry, store).explain(request, context),
-                    ))
+                    let evaluator = PermissionEvaluator::new(registry, store);
+                    let decision = evaluator.explain(request, context);
+                    if decision.is_allowed() {
+                        let document = evaluator
+                            .store()
+                            .snapshot()
+                            .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+                        let selected = document
+                            .grants()
+                            .iter()
+                            .find(|grant| Some(grant.id) == decision.grant_id())
+                            .ok_or(ProfileVolumeNotesOwnerError::Unavailable)?;
+                        if selected.lifetime == GrantLifetime::OneShot {
+                            return Err(ProfileVolumeNotesOwnerError::Unavailable);
+                        }
+                    }
+                    Ok(effect(decision))
                 })
                 .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
         })?
@@ -256,7 +272,33 @@ mod tests {
 
         let reopened = open(&selected);
         assert_eq!(reason(&reopened), Ok(DecisionReason::ExplicitlyDenied));
-        assert_eq!(reason(&open(&other)), Ok(DecisionReason::NoGrant));
+        let mut other_policy = open(&other);
+        assert_eq!(reason(&other_policy), Ok(DecisionReason::NoGrant));
+        let mut policy = PermissionEvaluator::new(registry.clone(), InMemoryPolicyStore::new());
+        policy
+            .grant(
+                &request,
+                GrantLifetime::OneShot,
+                GrantSource::User,
+                None,
+                now,
+                None,
+            )
+            .unwrap();
+        let fixture = policy.into_store().to_json().unwrap();
+        assert!(matches!(
+            other_policy.with_active_snapshot(|key, provider| {
+                provider.compare_and_replace(key, None, fixture.as_bytes())
+            }),
+            Ok(ConditionalWriteOutcome::Applied { .. })
+        ));
+        assert_eq!(
+            other_policy.with_permission_decision(registry.clone(), &request, &context, |_| {
+                panic!("unconsumed one-shot grant reached the protected effect")
+            }),
+            Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
+        );
+        assert_eq!(reason(&reopened), Ok(DecisionReason::ExplicitlyDenied));
         selected.revoke().unwrap();
         assert_eq!(
             reason(&reopened),
