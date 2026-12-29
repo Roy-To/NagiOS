@@ -1582,6 +1582,12 @@ fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
     assert!(events.next().is_none());
     assert_eq!(event.result(), EventResult::Succeeded);
     assert_eq!(event.checkpoint_before(), Some(checkpoint_id));
+    let checkpoint = state
+        .checkpoints
+        .get_visible(checkpoint_id, viewer, &PreviewCheckpointPolicy)
+        .expect("the prior Files checkpoint is visible");
+    assert_eq!(checkpoint.created_at().nanos(), event.occurred_at().nanos());
+    assert!(checkpoint.created_at() <= event.occurred_at());
 
     let timestamp = event.occurred_at();
     let before = Timestamp::new(timestamp.seconds() - 1, 0).unwrap();
