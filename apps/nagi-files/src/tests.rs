@@ -140,6 +140,12 @@ impl FilesystemProvider for ScopedProbeProvider {
         Self: Sized,
     {
         self.scopes.fetch_add(1, Ordering::Relaxed);
+        if !matches!(
+            self.inner.availability(),
+            crate::ProviderAvailability::Available
+        ) {
+            return Err(crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
+        }
         operation(self)
     }
 
@@ -285,6 +291,72 @@ impl FilesystemProvider for ScopedProbeProvider {
         self.primitive_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.permanently_delete(id)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_files_dispatch_cannot_permanently_delete() {
+    use crate::owner_channel::{dispatch, Reply, Request};
+
+    let mut service = memory_service();
+    let target = service
+        .provider_mut()
+        .insert_file(&Location::parse("keep.txt").unwrap(), b"retained")
+        .unwrap();
+    let (trashed, _) = service.trash(&target, Actor::User).unwrap();
+    assert!(matches!(
+        dispatch(
+            &mut service,
+            Request::RequestPermanentDelete { trash_id: trashed.id.to_string() }
+        ),
+        Reply::Rejected
+    ));
+    assert_eq!(service.list_trash().unwrap(), vec![trashed]);
+}
+
+#[test]
+fn rejected_storage_scope_spends_a_permanent_delete_confirmation() {
+    let mut provider = ScopedProbeProvider::default();
+    let entry = provider
+        .inner
+        .insert_file(&Location::parse("confirm.txt").unwrap(), b"retain")
+        .unwrap();
+    let mut service = FilesService::new(provider, full_capabilities());
+    let (trashed, _) = service.trash(&entry, Actor::User).unwrap();
+    let confirmation = service.request_permanent_delete(trashed.id).unwrap();
+    let observed = service.provider().primitive_calls.load(Ordering::Relaxed);
+
+    service.provider_mut().inner.set_unavailable("scope refused");
+    assert_eq!(
+        service
+            .confirm_permanent_delete(confirmation.clone(), Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::ProviderUnavailable
+    );
+    assert_eq!(
+        service.provider().primitive_calls.load(Ordering::Relaxed),
+        observed
+    );
+
+    service.provider_mut().inner.set_available();
+    assert_eq!(
+        service
+            .confirm_permanent_delete(confirmation, Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidConfirmation
+    );
+    assert_eq!(
+        service.provider().primitive_calls.load(Ordering::Relaxed),
+        observed
+    );
+
+    let (restored, _) = service.restore(trashed.id, Actor::User).unwrap();
+    assert_eq!(
+        service.open_file(&restored, Actor::User).unwrap().0,
+        b"retain"
+    );
 }
 
 #[test]
@@ -718,6 +790,30 @@ fn location_rejects_absolute_drive_and_parent_traversal_but_accepts_unicode() {
         "資料/日本語.txt"
     );
     assert_eq!(Location::parse("a//b/").unwrap().as_str(), "a/b");
+}
+
+#[test]
+fn files_text_bounds_use_utf8_bytes() {
+    let limit = "界".repeat(85);
+    assert!(FileName::parse(&limit).is_ok());
+    assert_eq!(
+        FileName::parse(&format!("{limit}a")).unwrap_err().kind,
+        FilesErrorKind::InvalidName,
+    );
+
+    let mut service = FilesService::new(InMemoryProvider::new(), CapabilitySet::default());
+    let search = FilesSearchProvider::default();
+    let limit = format!("{limit}a");
+    assert!(search
+        .search(&mut service, &Location::root(), &limit, 1)
+        .is_ok());
+    assert_eq!(
+        search
+            .search(&mut service, &Location::root(), &format!("{limit}a"), 1)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidName,
+    );
 }
 
 #[test]

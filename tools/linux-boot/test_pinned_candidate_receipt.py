@@ -5,6 +5,7 @@ import unittest
 
 from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
+from run_sdk_sample import MARKER, checked_sample
 
 
 BOOT_MEDIA = {
@@ -14,6 +15,123 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_sdk_sample_matches_the_exact_stopped_data_and_built_elf(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            installed = {"generation": 8, "version": "0.1.0",
+                         "signed_package_sha256": "b" * 64, "executable_sha256": "c" * 64}
+            line = (f"{MARKER} generation=8 executable_sha256=" + "c" * 64
+                    + " no_undeclared_grant=true retired=true")
+            for lines in ([], [line, line], [line.replace("generation=8", "generation=9")],
+                          [line.replace("c" * 64, "d" * 64)]):
+                with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, "stopped Data generation"):
+                    checked_sample(lines, installed)
+            sample = checked_sample([line], installed)
+            build = {"source": source, "sdk_sample": True,
+                     "sdk_sample_executable_sha256": installed["executable_sha256"], **pins}
+            begin(directory, source, "2" * 40, 130, 1)
+            flow = {"scope": "development_sdk_sample", "source": source, "artifacts": pins,
+                    "boot_media": ["system", "data"], "passed": True, "release_accepted": False,
+                    "sample": sample}
+            for invalid in (dict(flow, sample={**sample, "executable_sha256": "d" * 64}),
+                            dict(flow, sample={**sample, "retired": False}),
+                            dict(flow, sample={**sample, "no_undeclared_grant": False}),
+                            dict(flow, boot_media=["data", "system"]), dict(flow, release_accepted=True)):
+                with self.assertRaises(ValueError):
+                    complete(directory, 130, 1, "success", build, {"sdk-sample": invalid}, pins,
+                             sdk_sample=True)
+            receipt = complete(directory, 130, 1, "success", build, {"sdk-sample": flow}, pins,
+                               sdk_sample=True)
+            self.assertEqual(receipt["guest_flows"], {"sdk-sample": True})
+            self.assertEqual(receipt["sdk_sample"], sample)
+            self.assertFalse(receipt["release_accepted"])
+
+    def test_notification_completion_requires_only_the_fixed_public_evidence(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "notification_reboot": True, **pins}
+            begin(path, source, "2" * 40, 120, 1)
+            flow = {"scope": "development_notification_reboot", "source": source,
+                    "artifacts": pins, "passed": True, "release_accepted": False,
+                    "same_owner": True, "read_after_reboot": True, "dismissal_saved": True,
+                    "boot_media": BOOT_MEDIA["keyboard"]}
+            for bad in (dict(flow, private_id="must not publish"),
+                        dict(flow, source="3" * 40),
+                        dict(flow, boot_media={}),
+                        dict(flow, read_after_reboot=False)):
+                with self.assertRaises(ValueError):
+                    complete(path, 120, 1, "success", build, {"notification": bad}, pins,
+                             include_home=True, notification_reboot=True)
+
+            receipt = complete(path, 120, 1, "success", build, {"notification": flow}, pins,
+                               include_home=True, notification_reboot=True)
+            self.assertEqual(receipt["scope"], "development_notification_reboot")
+            self.assertEqual(receipt["guest_flows"], {"notification": True})
+            self.assertEqual(receipt["notification_reboot"], {
+                "dismissal_saved": True, "read_after_reboot": True, "same_owner": True,
+            })
+            self.assertFalse(receipt["release_accepted"])
+
+    def test_package_interruption_completion_requires_the_cut_recovery_and_same_data(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "package_bootstrap_interrupt": True,
+                     "package_login_witness": True, **pins}
+            start = begin(path, source, "2" * 40, 121, 1)
+            (path / "started.json").write_text(json.dumps({**start, "extra": "not for the receipt"}))
+            media = {phase: ["system", "data"] for phase in (
+                "interrupted_boot", "initial_boot", "same_data_reboot",
+            )}
+            flags = {"index_staged_before_cut": True, "package_bootstrap_recovered": True,
+                     "same_data_inventory_preserved": True, "login_used_recovered_package": True}
+            flow = {"scope": "development_package_bootstrap_interrupt", "source": source,
+                    "artifacts": pins, "passed": True, "release_accepted": False,
+                    "boot_media": media, **flags}
+            invalid = (
+                dict(flow, private_path="not for the receipt"),
+                dict(flow, source="3" * 40),
+                dict(flow, same_data_inventory_preserved=1),
+                {key: value for key, value in flow.items() if key != "login_used_recovered_package"},
+                dict(flow, login_used_recovered_package=False),
+                dict(flow, boot_media={"initial_boot": ["system", "data"]}),
+                dict(flow, boot_media={**media, "same_data_reboot": ["file"]}),
+            )
+            for bad in invalid:
+                with self.assertRaises(ValueError):
+                    complete(path, 121, 1, "success", build, {"package-interrupt": bad}, pins,
+                             package_bootstrap_interrupt=True)
+            with self.assertRaises(ValueError):
+                complete(path, 121, 1, "success", build, {"package-interrupt": flow}, pins,
+                         include_home=True, package_bootstrap_interrupt=True)
+
+            legacy_build = {key: value for key, value in build.items() if key != "package_login_witness"}
+            legacy_flow = {key: value for key, value in flow.items() if key != "login_used_recovered_package"}
+            legacy_path = path / "legacy"
+            legacy_path.mkdir()
+            begin(legacy_path, source, "2" * 40, 121, 1)
+            legacy = complete(legacy_path, 121, 1, "success", legacy_build,
+                              {"package-interrupt": legacy_flow}, pins, package_bootstrap_interrupt=True)
+            self.assertNotIn("login_used_recovered_package", legacy["package_bootstrap_interrupt"])
+            receipt = complete(path, 121, 1, "success", build, {"package-interrupt": flow}, pins,
+                               package_bootstrap_interrupt=True)
+            self.assertNotIn("extra", receipt)
+            self.assertEqual(receipt["package_bootstrap_interrupt"], flags)
+            self.assertEqual(receipt["boot_media"], media)
+            self.assertEqual(receipt["guest_flows"], {"package-interrupt": True})
+            self.assertFalse(receipt["release_accepted"])
+
     def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
         from copy import deepcopy
         from main_image_evidence import BUNDLE_FILES
@@ -47,7 +165,25 @@ class PinnedReceiptTests(unittest.TestCase):
             extra_serial["ja"]["identity_lifecycle"]["pointer"]["initial_boot"]["serial"] = "ignored log"
             with self.assertRaisesRegex(ValueError, "Identity lifecycle observation"):
                 complete(path, 101, 1, "success", build, extra_serial, pins, include_home=True)
-            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True)
+            with self.assertRaisesRegex(ValueError, "Profile Settings"):
+                complete(path, 101, 1, "success", build, flows, pins, include_home=True,
+                         profile_settings=True)
+            for locale, flow in flows.items():
+                flow["profile_settings"] = {route: {
+                    "language": {"en": "en-US", "ja": "ja-JP"}[locale],
+                    "notifications": True, "model": "standard", "theme": "dark",
+                    "revision": 3, "same_data_reboot": True,
+                } for route in ("keyboard", "pointer")}
+            bad = deepcopy(flows)
+            bad["ja"]["profile_settings"]["pointer"]["same_data_reboot"] = False
+            with self.assertRaisesRegex(ValueError, "same-Data reboot"):
+                complete(path, 101, 1, "success", build, bad, pins, include_home=True,
+                         profile_settings=True)
+            result = complete(path, 101, 1, "success", build, flows, pins, include_home=True,
+                              profile_settings=True)
+            self.assertEqual(result["profile_settings"], {
+                locale: flows[locale]["profile_settings"] for locale in flows
+            })
             self.assertEqual(result["boot_media"], {locale: BOOT_MEDIA for locale in flows})
             self.assertEqual(result["identity_lifecycle"], {
                 locale: flows[locale]["identity_lifecycle"] for locale in flows
@@ -57,6 +193,48 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["input_observations"]["ja"]["home"], flows["ja"]["criteria"]["home"])
             self.assertEqual(result["home_close_inputs"], {
                 locale: {"keyboard": "escape", "pointer": "escape"} for locale in ("en", "ja")
+            })
+            self.assertFalse(result["release_accepted"])
+
+            display_path = path / "home-notification-display"
+            display_path.mkdir()
+            begin(display_path, source, "2" * 40, 101, 1)
+            display_build = dict(build, home_notification_display=True)
+            opts = dict(include_home=True, profile_settings=True, home_notification_display=True)
+            with self.assertRaisesRegex(ValueError, "each locale and input route"):
+                complete(display_path, 101, 1, "success", display_build, flows, pins, **opts)
+            for flow in flows.values():
+                flow["home_notification_display"] = {"keyboard": True, "pointer": True}
+            missing = deepcopy(flows)
+            del missing["ja"]["home_notification_display"]["pointer"]
+            with self.assertRaisesRegex(ValueError, "each locale and input route"):
+                complete(display_path, 101, 1, "success", display_build, missing, pins, **opts)
+            with self.assertRaisesRegex(ValueError, "missing its mode"):
+                complete(display_path, 101, 1, "success", build, flows, pins, **opts)
+            result = complete(display_path, 101, 1, "success", display_build, flows, pins, **opts)
+            self.assertEqual(result["home_notification_display"], {
+                locale: flows[locale]["home_notification_display"] for locale in flows
+            })
+            self.assertFalse(result["release_accepted"])
+
+            registry_path = path / "home-registry-open"
+            registry_path.mkdir()
+            begin(registry_path, source, "2" * 40, 101, 1)
+            opts = dict(include_home=True, home_registry_open=True)
+            for flow in flows.values():
+                flow["home_registry_open"] = {"keyboard": True, "pointer": True}
+            for invalid in (False, 1, "true"):
+                bad = deepcopy(flows)
+                bad["ja"]["home_registry_open"]["pointer"] = invalid
+                with self.assertRaisesRegex(ValueError, "registered app launch"):
+                    complete(registry_path, 101, 1, "success", build, bad, pins, **opts)
+            extra = deepcopy(flows)
+            extra["en"]["home_registry_open"]["diagnostics"] = True
+            with self.assertRaisesRegex(ValueError, "registered app launch"):
+                complete(registry_path, 101, 1, "success", build, extra, pins, **opts)
+            result = complete(registry_path, 101, 1, "success", build, flows, pins, **opts)
+            self.assertEqual(result["home_registry_open"], {
+                locale: {"keyboard": True, "pointer": True} for locale in ("en", "ja")
             })
             self.assertFalse(result["release_accepted"])
 
@@ -210,6 +388,8 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["scope"], "incomplete")
 
     def test_unreadable_guest_result_still_allows_an_incomplete_receipt(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
         from unittest.mock import patch
         from pinned_candidate_receipt import main
 
@@ -224,8 +404,10 @@ class PinnedReceiptTests(unittest.TestCase):
             argv = ["receipt", "complete", str(receipts), "106", "1",
                     "--outcome", "failed", "--bundle", str(path / "bundle"),
                     "--flows", str(flows)]
-            with patch("sys.argv", argv):
+            stdout = StringIO()
+            with patch("sys.argv", argv), redirect_stdout(stdout):
                 main()
+            self.assertEqual(stdout.getvalue(), "Wrote pinned candidate completion receipt.\n")
             result = json.loads((receipts / "completed.json").read_text())
             self.assertEqual(result["outcome"], "failed")
             self.assertEqual(result["guest_flows"], {"ja": False})

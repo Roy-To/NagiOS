@@ -173,6 +173,20 @@ compile_error!("PID 1 safety smoke and dev preview smoke must be built separatel
 ))]
 compile_error!("linux_dev_terminal_session_end is only for the release Desktop");
 
+#[cfg(all(
+    nagi_dev_sdk_sample,
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))
+))]
+compile_error!(
+    "nagi_dev_sdk_sample is only for the Linux development image with the release Desktop"
+);
+
 const EX_USAGE: u8 = 64;
 const EX_SOFTWARE: u8 = 70;
 const EX_IOERR: u8 = 74;
@@ -489,6 +503,21 @@ pub(crate) mod linux_desktop_surface_entry;
 ))]
 #[path = "linux_release_desktop.rs"]
 mod linux_release_desktop;
+
+#[cfg(all(
+    nagi_release_build,
+    linux_boot_owner_registration,
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-notification-owner",
+    feature = "system-service-readiness",
+    not(linux_dev_preview_smoke)
+))]
+#[path = "linux_notification_runtime.rs"]
+#[allow(dead_code)]
+mod linux_notification_runtime;
 
 #[cfg(all(
     linux_task24_owner_co_location,
@@ -2063,6 +2092,8 @@ enum ProcessFilesystemPolicy {
         linux_task24_initial_login_runtime
     ))]
     BrokeredHomeWithOwnerChannel(C3ApplicationHomeChannelPolicy),
+    #[cfg(nagi_dev_sdk_sample)]
+    DevelopmentSdkSample(crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard),
 }
 
 impl ProcessFilesystemPolicy {
@@ -2100,6 +2131,8 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredHomeWithOwnerChannel(_) => true,
+            #[cfg(nagi_dev_sdk_sample)]
+            Self::DevelopmentSdkSample(_) => true,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2534,7 +2567,17 @@ impl LinuxExecutionIdentity {
         gid: APP_HOME_GID,
     };
 
+    #[cfg(nagi_dev_sdk_sample)]
+    const DEV_SDK_SAMPLE: Self = Self {
+        uid: 65_526,
+        gid: 65_526,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
+        #[cfg(nagi_dev_sdk_sample)]
+        if app_id == nagi_sdk::HELLO_APP_ID {
+            return Some(Self::DEV_SDK_SAMPLE);
+        }
         #[cfg(feature = "linux-home-app")]
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.home") {
             return Some(Self::APP_HOME);
@@ -4395,8 +4438,11 @@ mod linux_x86_64_process {
         /// The exit code, or the signal that ended the child. A child that
         /// PID 1 had to kill reports the signal.
         #[cfg_attr(
-            not(any(test, feature = "linux-home-app")),
-            expect(dead_code, reason = "only Home's launch reads it")
+            not(any(test, feature = "linux-home-app", nagi_dev_sdk_sample)),
+            expect(
+                dead_code,
+                reason = "only selected release Desktop launch paths read it"
+            )
         )]
         pub(super) fn exit_status(&self) -> ServiceExitStatus {
             self.exit_status
@@ -8839,6 +8885,16 @@ mod linux_x86_64_process {
                     }
                     policy.channel.child_endpoint.as_raw_fd()
                 }
+                #[cfg(nagi_dev_sdk_sample)]
+                ProcessFilesystemPolicy::DevelopmentSdkSample(session) => {
+                    if execution_identity != LinuxExecutionIdentity::DEV_SDK_SAMPLE
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || session.with_live_session_effect(|| ()).is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    -1
+                }
                 _ => -1,
             };
             let private_filesystem =
@@ -9639,6 +9695,29 @@ fn app_receives_system_locale_argument(app_id: &nagi_model::AppId) -> bool {
         || app_id == &nagi_model::AppId::from_identifier(b"org.nagi.terminal")
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", feature = "m10-desktop")
+))]
+fn application_surface_arguments<'a>(
+    app_id: &nagi_model::AppId,
+    locale: nagi_localization::Locale,
+    note_selector: Option<&'a str>,
+) -> Result<([&'a str; 4], usize), BackendError> {
+    if let Some(selector) = note_selector {
+        if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.notes") {
+            return Err(BackendError::ProtocolViolation);
+        }
+        return Ok((["--locale", locale.code(), "--open-note", selector], 4));
+    }
+    let count = if app_receives_system_locale_argument(app_id) {
+        2
+    } else {
+        0
+    };
+    Ok((["--locale", locale.code(), "", ""], count))
+}
+
 /// Spawn a package through the existing Supervisor registry. The caller must
 /// authenticate this exact package bytes using the production trust input and
 /// confirmed installation inventory before calling. `PackageInspection` can
@@ -9658,6 +9737,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     required_grants: &[&[u8]],
     filesystem_policy: ProcessFilesystemPolicy,
     locale: nagi_localization::Locale,
+    note_target: Option<nagi_model::ObjectId>,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
@@ -9727,6 +9807,10 @@ where
         ProcessFilesystemPolicy::BrokeredHomeWithOwnerChannel(policy) => {
             (policy.app_id(), policy.session_guard())
         }
+        #[cfg(nagi_dev_sdk_sample)]
+        ProcessFilesystemPolicy::DevelopmentSdkSample(session) => {
+            (nagi_sdk::HELLO_APP_ID, session.clone())
+        }
         _ => return Err(BackendError::IdentityRejected),
     };
     let inspection = package_security.inspect(package_bytes).map_err(|error| {
@@ -9774,17 +9858,14 @@ where
             BackendError::IdentityRejected
         })?;
 
-    let locale_arguments = ["--locale", locale.code()];
-    let arguments = if app_receives_system_locale_argument(&app_id) {
-        locale_arguments.as_slice()
-    } else {
-        &[]
-    };
+    let note_selector = note_target.map(|id| id.0.to_string());
+    let (arguments, argument_count) =
+        application_surface_arguments(&app_id, locale, note_selector.as_deref())?;
     let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
             executable,
-            arguments,
+            arguments: &arguments[..argument_count],
             execution_identity,
             endpoint_policy: ProcessEndpointPolicy::ApplicationSurfaceChannel,
             filesystem_policy,
@@ -11761,6 +11842,7 @@ impl InitBackend for UnconnectedBackend {
                                     feature = "desktop-login"
                                 ))]
                                 {
+                                    pid1_log!("nagi-init: release Login blocked by failed Identity authentication");
                                     self.startup_stop =
                                         self.release_identity_data.as_ref().map(|data| {
                                             data.startup_stop(
@@ -11882,6 +11964,7 @@ impl InitBackend for UnconnectedBackend {
                                     feature = "desktop-login"
                                 ))]
                                 {
+                                    pid1_log!("nagi-init: release Login blocked by failed Identity recovery");
                                     self.startup_stop = self
                                         .release_identity_data
                                         .as_ref()
@@ -15821,6 +15904,21 @@ mod tests {
         assert!(app_receives_system_locale_argument(&terminal));
         assert!(!app_receives_system_locale_argument(&identity));
         assert!(!app_receives_system_locale_argument(&other_settings));
+    }
+
+    #[test]
+    fn activity_launch_arguments_are_only_available_for_notes() {
+        let notes = AppId::from_identifier(b"org.nagi.notes");
+        let files = AppId::from_identifier(b"org.nagi.files");
+        let locale = nagi_localization::Locale::EnUs;
+        let (args, count) = application_surface_arguments(&notes, locale, Some("42")).unwrap();
+        assert_eq!(&args[..count], ["--locale", "en-US", "--open-note", "42"]);
+        assert!(matches!(
+            application_surface_arguments(&files, locale, Some("42")),
+            Err(BackendError::ProtocolViolation)
+        ));
+        let (args, count) = application_surface_arguments(&files, locale, None).unwrap();
+        assert_eq!(&args[..count], ["--locale", "en-US"]);
     }
 
     #[test]

@@ -157,3 +157,35 @@ fn empty_capability_lists_remain_valid_in_prior_and_target() {
     reopened.install(source("2.0.0", &[])).unwrap();
     assert_eq!(reopened.installed(APP).unwrap().unwrap().version, "2.0.0");
 }
+
+#[test]
+fn noncanonical_capabilities_in_prior_and_target_are_rejected_before_recovery_writes() {
+    for record in ["prior", "target"] {
+        for invalid in [
+            "Invalid".to_owned(),
+            "storage..read".into(),
+            format!("store.{}", "b".repeat(123)),
+        ] {
+            check_rejection(record, json!([invalid]));
+        }
+    }
+}
+
+#[test]
+fn inventory_rejects_noncanonical_capabilities_without_changing_the_index() {
+    let root = Root::new();
+    let installer = Installer::open(&root.0).unwrap();
+    installer
+        .install(source("1.0.0", &["storage.read"]))
+        .unwrap();
+    let index = root.0.join("inventory.json");
+    let mut inventory: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    inventory["packages"][APP]["required_capabilities"] = json!(["Storage.Read"]);
+    let input = serde_json::to_vec(&inventory).unwrap();
+    fs::write(&index, &input).unwrap();
+    assert_eq!(
+        installer.installed(APP).unwrap_err().kind(),
+        ErrorKind::InventoryFailure
+    );
+    assert_eq!(fs::read(index).unwrap(), input);
+}

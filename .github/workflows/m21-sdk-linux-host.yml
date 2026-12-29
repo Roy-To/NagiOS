@@ -5,12 +5,20 @@ on:
     paths:
       - .github/workflows/m21-sdk-linux-host.yml
       - tests/m21-sdk-host/**
-      - sdk/rust/**
+      - sdk/**
+      - samples/hello-nagi/**
+      - idl/application.nidl
+      - tools/nagi-idl/**
+      - tools/nagi-pkg/**
+      - user/nagi-package/**
+      - user/nagi-init-package-provider/**
       - tools/nagi-installer/**
       - user/libnagi/**
       - crates/nagi-model/**
       - crates/nagi-abi/**
       - crates/nagi-account-credential/**
+      - Cargo.toml
+      - Cargo.lock
       - rust-toolchain.toml
   workflow_dispatch:
 
@@ -34,8 +42,17 @@ jobs:
           cp tests/m21-sdk-host/fixtures/sample.rs "$project/src/main.rs"
           cp tests/m21-sdk-host/fixtures/intent.rs "$project/src/intent.rs"
           cargo add --offline --manifest-path "$project/Cargo.toml" --path "$GITHUB_WORKSPACE/sdk/rust"
-          cargo build --locked --offline --manifest-path "$project/Cargo.toml" --target-dir "$project/target"
-          echo "M21_SAMPLE=$project/target/debug/hello-nagi-host" >> "$GITHUB_ENV"
+          cargo build --release --locked --offline --config 'profile.release.strip=true' \
+            --manifest-path "$project/Cargo.toml" --target-dir "$project/target"
+          echo "M21_SAMPLE=$project/target/release/hello-nagi-host" >> "$GITHUB_ENV"
       - name: Install the native sample and verify live Host session grants
         run: |
           cargo run --locked --manifest-path tests/m21-sdk-host/Cargo.toml --             "$M21_SAMPLE" "$RUNNER_TEMP/m21-installed"
+      - name: Verify the documented external portable sample
+        run: |
+          cargo fetch --locked --manifest-path tools/nagi-pkg/Cargo.toml
+          python3 sdk/tests/check_hello_external.py
+      - name: Roundtrip SDK contract fixtures through external C and Rust clients
+        run: |
+          cargo fetch --locked
+          python3 sdk/tests/check_application.py

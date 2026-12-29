@@ -145,3 +145,31 @@ fn localized_display_name_does_not_change_app_id() {
     assert_eq!(base_sdk, ja_sdk);
     assert_eq!(base_sdk, "1.0");
 }
+
+#[cfg(unix)]
+#[test]
+fn validate_accepts_non_utf8_filesystem_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = TempDirectory::new("nagi-pkg-manifest-cli-os-path");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/hello-nagi/manifest-v1.json");
+    let manifest = root.path().join(OsStr::from_bytes(b"manifest-\xff.json"));
+    let (ok, stdout, stderr) = match std::fs::copy(fixture, &manifest) {
+        Ok(_) => run_validate(&manifest),
+        // APFS can return EILSEQ for this path. The CLI should still report
+        // the file error normally when given such an argument.
+        Err(error) if cfg!(target_os = "macos") && error.raw_os_error() == Some(92) => {
+            let (ok, stdout, stderr) = run_validate(&manifest);
+            assert!(!ok);
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("invalid manifest:"), "{stderr}");
+            return;
+        }
+        Err(error) => panic!("create non-UTF-8 manifest path: {error}"),
+    };
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("PASS nagi-pkg manifest validate: "));
+    assert!(stderr.is_empty());
+}

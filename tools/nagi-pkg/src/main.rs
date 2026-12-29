@@ -1,4 +1,6 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -9,35 +11,75 @@ use nagi_package::{
 };
 
 mod app_manifest;
+mod info;
+mod unsigned;
+
+const XAPP_V1_HEADER_BYTES: usize = 24;
 
 fn main() {
-    let mut args = env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| usage("missing command"));
+    let mut args = env::args_os().skip(1);
+    let command = args
+        .next()
+        .unwrap_or_else(|| usage("missing command"))
+        .into_string()
+        .unwrap_or_else(|_| usage("unknown command"));
     match command.as_str() {
+        "plan" | "compare" => {
+            let paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            let result = match (command.as_str(), paths.as_slice()) {
+                ("plan", [manifest, payload]) => unsigned::plan(manifest, payload),
+                ("compare", [manifest, payload, saved]) => {
+                    unsigned::compare(manifest, payload, saved)
+                }
+                _ => usage(
+                    "expected plan <manifest> <payload> or compare <manifest> <payload> <package>",
+                ),
+            };
+            if let Err(error) = result {
+                eprintln!("{command} failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        "build" => {
+            let paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            let [manifest, payload, output] = paths.as_slice() else {
+                usage("expected manifest, payload and output");
+            };
+            if let Err(error) = unsigned::build(manifest, payload, output) {
+                eprintln!("build failed: {error}");
+                std::process::exit(1);
+            }
+            println!("built unsigned XAPP (host only, payload not executed)");
+        }
         "build-hello" => build_hello(&mut args, false),
         "build-signed-hello" => build_hello(&mut args, true),
         "manifest" => manifest_command(&mut args),
         "build-signed" => build_signed(&mut args),
         "info" => {
-            let path = PathBuf::from(args.next().unwrap_or_else(|| usage("missing package path")));
-            let bytes = read_bounded_file(&path, MAX_PACKAGE_BYTES)
-                .unwrap_or_else(|error| panic!("read package: {error}"));
-            let package = PackageView::parse(&bytes)
-                .unwrap_or_else(|error| panic!("parse package: {error:?}"));
-            println!(
-                "{} {} {}",
-                String::from_utf8_lossy(package.manifest().id()),
-                String::from_utf8_lossy(package.manifest().version()),
-                package.executable().len()
-            );
+            let paths: Vec<_> = args.collect();
+            let (json, path) = match paths.as_slice() {
+                [flag, path] if flag == "--json" => (true, path),
+                [flag, path] if flag == "--" => (false, path),
+                [path] if !path.as_encoded_bytes().starts_with(b"--") => (false, path),
+                _ => usage("expected info [--json | --] <package>"),
+            };
+            if let Err(error) = info::print(Path::new(path), json) {
+                eprintln!("info failed: {error}");
+                std::process::exit(1);
+            }
         }
         _ => usage("unknown command"),
     }
 }
 
 fn usage(message: &str) -> ! {
-    eprintln!("{message}\nusage: nagi-pkg build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info <package> | manifest validate <manifest.json>");
+    eprintln!("{message}\nusage: nagi-pkg plan <manifest.json> <payload> | compare <manifest.json> <payload> <package> | build <manifest.json> <payload> <output> | build-hello <napp> [output] | build-signed-hello <napp> [output] | build-signed <manifest> <elf> <output> | info [--json | --] <package> | manifest validate <manifest.json>");
     std::process::exit(2)
+}
+
+fn fail(context: &str, error: impl Display) -> ! {
+    eprintln!("{context}: {error}");
+    std::process::exit(1)
 }
 
 fn display_path(path: &Path) -> String {
@@ -53,8 +95,8 @@ fn display_path(path: &Path) -> String {
         .collect()
 }
 
-fn manifest_command(args: &mut impl Iterator<Item = String>) {
-    if args.next().as_deref() != Some("validate") {
+fn manifest_command(args: &mut impl Iterator<Item = OsString>) {
+    if args.next().as_deref() != Some(OsStr::new("validate")) {
         usage("manifest requires the `validate` subcommand");
     }
     let path = PathBuf::from(
@@ -87,7 +129,7 @@ const DEVELOPER_PREVIEW_SIGNING_SECRET: [u8; 32] = [
 
 /// Package a static Nagi ELF with its manifest (including `grant=` lines)
 /// and sign it (ADR 0049).
-fn build_signed(args: &mut impl Iterator<Item = String>) {
+fn build_signed(args: &mut impl Iterator<Item = OsString>) {
     let manifest_path = args
         .next()
         .map(PathBuf::from)
@@ -104,13 +146,13 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
         usage("too many arguments");
     }
     let mut manifest = read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES)
-        .unwrap_or_else(|error| panic!("read manifest: {error}"));
+        .unwrap_or_else(|error| fail("read manifest", error));
     // Manifests shared by several packages of one application omit
     // `entry=`; each package names its own ELF.
     let name = executable_path.file_name().and_then(|name| name.to_str());
     append_default_entry(&mut manifest, name).unwrap_or_else(|message| usage(&message));
     let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
-        .unwrap_or_else(|error| panic!("read executable: {error}"));
+        .unwrap_or_else(|error| fail("read executable", error));
     if executable.len() < 4 || &executable[..4] != b"\x7fELF" {
         usage("executable is not an ELF image");
     }
@@ -129,15 +171,12 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
     let signature =
         SigningKey::from_bytes(&DEVELOPER_PREVIEW_SIGNING_SECRET).sign(&package[..signed_region]);
     package[signed_region..length].copy_from_slice(&signature.to_bytes());
-    let parsed = PackageView::parse(&package[..length]).expect("generated package parses");
+    let parsed = PackageView::parse(&package[..length])
+        .unwrap_or_else(|error| fail("verify generated package", format_args!("{error:?}")));
     if !parsed.is_signed() || parsed.executable() != executable.as_slice() {
         usage("package signature or executable verification failed");
     }
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)
-            .unwrap_or_else(|error| panic!("create output directory: {error}"));
-    }
-    fs::write(&output, &package[..length]).unwrap_or_else(|error| panic!("write package: {error}"));
+    write_package(&output, &package[..length]);
     println!(
         "PASS nagi-pkg build signed: {} AppId={} grants={}",
         display_path(&output),
@@ -146,7 +185,7 @@ fn build_signed(args: &mut impl Iterator<Item = String>) {
     );
 }
 
-fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
+fn build_hello(args: &mut impl Iterator<Item = OsString>, signed: bool) {
     let executable_path = args
         .next()
         .map(PathBuf::from)
@@ -159,9 +198,18 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
         usage("too many arguments");
     }
     let executable = read_bounded_file(&executable_path, MAX_PACKAGE_BYTES)
-        .unwrap_or_else(|error| panic!("read NAPP executable: {error}"));
+        .unwrap_or_else(|error| fail("read NAPP executable", error));
+    // Keep the sample commands aligned with execute_napp in
+    // user/nagi-init/src/m16_package.rs. Generic build accepts opaque bytes.
     if executable.len() < 8 || &executable[..4] != b"NAPP" {
         usage("sample executable is not a NAPP artifact");
+    }
+    if executable[4] != 1 || executable[5] != 1 {
+        usage("unsupported M16 NAPP version or operation");
+    }
+    let length = usize::from(u16::from_le_bytes([executable[6], executable[7]]));
+    if length == 0 || executable.len() - 8 != length {
+        usage("empty or inconsistent M16 NAPP body length");
     }
     let mut package = vec![0; MAX_PACKAGE_BYTES];
     let empty_signature = [0; SIGNATURE_BYTES];
@@ -181,15 +229,12 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
         let signature = signing_key.sign(&package[..signed_region]);
         package[signed_region..length].copy_from_slice(&signature.to_bytes());
     }
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)
-            .unwrap_or_else(|error| panic!("create output directory: {error}"));
-    }
-    fs::write(&output, &package[..length]).unwrap_or_else(|error| panic!("write package: {error}"));
-    let parsed = PackageView::parse(&package[..length]).expect("generated package parses");
+    let parsed = PackageView::parse(&package[..length])
+        .unwrap_or_else(|error| fail("verify generated package", format_args!("{error:?}")));
     if parsed.manifest().app_id() != nagi_sdk::HELLO_APP_ID || (signed && !parsed.is_signed()) {
         usage("SDK/package identity or signature verification failed");
     }
+    write_package(&output, &package[..length]);
     println!(
         "PASS nagi-pkg build{}: {} AppId={}",
         if signed { " signed" } else { "" },
@@ -198,9 +243,58 @@ fn build_hello(args: &mut impl Iterator<Item = String>, signed: bool) {
     );
 }
 
+fn write_package(output: &Path, package: &[u8]) {
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|error| fail("create output directory", error));
+    }
+    fs::write(output, package).unwrap_or_else(|error| fail("write package", error));
+}
+
 fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
     read_bounded(&mut file, limit)
+}
+
+// The host inspection paths size their buffer from the opened file. The
+// metadata is only a hint. Reads still detect EOF, growth and oversize inputs.
+fn read_host_input(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let hint = file.metadata()?.len();
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("input exceeds the {limit}-byte limit"),
+        )
+    };
+    if hint > limit as u64 {
+        return Err(too_large());
+    }
+
+    let mut bytes = vec![0; hint as usize];
+    let mut length = 0;
+    loop {
+        if length == bytes.len() {
+            let mut next = [0];
+            if read_retrying_interrupts(&mut file, &mut next)? == 0 {
+                return Ok(bytes);
+            }
+            if length == limit {
+                return Err(too_large());
+            }
+            let new_len = (length * 2).max(4096).min(limit);
+            bytes.reserve_exact(new_len - length);
+            bytes.resize(new_len, 0);
+            bytes[length] = next[0];
+            length += 1;
+        } else {
+            let count = read_retrying_interrupts(&mut file, &mut bytes[length..])?;
+            if count == 0 {
+                bytes.truncate(length);
+                return Ok(bytes);
+            }
+            length += count;
+        }
+    }
 }
 
 fn read_retrying_interrupts(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {

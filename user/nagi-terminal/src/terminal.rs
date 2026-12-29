@@ -108,7 +108,14 @@ impl Terminal {
         self.clamp_scroll();
     }
 
-    /// The row width last set with [`Terminal::set_view_columns`].
+    /// Fits both dimensions before changing the scrollback offset.
+    pub(crate) fn fit_view(&mut self, rows: usize, columns: usize) {
+        self.view_rows = rows.max(1);
+        self.view_columns = Some(columns.max(1));
+        self.clamp_scroll();
+    }
+
+    /// The row width most recently fitted or set with [`Terminal::set_view_columns`].
     pub fn view_columns(&self) -> Option<usize> {
         self.view_columns
     }
@@ -160,13 +167,13 @@ impl Terminal {
             Key::Left => self.input.left(),
             Key::Right => self.input.right(),
             Key::Up => {
-                if let Some(line) = self.history.older(self.input.text()) {
-                    self.input.set(&line);
+                if let Some(line) = self.history.older_line(&self.input) {
+                    self.input = line;
                 }
             }
             Key::Down => {
-                if let Some(line) = self.history.newer() {
-                    self.input.set(&line);
+                if let Some(line) = self.history.newer_line() {
+                    self.input = line;
                 }
             }
             Key::PageUp => {

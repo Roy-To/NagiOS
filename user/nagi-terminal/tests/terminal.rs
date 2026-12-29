@@ -111,6 +111,31 @@ fn ctrl_c_discards_the_line_and_history_keys_recall_it() {
 }
 
 #[test]
+fn history_return_restores_the_draft_cursor_for_the_next_edit() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    type_line(&mut terminal, "echo first");
+    type_line(&mut terminal, "echo second");
+
+    for ch in "echo ac".chars() {
+        terminal.handle_key(Key::Char(ch));
+    }
+    terminal.handle_key(Key::Left);
+    assert_eq!(terminal.input().cursor(), 6);
+
+    terminal.handle_key(Key::Up);
+    assert_eq!(terminal.input().text(), "echo second");
+    assert_eq!(terminal.input().cursor(), "echo second".len());
+    terminal.handle_key(Key::Up);
+    terminal.handle_key(Key::Down);
+    terminal.handle_key(Key::Down);
+
+    assert_eq!(terminal.input().text(), "echo ac");
+    assert_eq!(terminal.input().cursor(), 6);
+    terminal.handle_key(Key::Char('b'));
+    assert_eq!(terminal.input().text(), "echo abc");
+}
+
+#[test]
 fn japanese_locale_localizes_messages_but_not_command_names() {
     let mut terminal = Terminal::new(Locale::JaJp);
     type_line(&mut terminal, "foo");

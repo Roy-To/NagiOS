@@ -204,6 +204,11 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
+    #[cfg(nagi_dev_sdk_sample)]
+    (
+        "hello-nagi-dev.xapp",
+        include_bytes!("../../../samples/hello-nagi/manifest-linux-dev.manifest"),
+    ),
 ];
 
 #[cfg(nagi_release_build)]
@@ -230,8 +235,32 @@ pub(super) fn restore_release_system_packages<'key>(
         require_signature: true,
     };
     let persistence = open_store()?;
+    #[cfg(all(
+        feature = "linux-dev-package-bootstrap-interruption",
+        nagi_dev_package_bootstrap_interrupt
+    ))]
+    persistence
+        .initialize_empty_index_with_development_pause(&mut || {
+            super::log_pid1_stderr(format_args!(
+                "NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish"
+            ));
+            // The development runner stops the guest here. A subsequent boot
+            // with the persisted staging file does not enter the pause.
+            loop {
+                std::thread::park();
+            }
+        })
+        .map_err(|_| BackendError::IdentityRejected)?;
+    #[cfg(not(all(
+        feature = "linux-dev-package-bootstrap-interruption",
+        nagi_dev_package_bootstrap_interrupt
+    )))]
     persistence
         .initialize_empty_index()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    // This is the first open of the release Data inventory for this boot.
+    persistence
+        .reclaim_unreferenced_at_boot()
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
         Some(product_key),
@@ -1013,40 +1042,84 @@ pub(super) fn run_release_login(
                     authority
                         .reset_login_failures()
                         .map_err(|_| BackendError::Unavailable)?;
-                    if !lifecycle_ready {
-                        boot.complete_and_publish_identity_ready(
-                            &authority,
-                            attached.lease,
-                            run,
-                            identity_handshakes,
-                            identity_listener,
-                            || {
-                                // The Identity handshake can outlive Login. Check the
-                                // retained pidfd inside the final readiness callback,
-                                // without re-entering lifecycle or Supervisor gates.
-                                login_live.publish_if_live(
-                                    || attached.child.pidfd_is_live(),
-                                    PeerDenial::NotLive,
-                                    || {
-                                        super::publish_lifecycle_ready(&mut lifecycle_ready)
-                                            .map_err(|_| PeerDenial::Unavailable)
-                                    },
-                                )
-                            },
+                    let _readiness = if !lifecycle_ready {
+                        Some(
+                            boot.complete_and_publish_identity_ready(
+                                &authority,
+                                attached.lease,
+                                run,
+                                identity_handshakes,
+                                identity_listener,
+                                || {
+                                    // The Identity handshake can outlive Login. Check the
+                                    // retained pidfd inside the final readiness callback,
+                                    // without re-entering lifecycle or Supervisor gates.
+                                    login_live.publish_if_live(
+                                        || attached.child.pidfd_is_live(),
+                                        PeerDenial::NotLive,
+                                        || {
+                                            super::publish_lifecycle_ready(&mut lifecycle_ready)
+                                                .map_err(|_| PeerDenial::Unavailable)
+                                        },
+                                    )
+                                },
+                            )
+                            .map_err(|error| {
+                                super::log_pid1_stderr(format_args!(
+                                    "nagi-init: release Identity readiness failed ({error:?})"
+                                ));
+                                BackendError::IdentityRejected
+                            })?,
                         )
-                        .map_err(|error| {
-                            super::log_pid1_stderr(format_args!(
-                                "nagi-init: release Identity readiness failed ({error:?})"
-                            ));
-                            BackendError::IdentityRejected
-                        })?;
-                    }
+                    } else {
+                        None
+                    };
                     if !login_live.observe(|| attached.child.is_current()) {
                         return Err(super::linux_release_desktop::release_login_revoked(
                             "after_identity_ready",
                             "login_child",
                         ));
                     }
+                    #[cfg(all(
+                        feature = "linux-dev-package-bootstrap-interruption",
+                        nagi_dev_package_bootstrap_interrupt
+                    ))]
+                    if _readiness.is_some() {
+                        // The development runner matches this live Login package
+                        // lease against the signed inventory after guest shutdown.
+                        let snapshot = package.generation.snapshot();
+                        let hex = |digest: &[u8; 32]| -> String {
+                            digest.iter().map(|byte| format!("{byte:02x}")).collect()
+                        };
+                        super::log_pid1_stderr(format_args!(
+                            "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN {} {} {}",
+                            snapshot.generation(),
+                            hex(snapshot.signed_package_sha256()),
+                            hex(snapshot.executable_sha256()),
+                        ));
+                    }
+                    #[cfg(feature = "linux-notification-owner")]
+                    let notifications = {
+                        use super::linux_notification_runtime::DesktopNotificationOwner;
+
+                        let owner = authority
+                            .request_notification_snapshot(attached.lease, storage)
+                            .ok()
+                            .and_then(|snapshot| {
+                                DesktopNotificationOwner::new(snapshot, attached.lease).ok()
+                            });
+                        if let (Some(owner), Some(readiness)) = (&owner, _readiness) {
+                            if let Err(error) = owner.publish_identity_ready(readiness) {
+                                // READY already committed. An uncertain notification write
+                                // does not replay the lifecycle event or revoke the Desktop.
+                                super::log_pid1_stderr(format_args!(
+                                    "nagi-init: Identity notification {}",
+                                    error.code()
+                                ));
+                            }
+                        }
+                        owner
+                    };
                     super::linux_release_desktop::run(
                         &mut console,
                         boot,
@@ -1055,7 +1128,11 @@ pub(super) fn run_release_login(
                         package.owner,
                         blobs,
                         storage,
+                        #[cfg(feature = "linux-notification-owner")]
+                        notifications.as_ref(),
                         locale,
+                        #[cfg(feature = "linux-files-app")]
+                        &attached.child,
                         || {
                             login_live.observe(|| {
                                 attached.child.is_current()
@@ -1747,14 +1824,19 @@ pub(super) fn run_owner_login(
 }
 
 #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
-struct RetainedLoginChild {
+pub(super) struct RetainedLoginChild {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
     record: LaunchRecord,
 }
 
 #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
 impl RetainedLoginChild {
-    fn pidfd_is_live(&self) -> bool {
+    #[cfg(feature = "linux-files-app")]
+    pub(super) fn record(&self) -> &LaunchRecord {
+        &self.record
+    }
+
+    pub(super) fn pidfd_is_live(&self) -> bool {
         if self.pidfd.process_id() != self.record.process_id {
             return false;
         }

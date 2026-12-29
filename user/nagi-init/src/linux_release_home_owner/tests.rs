@@ -66,6 +66,8 @@ impl Fixture {
             grant: Box::new(grant),
             choice: Arc::clone(&choice),
             session: FakeSession(Arc::clone(&session)),
+            #[cfg(feature = "linux-notes-app")]
+            activity: None,
         };
         let (ended, answering): (Sender<io::Result<()>>, _) = channel();
         thread::spawn(move || {
@@ -96,7 +98,7 @@ impl Fixture {
     }
 
     /// The launch thread's look at the next question.
-    fn question(&self) -> (u64, String) {
+    fn question(&self) -> (u64, Destination) {
         let started = Instant::now();
         loop {
             if let Some(question) = self.choice.question() {
@@ -130,6 +132,23 @@ fn apps() -> Vec<HomeApp> {
 
 fn open(id: &str) -> HomeOperation {
     HomeOperation::OpenApp { id: id.into() }
+}
+
+#[test]
+fn home_without_activity_owner_keeps_normal_app_discovery() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(HomeOperation::LatestActivity),
+        HomeResult::ActivityUnavailable,
+    );
+    assert_eq!(
+        fixture.call(HomeOperation::OpenActivity { event_id: 1 }),
+        HomeResult::OpenRefused,
+    );
+    assert_eq!(
+        fixture.call(HomeOperation::ListApps),
+        HomeResult::Apps { apps: apps() },
+    );
 }
 
 // Permission (ADR 0076).
@@ -422,6 +441,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
         grant: Box::new(|_| GrantCheck::ConsentRequired),
         choice: Arc::new(Choice::<Shell>::new()),
         session: FakeSession(Arc::new(AtomicBool::new(true))),
+        #[cfg(feature = "linux-notes-app")]
+        activity: None,
     };
     let mut child = Command::new("/bin/sh")
         .args(["-c", "read -r line; exit \"$1\"", "home-fixture"])
@@ -481,7 +502,7 @@ fn an_accepted_app_is_opened_once_after_home_exits() {
     let mut fixture = Fixture::new();
     fixture.send(open("org.nagi.files"));
     let (number, id) = fixture.question();
-    assert_eq!(id, "org.nagi.files");
+    assert_eq!(id, Destination::App("org.nagi.files".into()));
     assert!(!fixture.choice.is_held());
     let now = Instant::now();
     fixture.choice.answer(number, Some(Shell::Files), now);
@@ -500,7 +521,9 @@ fn an_accepted_app_is_opened_once_after_home_exits() {
 fn a_home_that_is_faster_than_the_worker_keeps_its_choice() {
     for child_ends_too in [false, true] {
         let choice = Choice::new();
-        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let number = choice
+            .ask(Destination::App("org.nagi.notes".into()))
+            .unwrap();
         let start = Instant::now();
         choice.answer(number, Some(Shell::Notes), start);
         assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Approved);
@@ -608,7 +631,9 @@ fn an_answer_that_was_not_written_opens_nothing() {
 #[test]
 fn a_choice_that_is_never_settled_is_dropped() {
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     let start = Instant::now();
     choice.answer(number, Some(Shell::Notes), start);
     assert_eq!(choice.exit_limit(), Some(start + 2 * SECOND));
@@ -636,19 +661,23 @@ fn a_cancelled_choice_opens_nothing() {
     ];
     for (index, step) in steps.into_iter().enumerate() {
         let choice = Choice::new();
-        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let number = choice
+            .ask(Destination::App("org.nagi.notes".into()))
+            .unwrap();
         step(&choice, number);
         choice.cancel();
         assert_eq!(choice.verdict(number, SECOND), Verdict::Dropped);
         choice.answer(number, Some(Shell::Notes), Instant::now());
         choice.answer_written(Instant::now());
         assert!(!choice.is_held());
-        assert_eq!(choice.ask("org.nagi.files".into()), None);
+        assert_eq!(choice.ask(Destination::App("org.nagi.files".into())), None);
         assert_eq!(choice.take(Some(0)), None);
 
         // When the screen ends, only a held choice survives.
         let choice = Choice::new();
-        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let number = choice
+            .ask(Destination::App("org.nagi.notes".into()))
+            .unwrap();
         step(&choice, number);
         assert_eq!(choice.exit_limit().is_some(), index >= 2);
         // When the worker ends, only one that Home was told about does.
@@ -689,20 +718,26 @@ fn a_late_check_is_a_refusal_and_changes_nothing_later() {
 #[test]
 fn the_deadline_and_an_approval_never_disagree() {
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     choice.answer(number, Some(Shell::Notes), Instant::now());
     assert_eq!(choice.give_up(number), Verdict::Approved);
     assert!(choice.is_held());
 
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     assert_eq!(choice.give_up(number), Verdict::Refused);
     choice.answer(number, Some(Shell::Notes), Instant::now());
     assert!(!choice.is_held());
 
     for _ in 0..200 {
         let choice = Arc::new(Choice::new());
-        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let number = choice
+            .ask(Destination::App("org.nagi.notes".into()))
+            .unwrap();
         let launch = Arc::clone(&choice);
         let answered = thread::spawn(move || {
             launch.answer(number, Some(Shell::Notes), Instant::now());
@@ -724,10 +759,36 @@ fn idle() -> bool {
     true
 }
 
+#[test]
+#[cfg(feature = "linux-notes-app")]
+fn a_note_destination_survives_only_the_accepted_home_exit() {
+    use nagi_model::ObjectId;
+
+    let target = ObjectId(42);
+    for exit in [0, 1] {
+        let choice = Choice::new();
+        let number = choice.ask(Destination::Note(target)).unwrap();
+        assert!(answer_question(&choice, |destination| {
+            match destination {
+                Destination::Note(id) if *id == target => Some(*id),
+                _ => None,
+            }
+        }));
+        assert_eq!(choice.verdict(number, Duration::ZERO), Verdict::Approved);
+        let now = Instant::now();
+        assert!(choice.begin_delivery(now, ANSWER_LIMIT));
+        choice.answer_written(now);
+        assert_eq!(choice.take(Some(exit)), (exit == 0).then_some(target));
+        assert_eq!(choice.take(Some(0)), None);
+    }
+}
+
 /// A choice that is held, and that Home was told about if `written`.
 fn held(written: bool) -> Choice<Shell> {
     let choice = Choice::new();
-    choice.ask("org.nagi.notes".into()).unwrap();
+    choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     assert!(answer_question(&choice, |_| Some(Shell::Notes)));
     if written {
         let now = Instant::now();
@@ -742,17 +803,21 @@ fn the_launch_thread_checks_each_question_once() {
     let choice = Choice::new();
     assert!(!answer_question(&choice, |_| panic!("nothing was asked")));
 
-    let number = choice.ask("org.nagi.files".into()).unwrap();
-    let mut asked = String::new();
+    let number = choice
+        .ask(Destination::App("org.nagi.files".into()))
+        .unwrap();
+    let mut asked = None;
     assert!(!answer_question(&choice, |id| {
-        asked = id.into();
+        asked = Some(id.clone());
         None
     }));
-    assert_eq!(asked, "org.nagi.files");
+    assert_eq!(asked, Some(Destination::App("org.nagi.files".into())));
     assert!(!answer_question(&choice, |_| panic!("already answered")));
     assert_eq!(choice.verdict(number, SECOND), Verdict::Refused);
 
-    choice.ask("org.nagi.files".into()).unwrap();
+    choice
+        .ask(Destination::App("org.nagi.files".into()))
+        .unwrap();
     assert!(answer_question(&choice, |_| Some(Shell::Files)));
     assert!(answer_question(&choice, |_| panic!("already answered")));
 }
@@ -777,7 +842,10 @@ fn a_full_key_queue_does_not_delay_the_answer() {
     let choice = Arc::clone(&home.choice);
     let launch = thread::spawn(move || {
         let started = Instant::now();
-        let check = |id: &str| (id == "org.nagi.notes").then_some(Shell::Notes);
+        let check = |destination: &Destination| {
+            matches!(destination, Destination::App(id) if id == "org.nagi.notes")
+                .then_some(Shell::Notes)
+        };
         while let Some(sent) = take_turn(&choice, check, || true, || input.flush(&keys)) {
             assert_eq!(sent, Ok(false), "the queue must stay full");
             assert!(started.elapsed() < 5 * SECOND, "no app was held");
@@ -807,17 +875,21 @@ fn a_full_key_queue_does_not_delay_the_answer() {
 fn a_question_is_answered_before_a_frame_is_drawn() {
     // Held: the frame that has already arrived is not drawn.
     let choice = Choice::new();
-    choice.ask("org.nagi.notes".into()).unwrap();
+    choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     let draw = || panic!("Home shows no new frame");
     let keys = || panic!("Home gets no more keys");
-    let notes = |_: &str| Some(Shell::Notes);
+    let notes = |_: &Destination| Some(Shell::Notes);
     assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
     assert!(choice.is_held());
 
     // Refused: Home knows before the frame is drawn, even if that fails.
     for drawn in [true, false] {
         let choice: Choice<Shell> = Choice::new();
-        let number = choice.ask("org.nagi.files".into()).unwrap();
+        let number = choice
+            .ask(Destination::App("org.nagi.files".into()))
+            .unwrap();
         let draw = || {
             let verdict = choice.verdict(number, Duration::ZERO);
             assert_eq!(verdict, Verdict::Refused);
@@ -831,7 +903,12 @@ fn a_question_is_answered_before_a_frame_is_drawn() {
     // if drawing fails. The choice then survives the wait for Home.
     for drawn in [true, false] {
         let choice = Choice::new();
-        let draw = || choice.ask("org.nagi.notes".into()).is_some() && drawn;
+        let draw = || {
+            choice
+                .ask(Destination::App("org.nagi.notes".into()))
+                .is_some()
+                && drawn
+        };
         assert_eq!(take_turn(&choice, notes, draw, keys), None::<()>);
         assert!(choice.is_held());
         let now = Instant::now();
@@ -866,7 +943,7 @@ fn a_slow_frame_does_not_refuse_the_app() {
 fn an_app_asked_for_during_a_slow_frame_can_be_asked_for_again() {
     let mut home = Fixture::new();
     let choice = Arc::clone(&home.choice);
-    let notes = |_: &str| Some(Shell::Notes);
+    let notes = |_: &Destination| Some(Shell::Notes);
     let slow = || {
         home.send(open("org.nagi.notes"));
         thread::sleep(SECOND + MARGIN);
@@ -988,7 +1065,9 @@ fn a_clean_exit_after_the_first_expired_poll_does_not_release_the_choice() {
     use std::process::{Command, Stdio};
 
     let choice = Choice::new();
-    let question = choice.ask("org.nagi.notes".into()).unwrap();
+    let question = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     let now = Instant::now();
     let delivered = now - 10 * SECOND;
     choice.answer(question, Some(Shell::Notes), delivered);
@@ -1032,7 +1111,9 @@ fn a_clean_exit_after_the_first_expired_poll_does_not_release_the_choice() {
 #[test]
 fn delivery_that_crosses_the_approval_deadline_keeps_the_choice() {
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     let approved = Instant::now() - 2 * SECOND;
     choice.answer(number, Some(Shell::Notes), approved);
     assert!(choice.begin_delivery(approved + 2 * SECOND - MARGIN, ANSWER_LIMIT));
@@ -1055,7 +1136,9 @@ fn delivery_that_crosses_the_approval_deadline_keeps_the_choice() {
 fn a_cancelled_approval_cannot_begin_delivery() {
     let now = Instant::now();
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     choice.answer(number, Some(Shell::Notes), now);
     choice.cancel();
     assert!(!choice.begin_delivery(now, ANSWER_LIMIT));
@@ -1066,7 +1149,9 @@ fn a_cancelled_approval_cannot_begin_delivery() {
 fn a_stalled_delivery_is_dropped_at_its_last_deadline() {
     let now = Instant::now();
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     let started = now - 2 * SECOND;
     choice.answer(number, Some(Shell::Notes), started);
     assert!(choice.begin_delivery(started, ANSWER_LIMIT));
@@ -1081,7 +1166,9 @@ fn delivery_is_dropped_on_safety_stop_or_write_failure() {
     for failed_write in [false, true] {
         let now = Instant::now();
         let choice = Choice::new();
-        let number = choice.ask("org.nagi.notes".into()).unwrap();
+        let number = choice
+            .ask(Destination::App("org.nagi.notes".into()))
+            .unwrap();
         choice.answer(number, Some(Shell::Notes), now);
         assert!(choice.begin_delivery(now, ANSWER_LIMIT));
         assert!(!choice.begin_delivery(now, ANSWER_LIMIT));
@@ -1097,7 +1184,9 @@ fn delivery_is_dropped_on_safety_stop_or_write_failure() {
 
 fn delivered_at(written: Instant) -> Choice<Shell> {
     let choice = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     choice.answer(number, Some(Shell::Notes), written);
     assert!(choice.begin_delivery(written, ANSWER_LIMIT));
     choice.answer_written(written);
@@ -1219,7 +1308,9 @@ fn the_wait_ends_at_once_when_anything_is_lost() {
 #[test]
 fn home_without_a_choice_is_not_waited_for() {
     let choice: Choice<Shell> = Choice::new();
-    let number = choice.ask("org.nagi.notes".into()).unwrap();
+    let number = choice
+        .ask(Destination::App("org.nagi.notes".into()))
+        .unwrap();
     let never = || panic!("there is nothing to wait for");
     assert!(!wait_for_exit(&choice, never, || LIVE, idle));
     choice.answer(number, Some(Shell::Notes), Instant::now());

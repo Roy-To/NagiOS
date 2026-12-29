@@ -7,8 +7,12 @@ key presses, keeps a PNG of every stage and then reads the Data image itself
 on-disk text is what the user typed.
 
 Scenarios:
+  notes-activity  open an edited note from Home and verify its stored target.
+  notes-activity-reboot  reopen the saved Activity target after booting the same Data.
   files-move  duplicate a folder, then move the copy and verify its inode on
               the same Data disk after reopening the app.
+  files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
+  files-search-consent  check trusted Desktop confirmation across Files launches.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -56,7 +60,11 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from main_image_data import DataError, DataView, read_data, read_files_inodes, repairs
+from activity_notes_readback import (
+    check_saved_activity, notes_activity_observations, read_stopped_activity_reference,
+)
+from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
+from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
 from main_image_evidence import evidence
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
@@ -77,8 +85,16 @@ class Scenario:
         self.evidence: dict[str, bool] = {}  # intermediate steps seen on Data
         self.info: dict[str, object] = {}  # recorded, not judged
         self.boots = 0
+        self.data_identity: os.stat_result | None = None
+
+    def verify_data_identity(self) -> None:
+        if self.data_identity is not None and not os.path.samestat(
+            self.data_identity, self.data.lstat()
+        ):
+            raise DataError("the original Data copy was replaced")
 
     def boot(self) -> Guest:
+        self.verify_data_identity()
         self.boots += 1
         return Guest(self.bundle, self.run, self.boots)
 
@@ -218,7 +234,8 @@ def files_move(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
 
-    before = read_files_inodes(s.data, (parent,))
+    before_view = read_files_inodes(s.data, (parent,))
+    before = before_view.entries
     if source not in before or copy not in before or before[source] == before[copy] or moved in before:
         return {"M23.01 duplicate materialized as a separate directory": False}
     guest = s.boot()
@@ -240,16 +257,399 @@ def files_move(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
 
-    after = read_files_inodes(s.data, (parent,))
+    after_view = read_files_inodes(s.data, (parent,))
+    after = after_view.entries
+    same_volume = after_view.filesystem_uuid == before_view.filesystem_uuid
+    same_root = same_volume and after_view.profile_root == before_view.profile_root
     return {
         "M23.01 duplicate materialized as a separate directory": True,
+        "M23.03 reboot reopens the same Files filesystem": same_volume,
+        "M23.03 reboot reopens the same Files owner root": same_root,
         "M23.01 move changes the directory location": (
-            copy not in after and moved in after and after.get(source) == before[source]
+            same_root and copy not in after and moved in after and after.get(source) == before[source]
         ),
         "M23.03 same-volume move retains the owner inode": (
-            copy not in after and after.get(moved) == before[copy]
+            same_root and copy not in after and after.get(moved) == before[copy]
         ),
     }
+
+
+def desktop_ascii_glyphs() -> dict[str, tuple[int, ...]]:
+    source = Path(__file__).resolve().parents[2] / "user/nagi-init/src"
+    fallbacks = (source / "font_japanese_generated.rs").read_text().split(
+        "const ASCII_FALLBACK_GLYPHS:", 1
+    )[1].split("];", 1)[0]
+    primary_declaration = (source / "font.rs").read_text().split("static NAGI_FONT_GLYPHS:", 1)[1]
+    # The nested array type includes "];" before the initializer begins.
+    primary = primary_declaration.split(" = [", 1)[1].split("];", 1)[0]
+    def hex_values(rows: str) -> tuple[int, ...]:
+        return tuple(int(row, 16) for row in re.findall(r"0x[0-9a-f]+", rows))
+
+    glyphs = {
+        chr(int(character, 16)): hex_values(rows)
+        for character, rows in re.findall(r"\(\s*(0x[0-9a-f]+),\s*\[([^\]]+)\]", fallbacks)
+    }
+    glyphs.update({
+        character: hex_values(rows)
+        for character, rows in re.findall(r"\[b'([^'])',\s*([^\]]+)\]", primary)
+    })
+    return glyphs
+
+
+def files_delete_prompt(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], target: str, *, approve: bool,
+) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    left = 156 if approve else 28
+    focus = bytes((0, 116, 108))
+    paper = bytes((255, 255, 255))
+    ink = bytes((25, 37, 43))
+    if not (
+        all(pixel(x, y) == focus for x in range(left, left + 116) for y in (163, 186))
+        and all(pixel(x, y) == focus for x in (left, left + 115) for y in range(163, 187))
+    ):
+        return False
+    # The trusted Desktop draws the target on the first label row at (18,43).
+    # Require trailing paper as well, to reject a longer name with this prefix.
+    for row in range(7):
+        for x in range(18, 302):
+            cell, column = divmod(x - 18, 7)
+            marked = cell < len(target) and column < 6 and glyphs[target[cell]][row] & (
+                1 << (5 - column)
+            )
+            if pixel(x, 43 + row) != (ink if marked else paper):
+                return False
+    return True
+
+
+FILES_DELETE_STAGES = (
+    "files_opened",
+    "fixtures_created",
+    "fixtures_seeded",
+    "fixtures_trashed",
+    "initial_trash_verified",
+    "denial_prompt_verified",
+    "denial_answer_sent",
+    "denial_readback_verified",
+    "approval_prompt_verified",
+    "approval_focus_verified",
+    "approval_answer_sent",
+    "approval_readback_compared",
+)
+
+
+def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
+    target, sibling = "target", "keep"
+    glyphs = desktop_ascii_glyphs()
+
+    def completed(stage: str) -> None:
+        s.info["deletion stage"] = stage
+
+    def open_files(guest: Guest) -> None:
+        guest.keys("ret")  # Notes
+        s.shot(guest, "notes", "Notes opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar", "Calendar opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files", "Files opened")
+
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        open_files(guest)
+        completed("files_opened")
+        for name in (target, sibling):
+            guest.keys("n")
+            guest.pause()
+            guest.type(name)
+            guest.keys("ret")
+            s.shot(guest, f"fixture-{name}", "Fixture folder created in Files")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    completed("fixtures_created")
+    seed_files_deletion_bodies(s.data)
+    completed("fixtures_seeded")
+
+    guest = s.boot()
+    try:
+        guest.wait_for(DISPLAY_READY, 120)
+        s.unlock(guest, "unlock-trash")
+        open_files(guest)
+        for step in ("trash-1", "trash-2"):
+            guest.keys("home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, step, "Moved a fixture folder to the trash")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    completed("fixtures_trashed")
+    before = read_files_trash(s.data)
+    if {target, sibling} & before.root_names or set(before.entries) != {target, sibling} or any(
+        before.entries[name].body_sha256 != hashlib.sha256(body).digest()
+        for name, body in FILES_DELETE_BODIES.items()
+    ):
+        raise FlowError("both seeded directories must reach the trash with their original bytes")
+
+    completed("initial_trash_verified")
+
+    def confirm(step: str, *, approve: bool, position: int) -> FilesTrashReadback:
+        guest = s.boot()
+        try:
+            guest.wait_for(DISPLAY_READY, 120)
+            s.unlock(guest, f"unlock-{step}")
+            open_files(guest)
+            guest.keys("t")
+            s.shot(guest, f"{step}-trash", "Files trash opened")
+            guest.keys("end" if position else "home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, f"{step}-confirm", "Trusted Files permanent deletion confirmation")
+            if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=False):
+                raise FlowError("expected the selected target on the trusted confirmation")
+            completed("approval_prompt_verified" if approve else "denial_prompt_verified")
+            if approve:
+                guest.keys("tab")
+                s.shot(guest, f"{step}-focused", "Permanent deletion approval focused")
+                if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=True):
+                    raise FlowError("expected approval focus for the same target")
+                completed("approval_focus_verified")
+            guest.keys("ret" if approve else "esc")
+            s.shot(guest, f"{step}-returned", "Returned to Files after confirmation")
+            completed("approval_answer_sent" if approve else "denial_answer_sent")
+        finally:
+            guest.stop()
+        s.verify_data_identity()
+        return read_files_trash(s.data)
+
+    denied = confirm("denied", approve=False, position=list(before.entries).index(target))
+    if denied != before:
+        raise FlowError("denial changed the stopped Files trash")
+    completed("denial_readback_verified")
+    deleted = confirm("approved", approve=True, position=list(denied.entries).index(target))
+    checks = compare_files_deletion(before, denied, deleted, target, sibling)
+    completed("approval_readback_compared")
+    return checks
+
+
+def files_search_prompt(frame: bytes, *, allow_focused: bool = False) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    # The production Desktop uses a white surface, capability caption and
+    # a 116x24 focus outline around exactly one of the two search buttons.
+    focused, unfocused = (156, 28) if allow_focused else (28, 156)
+    focus = bytes((0, 116, 108))
+    paper = bytes((255, 255, 255))
+    ink = bytes((25, 37, 43))
+    return (
+        all(pixel(x, y) == focus for x in range(focused, focused + 116) for y in (105, 128))
+        and all(pixel(x, y) == focus for x in (focused, focused + 115) for y in range(105, 129))
+        and all(pixel(x, 105) == paper for x in range(unfocused, unfocused + 116))
+        and all(pixel(x, y) == paper for x, y in ((0, 0), (310, 80), (310, 180)))
+        and any(pixel(x, y) == ink for x in range(28, 160) for y in range(80, 92))
+    )
+
+
+def files_ascii_glyphs() -> dict[str, tuple[int, ...]]:
+    # The Files surface uses this same tracked 7x9, MSB-first ASCII table.
+    font = Path(__file__).resolve().parents[2] / "user/nagi-init/src/font_japanese_generated.rs"
+    table = font.read_text().split("const APP_SMALL_ASCII_GLYPHS_7X9:", 1)[1].split("];", 1)[0]
+    return {
+        chr(int(character, 16)): tuple(int(row, 16) for row in re.findall(r"0x[0-9a-f]+", rows))
+        for character, rows in re.findall(r"\(\s*(0x[0-9a-f]+),\s*\[([^\]]+)\]", table)
+    }
+
+
+def files_search_caption(
+    pixel: Callable[[int, int], bytes],
+    glyphs: dict[str, tuple[int, ...]],
+    text: str,
+    top: int,
+    *,
+    full_row: bool = False,
+) -> bool:
+    ink = bytes((77, 94, 101))
+    canvas = bytes((243, 247, 247))
+    width = 308 if full_row else len(text) * 7
+    for row in range(9):
+        expected = [
+            ink if glyphs[character][row] & (1 << (6 - column)) else canvas
+            for character in text for column in range(7)
+        ]
+        expected.extend([canvas] * (width - len(expected)))
+        if any(pixel(6 + column, top + row) != color for column, color in enumerate(expected)):
+            return False
+    return True
+
+
+def files_search_reply(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], *, target: str | None = None,
+    denied: bool = False,
+) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    # In the 320x200 owner view the normal pointer strip uses 40 pixels,
+    # leaving 160. The overlay uses 16 pixels for its caption and 12 per row.
+    if target is not None:
+        return (
+            files_search_caption(pixel, glyphs, "Top search results", 134, full_row=True)
+            and files_search_caption(pixel, glyphs, target, 146, full_row=True)
+        )
+    if denied:
+        # The full permission sentence exceeds the caption width.
+        return files_search_caption(pixel, glyphs, "You do not have permission", 146)
+    return files_search_caption(pixel, glyphs, "No matching files or folders", 146, full_row=True)
+
+
+FILES_SEARCH_OBSERVATIONS = (
+    "The deny prompt closed before any retry",
+    "The Allow Once prompt closed before any retry",
+)
+
+
+def files_search_consent(s: Scenario) -> dict[str, bool]:
+    target = "m23-seed"
+    renamed = "m23-renamed"
+    glyphs = files_ascii_glyphs()
+    guest = s.boot()
+
+    def submit(query: str) -> None:
+        guest.keys("f3")
+        guest.pause()
+        guest.type(query)
+        guest.pause()
+        guest.keys("ret")
+
+    def observe_prompt(stage: str, *, allow_focused: bool = False) -> None:
+        s.shot(guest, stage, "Trusted Files search confirmation")
+        if not files_search_prompt(guest.ppm_frame(), allow_focused=allow_focused):
+            raise FlowError(f"did not observe the expected search confirmation at {stage}")
+
+    def observe_prompt_closed(stage: str, observation: str) -> None:
+        s.shot(guest, stage, "Checked whether the trusted confirmation closed")
+        frame = guest.ppm_frame()
+        closed = (
+            flow.l9_surface_pixels(frame) is not None
+            and not files_search_prompt(frame)
+            and not files_search_prompt(frame, allow_focused=True)
+        )
+        s.info[observation] = closed
+        if not closed:
+            raise FlowError(f"trusted search confirmation did not close at {stage}")
+
+    def reopen(stage: str) -> None:
+        guest.keys("esc")
+        s.shot(guest, stage + "-desktop", "Files closed")
+        guest.keys("ret")  # Desktop retains the Files tile selection.
+        s.shot(guest, stage + "-files", "Files reopened")
+
+    def result(stage: str) -> bytes:
+        s.shot(guest, stage, "Files search reply")
+        ppm = guest.ppm_frame()
+        if files_search_prompt(ppm) or files_search_prompt(ppm, allow_focused=True):
+            raise FlowError(f"unexpected search confirmation at {stage}")
+        return ppm
+
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")
+        s.shot(guest, "notes", "Notes opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "calendar", "Calendar opened")
+        guest.keys("esc")
+        guest.pause()
+        next_app(guest)
+        s.shot(guest, "files", "Files opened")
+        guest.keys("n")
+        guest.pause()
+        guest.type(target)
+        guest.keys("ret")
+        s.shot(guest, "search-fixture", "Search fixture created")
+
+        submit(target)
+        observe_prompt("search-deny")
+        guest.keys("esc")
+        observe_prompt_closed("after-deny", FILES_SEARCH_OBSERVATIONS[0])
+        submit(target)
+        denied = result("search-denied")
+
+        reopen("after-denial")
+        submit(target)
+        observe_prompt("search-allow")
+        guest.keys("tab")
+        observe_prompt("search-allow-focused", allow_focused=True)
+        guest.keys("ret")
+        observe_prompt_closed("after-allow-once", FILES_SEARCH_OBSERVATIONS[1])
+        submit(target)
+        matched = result("search-match")
+        submit("m23-no-match")
+        unmatched = result("search-no-match")
+        submit(target)
+        repeated = result("search-match-repeated")
+
+        guest.keys("home", "f2")
+        guest.pause()
+        s.replace(guest, target, renamed)
+        guest.keys("ret")
+        s.shot(guest, "search-fixture-renamed", "Renamed the fixture through Files")
+        submit(target)
+        old_name = result("search-old-name")
+        submit(renamed)
+        new_name = result("search-new-name")
+
+        guest.keys("home", "delete")
+        s.shot(guest, "search-fixture-trashed", "Moved the renamed fixture to the trash")
+        submit(renamed)
+        trashed = result("search-trashed")
+        guest.keys("t")
+        s.shot(guest, "search-fixture-trash", "Opened Files trash")
+        guest.keys("ret")  # The one fixture is selected.
+        s.shot(guest, "search-fixture-restored", "Restored the renamed fixture")
+        guest.keys("t")
+        guest.pause()
+        submit(renamed)
+        restored = result("search-restored")
+
+        reopen("after-allow")
+        submit(renamed)
+        observe_prompt("search-new-launch")
+        guest.keys("esc")
+        return {
+            "M23.06 the dismissed search shows denial": files_search_reply(denied, glyphs, denied=True),
+            "M23.06 allowed search displays the fixture in the result row": (
+                files_search_reply(matched, glyphs, target=target)
+            ),
+            "M23.06 the nonmatching authorized query shows no results": files_search_reply(
+                unmatched, glyphs
+            ),
+            "M23.06 the authorized match repeats without another prompt": (
+                files_search_reply(repeated, glyphs, target=target)
+            ),
+            "M23.06 allow-once does not carry across Files launches": True,
+            "M19.03 search follows the new name and drops the old name": (
+                files_search_reply(old_name, glyphs)
+                and files_search_reply(new_name, glyphs, target=renamed)
+            ),
+            "M19.03 search excludes the trashed folder": files_search_reply(trashed, glyphs),
+            "M19.03 search finds the restored folder": (
+                files_search_reply(restored, glyphs, target=renamed)
+            ),
+        }
+    finally:
+        guest.stop()
 
 
 def edits(s: Scenario) -> dict[str, bool]:
@@ -636,6 +1036,68 @@ def offline_fsck(image: Path, when: str) -> list[str]:
     if done.returncode > 1:
         raise DataError(f"Data was damaged {when} (e2fsck exit {done.returncode})")
     return repairs(done.stdout)
+
+
+FILES_DELETE_BODIES = {"target": b"delete-me", "keep": b"keep-me"}
+
+
+def seed_files_deletion_bodies(image: Path) -> None:
+    """Add witness bytes to two empty directories created by normal Files input.
+
+    The caller owns the stopped synthetic Data image. The Files reservation and
+    trash state stay untouched so the later guest enters through the owner.
+    """
+    root = ""
+    owners: dict[str, tuple[str, str]] = {}
+
+    def read_owners(copy: Path) -> None:
+        nonlocal root
+        root, _, _ = files_root(copy)
+        if not re.fullmatch(r"/profile-files-v1/profile_[A-Za-z0-9_-]{1,128}/root", root):
+            raise DataError("invalid Files deletion fixture root")
+        for line in debugfs(copy, f"ls -p {root}").splitlines():
+            entry = re.fullmatch(r"/[1-9][0-9]*/04[0-7]{4}/([0-9]+)/([0-9]+)/([^/]+)//", line)
+            if entry and entry[3] in FILES_DELETE_BODIES:
+                if entry[3] in owners:
+                    raise DataError("duplicate Files deletion fixture folder")
+                owners[entry[3]] = (entry[1], entry[2])
+        if owners.keys() != FILES_DELETE_BODIES.keys():
+            raise DataError("could not read the owners of the Files deletion fixture folders")
+
+    # Replay only on the verification copy until both folders are validated.
+    # The private profile directory and the app's Files folders have different owners.
+    with read_data_tree(image, validate_image=read_owners) as (tree, _, fixed):
+        if fixed:
+            raise DataError("damaged Data before Files fixture preparation")
+        fixture_root = tree / root.lstrip("/")
+        for name in FILES_DELETE_BODIES:
+            directory = fixture_root / name
+            if directory.is_symlink() or not directory.is_dir() or any(directory.iterdir()):
+                raise DataError("Files deletion needs two empty directories")
+    if offline_fsck(image, "before Files deletion fixture preparation"):
+        raise DataError("damaged Data before Files fixture preparation")
+    with tempfile.TemporaryDirectory(prefix="minagi-delete-seed-") as scratch:
+        for name, body in FILES_DELETE_BODIES.items():
+            uid, gid = owners[name]
+            source = Path(scratch) / name
+            source.write_bytes(body)
+            nested = f"{root}/{name}/nested"
+            witness = f"{nested}/proof.txt"
+            debugfs(
+                image,
+                f"mkdir {nested}", f"sif {nested} uid {uid}", f"sif {nested} gid {gid}",
+                f"sif {nested} mode 040700", f'write "{source}" {witness}',
+                f"sif {witness} uid {uid}", f"sif {witness} gid {gid}",
+                f"sif {witness} mode 0100600", write=True,
+            )
+    # debugfs can exit successfully even if an individual command failed.
+    with read_data_tree(image) as (tree, _, fixed):
+        fixture_root = tree / root.lstrip("/")
+        if fixed or any(
+            (fixture_root / name / "nested" / "proof.txt").read_bytes() != body
+            for name, body in FILES_DELETE_BODIES.items()
+        ):
+            raise DataError("Files deletion fixture did not persist")
 
 
 def fill_data(image: Path, keep_free: int = 0) -> tuple[list[str], list[str]]:
@@ -1107,6 +1569,98 @@ def fast_typing(s: Scenario) -> dict[str, bool]:
     return checks
 
 
+def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
+    """Open an edited note from Home while a different note is newest."""
+    title = "Activity target"
+    original = "original body"
+    edited_body = "edited activity body"
+    comparison_title = "Comparison note"
+    guest = s.boot()
+
+    def stable(name: str, description: str) -> bytes:
+        filename = f"{len(s.steps) + 1:02d}-{name}.png"
+        image = guest.settle(s.output / filename, require_stable=True)
+        s.steps.append({"step": description, "screen": filename,
+                        "sha256": hashlib.sha256(image).hexdigest()})
+        return image
+
+    def open_from_activity() -> tuple[bytes, bytes]:
+        guest.move_pointer(*flow.DESKTOP_TILES["home"])
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+        stable("activity-home", "Opened Home")
+        guest.keys("tab")
+        stable("activity-empty-search", "Opened Home Search")
+        guest.type("activity")
+        stable("activity-query", "Searched explicitly for Activity")
+        guest.keys("down")
+        search = stable("activity-selection", "Selected the Activity result")
+        guest.keys("ret")
+        return search, stable("activity-result", "Opened the selected Activity target")
+
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock-activity")
+        guest.keys("ret")
+        stable("notes-initial", "Opened Notes")
+        s.note(guest, title, original, first=True)
+        stable("notes-original", "Saved original Notes body")
+        guest.keys("tab")
+        guest.pause()
+        s.replace(guest, original, edited_body)
+        guest.keys("ret")
+        stable("notes-edited", "Saved the edited Notes body")
+
+        # A new note's first save does not append an edit to Activity.
+        guest.keys("n")
+        guest.pause()
+        guest.type(comparison_title)
+        guest.keys("ret")
+        comparison = stable("notes-comparison", "Saved the newer comparison note")
+        guest.keys("down")
+        edited = stable("notes-target", "Manually selected the edited target")
+        guest.keys("esc")
+        guest.pause()
+        search, opened = open_from_activity()
+    finally:
+        guest.stop()
+
+    checks = notes_activity_observations(
+        edited_note=edited, comparison_note=comparison, search_before_selection=search,
+        opened_from_activity=opened,
+        saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
+    )
+
+
+    if not reboot:
+        return checks
+
+    if not all(checks.values()):
+        raise FlowError("the first boot did not establish the Activity target")
+    before = read_stopped_activity_reference(s.data)
+
+    guest = s.boot()
+    try:
+        if not s.try_start(guest, "unlock-activity-reboot", "after the Activity edit"):
+            raise FlowError("the second boot did not reach the Desktop")
+        search, reopened = open_from_activity()
+    finally:
+        guest.stop()
+
+    after = read_stopped_activity_reference(s.data)
+    checks.update({
+        "same reserved Activity event persists across two boots": before == after,
+        "retained Activity opens the edited Notes screen after reboot": (
+            reopened == edited and reopened not in (comparison, search)
+        ),
+    })
+    return checks
+
+
+def notes_activity_reboot(s: Scenario) -> dict[str, bool]:
+    return notes_activity(s, reboot=True)
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -1127,8 +1681,12 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
 INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
-    "files-move": files_move, "edits": edits, "power-cut": power_cut, "data-full": data_full,
+    "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
+    "files-search-consent": files_search_consent,
+    "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
+    "notes-activity": notes_activity,
+    "notes-activity-reboot": notes_activity_reboot,
 }
 
 
@@ -1144,11 +1702,15 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
     try:
         result.update(evidence(bundle, expected_source))
         shutil.copyfile(bundle / "data-template.raw", s.data)
+        # Retain the verified file for the whole scenario so that its inode
+        # cannot be recycled if the working path is replaced.
         with s.data.open("rb") as data:
             digest = hashlib.file_digest(data, "sha256").hexdigest()
-        if digest != result["artifacts"]["data-template.raw"]:
-            raise ValueError("initial Data copy differs from the verified template")
-        checks = SCENARIOS[name](s)
+            if digest != result["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
+            s.data_identity = os.fstat(data.fileno())
+            checks = SCENARIOS[name](s)
+            s.verify_data_identity()
         result["checks"] = checks
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
@@ -1187,6 +1749,65 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
     return result
 
 
+FILES_PUBLIC_CHECKS = {
+    "files-search-consent": (
+        "M23.06 the dismissed search shows denial",
+        "M23.06 allowed search displays the fixture in the result row",
+        "M23.06 the nonmatching authorized query shows no results",
+        "M23.06 the authorized match repeats without another prompt",
+        "M23.06 allow-once does not carry across Files launches",
+        "M19.03 search follows the new name and drops the old name",
+        "M19.03 search excludes the trashed folder",
+        "M19.03 search finds the restored folder",
+    ),
+    "files-delete-confirmation": (
+        "M23.02 denial preserves both fixture entries and bytes",
+        "M23.01 confirmation removes only the selected trash entry",
+    ),
+}
+
+
+def files_public_result(scenario: str, expected_source: str, result: dict) -> dict:
+    source_matches = (
+        re.fullmatch(r"[0-9a-f]{40}", expected_source) is not None
+        and result.get("source") == expected_source
+    )
+    names = FILES_PUBLIC_CHECKS[scenario]
+    received = result.get("checks")
+    valid_checks = isinstance(received, dict) and set(received) == set(names) and all(
+        type(received[name]) is bool for name in names
+    )
+    checks = {name: received[name] if valid_checks else False for name in names}
+    passed = (
+        source_matches and result.get("scope") == "development_guest"
+        and result.get("scenario") == scenario and valid_checks
+        and result.get("passed") is True and result.get("release_accepted") is False
+        and not result.get("error") and not result.get("cleanup failures") and all(checks.values())
+    )
+    public = {
+        "scope": "development_guest",
+        "scenario": scenario,
+        "source": expected_source if source_matches else None,
+        "release_accepted": False,
+        "passed": passed,
+        "checks": checks,
+    }
+    if scenario == "files-search-consent":
+        recorded = result.get("recorded", {})
+        public["observations"] = {
+            name: source_matches and isinstance(recorded, dict) and recorded.get(name) is True
+            for name in FILES_SEARCH_OBSERVATIONS
+        }
+    if scenario == "files-delete-confirmation":
+        recorded = result.get("recorded")
+        stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None
+        public["last_completed_stage"] = (
+            stage if source_matches and result.get("scope") == "development_guest"
+            and result.get("scenario") == scenario and stage in FILES_DELETE_STAGES else None
+        )
+    return public
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
@@ -1194,7 +1815,15 @@ def main() -> None:
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--source", help="expected bundle source commit for a pinned run")
+    parser.add_argument("--files-public-result", action="store_true",
+                        help="retain only the source and fixed Files development checks")
+    parser.add_argument("--public-result", action="store_true",
+                        help="write a fixed-field Notes Activity result for artifact upload")
     args = parser.parse_args()
+    if args.files_public_result and args.scenario not in FILES_PUBLIC_CHECKS:
+        parser.error("--files-public-result requires a Files confirmation scenario")
+    if args.public_result and args.scenario not in ("notes-activity", "notes-activity-reboot"):
+        parser.error("--public-result requires a Notes Activity scenario")
     args.output.mkdir(mode=0o700)
     expected_source = args.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
@@ -1202,8 +1831,45 @@ def main() -> None:
     result = run_scenario(
         args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
     )
-    print(json.dumps({key: result.get(key)
-                      for key in ("scenario", "locale", "passed", "checks", "error")}))
+    if args.files_public_result:
+        public = files_public_result(args.scenario, expected_source, result)
+        (args.output / "public-result.json").write_text(json.dumps(public, indent=2) + "\n")
+        print("Files development checks finished.")
+        sys.exit(0 if public["passed"] else 1)
+    if args.public_result:
+        extra_checks = ()
+        if args.scenario == "notes-activity-reboot":
+            extra_checks = (
+                "same reserved Activity event persists across two boots",
+                "retained Activity opens the edited Notes screen after reboot",
+            )
+        checks = result.get("checks", {})
+        fields = {
+            "scope": "development_guest",
+            "scenario": args.scenario,
+            "locale": args.locale,
+            "source": result.get("source") if result.get("source") == expected_source else None,
+            "release_accepted": False,
+            "passed": False,
+            "checks": {key: checks.get(key) is True for key in (
+                "Activity target matches the saved edited Notes object",
+                "edited and comparison Notes screens differ",
+                "Activity search differs from both Notes screens",
+                "Activity opens the edited Notes screen",
+            ) + extra_checks},
+        }
+        fields["passed"] = (
+            fields["source"] is not None and result.get("scope") == "development_guest"
+            and result.get("scenario") == args.scenario and result.get("locale") == args.locale
+            and result.get("release_accepted") is False and result.get("passed") is True
+            and not result.get("error") and not result.get("cleanup failures")
+            and set(checks) == set(fields["checks"]) and all(fields["checks"].values())
+        )
+        (args.output / "public-result.json").write_text(json.dumps(fields, indent=2) + "\n")
+        sys.exit(0 if fields["passed"] else 1)
+    else:
+        print(json.dumps({key: result.get(key)
+                          for key in ("scenario", "locale", "passed", "checks", "error")}))
     sys.exit(exit_code(args.scenario, result))
 
 

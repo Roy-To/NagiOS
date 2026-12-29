@@ -15,12 +15,56 @@ on:
         description: Verify Files duplicate and move on the five-app development bundle
         default: false
         type: boolean
+      notes_activity:
+        description: Verify Home Activity opens the edited Notes resource
+        default: false
+        type: boolean
+      notes_activity_reboot:
+        description: Also reboot the same Data and verify the retained Notes Activity target
+        default: false
+        type: boolean
+      files_search_consent:
+        description: Verify Files search confirmation and renewal on the five-app development bundle
+        default: false
+        type: boolean
+      files_delete_confirmation:
+        description: Verify Files trash denial and permanent deletion on stopped development Data
+        default: false
+        type: boolean
+      notes_logical_reboot:
+        description: Verify the Notes logical session across two development boots
+        default: false
+        type: boolean
       package_inventory:
         description: Read back the fixed built-in package store after both boots
         default: false
         type: boolean
       package_bootstrap_recovery:
         description: Seed a fresh Data copy with an interrupted package index fixture
+        default: false
+        type: boolean
+      package_bootstrap_interrupt:
+        description: Stop the base development guest before the first package index is published
+        default: false
+        type: boolean
+      profile_settings:
+        description: Verify Profile Settings before and after the same-Data reboot
+        default: false
+        type: boolean
+      home_notification_display:
+        description: Verify localized Home notifications with both input routes
+        default: false
+        type: boolean
+      home_registry_open:
+        description: Verify registered Notes opens from Home Search on both input routes
+        default: false
+        type: boolean
+      notification_reboot:
+        description: Run only the two-boot notification flow on one synthetic Data image
+        default: false
+        type: boolean
+      sdk_sample:
+        description: Run the native SDK sample on a dedicated development image
         default: false
         type: boolean
 
@@ -42,9 +86,20 @@ jobs:
     env:
       CANDIDATE: ${{ inputs.candidate }}
       FIVE_APP_INPUT: ${{ inputs.five_app_input }}
+      NOTES_ACTIVITY: ${{ inputs.notes_activity }}
+      NOTES_ACTIVITY_REBOOT: ${{ inputs.notes_activity_reboot }}
+      NOTES_LOGICAL_REBOOT: ${{ inputs.notes_logical_reboot }}
       FILES_MOVE: ${{ inputs.files_move }}
+      FILES_SEARCH_CONSENT: ${{ inputs.files_search_consent }}
+      FILES_DELETE_CONFIRMATION: ${{ inputs.files_delete_confirmation }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
       PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
+      PACKAGE_BOOTSTRAP_INTERRUPT: ${{ inputs.package_bootstrap_interrupt }}
+      PROFILE_SETTINGS: ${{ inputs.profile_settings }}
+      NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
+      SDK_SAMPLE: ${{ inputs.sdk_sample }}
+      HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
+      HOME_REGISTRY_OPEN: ${{ inputs.home_registry_open }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -53,9 +108,39 @@ jobs:
       - name: Check pinned source and record start
         run: |
           set -euo pipefail
-          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]]
-          [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]]
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$NOTES_ACTIVITY" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$NOTES_ACTIVITY_REBOOT" != true || "$NOTES_ACTIVITY" == true ]] || exit 1
+          [[ "$FILES_SEARCH_CONSENT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$FILES_DELETE_CONFIRMATION" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]] || exit 1
+          [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          if [[ "$NOTIFICATION_REBOOT" == true ]]; then
+            [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
+            [[ "$FILES_SEARCH_CONSENT" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]] || exit 1
+            [[ "$FILES_DELETE_CONFIRMATION" != true ]] || exit 1
+          fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then
+            [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+          fi
+          if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
+            [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
+            [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+            [[ "$HOME_NOTIFICATION_DISPLAY" != true ]] || exit 1
+          fi
+          [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then
+            [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+          fi
+          if [[ "$SDK_SAMPLE" == true ]]; then
+            for mode in "$FIVE_APP_INPUT" "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" "$NOTES_LOGICAL_REBOOT" \
+                        "$FILES_MOVE" "$FILES_SEARCH_CONSENT" "$FILES_DELETE_CONFIRMATION" "$PACKAGE_INVENTORY" \
+                        "$PACKAGE_BOOTSTRAP_RECOVERY" "$PACKAGE_BOOTSTRAP_INTERRUPT" "$PROFILE_SETTINGS" \
+                        "$NOTIFICATION_REBOOT" "$HOME_NOTIFICATION_DISPLAY" "$HOME_REGISTRY_OPEN"; do
+              [[ "$mode" != true ]] || exit 1
+            done
+          fi
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
@@ -75,11 +160,25 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
-          if [[ "$FILES_MOVE" == true ]]; then
+          if [[ "$FILES_MOVE" == true || "$FILES_SEARCH_CONSENT" == true ||
+                "$FILES_DELETE_CONFIRMATION" == true || "$NOTES_ACTIVITY" == true ]]; then
             python3 -B -m unittest discover -s tools/linux-boot -p test_main_image_scenarios.py
+          fi
+          if [[ "$NOTES_ACTIVITY_REBOOT" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_activity_notes_readback.py
+          fi
+          if [[ "$NOTES_LOGICAL_REBOOT" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_run_notes_logical_reboot.py
+            python3 -B -m unittest discover -s tools/linux-boot -p test_logical_notes_readback.py
           fi
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
+          if [[ "$FILES_DELETE_CONFIRMATION" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_files_trash_readback.py
+          fi
+          if [[ "$FIVE_APP_INPUT" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_run_main_image_flow.py
+          fi
           rustup toolchain install nightly-2025-08-01 --profile minimal \
             --component rust-src --target x86_64-unknown-linux-musl
           cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
@@ -106,17 +205,50 @@ jobs:
           set -euo pipefail
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
+          if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
+          if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
           python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
           python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
-          if [[ "$PACKAGE_INVENTORY" == true ]]; then
+          if [[ "$PACKAGE_INVENTORY" == true || "$PACKAGE_BOOTSTRAP_INTERRUPT" == true || "$SDK_SAMPLE" == true ]]; then
             cargo +nightly-2025-08-01 build --locked \
               --manifest-path "$RUNNER_TEMP/candidate/user/nagi-init-package-provider/Cargo.toml" \
               --example installed_package_receipt --target-dir "$RUNNER_TEMP/inventory-tool"
           fi
+      - name: Run the notification same-Data reboot flow
+        id: notification
+        if: inputs.notification_reboot
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flows/notification"
+          python3 -B tools/linux-boot/run_notification_reboot.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/flows/notification/result.json" --source "$CANDIDATE"
+      - name: Interrupt and recover the first package index
+        id: package_interrupt
+        if: inputs.package_bootstrap_interrupt
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flows/package-interrupt"
+          python3 -B tools/linux-boot/run_package_bootstrap_interrupt.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/flows/package-interrupt/result.json" --source "$CANDIDATE" \
+            --package-inventory "$RUNNER_TEMP/work/test-public.raw" \
+            "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt"
+      - name: Run the native SDK sample in the development guest
+        id: sdk_sample
+        if: inputs.sdk_sample
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flows/sdk-sample"
+          python3 -B tools/linux-boot/run_sdk_sample.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/flows/sdk-sample/result.json" --source "$CANDIDATE" \
+            --public-key "$RUNNER_TEMP/work/test-public.raw" \
+            --receipt-tool "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt"
       - name: Run the English development guest flow
         id: en
+        if: '!inputs.notification_reboot && !inputs.package_bootstrap_interrupt && !inputs.sdk_sample'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -127,11 +259,14 @@ jobs:
               "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
           fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
+          if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
-        if: '!cancelled() && steps.build.outcome == ''success'''
+        if: '!cancelled() && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && !inputs.sdk_sample && steps.build.outcome == ''success'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -142,6 +277,9 @@ jobs:
               "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt")
           fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
+          if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Verify Files duplicate and move on Data
@@ -158,21 +296,101 @@ jobs:
           path: ${{ runner.temp }}/files-move/result.json
           if-no-files-found: error
           retention-days: 14
+      - name: Verify Home Activity opens the saved Notes resource
+        id: notes_activity
+        if: inputs.notes_activity && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          scenario=notes-activity
+          if [[ "$NOTES_ACTIVITY_REBOOT" == true ]]; then scenario=notes-activity-reboot; fi
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/notes-activity" --scenario "$scenario" --locale en --source "$CANDIDATE" --public-result > /dev/null
+      - name: Retain Notes Activity verification
+        if: '!cancelled() && inputs.notes_activity && steps.notes_activity.outcome != ''skipped'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: notes-activity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/notes-activity/public-result.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify Files search consent across launches
+        id: files_search_consent
+        if: inputs.files_search_consent && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/files-search-consent" --scenario files-search-consent --locale en --source "$CANDIDATE" --files-public-result > "$RUNNER_TEMP/files-search-consent.log" 2>&1
+      - name: Retain only the Files search consent result
+        if: '!cancelled() && inputs.files_search_consent && steps.files_search_consent.outcome != ''skipped'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: files-search-consent-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/files-search-consent/public-result.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify Files permanent deletion and denial
+        id: files_delete_confirmation
+        if: inputs.files_delete_confirmation && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/files-delete-confirmation" --scenario files-delete-confirmation --locale en \
+            --source "$CANDIDATE" --files-public-result > "$RUNNER_TEMP/files-delete-confirmation.log" 2>&1
+      - name: Retain only the Files deletion result
+        if: '!cancelled() && inputs.files_delete_confirmation && steps.files_delete_confirmation.outcome != ''skipped'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: files-delete-confirmation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/files-delete-confirmation/public-result.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify the Notes logical session after a development reboot
+        id: notes_logical_reboot
+        if: inputs.notes_logical_reboot && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          mkdir -p "$RUNNER_TEMP/notes-logical"
+          python3 -B tools/linux-boot/run_notes_logical_reboot.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/notes-logical/result.json" --source "$CANDIDATE"
+      - name: Retain Notes logical-session verification
+        if: '!cancelled() && inputs.notes_logical_reboot && steps.notes_logical_reboot.outcome == ''success'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: notes-logical-reboot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/notes-logical/result.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Record the completed outcome
         if: '!cancelled()'
         run: |
           set -euo pipefail
           test -f "$RUNNER_TEMP/receipt/started.json" || exit 0
           outcome=failed
-          if [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
-            if [[ "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ]]; then
+          if [[ "$SDK_SAMPLE" == true ]]; then
+            if [[ "${{ steps.sdk_sample.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "$NOTIFICATION_REBOOT" == true ]]; then
+            if [[ "${{ steps.notification.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
+            if [[ "${{ steps.package_interrupt.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
+            if [[ ( "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ) &&
+                  ( "$FILES_SEARCH_CONSENT" != true || "${{ steps.files_search_consent.outcome }}" == success ) &&
+                  ( "$FILES_DELETE_CONFIRMATION" != true || "${{ steps.files_delete_confirmation.outcome }}" == success ) ]]; then
               outcome=success
             fi
           fi
+          if [[ "$NOTES_ACTIVITY" == true && "${{ steps.notes_activity.outcome }}" != success ]]; then
+            outcome=failed
+          fi
+          if [[ "$NOTES_LOGICAL_REBOOT" == true && "${{ steps.notes_logical_reboot.outcome }}" != success ]]; then
+            outcome=failed
+          fi
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
+          if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
+          if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
+          if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
+          if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

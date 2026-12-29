@@ -29,8 +29,9 @@ from pathlib import Path
 from main_image_evidence import (
     IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
+    require_profile_settings,
 )
-from main_image_data import DataError, read_data
+from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
@@ -48,6 +49,8 @@ DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
 POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
 NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
 HOME_FOOTER_BORDER = bytes((207, 219, 220))  # Home uses the light UI palette.
+# Desktop may reserve 24 pixels below the Home child for notifications.
+HOME_SURFACE_HEIGHTS = (200, 176)
 APP_INPUT_CAPTURES = {
     "calendar": ("calendar-empty", "calendar-saved", "calendar-closed"),
     "files": ("files", "files-created", "files-closed"),
@@ -252,6 +255,14 @@ class Guest:
         finally:
             path.unlink(missing_ok=True)
 
+    def wait_for_home_notification(self, locale: str, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if has_home_notification(self.ppm_frame(), locale):
+                return
+            time.sleep(0.25)
+        raise FlowError("Home did not display both localized notification lines")
+
     def wait_for_dark_settings(self, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -300,25 +311,116 @@ class Guest:
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
 
 
+# Reference glyph pixels rendered by the Desktop Painter at 320 × 200.
+# Within each row, the least significant bit is the leftmost pixel (x=4).
+HOME_NOTIFICATION_ROWS = {
+    "en": (
+        (  # Identity service
+            0x20000000000008202000080e,
+            0x1c380003a38f0022080021a38804,
+            0x22443000644080223c30f2644b04,
+            0x3e04209027c7002208202227cc84,
+            0x20420502048003c082022204884,
+            0x2244206024480020482122244884,
+            0x1c3870602387801c3070c2238f0e,
+            0x0,
+            0x0,
+        ),
+        (  # The identity service is ready.
+            0x200000000002000000200000000000082020000804000009f,
+            0x11203871d00780001c380003a38f0022080021a388000038084,
+            0x112c40883000430022443000644080223c30f2644b060044684,
+            0x113278f8100382003e04209027c7002208202227cc84007c984,
+            0x1e22440810040200020420502048003c0820222048840004884,
+            0x3102264881004020022442060244800204821222448840044884,
+            0x30e3c58701003c7001c3870602387801c3070c2238f0e0038884,
+            0x0,
+            0x0,
+        ),
+    ),
+    "ja": (
+        (  # 本人確認サービス
+            0x0,
+            0x10,
+            0xc4000447d9ff04010,
+            0x1f044000642fd7a040fe,
+            0x18074000fe3d8f206038,
+            0x800c3f8443f85e0a038,
+            0xc00400064198fb0a054,
+            0x12004000202f8fa111ff,
+            0x2187c000306f85631810,
+        ),
+        (  # 本人確認サービスの準備ができました。
+            0x0,
+            0x80000000000000000000010,
+            0x801010140c0621fc3f010000c4000447d9ff04010,
+            0x3e0107c1f07e320523fc7c1f044000642fd7a040fe,
+            0x4c01010380d02f9fb3f09218074000fe3d8f206038,
+            0xa40107c1f058291fb3f8920800c3f8443f85e0a038,
+            0x40101018008091fa3e88a0c00400064198fb0a054,
+            0x18142107c01018099fa7fc8e12004000202f8fa111ff,
+            0x14f21b0d4030700e9f6040642187c000306f85631810,
+        ),
+    ),
+}
+HOME_NOTIFICATION_INK = ((178, bytes((241, 244, 248))), (189, bytes((211, 221, 232))))
+
+
+def home_notification_strip_visible(pixel) -> bool:
+    return pixel is not None and all(pixel(319, y) == bytes((28, 36, 46)) for y in range(176, 200))
+
+
+def has_home_notification(frame: bytes, locale: str) -> bool:
+    pixel = l9_surface_pixels(frame)
+    if not home_notification_strip_visible(pixel):
+        return False
+    for (top, ink), expected_rows in zip(HOME_NOTIFICATION_INK, HOME_NOTIFICATION_ROWS[locale]):
+        actual_rows = tuple(
+            sum(1 << (x - 4) for x in range(4, 316) if pixel(x, y) == ink)
+            for y in range(top, top + len(expected_rows))
+        )
+        if actual_rows != expected_rows:
+            return False
+    return True
+
+
 def home_footer_point(frame: bytes) -> tuple[int, int]:
     """Locate the complete Home or Search footer button on the guest surface."""
     pixel = l9_surface_pixels(frame)
     targets = []
     if pixel is not None:
-        first = None
-        # The final footer button starts 16px from the bottom. Check both
-        # horizontal borders so a single stray border row cannot be clicked.
-        for x in range(320):
-            border = pixel(x, 184) == pixel(x, 196) == HOME_FOOTER_BORDER
-            if border and first is None:
-                first = x
-            elif not border and first is not None:
-                if x - first >= 12:
-                    targets.append(((first + x) // 2, 190))
-                first = None
+        for height in HOME_SURFACE_HEIGHTS:
+            first = None
+            # The final footer button starts 16px from the child bottom. Both
+            # horizontal borders must match at the same candidate height.
+            for x in range(321):
+                border = x < 320 and pixel(x, height - 16) == pixel(x, height - 4) == HOME_FOOTER_BORDER
+                if border and first is None:
+                    first = x
+                elif not border and first is not None:
+                    if x - first >= 12:
+                        targets.append(((first + x) // 2, height - 10))
+                    first = None
     if len(targets) != 1:
         raise FlowError("expected exactly one complete Home or Search footer button")
     return targets[0]
+
+
+def selected_search_result_point(frame: bytes) -> tuple[int, int]:
+    pixel = l9_surface_pixels(frame)
+    if pixel is None:
+        raise FlowError("could not read the Search surface")
+    # A selected result has a complete 304×25 focus frame. The field and
+    # category focus frames are shorter, even when they use the same color.
+    ink = bytes((0, 116, 108))
+    rows = [
+        top for top in range(42, 176)
+        if all(pixel(x, top) == ink and pixel(x, top + 24) == ink for x in range(8, 312))
+        and all(pixel(8, y) == ink and pixel(311, y) == ink for y in range(top + 1, top + 24))
+    ]
+    if len(rows) != 1:
+        raise FlowError("expected exactly one selected Search result")
+    return 160, rows[0] + 12
 
 
 def is_dark_settings_frame(frame: bytes) -> bool:
@@ -350,6 +452,23 @@ def item_kept(after_reboot: bytes, before_sign_out: bytes, before_input: bytes) 
     identical empty screens and still pass.
     """
     return after_reboot == before_sign_out and before_sign_out != before_input
+
+
+def profile_settings_receipt(
+    saved: SettingsReadback, reopened: SettingsReadback, locale: str,
+) -> dict:
+    if reopened.owner_binding != saved.owner_binding:
+        raise FlowError("the Settings owner binding changed across reboot")
+    if reopened.choices != saved.choices:
+        raise FlowError("the same Data did not retain its Settings across reboot")
+    choices = saved.choices
+    report = {
+        "language": choices.language, "notifications": choices.notifications,
+        "model": choices.model, "theme": choices.theme, "revision": choices.revision,
+        "same_data_reboot": True,
+    }
+    require_profile_settings(report, locale, paired=False)
+    return report
 
 
 def app_input_observations(steps: list[dict]) -> dict:
@@ -393,11 +512,20 @@ class Flow:
                  pointer_launch: bool = False, include_home: bool = False,
                  source: str | None = None,
                  inventory_inputs: tuple[Path, Path] | None = None,
-                 bootstrap_recovery: bool = False) -> None:
+                 bootstrap_recovery: bool = False, profile_settings: bool = False,
+                 home_notification_display: bool = False,
+                 home_registry_open: bool = False) -> None:
+        if home_notification_display and not (include_home and profile_settings):
+            raise ValueError("Home notification evidence requires Home and Profile Settings")
+        if home_registry_open and (not include_home or profile_settings):
+            raise ValueError("Home registry launch requires the standard five-app flow")
         self.bundle, self.output, self.locale = bundle, output, locale
         self.source = source
         self.inventory_inputs = inventory_inputs
         self.bootstrap_recovery = bootstrap_recovery
+        self.profile_settings = profile_settings
+        self.home_notification_display = home_notification_display
+        self.home_registry_open = home_registry_open
         self.pointer_launch = pointer_launch
         self.include_home = include_home
         self.home_search_observed = False
@@ -438,10 +566,12 @@ class Flow:
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
         self.open_app(guest, app, advance=advance)
+        if app == "home" and self.home_notification_display:
+            guest.wait_for_home_notification(self.locale)
         stable = require_stable or self.pointer_launch or self.include_home
         return self.shot(guest, name, step, require_stable=stable)
 
-    def first_boot(self, guest: Guest) -> None:
+    def register_and_unlock(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
         self.shot(guest, "language", "language selection")
         if self.locale == "ja":
@@ -457,6 +587,9 @@ class Flow:
         guest.keys("ret")
         guest.pause()
         self.unlock(guest, "after registration")
+
+    def first_boot(self, guest: Guest) -> None:
+        self.register_and_unlock(guest)
         self.shot(guest, "desktop", "desktop after first sign-in")
 
         self.opened["notes"] = self.opened_app(guest, "notes", "notes-empty", "Notes opened")
@@ -502,6 +635,10 @@ class Flow:
         # Home currently closes with Escape even when Search was used by pointer.
         guest.keys("esc")
         self.shot(guest, "home-closed", "Home closed with Escape", require_stable=True)
+        if self.home_notification_display and home_notification_strip_visible(
+            l9_surface_pixels(guest.ppm_frame())
+        ):
+            raise FlowError("the Home notification stayed visible after closing Home")
         self.home_close_input = "escape"
         self.home_search_observed = True
 
@@ -584,6 +721,8 @@ class Flow:
             if self.include_home:
                 guest.wait_for_dark_settings()
             self.shot(guest, "settings-dark", "Settings after Dark pointer press", require_stable=True)
+            if self.profile_settings:
+                self.exercise_profile_settings(guest)
             self.click_after_stable_frame(guest, (12, 146))  # Close, row 6
             self.shot(guest, "settings-closed", "Settings closed by pointer", require_stable=True)
             return
@@ -591,13 +730,42 @@ class Flow:
         guest.keys("down", "down", "down", "ret")
         if self.include_home:
             guest.wait_for_dark_settings()
-        self.shot(guest, "settings-dark", "Dark theme chosen (saving is a known limitation)",
+        self.shot(guest, "settings-dark", "Dark theme chosen",
                   require_stable=self.include_home)
+        if self.profile_settings:
+            self.exercise_profile_settings(guest)
         guest.keys("esc")
         if self.include_home:
             self.shot(guest, "settings-closed", "Settings closed by keyboard", require_stable=True)
         else:
             guest.pause()
+
+    def open_profile_settings(self, guest: Guest, *, from_dark_row: bool) -> None:
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 166))
+        else:
+            # From Dark, go forward to Profile; from initial focus, wrap back.
+            steps = ("down",) * 4 if from_dark_row else ("up",)
+            guest.keys(*steps, "ret")
+
+    def exercise_profile_settings(self, guest: Guest) -> None:
+        self.open_profile_settings(guest, from_dark_row=True)
+        self.shot(guest, "settings-profile", "Profile Settings opened", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 26))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "settings-notifications", "Notifications toggled", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 46))
+        else:
+            guest.keys("down", "ret")
+        self.shot(guest, "settings-model", "Model preference advanced", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, (12, 66))
+        else:
+            guest.keys("down", "ret")
+        self.shot(guest, "settings-profile-return", "Returned from Profile Settings", require_stable=True)
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
         close_point = None
@@ -624,23 +792,60 @@ class Flow:
         guest.keys("ret")
         guest.wait_for(DESKTOP_READY, 120)
 
+    def notes_reference_frame(self, guest: Guest) -> bytes:
+        if self.pointer_launch:
+            # Put the pointer at the same position for the two Notes captures.
+            guest.move_pointer(319, 199)
+        return guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+
+    def open_notes_from_registry(self, guest: Guest, notes_reference: bytes) -> None:
+        self.opened_app(guest, "home", "registry-home", "Home opened for registry search", advance=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, guest.home_footer())
+        else:
+            guest.keys("tab")
+        self.shot(guest, "registry-search", "Search opened from Home", require_stable=True)
+        guest.type("notes")
+        self.shot(guest, "registry-query", "Notes search submitted", require_stable=True)
+        guest.keys("down")
+        self.shot(guest, "registry-result", "Search result selected", require_stable=True)
+        if self.pointer_launch:
+            self.click_after_stable_frame(guest, selected_search_result_point(guest.ppm_frame()))
+        else:
+            guest.keys("ret")
+        self.shot(guest, "registry-opened", "Opened the selected Search result", require_stable=True)
+        if self.notes_reference_frame(guest) != notes_reference:
+            raise FlowError("Search did not open the Notes screen observed from Desktop")
+
     def second_boot(self, guest: Guest) -> dict[str, bool]:
         guest.wait_for(DISPLAY_READY, 120)
         self.unlock(guest, "after reboot with the same Data")
         self.shot(guest, "desktop-after-reboot", "desktop after reboot")
         persisted = {}
+        notes_reference = None
         for index, app in enumerate(("notes", "calendar", "files")):
             image = self.opened_app(
                 guest, app, f"{app}-after-reboot", f"{app} reopened after reboot",
                 advance=bool(index),
             )
             persisted[app] = item_kept(image, self.reopened[app], self.opened[app])
+            if self.home_registry_open and app == "notes":
+                notes_reference = self.notes_reference_frame(guest)
             guest.keys("esc")
             guest.pause()
-        # Settings cannot save in this version (known limitation); record only.
         self.opened_app(guest, "settings", "settings-after-reboot",
-                        "Settings after reboot (informational)", advance=True)
+                        "Settings after reboot", advance=True)
+        if self.profile_settings:
+            guest.wait_for_dark_settings()
+            self.open_profile_settings(guest, from_dark_row=False)
+            self.shot(guest, "settings-profile-after-reboot", "Profile Settings reopened after reboot",
+                      require_stable=True)
         guest.keys("esc")
+        if self.home_registry_open:
+            if notes_reference is None or not persisted["notes"]:
+                raise FlowError("missing a persisted Notes reference for the Search launch")
+            guest.pause()
+            self.open_notes_from_registry(guest, notes_reference)
         return persisted
 
     def run(self) -> dict:
@@ -654,6 +859,7 @@ class Flow:
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
         data_identity = None
+        data_handle = None
         boot_media = {}
         try:
             if self.include_home:
@@ -662,12 +868,18 @@ class Flow:
             else:
                 identity = evidence(self.bundle, expected_source)
             result.update(identity)
+            if self.home_notification_display:
+                build = json.loads((self.bundle / "build.json").read_text())
+                if build.get("home_notification_display") is not True:
+                    raise FlowError("the pinned bundle does not enable Home notifications")
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
-            with data.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if self.inventory_inputs is not None:
-                    data_identity = os.fstat(stream.fileno())
+            # Keep the original open so its inode cannot be recycled while
+            # the guest and the stopped-image readers use its path.
+            data_handle = data.open("rb")
+            digest = hashlib.file_digest(data_handle, "sha256").hexdigest()
+            if self.inventory_inputs is not None or self.profile_settings:
+                data_identity = os.fstat(data_handle.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
             if self.bootstrap_recovery:
@@ -676,6 +888,7 @@ class Flow:
                 seed_bootstrap_residue(data)
             inventory = {}
             lifecycle = {}
+            settings_readbacks = []
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
@@ -695,9 +908,11 @@ class Flow:
                     raise
                 else:
                     guest.stop()
+                    if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                        raise DataError("the original Data copy was replaced")
+                    if self.profile_settings:
+                        settings_readbacks.append(read_profile_settings(data))
                     if self.inventory_inputs is not None:
-                        if not os.path.samestat(data_identity, data.lstat()):
-                            raise DataError("the original Data copy was replaced")
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
                             data, self.bundle / "system.raw", public_key, tool,
@@ -731,11 +946,22 @@ class Flow:
                 **{f"stored_{name}": value for name, value in result["saved_text"].items()},
             }
             require_guest_check({**result, "passed": True}, identity)
+            if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                raise DataError("the original Data copy was replaced")
+            if self.profile_settings:
+                saved, reopened = settings_readbacks
+                result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
+            if self.home_notification_display:
+                result["home_notification_display"] = True
+            if self.home_registry_open:
+                result["home_registry_open"] = True
             result["passed"] = True
         except (FlowError, DataError, OSError, RuntimeError, TimeoutError, ValueError, subprocess.SubprocessError) as error:
             result["passed"] = False
             result["error"] = str(error)
         finally:
+            if data_handle is not None:
+                data_handle.close()
             (run / "data.raw").unlink(missing_ok=True)
             (run / "pending.png").unlink(missing_ok=True)
             (run / "serial.log").unlink(missing_ok=True)
@@ -754,7 +980,9 @@ class Flow:
 def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     include_home: bool = False, source: str | None = None,
                     inventory_inputs: tuple[Path, Path] | None = None,
-                    bootstrap_recovery: bool = False) -> dict:
+                    bootstrap_recovery: bool = False, profile_settings: bool = False,
+                    home_notification_display: bool = False,
+                    home_registry_open: bool = False) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
     media_by_route = {}
@@ -763,12 +991,17 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     home_close_inputs = {}
     inventories = {}
     lifecycle = {}
+    settings_by_route = {}
+    notification_by_route = {}
+    registry_by_route = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
         route_dir.mkdir(mode=0o700)
         observed = Flow(bundle, route_dir, locale, pointer_launch=(route == "pointer"),
                         include_home=include_home, source=source, inventory_inputs=inventory_inputs,
-                        bootstrap_recovery=bootstrap_recovery).run()
+                        bootstrap_recovery=bootstrap_recovery, profile_settings=profile_settings,
+                        home_notification_display=home_notification_display,
+                        home_registry_open=home_registry_open).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -798,6 +1031,18 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 inventories[route] = inventory
             if "identity_lifecycle" in observed:
                 lifecycle[route] = observed["identity_lifecycle"]
+            if profile_settings:
+                readback = observed.get("profile_settings")
+                require_profile_settings(readback, locale, paired=False)
+                settings_by_route[route] = readback
+            if home_notification_display:
+                if observed.get("home_notification_display") is not True:
+                    raise ValueError("missing Home notification display evidence")
+                notification_by_route[route] = True
+            if home_registry_open:
+                if observed.get("home_registry_open") is not True:
+                    raise ValueError("missing registered app launch evidence")
+                registry_by_route[route] = True
             report["passed"] = True
         except ValueError as error:
             report["error"] = observed.get("error") or str(error)
@@ -817,6 +1062,12 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
             paired["package_bootstrap_recovered"] = True
     if set(lifecycle) == set(routes):
         paired["identity_lifecycle"] = lifecycle
+    if profile_settings and paired["passed"]:
+        paired["profile_settings"] = settings_by_route
+    if home_notification_display and paired["passed"]:
+        paired["home_notification_display"] = notification_by_route
+    if home_registry_open and paired["passed"]:
+        paired["home_registry_open"] = registry_by_route
     if include_home:
         paired["boot_media"] = media_by_route
         paired["criteria"] = criteria
@@ -843,7 +1094,17 @@ def main() -> None:
                         help="verify the fixed built-in store after both guest boots")
     parser.add_argument("--package-bootstrap-recovery", action="store_true",
                         help="seed the fresh Data clone with an interrupted bootstrap fixture")
+    parser.add_argument("--profile-settings", action="store_true",
+                        help="exercise Profile Settings and verify the saved choices across reboot")
+    parser.add_argument("--home-notification-display", action="store_true",
+                        help="verify the localized Home notification after changing Profile Settings")
+    parser.add_argument("--home-registry-open", action="store_true",
+                        help="open registered Notes from Home Search after reboot")
     args = parser.parse_args()
+    if args.home_registry_open and (not (args.include_home and args.both_inputs) or args.profile_settings):
+        parser.error("--home-registry-open requires the standard Home keyboard/pointer pair")
+    if args.home_notification_display and not (args.include_home and args.profile_settings and args.both_inputs):
+        parser.error("--home-notification-display requires --include-home --profile-settings --both-inputs")
     if args.package_bootstrap_recovery and not args.package_inventory:
         parser.error("--package-bootstrap-recovery needs --package-inventory")
     inventory_inputs = tuple(path.resolve() for path in args.package_inventory) if args.package_inventory else None
@@ -852,13 +1113,17 @@ def main() -> None:
     if args.both_inputs:
         result = run_both_inputs(bundle, output, args.locale, include_home=args.include_home,
                                  source=args.source, inventory_inputs=inventory_inputs,
-                                 bootstrap_recovery=args.package_bootstrap_recovery)
+                                 bootstrap_recovery=args.package_bootstrap_recovery,
+                                 profile_settings=args.profile_settings,
+                                 home_notification_display=args.home_notification_display,
+                                 home_registry_open=args.home_registry_open)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:
         result = Flow(bundle, output, args.locale, pointer_launch=args.pointer_launch,
                       include_home=args.include_home, source=args.source,
                       inventory_inputs=inventory_inputs,
-                      bootstrap_recovery=args.package_bootstrap_recovery).run()
+                      bootstrap_recovery=args.package_bootstrap_recovery,
+                      profile_settings=args.profile_settings).run()
         print(json.dumps({key: result.get(key) for key in ("locale", "passed", "persisted", "saved_text", "error")}))
     raise SystemExit(0 if result["passed"] else 1)
 

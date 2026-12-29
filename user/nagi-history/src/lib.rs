@@ -6,6 +6,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod activity;
+pub mod activity_notes_snapshot;
+
 pub mod transaction;
 pub mod view;
 pub mod wayback;

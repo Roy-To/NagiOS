@@ -10,6 +10,8 @@ from pathlib import Path
 from main_image_data import DataError, read_data_tree
 
 BASE_APPS = ("login", "notes", "files", "settings", "calendar")
+SDK_SAMPLE_ID = "com.example.hello-nagi"
+SDK_SAMPLE_PACKAGE = "hello-nagi-dev"
 BOOT_PHASES = ("initial_boot", "same_data_reboot")
 RECEIPT_FIELDS = {
     "identifier", "version", "generation", "signed_package_bytes",
@@ -97,8 +99,39 @@ def require_guest_package_store(image):
         raise DataError("development Data package store is not root-owned mode 0700")
 
 
+def require_unpublished_bootstrap_index(data):
+    """Validate stopped Data after interruption before publishing the first index."""
+    # The production empty index contains its magic, a zero count, and the
+    # SHA-256 checksum of that header. A fixture's partial header is not enough.
+    header = b"NGPKIDX1" + bytes(4)
+    expected = header + hashlib.sha256(header).digest()
+
+    def verify_metadata(image):
+        require_guest_package_store(image)
+        details = subprocess.run(
+            ["debugfs", "-R", f"stat /package-store/{BOOTSTRAP_STAGE}", str(image)],
+            check=True, capture_output=True, timeout=20,
+        ).stdout
+        if (not re.search(rb"Type:\s+regular\s+Mode:\s+0600\b", details)
+                or not re.search(rb"User:\s+0\s+Group:\s+0\b", details)
+                or not re.search(rb"Links:\s+1\b", details)):
+            raise DataError("missing trusted first-index staging file")
+
+    with read_data_tree(data, validate_image=verify_metadata) as (tree, _, fixed):
+        if fixed:
+            raise DataError("first-index interruption required filesystem repairs")
+        store = tree / "package-store"
+        if {entry.name for entry in store.iterdir()} != {BOOTSTRAP_STAGE, ".package-store.lock"}:
+            raise DataError("the interrupted store must contain only the staging file and lock")
+        staging = store / BOOTSTRAP_STAGE
+        with staging.open("rb") as stream:
+            if stream.read(len(expected) + 1) != expected:
+                raise DataError("first-index staging does not contain the synced empty index")
+
+
 def read_installed_inventory(data, system, public_key, receipt_tool, *,
-                             include_home=False, require_bootstrap_recovery=False):
+                             include_home=False, require_bootstrap_recovery=False,
+                             include_sdk_sample=False):
     """Use the normal signed-store reader on extracted Data, for fixed built-ins."""
     with public_key.open("rb") as stream:
         key = stream.read(33)
@@ -115,8 +148,11 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
         residue = store / BOOTSTRAP_STAGE
         if require_bootstrap_recovery and (residue.exists() or residue.is_symlink()):
             raise DataError("package bootstrap residue remains after the guest boot")
-        for app in (*BASE_APPS, "home") if include_home else BASE_APPS:
-            identifier = f"org.nagi.{app}"
+        apps = (*BASE_APPS, "home") if include_home else BASE_APPS
+        packages = [(app, f"org.nagi.{app}") for app in apps]
+        if include_sdk_sample:
+            packages.append((SDK_SAMPLE_PACKAGE, SDK_SAMPLE_ID))
+        for app, identifier in packages:
             try:
                 package = subprocess.run(
                     ["debugfs", "-R", f"cat /{app}.xapp", str(system)],

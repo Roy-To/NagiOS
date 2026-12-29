@@ -11,10 +11,9 @@ use super::{
 };
 use crate::home_screen::{HomeFrame, HomePhase, HomeRow};
 
-/// The state of the list, a warning when apps are missing from it, then each app
-/// in the drawn order. Apps
-/// that cannot be started stay reachable, so their reason can be read. The text
-/// of an app is its name and how it can be started, or why it cannot.
+/// The state of the list, any warning, each app in the drawn order, and the
+/// Search shortcut. Apps that cannot be started stay reachable so their reason
+/// can be read. The text of an app includes its name and availability.
 pub fn home_items(frame: &HomeFrame) -> Vec<ScreenItem> {
     home_items_with_refusal(frame, false)
 }
@@ -61,6 +60,13 @@ pub(crate) fn home_items_with_refusal(frame: &HomeFrame, open_refused: bool) -> 
         items.push(ScreenItem {
             node: app,
             text: Some(format!("{}: {}", row.name, row.availability)),
+        });
+    }
+    if !frame.search_key.is_empty() {
+        // Tab invokes Search directly from Home without moving focus to the footer.
+        items.push(ScreenItem {
+            node: plain_node(ComponentKind::ShortcutHint, "home.key_search"),
+            text: Some(frame.search_key.clone()),
         });
     }
     items

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
+from main_image_data import DataError, ProfileSettings, SettingsReadback, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
 
 
@@ -217,7 +218,7 @@ class GuestBootMediaTests(unittest.TestCase):
 
 
 class BothInputsTests(unittest.TestCase):
-    def run_pair(self, pointer_result, *, include_home=False):
+    def run_pair(self, pointer_result, *, include_home=False, profile_settings=False):
         source = "a" * 40
         artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
         criteria = {name: True for name in REQUIRED_CRITERIA}
@@ -235,11 +236,17 @@ class BothInputsTests(unittest.TestCase):
                 app: {"opened": True, "acted": True, "returned": True}
                 for app in INPUT_ACCEPTANCE_APPS
             }
+        if profile_settings:
+            keyboard["profile_settings"] = {
+                "language": "ja-JP", "notifications": True, "model": "standard",
+                "theme": "dark", "revision": 3, "same_data_reboot": True,
+            }
         pointer = {**keyboard, "launch_input": "pointer", **pointer_result}
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             with patch.object(flow.Flow, "run", autospec=True, side_effect=[keyboard, pointer]) as run:
-                result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home)
+                result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home,
+                                              profile_settings=profile_settings)
                 self.assertEqual([(c.args[0].output.name, c.args[0].pointer_launch)
                                   for c in run.call_args_list],
                                  [("keyboard", False), ("pointer", True)])
@@ -247,6 +254,14 @@ class BothInputsTests(unittest.TestCase):
             self.assertTrue((output / "pointer").is_dir())
             self.assertEqual(json.loads((output / "result.json").read_text()), result)
         return result
+
+    def test_profile_settings_readback_requires_both_routes(self):
+        result = self.run_pair({}, include_home=True, profile_settings=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(set(result["profile_settings"]), {"keyboard", "pointer"})
+        denied = self.run_pair({"profile_settings": None}, include_home=True, profile_settings=True)
+        self.assertFalse(denied["passed"])
+        self.assertIn("Profile Settings", denied["routes"]["pointer"]["error"])
 
     def test_five_app_runner_writes_a_receipt_accepted_by_the_fixed_bundle_verifier(self):
         result = self.run_pair({}, include_home=True)
@@ -326,6 +341,25 @@ class HomeInputTests(unittest.TestCase):
         with self.assertRaisesRegex(flow.FlowError, "exactly one"):
             flow.home_footer_point(ppm())
 
+    def test_footer_finds_the_short_home_surface_and_rejects_both_heights(self):
+        width = 320
+        frame = bytearray(width * 200 * 3)
+        border = flow.HOME_FOOTER_BORDER
+
+        def add_button(top):
+            for y in (top, top + 12):
+                start = (y * width + 104) * 3
+                frame[start:start + 30 * 3] = border * 30
+
+        def ppm():
+            return b"P6\n320 200\n255\n" + frame
+
+        add_button(160)
+        self.assertEqual(flow.home_footer_point(ppm()), (119, 166))
+        add_button(184)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one"):
+            flow.home_footer_point(ppm())
+
     def test_home_pointer_uses_the_drawn_controls_to_visit_and_leave_search(self):
         guest = Mock(run=Path("fixture"))
         guest.home_footer.side_effect = [(108, 190), (128, 190)]
@@ -353,6 +387,76 @@ class HomeInputTests(unittest.TestCase):
         self.assertTrue(runner.home_search_observed)
         self.assertEqual(runner.home_close_input, "escape")
 
+    def test_notification_mode_waits_for_home_only_before_capturing_its_open_frame(self):
+        guest = Mock()
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", include_home=True,
+                           profile_settings=True, home_notification_display=True)
+        order = Mock()
+        order.attach_mock(guest.wait_for_home_notification, "wait_for_notice")
+        order.shot.return_value = b"frame"
+        with patch.object(runner, "open_app", order.open_app), patch.object(runner, "shot", order.shot):
+            runner.opened_app(guest, "notes", "notes", "Notes opened")
+            self.assertEqual(
+                runner.opened_app(guest, "home", "home", "Home opened", advance=True),
+                b"frame",
+            )
+        self.assertEqual(order.mock_calls, [
+            call.open_app(guest, "notes", advance=False),
+            call.shot(guest, "notes", "Notes opened", require_stable=True),
+            call.open_app(guest, "home", advance=True),
+            call.wait_for_notice("ja"),
+            call.shot(guest, "home", "Home opened", require_stable=True),
+        ])
+
+    def test_selected_search_result_requires_a_complete_and_unambiguous_focus_outline(self):
+        width = 320
+        pixels = bytearray(width * 200 * 3)
+
+        def outline(top, height):
+            ink = bytes((0, 116, 108))
+            for y in range(top, top + height):
+                for x in range(8, 312):
+                    if y in (top, top + height - 1) or x in (8, 311):
+                        offset = (y * width + x) * 3
+                        pixels[offset:offset + 3] = ink
+
+        def frame():
+            return b"P6\n320 200\n255\n" + pixels
+
+        outline(20, 18)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one selected"):
+            flow.selected_search_result_point(frame())
+        outline(70, 25)
+        self.assertEqual(flow.selected_search_result_point(frame()), (160, 82))
+        outline(106, 25)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one selected"):
+            flow.selected_search_result_point(frame())
+
+    def test_registry_launch_requires_the_same_notes_screen_for_each_route(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.home_footer.return_value = (120, 190)
+                runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=pointer,
+                                   include_home=True, home_registry_open=True)
+                with patch.object(runner, "opened_app") as opened, patch.object(runner, "shot"), \
+                     patch.object(runner, "click_after_stable_frame") as click, \
+                     patch.object(flow, "selected_search_result_point", return_value=(160, 82)), \
+                     patch.object(runner, "notes_reference_frame", side_effect=[b"notes", b"files"]):
+                    runner.open_notes_from_registry(guest, b"notes")
+                    guest.type.assert_called_once_with("notes")
+                    opened.assert_called_once_with(guest, "home", "registry-home",
+                                                   "Home opened for registry search", advance=True)
+                    if pointer:
+                        self.assertEqual(click.call_args_list, [call(guest, (120, 190)),
+                                                                call(guest, (160, 82))])
+                        self.assertEqual(guest.keys.call_args_list, [call("down")])
+                    else:
+                        click.assert_not_called()
+                        self.assertEqual(guest.keys.call_args_list, [call("tab"), call("down"), call("ret")])
+                    with self.assertRaisesRegex(flow.FlowError, "did not open the Notes screen"):
+                        runner.open_notes_from_registry(guest, b"notes")
+
     def test_home_mode_preflights_before_starting_a_guest(self):
         with tempfile.TemporaryDirectory() as output:
             runner = flow.Flow(Path("bundle"), Path(output), "ja", include_home=True)
@@ -367,6 +471,109 @@ class HomeInputTests(unittest.TestCase):
 
 
 class SettingsInputEvidenceTests(unittest.TestCase):
+    # Inner records emitted by the product Settings codec, in S4 envelopes.
+    LEGACY = bytes.fromhex(
+        "4e4147534e50303101000000000000004c00000000000000"
+        "4e4147492d53455454494e475300000101000000000000002c000000bdebe2c2"
+    ) + b'{"locale":"ja-JP","schema":1,"theme":"dark"}'
+    CHOICES = bytes.fromhex(
+        "4e4147534e50303103000000000000008700000000000000"
+        "4e4147492d53455454494e47530000010300000000000000670000002de952fc"
+    ) + b'{"locale":"ja-JP","model_preference":"standard","notifications_enabled":true,"schema":1,"theme":"dark"}'
+
+    def settings_fixture(self, tree):
+        profile = tree / "profile-settings-v1" / "profile_apps"
+        objects = profile / "objects"
+        objects.mkdir(parents=True)
+        (profile / "app-root.v2").write_text(
+            "NAGI-SETTINGS-APP-ROOT-2\n0000000000000001\nprofile_apps\nprincipal_apps\n"
+            "org.nagi.settings\n0000fffa\n0000fffa\n0000000000000007\n"
+            "0000000000000001\n" + "0" * 64 + "\n"
+        )
+        return objects / "snapshot-0000000000000007"
+
+    def test_settings_readback_follows_owner_binding_and_checks_the_persisted_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            snapshot.with_name("snapshot-0000000000000008").write_bytes(self.LEGACY)
+            self.assertEqual(
+                profile_settings_from_tree(tree).choices, ProfileSettings(3, "ja-JP", True, "standard", "dark")
+            )
+            snapshot.write_bytes(self.LEGACY)
+            self.assertEqual(
+                profile_settings_from_tree(tree).choices, ProfileSettings(1, "ja-JP", False, "automatic", "dark")
+            )
+
+    def test_same_values_and_revision_do_not_accept_a_different_settings_reservation(self):
+        for changed_binding in ("profile", "object"):
+            with self.subTest(changed_binding=changed_binding), tempfile.TemporaryDirectory() as directory:
+                tree = Path(directory)
+                original = self.settings_fixture(tree)
+                original.write_bytes(self.CHOICES)
+                saved = profile_settings_from_tree(tree)
+                self.assertEqual(flow.profile_settings_receipt(saved, saved, "ja"), {
+                    "language": "ja-JP", "notifications": True, "model": "standard",
+                    "theme": "dark", "revision": 3, "same_data_reboot": True,
+                })
+                profile = original.parent.parent
+                marker = profile / "app-root.v2"
+                if changed_binding == "object":
+                    original.rename(original.with_name("snapshot-0000000000000008"))
+                    marker.write_text(marker.read_text().replace("0000000000000007", "0000000000000008"))
+                else:
+                    marker.write_text(marker.read_text().replace("profile_apps", "profile_later"))
+                    profile.rename(profile.with_name("profile_later"))
+                reopened = profile_settings_from_tree(tree)
+                self.assertEqual(saved.choices, reopened.choices)
+                with self.assertRaisesRegex(flow.FlowError, "owner binding changed"):
+                    flow.profile_settings_receipt(saved, reopened, "ja")
+
+    def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "data-template.raw"
+            template.write_bytes(b"synthetic development Data")
+            source = "a" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)
+            pins["data-template.raw"] = flow.hashlib.sha256(template.read_bytes()).hexdigest()
+            identity = {"source": source, "artifacts": pins}
+            report = flow.Flow(root, root / "result", "ja", source=source, profile_settings=True)
+            readback = SettingsReadback(ProfileSettings(3, "ja-JP", True, "standard", "dark"),
+                                        (b"fixture owner binding",))
+            persisted = {"notes": True, "calendar": True, "files": True}
+
+            def replace_after_read(data):
+                replacement = data.with_name("replacement.raw")
+                replacement.write_bytes(data.read_bytes())
+                replacement.replace(data)
+                return persisted
+
+            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest"), \
+                 patch.object(report, "first_boot"), patch.object(report, "second_boot", return_value=persisted), \
+                 patch.object(flow, "read_profile_settings", return_value=readback), \
+                 patch.object(flow, "saved_text", side_effect=replace_after_read):
+                result = report.run()
+            self.assertFalse(result["passed"])
+            self.assertIn("original Data copy was replaced", result["error"])
+            self.assertNotIn("profile_settings", result)
+
+    def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            mismatched = self.CHOICES[:8] + (2).to_bytes(8, "little") + self.CHOICES[16:]
+            snapshot.write_bytes(mismatched)
+            with self.assertRaisesRegex(DataError, "envelope"):
+                profile_settings_from_tree(tree)
+            snapshot.write_bytes(self.CHOICES.replace(b"standard", b"automati"))
+            with self.assertRaisesRegex(DataError, "checksum"):
+                profile_settings_from_tree(tree)
+            snapshot.rename(snapshot.with_name("snapshot-0000000000000008"))
+            with self.assertRaisesRegex(DataError, "snapshot missing"):
+                profile_settings_from_tree(tree)
+
     def test_settings_dark_requires_both_the_dark_canvas_and_selected_row(self):
         width, height = 320, 200
         frame = bytearray(bytes((243, 247, 247)) * width * height)
@@ -384,6 +591,30 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         set_pixel(10, 88, (37, 83, 76))
         self.assertTrue(flow.is_dark_settings_frame(header + frame))
         self.assertFalse(flow.is_dark_settings_frame(b"invalid frame"))
+
+    def test_profile_scenario_uses_the_matching_input_route(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"frame"
+                runner = flow.Flow(Path("bundle"), Path("report"), "ja",
+                                   pointer_launch=pointer, profile_settings=True)
+                runner.exercise_profile_settings(guest)
+                if pointer:
+                    self.assertEqual(guest.move_pointer.call_args_list,
+                                     [call(12, 166), call(12, 26), call(12, 46), call(12, 66)])
+                    self.assertEqual(guest.click_pointer.call_count, 4)
+                    guest.keys.assert_not_called()
+                else:
+                    self.assertEqual(guest.keys.call_args_list, [
+                        call("down", "down", "down", "down", "ret"),
+                        call("ret"), call("down", "ret"), call("down", "ret"),
+                    ])
+                    guest.click_pointer.assert_not_called()
+                self.assertEqual([step["screen"] for step in runner.steps], [
+                    "01-settings-profile.png", "02-settings-notifications.png",
+                    "03-settings-model.png", "04-settings-profile-return.png",
+                ])
 
     def test_five_app_settings_checks_theme_after_input_before_recording(self):
         for pointer in (False, True):

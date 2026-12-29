@@ -86,6 +86,16 @@ pub struct ModelRequest<'a> {
     pub structured_output: Option<&'a StructuredOutputSchema>,
 }
 
+impl ModelRequest<'_> {
+    pub(crate) fn has_valid_text(&self) -> bool {
+        !self.input.trim().is_empty()
+            && !self.input.contains('\0')
+            && self
+                .system_prompt
+                .is_none_or(|prompt| !prompt.contains('\0'))
+    }
+}
+
 pub trait CancellationToken {
     fn is_cancelled(&self) -> bool;
 }
@@ -544,7 +554,8 @@ impl<B: ModelBackend> LoadedSession<'_, B> {
         if self.session.is_none() {
             return Err(RuntimeError::SessionClosed);
         }
-        if request.max_output_tokens == 0
+        if !request.has_valid_text()
+            || request.max_output_tokens == 0
             || request.max_output_tokens > self.max_output_tokens
             || request
                 .options
@@ -1218,6 +1229,43 @@ mod tests {
             session.generate(&request, &NeverCancel),
             Err(RuntimeError::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn invalid_request_text_never_reaches_the_backend() {
+        let model = manifest();
+        let mut runtime = ModelRuntime::new(FakeModelBackend::for_manifest(&model));
+        let mut artifact = MemoryArtifactReader::for_manifest(&model, vec![1]);
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let mut session = runtime.load(&model, &mut artifact, "x86_64").unwrap();
+
+        for (input, system_prompt) in [
+            ("", None),
+            (" \t\n", None),
+            ("a\0b", None),
+            ("hello", Some("a\0b")),
+        ] {
+            let request = ModelRequest {
+                input,
+                system_prompt,
+                ..generation_request(31, &capability)
+            };
+            let mut chunks = CollectChunks::default();
+            assert_eq!(
+                session.generate(&request, &NeverCancel),
+                Err(RuntimeError::InvalidRequest)
+            );
+            assert_eq!(
+                session.generate_stream(&request, &NeverCancel, &mut chunks),
+                Err(RuntimeError::InvalidRequest)
+            );
+            assert!(chunks.0.is_empty());
+        }
+        assert_eq!(session.backend.infer_count, 0);
+        assert_eq!(session.backend.stream_count, 0);
+        assert!(session
+            .generate(&generation_request(31, &capability), &NeverCancel)
+            .is_ok());
     }
 
     #[test]

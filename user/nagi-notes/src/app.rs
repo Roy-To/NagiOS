@@ -17,7 +17,7 @@ use crate::session::{
     normalize_tags, prepare_blocks, replace_workspace_list, Clock, NoteSession, SessionError,
     SystemClock,
 };
-use crate::store::{NoteStore, StoreError};
+use crate::store::{NoteStore, StoreError, MAX_STORED_NOTE_BYTES};
 
 pub type OpenDocument = Arc<NoteSession>;
 
@@ -418,6 +418,9 @@ impl NotesApp {
     }
 
     pub fn import_markdown(&self, markdown: &str) -> Result<NoteDocument, AppError> {
+        if markdown.len() > MAX_STORED_NOTE_BYTES {
+            return Err(StoreError::InvalidDocument("note exceeds 16 MiB").into());
+        }
         self.save_one_shot(|id| {
             let mut imported = import_markdown(id, markdown, self.ids.as_ref(), self.clock.now());
             imported.blocks = prepare_blocks(imported.blocks)?;

@@ -75,6 +75,22 @@ fn submitting_drops_the_unsent_draft() {
 }
 
 #[test]
+fn history_restores_only_drafts_the_keyboard_can_produce() {
+    let mut history = History::new();
+    history.record("pwd");
+    let valid = "x".repeat(MAX_INPUT_BYTES);
+    let oversized = "x".repeat(MAX_INPUT_BYTES + 1);
+    for (draft, expected) in [
+        (&valid[..], &valid[..]),
+        (&oversized[..], ""),
+        ("日本語", ""),
+    ] {
+        assert_eq!(history.older(draft).as_deref(), Some("pwd"));
+        assert_eq!(history.newer().as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn debug_output_hides_typed_text() {
     let mut history = History::new();
     history.record("echo secret-token");

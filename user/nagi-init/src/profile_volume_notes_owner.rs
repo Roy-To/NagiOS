@@ -526,11 +526,15 @@ pub(crate) use nagi_profile_volume_notes_owner::{
 #[cfg(linux_task24_initial_login_runtime)]
 #[derive(Clone, Copy)]
 pub(crate) enum ProfileSnapshotKind {
+    #[cfg_attr(
+        not(all(nagi_release_build, feature = "linux-notes-app")),
+        allow(dead_code)
+    )]
+    Activity,
+    #[allow(dead_code)]
+    LogicalSessions,
     Settings,
     Calendar,
-    // The notification service will select this after authenticated registration.
-    #[allow(dead_code)]
-    Notifications,
 }
 
 #[cfg(linux_task24_initial_login_runtime)]
@@ -612,6 +616,132 @@ impl AuthorizedProfileSnapshot {
         self.revalidation
             .with_live_session_effect(|| self.storage.with_active_snapshot(operation))
             .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
+}
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+pub(crate) type NotificationProfileStore<'a, 'provider, S> =
+    nagi_notification_core::OwnerProfileNotificationStore<
+        'a,
+        dyn SnapshotStorage<Error = SingleObjectSnapshotStorageError<SnapshotStorageError>>
+            + 'provider,
+        nagi_identity_session::ProfileId,
+        S,
+    >;
+
+/// A notification-only snapshot issued for the PID 1 owner's live Session.
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+#[allow(dead_code)]
+pub(crate) struct AuthorizedNotificationSnapshot {
+    snapshot: AuthorizedProfileSnapshot,
+    data_directory: File,
+    data_mount_id: u64,
+}
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+#[allow(dead_code)]
+pub(crate) enum NotificationStoreAccess {
+    Read,
+    Write,
+}
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+#[allow(dead_code)]
+impl AuthorizedNotificationSnapshot {
+    pub(crate) fn profile_id(&self) -> &nagi_identity_session::ProfileId {
+        self.snapshot.revalidation.profile_id()
+    }
+
+    /// The callback borrows the object under one Session lease and must not
+    /// re-enter that lease. Writes require trusted aggregate accounting held
+    /// over the whole callback. Without it, the borrowed store is read-only.
+    pub(crate) fn with_store<S, R>(
+        &mut self,
+        quota: nagi_notification_core::StoreQuota,
+        access: NotificationStoreAccess,
+        codec: nagi_notification_core::NotificationSnapshotCodec<S>,
+        operation: impl FnOnce(
+            NotificationProfileStore<'_, '_, S>,
+        ) -> Result<R, nagi_notification_core::PersistenceError>,
+    ) -> Result<R, nagi_notification_core::PersistenceError> {
+        use nagi_notification_core::{
+            OwnerNotificationSnapshot, OwnerProfileNotificationStore, PersistenceError,
+        };
+
+        let lease = std::sync::Arc::clone(&self.snapshot.revalidation);
+        let data_directory = &self.data_directory;
+        let data_mount_id = self.data_mount_id;
+        self.snapshot
+            .with_storage(|object, storage| {
+                let snapshot = OwnerNotificationSnapshot::new(storage, object)
+                    .with_corrupt_read_classifier(notification_envelope_corruption);
+                let profile = lease.profile_id();
+                match access {
+                    NotificationStoreAccess::Read => {
+                        let store = OwnerProfileNotificationStore::read_only(
+                            snapshot, profile, quota, codec,
+                        )
+                        .map_err(|_| PersistenceError::Unavailable)?;
+                        operation(store)
+                    }
+                    NotificationStoreAccess::Write => {
+                        nagi_profile_volume_notes_owner::with_notification_reservations(
+                            data_directory,
+                            data_mount_id,
+                            profile.as_str(),
+                            quota.max_profiles,
+                            |profile_count| {
+                                let total_bytes = profile_count
+                                    .checked_mul(quota.max_store_bytes_per_profile)
+                                    .ok_or(PersistenceError::QuotaExceeded)?;
+                                let usage = nagi_notification_core::StoreUsage {
+                                    profile_count,
+                                    total_bytes,
+                                };
+                                let store = OwnerProfileNotificationStore::new(
+                                    snapshot, profile, quota, usage, codec,
+                                )
+                                .map_err(|_| PersistenceError::Unavailable)?;
+                                operation(store)
+                            },
+                        )
+                        .map_err(|_| PersistenceError::Unavailable)?
+                    }
+                }
+            })
+            .map_err(|_| PersistenceError::Unavailable)?
+    }
+}
+
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    feature = "linux-notification-owner"
+))]
+fn notification_envelope_corruption(
+    error: SingleObjectSnapshotStorageError<SnapshotStorageError>,
+) -> Option<nagi_notification_core::CorruptionCode> {
+    use nagi_notification_core::CorruptionCode;
+
+    match error {
+        SingleObjectSnapshotStorageError::Backend(SnapshotStorageError::InvalidSnapshot) => {
+            Some(CorruptionCode::MalformedSnapshot)
+        }
+        SingleObjectSnapshotStorageError::Backend(SnapshotStorageError::SnapshotTooLarge) => {
+            Some(CorruptionCode::UnsupportedEncoding)
+        }
+        _ => None,
     }
 }
 
@@ -833,7 +963,7 @@ impl AuthorizedAppStorageSessionGuard {
     /// whether the C1 Session is still live.
     #[cfg(all(
         nagi_release_build,
-        feature = "linux-home-app",
+        any(feature = "linux-home-app", nagi_dev_sdk_sample),
         linux_task24_initial_login_runtime
     ))]
     pub(crate) fn without_storage(
@@ -970,15 +1100,7 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let storage = match kind {
-            ProfileSnapshotKind::Settings => {
-                self.attach_session_profile(caller, identity, AppStorageKind::Settings)?;
-                ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
-            }
-            ProfileSnapshotKind::Calendar => {
-                self.attach_session_profile(caller, identity, AppStorageKind::Calendar)?;
-                ProfileSnapshotStorage::open_calendar(self.inner.calendar().issue_bundle()?)
-            }
-            ProfileSnapshotKind::Notifications => {
+            ProfileSnapshotKind::Activity | ProfileSnapshotKind::LogicalSessions => {
                 use ProfileVolumeNotesOwnerError::Unavailable;
 
                 if identity.kind() != SessionKind::LocalUser {
@@ -988,7 +1110,11 @@ impl AppStorageOwners {
                 let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
                 let profile = identity.profile_id().as_str();
                 let principal = identity.principal_id().as_str();
-                let owner = self.inner.notifications();
+                let owner = if matches!(kind, ProfileSnapshotKind::Activity) {
+                    self.inner.activity()
+                } else {
+                    self.inner.logical_sessions()
+                };
                 if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
                     owner.attach_linux_profile(
                         &boot_volume.directory,
@@ -1003,12 +1129,69 @@ impl AppStorageOwners {
                 bundle.validate_scope(principal, profile)?;
                 bundle
                     .validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
-                ProfileSnapshotStorage::open_notifications(bundle)
+                if matches!(kind, ProfileSnapshotKind::Activity) {
+                    ProfileSnapshotStorage::open_activity(bundle)
+                } else {
+                    ProfileSnapshotStorage::open_logical_sessions(bundle)
+                }
+            }
+            ProfileSnapshotKind::Settings => {
+                self.attach_session_profile(caller, identity, AppStorageKind::Settings)?;
+                ProfileSnapshotStorage::open_settings(self.inner.settings().issue_bundle()?)
+            }
+            ProfileSnapshotKind::Calendar => {
+                self.attach_session_profile(caller, identity, AppStorageKind::Calendar)?;
+                ProfileSnapshotStorage::open_calendar(self.inner.calendar().issue_bundle()?)
             }
         }?;
         Ok(AuthorizedProfileSnapshot {
             storage,
             revalidation: std::sync::Arc::clone(revalidation),
+        })
+    }
+
+    #[cfg(all(
+        linux_task24_initial_login_runtime,
+        feature = "linux-notification-owner"
+    ))]
+    #[allow(dead_code)]
+    pub(crate) fn issue_notification_snapshot_for_attached_session(
+        &mut self,
+        caller: &C1AuthenticatedInteractiveCaller,
+        identity: &ResolvedIdentity,
+        revalidation: &std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    ) -> Result<AuthorizedNotificationSnapshot, ProfileVolumeNotesOwnerError> {
+        use ProfileVolumeNotesOwnerError::Unavailable;
+
+        validate_c1_revalidation_binding(caller, identity, revalidation)?;
+        if identity.kind() != SessionKind::LocalUser {
+            return Err(Unavailable);
+        }
+        let user = identity.user_id().ok_or(Unavailable)?;
+        let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
+        let profile = identity.profile_id().as_str();
+        let principal = identity.principal_id().as_str();
+        let owner = self.inner.notifications();
+        if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
+            owner.attach_linux_profile(
+                &boot_volume.directory,
+                boot_volume.identity.mount_id,
+                boot_volume.identity.notes_app_root_data_identity_sha256(),
+                user.to_model(),
+                profile,
+                principal,
+            )?;
+        }
+        let bundle = owner.issue_bundle()?;
+        bundle.validate_scope(principal, profile)?;
+        bundle.validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
+        Ok(AuthorizedNotificationSnapshot {
+            snapshot: AuthorizedProfileSnapshot {
+                storage: ProfileSnapshotStorage::open_notifications(bundle)?,
+                revalidation: std::sync::Arc::clone(revalidation),
+            },
+            data_directory: boot_volume.directory.try_clone().map_err(|_| Unavailable)?,
+            data_mount_id: boot_volume.identity.mount_id,
         })
     }
 

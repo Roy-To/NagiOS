@@ -1,38 +1,136 @@
 //! PID 1 side of the Files-only channel handed to one exact C3 child.
 
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    mpsc, Arc,
 };
 use std::time::{Duration, Instant};
 
 use libnagi::launch::LaunchRecord;
 use nagi_files::{
     owner_channel::{self as wire, Reply, Request},
-    FilesService, OwnerScopedSandboxProvider,
+    Actor, CapabilityAuthorizer, CapabilityRequest, CapabilityRight, FilesError, FilesErrorKind,
+    FilesService, FilesystemProvider, Location, OwnerScopedSandboxProvider, PermissionDecision,
+    ResourceId,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
+use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
-use crate::supervisor::FILES_SEARCH_GRANTS;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
+/// One Desktop-owned decision for the exact child whose Files broker uses it.
+/// It has no persistence or child-accessible setter.
+pub(super) struct SearchConsent {
+    record: LaunchRecord,
+    state: crate::supervisor::FilesSearchConsentState,
+}
+
+impl SearchConsent {
+    pub(super) fn new(record: LaunchRecord) -> Self {
+        Self {
+            record,
+            state: crate::supervisor::FilesSearchConsentState::default(),
+        }
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.state.pending()
+    }
+
+    pub(super) fn dismiss(&self) {
+        self.state.dismiss();
+    }
+
+    pub(super) fn allow_once(
+        &self,
+        session: &nagi_identity_session::SessionLeaseRevalidationHandle,
+        login: &RetainedLoginChild,
+        surface_live: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
+        session
+            .with_live_session_effect(|| {
+                crate::supervisor::commit_files_search_consent(login.record(), &self.record, || {
+                    login.pidfd_is_live() && surface_live() && self.state.allow_once()
+                })
+                .map_err(|_| revoked())
+            })
+            .map_err(|_| revoked())?
+    }
+
+    fn request_if_needed(&self) -> io::Result<()> {
+        self.with_declarations(|| {
+            self.state.request();
+            self.allowed()
+        })
+    }
+
+    fn allowed(&self) -> io::Result<()> {
+        if self.state.allowed() {
+            Ok(())
+        } else {
+            Err(revoked())
+        }
+    }
+
+    fn with_declarations<T>(&self, apply: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        crate::supervisor::with_files_search_declarations(&self.record, apply).map_err(|error| {
+            match error {
+                crate::supervisor::LaunchCommitError::Commit(error) => error,
+                _ => revoked(),
+            }
+        })
+    }
+}
+
+pub(super) struct DeletePrompt {
+    pub(super) label: String,
+    pub(super) deadline: Instant,
+    pub(super) answer: mpsc::SyncSender<bool>,
+}
+
+#[derive(Clone, Default)]
+struct FilesBrokerAuthorizer(Rc<RefCell<Option<Location>>>);
+
+impl CapabilityAuthorizer for FilesBrokerAuthorizer {
+    fn decide(&self, request: &CapabilityRequest) -> PermissionDecision {
+        if request.right == CapabilityRight::PermanentDelete
+            && self.0.borrow().as_ref() == Some(&request.location)
+        {
+            return PermissionDecision::Allow;
+        }
+        LinuxUserFilesAuthorizer.decide(request)
+    }
+}
+
+impl FilesBrokerAuthorizer {
+    fn for_target<T>(&self, target: &Location, action: impl FnOnce() -> T) -> T {
+        self.0.replace(Some(target.clone()));
+        let result = action();
+        self.0.replace(None);
+        result
+    }
+}
+
 pub(super) fn start(
     root: AuthorizedFilesRoot,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
-    record: LaunchRecord,
+    consent: Arc<SearchConsent>,
+    delete_prompts: mpsc::SyncSender<DeletePrompt>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        let _ = serve(root, channel, &child, stopped, &record);
+        let _ = serve(root, channel, &child, stopped, &consent, &delete_prompts);
     })
 }
 
@@ -41,12 +139,14 @@ fn serve(
     channel: &UnixStream,
     child: &SpawnedProcessPidfd,
     stopped: &AtomicBool,
-    record: &LaunchRecord,
+    consent: &SearchConsent,
+    delete_prompts: &mpsc::SyncSender<DeletePrompt>,
 ) -> io::Result<()> {
     let session = root.broker_session_guard();
+    let authorizer = FilesBrokerAuthorizer::default();
     let mut service = FilesService::new(
         OwnerScopedSandboxProvider::new(root.owner_only_scope()),
-        LinuxUserFilesAuthorizer,
+        authorizer.clone(),
     );
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
@@ -95,13 +195,52 @@ fn serve(
                         return Err(io::Error::from(io::ErrorKind::TimedOut));
                     }
                     check_listing()?;
-                    crate::supervisor::authorize_launch_and_commit(
-                        record,
-                        FILES_SEARCH_GRANTS,
-                        || Ok::<_, io::Error>(()),
-                    )
-                    .map_err(|_| revoked())
+                    consent.request_if_needed()
                 })
+            }
+            Request::RequestPermanentDelete { trash_id } => {
+                let check_live = || {
+                    check_child()?;
+                    channel_is_live(channel)?;
+                    crate::supervisor::authorize_launch_and_commit(&consent.record, &[], || {
+                        Ok::<_, io::Error>(())
+                    })
+                    .map_err(|_| revoked())
+                };
+                let mut admission = crate::supervisor::FilesDeleteAdmission::new(consent.record);
+                let reply = confirm_delete(
+                    &mut service,
+                    &authorizer,
+                    &trash_id,
+                    delete_prompts,
+                    || {
+                        check_live()?;
+                        session
+                            .as_app_session()
+                            .with_live_session_effect(|| ())
+                            .map_err(|_| revoked())
+                    },
+                    // The provider invokes this inside the C1 scope, just
+                    // before its first unlink. Supervisor serializes admission
+                    // with launch retirement, without holding its lock for I/O.
+                    |deadline| {
+                        admission
+                            .start(|| {
+                                if Instant::now() >= deadline {
+                                    return Err(io::ErrorKind::TimedOut.into());
+                                }
+                                check_child()?;
+                                channel_is_live(channel)
+                            })
+                            .map_err(|_| revoked())
+                    },
+                );
+                match reply {
+                    Reply::PermanentlyDeleted | Reply::ReconciliationRequired => {
+                        admission.finish(reply).unwrap_or(Reply::Rejected)
+                    }
+                    _ => reply,
+                }
             }
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
         })?;
@@ -123,13 +262,9 @@ fn serve(
                     if search_results {
                         // OwnerWorker sets this socket nonblocking. Linearize
                         // each chunk with revoke under the existing registry gate.
-                        crate::supervisor::authorize_launch_set_and_commit(
-                            &[(record, FILES_SEARCH_GRANTS)],
-                            write,
-                        )
-                        .map_err(|error| match error {
-                            crate::supervisor::LaunchCommitError::Commit(error) => error,
-                            _ => revoked(),
+                        consent.with_declarations(|| {
+                            consent.allowed()?;
+                            write()
                         })
                     } else {
                         write()
@@ -145,6 +280,75 @@ fn serve(
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+fn confirm_delete<P: FilesystemProvider>(
+    service: &mut FilesService<P, FilesBrokerAuthorizer>,
+    authorizer: &FilesBrokerAuthorizer,
+    trash_id: &str,
+    prompts: &mpsc::SyncSender<DeletePrompt>,
+    wait_live: impl Fn() -> io::Result<()>,
+    commit_live: impl FnOnce(Instant) -> io::Result<()>,
+) -> Reply {
+    let Ok(raw_id) = u128::from_str_radix(trash_id, 16) else {
+        return Reply::Rejected;
+    };
+    if trash_id.len() != 32 {
+        return Reply::Rejected;
+    }
+    let id = ResourceId(raw_id);
+    let Ok(entries) = service.list_trash() else {
+        return Reply::Rejected;
+    };
+    let Some(target) = entries.into_iter().find(|entry| entry.id == id) else {
+        return Reply::Rejected;
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (answer, response) = mpsc::sync_channel(1);
+    let label = target.original_location.as_str().to_owned();
+    let prompt = DeletePrompt {
+        label,
+        deadline,
+        answer,
+    };
+    if prompts.try_send(prompt).is_err() {
+        return Reply::Rejected;
+    }
+
+    loop {
+        if Instant::now() >= deadline || wait_live().is_err() {
+            return Reply::Rejected;
+        }
+        match response.recv_timeout(POLL_SLICE) {
+            Ok(true) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => return Reply::Rejected,
+        }
+    }
+
+    // Resolve the selected trash item again before producing the one-use
+    // service challenge. Only the trusted answer reaches this branch.
+    let Ok(current) = service.list_trash() else {
+        return Reply::Rejected;
+    };
+    if !current.contains(&target) {
+        return Reply::Rejected;
+    }
+    let location = &target.original_location;
+    let result = authorizer.for_target(location, || {
+        let challenge = service.request_permanent_delete(id)?;
+        service.confirm_permanent_delete_with_check(challenge, Actor::User, || {
+            if commit_live(deadline).is_err() {
+                return Err(FilesError::new(FilesErrorKind::InvalidConfirmation));
+            }
+            Ok(())
+        })
+    });
+    match result {
+        Ok(_) => Reply::PermanentlyDeleted,
+        Err(error) if error.kind == FilesErrorKind::PartialFailure => Reply::ReconciliationRequired,
+        Err(_) => Reply::Rejected,
     }
 }
 
@@ -254,6 +458,7 @@ impl Read for RequestReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nagi_files::InMemoryProvider;
 
     #[test]
     fn owner_channel_close_is_detected_without_waiting_for_another_request() {
@@ -264,5 +469,51 @@ mod tests {
             channel_is_live(&channel).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn permanent_delete_requires_the_trusted_answer_and_live_commit() {
+        for (answer, live, deleted) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let authorizer = FilesBrokerAuthorizer::default();
+            let mut provider = InMemoryProvider::new();
+            let target = provider
+                .insert_file(&Location::parse("retain.txt").unwrap(), b"test content")
+                .unwrap();
+            let mut service = FilesService::new(provider, authorizer.clone());
+            let (trash, _) = service.trash(&target, Actor::User).unwrap();
+            let (prompt_tx, prompt_rx) = mpsc::sync_channel(1);
+            let response = std::thread::spawn(move || {
+                let prompt: DeletePrompt = prompt_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert_eq!(prompt.label, "retain.txt");
+                prompt.answer.send(answer).unwrap();
+            });
+            let reply = confirm_delete(
+                &mut service,
+                &authorizer,
+                &trash.id.to_string(),
+                &prompt_tx,
+                || Ok(()),
+                |_| if live { Ok(()) } else { Err(revoked()) },
+            );
+            response.join().unwrap();
+            assert_eq!(deleted, matches!(reply, Reply::PermanentlyDeleted));
+            let remaining = service.list_trash().unwrap();
+            if deleted {
+                assert!(remaining.is_empty());
+            } else {
+                assert_eq!(remaining, vec![trash]);
+            }
+            assert_eq!(
+                authorizer.decide(&CapabilityRequest {
+                    right: CapabilityRight::PermanentDelete,
+                    location: Location::parse("retain.txt").unwrap(),
+                }),
+                PermissionDecision::Deny
+            );
+        }
     }
 }

@@ -1,7 +1,8 @@
 name: Product app executables
 
-# Builds the Notes, Settings and Calendar product executables and checks that
-# the release PID 1 can start them (issue #1110). Files is checked in ci.yml.
+# Builds the Notes, Settings, Calendar and Terminal product executables and
+# checks that the release PID 1 can start them (issue #1110). Files is
+# checked in ci.yml.
 # Nothing is signed, packaged or booted here.
 on:
   pull_request:

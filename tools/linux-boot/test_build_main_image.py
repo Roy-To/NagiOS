@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for build_main_image.py (no Cargo or QEMU)."""
 
+import json
 import subprocess
 import tempfile
 import struct
@@ -16,29 +17,169 @@ import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
 
+class SdkSampleImageTests(unittest.TestCase):
+    def test_sdk_sample_is_opt_in_and_requires_matching_pid1(self):
+        repo = Path(__file__).resolve().parents[2]
+        for enabled, marker_present in ((False, False), (True, True), (False, True), (True, False)):
+            with self.subTest(enabled=enabled, marker_present=marker_present):
+                with tempfile.TemporaryDirectory() as tmp:
+                    work = Path(tmp)
+                    elf = work / "fixture.elf"
+                    sample_marker = subject.SDK_SAMPLE_PACKAGE.encode("ascii") if marker_present else b""
+                    elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + sample_marker)
+                    with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                         mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                         mock.patch.object(subject, "build_sdk_sample", return_value=elf) as sample, \
+                         mock.patch.object(subject, "check_rustflags"), \
+                         mock.patch.object(subject, "validate_marker_counts"), \
+                         mock.patch.object(subject, "validate_login_markers"):
+                        if enabled != marker_present:
+                            with self.assertRaisesRegex(RuntimeError, "SDK sample installer does not match"):
+                                subject.build_executables(repo, work, work / "public", sdk_sample=enabled)
+                        else:
+                            built = subject.build_executables(repo, work, work / "public", sdk_sample=enabled)
+                            self.assertEqual(subject.SDK_SAMPLE_PACKAGE in built, enabled)
+                        self.assertEqual(sample.call_count, int(enabled))
+                        self.assertEqual("nagi_dev_sdk_sample" in cargo.call_args.args[5], enabled)
+
+    def test_sdk_sample_requires_a_separate_development_run(self):
+        repo = Path(__file__).resolve().parents[2]
+        for mode in ("package_bootstrap_interrupt", "notification_reboot", "home_notification_display"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "separate development run"):
+                subject.build_executables(repo, repo, repo, sdk_sample=True, **{mode: True})
+
+    def test_native_manifest_matches_the_public_sample_projection(self):
+        repo = Path(__file__).resolve().parents[2]
+        sdk = json.loads((repo / "samples/hello-nagi/manifest.json").read_text())
+        native = dict(line.split("=", 1) for line in
+                      (repo / subject.SDK_SAMPLE_MANIFEST).read_text().splitlines())
+        self.assertEqual(native, {"id": sdk["id"], "name": sdk["displayName"]["en-US"],
+                                  "version": sdk["version"], "entry": subject.SDK_SAMPLE_BINARY,
+                                  "surfaces": "compact"})
+        self.assertEqual(sdk["requestedCapabilities"], [])
+
+
 class HomeImageTests(unittest.TestCase):
     def test_home_package_and_pid1_switch_are_only_used_for_the_five_app_image(self):
         repo = Path(__file__).resolve().parents[2]
-        for include_home in (False, True):
-            with self.subTest(include_home=include_home), tempfile.TemporaryDirectory() as tmp:
+        for include_home, notification_reboot, home_notification_display in (
+            (False, False, False), (True, False, False), (True, True, False), (True, False, True)
+        ):
+            with self.subTest(include_home=include_home, notification_reboot=notification_reboot,
+                              home_notification_display=home_notification_display), \
+                 tempfile.TemporaryDirectory() as tmp:
                 elf = Path(tmp) / "fixture.elf"
-                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7)
+                probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" if notification_reboot else b""
+                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + probe)
                 with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
                      mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
                      mock.patch.object(subject, "validate_marker_counts"), \
                      mock.patch.object(subject, "validate_login_markers"), \
                      mock.patch.object(subject, "check_rustflags"):
                     built = subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
-                                                      include_home=include_home)
+                                                      include_home=include_home,
+                                                      notification_reboot=notification_reboot,
+                                                      home_notification_display=home_notification_display)
                 self.assertEqual("home.xapp" in built, include_home)
                 self.assertEqual(any(call.args[2] == "nagi-home-product" for call in cargo.call_args_list),
                                  include_home)
                 init = cargo.call_args.args
                 self.assertEqual("linux-home-app" in init[3].split(","), include_home)
                 self.assertEqual("nagi_dev_home_input_acceptance" in init[5], include_home)
+                self.assertEqual("linux-notification-owner" in init[3].split(","),
+                                 notification_reboot or home_notification_display)
+                self.assertEqual("nagi_dev_notification_reboot" in init[5], notification_reboot)
         manifest = repo / "user/nagi-init/manifests/org.nagi.home.manifest"
         self.assertEqual([line for line in manifest.read_text().splitlines()
                           if line.startswith("grant=")], ["grant=apps.discover", "grant=apps.launch"])
+
+
+    def test_package_bootstrap_interruption_builds_only_the_base_image_with_the_pause(self):
+        repo = Path(__file__).resolve().parents[2]
+        for interrupt, marker in ((True, True), (False, True), (True, False)):
+            with self.subTest(interrupt=interrupt, marker=marker), tempfile.TemporaryDirectory() as tmp:
+                elf = Path(tmp) / "fixture.elf"
+                probe = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" if marker else b""
+                elf.write_bytes(bytes(24) + bytes([1]) + bytes(7) + probe)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                     mock.patch.object(subject, "validate_marker_counts"), \
+                     mock.patch.object(subject, "validate_login_markers"), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    if interrupt != marker:
+                        with self.assertRaisesRegex(RuntimeError, "bootstrap pause does not match"):
+                            subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                      package_bootstrap_interrupt=interrupt)
+                    else:
+                        built = subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                          package_bootstrap_interrupt=interrupt)
+                        self.assertNotIn("home.xapp", built)
+                        init = cargo.call_args.args
+                        self.assertIn("linux-dev-package-bootstrap-interruption", init[3].split(","))
+                        self.assertIn("nagi_dev_package_bootstrap_interrupt", init[5])
+        with self.assertRaisesRegex(ValueError, "requires the base image"):
+            subject.build_executables(repo, repo, repo,
+                                      include_home=True, package_bootstrap_interrupt=True)
+
+    def test_notification_fixture_checks_the_linked_probe(self):
+        repo = Path(__file__).resolve().parents[2]
+        for notification_reboot in (False, True):
+            with self.subTest(notification_reboot=notification_reboot), \
+                 tempfile.TemporaryDirectory() as tmp:
+                elf = Path(tmp) / "fixture.elf"
+                unexpected = b"" if notification_reboot else b"NAGI_DEV_NOTIFICATION_REBOOT phase="
+                elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + unexpected)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    with self.assertRaisesRegex(RuntimeError, "notification probe does not match"):
+                        subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                  include_home=True,
+                                                  notification_reboot=notification_reboot)
+
+
+    def test_notification_display_requires_both_localized_lines_in_the_home_strip(self):
+        for locale, cell in (("en", 7), ("ja", 10)):
+            with self.subTest(locale=locale):
+                pixels = bytearray(320 * 200 * 3)
+
+                def set_pixel(x, y, color):
+                    start = (y * 320 + x) * 3
+                    pixels[start:start + 3] = color
+
+                def frame():
+                    return b"P6\n320 200\n255\n" + pixels
+
+                for y in range(176, 200):
+                    set_pixel(319, y, bytes((28, 36, 46)))
+                expected = flow.HOME_NOTIFICATION_ROWS[locale]
+                for (top, ink), rows in zip(flow.HOME_NOTIFICATION_INK, expected):
+                    for y, row in enumerate(rows, start=top):
+                        for bit in range(row.bit_length()):
+                            if row & (1 << bit):
+                                set_pixel(4 + bit, y, ink)
+                self.assertTrue(flow.has_home_notification(frame(), locale))
+                self.assertFalse(flow.has_home_notification(frame(), "ja" if locale == "en" else "en"))
+
+                correct = pixels[:]
+                # Swap the first two glyphs without changing the occupied cells.
+                for y in range(178, 187):
+                    start = (y * 320 + 4) * 3
+                    middle = start + cell * 3
+                    end = middle + cell * 3
+                    pixels[start:end] = pixels[middle:end] + pixels[start:middle]
+                self.assertFalse(flow.has_home_notification(frame(), locale))
+                self.assertTrue(flow.home_notification_strip_visible(flow.l9_surface_pixels(frame())))
+                pixels[:] = correct
+                for y in range(189, 198):
+                    start = (y * 320 + 4) * 3
+                    pixels[start:start + (316 - 4) * 3] = bytes((316 - 4) * 3)
+                self.assertFalse(flow.has_home_notification(frame(), locale))
+
+                for y in range(176, 200):
+                    set_pixel(319, y, bytes(3))
+                self.assertFalse(flow.home_notification_strip_visible(flow.l9_surface_pixels(frame())))
+        self.assertFalse(flow.has_home_notification(b"", "en"))
 
 
 class NewcTests(unittest.TestCase):
@@ -377,8 +518,13 @@ class KeySwapTests(unittest.TestCase):
             work.mkdir()
             seen = []
 
-            def fail(_repo, _work, public, *, include_home):
+            def fail(_repo, _work, public, *, include_home, notification_reboot,
+                     home_notification_display, package_bootstrap_interrupt, sdk_sample):
+                self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)
+                self.assertFalse(notification_reboot)
+                self.assertFalse(home_notification_display)
+                self.assertFalse(package_bootstrap_interrupt)
                 seen.append((key.read_bytes(), public.read_bytes()))
                 raise RuntimeError("stop")
 

@@ -244,7 +244,8 @@ impl<B: ModelBackend, A: LiveRequestAuthority, S: TrustedResidentModels, C: Mode
             .len()
             .checked_add(request.system_prompt.map_or(0, str::len))
             .ok_or(InstalledSelectionError::AdmissionRejected)?;
-        if bytes > self.limits.max_input_bytes
+        if !request.has_valid_text()
+            || bytes > self.limits.max_input_bytes
             || request.max_output_tokens == 0
             || request.max_output_tokens > self.limits.max_output_tokens
         {

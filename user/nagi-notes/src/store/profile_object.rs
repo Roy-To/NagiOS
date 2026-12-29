@@ -1,5 +1,5 @@
 use super::{same_candidate, summary, validate_candidate, NoteStore, StoreError};
-use crate::domain::{NoteDocument, NoteSummary};
+use crate::domain::{NoteDocument, NoteSummary, Timestamp};
 use crate::identity::HostObjectIdSource;
 use crate::markdown::{decode_stored, encode_stored, encode_stored_checked};
 use nagi_model::ObjectId;
@@ -83,6 +83,39 @@ impl<P: NotesObjectAccess> ProfileNotesObjectStore<P> {
             |bytes: &[u8]| ProfileNotesIndex::decode_checked(bytes, &mut checked).map(|_| ());
         self.provider
             .initialize_notes_object(&empty_profile_notes_object(), &mut validate)
+    }
+
+    /// Restore one saved revision as a new revision of the same live note.
+    /// The existing current revision remains available as the recovery point.
+    pub fn restore_saved_revision(
+        &self,
+        id: ObjectId,
+        saved_revision: u64,
+        expected_revision: u64,
+        restored_at: Timestamp,
+    ) -> Result<NoteDocument, StoreError> {
+        self.with_index(|index, object, checked| {
+            let history = index.histories.get(&id.0).ok_or(StoreError::Unavailable)?;
+            let current = history.last().ok_or(StoreError::Unavailable)?;
+            if current.revision != expected_revision {
+                return Err(StoreError::RevisionConflict {
+                    expected: expected_revision,
+                    actual: current.revision,
+                });
+            }
+            let source = history
+                .iter()
+                .find(|saved| saved.revision == saved_revision)
+                .ok_or(StoreError::InvalidDocument(
+                    "requested revision is unavailable",
+                ))?;
+            let mut restored = source.note()?.into_owned();
+            if current.note()?.deleted || restored.deleted {
+                return Err(StoreError::InvalidDocument("cannot restore a deleted note"));
+            }
+            restored.updated_at = restored_at;
+            append_revision(index, object, checked, restored, expected_revision)
+        })
     }
 
     fn with_index<R>(
@@ -181,24 +214,37 @@ impl<P: NotesObjectAccess> NoteStore for ProfileNotesObjectStore<P> {
                     actual,
                 });
             }
-            let revision = expected_revision
-                .checked_add(1)
-                .ok_or(StoreError::RevisionOverflow)?;
-            let mut saved = note.clone();
-            saved.revision = revision;
-            let encoded = super::encode_note_record(&saved)?;
-            history.push(SavedRevision {
-                revision,
-                note: None,
-                payload: Cow::Owned(encoded),
-            });
-            let bytes = index.encode()?;
-            object.write(&bytes)?;
-            // Every record in it was checked, the new one just above.
-            *checked = Some(object_digest(&bytes));
-            Ok(saved)
+            append_revision(index, object, checked, note.clone(), expected_revision)
         })
     }
+}
+
+fn append_revision(
+    index: &mut ProfileNotesIndex<'_>,
+    object: &mut dyn NotesObjectIo,
+    checked: &mut Option<ObjectDigest>,
+    mut saved: NoteDocument,
+    expected_revision: u64,
+) -> Result<NoteDocument, StoreError> {
+    let revision = expected_revision
+        .checked_add(1)
+        .ok_or(StoreError::RevisionOverflow)?;
+    saved.revision = revision;
+    let encoded = super::encode_note_record(&saved)?;
+    index
+        .histories
+        .entry(saved.id.0)
+        .or_default()
+        .push(SavedRevision {
+            revision,
+            note: None,
+            payload: Cow::Owned(encoded),
+        });
+    let bytes = index.encode()?;
+    object.write(&bytes)?;
+    // Every record in it was checked, the new one just above.
+    *checked = Some(object_digest(&bytes));
+    Ok(saved)
 }
 
 pub fn empty_profile_notes_object() -> Vec<u8> {
@@ -422,7 +468,7 @@ fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Block, BlockKind, Timestamp};
+    use crate::domain::{Block, BlockKind};
     use crate::markdown::STORED_DECODES;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -433,6 +479,7 @@ mod tests {
         writes: usize,
         syncs: usize,
         replay_sync_unknown: bool,
+        write_outcome_unknown: bool,
         allow_initial_index: bool,
     }
 
@@ -480,6 +527,9 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
             self.0.bytes = Some(bytes.to_vec());
             self.0.writes += 1;
+            if self.0.write_outcome_unknown {
+                return Err(StoreError::OutcomeUnknown);
+            }
             Ok(())
         }
 
@@ -549,6 +599,104 @@ mod tests {
         );
         assert_eq!(store.list(false).unwrap().len(), 1);
         assert_eq!(access.counts().0, 5);
+    }
+
+    #[test]
+    fn profile_store_restores_one_revision_and_preserves_the_recovery_point() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let first = store.commit(&note(), 0).unwrap();
+        let mut next = first.clone();
+        next.title = "previous current revision".to_owned();
+        let current = store.commit(&next, first.revision).unwrap();
+
+        let (calls, writes, _) = access.counts();
+        assert_eq!(
+            store.restore_saved_revision(first.id, first.revision, first.revision, Timestamp(9)),
+            Err(StoreError::RevisionConflict {
+                expected: first.revision,
+                actual: current.revision,
+            })
+        );
+        assert_eq!(access.counts().1, writes);
+
+        let restored = store
+            .restore_saved_revision(first.id, first.revision, current.revision, Timestamp(9))
+            .unwrap();
+        assert_eq!(access.counts().0, calls + 2);
+        assert_eq!(access.counts().1, writes + 1);
+        assert_eq!(restored.revision, current.revision + 1);
+        assert_eq!(restored.updated_at, Timestamp(9));
+        assert_eq!(restored.blocks, first.blocks);
+        assert_eq!(restored.title, first.title);
+
+        let reopened = ProfileNotesObjectStore::new(access.clone());
+        assert_eq!(reopened.load(first.id).unwrap(), Some(restored));
+        assert_eq!(
+            reopened.load_revision(first.id, current.revision).unwrap(),
+            Some(current)
+        );
+        access.revoke();
+        assert_eq!(
+            reopened.restore_saved_revision(first.id, first.revision, 3, Timestamp(10)),
+            Err(StoreError::SessionGateRejected)
+        );
+        assert_eq!(access.counts().1, writes + 1);
+    }
+
+    #[test]
+    fn restore_refuses_an_unavailable_source_without_writing() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let original = store.commit(&note(), 0).unwrap();
+        let mut deleted = original.clone();
+        deleted.deleted = true;
+        let deleted = store.commit(&deleted, original.revision).unwrap();
+
+        let writes = access.counts().1;
+        assert_eq!(
+            store.restore_saved_revision(
+                original.id,
+                original.revision,
+                deleted.revision,
+                Timestamp(9)
+            ),
+            Err(StoreError::InvalidDocument("cannot restore a deleted note"))
+        );
+        assert_eq!(
+            store.restore_saved_revision(original.id, 99, deleted.revision, Timestamp(9)),
+            Err(StoreError::InvalidDocument(
+                "requested revision is unavailable"
+            ))
+        );
+        assert_eq!(access.counts().1, writes);
+        assert_eq!(store.load(original.id).unwrap(), Some(deleted));
+    }
+
+    #[test]
+    fn restore_returns_unknown_when_the_provider_cannot_confirm_the_write() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let first = store.commit(&note(), 0).unwrap();
+        let mut next = first.clone();
+        next.title = "current note".to_owned();
+        let current = store.commit(&next, first.revision).unwrap();
+
+        let writes = access.counts().1;
+        access.state.lock().unwrap().write_outcome_unknown = true;
+        assert_eq!(
+            store.restore_saved_revision(first.id, first.revision, current.revision, Timestamp(9)),
+            Err(StoreError::OutcomeUnknown)
+        );
+        assert_eq!(access.counts().1, writes + 1);
+        let reopened = ProfileNotesObjectStore::new(access);
+        assert_eq!(
+            reopened.load_revision(first.id, current.revision).unwrap(),
+            Some(current)
+        );
     }
 
     #[test]

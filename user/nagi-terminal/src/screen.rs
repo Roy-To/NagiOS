@@ -75,8 +75,7 @@ impl Screen {
     /// Tells `terminal` how many rows fit above the prompt and how wide they
     /// are, so Page Up/Down move by the rows drawn here.
     pub fn fit(&self, terminal: &mut Terminal) {
-        terminal.set_view_rows(self.rows() - 1);
-        terminal.set_view_columns(self.columns());
+        terminal.fit_view(self.rows() - 1, self.columns());
     }
 
     /// Cells taken by `text`: one per ASCII character, two otherwise.

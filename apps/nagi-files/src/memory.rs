@@ -299,11 +299,12 @@ impl FilesystemProvider for InMemoryProvider {
     }
 
     fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
+        let tags = crate::model::validated_provider_tags(tags)?;
         let node = self
             .nodes
             .get_mut(location)
             .ok_or_else(|| FilesError::new(FilesErrorKind::NotFound).at(location.clone()))?;
-        node.tags = tags.to_vec();
+        node.tags = tags;
         let name = Self::resolve_name(location)?;
         self.to_entry(location, &name)
     }

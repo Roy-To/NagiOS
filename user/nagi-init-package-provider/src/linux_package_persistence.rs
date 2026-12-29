@@ -111,6 +111,24 @@ impl LinuxInstalledPackagePersistence {
     /// normal index lock and never replace a missing index in a used store.
     #[cfg(target_os = "linux")]
     pub fn initialize_empty_index(&self) -> Result<(), InstalledPackageDigestIndexError> {
+        self.initialize_empty_index_inner(None)
+    }
+
+    /// Observe the durable staging write on a fresh development Data image.
+    /// A retry with a residue completes through the normal recovery path.
+    #[cfg(all(target_os = "linux", feature = "dev-bootstrap-interruption"))]
+    pub fn initialize_empty_index_with_development_pause(
+        &self,
+        pause: &mut dyn FnMut(),
+    ) -> Result<(), InstalledPackageDigestIndexError> {
+        self.initialize_empty_index_inner(Some(pause))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn initialize_empty_index_inner(
+        &self,
+        fresh_store_pause: Option<&mut dyn FnMut()>,
+    ) -> Result<(), InstalledPackageDigestIndexError> {
         const STAGING: &str = ".package-index-bootstrap.tmp";
 
         let _lock = self
@@ -150,7 +168,12 @@ impl LinuxInstalledPackagePersistence {
             unlink_at(self.root.as_raw_fd(), &name)
                 .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         }
-        self.publish_index_durably(&encode_snapshot(&[])?, STAGING)
+        let pause = if staging_found {
+            None
+        } else {
+            fresh_store_pause
+        };
+        self.publish_index_durably(&encode_snapshot(&[])?, STAGING, pause)
     }
 
     fn lock(&self, mode: c_int) -> io::Result<AdvisoryLock> {
@@ -236,13 +259,14 @@ impl LinuxInstalledPackagePersistence {
     }
 
     fn replace_index_durably(&self, bytes: &[u8]) -> Result<(), InstalledPackageDigestIndexError> {
-        self.publish_index_durably(bytes, &temp_name("index"))
+        self.publish_index_durably(bytes, &temp_name("index"), None)
     }
 
     fn publish_index_durably(
         &self,
         bytes: &[u8],
         staging: &str,
+        before_publish: Option<&mut dyn FnMut()>,
     ) -> Result<(), InstalledPackageDigestIndexError> {
         let temp = c_string(staging).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         let final_name =
@@ -255,6 +279,12 @@ impl LinuxInstalledPackagePersistence {
             }
         };
         drop(file);
+        if let Some(pause) = before_publish {
+            self.root
+                .sync_all()
+                .map_err(|_| InstalledPackageDigestIndexError::OutcomeUnknown)?;
+            pause();
+        }
         // SAFETY: both names are NUL-terminated single path components and the
         // same trusted directory descriptor is used for source and destination.
         if unsafe {
@@ -272,6 +302,102 @@ impl LinuxInstalledPackagePersistence {
         self.root
             .sync_all()
             .map_err(|_| InstalledPackageDigestIndexError::OutcomeUnknown)
+    }
+
+    fn read_index_locked(
+        &self,
+    ) -> Result<Vec<InstalledPackageDigestRecord>, InstalledPackageDigestIndexError> {
+        let name = c_string(INDEX_NAME).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+        let file = self
+            .open_at(&name, O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    InstalledPackageDigestIndexError::Unavailable
+                } else {
+                    InstalledPackageDigestIndexError::Failed
+                }
+            })?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+        if !trusted_regular_file(&metadata, self.owner_uid)
+            || metadata.len() > INDEX_MAX_BYTES as u64
+        {
+            return Err(InstalledPackageDigestIndexError::Failed);
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take((INDEX_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
+        decode_snapshot(&bytes)
+    }
+
+    /// Reclaim bodies on a trusted boot store before starting any package
+    /// reader or installer. The caller must own this startup phase exclusively:
+    /// a runtime reader can retain a digest after releasing the advisory lock.
+    #[cfg(target_os = "linux")]
+    pub fn reclaim_unreferenced_at_boot(&self) -> Result<(), InstalledPackageDigestIndexError> {
+        use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+        use InstalledPackageDigestIndexError::{Failed, OutcomeUnknown, Unavailable};
+
+        let _lock = self.lock(LOCK_EX).map_err(|_| Unavailable)?;
+        let records = self.read_index_locked()?;
+        // Confirm any previously interrupted index publication before
+        // discarding bodies it no longer references.
+        self.root.sync_all().map_err(|_| Failed)?;
+        let referenced: std::collections::HashSet<_> = records
+            .iter()
+            .map(|record| blob_name(record.signed_package_sha256()))
+            .collect();
+
+        let directory = openat(
+            &self.root,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| Failed)?;
+        let mut stale = Vec::new();
+        for entry in Dir::new(directory).map_err(|_| Failed)? {
+            let entry = entry.map_err(|_| Failed)?;
+            let name = entry.file_name();
+            let Ok(text) = name.to_str() else {
+                continue;
+            };
+            let Some(digest) = text
+                .strip_prefix(BLOB_PREFIX)
+                .and_then(|s| s.strip_suffix(BLOB_SUFFIX))
+            else {
+                continue;
+            };
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || referenced.contains(text)
+            {
+                continue;
+            }
+            let stat = statat(&self.root, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| Failed)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || stat.st_uid != self.owner_uid
+                || stat.st_nlink != 1
+                || stat.st_mode & 0o077 != 0
+            {
+                return Err(Failed);
+            }
+            stale.push(CString::from(name));
+        }
+        if !stale.is_empty() {
+            let deleted = stale
+                .iter()
+                .try_for_each(|name| unlink_at(self.root.as_raw_fd(), name));
+            let synced = self.root.sync_all();
+            if deleted.is_err() || synced.is_err() {
+                return Err(OutcomeUnknown);
+            }
+        }
+        Ok(())
     }
 
     fn insert_blob_durably(
@@ -347,29 +473,7 @@ impl InstalledPackageDigestIndex for LinuxInstalledPackagePersistence {
         let _lock = self
             .lock(LOCK_SH)
             .map_err(|_| InstalledPackageDigestIndexError::Unavailable)?;
-        let name = c_string(INDEX_NAME).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
-        let file = self
-            .open_at(&name, O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    InstalledPackageDigestIndexError::Unavailable
-                } else {
-                    InstalledPackageDigestIndexError::Failed
-                }
-            })?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
-        if !trusted_regular_file(&metadata, self.owner_uid)
-            || metadata.len() > INDEX_MAX_BYTES as u64
-        {
-            return Err(InstalledPackageDigestIndexError::Failed);
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take((INDEX_MAX_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
-        let records = decode_snapshot(&bytes)?;
+        let records = self.read_index_locked()?;
         if output.len() < records.len() {
             return Err(InstalledPackageDigestIndexError::Failed);
         }
@@ -666,6 +770,51 @@ mod tests {
             Err(InstalledPackageDigestIndexError::Unavailable)
         ));
         fs::remove_dir_all(path).expect("remove package directory");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_reclaim_requires_a_valid_index_and_keeps_every_referenced_body() {
+        use super::{
+            blob_name, AppId, InstalledPackageDigestIndex, InstalledPackageDigestRecord, INDEX_NAME,
+        };
+
+        let path = test_path("boot-reclaim");
+        fs::create_dir(&path).unwrap();
+        let root = File::open(&path).unwrap();
+        let owner_uid = root.metadata().unwrap().uid();
+        let mut persistence =
+            LinuxInstalledPackagePersistence::from_trusted_directory(root, owner_uid).unwrap();
+        let referenced = blob_name(&[1; 32]);
+        let orphan = blob_name(&[2; 32]);
+        let unrelated = "package-incomplete.xapp";
+        for name in [&referenced[..], &orphan[..], unrelated] {
+            fs::write(path.join(name), b"body").unwrap();
+            fs::set_permissions(path.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(persistence.reclaim_unreferenced_at_boot().is_err());
+        assert!(path.join(&orphan).exists());
+        fs::write(path.join(INDEX_NAME), b"corrupt").unwrap();
+        fs::set_permissions(path.join(INDEX_NAME), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(persistence.reclaim_unreferenced_at_boot().is_err());
+        assert!(path.join(&orphan).exists());
+        let first =
+            InstalledPackageDigestRecord::from_parts(AppId(1), 1, [1; 32], [3; 32], 4, 1).unwrap();
+        let second =
+            InstalledPackageDigestRecord::from_parts(AppId(2), 2, [1; 32], [3; 32], 4, 1).unwrap();
+        persistence.replace_snapshot(&[first, second]).unwrap();
+        persistence.reclaim_unreferenced_at_boot().unwrap();
+        assert!(!path.join(&orphan).exists());
+        assert_eq!(fs::read(path.join(&referenced)).unwrap(), b"body");
+        assert_eq!(fs::read(path.join(unrelated)).unwrap(), b"body");
+        persistence.replace_snapshot(&[second]).unwrap();
+        persistence.reclaim_unreferenced_at_boot().unwrap();
+        assert!(path.join(&referenced).exists());
+        persistence.replace_snapshot(&[]).unwrap();
+        persistence.reclaim_unreferenced_at_boot().unwrap();
+        assert!(!path.join(&referenced).exists());
+        drop(persistence);
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

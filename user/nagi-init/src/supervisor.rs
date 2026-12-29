@@ -316,18 +316,134 @@ pub(crate) fn authorize_launch_set_in_registry<T, E>(
     commit().map_err(LaunchCommitError::Commit)
 }
 
-/// The final Ready consumer may use this after entering the C1 Session and
-/// C2 run gates. The callback must not reenter those gates or this registry.
-#[cfg(all(target_os = "linux", linux_task24_owner_co_location))]
-pub(crate) fn authorize_launch_set_and_commit<T, E>(
-    launches: &[(&LaunchRecord, &[&[u8]])],
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+#[derive(Default)]
+pub(crate) struct FilesSearchConsentState(core::sync::atomic::AtomicU8);
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+impl FilesSearchConsentState {
+    const UNASKED: u8 = 0;
+    const REQUESTED: u8 = 1;
+    const ALLOWED_ONCE: u8 = 2;
+    const DISMISSED: u8 = 3;
+
+    pub(crate) fn request(&self) {
+        self.transition(Self::UNASKED, Self::REQUESTED);
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::REQUESTED
+    }
+
+    pub(crate) fn allow_once(&self) -> bool {
+        self.transition(Self::REQUESTED, Self::ALLOWED_ONCE)
+    }
+
+    pub(crate) fn dismiss(&self) {
+        self.transition(Self::REQUESTED, Self::DISMISSED);
+    }
+
+    pub(crate) fn allowed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::ALLOWED_ONCE
+    }
+
+    fn transition(&self, from: u8, to: u8) -> bool {
+        self.0
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+fn with_files_search_declarations_in_registry<T, E>(
+    registry: &LaunchRegistry,
+    record: &LaunchRecord,
     commit: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, LaunchCommitError<E>> {
-    if launches.is_empty() {
+    if registry.resolve(record.process_id) != Some(*record) {
         return Err(LaunchCommitError::RecordMismatch);
     }
-    with_registry(|registry| authorize_launch_set_in_registry(registry, launches, commit))
+    for capability in FILES_SEARCH_GRANTS {
+        registry
+            .check_live_grant_declaration(record.app_id, record.app_session_id, capability)
+            .map_err(LaunchCommitError::Grant)?;
+    }
+    commit().map_err(LaunchCommitError::Commit)
+}
+
+/// Validate the exact Files launch and both manifest declarations under the
+/// registry lock. Callers supply the separate per-launch consent check and
+/// hold the C1 effect when issuing consent or writing a response.
+#[cfg(all(
+    target_os = "linux",
+    linux_task24_owner_co_location,
+    feature = "linux-files-app"
+))]
+pub(crate) fn with_files_search_declarations<T, E>(
+    record: &LaunchRecord,
+    commit: impl FnOnce() -> Result<T, E>,
+) -> Result<T, LaunchCommitError<E>> {
+    with_registry(|registry| with_files_search_declarations_in_registry(registry, record, commit))
         .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+fn commit_files_search_consent_in_registry(
+    registry: &LaunchRegistry,
+    login: &LaunchRecord,
+    files: &LaunchRecord,
+    commit: impl FnOnce() -> bool,
+) -> Result<(), LaunchCommitError<()>> {
+    if registry.resolve(login.process_id) != Some(*login) {
+        return Err(LaunchCommitError::RecordMismatch);
+    }
+    with_files_search_declarations_in_registry(registry, files, || commit().then_some(()).ok_or(()))
+}
+
+/// Validate both exact launches in one registry acquisition. The callback may
+/// poll retained child handles and update consent, and must not re-enter Supervisor.
+#[cfg(all(
+    target_os = "linux",
+    linux_task24_owner_co_location,
+    feature = "linux-files-app"
+))]
+pub(crate) fn commit_files_search_consent(
+    login: &LaunchRecord,
+    files: &LaunchRecord,
+    commit: impl FnOnce() -> bool,
+) -> Result<(), LaunchCommitError<()>> {
+    with_registry(|registry| {
+        commit_files_search_consent_in_registry(registry, login, files, commit)
+    })
+    .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
 }
 
 /// Check the exact live launch and its required grants, then run one short,
@@ -342,6 +458,72 @@ pub(crate) fn authorize_launch_and_commit<E>(
         authorize_launch_and_commit_in_registry(registry, expected, required_grants, commit_gate)
     })
     .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
+}
+
+/// Tracks one Desktop-confirmed deletion bound to the exact Files launch.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+pub(crate) struct FilesDeleteAdmission {
+    launch: LaunchRecord,
+    started: bool,
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+impl FilesDeleteAdmission {
+    pub(crate) fn new(launch: LaunchRecord) -> Self {
+        Self {
+            launch,
+            started: false,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    ))]
+    pub(crate) fn start(
+        &mut self,
+        check_current: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), LaunchCommitError<std::io::Error>> {
+        with_registry(|registry| self.start_in_registry(registry, check_current))
+            .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
+    }
+
+    fn start_in_registry(
+        &mut self,
+        registry: &LaunchRegistry,
+        check_current: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), LaunchCommitError<std::io::Error>> {
+        let launch = self.launch;
+        authorize_launch_set_in_registry(registry, &[(&launch, &[])], || {
+            if self.started {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            check_current()?;
+            // Commit before releasing the registry lock used by retirement.
+            // No filesystem work or I/O is allowed in this state transition.
+            self.started = true;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish<T>(self, result: T) -> Option<T> {
+        self.started.then_some(result)
+    }
 }
 
 /// Record an authenticated user's decision for `app_id`'s use of
@@ -761,68 +943,166 @@ mod tests {
     }
 
     #[test]
-    fn files_search_requires_both_grants_on_the_exact_live_launch() {
+    fn files_search_consent_needs_a_fresh_request_for_each_launch() {
+        let first = FilesSearchConsentState::default();
+        let second = FilesSearchConsentState::default();
+        assert!(!first.allow_once());
+        first.request();
+        assert!(first.pending());
+        assert!(!first.allowed());
+        assert!(first.allow_once());
+        assert!(!first.allow_once());
+        assert!(first.allowed());
+        assert!(!second.allowed());
+
+        second.request();
+        second.dismiss();
+        second.request();
+        assert!(!second.pending());
+        assert!(!second.allow_once());
+        assert!(!second.allowed());
+    }
+
+    #[test]
+    fn files_search_checks_both_declarations_and_the_exact_live_launch() {
+        for missing in [b"search.query".as_slice(), b"files.search".as_slice()] {
+            let mut registry = LaunchRegistry::new();
+            let manifest = AppManifest::from_declaration(
+                b"org.nagi.files",
+                FILES_SEARCH_GRANTS
+                    .iter()
+                    .copied()
+                    .filter(|grant| *grant != missing),
+            )
+            .unwrap();
+            let app_id = registry.register_or_match(manifest).unwrap();
+            let record = registry.record_launch(57, app_id, PLACEMENT).unwrap();
+            assert!(matches!(
+                with_files_search_declarations_in_registry(
+                    &registry,
+                    &record,
+                    || -> Result<(), ()> { panic!("missing manifest declaration must reject") }
+                ),
+                Err(LaunchCommitError::<()>::Grant(GrantCheck::NotDeclared))
+            ));
+        }
+
         let mut registry = LaunchRegistry::new();
         let manifest =
             AppManifest::from_declaration(b"org.nagi.files", FILES_SEARCH_GRANTS.iter().copied())
                 .unwrap();
         let app_id = registry.register_or_match(manifest).unwrap();
         let record = registry.record_launch(57, app_id, PLACEMENT).unwrap();
-        let user = authenticated_user();
-        let grant = GrantDecision::AllowOnce(PLACEMENT.app_session_id);
-        let mut writes = 0;
-        let mut attempt = |registry: &mut LaunchRegistry, record: &LaunchRecord| {
-            authorize_launch_set_in_registry(registry, &[(record, FILES_SEARCH_GRANTS)], || {
-                writes += 1;
-                Ok::<_, ()>(())
-            })
+        let check = |registry: &LaunchRegistry, record: &LaunchRecord| {
+            with_files_search_declarations_in_registry(registry, record, || Ok::<_, ()>(()))
         };
+        assert!(check(&registry, &record).is_ok());
 
-        registry
-            .record_decision(&user, app_id, b"search.query", grant)
-            .unwrap();
-        assert!(matches!(
-            attempt(&mut registry, &record),
-            Err(LaunchCommitError::Grant(GrantCheck::ConsentRequired))
-        ));
-
-        registry
-            .record_decision(&user, app_id, b"search.query", GrantDecision::Ask)
-            .unwrap();
-        registry
-            .record_decision(&user, app_id, b"files.search", grant)
-            .unwrap();
-        assert!(matches!(
-            attempt(&mut registry, &record),
-            Err(LaunchCommitError::Grant(GrantCheck::ConsentRequired))
-        ));
-
-        registry
-            .record_decision(&user, app_id, b"search.query", grant)
-            .unwrap();
         let stale_record = LaunchRecord {
             node_id: NodeId(0x99),
             ..record
         };
         assert!(matches!(
-            attempt(&mut registry, &stale_record),
+            check(&registry, &stale_record),
             Err(LaunchCommitError::RecordMismatch)
-        ));
-        assert!(attempt(&mut registry, &record).is_ok());
-
-        registry
-            .record_decision(&user, app_id, b"files.search", GrantDecision::Deny)
-            .unwrap();
-        assert!(matches!(
-            attempt(&mut registry, &record),
-            Err(LaunchCommitError::Grant(GrantCheck::Denied))
         ));
         assert_eq!(registry.record_exit(record.process_id), Some(record));
         assert!(matches!(
-            attempt(&mut registry, &record),
+            check(&registry, &record),
             Err(LaunchCommitError::RecordMismatch)
         ));
-        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn files_search_consent_commit_requires_the_exact_live_login() {
+        let mut registry = LaunchRegistry::new();
+        let login_app = registry
+            .register_or_match(AppManifest::from_declaration(b"org.nagi.login", []).unwrap())
+            .unwrap();
+        let login = registry.record_launch(56, login_app, PLACEMENT).unwrap();
+        let files_app = registry
+            .register_or_match(
+                AppManifest::from_declaration(
+                    b"org.nagi.files",
+                    FILES_SEARCH_GRANTS.iter().copied(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let files = registry.record_launch(57, files_app, PLACEMENT).unwrap();
+        let consent = FilesSearchConsentState::default();
+        consent.request();
+
+        let stale_login = LaunchRecord {
+            node_id: NodeId(0x99),
+            ..login
+        };
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &stale_login, &files, || {
+                panic!("stale Login reached the commit")
+            }),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &login, &files, || false),
+            Err(LaunchCommitError::Commit(()))
+        ));
+        assert!(consent.pending());
+        assert!(
+            commit_files_search_consent_in_registry(&registry, &login, &files, || {
+                consent.allow_once()
+            })
+            .is_ok()
+        );
+        assert!(consent.allowed());
+
+        assert_eq!(registry.record_exit(login.process_id), Some(login));
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &login, &files, || {
+                panic!("retired Login reached the commit")
+            }),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+    }
+
+    #[test]
+    fn files_delete_admission_commits_at_most_once_and_orders_with_launch_exit() {
+        for retire_first in [true, false] {
+            let mut registry = LaunchRegistry::new();
+            let (_, record) =
+                launch_with_once_grant(&mut registry, b"org.nagi.files", 73, PLACEMENT);
+            let mut deletion = FilesDeleteAdmission::new(record);
+
+            if retire_first {
+                assert!(record_exit_if_matches_in_registry(
+                    &mut registry,
+                    73,
+                    &record
+                ));
+                assert!(matches!(
+                    deletion.start_in_registry(&registry, || panic!("retired launch checked")),
+                    Err(LaunchCommitError::RecordMismatch)
+                ));
+                assert_eq!(deletion.finish("deleted"), None);
+                continue;
+            }
+
+            assert!(matches!(
+                deletion.start_in_registry(&registry, || Err(std::io::ErrorKind::TimedOut.into())),
+                Err(LaunchCommitError::Commit(_))
+            ));
+            assert!(deletion.start_in_registry(&registry, || Ok(())).is_ok());
+            assert!(matches!(
+                deletion.start_in_registry(&registry, || panic!("confirmation reused")),
+                Err(LaunchCommitError::Commit(_))
+            ));
+            assert!(record_exit_if_matches_in_registry(
+                &mut registry,
+                73,
+                &record
+            ));
+            assert_eq!(deletion.finish("deleted"), Some("deleted"));
+        }
     }
 
     #[test]

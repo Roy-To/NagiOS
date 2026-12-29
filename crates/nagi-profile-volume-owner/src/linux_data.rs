@@ -2,9 +2,9 @@
 
 use super::{
     AppStorageKind, FilesRootEntry, FilesRootEntryKind, FilesRootMetadata, CALENDAR_APP_GID,
-    CALENDAR_APP_ID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, SETTINGS_APP_GID,
-    SETTINGS_APP_ID, SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_ID, TERMINAL_APP_UID,
-    USER_FILES_APP_GID, USER_FILES_APP_UID,
+    CALENDAR_APP_ID, CALENDAR_APP_UID, NOTES_APP_GID, NOTES_APP_UID, NOTIFICATION_PROFILE_SLOTS,
+    SETTINGS_APP_GID, SETTINGS_APP_ID, SETTINGS_APP_UID, TERMINAL_APP_GID, TERMINAL_APP_ID,
+    TERMINAL_APP_UID, USER_FILES_APP_GID, USER_FILES_APP_UID,
 };
 use nagi_model::{ObjectId, UserId};
 use rustix::fs::{
@@ -42,6 +42,11 @@ fn storage_layout(kind: AppStorageKind) -> (&'static str, &'static str) {
         AppStorageKind::Calendar => ("profile-calendar-v1", "NAGI-CALENDAR-PROFILE-1"),
         AppStorageKind::Terminal => ("profile-terminal-v1", "NAGI-TERMINAL-PROFILE-1"),
         AppStorageKind::UserFiles => ("profile-files-v1", "NAGI-FILES-PROFILE-1"),
+        AppStorageKind::Activity => ("profile-activity-v1", "NAGI-ACTIVITY-PROFILE-1"),
+        AppStorageKind::LogicalSessions => (
+            "profile-logical-sessions-v1",
+            "NAGI-LOGICAL-SESSIONS-PROFILE-1",
+        ),
         AppStorageKind::Notifications => {
             ("profile-notifications-v1", "NAGI-NOTIFICATIONS-PROFILE-1")
         }
@@ -176,7 +181,9 @@ pub(super) fn reserve(
                 },
             )?)
         }
-        AppStorageKind::Notifications => None,
+        AppStorageKind::Notifications
+        | AppStorageKind::Activity
+        | AppStorageKind::LogicalSessions => None,
         AppStorageKind::UserFiles => return Err(io::ErrorKind::InvalidInput.into()),
     };
     profile_root.sync_all()?;
@@ -560,15 +567,87 @@ fn open_profile_root(
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    verify_profile_data_root(data, selected_mount_id)?;
+
+    let (profile_directory, _) = storage_layout(kind);
+    let profiles = private_directory(data, profile_directory)?;
+    if kind == AppStorageKind::Notifications {
+        // Slot admission and writes serialize under the same volume gate.
+        flock(&profiles, FlockOperation::NonBlockingLockExclusive)?;
+        match open_private_directory(&profiles, profile) {
+            Ok(current) => return Ok(current),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        if other_notification_reservations(&profiles, profile, NOTIFICATION_PROFILE_SLOTS)?
+            >= NOTIFICATION_PROFILE_SLOTS
+        {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+    }
+    private_directory(&profiles, profile)
+}
+
+fn verify_profile_data_root(data: &impl AsFd, selected_mount_id: u64) -> io::Result<()> {
     require_same_mount(data, selected_mount_id)?;
     let metadata = rustix::fs::fstat(data)?;
     if metadata.st_uid != 0 || metadata.st_mode & 0o022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(())
+}
 
-    let (profile_directory, _) = storage_layout(kind);
-    let profiles = private_directory(data, profile_directory)?;
-    private_directory(&profiles, profile)
+/// Serialize notification writes within the selected Data volume. Count
+/// reserved slots as full even when their snapshot has not been created.
+pub(super) fn with_notification_reservations<R>(
+    data: &impl AsFd,
+    selected_mount_id: u64,
+    current_profile: &str,
+    limit: usize,
+    write: impl FnOnce(usize) -> R,
+) -> io::Result<R> {
+    if limit == 0
+        || !valid_label(
+            current_profile.strip_prefix("profile_").unwrap_or(""),
+            false,
+        )
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    verify_profile_data_root(data, selected_mount_id)?;
+    let (directory, _) = storage_layout(AppStorageKind::Notifications);
+    let profiles = open_private_directory(data, directory)?;
+    flock(&profiles, FlockOperation::NonBlockingLockExclusive)?;
+    open_private_directory(&profiles, current_profile)?;
+    let reserved = other_notification_reservations(&profiles, current_profile, limit)?;
+    Ok(write(reserved))
+}
+
+fn other_notification_reservations(
+    profiles: &File,
+    current_profile: &str,
+    limit: usize,
+) -> io::Result<usize> {
+    let mut reserved = 0;
+    for entry in Dir::read_from(profiles)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if matches!(name, "." | "..") || name == current_profile {
+            continue;
+        }
+        if !valid_label(name.strip_prefix("profile_").unwrap_or(""), false) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        open_private_directory(profiles, name)?;
+        reserved += 1;
+        if reserved == limit {
+            break;
+        }
+    }
+    Ok(reserved)
 }
 
 pub(super) fn reserve_files_root(
@@ -1057,10 +1136,15 @@ pub(super) fn validate_files_tree(root: &impl AsFd, relative: &Path) -> io::Resu
     validate_files_tree_at(root, mount_id, relative)
 }
 
-fn remove_files_path_at(root: &impl AsFd, mount_id: u64, relative: &Path) -> io::Result<()> {
+fn remove_files_path_at(
+    root: &impl AsFd,
+    mount_id: u64,
+    relative: &Path,
+    admit: &mut Option<impl FnOnce() -> io::Result<()>>,
+) -> io::Result<()> {
     let (parent, name) = files_parent_and_name(root, mount_id, relative)?;
     let metadata = files_symlink_metadata_at(root, mount_id, relative)?;
-    if metadata.kind == FilesRootEntryKind::Directory {
+    let flags = if metadata.kind == FilesRootEntryKind::Directory {
         let directory = open_files_directory(root, mount_id, relative)?;
         for entry in Dir::read_from(&directory)? {
             let entry = entry?;
@@ -1072,25 +1156,38 @@ fn remove_files_path_at(root: &impl AsFd, mount_id: u64, relative: &Path) -> io:
                 root,
                 mount_id,
                 &relative.join(std::ffi::OsStr::from_bytes(child_name.to_bytes())),
+                admit,
             )?;
         }
-        unlinkat(&parent, &name, AtFlags::REMOVEDIR)?;
+        AtFlags::REMOVEDIR
     } else if matches!(
         metadata.kind,
         FilesRootEntryKind::RegularFile | FilesRootEntryKind::Symlink
     ) {
-        unlinkat(&parent, &name, AtFlags::empty())?;
+        AtFlags::empty()
     } else {
         return Err(io::ErrorKind::Unsupported.into());
+    };
+    if let Some(admit) = admit.take() {
+        admit()?;
     }
+    unlinkat(&parent, &name, flags)?;
     Ok(())
 }
 
 pub(super) fn remove_files_path(root: &impl AsFd, relative: &Path) -> io::Result<()> {
+    remove_files_path_with_admission(root, relative, || Ok(()))
+}
+
+pub(super) fn remove_files_path_with_admission(
+    root: &impl AsFd,
+    relative: &Path,
+    admit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mount_id = files_mount_id(root)?;
     validate_files_path(relative, false)?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-    remove_files_path_at(root, mount_id, relative)?;
+    remove_files_path_at(root, mount_id, relative, &mut Some(admit))?;
     sync_files_directory_at(root, mount_id, parent)
 }
 
@@ -1204,7 +1301,7 @@ pub(super) fn copy_files_path(
         &mut destination_created,
     );
     if result.is_err() && destination_created {
-        remove_files_path_at(root, mount_id, destination)
+        remove_files_path_at(root, mount_id, destination, &mut Some(|| Ok(())))
             .map_err(|_| io::Error::other("copy failed and partial destination cleanup failed"))?;
         let parent = destination.parent().unwrap_or_else(|| Path::new(""));
         sync_files_directory_at(root, mount_id, parent)?;
@@ -1683,6 +1780,84 @@ mod tests {
             target: *const std::os::raw::c_char,
             flags: std::os::raw::c_int,
         ) -> std::os::raw::c_int;
+    }
+
+    #[test]
+    fn notification_write_scope_counts_other_slots_and_serializes_writers() {
+        use std::fs::{self, DirBuilder};
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "nagi-notification-volume-reservations-{}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let data = File::open(&path).unwrap();
+        let mount = mount_id(&data).unwrap();
+        let profiles = private_directory(&data, "profile-notifications-v1").unwrap();
+        for name in ["profile_current", "profile_other", "profile_third"] {
+            private_directory(&profiles, name).unwrap();
+        }
+
+        with_notification_reservations(&data, mount, "profile_current", 3, |reserved| {
+            assert_eq!(reserved, 2);
+            let blocked = with_notification_reservations(&data, mount, "profile_other", 3, |_| {
+                panic!("another writer acquired the live reservation gate")
+            })
+            .unwrap_err();
+            assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        })
+        .unwrap();
+        assert_eq!(
+            with_notification_reservations(&data, mount, "profile_other", 1, |count| count)
+                .unwrap(),
+            1
+        );
+        for slot in 3..NOTIFICATION_PROFILE_SLOTS {
+            private_directory(&profiles, &format!("profile_slot_{slot}")).unwrap();
+        }
+        let overflow = open_profile_root(
+            &data,
+            mount,
+            UserId(1),
+            "profile_overflow",
+            "principal_overflow",
+            AppStorageKind::Notifications,
+        )
+        .unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::StorageFull);
+        assert!(!path
+            .join("profile-notifications-v1/profile_overflow")
+            .exists());
+        assert_eq!(
+            with_notification_reservations(
+                &data,
+                mount,
+                "profile_current",
+                NOTIFICATION_PROFILE_SLOTS,
+                |count| count,
+            )
+            .unwrap(),
+            NOTIFICATION_PROFILE_SLOTS - 1,
+        );
+        symlink(
+            "profile_other",
+            path.join("profile-notifications-v1/profile_link"),
+        )
+        .unwrap();
+        assert!(with_notification_reservations(
+            &data,
+            mount,
+            "profile_current",
+            NOTIFICATION_PROFILE_SLOTS + 1,
+            |_| { panic!("a foreign reservation entered the write scope") }
+        )
+        .is_err());
+        drop((profiles, data));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2734,6 +2909,12 @@ mod tests {
             (Settings, "profile-settings-v1", "NAGI-SETTINGS-PROFILE-1"),
             (Calendar, "profile-calendar-v1", "NAGI-CALENDAR-PROFILE-1"),
             (Terminal, "profile-terminal-v1", "NAGI-TERMINAL-PROFILE-1"),
+            (Activity, "profile-activity-v1", "NAGI-ACTIVITY-PROFILE-1"),
+            (
+                LogicalSessions,
+                "profile-logical-sessions-v1",
+                "NAGI-LOGICAL-SESSIONS-PROFILE-1",
+            ),
             (
                 Notifications,
                 "profile-notifications-v1",

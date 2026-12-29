@@ -45,7 +45,16 @@ impl Scrollback {
     pub fn push(&mut self, kind: LineKind, text: &str) {
         let parts: Vec<&str> = text.rsplit('\n').take(MAX_LINES).collect();
         for part in parts.into_iter().rev() {
-            let text = truncate(sanitize(truncate_str(part)));
+            let mut bytes_left = MAX_BYTES;
+            let text: String = sanitized_chars(truncate_str(part))
+                .take_while(|ch| match bytes_left.checked_sub(ch.len_utf8()) {
+                    Some(remaining) => {
+                        bytes_left = remaining;
+                        true
+                    }
+                    None => false,
+                })
+                .collect();
             self.bytes += text.len();
             self.lines.push_back(Line { kind, text });
             while self.lines.len() > MAX_LINES || self.bytes > MAX_BYTES {
@@ -86,7 +95,7 @@ impl Scrollback {
 
     /// Scrolls toward older rows, stopping at `max_offset` rows from the bottom.
     pub fn scroll_up_to(&mut self, rows: usize, max_offset: usize) {
-        self.offset = (self.offset + rows).min(max_offset);
+        self.offset = self.offset.saturating_add(rows).min(max_offset);
     }
 
     /// Keeps the offset at or below `max_offset`, for when the view changes size.
@@ -116,12 +125,6 @@ fn truncate_str(text: &str) -> &str {
         end -= 1;
     }
     &text[..end]
-}
-
-fn truncate(mut text: String) -> String {
-    let end = truncate_str(&text).len();
-    text.truncate(end);
-    text
 }
 
 /// Shows only sizes, so shown text never reaches a log (design §5.4).
@@ -154,14 +157,16 @@ pub fn is_hidden_format(ch: char) -> bool {
 /// controls and [`is_hidden_format`] characters become `U+FFFD`. A tab becomes
 /// a space.
 pub fn sanitize(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            '\t' => ' ',
-            '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).expect("control picture"),
-            '\u{7f}' => '\u{2421}',
-            '\u{80}'..='\u{9f}' => '\u{fffd}',
-            _ if is_hidden_format(ch) => '\u{fffd}',
-            _ => ch,
-        })
-        .collect()
+    sanitized_chars(text).collect()
+}
+
+fn sanitized_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().map(|ch| match ch {
+        '\t' => ' ',
+        '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).expect("control picture"),
+        '\u{7f}' => '\u{2421}',
+        '\u{80}'..='\u{9f}' => '\u{fffd}',
+        _ if is_hidden_format(ch) => '\u{fffd}',
+        _ => ch,
+    })
 }

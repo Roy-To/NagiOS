@@ -11,12 +11,39 @@ from pathlib import Path
 
 from build_main_image import newc
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+    BUNDLE_FILES, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
     require_input_acceptance,
 )
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_login_witness_capability_matches_the_pinned_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            source = "a" * 40
+            for linked, recorded, interrupt in (
+                (False, False, False), (False, False, True), (True, True, True),
+                (True, False, True), (False, True, True), (True, True, False),
+            ):
+                with self.subTest(linked=linked, recorded=recorded, interrupt=interrupt):
+                    init = PACKAGE_LOGIN_WITNESS.encode("ascii") if linked else b"init"
+                    build = {"source": source, "init": hashlib.sha256(init).hexdigest()}
+                    for name in BUNDLE_FILES:
+                        contents = (newc([("init", 0o100755, init)], {})
+                                    if name == "initramfs.cpio" else name.encode())
+                        (bundle / name).write_bytes(contents)
+                        build[name] = hashlib.sha256(contents).hexdigest()
+                    if recorded:
+                        build["package_login_witness"] = True
+                    if interrupt:
+                        build["package_bootstrap_interrupt"] = True
+                    (bundle / "build.json").write_text(json.dumps(build))
+                    if linked == recorded and (not linked or interrupt):
+                        self.assertEqual(evidence(bundle, source)["artifacts"]["init"], build["init"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Login witness"):
+                            evidence(bundle, source)
+
     def test_pinned_source_overrides_workflow_sha_for_both_input_routes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

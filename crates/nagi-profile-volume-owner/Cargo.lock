@@ -43,6 +43,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nagi-app-context-contract"
+version = "0.1.0"
+dependencies = [
+ "nagi-model",
+ "nagi-persistence-contract",
+]
+
+[[package]]
 name = "nagi-capability"
 version = "0.2.0"
 dependencies = [
@@ -51,8 +59,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nagi-model"
 version = "0.1.0"
+
+[[package]]
+name = "nagi-notification-core"
+version = "0.1.0"
+dependencies = [
+ "nagi-i18n",
+ "nagi-model",
+ "nagi-persistence-contract",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nagi-persistence-contract"
@@ -65,7 +92,9 @@ dependencies = [
 name = "nagi-profile-volume-notes-owner"
 version = "0.1.0"
 dependencies = [
+ "nagi-app-context-contract",
  "nagi-model",
+ "nagi-notification-core",
  "nagi-persistence-contract",
  "nagi-service-contract",
  "rustix",

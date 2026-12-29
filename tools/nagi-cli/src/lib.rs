@@ -14,6 +14,7 @@ mod m17_storage_contract_tests;
 #[cfg(test)]
 mod m29_language_contract_tests;
 pub mod paths;
+pub mod porting;
 pub mod run_receipt;
 #[cfg(test)]
 mod third_party_notices;

@@ -7,6 +7,7 @@ import subprocess
 from boot_acceptance import _init_from_newc
 
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
+PACKAGE_LOGIN_WITNESS = "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN"
 INPUT_ACCEPTANCE_APPS = ("calendar", "files", "home", "notes", "settings")
 INPUT_ACCEPTANCE_PACKAGES = tuple(f"{app}.xapp" for app in INPUT_ACCEPTANCE_APPS)
 REQUIRED_CRITERIA = frozenset(
@@ -23,6 +24,29 @@ IDENTITY_LIFECYCLE = re.compile(
 IDENTITY_TERMINAL_EVENTS = ("stopped", "crashed", "exit_unknown")
 IDENTITY_LIFECYCLE_BOOTS = ("initial_boot", "same_data_reboot")
 INPUT_ROUTES = ("keyboard", "pointer")
+
+
+def require_profile_settings(report, locale, *, paired):
+    """Check the public fields of the development Profile Settings readback."""
+    expected = {
+        "language": {"en": "en-US", "ja": "ja-JP"}[locale],
+        "notifications": True,
+        "model": "standard",
+        "theme": "dark",
+        "same_data_reboot": True,
+    }
+    if paired:
+        if not isinstance(report, dict) or set(report) != set(INPUT_ROUTES):
+            raise ValueError("expected Profile Settings readback for both input routes")
+        readbacks = report.values()
+    else:
+        readbacks = (report,)
+    for readback in readbacks:
+        if (not isinstance(readback, dict) or set(readback) != set(expected) | {"revision"}
+                or type(readback["revision"]) is not int or readback["revision"] < 1
+                or any(type(readback[key]) is not type(value) or readback[key] != value
+                       for key, value in expected.items())):
+            raise ValueError("invalid Profile Settings readback after same-Data reboot")
 
 
 def identity_lifecycle(serial):
@@ -72,9 +96,12 @@ def evidence(bundle, expected_source):
     for name in BUNDLE_FILES:
         with (bundle / name).open("rb") as stream:
             artifacts[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    artifacts["init"] = hashlib.sha256(
-        _init_from_newc((bundle / "initramfs.cpio").read_bytes())
-    ).hexdigest()
+    init = _init_from_newc((bundle / "initramfs.cpio").read_bytes())
+    artifacts["init"] = hashlib.sha256(init).hexdigest()
+    has_login_witness = PACKAGE_LOGIN_WITNESS.encode("ascii") in init
+    if (has_login_witness != (build.get("package_login_witness") is True)
+            or (has_login_witness and build.get("package_bootstrap_interrupt") is not True)):
+        raise ValueError("bundle Login witness does not match the package bootstrap mode")
     for name, actual in artifacts.items():
         if build.get(name) != actual:
             raise ValueError(f"bundle digest mismatch: {name}")

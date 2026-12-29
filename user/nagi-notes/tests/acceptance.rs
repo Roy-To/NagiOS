@@ -1052,6 +1052,32 @@ fn search_provider_snippet_keeps_separated_terms_after_a_long_prefix() {
 }
 
 #[test]
+fn search_provider_bounds_title_and_tag_snippets() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let title = format!("{}titlematch", "前".repeat(200));
+    let tags = (0..8)
+        .map(|index| format!("{}tagmatch{index}", "間".repeat(8)))
+        .collect();
+    let session = app.create_note(&title).unwrap();
+    session.set_tags(tags).unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    for term in ["titlematch", "tagmatch"] {
+        let hits = provider.search(term).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, title);
+        assert!(hits[0].snippet.contains(term));
+        assert!(hits[0].snippet.chars().count() <= 160);
+    }
+}
+
+#[test]
 fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = Arc::new(make_app(
@@ -1399,6 +1425,25 @@ fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently(
 }
 
 #[test]
+fn oversized_markdown_import_is_rejected_before_opening_a_save() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let markdown = "a".repeat(16 * 1024 * 1024 + 1);
+    assert!(matches!(
+        app.import_markdown(&markdown),
+        Err(AppError::Store(StoreError::InvalidDocument(
+            "note exceeds 16 MiB"
+        )))
+    ));
+    assert!(app.list_notes().unwrap().is_empty());
+    assert_eq!(app.import_markdown("# Valid\n\nBody").unwrap().revision, 1);
+}
+
+#[test]
 fn rejected_oversized_host_save_creates_no_note_directory() {
     let sandbox = TempDirectory::new();
     let store = HostPreviewStore::open(sandbox.path()).unwrap();
@@ -1424,6 +1469,22 @@ fn rejected_oversized_host_save_creates_no_note_directory() {
     drop(reopened);
     let reopened = HostPreviewStore::open(sandbox.path()).unwrap();
     assert_eq!(reopened.load_revision(id, 1).unwrap(), Some(saved));
+}
+
+#[test]
+fn host_preview_refuses_a_revision_that_would_change_on_reopen() {
+    let sandbox = TempDirectory::new();
+    let store = HostPreviewStore::open(sandbox.path()).unwrap();
+    let mut note = NoteDocument::new(ObjectId(71), "draft", Timestamp(1));
+    note.blocks.push(Block::new(
+        ObjectId(72),
+        BlockKind::Paragraph("Paragraph\n\n<!--nagi:block-id=000000000000beef-->".to_owned()),
+    ));
+    assert!(matches!(
+        store.commit(&note, 0),
+        Err(StoreError::InvalidDocument(_))
+    ));
+    assert_eq!(fs::read_dir(store.root()).unwrap().count(), 0);
 }
 
 #[test]

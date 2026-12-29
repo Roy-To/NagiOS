@@ -13,6 +13,7 @@ changes, these checks fail loudly instead of passing silently.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import struct
@@ -30,6 +31,9 @@ MAX_PROFILE_NOTES_BYTES = 64 * 1024 * 1024
 MAX_NOTE_BYTES = 16 * 1024 * 1024
 MAX_NOTE_REVISIONS = 16_384
 SNAPSHOT_HEADER = struct.Struct("<8sQQ")
+SETTINGS_HEADER = struct.Struct("<16sQII")
+SETTINGS_MAGIC = b"NAGI-SETTINGS\0\0\x01"
+MAX_SETTINGS_PAYLOAD_BYTES = 4096
 INDEX_RECORD_HEADER = struct.Struct(">QQI")
 NOTES_METADATA_FIELDS = {
     b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
@@ -409,14 +413,34 @@ def read_data_tree(image: Path, *, validate_image=None):
             raise DataError(f"could not read the saved data: {error}") from error
 
 
-def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
-    """Read ext4 directory inodes from a repaired copy of a single-profile fixture."""
+@dataclass(frozen=True)
+class FilesInodeView:
+    profile_root: tuple[str, int, int]
+    entries: dict[str, int]
+    filesystem_uuid: bytes
+
+
+def read_files_volume_id(image: Path) -> bytes:
+    with image.open("rb") as stream:
+        stream.seek(1024)
+        superblock = stream.read(0x78)
+    filesystem_uuid = superblock[0x68:0x78]
+    if (superblock[0x38:0x3a] != b"\x53\xef"
+            or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
+        raise DataError("Files readback requires a valid ext4 identity")
+    return filesystem_uuid
+
+
+def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
+    """Read the Files root identity and directory inodes from a fresh copy."""
     with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
         scratch = Path(directory) / "data.raw"
         shutil.copyfile(image, scratch)
         fsck = subprocess.run(["e2fsck", "-fy", str(scratch)], capture_output=True, text=True)
         if fsck.returncode > 1 or repairs(fsck.stdout):
             raise DataError("Files inode readback requires an undamaged ext4 image")
+
+        filesystem_uuid = read_files_volume_id(scratch)
 
         def directories(path: str) -> dict[str, int]:
             listing = subprocess.run(
@@ -438,19 +462,99 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
         profile = next(iter(profiles))
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
             raise DataError("unexpected Files fixture profile name")
-        root = f"/profile-files-v1/{profile}/root"
+        profile_dir = f"/profile-files-v1/{profile}"
+        root_inode = directories(profile_dir).get("root")
+        if root_inode is None:
+            raise DataError("missing Files fixture root")
+        root = f"{profile_dir}/root"
         result = directories(root)
         for parent in parents:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
                 raise DataError("missing Files fixture parent")
             result.update({f"{parent}/{name}": inode
                            for name, inode in directories(f"{root}/{parent}").items()})
-        return result
+        return FilesInodeView((profile, profiles[profile], root_inode), result, filesystem_uuid)
 
 
 def read_data(image: Path) -> DataView:
     with read_data_tree(image) as (tree, fsck_code, fixed):
         return read_tree(tree, fsck_code, fixed)
+
+
+@dataclass(frozen=True)
+class ProfileSettings:
+    revision: int
+    language: str
+    notifications: bool
+    model: str
+    theme: str
+
+
+@dataclass(frozen=True)
+class SettingsReadback:
+    choices: ProfileSettings
+    owner_binding: tuple[bytes, ...] = field(repr=False)
+
+
+def read_profile_settings(image: Path) -> SettingsReadback:
+    with read_data_tree(image) as (tree, _fsck_code, fixed):
+        if fixed:
+            raise DataError("Settings readback requires undamaged Data")
+        return profile_settings_from_tree(tree)
+
+
+def profile_settings_from_tree(tree: Path) -> SettingsReadback:
+    root = tree / "profile-settings-v1"
+    profiles = sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
+    if len(profiles) != 1:
+        raise DataError("Settings readback requires exactly one development profile")
+    profile = profiles[0]
+    marker = profile / "app-root.v2"
+    objects = profile / "objects"
+    if any(path.is_symlink() for path in (root, profile, marker, objects)) or not marker.is_file():
+        raise DataError("missing Settings owner binding")
+    with marker.open("rb") as stream:
+        binding = stream.read(1025)
+    fields = tuple(binding.splitlines())
+    if (len(binding) > 1024 or len(fields) != 10 or fields[0] != b"NAGI-SETTINGS-APP-ROOT-2"
+            or fields[2] != profile.name.encode() or fields[4] != b"org.nagi.settings"
+            or not re.fullmatch(rb"[0-9a-f]{16}", fields[7]) or int(fields[7], 16) == 0):
+        raise DataError("invalid Settings owner binding")
+    snapshot = objects / f"snapshot-{fields[7].decode('ascii')}"
+    if snapshot.is_symlink() or not snapshot.is_file():
+        raise DataError("Settings owner snapshot missing")
+    maximum = SNAPSHOT_HEADER.size + SETTINGS_HEADER.size + MAX_SETTINGS_PAYLOAD_BYTES
+    with snapshot.open("rb") as stream:
+        stored = stream.read(maximum + 1)
+    if not (SNAPSHOT_HEADER.size + SETTINGS_HEADER.size <= len(stored) <= maximum):
+        raise DataError("invalid Settings snapshot size")
+    outer_magic, revision, length = SNAPSHOT_HEADER.unpack_from(stored)
+    magic, inner_revision, size, checksum = SETTINGS_HEADER.unpack_from(stored, SNAPSHOT_HEADER.size)
+    payload = stored[SNAPSHOT_HEADER.size + SETTINGS_HEADER.size:]
+    if (outer_magic != SNAPSHOT_MAGIC or revision == 0 or revision != inner_revision
+            or length != SETTINGS_HEADER.size + len(payload) or magic != SETTINGS_MAGIC
+            or size != len(payload)):
+        raise DataError("invalid Settings snapshot envelope")
+    crc = 0xffffffff
+    for byte in payload:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+    if (crc ^ 0xffffffff) != checksum:
+        raise DataError("invalid Settings snapshot checksum")
+    try:
+        values = json.loads(payload.decode("utf-8"))
+    except ValueError as error:
+        raise DataError("invalid Settings payload") from error
+    if not isinstance(values, dict) or type(values.get("schema")) is not int or values["schema"] != 1:
+        raise DataError("invalid Settings payload schema")
+    language, theme = values.get("locale"), values.get("theme")
+    notifications = values.get("notifications_enabled", False)
+    model = values.get("model_preference", "automatic")
+    if (language not in ("en-US", "ja-JP") or theme not in ("light", "dark")
+            or type(notifications) is not bool or model not in ("automatic", "standard", "lite")):
+        raise DataError("invalid Settings choice values")
+    return SettingsReadback(ProfileSettings(revision, language, notifications, model, theme), fields)
 
 
 def repairs(report: str) -> list[str]:

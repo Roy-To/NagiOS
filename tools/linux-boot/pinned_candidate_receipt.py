@@ -5,8 +5,10 @@ from pathlib import Path
 import re
 
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_guest_check,
+    BUNDLE_FILES, evidence, input_acceptance_preflight, require_boot_media, require_fixed_guest_identity,
+    require_guest_check,
     require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
+    require_profile_settings,
 )
 
 from package_inventory_observation import require_inventory_readback
@@ -38,7 +40,25 @@ def begin(directory, candidate, workflow, run, attempt):
 
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
-             include_home=False, package_inventory=False, bootstrap_recovery=False):
+             include_home=False, package_inventory=False, bootstrap_recovery=False,
+             profile_settings=False, notification_reboot=False, home_notification_display=False,
+             package_bootstrap_interrupt=False,
+             home_registry_open=False, sdk_sample=False):
+    if sdk_sample and any((include_home, package_inventory, bootstrap_recovery, profile_settings,
+                           notification_reboot, home_notification_display, package_bootstrap_interrupt,
+                           home_registry_open)):
+        raise ValueError("SDK sample requires its dedicated development run")
+    if home_registry_open and (not include_home or profile_settings or notification_reboot):
+        raise ValueError("Home registry launch requires the standard five-app input pair")
+    if home_notification_display and (not include_home or not profile_settings or notification_reboot):
+        raise ValueError("Home notification display requires the Home and Profile Settings input pair")
+    if package_bootstrap_interrupt and any((include_home, package_inventory, bootstrap_recovery,
+                                            profile_settings, notification_reboot, home_notification_display)):
+        raise ValueError("the package bootstrap interruption receipt requires its dedicated base fixture")
+    if notification_reboot and (not include_home or package_inventory or bootstrap_recovery or profile_settings):
+        raise ValueError("the notification reboot receipt requires its dedicated Home fixture")
+    if profile_settings and not include_home:
+        raise ValueError("Profile Settings evidence requires the five-app input pair")
     if bootstrap_recovery and not package_inventory:
         raise ValueError("bootstrap recovery requires package inventory readback")
     if outcome not in OUTCOMES:
@@ -59,10 +79,94 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 for name, value in pins.items())
     )
     success = outcome == "success"
+    identity = {"source": start["source"], "artifacts": pins}
+    if sdk_sample:
+        result = flows.get("sdk-sample")
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {},
+                   "guest_flows": {"sdk-sample": False}, "release_accepted": False}
+        if success:
+            expected = {"source", "artifacts", "scope", "passed", "release_accepted", "boot_media", "sample"}
+            if (not verified or build.get("sdk_sample") is not True
+                    or set(flows) != {"sdk-sample"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != "development_sdk_sample"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or result["boot_media"] != ["system", "data"]):
+                raise ValueError("successful run lacks matching SDK sample evidence")
+            require_fixed_guest_identity(result, identity)
+            sample = result["sample"]
+            expected_sample = {"version", "generation", "signed_package_sha256", "executable_sha256",
+                               "no_undeclared_grant", "retired"}
+            if (not isinstance(sample, dict) or set(sample) != expected_sample
+                    or not isinstance(sample["version"], str) or not sample["version"]
+                    or type(sample["generation"]) is not int or sample["generation"] < 1
+                    or any(not isinstance(sample[key], str) or not re.fullmatch("[0-9a-f]{64}", sample[key])
+                           for key in ("signed_package_sha256", "executable_sha256"))
+                    or sample["executable_sha256"] != build.get("sdk_sample_executable_sha256")
+                    or sample["no_undeclared_grant"] is not True or sample["retired"] is not True):
+                raise ValueError("SDK sample evidence does not match the installed and retired executable")
+            receipt.update(scope=result["scope"], boot_media=result["boot_media"],
+                           guest_flows={"sdk-sample": True}, sdk_sample=sample)
+        write(directory / "completed.json", receipt)
+        return receipt
+    if package_bootstrap_interrupt:
+        result = flows.get("package-interrupt")
+        receipt = {
+            "source": start["source"], "workflow_source": start["workflow_source"],
+            "run_id": run, "run_attempt": attempt, "state": "completed", "outcome": outcome,
+            "scope": "incomplete", "artifacts": pins if verified else {},
+            "guest_flows": {"package-interrupt": False}, "release_accepted": False,
+        }
+        if success:
+            flags = {"index_staged_before_cut", "package_bootstrap_recovered",
+                     "same_data_inventory_preserved"}
+            if build.get("package_login_witness") is True:
+                flags.add("login_used_recovered_package")
+            scope = "development_package_bootstrap_interrupt"
+            expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
+            if (not verified or build.get("package_bootstrap_interrupt") is not True
+                    or set(flows) != {"package-interrupt"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != scope
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or any(result[flag] is not True for flag in flags)):
+                raise ValueError("successful run lacks matching package bootstrap interruption evidence")
+            require_fixed_guest_identity(result, identity)
+            media = result["boot_media"]
+            if not isinstance(media, dict) or set(media) != {
+                "interrupted_boot", "initial_boot", "same_data_reboot",
+            }:
+                raise ValueError("expected three package bootstrap boot-media observations")
+            for devices in media.values():
+                if devices != ["system", "data"]:
+                    raise ValueError("unexpected package bootstrap boot media")
+            receipt.update(scope=scope, guest_flows={"package-interrupt": True}, boot_media=media,
+                           package_bootstrap_interrupt={flag: result[flag] for flag in sorted(flags)})
+        write(directory / "completed.json", receipt)
+        return receipt
+    if notification_reboot:
+        result = flows.get("notification")
+        receipt = {**start, "state": "completed", "outcome": outcome,
+                   "scope": "incomplete", "artifacts": pins if verified else {},
+                   "guest_flows": {"notification": False}, "release_accepted": False}
+        if success:
+            flags = {"same_owner", "read_after_reboot", "dismissal_saved"}
+            expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
+            if (not verified or build.get("notification_reboot") is not True
+                    or set(flows) != {"notification"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != "development_notification_reboot"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or any(result[flag] is not True for flag in flags)):
+                raise ValueError("successful run lacks matching notification reboot evidence")
+            require_fixed_guest_identity(result, identity)
+            require_boot_media(result["boot_media"])
+            receipt.update(scope=result["scope"], guest_flows={"notification": True},
+                           boot_media=result["boot_media"],
+                           notification_reboot={flag: result[flag] for flag in sorted(flags)})
+        write(directory / "completed.json", receipt)
+        return receipt
     if success and (not verified or set(flows) != {"en", "ja"}):
         raise ValueError("successful run lacks matching bundle or guest evidence")
 
-    identity = {"source": start["source"], "artifacts": pins}
     require_flow = require_input_acceptance if include_home else require_guest_check
     scope = "development_guest_input" if include_home else "development_guest"
     outcomes = dict.fromkeys(flows, False)
@@ -116,6 +220,28 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             require_identity_lifecycle_report(report, paired=include_home)
             observations[locale] = report
         receipt["identity_lifecycle"] = observations
+    if success and profile_settings:
+        observations = {}
+        for locale, result in flows.items():
+            report = result.get("profile_settings")
+            require_profile_settings(report, locale, paired=True)
+            observations[locale] = report
+        receipt["profile_settings"] = observations
+    if success and home_notification_display:
+        if build.get("home_notification_display") is not True:
+            raise ValueError("pinned Home notification display bundle is missing its mode")
+        observations = {locale: result.get("home_notification_display")
+                        for locale, result in flows.items()}
+        if any(not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}
+               or any(value is not True for value in report.values()) for report in observations.values()):
+            raise ValueError("expected Home notification display for each locale and input route")
+        receipt["home_notification_display"] = observations
+    if success and home_registry_open:
+        observations = {locale: result.get("home_registry_open") for locale, result in flows.items()}
+        if any(not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}
+               or any(value is not True for value in report.values()) for report in observations.values()):
+            raise ValueError("expected registered app launch for each locale and input route")
+        receipt["home_registry_open"] = observations
     write(directory / "completed.json", receipt)
     return receipt
 
@@ -135,6 +261,12 @@ def main():
     finish.add_argument("--include-home", action="store_true")
     finish.add_argument("--package-inventory", action="store_true")
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
+    finish.add_argument("--profile-settings", action="store_true")
+    finish.add_argument("--notification-reboot", action="store_true")
+    finish.add_argument("--home-notification-display", action="store_true")
+    finish.add_argument("--package-bootstrap-interrupt", action="store_true")
+    finish.add_argument("--home-registry-open", action="store_true")
+    finish.add_argument("--sdk-sample", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -156,7 +288,14 @@ def main():
             verify_bundle = input_acceptance_preflight if args.include_home else evidence
             pins = verify_bundle(args.bundle, candidate)["artifacts"]
         flows = {}
-        for locale in ("en", "ja"):
+        routes = ("en", "ja")
+        if args.notification_reboot:
+            routes = ("notification",)
+        if args.package_bootstrap_interrupt:
+            routes = ("package-interrupt",)
+        if args.sdk_sample:
+            routes = ("sdk-sample",)
+        for locale in routes:
             result = args.flows / locale / "result.json"
             try:
                 flows[locale] = read(result)
@@ -166,13 +305,15 @@ def main():
                 if args.outcome == "success":
                     raise
                 flows[locale] = None
-        print(json.dumps(
-            complete(args.directory, args.run, args.attempt, args.outcome,
-                     build, flows, pins, include_home=args.include_home,
-                     package_inventory=args.package_inventory,
-                     bootstrap_recovery=args.package_bootstrap_recovery),
-            sort_keys=True,
-        ))
+        complete(args.directory, args.run, args.attempt, args.outcome,
+                 build, flows, pins, include_home=args.include_home,
+                 package_inventory=args.package_inventory,
+                 bootstrap_recovery=args.package_bootstrap_recovery,
+                 profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
+                 home_notification_display=args.home_notification_display,
+                 package_bootstrap_interrupt=args.package_bootstrap_interrupt,
+                 home_registry_open=args.home_registry_open, sdk_sample=args.sdk_sample)
+        print("Wrote pinned candidate completion receipt.")
 
 
 if __name__ == "__main__":

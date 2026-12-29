@@ -7,6 +7,7 @@ use semver::Version;
 use serde::Serialize;
 
 use crate::error::{io_error, PolicyName};
+use crate::metadata::valid_capability_list;
 use crate::state::{
     new_transaction_id, CapabilityDelta, InstallOperation, InstalledPackage, InventoryFile,
     InventorySnapshot, JournalOperation, TransactionJournal, TransactionPhase,
@@ -501,6 +502,9 @@ impl Installer {
         plan: InstallPlan,
         failures: &mut dyn FailureInjector,
     ) -> Result<InstalledPackage, InstallerError> {
+        // Recovery removes the version named by the journal. Refuse an
+        // occupied destination before giving the journal ownership of it.
+        self.unoccupied_package_destination(&plan.active_location)?;
         let target = InstalledPackage {
             app_id: plan.source.metadata.app_id.clone(),
             version: plan.source.metadata.version.clone(),
@@ -687,22 +691,27 @@ impl Installer {
 
     fn promote_package(&self, plan: &InstallPlan) -> Result<(), InstallerError> {
         let source = self.resolve_store_location(&format!("{}/payload", plan.staging_location))?;
-        let destination = self.resolve_store_location(&plan.active_location)?;
         self.ensure_existing_path_has_no_symlinks(&source)?;
-        self.ensure_existing_path_has_no_symlinks(&destination)?;
+        let destination = self.unoccupied_package_destination(&plan.active_location)?;
         let parent = destination.parent().ok_or_else(|| {
             InstallerError::UnsafePath("package destination has no parent".into())
         })?;
         self.create_directory_path(parent)?;
+        fs::rename(&source, &destination)
+            .map_err(|error| InstallerError::CommitFailure(error.to_string()))?;
+        sync_directory(parent)?;
+        Ok(())
+    }
+
+    fn unoccupied_package_destination(&self, location: &str) -> Result<PathBuf, InstallerError> {
+        let destination = self.resolve_store_location(location)?;
+        self.ensure_existing_path_has_no_symlinks(&destination)?;
         if path_exists(&destination)? {
             return Err(InstallerError::CommitFailure(
                 "package transaction destination already exists".into(),
             ));
         }
-        fs::rename(&source, &destination)
-            .map_err(|error| InstallerError::CommitFailure(error.to_string()))?;
-        sync_directory(parent)?;
-        Ok(())
+        Ok(destination)
     }
 
     fn revalidate_source(&self, source: &PackageSource) -> Result<(), InstallerError> {
@@ -760,14 +769,7 @@ impl Installer {
                     path.as_str()
                 )));
             }
-            if package.required_capabilities.iter().any(String::is_empty)
-                || package
-                    .required_capabilities
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != package.required_capabilities.len()
-            {
+            if !valid_capability_list(&package.required_capabilities) {
                 return Err(InstallerError::InventoryFailure(format!(
                     "invalid capability list for {app_id}"
                 )));
@@ -981,13 +983,7 @@ impl Installer {
         if package.app_id != app_id
             || !is_valid_app_identifier(&package.app_id)
             || Version::parse(&package.version).is_err()
-            || package.required_capabilities.iter().any(String::is_empty)
-            || package
-                .required_capabilities
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != package.required_capabilities.len()
+            || !valid_capability_list(&package.required_capabilities)
             || !valid_transaction_id(&package.transaction_id)
             || package.transaction_id != final_location_component(&package.active_location)
             || package.active_location

@@ -470,6 +470,49 @@ fn sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_packa
 }
 
 #[test]
+fn update_preserves_an_occupied_version_destination() {
+    const PEER: &str = "com.nagi.metadata-peer";
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let original = installer.install(sdk_package("1.0.0")).unwrap();
+    let peer = installer.install(sdk_package_for(PEER, "2.0.0")).unwrap();
+    let data = root.0.join("data").join(APP);
+    fs::create_dir_all(&data).unwrap();
+    let saved = data.join("saved");
+    fs::write(&saved, b"saved data").unwrap();
+
+    let plan = installer.plan_install(sdk_package("2.0.0")).unwrap();
+    let destination = root.0.join(plan.active_destination());
+    fs::create_dir(&destination).unwrap();
+    let existing = destination.join("existing");
+    fs::write(&existing, b"unrelated directory content").unwrap();
+    let inventory = root.0.join("inventory.json");
+    let before = fs::read(&inventory).unwrap();
+
+    let error = installer
+        .execute_install_with(plan, &mut NoopPolicy, &mut NoFailureInjector)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitFailure);
+    assert_eq!(fs::read(&existing).unwrap(), b"unrelated directory content");
+    assert_eq!(fs::read(&inventory).unwrap(), before);
+    assert_eq!(
+        fs::read_dir(root.0.join("transactions")).unwrap().count(),
+        0
+    );
+    assert_eq!(fs::read_dir(root.0.join("staging")).unwrap().count(), 0);
+
+    drop(installer);
+    let reopened = Installer::open(&root.0).unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(original));
+    assert_eq!(reopened.installed(PEER).unwrap(), Some(peer.clone()));
+    let updated = reopened.install(sdk_package("2.0.0")).unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(updated));
+    assert_eq!(reopened.installed(PEER).unwrap(), Some(peer));
+    assert_eq!(fs::read(existing).unwrap(), b"unrelated directory content");
+    assert_eq!(fs::read(saved).unwrap(), b"saved data");
+}
+
+#[test]
 fn rollback_restores_only_the_interrupted_sdk_update() {
     const PEER: &str = "com.nagi.metadata-peer";
     let root = TestRoot::new();
@@ -540,6 +583,137 @@ fn rollback_restores_only_the_interrupted_sdk_update() {
         fs::read(peer_data).unwrap(),
         b"peer data after its committed update"
     );
+}
+
+const UPDATE_CHILD_ROOT: &str = "NAGI_INSTALLER_TEST_UPDATE_ROOT";
+const UPDATE_CHILD_BOUNDARY: &str = "NAGI_INSTALLER_TEST_UPDATE_BOUNDARY";
+const UPDATE_INTERRUPTED: i32 = 74;
+
+struct ExitAt(FailurePoint);
+
+impl FailureInjector for ExitAt {
+    fn check(&mut self, point: FailurePoint) -> Result<(), String> {
+        if point == self.0 {
+            // Terminate the subprocess without returning through the installer
+            // or running its destructors.
+            std::process::exit(UPDATE_INTERRUPTED);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "subprocess for sdk_update_recovers_after_the_installer_process_exits"]
+fn sdk_update_interruption_child() {
+    let root = PathBuf::from(std::env::var_os(UPDATE_CHILD_ROOT).expect("fixture root"));
+    let point = match std::env::var(UPDATE_CHILD_BOUNDARY).as_deref() {
+        Ok("first-staged-file") => FailurePoint::AfterFirstStagedFile,
+        Ok("active-switch") => FailurePoint::AfterActiveSwitch,
+        _ => panic!("missing update interruption boundary"),
+    };
+    let installer = Installer::open(root).unwrap();
+    installer
+        .install_with(sdk_package("2.0.0"), &mut NoopPolicy, &mut ExitAt(point))
+        .unwrap();
+    panic!("update completed without reaching the selected boundary");
+}
+
+#[test]
+fn sdk_update_recovers_after_the_installer_process_exits() {
+    const PEER: &str = "com.nagi.metadata-peer";
+    for (boundary, app_version_while_interrupted) in
+        [("first-staged-file", "1.0.0"), ("active-switch", "2.0.0")]
+    {
+        let root = TestRoot::new();
+        let installer = Installer::open(&root.0).unwrap();
+        let old = installer.install(sdk_package("1.0.0")).unwrap();
+        installer.install(sdk_package_for(PEER, "1.0.0")).unwrap();
+        let peer = installer.install(sdk_package_for(PEER, "2.0.0")).unwrap();
+        drop(installer);
+
+        let data = root.0.join("data").join(APP);
+        fs::create_dir_all(&data).unwrap();
+        let note = data.join("note.txt");
+        fs::write(&note, b"saved before update").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sdk_update_interruption_child", "--ignored"])
+            .env(UPDATE_CHILD_ROOT, &root.0)
+            .env(UPDATE_CHILD_BOUNDARY, boundary)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(UPDATE_INTERRUPTED),
+            "child did not reach {boundary}: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+
+        let inventory: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.0.join("inventory.json")).unwrap()).unwrap();
+        assert_eq!(
+            inventory["packages"][APP]["version"],
+            app_version_while_interrupted
+        );
+        assert_eq!(inventory["packages"][PEER]["version"], "2.0.0");
+        assert_eq!(fs::read(&note).unwrap(), b"saved before update");
+        fs::write(&note, b"saved after the interruption").unwrap();
+        #[cfg(unix)]
+        let original_note = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::metadata(&note).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+
+        let reopened = Installer::open(&root.0).unwrap();
+        // Listing is the first operation after the child exits.
+        let recovered = reopened.inventory().unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered.get(APP), Some(&old));
+        assert_eq!(recovered.get(PEER), Some(&peer));
+        assert_eq!(recovered.pending_cleanup_app_ids().count(), 0);
+        assert_eq!(reopened.inventory().unwrap(), recovered);
+        assert_eq!(
+            fs::read(reopened.package_path(&old).unwrap().join(ENTRY)).unwrap(),
+            b"1.0.0"
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"saved after the interruption");
+        assert_eq!(
+            fs::read_dir(root.0.join("transactions")).unwrap().count(),
+            0
+        );
+
+        let updated = reopened.install(sdk_package("2.0.0")).unwrap();
+        drop(reopened);
+        let reopened = Installer::open(&root.0).unwrap();
+        let after_update = reopened.inventory().unwrap();
+        assert_eq!(after_update.len(), 2);
+        assert_eq!(after_update.get(APP), Some(&updated));
+        assert_eq!(after_update.get(PEER), Some(&peer));
+        let updated_directory = reopened.package_path(&updated).unwrap();
+        assert_eq!(fs::read(updated_directory.join(ENTRY)).unwrap(), b"2.0.0");
+        let uninstall = reopened.uninstall(APP).unwrap();
+        assert_eq!(uninstall.removed_version, updated.version);
+        assert!(uninstall.package_files_removed);
+        drop(reopened);
+        let reopened = Installer::open(&root.0).unwrap();
+        let after_uninstall = reopened.inventory().unwrap();
+        assert_eq!(after_uninstall.len(), 1);
+        assert_eq!(after_uninstall.get(PEER), Some(&peer));
+        assert!(!updated_directory.exists());
+        assert_eq!(after_uninstall.pending_cleanup_app_ids().count(), 0);
+        assert_eq!(
+            fs::read(reopened.package_path(&peer).unwrap().join(ENTRY)).unwrap(),
+            b"2.0.0"
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"saved after the interruption");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::metadata(&note).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), original_note);
+        }
+    }
 }
 
 #[test]
