@@ -59,6 +59,8 @@ jobs:
             --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app,linux-notification-owner \
             --bin nagi-init -- --color never \
             linux_init::linux_notification_runtime::tests::desktop_policy_keeps_operations_inside_its_bound_profile \
+            linux_init::linux_notification_runtime::tests::desktop_policy_rejects_unapproved_localization_before_home_projection \
+            linux_init::linux_notification_runtime::tests::desktop_policy_can_show_a_notice_but_cannot_activate_its_action \
             linux_init::linux_release_desktop:: \
             linux_init::linux_startup_stop:: \
             profile_volume_notes_owner:: \
@@ -71,6 +73,8 @@ jobs:
           desktop=linux_init::linux_release_desktop
           stop=linux_init::linux_startup_stop::tests
           expected=(
+            linux_init::linux_notification_runtime::tests::desktop_policy_rejects_unapproved_localization_before_home_projection
+            linux_init::linux_notification_runtime::tests::desktop_policy_can_show_a_notice_but_cannot_activate_its_action
             linux_init::linux_notification_runtime::tests::desktop_policy_keeps_operations_inside_its_bound_profile
             settings_store::preferences::tests::a_confirmed_sequence_that_disagrees_with_storage_never_replays_intermediate_values
             settings_store::preferences::tests::an_unrecognized_saved_locale_cannot_confirm_a_queued_language_change

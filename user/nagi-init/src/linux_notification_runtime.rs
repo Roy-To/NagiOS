@@ -516,4 +516,137 @@ mod tests {
             }
         }
     }
+
+    struct FixedClock;
+
+    impl NotificationClock for FixedClock {
+        fn now(&self) -> Timestamp {
+            Timestamp(1)
+        }
+    }
+
+    fn test_service() -> NotificationService<
+        DesktopPolicy,
+        UnboundStore,
+        FixedClock,
+        KernelIds,
+        NullNotificationDiagnostics,
+    > {
+        let quota = StoreQuota::default();
+        NotificationService::new(
+            DesktopPolicy {
+                profile: ProfileId::new("profile_notice_owner").unwrap(),
+                correlation: SafeProfileCorrelation::new([7; 16]),
+            },
+            UnboundStore::new(quota).unwrap(),
+            FixedClock,
+            KernelIds,
+            NullNotificationDiagnostics,
+            quota,
+            PolicyFailureMode::Reject,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn desktop_policy_can_show_a_notice_but_cannot_activate_its_action() {
+        use nagi_i18n::LocaleId;
+        use nagi_notification_core::ActionId;
+
+        let mut service = test_service();
+        let action = ActionId::new("identity.details").unwrap();
+        let descriptor = ActionDescriptor::new(action.clone(), None, Vec::new()).unwrap();
+        let request = PublishRequest::new(
+            NotificationSource::Pid1IdentityLifecycle,
+            localized("desktop.notification.identity.title").unwrap(),
+            localized("desktop.notification.identity.ready").unwrap(),
+            Priority::Normal,
+            Severity::Informational,
+            None,
+            None,
+            vec![descriptor],
+        )
+        .unwrap();
+        let id = service.publish(&Caller::IdentityReady, request).unwrap().id;
+        let locale = LocaleId::parse("en-US").unwrap();
+        let view = service
+            .ui_view(
+                &Caller::Desktop,
+                id,
+                &LocaleContext::new(locale.clone(), locale),
+            )
+            .unwrap();
+        assert_eq!(view.actions.len(), 1);
+        assert_eq!(view.actions[0].id, action);
+        assert!(matches!(
+            service.activate_action(&Caller::Desktop, id, &action),
+            Err(NotificationError::SourceRejected)
+        ));
+        assert!(matches!(
+            service.activate_action(&Caller::IdentityReady, id, &action),
+            Err(NotificationError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn desktop_policy_rejects_unapproved_localization_before_home_projection() {
+        use nagi_i18n::{LocaleId, MessageId};
+        use nagi_notification_core::{ArgumentValue, LocalizedArgument};
+
+        let mut service = test_service();
+
+        let title = "desktop.notification.identity.title";
+        let ready = "desktop.notification.identity.ready";
+        let request = |body| {
+            PublishRequest::new(
+                NotificationSource::Pid1IdentityLifecycle,
+                localized(title).unwrap(),
+                body,
+                Priority::Normal,
+                Severity::Informational,
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let accepted = service
+            .publish(&Caller::IdentityReady, request(localized(ready).unwrap()))
+            .unwrap();
+        let private_argument = LocalizedArgument::new(
+            "detail",
+            ArgumentValue::Text("sample private note".into()),
+            Sensitivity::Personal,
+        )
+        .unwrap();
+        let with_argument =
+            LocalizedMessage::new(MessageId::new(ready).unwrap(), vec![private_argument]).unwrap();
+
+        for rejected in [
+            localized("desktop.notification.redacted").unwrap(),
+            NotificationContent::localized(with_argument),
+        ] {
+            assert!(matches!(
+                service.publish(&Caller::IdentityReady, request(rejected)),
+                Err(NotificationError::LocalizationRejected)
+            ));
+        }
+
+        for (tag, catalog) in [
+            ("en-US", nagi_localization::Locale::EnUs),
+            ("ja-JP", nagi_localization::Locale::JaJp),
+        ] {
+            let locale = LocaleId::parse(tag).unwrap();
+            let view = service
+                .read_home_without_clock_continuity(
+                    &Caller::Desktop,
+                    &LocaleContext::new(locale.clone(), locale),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.id, accepted.id);
+            assert_eq!(view.title, nagi_localization::text(catalog, title));
+            assert_eq!(view.body, nagi_localization::text(catalog, ready));
+        }
+    }
 }
