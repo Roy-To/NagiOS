@@ -13,6 +13,7 @@ Scenarios:
               the same Data disk after reopening the app.
   files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
   files-search-consent  check trusted Desktop confirmation across Files launches.
+  files-search-consent-reboot  repeat trusted confirmation on the same saved Data.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -98,10 +99,20 @@ class Scenario:
         self.boots += 1
         return Guest(self.bundle, self.run, self.boots)
 
-    def shot(self, guest: Guest, name: str, step: str) -> bytes:
+    def shot(self, guest: Guest, name: str, step: str, *,
+             expected_frame: Callable[[bytes], bool] | None = None) -> bytes:
         number = len(self.steps) + 1
-        image = guest.settle(self.output / f"{number:02d}-{name}.png")
-        self.steps.append({"step": step, "screen": f"{number:02d}-{name}.png"})
+        extension = "ppm" if expected_frame is not None else "png"
+        filename = f"{number:02d}-{name}.{extension}"
+        if expected_frame is not None:
+            image = guest.settle(self.output / filename, accept_unchanged=True,
+                                 expected_frame=expected_frame)
+            self.steps.append({
+                "step": step, "screen": filename, "sha256": hashlib.sha256(image).hexdigest(),
+            })
+        else:
+            image = guest.settle(self.output / filename)
+            self.steps.append({"step": step, "screen": filename})
         return image
 
     def register(self, guest: Guest) -> None:
@@ -677,6 +688,10 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         guest.stop()
 
 
+FILES_REBOOT_PHASES = ("initial_boot", "same_data_reboot")
+FILES_REBOOT_FRAME_STAGES = ("confirm", "allow-focused", "confirm-closed", "match")
+
+
 def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     """Require fresh trusted consent after rebooting the same Data copy."""
     if s.locale != "en":
@@ -684,11 +699,14 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     target = "m23-reboot"
     glyphs = files_ascii_glyphs()
     media = {}
+    frame_digests = {}
 
     def require_frame(guest: Guest, stage: str, predicate) -> None:
-        s.shot(guest, stage, "Files reboot consent evidence")
-        if not predicate(guest.ppm_frame()):
-            raise FlowError(f"missing Files consent reboot evidence at {stage}")
+        try:
+            frame = s.shot(guest, stage, "Files reboot consent evidence", expected_frame=predicate)
+        except FlowError as error:
+            raise FlowError(f"missing Files consent reboot evidence at {stage}") from error
+        frame_digests[stage] = hashlib.sha256(frame).hexdigest()
 
     def submit(guest: Guest) -> None:
         guest.keys("f3")
@@ -713,7 +731,8 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
         require_frame(guest, phase + "-match",
                       lambda frame: files_search_reply(frame, glyphs, target=target))
 
-    for phase in ("initial_boot", "same_data_reboot"):
+    initial_identity = None
+    for phase in FILES_REBOOT_PHASES:
         guest = s.boot()
         try:
             media[phase] = guest.boot_media(s.bundle)
@@ -735,9 +754,21 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
             allow_and_observe_match(guest, phase)
         finally:
             guest.stop()
+        if guest.process.returncode != 0:
+            raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
         s.verify_data_identity()
+        stopped_data = read_files_inodes(s.data, ())
+        fixture_inode = stopped_data.entries.get(target)
+        if fixture_inode is None:
+            raise DataError("Files consent reboot fixture is missing from stopped Data")
+        identity = (stopped_data.filesystem_uuid, stopped_data.profile_root, fixture_inode)
+        if initial_identity is None:
+            initial_identity = identity
+        elif identity != initial_identity:
+            raise DataError("Files consent reboot fixture identity changed")
     require_boot_media(media)
     s.info["Files consent reboot media"] = media
+    s.info["Files consent reboot frames"] = frame_digests
     return {
         "M23.06 the same saved folder needs fresh consent after reboot": True,
         "M23.06 the saved folder is visible after fresh consent": True,
@@ -1897,14 +1928,27 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         }
     if scenario == "files-search-consent-reboot":
         recorded = result.get("recorded")
-        media = recorded.get("Files consent reboot media") if isinstance(recorded, dict) else None
+        if not isinstance(recorded, dict):
+            recorded = {}
+        media = recorded.get("Files consent reboot media")
+        frame_digests = recorded.get("Files consent reboot frames")
+        expected_stages = {
+            f"{phase}-{stage}" for phase in FILES_REBOOT_PHASES for stage in FILES_REBOOT_FRAME_STAGES
+        }
+        valid_frames = (
+            isinstance(frame_digests, dict) and frame_digests.keys() == expected_stages
+            and all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for digest in frame_digests.values())
+        )
         try:
             require_boot_media(media)
         except ValueError:
             public["passed"] = False
         else:
+            public["passed"] = public["passed"] and valid_frames
             if public["passed"]:
                 public["boot_media"] = media
+                public["frame_sha256"] = frame_digests
     if scenario == "files-delete-confirmation":
         recorded = result.get("recorded")
         stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None
