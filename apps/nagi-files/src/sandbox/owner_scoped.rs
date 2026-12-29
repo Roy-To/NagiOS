@@ -2978,12 +2978,13 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let id = with_files_service(
+                let (id, durable_id) = with_files_service(
                     root,
                     owner_grants(&[CapabilityRight::Read, CapabilityRight::Delete]),
                     |files| {
-                        let entry = files.metadata(&original).unwrap();
-                        files.trash(&entry, Actor::User).unwrap().0.id
+                        let (entry, durable_id) = files.observe_durable_resource(&original).unwrap();
+                        let trash = files.trash(&entry, Actor::User).unwrap().0;
+                        (trash.id, durable_id)
                     },
                 );
                 root.with_active_root(|view| view.rmdir(Path::new("missing")))
@@ -3016,7 +3017,14 @@ mod tests {
                         let (restored, _) = reopened.restore(id, Actor::User).unwrap();
                         assert_eq!(restored.child_location(), fallback);
                         assert_eq!(restored.id, id);
-                        assert_eq!(reopened.read_file(&fallback).unwrap(), b"document");
+                        assert_eq!(
+                            reopened.verify_durable_resource(&fallback, durable_id).unwrap().id,
+                            restored.id,
+                        );
+                        assert_eq!(
+                            reopened.read_durable_file(&fallback, durable_id).unwrap(),
+                            b"document",
+                        );
                         assert!(reopened.list_trash().unwrap().is_empty());
                     },
                 );
