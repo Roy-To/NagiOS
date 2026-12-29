@@ -2066,24 +2066,47 @@ fn m19_acceptance_indexes_filters_restarts_and_researches_stable_objects() {
             .expect("update same stable ID");
     }
 
-    let service = SearchService::open(HostFileBackend::new(&path), filtered)
+    let mut service = SearchService::open(HostFileBackend::new(&path), filtered.clone())
         .expect("restart after stable-ID update");
+    let final_query = SearchQuery {
+        text: Some("final".into()),
+        modified: Some(SearchTimeRange::new(Some(200), Some(200))),
+        ..SearchQuery::default()
+    };
+    let workspace_query = SearchQuery {
+        workspace: Some(workspace_id),
+        ..final_query.clone()
+    };
     let final_result = service
-        .search(
-            access(),
-            &SearchQuery {
-                text: Some("final".into()),
-                modified: Some(SearchTimeRange::new(Some(200), Some(200))),
-                ..SearchQuery::default()
-            },
-        )
-        .expect("re-search updated metadata");
+        .search(access(), &workspace_query)
+        .expect("re-search the renamed file in the same workspace");
     assert_eq!(result_ids(&final_result), [file_id]);
     assert_eq!(final_result.objects[0].record.object_id, file_id);
     assert_eq!(
         final_result.objects[0].record.location.as_deref(),
         Some("vfs://archive/budget-final.pdf")
     );
+    assert!(service
+        .remove_workspace_object(workspace_id, file_id)
+        .unwrap());
+    drop(service);
+
+    let service = SearchService::open(HostFileBackend::new(&path), filtered)
+        .expect("restart after removing the file reference");
+    assert_eq!(
+        service.search(access(), &workspace_query).unwrap(),
+        crate::SearchResponse::default()
+    );
+    let visible_file = service.search(access(), &final_query).unwrap();
+    assert_eq!(result_ids(&visible_file), [file_id]);
+    assert_eq!(
+        visible_file.objects[0].record,
+        final_result.objects[0].record
+    );
+    let workspace = service
+        .get_workspace(access(), workspace_id)
+        .expect("the workspace remains visible");
+    assert_eq!(workspace.objects, [page_id]);
     drop(service);
 
     let mut service =
