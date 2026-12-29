@@ -142,9 +142,10 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                     guest.keys("tab", "tab", "tab", "tab", "ret")
                 wait_for_frame(guest, lambda frame: terminal_row(frame, font, "nsh>"),
                                "Terminal did not open")
-                command(guest, "echo terminal-ready")
-                wait_for_frame(guest, lambda frame: terminal_row(frame, font, "  terminal-ready", exact=True),
-                               "Terminal did not show the command result")
+                witness = "terminal-ready" if boot == 1 else "terminal-reopened"
+                command(guest, f"echo {witness}")
+                wait_for_frame(guest, lambda frame: terminal_row(frame, font, f"  {witness}", exact=True),
+                               f"Terminal did not show the command result during {phase}")
                 if boot == 1:
                     command(guest, f"mkdir {ITEM}")
                 command(guest, "ls")

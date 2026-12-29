@@ -118,7 +118,6 @@ class TerminalInputTests(unittest.TestCase):
         ink, paper = bytes((25, 37, 43)), bytes((232, 239, 239))
         desktop = desktop_frame(ink, paper)
         prompt = frame([(4, subject.INK, "nsh>")])
-        echoed = frame([(16, subject.INK, "  terminal-ready")])
         listed = frame([(28, subject.INK, f"  {subject.ITEM}/")])
         for route in ("keyboard", "pointer"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as work:
@@ -129,9 +128,13 @@ class TerminalInputTests(unittest.TestCase):
                 (bundle / "data-template.raw").write_bytes(template)
                 identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
                 guests = [Mock(), Mock()]
-                for guest in guests:
+                for guest, output in zip(guests, ("terminal-ready", "terminal-reopened")):
                     guest.boot_media.return_value = ["system", "data"]
-                    guest.ppm_frame.side_effect = [desktop, prompt, echoed, listed, desktop]
+                    echoed = frame([(16, subject.INK, f"  {output}")])
+                    frames = [desktop, prompt, echoed, listed, desktop]
+                    if output == "terminal-reopened":
+                        frames.insert(2, frame([(16, subject.INK, "  terminal-ready")]))
+                    guest.ppm_frame.side_effect = frames
 
                 data = scratch / "data.raw"
 
@@ -160,9 +163,10 @@ class TerminalInputTests(unittest.TestCase):
                     call("echo terminal-ready"), call(f"mkdir {subject.ITEM}"), call("ls"), call("exit"),
                 ])
                 self.assertEqual(guests[1].type.call_args_list, [
-                    call("echo terminal-ready"), call("ls"), call("exit"),
+                    call("echo terminal-reopened"), call("ls"), call("exit"),
                 ])
-                for guest in guests:
+                for guest, expected_frames in zip(guests, (5, 6)):
+                    self.assertEqual(guest.ppm_frame.call_count, expected_frames)
                     guest.stop.assert_called_once_with()
                     keys = [call("ret")] * guest.type.call_count
                     if route == "pointer":
