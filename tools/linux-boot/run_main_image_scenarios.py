@@ -276,7 +276,9 @@ def desktop_ascii_glyphs() -> dict[str, tuple[int, ...]]:
     fallbacks = (source / "font_japanese_generated.rs").read_text().split(
         "const ASCII_FALLBACK_GLYPHS:", 1
     )[1].split("];", 1)[0]
-    primary = (source / "font.rs").read_text().split("static NAGI_FONT_GLYPHS:", 1)[1].split("];", 1)[0]
+    primary_declaration = (source / "font.rs").read_text().split("static NAGI_FONT_GLYPHS:", 1)[1]
+    # The nested array type includes "];" before the initializer begins.
+    primary = primary_declaration.split(" = [", 1)[1].split("];", 1)[0]
     def hex_values(rows: str) -> tuple[int, ...]:
         return tuple(int(row, 16) for row in re.findall(r"0x[0-9a-f]+", rows))
 
