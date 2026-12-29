@@ -31,6 +31,23 @@ Owners check the outstanding request against the returned IDs before resolving
 the resource. An unlisted ID receives the usual refusal regardless of its
 existence.
 
+## Home client
+
+Home searches the Files and Notes targets whose apps are in the Desktop
+owner's installed and launchable list. It shows local app results while the
+owner searches. Only the reply for the current query can add resource rows.
+The row uses a local display key and retains the target and opaque token from
+that reply for the selection request. It displays an unavailable target
+without a reason. Starting another query or closing Search clears the rows
+and their tokens.
+
+The Home client keeps the newest unsent query while one search is in flight.
+An explicit open may overtake a search that has not started replying. The
+client observes queued opens during bounded reads and finishes reading any
+reply frame already in progress before sending another request. The channel
+still correlates replies and discards the answer to an overtaken search.
+The Desktop and resource owners authorize the operation and perform the open.
+
 ## Scope and verification
 
 This change gives the existing Search response a fixed destination mapping.
