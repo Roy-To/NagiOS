@@ -60,12 +60,11 @@ impl SearchIndexRefresh {
         {
             return false;
         }
-        self.dirty = false;
         self.last_attempt = Some(now);
         true
     }
     fn finish(&mut self, result: &io::Result<()>) {
-        self.dirty |= result.as_ref().err().is_some_and(|error| {
+        self.dirty = result.as_ref().err().is_some_and(|error| {
             matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
@@ -442,11 +441,25 @@ fn refresh_search_index(
         OwnerScopedSandboxProvider::new(root.owner_only_scope()),
         LinuxUserFilesAuthorizer,
     );
-    let inventory = FilesSearchProvider::default()
-        .capture_durable_index(&mut service, index::MAX_INDEX_ENTRIES, &mut || {
-            check_active().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable))
+    let mut stopped = None;
+    let inventory = FilesSearchProvider::default().capture_durable_index(
+        &mut service,
+        index::MAX_INDEX_ENTRIES,
+        &mut || {
+            check_active().map_err(|error| {
+                stopped = Some(error);
+                FilesError::new(FilesErrorKind::ProviderUnavailable)
+            })
+        },
+    );
+    let inventory = inventory.map_err(|error| {
+        stopped.unwrap_or_else(|| match error.kind {
+            FilesErrorKind::Conflict | FilesErrorKind::NotFound | FilesErrorKind::NotDirectory => {
+                io::Error::new(io::ErrorKind::WouldBlock, error)
+            }
+            _ => io::Error::other(error),
         })
-        .map_err(io::Error::other)?;
+    })?;
     let records = index::inventory_records(inventory)?;
     session
         .with_live_session_effect(|| {
@@ -654,6 +667,7 @@ mod tests {
         assert!(!refresh.start_after_search(&empty, false, now));
         assert!(!refresh.start_after_search(&Reply::Rejected, true, now));
         assert!(refresh.start_after_search(&empty, true, now));
+        refresh.finish(&Ok(()));
 
         refresh.note_mutation(&Reply::Conflict);
         refresh.note_mutation(&Reply::Rejected);
@@ -663,6 +677,7 @@ mod tests {
         refresh.note_mutation(&Reply::ReconciliationRequired);
         assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL / 2));
         assert!(refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
+        refresh.finish(&Ok(()));
         assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL * 2));
     }
 
@@ -683,8 +698,13 @@ mod tests {
         assert!(!refresh.start_after_search(&Reply::Rejected, true, now + INDEX_REFRESH_INTERVAL));
         assert!(refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL));
 
-        refresh.finish(&Err(io::ErrorKind::PermissionDenied.into()));
+        refresh.finish(&Ok(()));
         assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 2));
+
+        refresh.note_mutation(&Reply::Trashed { id: "trash".into() });
+        assert!(refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 2));
+        refresh.finish(&Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 3));
     }
 
     #[test]

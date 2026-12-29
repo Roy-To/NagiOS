@@ -281,7 +281,11 @@ fn reopen_index(
 }
 
 fn index_storage_error(error: BackendError) -> io::Error {
-    io::Error::other(format!("Files search index: {error:?}"))
+    let kind = match error {
+        BackendError::RecoveryRequired => io::ErrorKind::Interrupted,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("Files search index: {error:?}"))
 }
 
 struct FilesIndexSnapshot<'index>(FilesSearchIndexView<'index>);
