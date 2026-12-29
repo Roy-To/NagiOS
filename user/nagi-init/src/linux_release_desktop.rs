@@ -2920,7 +2920,7 @@ mod tests {
 
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
     #[test]
-    fn a_new_home_launch_reads_the_current_startable_package_inventory() {
+    fn installed_apps_lists_only_current_startable_packages() {
         use super::installed_apps;
         use nagi_init_package_provider::package_trust::{
             InstalledPackageInventory, InventoryReadError, PackageSecurityProvider,
