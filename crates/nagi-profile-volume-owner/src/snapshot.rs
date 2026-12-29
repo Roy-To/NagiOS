@@ -253,6 +253,41 @@ impl SnapshotStorage for DirectoryFdSnapshotStorage {
 }
 
 impl DirectoryFdSnapshotStorage {
+    /// Read a policy only after confirming its publication on this directory.
+    /// An instance with an uncertain write must be reopened by its owner.
+    pub(crate) fn read_confirmed(
+        &self,
+        key: ObjectId,
+    ) -> Result<Option<Snapshot>, SnapshotStorageError> {
+        self.with_confirmed_snapshot(key, |snapshot| snapshot)
+    }
+
+    pub(crate) fn with_confirmed_snapshot<R>(
+        &self,
+        key: ObjectId,
+        effect: impl FnOnce(Option<Snapshot>) -> R,
+    ) -> Result<R, SnapshotStorageError> {
+        if self.fenced {
+            return Err(SnapshotStorageError::Unavailable);
+        }
+        let _directory_lock = lock_root(
+            &self.root,
+            &self.root_identity,
+            FlockOperation::LockExclusive,
+        )?;
+        self.validate_namespace()?;
+        fsync(&self.root).map_err(|_| SnapshotStorageError::Unavailable)?;
+        self.validate_namespace()?;
+        let snapshot = read_snapshot(
+            &self.root,
+            &self.root_identity,
+            key,
+            self.max_snapshot_bytes,
+            self.notes_compatible,
+        )?;
+        Ok(effect(snapshot))
+    }
+
     fn validate_namespace(&self) -> Result<(), SnapshotStorageError> {
         require_root_identity(&self.root, &self.root_identity)?;
         require_untainted(&self.root)?;
@@ -1920,6 +1955,10 @@ mod tests {
             }
         );
         assert_eq!(writer.read(key).unwrap(), Some(visible.clone()));
+        assert_eq!(
+            writer.read_confirmed(key),
+            Err(SnapshotStorageError::Unavailable)
+        );
 
         drop(writer);
         let mut reopened = DirectoryFdSnapshotStorage::new(directory.duplicate_root()).unwrap();
@@ -1929,7 +1968,7 @@ mod tests {
                 current_revision: Some(visible.revision),
             }
         );
-        assert_eq!(reopened.read(key).unwrap(), Some(visible));
+        assert_eq!(reopened.read_confirmed(key).unwrap(), Some(visible));
     }
 
     #[test]
