@@ -868,6 +868,35 @@ mod tests {
                 id: app_id.to_owned()
             }
         );
+        end.reply(&mut pid_one, &HomeResult::OpenRefused).unwrap();
+        assert_eq!(receive(&mut session), None);
+        assert!(session.settle().is_some());
+        assert!(session.search.is_none());
+        let home = session.home.frame();
+        assert!(home.rows[0].selected);
+        assert_eq!(
+            home.status,
+            LocalizationCatalog.resolve("home.open_refused", Locale::EnUs)
+        );
+        assert!(
+            !session.owner.as_ref().unwrap().is_waiting(),
+            "a refusal must not automatically queue another launch"
+        );
+
+        assert_eq!(
+            session.apply_to_home(Press::Navigation(KeyCode::Enter)),
+            None
+        );
+        assert!(
+            session.owner.as_ref().unwrap().is_waiting(),
+            "Enter must queue a fresh launch"
+        );
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: app_id.to_owned()
+            }
+        );
         end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
         assert_eq!(receive(&mut session), Some(SessionEnd::Opened));
         assert!(!session.owner.take().unwrap().finish());

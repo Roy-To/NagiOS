@@ -534,6 +534,10 @@ fn fitting_start(value: &str, width: i32) -> &str {
 /// The parts of a one-line field to show before and after the caret: as much as
 /// fits, with some of the text after the caret where there is any.
 fn around_caret(text: &str, caret: usize, room: i32) -> (&str, &str) {
+    let mut caret = caret.min(text.len());
+    while !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
     let (before, after) = text.split_at(caret);
     let ahead = width_of(after).min(room / 3);
     let before = fitting_end(before, room - ahead);
