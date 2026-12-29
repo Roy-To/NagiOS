@@ -54,10 +54,13 @@ jobs:
           RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
         run: |
           log="$RUNNER_TEMP/release-desktop.log"
-          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
-            --locked --release --target x86_64-unknown-linux-gnu --no-default-features \
-            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app \
-            --bin nagi-init -- --color never \
+          desktop_test=(
+            cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml
+            --locked --release --target x86_64-unknown-linux-gnu --no-default-features
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app
+            --bin nagi-init
+          )
+          "${desktop_test[@]}" -- --color never \
             linux_init::linux_release_desktop:: \
             linux_init::linux_startup_stop:: \
             profile_volume_notes_owner:: \
@@ -97,6 +100,7 @@ jobs:
             "$desktop::settings_owner::tests::nothing_is_mirrored_without_a_valid_stored_locale"
             "$desktop::settings_owner::tests::a_closing_desktop_does_not_leave_a_mirror_waiting"
             "$desktop::settings_owner::tests::malformed_requests_close_the_channel"
+            "$desktop::files_owner::index::files_index_slot_names_are_disjoint_and_bounded"
           )
           missing=0
           for name in "${expected[@]}"; do
@@ -105,7 +109,35 @@ jobs:
               missing=1
             fi
           done
-          exit "$missing"
+          test "$missing" -eq 0
+
+          build_receipt="$RUNNER_TEMP/files-index-desktop-build.jsonl"
+          "${desktop_test[@]}" --no-run --message-format=json > "$build_receipt"
+          binary="$(python3 - "$build_receipt" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as receipt:
+              test_binaries = [
+                  record["executable"]
+                  for record in map(json.loads, receipt)
+                  if record.get("reason") == "compiler-artifact"
+                  and record.get("executable")
+                  and record["target"]["name"] == "nagi-init"
+                  and record["profile"]["test"]
+              ]
+          if len(test_binaries) != 1:
+              raise SystemExit("expected exactly one nagi-init test executable")
+          print(test_binaries[0])
+          PY
+          )"
+          test -x "$binary"
+          selector="$desktop::files_owner::index::files_index_reopens_the_committed_search_generation_under_a_new_lock"
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/nagi-files-index-owner.XXXXXX")"
+          trap 'rmdir -- "$fixture_dir" 2>/dev/null || true' EXIT
+          owner_log="$RUNNER_TEMP/files-index-owner.log"
+          sudo env TMPDIR="$fixture_dir" "$binary" --color never --ignored --exact "$selector" | tee "$owner_log"
+          test "$(grep -Fxc "test $selector ... ok" "$owner_log")" -eq 1
 
   storage-and-identity:
     runs-on: ubuntu-24.04
