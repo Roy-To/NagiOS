@@ -97,7 +97,8 @@ impl FilesSearchProvider {
             }
             match service.observe_durable_resource(&candidate.location) {
                 Ok((entry, resource_id))
-                    if entry.child_location() == candidate.location
+                    if entry.id == candidate.resource_id
+                        && entry.child_location() == candidate.location
                         && matches!(entry.kind, EntryKind::File | EntryKind::Folder)
                         && matches_query(&entry, &candidate.location, &query) =>
                 {

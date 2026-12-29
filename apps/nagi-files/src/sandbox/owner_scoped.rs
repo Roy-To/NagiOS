@@ -2329,6 +2329,64 @@ mod tests {
 
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_durable_search_does_not_substitute_a_same_name_replacement() {
+        use crate::{CapabilityRight, FilesSearchProvider};
+
+        let name = Path::new("report.txt");
+        with_owner_scoped_root(
+            |_, root| root.create_file_new(name, b"original").map(|_| ()),
+            |root| {
+                let grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                with_files_service(root, grants, |files| {
+                    let directory = Location::root();
+                    let search = FilesSearchProvider::default();
+                    let mut ranking_checks = 0;
+                    let original = search
+                        .search_cancellable(files, &directory, "report", 1, &mut || {
+                            ranking_checks += 1;
+                            Ok(())
+                        })
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+
+                    let mut checks = 0;
+                    let found = search
+                        .search_durable(files, &directory, "report", 1, &mut || {
+                            checks += 1;
+                            // The initial live check and the traversal have completed.
+                            if checks == ranking_checks + 2 {
+                                root.with_active_root(|view| {
+                                    view.rename_without_replacement(name, Path::new("original"))?;
+                                    view.create_file_new(name, b"replacement")?;
+                                    Ok::<_, io::Error>(())
+                                })
+                                .unwrap()
+                                .unwrap();
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert!(found.is_empty());
+                    let replacement = files.metadata(&original.location).unwrap();
+                    assert_ne!(replacement.id, original.resource_id);
+                    let fresh = search
+                        .search_durable(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(fresh.len(), 1);
+                    assert_eq!(
+                        files.verify_durable_resource(&original.location, fresh[0].resource_id)
+                            .unwrap()
+                            .id,
+                        replacement.id
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_search_filters_denied_matches_without_indexing_payload() {
         use crate::owner_channel::{Reference, Reply, Request};
         use crate::{CapabilityGrant, CapabilityRight, FilesSearchProvider};
