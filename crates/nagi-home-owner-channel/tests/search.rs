@@ -125,6 +125,46 @@ fn kind_of<T: std::fmt::Debug>(result: io::Result<T>, case: &str) -> ErrorKind {
 }
 
 #[test]
+fn resource_open_names_the_target_and_opaque_object_in_its_own_version() {
+    let operation = HomeOperation::OpenSearchObject {
+        target: Notes,
+        object_id: "note-07".into(),
+    };
+    let mut home = HomeEnd::new();
+    let mut owner = OwnerEnd::new();
+    let mut request = Vec::new();
+    home.send(&mut request, &operation).unwrap();
+    let expected = json!({
+        "version": 3, "request_id": 1, "operation": "open_search_object",
+        "target": "notes", "object_id": "note-07"
+    });
+    assert_eq!(messages(&request), [expected.clone()]);
+    assert_eq!(owner.receive(&mut Cursor::new(request)).unwrap(), operation);
+    let mut reply = Vec::new();
+    owner.reply(&mut reply, &HomeResult::OpenRefused).unwrap();
+    assert_eq!(
+        messages(&reply),
+        [json!({"version": 3, "request_id": 1, "result": "open_refused"})]
+    );
+    assert_eq!(
+        home.receive(&mut Cursor::new(reply)).unwrap(),
+        Some(HomeResult::OpenRefused)
+    );
+
+    for (field, value) in [
+        ("version", json!(1)),
+        ("target", json!("calendar")),
+        ("object_id", json!("notes/1")),
+        ("object_id", json!("")),
+        ("app_id", json!("org.nagi.files")),
+    ] {
+        let mut invalid = expected.clone();
+        invalid[field] = value;
+        assert_eq!(kind_of(receive(&invalid), field), ErrorKind::InvalidData);
+    }
+}
+
+#[test]
 fn search_results_cannot_select_another_apps_owner() {
     for (kind, target, wrong_owner) in [
         (File, Files, "org.nagi.notes"),
