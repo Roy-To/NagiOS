@@ -193,7 +193,7 @@ fn scrollback_view_scrolls_and_returns_to_bottom_on_new_output() {
     assert_eq!(texts(&scrollback), ["7", "8", "9"]);
     scrollback.scroll_up(5, 3);
     assert_eq!(texts(&scrollback), ["2", "3", "4"]);
-    scrollback.scroll_up(100, 3);
+    scrollback.scroll_up(usize::MAX, 3);
     assert_eq!(texts(&scrollback), ["0", "1", "2"]);
     scrollback.scroll_down(1);
     assert_eq!(texts(&scrollback), ["1", "2", "3"]);

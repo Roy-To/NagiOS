@@ -106,8 +106,9 @@ impl DirWorkspace {
         Self { root }
     }
 
-    /// The host path, refusing any existing component that is a link.
+    /// Maps a logical path into the area and refuses links along that path.
     fn host(&self, path: &str) -> Result<PathBuf> {
+        let path = resolve("/", path)?;
         let mut host = self.root.clone();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             host.push(part);

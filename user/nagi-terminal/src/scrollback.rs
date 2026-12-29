@@ -86,7 +86,7 @@ impl Scrollback {
 
     /// Scrolls toward older rows, stopping at `max_offset` rows from the bottom.
     pub fn scroll_up_to(&mut self, rows: usize, max_offset: usize) {
-        self.offset = (self.offset + rows).min(max_offset);
+        self.offset = self.offset.saturating_add(rows).min(max_offset);
     }
 
     /// Keeps the offset at or below `max_offset`, for when the view changes size.

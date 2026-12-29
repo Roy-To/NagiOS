@@ -58,6 +58,16 @@ fn logical_root_maps_to_the_area_and_not_its_parent() {
 }
 
 #[test]
+fn directory_workspace_applies_logical_path_rules() {
+    let root = TempRoot::new();
+    let ws = root.workspace();
+    ws.create_dir("/docs").unwrap();
+    ws.create_file("/docs/note.txt").unwrap();
+    assert_eq!(ws.kind("/docs/./note.txt"), Ok(Some(EntryKind::File)));
+    assert_eq!(ws.kind(&"x/".repeat(40)), Err(WorkspaceError::PathTooLong));
+}
+
+#[test]
 fn files_and_folders_are_created_listed_and_removed() {
     let root = TempRoot::new();
     let ws = root.workspace();
