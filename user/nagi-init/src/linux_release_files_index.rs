@@ -356,16 +356,19 @@ fn files_index_projects_private_owner_metadata_and_rejects_duplicate_entries() {
 #[ignore = "requires a root-owned Linux Files Data fixture"]
 fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     use nagi_model::{AppSessionId, ObjectId, UserId};
-    use nagi_profile_volume_notes_owner::{AppStorageKind, ProfileVolumeAppOwner};
+    use nagi_profile_volume_notes_owner::{
+        AppStorageKind, ProfileFilesRoot, ProfileVolumeAppOwner,
+    };
     use rustix::fs::{statx, AtFlags, StatxFlags};
     use std::fs::{self, DirBuilder, File};
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
 
-    struct FixtureVisibility;
+    #[derive(Clone, Copy)]
+    struct FixtureVisibility(AppSessionId);
     impl VisibilityFilter for FixtureVisibility {
         fn can_read_object(&self, access: AccessContext, _: &MetadataRecord) -> bool {
-            access.app_id == Some(AppId(1))
+            access.app_id == Some(AppId(1)) && access.app_session_id == Some(self.0)
         }
 
         fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
@@ -383,22 +386,27 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     let path = std::env::temp_dir().join(format!("nagi-files-index-data-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&path).unwrap();
     let fixture = Fixture(path);
-    let data = File::open(&fixture.0).unwrap();
-    let mount = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
-        .unwrap()
-        .stx_mnt_id;
-    let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
-    owner
-        .attach_linux_profile(
-            &data,
-            mount,
-            &[0x73; 32],
-            UserId(73),
-            "profile",
-            "principal",
-        )
-        .unwrap();
-    let root = owner.issue_files_root().unwrap();
+    fn attach(path: &Path) -> (ProfileVolumeAppOwner, ProfileFilesRoot) {
+        let data = File::open(path).unwrap();
+        let mount = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .unwrap()
+            .stx_mnt_id;
+        let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
+        owner
+            .attach_linux_profile(
+                &data,
+                mount,
+                &[0x73; 32],
+                UserId(73),
+                "profile",
+                "principal",
+            )
+            .unwrap();
+        let root = owner.issue_files_root().unwrap();
+        (owner, root)
+    }
+
+    let (initial_owner, root) = attach(&fixture.0);
     let owner_id = root
         .with_active_root(|root| {
             root.create_file_new(Path::new("first name"), b"indexed file")?;
@@ -468,16 +476,35 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         limit: 1,
         ..SearchQuery::default()
     };
-    let allowed = AccessContext::for_application(AppId(1), AppSessionId(2));
-    let denied = AccessContext::for_application(AppId(2), AppSessionId(3));
-    let reopened = root
+    let previous_session = AppSessionId(1);
+    let resumed_session = AppSessionId(2);
+    let before_restart = root
         .with_active_root(|root| {
-            read_committed_candidates(&root, allowed, &query, FixtureVisibility)
+            read_committed_candidates(
+                &root,
+                AccessContext::for_application(AppId(1), previous_session),
+                &query,
+                FixtureVisibility(previous_session),
+            )
         })
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(reopened.generation, 2);
+    assert_eq!(before_restart.generation, 2);
+
+    drop(root);
+    drop(initial_owner);
+    let (_resumed_owner, root) = attach(&fixture.0);
+    let visibility = FixtureVisibility(resumed_session);
+    let allowed = AccessContext::for_application(AppId(1), resumed_session);
+    let denied = AccessContext::for_application(AppId(2), resumed_session);
+    let stale = AccessContext::for_application(AppId(1), previous_session);
+    let reopened = root
+        .with_active_root(|root| read_committed_candidates(&root, allowed, &query, visibility))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened, before_restart);
     assert_eq!(
         reopened.references,
         vec![IndexedFilesReference {
@@ -493,9 +520,11 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         })
         .unwrap()
         .unwrap();
-    assert!(
-        present.is_some(),
-        "the indexed candidate still names the live Files entry"
+    assert_eq!(
+        present
+            .expect("the persisted candidate names the live entry")
+            .kind,
+        nagi_profile_volume_notes_owner::FilesRootEntryKind::RegularFile
     );
 
     let mut files = FilesService::new(
@@ -519,10 +548,16 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     );
     assert!(live_checks > 1);
 
+    let stale = root
+        .with_active_root(|root| read_committed_candidates(&root, stale, &query, visibility))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale.generation, 2);
+    assert!(stale.references.is_empty());
+
     let denied = root
-        .with_active_root(|root| {
-            read_committed_candidates(&root, denied, &query, FixtureVisibility)
-        })
+        .with_active_root(|root| read_committed_candidates(&root, denied, &query, visibility))
         .unwrap()
         .unwrap()
         .unwrap();
@@ -540,7 +575,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     root.with_active_root(|root| {
         let baseline = read_index_baseline(&root)?;
         commit_index_records(&root, &baseline, [], || Ok(()))?;
-        let empty = read_committed_candidates(&root, allowed, &query, FixtureVisibility)?.unwrap();
+        let empty = read_committed_candidates(&root, allowed, &query, visibility)?.unwrap();
         assert_eq!(empty.generation, 3);
         assert!(empty.references.is_empty());
         Ok::<_, io::Error>(())
