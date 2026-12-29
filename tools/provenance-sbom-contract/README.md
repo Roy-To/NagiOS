@@ -165,3 +165,27 @@ Linux-target CLI files. Linux execution and the full unsigned product build
 still require separate verification.
 
 Host validation does not activate runtime features or satisfy the M30 release gate.
+
+### Linux-target PID 1 confirmation
+
+The same checkout procedure also reproduced the normal development-image PID 1
+at source `3363b5fff99b07254593fcb83d0dc44779566a19`. Each of two
+independently created clean checkouts occupied the same absolute path. Each
+build used a fresh Cargo target directory, the pinned nightly, and the tracked
+public boot catalog key. Both x86-64 Linux musl ELFs were 5,328,256 bytes and
+matched byte for byte, with SHA-256
+`0a92343535da10fbdf32580bcd8f5faf1389879a1b12f09fe6e1bc4a174b15c0`.
+
+For the PID 1 build, use the pinned revision's `PID1_FEATURES` and
+`PID1_CFGS` in
+[`build_main_image.py`](../linux-boot/build_main_image.py). In the build
+subshell above, invoke `cargo rustc` with `--manifest-path
+user/nagi-init/Cargo.toml --bin nagi-init --release --locked --offline
+--target x86_64-unknown-linux-musl --no-default-features`, followed by
+`--features` with `PID1_FEATURES` and one `--cfg` per `PID1_CFGS` entry
+after `--`. Set `NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY` to
+`$checkout/release/linux-0.1/public/ed25519.raw`. Compare the two
+`x86_64-unknown-linux-musl/release/nagi-init` files.
+
+This comparison covers the PID 1 executable. The kernel, signed boot bundle,
+System image, and release execution require separate evidence.
