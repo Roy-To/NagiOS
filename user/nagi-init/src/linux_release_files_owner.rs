@@ -1,6 +1,7 @@
 //! PID 1 side of the Files-only channel handed to one exact C3 child.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -14,9 +15,9 @@ use std::time::{Duration, Instant};
 use libnagi::launch::LaunchRecord;
 use nagi_files::{
     owner_channel::{self as wire, Reply, Request},
-    Actor, CapabilityAuthorizer, CapabilityRequest, CapabilityRight, FilesError, FilesErrorKind,
-    FilesSearchProvider, FilesService, FilesystemProvider, Location, OwnerScopedSandboxProvider,
-    PermissionDecision, ResourceId,
+    Actor, CapabilityAuthorizer, CapabilityRequest, CapabilityRight, DurableResourceId, FilesError,
+    FilesErrorKind, FilesSearchProvider, FilesService, FilesystemProvider, Location,
+    OwnerScopedSandboxProvider, PermissionDecision, ResourceId,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_profile_volume_notes_owner::FilesRootScope;
@@ -31,6 +32,7 @@ mod index;
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const INDEX_HINT_BUDGET: Duration = Duration::from_millis(25);
 
 struct SearchIndexRefresh {
     dirty: bool,
@@ -189,7 +191,7 @@ fn serve(
         dirty: true,
         last_attempt: None,
     };
-    let mut index_hints = None;
+    let mut index_hints: Option<BTreeMap<Location, DurableResourceId>> = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -235,24 +237,6 @@ fn serve(
                 let deadline = Instant::now() + TRANSFER_BUDGET;
                 searchable_query = query.len() <= wire::MAX_SEARCH_QUERY_BYTES
                     && query.chars().any(|character| !character.is_whitespace());
-                if index_hints.is_none() && searchable_query && consent.allowed().is_ok() {
-                    let owner = root.owner_only_scope();
-                    let read = session.as_app_session().with_live_session_effect(|| {
-                        check_child()?;
-                        channel_is_live(channel)?;
-                        consent.with_declarations(|| consent.allowed())?;
-                        owner
-                            .with_files_root(|view| {
-                                index::read_search_hints(
-                                    &view,
-                                    consent.record.app_id,
-                                    consent.record.app_session_id,
-                                )
-                            })
-                            .map_err(|_| revoked())?
-                    });
-                    index_hints = Some(read.ok().and_then(Result::ok).unwrap_or_default());
-                }
                 wire::dispatch_search_with_index_hints(
                     &mut service,
                     &query,
@@ -355,7 +339,34 @@ fn serve(
                 Err(error) => return Err(error),
             }
         }
-        if index_refresh.start_after_search(&reply, eligible_search, Instant::now()) {
+        if eligible_search && search_results && index_hints.is_none() {
+            // Load optional hints only after the existing reply is sent.
+            // A queued request takes priority, and late hints are discarded.
+            let pending = || channel_has_input(channel).unwrap_or(true);
+            let hints = load_idle_search_hints(pending, Instant::now, || {
+                let owner = root.owner_only_scope();
+                let read = session.as_app_session().with_live_session_effect(|| {
+                    check_child()?;
+                    channel_is_live(channel)?;
+                    consent.with_declarations(|| consent.allowed())?;
+                    owner
+                        .with_files_root(|view| {
+                            index::read_search_hints(
+                                &view,
+                                consent.record.app_id,
+                                consent.record.app_session_id,
+                            )
+                        })
+                        .map_err(|_| revoked())?
+                });
+                read.ok().and_then(Result::ok)
+            });
+            index_hints = Some(hints.unwrap_or_default());
+        }
+        if eligible_search
+            && !channel_has_input(channel).unwrap_or(true)
+            && index_refresh.start_after_search(&reply, eligible_search, Instant::now())
+        {
             // Keep the reply independent of index maintenance. Mutations
             // coalesce until a later authorized search, even when it has no hits.
             let deadline = Instant::now() + TRANSFER_BUDGET;
@@ -384,6 +395,19 @@ fn serve(
             }
         }
     }
+}
+
+fn load_idle_search_hints<T>(
+    input_pending: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    load: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if input_pending() {
+        return None;
+    }
+    let deadline = now() + INDEX_HINT_BUDGET;
+    let hints = load()?;
+    (now() < deadline && !input_pending()).then_some(hints)
 }
 
 fn refresh_search_index(
@@ -514,9 +538,13 @@ fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
 }
 
 fn channel_is_live(channel: &UnixStream) -> io::Result<()> {
+    channel_has_input(channel).map(|_| ())
+}
+
+fn channel_has_input(channel: &UnixStream) -> io::Result<bool> {
     let mut fd = libc::pollfd {
         fd: channel.as_raw_fd(),
-        events: 0,
+        events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: the channel remains owned for the duration of this zero-time poll.
@@ -527,7 +555,7 @@ fn channel_is_live(channel: &UnixStream) -> io::Result<()> {
     if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         return Err(io::Error::from(io::ErrorKind::BrokenPipe));
     }
-    Ok(())
+    Ok(fd.revents & libc::POLLIN != 0)
 }
 
 fn wait_socket(channel: &UnixStream, child: &SpawnedProcessPidfd, event: i16) -> io::Result<bool> {
@@ -626,6 +654,48 @@ mod tests {
         assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL / 2));
         assert!(refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
         assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL * 2));
+    }
+
+    #[test]
+    fn files_index_hints_yield_to_queued_input_and_discard_late_reads() {
+        use std::cell::Cell;
+
+        let time = Cell::new(Instant::now());
+        let pending = Cell::new(true);
+        let called = Cell::new(false);
+        let read = || {
+            load_idle_search_hints(
+                || pending.get(),
+                || time.get(),
+                || {
+                    called.set(true);
+                    time.set(time.get() + INDEX_HINT_BUDGET);
+                    Some(42)
+                },
+            )
+        };
+        assert_eq!(read(), None);
+        assert!(!called.get());
+
+        pending.set(false);
+        assert_eq!(read(), None);
+        assert!(called.get());
+
+        assert_eq!(
+            load_idle_search_hints(
+                || pending.get(),
+                || time.get(),
+                || {
+                    pending.set(true);
+                    Some(42)
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            load_idle_search_hints(|| false, || time.get(), || Some(42)),
+            Some(42)
+        );
     }
 
     #[test]

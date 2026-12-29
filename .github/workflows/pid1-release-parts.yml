@@ -109,6 +109,7 @@ jobs:
             "$desktop::files_owner::index::files_index_candidate_requires_the_explicit_files_owner_reference"
             "$desktop::files_owner::index::files_index_projects_private_owner_metadata_and_rejects_duplicate_entries"
             "$desktop::files_owner::tests::files_index_refresh_coalesces_mutations_and_ignores_failed_changes"
+            "$desktop::files_owner::tests::files_index_hints_yield_to_queued_input_and_discard_late_reads"
           )
           missing=0
           for name in "${expected[@]}"; do
