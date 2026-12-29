@@ -61,9 +61,14 @@ class ActivityReadbackTests(unittest.TestCase):
 
             snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x00" + latest + b"\x01"))
             upgraded = read_activity_reference(profile)
-            self.assertEqual((upgraded.event_id, upgraded.notes_target),
-                             (reference.event_id, reference.notes_target))
+            self.assertEqual((upgraded.event_id, upgraded.notes_target), (1, "000000000000000b"))
             self.assertNotEqual(upgraded.snapshot_digest, reference.snapshot_digest)
+            snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x01" + latest + b"\x00"))
+            resumed = read_activity_reference(profile)
+            self.assertEqual((resumed.event_id, resumed.notes_target), (2, "000000000000000c"))
+            snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x01"))
+            with self.assertRaisesRegex(DataError, "no ordinary Notes edit"):
+                read_activity_reference(profile)
 
             for malformed in (
                 store(ACTIVITY_MAGIC + first, 0),
