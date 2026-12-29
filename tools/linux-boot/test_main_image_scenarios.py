@@ -155,6 +155,30 @@ def search_reply_frame(*lines):
     return b"P6\n320 200\n255\n" + pixels
 
 class FilesSearchConsentTests(unittest.TestCase):
+    def test_pixel_evidence_records_the_exact_saved_capture(self):
+        frame = search_prompt_frame()
+        guest = Mock()
+
+        def save_capture(path, *, require_stable, accept_unchanged):
+            self.assertTrue(require_stable and accept_unchanged)
+            path.write_bytes(frame)
+            return frame
+
+        guest.settle.side_effect = save_capture
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            scenario = scenarios.Scenario(output, output, "en")
+            self.assertEqual(
+                scenario.shot(guest, "confirm", "Confirmation", pixel_evidence=True),
+                frame,
+            )
+            filename = "01-confirm.ppm"
+            self.assertEqual((output / filename).read_bytes(), frame)
+            self.assertEqual(scenario.steps, [{
+                "step": "Confirmation", "screen": filename,
+                "sha256": hashlib.sha256(frame).hexdigest(),
+            }])
+
     def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
@@ -228,17 +252,28 @@ class FilesSearchConsentTests(unittest.TestCase):
         matched = search_reply_frame((heading, "Top search results"), (heading + 12, "m23-reboot"))
         for guest in (started, reopened):
             guest.boot_media.return_value = ["system", "data"]
-            guest.ppm_frame.side_effect = [
-                search_prompt_frame(), search_prompt_frame(156), matched, matched,
-            ]
-        return fixture, started, reopened, matched
+            guest.ppm_frame.side_effect = AssertionError("must judge the saved frame")
+        frames = {
+            f"{phase}-{stage}": frame
+            for phase in ("initial_boot", "same_data_reboot")
+            for stage, frame in (
+                ("confirm", search_prompt_frame()),
+                ("allow-focused", search_prompt_frame(156)),
+                ("confirm-closed", matched),
+                ("match", matched),
+            )
+        }
+        fixture.shot.side_effect = lambda guest, name, step, **options: frames.get(name, b"")
+        return fixture, started, reopened, matched, frames
 
     def test_reboot_requires_new_consent_and_reads_the_persisted_name(self):
-        fixture, started, reopened, _ = self.reboot_fixture()
+        fixture, started, reopened, _, _ = self.reboot_fixture()
         view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
         with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]) as readback:
             self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
         self.assertEqual(readback.call_count, 2)
+        validated = [call.kwargs for call in fixture.shot.call_args_list if call.kwargs]
+        self.assertEqual(validated, [{"pixel_evidence": True}] * 8)
         fixture.register.assert_called_once_with(started)
         self.assertEqual(fixture.boot.call_count, 2)
         self.assertEqual(fixture.verify_data_identity.call_count, 2)
@@ -249,7 +284,7 @@ class FilesSearchConsentTests(unittest.TestCase):
         })
 
     def test_reboot_recognizes_results_with_the_search_toolbar(self):
-        fixture, started, reopened, _ = self.reboot_fixture(search_controls=True)
+        fixture, started, reopened, _, _ = self.reboot_fixture(search_controls=True)
         view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
         with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]):
             self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
@@ -257,8 +292,8 @@ class FilesSearchConsentTests(unittest.TestCase):
             guest.stop.assert_called_once_with()
 
     def test_reboot_rejects_a_result_before_fresh_consent(self):
-        fixture, _, reopened, matched = self.reboot_fixture()
-        reopened.ppm_frame.side_effect = [matched]
+        fixture, _, reopened, matched, frames = self.reboot_fixture()
+        frames["same_data_reboot-confirm"] = matched
         view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
         with patch.object(scenarios, "read_files_inodes", return_value=view):
             with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
@@ -274,7 +309,7 @@ class FilesSearchConsentTests(unittest.TestCase):
             FilesInodeView(initial.profile_root, {}, initial.filesystem_uuid),
         ):
             with self.subTest(second=second):
-                fixture, _, reopened, _ = self.reboot_fixture()
+                fixture, _, reopened, _, _ = self.reboot_fixture()
                 with patch.object(scenarios, "read_files_inodes", side_effect=[initial, second]):
                     with self.assertRaisesRegex(scenarios.DataError, "Files consent reboot fixture"):
                         scenarios.files_search_consent_reboot(fixture)

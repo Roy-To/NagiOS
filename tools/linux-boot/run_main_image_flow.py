@@ -239,8 +239,9 @@ class Guest:
             time.sleep(0.15)
 
     def screen(self, path: Path) -> bytes:
+        image_format = "ppm" if path.suffix == ".ppm" else "png"
         qmp_command(self.socket, "screendump", 10,
-                    arguments={"filename": str(path), "format": "png"})
+                    arguments={"filename": str(path), "format": image_format})
         return path.read_bytes()
 
     def home_footer(self) -> tuple[int, int]:

@@ -13,6 +13,7 @@ Scenarios:
               the same Data disk after reopening the app.
   files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
   files-search-consent  check trusted Desktop confirmation across Files launches.
+  files-search-consent-reboot  repeat trusted confirmation on the same saved Data.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -98,10 +99,18 @@ class Scenario:
         self.boots += 1
         return Guest(self.bundle, self.run, self.boots)
 
-    def shot(self, guest: Guest, name: str, step: str) -> bytes:
+    def shot(self, guest: Guest, name: str, step: str, *, pixel_evidence: bool = False) -> bytes:
         number = len(self.steps) + 1
-        image = guest.settle(self.output / f"{number:02d}-{name}.png")
-        self.steps.append({"step": step, "screen": f"{number:02d}-{name}.png"})
+        extension = "ppm" if pixel_evidence else "png"
+        filename = f"{number:02d}-{name}.{extension}"
+        if pixel_evidence:
+            image = guest.settle(self.output / filename, require_stable=True, accept_unchanged=True)
+            self.steps.append({
+                "step": step, "screen": filename, "sha256": hashlib.sha256(image).hexdigest(),
+            })
+        else:
+            image = guest.settle(self.output / filename)
+            self.steps.append({"step": step, "screen": filename})
         return image
 
     def register(self, guest: Guest) -> None:
@@ -686,8 +695,8 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     media = {}
 
     def require_frame(guest: Guest, stage: str, predicate) -> None:
-        s.shot(guest, stage, "Files reboot consent evidence")
-        if not predicate(guest.ppm_frame()):
+        frame = s.shot(guest, stage, "Files reboot consent evidence", pixel_evidence=True)
+        if not predicate(frame):
             raise FlowError(f"missing Files consent reboot evidence at {stage}")
 
     def submit(guest: Guest) -> None:
