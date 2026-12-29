@@ -7,6 +7,9 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+[features]
+dev-bootstrap-interruption = []
+
 [dependencies]
 nagi-model = { path = "../../crates/nagi-model" }
 nagi-package = { path = "../nagi-package" }

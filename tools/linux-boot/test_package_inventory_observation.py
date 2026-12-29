@@ -12,7 +12,7 @@ from unittest.mock import patch
 from main_image_data import DataError
 from package_inventory_observation import (
     BASE_APPS, BOOTSTRAP_PAYLOAD, BOOTSTRAP_STAGE, package_receipt, read_installed_inventory,
-    require_inventory_readback, seed_bootstrap_residue,
+    require_inventory_readback, require_unpublished_bootstrap_index, seed_bootstrap_residue,
 )
 
 
@@ -149,6 +149,45 @@ class PackageInventoryObservationTests(unittest.TestCase):
         result["same_data_reboot"]["org.nagi.notes"]["generation"] += 1
         with self.assertRaisesRegex(ValueError, "changed after"):
             require_inventory_readback(result, include_home=False)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("mke2fs", "debugfs", "e2fsck")),
+                         "ext4 tools are required")
+    def test_unpublished_bootstrap_index_requires_exact_staged_bytes_and_no_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            image = root / "data.raw"
+            with image.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024)
+            subprocess.run(["mke2fs", "-q", "-t", "ext4", str(image)], check=True)
+            seed_bootstrap_residue(image)
+            directory = "/package-store"
+            stage = f"{directory}/{BOOTSTRAP_STAGE}"
+            lock = root / "empty"
+            lock.touch()
+            staged_index = root / "staged-index"
+
+            def write_lines(*commands):
+                script = root / "commands"
+                script.write_text("\n".join(commands) + "\n", encoding="ascii")
+                subprocess.run(["debugfs", "-w", "-f", str(script), str(image)],
+                               check=True, capture_output=True)
+
+            write_lines(f'write "{lock}" {directory}/.package-store.lock')
+            with self.assertRaisesRegex(DataError, "does not contain"):
+                require_unpublished_bootstrap_index(image)
+
+            header = bytes.fromhex("4e47504b4944583100000000")
+            staged_index.write_bytes(header + hashlib.sha256(header).digest())
+            write_lines(f"rm {stage}", f'write "{staged_index}" {stage}',
+                        f"sif {stage} uid 0", f"sif {stage} gid 0", f"sif {stage} mode 0100600")
+            before = hashlib.sha256(image.read_bytes()).digest()
+            require_unpublished_bootstrap_index(image)
+            self.assertEqual(hashlib.sha256(image.read_bytes()).digest(), before)
+
+            index = f"{directory}/package-digest-index.v1"
+            write_lines(f'write "{staged_index}" {index}')
+            with self.assertRaisesRegex(DataError, "only the staging file and lock"):
+                require_unpublished_bootstrap_index(image)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("mke2fs", "debugfs", "e2fsck")),
                          "ext4 tools are required")

@@ -44,6 +44,47 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(receipt["release_accepted"])
 
+    def test_package_interruption_completion_requires_the_cut_recovery_and_same_data(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "package_bootstrap_interrupt": True, **pins}
+            start = begin(path, source, "2" * 40, 121, 1)
+            (path / "started.json").write_text(json.dumps({**start, "extra": "not for the receipt"}))
+            media = {phase: ["system", "data"] for phase in (
+                "interrupted_boot", "initial_boot", "same_data_reboot",
+            )}
+            flags = {"index_staged_before_cut": True, "package_bootstrap_recovered": True,
+                     "same_data_inventory_preserved": True}
+            flow = {"scope": "development_package_bootstrap_interrupt", "source": source,
+                    "artifacts": pins, "passed": True, "release_accepted": False,
+                    "boot_media": media, **flags}
+            invalid = (
+                dict(flow, private_path="not for the receipt"),
+                dict(flow, source="3" * 40),
+                dict(flow, same_data_inventory_preserved=1),
+                dict(flow, boot_media={"initial_boot": ["system", "data"]}),
+                dict(flow, boot_media={**media, "same_data_reboot": ["file"]}),
+            )
+            for bad in invalid:
+                with self.assertRaises(ValueError):
+                    complete(path, 121, 1, "success", build, {"package-interrupt": bad}, pins,
+                             package_bootstrap_interrupt=True)
+            with self.assertRaises(ValueError):
+                complete(path, 121, 1, "success", build, {"package-interrupt": flow}, pins,
+                         include_home=True, package_bootstrap_interrupt=True)
+
+            receipt = complete(path, 121, 1, "success", build, {"package-interrupt": flow}, pins,
+                               package_bootstrap_interrupt=True)
+            self.assertNotIn("extra", receipt)
+            self.assertEqual(receipt["package_bootstrap_interrupt"], flags)
+            self.assertEqual(receipt["boot_media"], media)
+            self.assertEqual(receipt["guest_flows"], {"package-interrupt": True})
+            self.assertFalse(receipt["release_accepted"])
+
     def test_five_app_completion_requires_both_devices_per_app_in_both_locales(self):
         from copy import deepcopy
         from main_image_evidence import BUNDLE_FILES
