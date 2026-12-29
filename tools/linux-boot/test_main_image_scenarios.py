@@ -23,6 +23,91 @@ IDENTITY = {"source": SOURCE, "artifacts": {
 }}
 
 
+def search_prompt_frame(focused=28, *, capability_caption=True, button_y=105):
+    pixels = bytearray(bytes((255, 255, 255)) * 320 * 200)
+    focus = bytes((0, 116, 108))
+    ink = bytes((25, 37, 43))
+
+    def paint(x, y, rgb):
+        offset = (y * 320 + x) * 3
+        pixels[offset:offset + 3] = rgb
+
+    for x in range(focused, focused + 116):
+        paint(x, button_y, focus)
+        paint(x, button_y + 23, focus)
+    for y in range(button_y, button_y + 24):
+        paint(focused, y, focus)
+        paint(focused + 115, y, focus)
+    if capability_caption:
+        paint(30, 83, ink)
+    return b"P6\n320 200\n255\n" + pixels
+
+
+def search_reply_frame(*lines):
+    glyphs = scenarios.files_ascii_glyphs()
+    pixels = bytearray(bytes((243, 247, 247)) * 320 * 200)
+    for top, message in lines:
+        for cell, character in enumerate(message):
+            for y, row in enumerate(glyphs[character]):
+                for x in range(7):
+                    if row & (64 >> x):
+                        offset = ((top + y) * 320 + 6 + cell * 7 + x) * 3
+                        pixels[offset:offset + 3] = bytes((77, 94, 101))
+    return b"P6\n320 200\n255\n" + pixels
+
+class FilesSearchConsentTests(unittest.TestCase):
+    def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
+        deny = search_prompt_frame()
+        allow = search_prompt_frame(156)
+        self.assertTrue(scenarios.files_search_prompt(deny))
+        self.assertFalse(scenarios.files_search_prompt(deny, allow_focused=True))
+        self.assertTrue(scenarios.files_search_prompt(allow, allow_focused=True))
+        self.assertFalse(scenarios.files_search_prompt(allow))
+        for other in (
+            b"invalid",
+            search_prompt_frame(capability_caption=False),
+            search_prompt_frame(button_y=163),
+        ):
+            self.assertFalse(scenarios.files_search_prompt(other))
+
+    def scenario(self, *, matched=None, reopened=None):
+        fixture = Mock()
+        deny = search_prompt_frame()
+        allow = search_prompt_frame(156)
+        result = search_reply_frame((134, "Top search results"), (146, "m23-seed"))
+        rejected = search_reply_frame((146, "You do not have permission"))
+        empty = search_reply_frame((146, "No matching files or folders"))
+        fixture.boot.return_value.ppm_frame.side_effect = [
+            deny, rejected, deny, allow, result if matched is None else matched,
+            empty, result, deny if reopened is None else reopened,
+        ]
+        return fixture
+
+    def test_checks_deny_allow_once_and_confirm_again_after_reopen(self):
+        fixture = self.scenario()
+        self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
+        fixture.boot.assert_called_once_with()
+        fixture.boot.return_value.stop.assert_called_once_with()
+
+    def test_rejects_an_empty_result_when_the_query_text_is_visible(self):
+        empty = search_reply_frame((82, "m23-seed"), (134, "Top search results"))
+        fixture = self.scenario(matched=empty)
+        result = scenarios.files_search_consent(fixture)
+        self.assertFalse(result["M23.06 allowed search displays the fixture in the result row"])
+
+    def test_rejects_a_different_name_in_the_same_result_row(self):
+        other = search_reply_frame((134, "Top search results"), (146, "m23-reed"))
+        fixture = self.scenario(matched=other)
+        result = scenarios.files_search_consent(fixture)
+        self.assertFalse(result["M23.06 allowed search displays the fixture in the result row"])
+
+    def test_missing_reopened_prompt_fails_and_still_stops_the_guest(self):
+        fixture = self.scenario(reopened=b"invalid")
+        with self.assertRaisesRegex(scenarios.FlowError, "search-new-launch"):
+            scenarios.files_search_consent(fixture)
+        fixture.boot.return_value.stop.assert_called_once_with()
+
+
 class ScenarioEvidenceTests(unittest.TestCase):
     def test_files_move_requires_the_same_inode(self):
         source = "z-m23-source"
