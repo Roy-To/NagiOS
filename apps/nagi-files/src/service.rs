@@ -11,6 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_CONFIRMATIONS: usize = 1024;
 
+type SearchEntryRead<'a> =
+    dyn Fn(&Location, Option<DurableResourceId>) -> Result<FileEntry, FilesError> + 'a;
+
 struct CopyControl<'a> {
     cancellation: &'a CancellationToken,
     check_active: &'a mut dyn FnMut() -> Result<(), FilesError>,
@@ -236,16 +239,15 @@ where
     pub(crate) fn visit_search_entries(
         &mut self,
         location: &Location,
-        mut visit: impl FnMut(
-            FileEntry,
-            &dyn Fn(&Location) -> Result<FileEntry, FilesError>,
-        ) -> Result<(), FilesError>,
+        mut visit: impl FnMut(FileEntry, &SearchEntryRead<'_>) -> Result<(), FilesError>,
     ) -> Result<(), FilesError> {
         self.with_operation(|service| {
             service.ensure_available()?;
             service.authorize(CapabilityRight::Enumerate, location)?;
             service.provider.visit_entries(location, &mut |entry| {
-                visit(entry, &|child| service.metadata(child))
+                visit(entry, &|child, hint| {
+                    service.metadata_with_index_hint(child, hint)
+                })
             })
         })
     }
@@ -599,8 +601,21 @@ where
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
+        self.metadata_with_index_hint(location, None)
+    }
+
+    fn metadata_with_index_hint(
+        &self,
+        location: &Location,
+        hint: Option<DurableResourceId>,
+    ) -> Result<FileEntry, FilesError> {
         self.ensure_available()?;
         self.authorize(CapabilityRight::Read, location)?;
+        if let Some(id) = hint {
+            if let Ok(entry) = self.provider.verify_durable_resource(location, id) {
+                return Ok(entry);
+            }
+        }
         self.provider.metadata(location)
     }
 

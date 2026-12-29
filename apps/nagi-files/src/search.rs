@@ -50,7 +50,7 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, None)
+        self.search_inner(service, start, query, limit, None, &|_| None)
     }
 
     /// Uses the owner's streaming list path and returns no partial results if
@@ -67,7 +67,23 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, Some(check_active))
+        self.search_with_index_hints(service, start, query, limit, &|_| None, check_active)
+    }
+
+    pub(crate) fn search_with_index_hints<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<SearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        self.search_inner(service, start, query, limit, Some(check_active), index_hint)
     }
 
     /// Search through the existing bounded traversal, then observe each
@@ -147,7 +163,7 @@ impl FilesSearchProvider {
                 visited += 1;
                 if matches!(entry.kind, EntryKind::File | EntryKind::Folder) {
                     let child = entry.child_location();
-                    let current = metadata(&child)?;
+                    let current = metadata(&child, None)?;
                     if current.id != entry.id
                         || current.kind != entry.kind
                         || current.child_location() != child
@@ -285,6 +301,7 @@ impl FilesSearchProvider {
         query: &str,
         limit: usize,
         mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
+        index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
     ) -> Result<Vec<SearchRecord>, FilesError>
     where
         P: FilesystemProvider,
@@ -317,7 +334,7 @@ impl FilesSearchProvider {
 
                 let child = entry.child_location();
                 if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
-                    match metadata(&child) {
+                    match metadata(&child, index_hint(&child)) {
                         Ok(authorized_entry)
                             if authorized_entry.id == entry.id
                                 && authorized_entry.child_location() == child

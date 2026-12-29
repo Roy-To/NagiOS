@@ -153,6 +153,7 @@ fn serve(
         authorizer.clone(),
     );
     let mut index_refresh_attempted = false;
+    let mut index_hints = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -195,13 +196,45 @@ fn serve(
         let reply = wire::complete_request(request, check_child, |request| match request {
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
-                wire::dispatch_search(&mut service, &query, &mut || {
-                    if Instant::now() >= deadline {
-                        return Err(io::Error::from(io::ErrorKind::TimedOut));
-                    }
-                    check_listing()?;
-                    consent.request_if_needed()
-                })
+                if index_hints.is_none()
+                    && query.len() <= wire::MAX_SEARCH_QUERY_BYTES
+                    && query.chars().any(|character| !character.is_whitespace())
+                    && consent.allowed().is_ok()
+                {
+                    let owner = root.owner_only_scope();
+                    let read = session.as_app_session().with_live_session_effect(|| {
+                        check_child()?;
+                        channel_is_live(channel)?;
+                        consent.with_declarations(|| consent.allowed())?;
+                        owner
+                            .with_files_root(|view| {
+                                index::read_search_hints(
+                                    &view,
+                                    consent.record.app_id,
+                                    consent.record.app_session_id,
+                                )
+                            })
+                            .map_err(|_| revoked())?
+                    });
+                    index_hints = Some(read.ok().and_then(Result::ok).unwrap_or_default());
+                }
+                wire::dispatch_search_with_index_hints(
+                    &mut service,
+                    &query,
+                    &|location| {
+                        index_hints
+                            .as_ref()
+                            .and_then(|hints| hints.get(location))
+                            .copied()
+                    },
+                    &mut || {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        check_listing()?;
+                        consent.request_if_needed()
+                    },
+                )
             }
             Request::RequestPermanentDelete { trash_id } => {
                 let check_live = || {
@@ -314,7 +347,9 @@ fn serve(
                     replace()
                 })
             };
-            let _ = refresh_search_index(root, check_active, publish);
+            if refresh_search_index(root, check_active, publish).is_ok() {
+                index_hints = None;
+            }
         }
     }
 }

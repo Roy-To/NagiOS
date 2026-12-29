@@ -1,35 +1,31 @@
 //! Candidate adapter for the existing SearchService snapshot format and the
 //! reserved Files index directory. Its lifetime is bounded by the owner lock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 #[cfg(test)]
 use nagi_files::{
-    CapabilityAuthorizer, DurableResourceId, FilesError, FilesSearchProvider, FilesService,
-    FilesystemProvider, Location,
+    CapabilityAuthorizer, FilesError, FilesSearchProvider, FilesService, FilesystemProvider,
 };
-use nagi_files::{DurableSearchRecord, EntryKind};
-use nagi_model::{AppId, ObjectId};
+use nagi_files::{DurableResourceId, DurableSearchRecord, EntryKind, Location};
+use nagi_model::{AppId, AppSessionId, ObjectId};
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
-    encode_metadata_records, BackendError, GuestSnapshotBackend, MetadataRecord, ObjectKind,
-    SnapshotFile, SnapshotFileStore, SnapshotSlot, GUEST_FILE_BYTES,
+    encode_metadata_records, AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord,
+    ObjectKind, SearchQuery, SearchService, SnapshotFile, SnapshotFileStore, SnapshotSlot,
+    VisibilityFilter, VisibilityScope, Workspace, GUEST_FILE_BYTES,
 };
-#[cfg(test)]
-use nagi_search::{AccessContext, SearchQuery, SearchService, VisibilityFilter, Workspace};
 
 const FILES_DURABLE_ID: &str = "files.durable_id";
 pub(super) const MAX_INDEX_ENTRIES: usize = 32;
 
-#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 struct IndexedFilesReference {
     location: Location,
     owner_id: DurableResourceId,
 }
 
-#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 struct CommittedFilesCandidates {
     generation: u64,
@@ -60,9 +56,9 @@ impl CommittedFilesCandidates {
     }
 }
 
-#[cfg(test)]
 fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesReference> {
     if record.kind != ObjectKind::File
+        || record.visibility != VisibilityScope::Private
         || record.source_app != Some(AppId::from_identifier(b"org.nagi.files"))
     {
         return None;
@@ -75,10 +71,8 @@ fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesRefere
     Some(IndexedFilesReference { location, owner_id })
 }
 
-#[cfg(test)]
 struct FilesIndexVisibility<V>(V);
 
-#[cfg(test)]
 impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
     fn can_read_object(&self, access: AccessContext, record: &MetadataRecord) -> bool {
         self.0.can_read_object(access, record) && indexed_files_reference(record).is_some()
@@ -89,9 +83,36 @@ impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
     }
 }
 
+struct FilesLaunchVisibility(AppSessionId);
+
+impl VisibilityFilter for FilesLaunchVisibility {
+    fn can_read_object(&self, access: AccessContext, _: &MetadataRecord) -> bool {
+        access.app_id == Some(AppId::from_identifier(b"org.nagi.files"))
+            && access.app_session_id == Some(self.0)
+    }
+
+    fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+        false
+    }
+}
+
+pub(super) fn read_search_hints(
+    root: &FilesRootView<'_>,
+    app: AppId,
+    session: AppSessionId,
+) -> io::Result<BTreeMap<Location, DurableResourceId>> {
+    let access = AccessContext::for_application(app, session);
+    Ok(
+        read_committed_candidates(root, access, FilesLaunchVisibility(session))?
+            .into_iter()
+            .flat_map(|snapshot| snapshot.references)
+            .map(|entry| (entry.location, entry.owner_id))
+            .collect(),
+    )
+}
+
 /// Return handle-free candidates from the same verified generation. The
 /// caller rechecks the Files owner policy after this lock has been released.
-#[cfg(test)]
 fn read_committed_candidates(
     root: &FilesRootView<'_>,
     access: AccessContext,
@@ -552,6 +573,18 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             panic!("identical inventory must keep the committed generation")
         })?;
         assert_eq!(read_index_baseline(&root)?.0, baseline.0);
+        Ok::<_, io::Error>(())
+    })
+    .unwrap()
+    .unwrap();
+    root.with_active_root(|root| {
+        let files_app = AppId::from_identifier(b"org.nagi.files");
+        let hints = read_search_hints(&root, files_app, resumed_session)?;
+        assert_eq!(
+            hints,
+            BTreeMap::from([(Location::parse("second name").unwrap(), owner_id)])
+        );
+        assert!(read_search_hints(&root, AppId(2), resumed_session)?.is_empty());
         Ok::<_, io::Error>(())
     })
     .unwrap()

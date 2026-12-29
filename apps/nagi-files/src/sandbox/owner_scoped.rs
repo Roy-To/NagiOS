@@ -2618,6 +2618,52 @@ mod tests {
                     assert_eq!(found[0].location, nested);
                     assert_eq!(found[0].resource_id, entry.id);
                 });
+
+                let moved = Location::parse("moved-report.txt").unwrap();
+                let original_id = root
+                    .with_active_root(|view| {
+                        let (_, id) = view.observe_durable_entry(Path::new(visible.as_str()))?;
+                        view.rename_without_replacement(
+                            Path::new(visible.as_str()),
+                            Path::new(moved.as_str()),
+                        )?;
+                        view.create_file_new(Path::new(visible.as_str()), b"new report")?;
+                        Ok::<_, io::Error>(DurableResourceId(id))
+                    })
+                    .unwrap()
+                    .unwrap();
+                let mut grants = owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
+                grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
+                grants.grant(CapabilityGrant::deny(
+                    closed_folder.clone(),
+                    CapabilityRight::Enumerate,
+                ));
+                with_files_service(root, grants, |reopened| {
+                    let baseline = crate::owner_channel::dispatch_search(
+                        reopened,
+                        "report",
+                        &mut || Ok(()),
+                    );
+                    let with_hints = crate::owner_channel::dispatch_search_with_index_hints(
+                        reopened,
+                        "report",
+                        &|location| (location == &visible).then_some(original_id),
+                        &mut || Ok(()),
+                    );
+                    let encode = |reply| {
+                        crate::owner_channel::encode_message(reply, crate::owner_channel::MAX_REPLY)
+                            .unwrap()
+                    };
+                    assert_eq!(encode(&with_hints), encode(&baseline));
+                    let Reply::SearchResults { entries } = with_hints else {
+                        panic!("live search should return the moved and newly created entries");
+                    };
+                    assert_eq!(
+                        entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+                        [moved.as_str(), visible.as_str()]
+                    );
+                    assert_ne!(entries[0].id, entries[1].id);
+                });
             },
         );
     }
