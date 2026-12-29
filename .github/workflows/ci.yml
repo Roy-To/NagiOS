@@ -673,6 +673,8 @@ jobs:
             linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::home_startup_keys_are_discarded_before_the_worker_can_receive_them \
+            linux_init::linux_release_desktop::saved_settings::tests::home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision \
+            settings_store::preferences::tests::the_profile_watch_publishes_only_authorized_committed_values \
             linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close \
             home_notification::tests::refresh_clears_held_notice_on_expiry_refusal_and_session_end \
             home_notification::tests::refresh_clears_a_dismissed_projection_before_expiry \
