@@ -372,9 +372,8 @@ fn registered_worker_only_accepts_the_reserved_execution_completion() {
     }
 }
 
-#[test]
-fn registered_worker_retries_only_when_the_supervisor_confirms_no_start() {
-    let policy = RetryPolicy::new(
+fn registered_worker_retry_policy() -> RetryPolicy {
+    RetryPolicy::new(
         2,
         DurationMillis(5),
         DurationMillis(5),
@@ -382,7 +381,12 @@ fn registered_worker_retries_only_when_the_supervisor_confirms_no_start() {
         [JobFailureCode::Transient],
         RetryTerminalAction::Failed,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn registered_worker_retries_only_when_the_supervisor_confirms_no_start() {
+    let policy = registered_worker_retry_policy();
 
     let mut confirmed = Harness::new();
     let (handler, starts) = register_managed_worker(&confirmed, WorkerResult::NotStartedOnce, None);
@@ -416,6 +420,39 @@ fn registered_worker_retries_only_when_the_supervisor_confirms_no_start() {
     );
     assert_eq!(unknown.inspect(&job).state(), &recovery);
     assert_eq!(unknown.inspect(&job).attempt_count(), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn reopened_registered_worker_retry_rechecks_authorization_before_start() {
+    let mut harness = Harness::new();
+    let (handler, starts) = register_managed_worker(&harness, WorkerResult::NotStartedOnce, None);
+    let job = harness
+        .enqueue(JobRequest::new(handler).with_retry_policy(registered_worker_retry_policy()));
+    harness.scheduler.dispatch_one().unwrap();
+    assert_eq!(harness.inspect(&job).state(), &JobState::RetryWait);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    harness.reopen_scheduler();
+    harness.authority.deny_handler.store(true, Ordering::SeqCst);
+    harness.clock.advance(DurationMillis(5));
+    harness.scheduler.dispatch_one().unwrap();
+    let denied = harness.inspect(&job);
+    assert_eq!(
+        denied.state(),
+        &JobState::Failed(JobFailureCode::PermissionDenied)
+    );
+    assert_eq!(denied.attempt_count(), 2);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    harness
+        .authority
+        .deny_handler
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
