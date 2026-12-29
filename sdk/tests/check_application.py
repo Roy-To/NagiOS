@@ -107,6 +107,27 @@ def check_c_fixture(output, fixture):
         )
 
 
+def check_unversioned_idl_change_is_rejected(output):
+    original = (ROOT / "idl/application.nidl").read_text(encoding="utf-8")
+    modified = original.replace("logical_width: u16", "logical_width: u32", 1)
+    if original == modified:
+        raise SystemExit("FAIL expected application@1 logical_width declaration")
+    drifted_idl = output / "changed-application.nidl"
+    drifted_idl.write_text(modified, encoding="utf-8")
+    rejected_output = output / "rejected"
+    result = subprocess.run(
+        ["cargo", "run", "--locked", "--offline", "-p", "nagi-idl", "--",
+         "generate", drifted_idl, rejected_output],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if (
+        result.returncode != 2
+        or "IDL differs from the frozen application@1 declaration" not in result.stderr
+        or rejected_output.exists()
+    ):
+        raise SystemExit("FAIL changed application@1 must be rejected before generating bindings")
+
+
 def main():
     fixture = read_fixture()
     rustc = rustc_for_checkout()
@@ -121,6 +142,8 @@ def main():
         for generated, checked_in in BINDINGS.items():
             if (output / generated).read_bytes() != (ROOT / checked_in).read_bytes():
                 raise SystemExit(f"FAIL {checked_in} differs from nagi-idl output")
+
+        check_unversioned_idl_change_is_rejected(output)
 
         client = output / "application-test"
         shutil.copyfile(ROOT / "sdk/c/tests/application.c", output / "application-test.c")
