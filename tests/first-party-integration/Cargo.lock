@@ -308,6 +308,7 @@ version = "0.1.0"
 dependencies = [
  "nagi-files",
  "nagi-history",
+ "nagi-home-owner-channel",
  "nagi-home-search",
  "nagi-model",
  "nagi-notes",
@@ -320,6 +321,14 @@ version = "0.1.0"
 dependencies = [
  "nagi-model",
  "sha2",
+]
+
+[[package]]
+name = "nagi-home-owner-channel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
