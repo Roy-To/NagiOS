@@ -2080,13 +2080,16 @@ mod tests {
     #[test]
     #[ignore = "requires the privileged Linux Files owner fixture"]
     fn owner_scoped_folder_creation_assigns_durable_id_before_read_permission() {
+        use crate::owner_channel::{Kind, Reference, Reply, Request};
+        use crate::CapabilityRight;
+
         let name = FileName::parse("new-folder").unwrap();
         let location = Location::root().join(&name);
         let fixture_root = RefCell::new(PathBuf::new());
         with_owner_scoped_root(
-            |data, _| {
+            |data, root| {
                 fixture_root.replace(files_root_fixture_path(data));
-                Ok(())
+                root.create_directory(Path::new("destination"))
             },
             |root| {
                 let entry = with_files_service(
@@ -2111,10 +2114,56 @@ mod tests {
                 assert_eq!(count, record.len());
                 assert_eq!(record[0], 1);
                 let expected = DurableResourceId(u128::from_be_bytes(record[1..].try_into().unwrap()));
-                with_files_service(root, owner_grants(&[crate::CapabilityRight::Read]), |files| {
-                    let (observed, durable_id) = files.observe_durable_resource(&location).unwrap();
+                let renamed = Location::parse("renamed-folder").unwrap();
+                let destination = Location::parse("destination").unwrap();
+                let moved = destination.join(&FileName::parse("renamed-folder").unwrap());
+                let resource_at = |location: &Location| Reference {
+                    location: location.as_str().to_owned(),
+                    id: entry.id.to_string(),
+                };
+                with_files_service(
+                    root,
+                    owner_grants(&[
+                        CapabilityRight::Read,
+                        CapabilityRight::Rename,
+                        CapabilityRight::Move,
+                        CapabilityRight::Create,
+                    ]),
+                    |files| {
+                        let (observed, durable_id) =
+                            files.observe_durable_resource(&location).unwrap();
+                        assert_eq!(observed.id, entry.id);
+                        assert_eq!(durable_id, expected);
+
+                        let rename = Request::Rename {
+                            resource: resource_at(&location),
+                            name: "renamed-folder".into(),
+                        };
+                        let move_request = Request::Move {
+                            resource: resource_at(&renamed),
+                            destination: destination.as_str().to_owned(),
+                            name: "renamed-folder".into(),
+                        };
+                        for request in [rename, move_request] {
+                            assert!(matches!(
+                                owner_channel_round_trip(files, request),
+                                Reply::Changed { entry: changed }
+                                    if changed.id == entry.id.to_string()
+                                        && matches!(changed.kind, Kind::Folder)
+                            ));
+                        }
+                    },
+                );
+                with_files_service(root, owner_grants(&[CapabilityRight::Read]), |files| {
+                    let (observed, durable_id) = files.observe_durable_resource(&moved).unwrap();
                     assert_eq!(observed.id, entry.id);
                     assert_eq!(durable_id, expected);
+                    for old in [&location, &renamed] {
+                        assert_eq!(
+                            files.metadata(old).unwrap_err().kind,
+                            FilesErrorKind::NotFound,
+                        );
+                    }
                 });
             },
         );
@@ -2376,6 +2425,7 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_durable_search_does_not_substitute_a_same_name_replacement() {
+        use crate::owner_channel::{dispatch_search, Reference, Reply, Request};
         use crate::{CapabilityRight, FilesSearchProvider};
 
         let name = Path::new("report.txt");
@@ -2444,6 +2494,24 @@ mod tests {
                         original.resource_id,
                     );
 
+                    let Reply::SearchResults { entries } =
+                        dispatch_search(files, "report", &mut || Ok(()))
+                    else {
+                        panic!("the Files owner must return the current result");
+                    };
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].name, "report.txt");
+                    let current_read = || Request::Read {
+                        resource: Reference {
+                            location: entries[0].name.clone(),
+                            id: entries[0].id.clone(),
+                        },
+                    };
+                    assert!(matches!(
+                        owner_channel_round_trip(files, current_read()),
+                        Reply::Read { contents } if contents == b"original"
+                    ));
+
                     let mut checks = 0;
                     let found = search
                         .search_durable(files, &directory, "report", 1, &mut || {
@@ -2470,6 +2538,10 @@ mod tests {
                             .kind,
                         FilesErrorKind::Conflict,
                     );
+                    assert!(matches!(
+                        owner_channel_round_trip(files, current_read()),
+                        Reply::Rejected
+                    ));
                     assert_identity_unassigned();
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
@@ -2481,6 +2553,25 @@ mod tests {
                             .id,
                         replacement.id
                     );
+                    let Reply::SearchResults { entries } =
+                        dispatch_search(files, "report", &mut || Ok(()))
+                    else {
+                        panic!("a fresh Files search must return the replacement");
+                    };
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].id, replacement.id.to_string());
+                    assert!(matches!(
+                        owner_channel_round_trip(
+                            files,
+                            Request::Read {
+                                resource: Reference {
+                                    location: entries[0].name.clone(),
+                                    id: entries[0].id.clone(),
+                                },
+                            },
+                        ),
+                        Reply::Read { contents } if contents == b"replacement"
+                    ));
                 });
             },
         );
@@ -2918,6 +3009,7 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_restore_to_root_rechecks_the_fallback_destination() {
+        use crate::owner_channel::{dispatch_search_with_index_hints, Reply};
         use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet};
 
         let original = Location::parse("missing/document.txt").unwrap();
@@ -2929,12 +3021,41 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let id = with_files_service(
+                let (id, durable_id) = with_files_service(
                     root,
-                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Delete]),
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Delete,
+                    ]),
                     |files| {
-                        let entry = files.metadata(&original).unwrap();
-                        files.trash(&entry, Actor::User).unwrap().0.id
+                        let (entry, durable_id) =
+                            files.observe_durable_resource(&original).unwrap();
+                        let hint =
+                            |location: &Location| (location == &original).then_some(durable_id);
+                        assert!(matches!(
+                            dispatch_search_with_index_hints(
+                                files,
+                                "document",
+                                &hint,
+                                &mut || Ok(()),
+                            ),
+                            Reply::SearchResults { entries }
+                                if entries.len() == 1
+                                    && entries[0].parent == "missing"
+                                    && entries[0].id == entry.id.to_string()
+                        ));
+                        let trash = files.trash(&entry, Actor::User).unwrap().0;
+                        assert!(matches!(
+                            dispatch_search_with_index_hints(
+                                files,
+                                "document",
+                                &hint,
+                                &mut || Ok(()),
+                            ),
+                            Reply::SearchResults { entries } if entries.is_empty()
+                        ));
+                        (trash.id, durable_id)
                     },
                 );
                 root.with_active_root(|view| view.rmdir(Path::new("missing")))
@@ -2967,8 +3088,32 @@ mod tests {
                         let (restored, _) = reopened.restore(id, Actor::User).unwrap();
                         assert_eq!(restored.child_location(), fallback);
                         assert_eq!(restored.id, id);
-                        assert_eq!(reopened.read_file(&fallback).unwrap(), b"document");
+                        assert_eq!(
+                            reopened
+                                .verify_durable_resource(&fallback, durable_id)
+                                .unwrap()
+                                .id,
+                            restored.id,
+                        );
+                        assert_eq!(
+                            reopened.read_durable_file(&fallback, durable_id).unwrap(),
+                            b"document",
+                        );
                         assert!(reopened.list_trash().unwrap().is_empty());
+                        // The stored hint still points at the original
+                        // location. The live search must find the restored file.
+                        assert!(matches!(
+                            dispatch_search_with_index_hints(
+                                reopened,
+                                "document",
+                                &|location| (location == &original).then_some(durable_id),
+                                &mut || Ok(()),
+                            ),
+                            Reply::SearchResults { entries }
+                                if entries.len() == 1
+                                    && entries[0].parent.is_empty()
+                                    && entries[0].id == restored.id.to_string()
+                        ));
                     },
                 );
             },
