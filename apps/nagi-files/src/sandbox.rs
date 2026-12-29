@@ -1022,6 +1022,18 @@ impl FilesystemProvider for SandboxProvider {
         Ok(entries)
     }
 
+    fn visit_entries(
+        &self,
+        location: &Location,
+        visit: &mut dyn FnMut(FileEntry) -> Result<(), FilesError>,
+    ) -> Result<(), FilesError> {
+        // Search includes tags. An unreadable index cannot prove no match.
+        if self.tags_mode == IndexMode::OverRecoveryLimit {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        self.list(location)?.into_iter().try_for_each(visit)
+    }
+
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
         let (parent, name) = self.public_parent(location)?;
         let name = FileName::parse(&name)?;
@@ -1895,6 +1907,51 @@ mod save_crash_tests {
             provider.list_trash().unwrap_err().kind,
             FilesErrorKind::FileTooLarge
         );
+    }
+
+    #[test]
+    fn search_reports_unavailable_legacy_tags_without_hiding_ordinary_files() {
+        use std::fmt::Write as _;
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"fixture").unwrap();
+        let location = Location::parse("item").unwrap();
+        let root = Location::root();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let entry = provider.metadata(&location).unwrap();
+        drop(provider);
+
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir(&internal).unwrap();
+        let tags_path = internal.join(TAG_INDEX_FILE);
+        let mut index = format!("{}\t{}\n", entry.id, hex_encode(b"legacy-only"));
+        let mut id = 1u128 << 120;
+        while index.len() <= MAX_LEGACY_INDEX_BYTES {
+            writeln!(index, "{id:032x}\t6f6c64").unwrap();
+            id += 1;
+        }
+        fs::write(&tags_path, &index).unwrap();
+
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(provider.list(&root).unwrap().len(), 1);
+        assert_eq!(provider.read_file(&location, 32).unwrap(), b"fixture");
+        let search = crate::FilesSearchProvider::default();
+        let mut denied = crate::FilesService::new(provider, crate::CapabilitySet::default());
+        assert!(search.search(&mut denied, &root, "legacy-only", 1).unwrap().is_empty());
+
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = crate::CapabilitySet::from_grants([
+            crate::CapabilityGrant::allow(root.clone(), crate::CapabilityRight::Enumerate),
+            crate::CapabilityGrant::allow(root.clone(), crate::CapabilityRight::Read),
+        ]);
+        let mut service = crate::FilesService::new(provider, grants);
+        assert_eq!(
+            search.search(&mut service, &root, "legacy-only", 1)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::FileTooLarge,
+        );
+        assert_eq!(fs::read_to_string(tags_path).unwrap(), index);
     }
 
     #[test]
