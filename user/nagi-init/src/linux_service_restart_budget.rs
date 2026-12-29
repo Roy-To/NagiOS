@@ -1,23 +1,23 @@
-mod restart_budget {
+pub(crate) mod restart_budget {
     //! In-memory budget for a single optional service launch chain.
 
     use std::time::Duration;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) enum Decision {
+    pub(crate) enum Decision {
         Restart,
         Stop(StopReason),
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) enum StopReason {
+    pub(crate) enum StopReason {
         Count,
         Deadline,
         Clock,
     }
 
     impl StopReason {
-        pub(super) const fn label(self) -> &'static str {
+        pub(crate) const fn label(self) -> &'static str {
             match self {
                 Self::Count => "restart_count_exhausted",
                 Self::Deadline => "restart_deadline_elapsed",
@@ -28,7 +28,7 @@ mod restart_budget {
 
     /// Owned by one optional service launch chain. Construct only when the owner
     /// starts a new chain. Readiness and generation changes do not restore it.
-    pub(super) struct RestartBudget {
+    pub(crate) struct RestartBudget {
         started: Duration,
         last: Duration,
         maximum_elapsed: Duration,
@@ -37,7 +37,7 @@ mod restart_budget {
     }
 
     impl RestartBudget {
-        pub(super) fn new(started: Duration, maximum_count: u8, maximum_elapsed: Duration) -> Self {
+        pub(crate) fn new(started: Duration, maximum_count: u8, maximum_elapsed: Duration) -> Self {
             Self {
                 started,
                 last: started,
@@ -49,7 +49,7 @@ mod restart_budget {
 
         /// Call once after the owner verifies and reaps the current instance.
         /// A returned retry consumes budget even if the subsequent launch fails.
-        pub(super) fn after_crash(&mut self, now: Duration) -> Decision {
+        pub(crate) fn after_crash(&mut self, now: Duration) -> Decision {
             if let Some(reason) = self.stopped {
                 return Decision::Stop(reason);
             }
