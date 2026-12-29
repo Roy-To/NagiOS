@@ -97,6 +97,14 @@ impl FilesRootView<'_> {
         self.symlink_metadata(relative)
     }
 
+    /// Observe the current entry and its durable identity together, after the
+    /// caller has authorized the location. Metadata comes from the same opened
+    /// entry as the identity. A caller cannot supply a legacy resource key.
+    pub fn observe_durable_entry(&self, relative: &Path) -> io::Result<(FilesRootMetadata, u128)> {
+        let expected = self.symlink_metadata(relative)?;
+        linux_data::durable_files_entry_id(self.directory, relative, expected)
+    }
+
     /// Create a new private file exclusively, write all bytes, sync it and its
     /// parent, and return only metadata.
     pub fn create_file_new(
@@ -404,6 +412,96 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN and a filesystem supporting trusted attributes"]
+    fn durable_entry_id_survives_rename_and_reopen_without_aliasing_a_copy() {
+        let directory = TestDir::new();
+        let file = Path::new("file");
+        let moved = Path::new("moved");
+        let copy = Path::new("copy");
+        let old_id = {
+            let root: OwnedFd = File::open(&directory.0).unwrap().into();
+            let view = FilesRootView::new(&root);
+            view.create_file_new(file, b"persisted").unwrap();
+            let id = view.observe_durable_entry(file).unwrap().1;
+            view.rename_without_replacement(file, moved).unwrap();
+            view.copy_path(moved, copy, || false).unwrap();
+            id
+        };
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        let (opened, moved_id) = view.observe_durable_entry(moved).unwrap();
+        assert_eq!(opened, view.metadata(moved).unwrap());
+        assert_eq!(moved_id, old_id);
+        assert_ne!(view.observe_durable_entry(copy).unwrap().1, old_id);
+        view.unlink(moved).unwrap();
+        view.create_file_new(moved, b"replacement").unwrap();
+        assert_ne!(view.observe_durable_entry(moved).unwrap().1, old_id);
+    }
+
+    #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN and a filesystem supporting trusted attributes"]
+    fn concurrent_legacy_entry_reads_publish_one_durable_id() {
+        let directory = TestDir::new();
+        let relative = Path::new("legacy");
+        fs::create_dir(directory.0.join(relative)).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let read = || {
+            let root: OwnedFd = File::open(&directory.0).unwrap().into();
+            let view = FilesRootView::new(&root);
+            start.wait();
+            view.observe_durable_entry(relative).unwrap().1
+        };
+        let pair = std::thread::scope(|threads| {
+            let first = threads.spawn(&read);
+            let second = read();
+            (first.join().unwrap(), second)
+        });
+        assert_eq!(pair.0, pair.1);
+        assert_ne!(pair.0, 0);
+    }
+
+    #[test]
+    fn durable_entry_id_rejects_non_file_and_non_directory_entries() {
+        let directory = TestDir::new();
+        let original = directory.0.join("original");
+        fs::write(&original, b"legacy").unwrap();
+        std::os::unix::fs::symlink("original", directory.0.join("symlink")).unwrap();
+        fs::hard_link(&original, directory.0.join("hardlink")).unwrap();
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        assert_eq!(
+            view.observe_durable_entry(Path::new("symlink"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            view.observe_durable_entry(Path::new("hardlink"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn durable_entry_id_rejects_replacement_of_the_checked_entry() {
+        let directory = TestDir::new();
+        let relative = Path::new("entry");
+        fs::write(directory.0.join(relative), b"old").unwrap();
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        let expected = view.metadata(relative).unwrap();
+        fs::rename(directory.0.join(relative), directory.0.join("old")).unwrap();
+        fs::write(directory.0.join(relative), b"replacement").unwrap();
+        assert_eq!(
+            linux_data::durable_files_entry_id(&root, relative, expected)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

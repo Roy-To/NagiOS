@@ -947,6 +947,108 @@ pub(super) fn sync_files_parent(root: &impl AsFd, relative: &Path) -> io::Result
     sync_files_directory_at(root, mount_id, parent)
 }
 
+// The scoped owner is the sole writer. The trusted namespace keeps the
+// attribute outside the Files app's authority even for user-owned entries.
+const FILES_ENTRY_ID_ATTRIBUTE: &str = "trusted.nagi.files.identity";
+const FILES_ENTRY_ID_VERSION: u8 = 1;
+const FILES_ENTRY_ID_BYTES: usize = 17;
+
+fn decode_files_entry_id(bytes: &[u8]) -> io::Result<u128> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let Some((&FILES_ENTRY_ID_VERSION, id_bytes)) = bytes.split_first() else {
+        return Err(invalid());
+    };
+    let id = u128::from_be_bytes(id_bytes.try_into().map_err(|_| invalid())?);
+    if id == 0 {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+#[test]
+fn files_entry_id_rejects_unknown_version_zero_and_wrong_length() {
+    let mut record = [0; FILES_ENTRY_ID_BYTES];
+    record[0] = FILES_ENTRY_ID_VERSION;
+    assert_eq!(
+        decode_files_entry_id(&record).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    record[16] = 7;
+    assert_eq!(decode_files_entry_id(&record).unwrap(), 7);
+    assert!(decode_files_entry_id(&record[..16]).is_err());
+    record[0] = 2;
+    assert!(decode_files_entry_id(&record).is_err());
+}
+
+pub(super) fn durable_files_entry_id(
+    root: &impl AsFd,
+    relative: &Path,
+    expected: FilesRootMetadata,
+) -> io::Result<(FilesRootMetadata, u128)> {
+    use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
+    use rustix::rand::{getrandom, GetRandomFlags};
+
+    validate_files_path(relative, false)?;
+    let mount_id = files_mount_id(root)?;
+    if !matches!(
+        expected.kind,
+        FilesRootEntryKind::RegularFile | FilesRootEntryKind::Directory
+    ) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // Resolve metadata again before the data open. In particular, do not
+    // open a final symlink, socket, or special inode as a regular file.
+    let current = files_symlink_metadata_at(root, mount_id, relative)?;
+    let key = |metadata: FilesRootMetadata| (metadata.kind, metadata.device, metadata.inode);
+    if key(current) != key(expected) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if expected.kind == FilesRootEntryKind::Directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    let fd = openat2(root, relative, flags, Mode::empty(), files_resolve_flags())?;
+    require_files_mount(&fd, mount_id)?;
+    let stat = statx_fd(&fd)?;
+    let actual = files_metadata(&stat);
+    if key(actual) != key(expected)
+        || (actual.kind == FilesRootEntryKind::RegularFile && stat.stx_nlink != 1)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+
+    let mut stored = [0; FILES_ENTRY_ID_BYTES + 1];
+    let mut read = || -> io::Result<Option<u128>> {
+        match fgetxattr(&fd, FILES_ENTRY_ID_ATTRIBUTE, &mut stored[..]) {
+            Ok(count) => decode_files_entry_id(&stored[..count]).map(Some),
+            Err(Errno::NODATA) => Ok(None),
+            Err(Errno::RANGE) => Err(io::ErrorKind::InvalidData.into()),
+            Err(error) => Err(error.into()),
+        }
+    };
+    if let Some(id) = read()? {
+        // A previous initializer may have written the attribute but failed
+        // its sync. Do not publish that identity until this sync succeeds.
+        fsync(&fd)?;
+        return Ok((actual, id));
+    }
+
+    let mut new_id = [0; FILES_ENTRY_ID_BYTES];
+    new_id[0] = FILES_ENTRY_ID_VERSION;
+    if getrandom(&mut new_id[1..], GetRandomFlags::empty())? != FILES_ENTRY_ID_BYTES - 1 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let generated = decode_files_entry_id(&new_id)?;
+    let id = match fsetxattr(&fd, FILES_ENTRY_ID_ATTRIBUTE, &new_id, XattrFlags::CREATE) {
+        Ok(()) => generated,
+        Err(Errno::EXIST) => read()?.ok_or(io::ErrorKind::InvalidData)?,
+        Err(error) => return Err(error.into()),
+    };
+    fsync(&fd)?;
+    Ok((actual, id))
+}
+
 pub(super) fn create_files_file(
     root: &impl AsFd,
     relative: &Path,

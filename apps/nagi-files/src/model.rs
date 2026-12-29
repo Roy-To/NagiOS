@@ -15,6 +15,11 @@ impl Display for ResourceId {
     }
 }
 
+/// A persisted Files owner identity, independent of the local entry selector.
+/// It cannot authorize access or be used as a legacy tag or trash key.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DurableResourceId(pub(crate) u128);
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TransactionId(pub u64);
 

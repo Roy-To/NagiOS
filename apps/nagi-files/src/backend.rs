@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CancellationToken, EntryKind, FileEntry, FileName, FilesError, Location, ResourceId, TrashEntry,
+    CancellationToken, DurableResourceId, EntryKind, FileEntry, FileName, FilesError, Location,
+    ResourceId, TrashEntry,
 };
 
 pub const DIRECTORY_PAGE_SIZE: usize = 64;
@@ -251,6 +252,14 @@ pub trait FilesystemProvider {
         Ok(page)
     }
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError>;
+    /// Observe current metadata and its durable identity in the same owner
+    /// operation. Preview providers cannot substitute a transient identity.
+    fn observe_durable_resource(
+        &self,
+        location: &Location,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
     fn verify_resource(
         &self,
         id: ResourceId,

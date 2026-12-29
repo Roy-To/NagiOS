@@ -16,9 +16,9 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::backend::ListingPageBuilder;
 use crate::{
-    CancellationToken, EntryAvailability, EntryKind, FileEntry, FileName, FilesError,
-    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection,
-    ListingPage, Location, ProviderAvailability, ResourceId, TrashEntry,
+    CancellationToken, DurableResourceId, EntryAvailability, EntryKind, FileEntry, FileName,
+    FilesError, FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor,
+    ListingDirection, ListingPage, Location, ProviderAvailability, ResourceId, TrashEntry,
 };
 
 use super::{
@@ -991,6 +991,18 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         let state = self.ensure_state()?;
         let metadata = self.public_metadata(location)?;
         self.entry_from_metadata(&state, location, metadata)
+    }
+
+    fn observe_durable_resource(
+        &self,
+        location: &Location,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        let path = self.public_path(location)?;
+        let (metadata, id) = self.root.observe_durable_entry(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        let state = self.ensure_state()?;
+        let entry = self.entry_from_metadata(&state, location, metadata)?;
+        Ok((entry, DurableResourceId(id)))
     }
 
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {

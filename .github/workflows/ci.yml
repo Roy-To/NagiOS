@@ -473,6 +473,11 @@ jobs:
             linux_data::tests::files_reservation_pins_the_original_root_identity
             linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity
             linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
+            files_root::tests::durable_entry_id_survives_rename_and_reopen_without_aliasing_a_copy
+            files_root::tests::concurrent_legacy_entry_reads_publish_one_durable_id
+            files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
+            files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
+            linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length
           )
           owner_root_log="$owner_test_dir/root-test.log"
           owner_root_failed=0
@@ -487,7 +492,7 @@ jobs:
               --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
               --lockfile-path "$owner_lock" --locked --offline \
               --target x86_64-unknown-linux-gnu --lib -- \
-              --exact "${owner_root_tests[@]}" | tee "$owner_root_log" || owner_root_failed=1
+              --include-ignored --exact "${owner_root_tests[@]}" | tee "$owner_root_log" || owner_root_failed=1
           printf '### Root-owned profile storage regressions\n\n' >> "$GITHUB_STEP_SUMMARY"
           for selector in "${owner_root_tests[@]}"; do
             if [[ $(grep -Fxc "test $selector ... ok" "$owner_root_log") == 1 ]]; then

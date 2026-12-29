@@ -1,9 +1,9 @@
 use crate::{
     Actor, CancellationToken, CapabilityAuthorizer, CapabilityRequest, CapabilityRight,
-    ConfirmationChallenge, EntryKind, FileEntry, FileName, FilesError, FilesErrorKind,
-    FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection, ListingPage,
-    Location, OperationIntent, OperationKind, PermissionDecision, ProviderAvailability, ResourceId,
-    Reversibility, TransactionId, TrashEntry,
+    ConfirmationChallenge, DurableResourceId, EntryKind, FileEntry, FileName, FilesError,
+    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection,
+    ListingPage, Location, OperationIntent, OperationKind, PermissionDecision,
+    ProviderAvailability, ResourceId, Reversibility, TransactionId, TrashEntry,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -278,6 +278,20 @@ where
 
     pub fn metadata(&mut self, location: &Location) -> Result<FileEntry, FilesError> {
         self.with_operation(|service| service.metadata(location))
+    }
+
+    /// Get the current entry and its durable reference under one Read
+    /// authorization. This is a fresh observation, never a conversion of an
+    /// earlier FileEntry or its transient resource key.
+    pub fn observe_durable_resource(
+        &mut self,
+        location: &Location,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.observe_durable_resource(location)
+        })
     }
 
     pub fn read_file(&mut self, location: &Location) -> Result<Vec<u8>, FilesError> {
@@ -1400,6 +1414,25 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
 mod tests {
     use super::*;
     use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
+
+    #[test]
+    fn durable_observation_checks_read_authority_before_provider_lookup() {
+        let mut provider = InMemoryProvider::new();
+        let location = Location::parse("report.txt").unwrap();
+        provider.insert_file(&location, b"report").unwrap();
+        let mut service = FilesService::new(provider, CapabilitySet::from_grants([]));
+        assert_eq!(
+            service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::PermissionDenied
+        );
+        service
+            .authorizer
+            .grant(CapabilityGrant::allow(location.clone(), CapabilityRight::Read));
+        assert_eq!(
+            service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+    }
 
     fn trash_confirmation_fixture() -> (FilesService<InMemoryProvider, CapabilitySet>, TrashEntry) {
         let mut service = FilesService::new(
