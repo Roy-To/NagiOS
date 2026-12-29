@@ -293,7 +293,9 @@ jobs:
             owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes
             owner_scoped_copy_and_duplicate_require_reconciliation_after_readback_failure
             owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity
+            owner_scoped_folder_creation_assigns_durable_id_before_read_permission
             owner_scoped_search_filters_denied_matches_without_indexing_payload
+            owner_scoped_durable_search_does_not_substitute_a_same_name_replacement
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
             owner_scoped_restore_to_root_rechecks_the_fallback_destination
             owner_scoped_restore_conflict_preserves_the_replacement_and_trash_until_restore_as

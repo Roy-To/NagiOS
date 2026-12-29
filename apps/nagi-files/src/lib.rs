@@ -46,7 +46,7 @@ pub use sandbox::SandboxProvider;
 pub use sandbox::{
     BorrowedFilesRootScope, C1SessionBoundFilesRootScope, OwnerScopedSandboxProvider,
 };
-pub use search::{FilesSearchProvider, SearchRecord};
+pub use search::{DurableSearchRecord, FilesSearchProvider, SearchRecord};
 pub use service::{
     ActivityEvent, ActivityOutcome, ActivitySink, CheckpointHook, CheckpointSnapshot, FilesService,
     HookStatus, NoopActivitySink, NoopCheckpointHook, OperationOutcome, OperationResult,
