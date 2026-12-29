@@ -2614,10 +2614,8 @@ mod tests {
     fn repository_identifier_strips_remote_credentials_and_host_paths() {
         let userinfo = ("fixture-user", "fixture-password");
         let query_marker = "fixture-query";
-        let remote = format!(
-            "https://{}:{}@github.com/org/nagi.git?token={query_marker}",
-            userinfo.0, userinfo.1
-        );
+        let userinfo = format!("{}:{}", userinfo.0, userinfo.1);
+        let remote = format!("https://{userinfo}@github.com/org/nagi.git?token={query_marker}");
         assert_eq!(
             sanitize_repository_identifier(&remote),
             "github.com/org/nagi"
