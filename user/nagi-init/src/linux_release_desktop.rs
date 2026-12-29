@@ -292,7 +292,11 @@ pub(super) fn run(
                             feature = "linux-settings-surface"
                         ))]
                         let allowed_notifications = notifications
-                            .filter(|_| app == AppId::Home && settings.home_notifications_enabled())
+                            .filter(|_| {
+                                app == AppId::Home
+                                    && settings.home_notifications_enabled()
+                                    && settings.home_focus_allows_notifications()
+                            })
                             .map(|source| source as &dyn HomeNotificationSource);
                         #[cfg(all(
                             feature = "linux-home-app",

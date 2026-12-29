@@ -305,6 +305,35 @@ fn reads_and_writes_profile_choices_through_the_same_issued_snapshot() {
 }
 
 #[test]
+fn notification_focus_limits_presentation_without_changing_the_saved_preference() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::MIN,
+        Locale::EnUs,
+    )
+    .unwrap();
+    assert_eq!(watch.observed_notification_focus(), Ok(false));
+
+    for (update, notifications, presentation) in [
+        (ProfileChoiceUpdate::Notifications(true), true, true),
+        (ProfileChoiceUpdate::NotificationFocus(true), true, false),
+        (ProfileChoiceUpdate::NotificationFocus(false), true, true),
+        (ProfileChoiceUpdate::Notifications(false), false, false),
+    ] {
+        watch
+            .store
+            .save_profile_choice(Locale::EnUs, update)
+            .unwrap();
+        let observed = watch.snapshot().unwrap();
+        assert_eq!(observed.settings.notifications, notifications);
+        assert_eq!(
+            observed.settings.notifications && watch.observed_notification_focus() == Ok(false),
+            presentation
+        );
+    }
+}
+
+#[test]
 fn unknown_profile_choice_write_needs_canonical_readback_before_saving() {
     let mut store = SettingsStore::new(IssuedSettingsScope::default());
     store.read_profile_settings(Locale::EnUs).unwrap();

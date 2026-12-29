@@ -6,7 +6,7 @@ use libnagi::{
     INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
 use nagi_localization::Locale;
-use nagi_settings_watch_contract::{ModelPreference, Settings};
+use nagi_settings_watch_contract::ModelPreference;
 use nagi_ui::ThemeMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,7 @@ enum Row {
     Close,
     Profile,
     Notifications,
+    NotificationFocus,
     Model,
     Back,
 }
@@ -53,7 +54,12 @@ const ROWS: [Row; 8] = [
     Row::Close,
     Row::Profile,
 ];
-const PROFILE_ROWS: [Row; 3] = [Row::Notifications, Row::Model, Row::Back];
+const PROFILE_ROWS: [Row; 4] = [
+    Row::Notifications,
+    Row::Model,
+    Row::NotificationFocus,
+    Row::Back,
+];
 
 pub(crate) const ROWS_TOP: i32 = 24;
 pub(crate) const ROW_LEFT: i32 = 8;
@@ -62,11 +68,18 @@ pub(crate) const ROW_HEIGHT: i32 = 18;
 pub(crate) const ROW_STEP: i32 = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProfileChoices {
+    pub(super) notifications: bool,
+    pub(super) model: ModelPreference,
+    pub(super) notification_focus: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SettingsPanel {
     focus: usize,
     preferences: Preferences,
     status: SettingsStatus,
-    profile_choices: Option<Settings>,
+    profile_choices: Option<ProfileChoices>,
     profile_page: bool,
 }
 
@@ -87,7 +100,7 @@ impl SettingsPanel {
         self.status = SettingsStatus::Idle;
     }
 
-    pub(crate) fn show_profile_choices(&mut self, choices: Option<Settings>) {
+    pub(crate) fn show_profile_choices(&mut self, choices: Option<ProfileChoices>) {
         self.profile_choices = choices;
         if choices.is_none() {
             self.profile_page = false;
@@ -144,6 +157,17 @@ impl SettingsPanel {
                 ("settings.profile.notifications-on", false)
             }
             Row::Notifications => ("settings.profile.notifications-off", false),
+            Row::NotificationFocus => (
+                if self
+                    .profile_choices
+                    .is_some_and(|value| value.notification_focus)
+                {
+                    "settings.profile.notification-focus-on"
+                } else {
+                    "settings.profile.notification-focus-off"
+                },
+                false,
+            ),
             Row::Model => (
                 match self.profile_choices.map(|value| value.model) {
                     Some(ModelPreference::Standard) => "settings.profile.model-standard",
@@ -200,7 +224,10 @@ impl SettingsPanel {
 
     fn activate(&mut self, row: Row) -> SettingsAction {
         if self.status == SettingsStatus::ReloadRequired
-            && matches!(row, Row::Notifications | Row::Model)
+            && matches!(
+                row,
+                Row::Notifications | Row::NotificationFocus | Row::Model
+            )
         {
             return SettingsAction::Ignored;
         }
@@ -227,6 +254,14 @@ impl SettingsPanel {
                 return match self.profile_choices {
                     Some(settings) => SettingsAction::SaveProfileChoice(
                         ProfileChoiceUpdate::Notifications(!settings.notifications),
+                    ),
+                    None => SettingsAction::Ignored,
+                };
+            }
+            Row::NotificationFocus => {
+                return match self.profile_choices {
+                    Some(settings) => SettingsAction::SaveProfileChoice(
+                        ProfileChoiceUpdate::NotificationFocus(!settings.notification_focus),
                     ),
                     None => SettingsAction::Ignored,
                 };
