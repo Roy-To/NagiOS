@@ -193,6 +193,37 @@ class FilesSearchConsentTests(unittest.TestCase):
         fixture.boot.assert_called_once_with()
         fixture.boot.return_value.stop.assert_called_once_with()
 
+    def reboot_fixture(self):
+        fixture = Mock(locale="en", info={})
+        started, reopened = Mock(), Mock()
+        fixture.boot.side_effect = [started, reopened]
+        matched = search_reply_frame((134, "Top search results"), (146, "m23-reboot"))
+        for guest in (started, reopened):
+            guest.boot_media.return_value = ["system", "data"]
+            guest.ppm_frame.side_effect = [
+                search_prompt_frame(), search_prompt_frame(156), matched, matched,
+            ]
+        return fixture, started, reopened, matched
+
+    def test_reboot_requires_new_consent_and_reads_the_persisted_name(self):
+        fixture, started, reopened, _ = self.reboot_fixture()
+        self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        fixture.register.assert_called_once_with(started)
+        self.assertEqual(fixture.boot.call_count, 2)
+        self.assertEqual(fixture.verify_data_identity.call_count, 2)
+        for guest in (started, reopened):
+            guest.stop.assert_called_once_with()
+        self.assertEqual(fixture.info["Files consent reboot media"], {
+            "initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"],
+        })
+
+    def test_reboot_rejects_a_result_before_fresh_consent(self):
+        fixture, _, reopened, matched = self.reboot_fixture()
+        reopened.ppm_frame.side_effect = [matched]
+        with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
+            scenarios.files_search_consent_reboot(fixture)
+        reopened.stop.assert_called_once_with()
+
     def test_rejects_an_empty_result_when_the_query_text_is_visible(self):
         empty = search_reply_frame((82, "m23-seed"), (134, "Top search results"))
         fixture = self.scenario(matched=empty)
