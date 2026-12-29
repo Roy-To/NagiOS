@@ -32,17 +32,23 @@ ROUTES = ("keyboard", "pointer")
 LOCALES = ("en", "ja")
 
 
-def terminal_row(frame: bytes, font: dict, text: str) -> bool:
+def terminal_row(frame: bytes, font: dict, text: str, *, exact: bool = False) -> bool:
     pixel = l9_surface_pixels(frame)
-    if pixel is None:
+    content_width = len(text) * 7
+    inner_width = 320 - 2 * 4
+    if pixel is None or content_width > inner_width:
         return False
+    # The live prompt can have input after it. Fixed command output must have
+    # only background pixels after the expected text.
+    scan_width = inner_width if exact else content_width
+    padding = PAPER * (scan_width - content_width)
     rows = [
         b"".join(INK if font[ch][row] & (1 << (6 - x)) else PAPER
-                     for ch in text for x in range(7))
+                     for ch in text for x in range(7)) + padding
         for row in range(9)
     ]
     return any(
-        all(b"".join(pixel(4 + x, top + row) for x in range(len(text) * 7)) == expected
+        all(b"".join(pixel(4 + x, top + row) for x in range(scan_width)) == expected
             for row, expected in enumerate(rows))
         for top in range(4, 192, 12)
     )
@@ -75,7 +81,7 @@ def desktop_returned(frame: bytes, expected: tuple[bytes, bytes],
 
 
 def durable_item_visible(frame: bytes, font: dict) -> bool:
-    if not terminal_row(frame, font, f"  {ITEM}/"):
+    if not terminal_row(frame, font, f"  {ITEM}/", exact=True):
         return False
     pixel = l9_surface_pixels(frame)
     return not any(pixel(x, y) == ERROR_INK for y in range(4, 194) for x in range(4, 315))
@@ -137,7 +143,7 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                 wait_for_frame(guest, lambda frame: terminal_row(frame, font, "nsh>"),
                                "Terminal did not open")
                 command(guest, "echo terminal-ready")
-                wait_for_frame(guest, lambda frame: terminal_row(frame, font, "  terminal-ready"),
+                wait_for_frame(guest, lambda frame: terminal_row(frame, font, "  terminal-ready", exact=True),
                                "Terminal did not show the command result")
                 if boot == 1:
                     command(guest, f"mkdir {ITEM}")

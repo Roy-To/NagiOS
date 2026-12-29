@@ -83,6 +83,26 @@ class TerminalInputTests(unittest.TestCase):
             frame([(4, bytes((255, 138, 128)), "! error"), (16, subject.INK, output)]), font,
         ))
 
+    def test_directory_witness_requires_the_complete_rendered_output(self):
+        font = subject.files_ascii_glyphs()
+        output = f"  {subject.ITEM}/"
+        self.assertTrue(subject.durable_item_visible(frame([(16, subject.INK, output)]), font))
+        for suffix in ("other", "  other"):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(subject.durable_item_visible(
+                    frame([(16, subject.INK, output + suffix)]), font,
+                ))
+
+    def test_echo_output_is_exact_but_the_prompt_can_include_input(self):
+        font = subject.files_ascii_glyphs()
+        expected = "  terminal-ready"
+        echoed = frame([(16, subject.INK, expected)])
+        with_suffix = frame([(16, subject.INK, expected + "  extra")])
+        self.assertTrue(subject.terminal_row(echoed, font, expected, exact=True))
+        self.assertFalse(subject.terminal_row(with_suffix, font, expected, exact=True))
+        prompt = frame([(16, subject.INK, "nsh> ls")])
+        self.assertTrue(subject.terminal_row(prompt, font, "nsh>"))
+
     def test_missing_package_is_rejected_before_any_boot(self):
         with tempfile.TemporaryDirectory() as work:
             bundle = Path(work)
