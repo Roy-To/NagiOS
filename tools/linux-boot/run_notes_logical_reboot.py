@@ -9,10 +9,10 @@ import tempfile
 from pathlib import Path
 
 from logical_notes_readback import read_logical_notes
-from main_image_data import DataError
+from main_image_data import DataError, read_data
 from main_image_evidence import input_acceptance_preflight
 from notification_snapshot_receipt import pin_notification_data
-from run_main_image_flow import DISPLAY_READY, Flow, Guest, item_kept
+from run_main_image_flow import DISPLAY_READY, NOTE_BODY, NOTE_TITLE, Flow, Guest, item_kept
 
 
 def run(bundle: Path, scratch: Path, source: str) -> dict:
@@ -48,6 +48,10 @@ def run(bundle: Path, scratch: Path, source: str) -> dict:
             if guest.process.returncode != 0:
                 raise DataError("development QEMU did not exit successfully")
             pinned.verify()
+            saved = read_data(image)
+            note = saved.note(NOTE_TITLE)
+            if saved.repairs or note is None or note.deleted or note.body != NOTE_BODY:
+                raise DataError("the expected Notes document is missing from stopped Data")
             captures.append(read_logical_notes(image))
             pinned.verify()
 
