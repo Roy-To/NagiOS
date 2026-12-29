@@ -305,6 +305,22 @@ fn a_list_that_could_not_be_read_is_not_an_empty_list() {
 }
 
 #[test]
+fn a_resource_without_an_owner_search_result_cannot_open() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(HomeOperation::OpenSearchObject {
+            target: SearchTarget::Notes,
+            object_id: "note-07".into(),
+        }),
+        HomeResult::OpenRefused,
+    );
+    assert_eq!(
+        fixture.call(HomeOperation::ListApps),
+        HomeResult::Apps { apps: apps() },
+    );
+}
+
+#[test]
 fn a_search_finds_nothing_yet_and_says_so() {
     let mut fixture = Fixture::new();
     let targets = vec![SearchTarget::Notes, SearchTarget::Files];

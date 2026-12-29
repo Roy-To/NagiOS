@@ -23,6 +23,7 @@ use std::io::{self, ErrorKind, Read, Write};
 /// The version of the app and search operations. There is no negotiation.
 pub const VERSION: u32 = 1;
 const ACTIVITY_VERSION: u32 = 2;
+const RESOURCE_OPEN_VERSION: u32 = 3;
 /// The largest frame, including its four-byte length.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// The package inventory holds no more than this.
@@ -45,6 +46,10 @@ pub enum HomeOperation {
     LatestActivity,
     OpenActivity {
         event_id: u64,
+    },
+    OpenSearchObject {
+        target: SearchTarget,
+        object_id: String,
     },
     Search {
         text: String,
@@ -85,6 +90,16 @@ pub enum SearchTarget {
     Notes,
 }
 
+impl SearchTarget {
+    /// The application that owns the resources of this target in version 1.
+    pub const fn owner_app_id(self) -> &'static str {
+        match self {
+            Self::Files => "org.nagi.files",
+            Self::Notes => "org.nagi.notes",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FoundKind {
@@ -117,6 +132,7 @@ pub struct FoundItem {
     /// `None` when it is not known. It is `null` on the wire, never left out.
     #[serde(deserialize_with = "Option::deserialize")]
     pub modified_unix_seconds: Option<u64>,
+    /// Must name the application that owns this kind of resource.
     pub app_id: String,
 }
 
@@ -172,6 +188,12 @@ enum WireRequest {
         version: u32,
         request_id: u64,
         event_id: u64,
+    },
+    OpenSearchObject {
+        version: u32,
+        request_id: u64,
+        target: SearchTarget,
+        object_id: String,
     },
     Search {
         version: u32,
@@ -288,6 +310,14 @@ impl HomeEnd {
                 request_id,
                 event_id: *event_id,
             },
+            HomeOperation::OpenSearchObject { target, object_id } => {
+                WireRequest::OpenSearchObject {
+                    version: RESOURCE_OPEN_VERSION,
+                    request_id,
+                    target: *target,
+                    object_id: object_id.clone(),
+                }
+            }
             HomeOperation::Search { text, targets } => WireRequest::Search {
                 version: VERSION,
                 request_id,
@@ -475,7 +505,9 @@ fn answers(operation: &HomeOperation, result: &HomeResult) -> bool {
                 | HomeResult::NoActivity
                 | HomeResult::ActivityUnavailable
         ),
-        HomeOperation::OpenApp { .. } | HomeOperation::OpenActivity { .. } => {
+        HomeOperation::OpenApp { .. }
+        | HomeOperation::OpenActivity { .. }
+        | HomeOperation::OpenSearchObject { .. } => {
             matches!(result, HomeResult::OpenAccepted | HomeResult::OpenRefused)
         }
         HomeOperation::Search { targets, .. } => {
@@ -513,6 +545,16 @@ fn read_request(reader: &mut impl Read) -> io::Result<(u64, HomeOperation)> {
             version,
             request_id,
             HomeOperation::OpenActivity { event_id },
+        ),
+        WireRequest::OpenSearchObject {
+            version,
+            request_id,
+            target,
+            object_id,
+        } => (
+            version,
+            request_id,
+            HomeOperation::OpenSearchObject { target, object_id },
         ),
         WireRequest::Search {
             version,
@@ -599,6 +641,7 @@ fn read_reply(
 fn request_version(operation: &HomeOperation) -> u32 {
     match operation {
         HomeOperation::LatestActivity | HomeOperation::OpenActivity { .. } => ACTIVITY_VERSION,
+        HomeOperation::OpenSearchObject { .. } => RESOURCE_OPEN_VERSION,
         _ => VERSION,
     }
 }
@@ -608,6 +651,9 @@ fn check_operation(operation: &HomeOperation) -> io::Result<()> {
         HomeOperation::ListApps | HomeOperation::LatestActivity => Ok(()),
         HomeOperation::OpenApp { id } => check(is_app_id(id)),
         HomeOperation::OpenActivity { event_id } => check((1..u64::MAX).contains(event_id)),
+        HomeOperation::OpenSearchObject { object_id, .. } => {
+            check(is_id(object_id, MAX_OBJECT_ID_BYTES))
+        }
         HomeOperation::Search { text, targets } => check(
             (1..=MAX_SEARCH_TEXT_BYTES).contains(&text.len())
                 && !targets.is_empty()
@@ -656,7 +702,7 @@ fn is_found_item(item: &FoundItem) -> bool {
     is_id(&item.object_id, MAX_OBJECT_ID_BYTES)
         && item.title.len() <= MAX_FOUND_TEXT_BYTES
         && item.location.len() <= MAX_FOUND_TEXT_BYTES
-        && is_app_id(&item.app_id)
+        && item.app_id == item.kind.target().owner_app_id()
 }
 
 fn all_different(targets: &[SearchTarget]) -> bool {

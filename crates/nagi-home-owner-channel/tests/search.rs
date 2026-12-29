@@ -49,6 +49,10 @@ fn open_notes() -> HomeOperation {
 }
 
 fn item(kind: FoundKind, object_id: &str) -> FoundItem {
+    let app_id = match kind {
+        File | Folder => "org.nagi.files",
+        Note => "org.nagi.notes",
+    };
     FoundItem {
         object_id: object_id.to_owned(),
         kind,
@@ -57,7 +61,7 @@ fn item(kind: FoundKind, object_id: &str) -> FoundItem {
         location: "Documents".to_owned(),
         location_cut: false,
         modified_unix_seconds: Some(0),
-        app_id: "org.nagi.files".to_owned(),
+        app_id: app_id.to_owned(),
     }
 }
 
@@ -121,6 +125,73 @@ fn kind_of<T: std::fmt::Debug>(result: io::Result<T>, case: &str) -> ErrorKind {
 }
 
 #[test]
+fn resource_open_names_the_target_and_opaque_object_in_its_own_version() {
+    let operation = HomeOperation::OpenSearchObject {
+        target: Notes,
+        object_id: "note-07".into(),
+    };
+    let mut home = HomeEnd::new();
+    let mut owner = OwnerEnd::new();
+    let mut request = Vec::new();
+    home.send(&mut request, &operation).unwrap();
+    let expected = json!({
+        "version": 3, "request_id": 1, "operation": "open_search_object",
+        "target": "notes", "object_id": "note-07"
+    });
+    assert_eq!(
+        messages(&request).as_slice(),
+        std::slice::from_ref(&expected)
+    );
+    assert_eq!(owner.receive(&mut Cursor::new(request)).unwrap(), operation);
+    let mut reply = Vec::new();
+    owner.reply(&mut reply, &HomeResult::OpenRefused).unwrap();
+    assert_eq!(
+        messages(&reply),
+        [json!({"version": 3, "request_id": 1, "result": "open_refused"})]
+    );
+    assert_eq!(
+        home.receive(&mut Cursor::new(reply)).unwrap(),
+        Some(HomeResult::OpenRefused)
+    );
+
+    for (field, value) in [
+        ("version", json!(1)),
+        ("target", json!("calendar")),
+        ("object_id", json!("notes/1")),
+        ("object_id", json!("")),
+        ("app_id", json!("org.nagi.files")),
+    ] {
+        let mut invalid = expected.clone();
+        invalid[field] = value;
+        assert_eq!(kind_of(receive(&invalid), field), ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn search_results_cannot_select_another_apps_owner() {
+    for (kind, target, wrong_owner) in [
+        (File, Files, "org.nagi.notes"),
+        (Folder, Files, "org.nagi.settings"),
+        (Note, Notes, "org.nagi.files"),
+    ] {
+        let mut misrouted = item(kind, "opaque-id");
+        misrouted.app_id = wrong_owner.to_owned();
+        let reply = found_message(json!([&misrouted]), json!([]));
+        assert_eq!(
+            kind_of(
+                send_found(&[target], &found(vec![misrouted], &[])),
+                wrong_owner
+            ),
+            ErrorKind::InvalidInput,
+        );
+        assert_eq!(
+            kind_of(answer_to(&[target], frame(&reply)), wrong_owner),
+            ErrorKind::InvalidData,
+        );
+    }
+}
+
+#[test]
 fn the_search_messages_are_the_ones_in_the_design() {
     assert_eq!(
         receive(&search_message(1)).unwrap(),
@@ -147,6 +218,7 @@ fn the_search_messages_are_the_ones_in_the_design() {
         (found(vec![unknown_time], &[Files]), {
             let mut note = item_message();
             note["kind"] = json!("note");
+            note["app_id"] = json!("org.nagi.notes");
             note["object_id"] = json!("n-1");
             // An unknown time is written out, not left out.
             note["modified_unix_seconds"] = Value::Null;
