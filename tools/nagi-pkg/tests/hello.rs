@@ -58,3 +58,41 @@ fn reject_invalid_sample_before_opening_the_destination() {
     fs::remove_file(output).unwrap();
     fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn sample_build_reports_io_errors_and_preserves_the_previous_package() {
+    let root = std::env::temp_dir().join(format!("nagi hello io {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let input = root.join("sample.napp");
+    let output = root.join("existing.xapp");
+    fs::write(&output, b"previous package").unwrap();
+    let run = |candidate: &std::path::Path, destination: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_nagi-pkg"))
+            .arg("build-signed-hello")
+            .arg(candidate)
+            .arg(destination)
+            .output()
+            .unwrap()
+    };
+    let missing = run(&input, &output);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("read NAPP executable"));
+    assert_eq!(fs::read(&output).unwrap(), b"previous package");
+
+    fs::write(&input, nagi_sdk::HELLO_EXECUTABLE).unwrap();
+    let blocked = run(&input, &root);
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(root.is_dir());
+    assert_eq!(fs::read(&output).unwrap(), b"previous package");
+
+    let written = run(&input, &output);
+    assert!(written.status.success(), "{:?}", written.stderr);
+    let packaged = fs::read(&output).unwrap();
+    assert_eq!(
+        nagi_package::PackageView::parse(&packaged)
+            .unwrap()
+            .executable(),
+        nagi_sdk::HELLO_EXECUTABLE
+    );
+    fs::remove_dir_all(root).unwrap();
+}
