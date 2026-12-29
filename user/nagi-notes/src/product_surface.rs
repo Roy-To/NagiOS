@@ -3720,6 +3720,77 @@ mod tests {
     }
 
     #[test]
+    fn product_autosave_keeps_unsaved_text_when_owner_rejects_the_timed_write() {
+        use crate::owner_channel::{
+            self as wire, OwnerChannelNoteStore, Reply, Request, WireStoreError,
+        };
+
+        let store = InMemoryNoteStore::new();
+        let mut original = NoteDocument::new(ObjectId(0x25), "Saved title", Timestamp(1));
+        original.blocks.push(Block::new(
+            ObjectId(0x125),
+            BlockKind::Paragraph("before".to_owned()),
+        ));
+        let original = store.commit(&original, 0).unwrap();
+        let id = original.id;
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let channel = Arc::new(OwnerChannelNoteStore::new(client).unwrap());
+        let owner_thread = thread::spawn(move || {
+            let mut attempts = 0;
+            while let Ok(request) = wire::read_request(&mut owner) {
+                let reply = match request {
+                    Request::Commit {
+                        expected_revision, ..
+                    } => {
+                        assert_eq!(expected_revision, 1);
+                        attempts += 1;
+                        Reply::Rejected {
+                            error: WireStoreError::SnapshotNotApplied,
+                        }
+                    }
+                    read => wire::dispatch(&store, read),
+                };
+                wire::write_reply(&mut owner, &reply).unwrap();
+            }
+            (attempts, store.load(id).unwrap())
+        });
+        let mut view = NotesProductView::with_store(Locale::EnUs, channel.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(Ok(Some(key(INPUT_KEY_TAB, true)))).unwrap();
+        sender.send(Ok(Some(key(30, true)))).unwrap();
+        let mut sender = Some(sender);
+        let autosave_at = std::cell::Cell::new(std::time::Instant::now());
+        let mut write_rejected = false;
+        super::drive_surface(
+            &mut view,
+            &receiver,
+            || autosave_at.get(),
+            |view| {
+                if view.autosave.failure() == Some(super::Refusal::Unconfirmed) {
+                    write_rejected = true;
+                    sender.take();
+                } else if let Some(deadline) = view.autosave.deadline() {
+                    autosave_at.set(deadline);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(write_rejected);
+        assert_eq!(view.body_draft.as_ref().unwrap().1, "beforea");
+        assert_eq!(view.selected_document.as_ref(), Some(&original));
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ESCAPE, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.discard_asked && view.has_unsaved_text());
+        drop(view);
+        drop(channel);
+        assert_eq!(owner_thread.join().unwrap(), (1, Some(original)));
+    }
+
+    #[test]
     fn product_autosave_rechecks_a_corrected_title() {
         let store = Arc::new(InMemoryNoteStore::new());
         let original = store
