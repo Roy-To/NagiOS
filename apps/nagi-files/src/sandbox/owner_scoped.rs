@@ -2428,6 +2428,16 @@ mod tests {
             },
             |root| {
                 let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                with_files_service(root, grants.clone(), |files| {
+                    let captured = FilesSearchProvider::default()
+                        .capture_durable_index(files, 4, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(captured.len(), 4);
+                    let expected = files.observe_durable_resource(&visible).unwrap().1;
+                    assert!(captured
+                        .iter()
+                        .any(|entry| entry.location == visible && entry.resource_id == expected));
+                });
                 grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
                 let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
                 let nested_id = with_files_service(root, grants.clone(), |files| {
@@ -2453,6 +2463,10 @@ mod tests {
                 with_files_service(root, grants, |files| {
                     let entry = files.metadata(&visible).unwrap();
                     let search = FilesSearchProvider::default();
+                    assert_eq!(
+                        search.capture_durable_index(files, 4, &mut || Ok(())).unwrap_err().kind,
+                        FilesErrorKind::PermissionDenied
+                    );
                     let found = search
                         .search(files, &Location::root(), "report", 1)
                         .unwrap();

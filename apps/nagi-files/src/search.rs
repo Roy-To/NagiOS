@@ -119,6 +119,75 @@ impl FilesSearchProvider {
         Ok(records)
     }
 
+    /// Capture a complete, bounded inventory for the owner index. A denial,
+    /// stale entry, cancellation or bound failure discards the inventory.
+    /// The caller checks its existing search consent and lease in check_active.
+    pub fn capture_durable_index<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        entry_limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        let limit = entry_limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
+        let mut pending = vec![(Location::root(), 0)];
+        let mut listed = Vec::new();
+        let mut visited = 0;
+        while let Some((directory, depth)) = pending.pop() {
+            check_active()?;
+            service.visit_search_entries(&directory, |entry, metadata| {
+                check_active()?;
+                if visited == limit {
+                    return Err(FilesError::new(FilesErrorKind::FileTooLarge));
+                }
+                visited += 1;
+                if matches!(entry.kind, EntryKind::File | EntryKind::Folder) {
+                    let child = entry.child_location();
+                    let current = metadata(&child)?;
+                    if current.id != entry.id
+                        || current.kind != entry.kind
+                        || current.child_location() != child
+                    {
+                        return Err(FilesError::new(FilesErrorKind::Conflict).at(child));
+                    }
+                    if current.kind == EntryKind::Folder {
+                        if depth == self.max_depth {
+                            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(child));
+                        }
+                        pending.push((child.clone(), depth + 1));
+                    }
+                    listed.push((child, current.id, current.kind));
+                }
+                Ok(())
+            })?;
+        }
+
+        let mut records = Vec::with_capacity(listed.len());
+        for (location, listed_id, listed_kind) in listed {
+            check_active()?;
+            let (entry, resource_id) = service.observe_durable_resource(&location)?;
+            if entry.id != listed_id
+                || entry.kind != listed_kind
+                || entry.child_location() != location
+            {
+                return Err(FilesError::new(FilesErrorKind::Conflict).at(location));
+            }
+            records.push(DurableSearchRecord {
+                resource_id,
+                title: entry.name.to_string(),
+                location,
+                kind: entry.kind,
+                modified_at: entry.modified_at,
+            });
+        }
+        check_active()?;
+        Ok(records)
+    }
+
     /// Recheck one persisted candidate using current Files enumeration and
     /// read permissions. A cached reference cannot assign a new identity.
     pub fn recheck_indexed_candidate<P, A>(
@@ -359,6 +428,27 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn index_inventory_aborts_at_a_bound_before_assigning_any_ids() {
+        use crate::{CapabilityGrant, CapabilityRight, CapabilitySet, InMemoryProvider};
+
+        let mut provider = InMemoryProvider::new();
+        for name in ["one", "two"] {
+            provider
+                .insert_file(&Location::parse(name).unwrap(), b"")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Read),
+        ]);
+        let mut service = FilesService::new(provider, rights);
+        let error = FilesSearchProvider::default()
+            .capture_durable_index(&mut service, 1, &mut || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
     }
 
     #[test]
