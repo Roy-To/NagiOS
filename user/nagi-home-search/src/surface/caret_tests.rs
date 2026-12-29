@@ -83,6 +83,17 @@ fn the_caret_moves_by_whole_characters_and_stops_at_the_ends() {
 }
 
 #[test]
+fn drawing_a_frame_aligns_caret_offsets_to_the_query() {
+    let mut frame = typed("a検é").frame();
+    for (offset, expected) in [(2, 1), (5, 4), (7, 6)] {
+        frame.caret = expected;
+        let expected_image = draw(&frame, 320, 200);
+        frame.caret = offset;
+        assert_eq!(draw(&frame, 320, 200).rgba8, expected_image.rgba8);
+    }
+}
+
+#[test]
 fn text_set_by_the_host_is_edited_from_its_end() {
     let mut screen = typed("a long query");
     screen.handle_key(HOME);
