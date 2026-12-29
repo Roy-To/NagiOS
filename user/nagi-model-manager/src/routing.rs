@@ -944,6 +944,48 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_lite_request_never_uses_the_available_standard_model() {
+        let registry = model_registry_with_defaults();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let lite = RoleId::new("lite").unwrap();
+        let mut providers = ProviderAvailabilityRegistry::new();
+        providers.set(ProviderId::new("ibm").unwrap(), ProviderHealth::Available);
+        let route = |role: Option<&RoleId>, providers: &ProviderAvailabilityRegistry| {
+            registry
+                .route(&ModelRouteRequest {
+                    route: RouteKind::Generative,
+                    selection: selection(&capability, role),
+                    provider_availability: providers,
+                    manual_override: None,
+                    generative_fallback: None,
+                })
+                .unwrap()
+        };
+
+        for role in [None, Some(&standard)] {
+            let ModelRouteResolution::Selected(plan) = route(role, &providers) else {
+                panic!("the available Standard provider should handle {role:?}");
+            };
+            assert_eq!(plan.selected.model_id.as_str(), "ibm.granite-4.2-3b");
+        }
+        assert_eq!(
+            route(Some(&lite), &providers),
+            ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+
+        providers.set(
+            ProviderId::new("google").unwrap(),
+            ProviderHealth::Available,
+        );
+        let ModelRouteResolution::Selected(plan) = route(Some(&lite), &providers) else {
+            panic!("the available provider with the requested role should be selected");
+        };
+        assert_eq!(plan.selected.model_id.as_str(), "google.gemma-3-1b");
+        assert!(plan.fallbacks.is_empty());
+    }
+
+    #[test]
     fn an_unreported_provider_is_not_treated_as_available() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
