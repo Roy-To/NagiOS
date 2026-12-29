@@ -1820,8 +1820,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.files_public_result and args.scenario not in FILES_PUBLIC_CHECKS:
         parser.error("--files-public-result requires a Files confirmation scenario")
-    if args.public_result and args.scenario != "notes-activity":
-        parser.error("--public-result requires --scenario notes-activity")
+    if args.public_result and args.scenario not in ("notes-activity", "notes-activity-reboot"):
+        parser.error("--public-result requires a Notes Activity scenario")
     args.output.mkdir(mode=0o700)
     expected_source = args.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
@@ -1835,22 +1835,36 @@ def main() -> None:
         print("Files development checks finished.")
         sys.exit(0 if public["passed"] else 1)
     if args.public_result:
+        extra_checks = ()
+        if args.scenario == "notes-activity-reboot":
+            extra_checks = (
+                "same reserved Activity event persists across two boots",
+                "retained Activity opens the edited Notes screen after reboot",
+            )
         checks = result.get("checks", {})
         fields = {
             "scope": "development_guest",
-            "scenario": "notes-activity",
+            "scenario": args.scenario,
             "locale": args.locale,
             "source": result.get("source") if result.get("source") == expected_source else None,
             "release_accepted": False,
-            "passed": result.get("passed") is True,
+            "passed": False,
             "checks": {key: checks.get(key) is True for key in (
                 "Activity target matches the saved edited Notes object",
                 "edited and comparison Notes screens differ",
                 "Activity search differs from both Notes screens",
                 "Activity opens the edited Notes screen",
-            )},
+            ) + extra_checks},
         }
+        fields["passed"] = (
+            fields["source"] is not None and result.get("scope") == "development_guest"
+            and result.get("scenario") == args.scenario and result.get("locale") == args.locale
+            and result.get("release_accepted") is False and result.get("passed") is True
+            and not result.get("error") and not result.get("cleanup failures")
+            and set(checks) == set(fields["checks"]) and all(fields["checks"].values())
+        )
         (args.output / "public-result.json").write_text(json.dumps(fields, indent=2) + "\n")
+        sys.exit(0 if fields["passed"] else 1)
     else:
         print(json.dumps({key: result.get(key)
                           for key in ("scenario", "locale", "passed", "checks", "error")}))

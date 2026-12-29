@@ -248,6 +248,41 @@ class ActivityReadbackTests(unittest.TestCase):
                     result["retained Activity opens the edited Notes screen after reboot"],
                 ), expected)
 
+    def test_reboot_receipt_requires_every_fixed_observation(self):
+        from run_main_image_scenarios import main, notes_activity_observations
+
+        source = "1" * 40
+        checks = notes_activity_observations(
+            edited_note=b"target", comparison_note=b"comparison",
+            search_before_selection=b"search", opened_from_activity=b"target",
+            saved_reference_matches=True,
+        )
+        checks["same reserved Activity event persists across two boots"] = True
+        checks["retained Activity opens the edited Notes screen after reboot"] = True
+        for received, exit_code in (
+            (checks, 0),
+            ({key: value for key, value in checks.items() if "persists" not in key}, 1),
+            ({**checks, "private observation": True}, 1),
+        ):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as scratch:
+                output = Path(scratch) / "output"
+                args = ["runner", scratch, str(output), "--scenario", "notes-activity-reboot",
+                        "--locale", "en", "--source", source, "--public-result"]
+                result = {"source": source, "scope": "development_guest",
+                          "scenario": "notes-activity-reboot", "locale": "en",
+                          "passed": True, "release_accepted": False, "checks": received,
+                          "recorded": {"private evidence": "unpublished"}}
+                with (patch.object(sys, "argv", args),
+                      patch("run_main_image_scenarios.run_scenario", return_value=result),
+                      self.assertRaises(SystemExit) as status):
+                    main()
+                public = json.loads((output / "public-result.json").read_text())
+                self.assertEqual(status.exception.code, exit_code)
+                self.assertEqual(public["passed"], exit_code == 0)
+                self.assertEqual(set(public["checks"]), set(checks))
+                self.assertNotIn("recorded", public)
+                self.assertFalse(public["release_accepted"])
+
     def test_public_result_withholds_unverified_source_and_private_diagnostics(self):
         from run_main_image_scenarios import main
 
