@@ -11,7 +11,7 @@ use nagi_model::AppId;
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
     AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord, ObjectKind, SearchQuery,
-    SearchService, SnapshotFile, SnapshotFileStore, SnapshotSlot, VisibilityFilter,
+    SearchService, SnapshotFile, SnapshotFileStore, SnapshotSlot, VisibilityFilter, Workspace,
     GUEST_FILE_BYTES,
 };
 
@@ -71,6 +71,18 @@ fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesRefere
     Some(IndexedFilesReference { location, owner_id })
 }
 
+struct FilesIndexVisibility<V>(V);
+
+impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
+    fn can_read_object(&self, access: AccessContext, record: &MetadataRecord) -> bool {
+        self.0.can_read_object(access, record) && indexed_files_reference(record).is_some()
+    }
+
+    fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+        false
+    }
+}
+
 /// Return handle-free candidates from the same verified generation. The
 /// caller rechecks the Files owner policy after this lock has been released.
 fn read_committed_candidates(
@@ -81,10 +93,13 @@ fn read_committed_candidates(
 ) -> io::Result<Option<CommittedFilesCandidates>> {
     match root.with_search_index_directory(|index| {
         let backend = GuestSnapshotBackend::new(FilesIndexSnapshot(index));
-        let (search, generation) =
-            SearchService::open_with_committed_generation(backend, visibility).map_err(
-                |error| io::Error::other(format!("could not open Files search index: {error:?}")),
-            )?;
+        let (search, generation) = SearchService::open_with_committed_generation(
+            backend,
+            FilesIndexVisibility(visibility),
+        )
+        .map_err(|error| {
+            io::Error::other(format!("could not open Files search index: {error:?}"))
+        })?;
         let Some(generation) = generation else {
             return Ok(None);
         };
@@ -201,7 +216,6 @@ fn files_index_candidate_requires_the_explicit_files_owner_reference() {
 fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     use nagi_model::{AppSessionId, ObjectId, UserId};
     use nagi_profile_volume_notes_owner::{AppStorageKind, ProfileVolumeAppOwner};
-    use nagi_search::Workspace;
     use rustix::fs::{statx, AtFlags, StatxFlags};
     use std::fs::{self, DirBuilder, File};
     use std::os::unix::fs::DirBuilderExt;
@@ -244,33 +258,43 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         )
         .unwrap();
     let root = owner.issue_files_root().unwrap();
-    root.with_active_root(|root| {
-        root.create_directory(Path::new(".nagi-files"))?;
-        root.create_directory(Path::new(".nagi-files/search-index-v1"))?;
-        root.with_search_index_directory(|index| {
-            let backend = GuestSnapshotBackend::new(FilesIndexSnapshot(index));
-            let (mut search, generation) =
-                SearchService::open_with_committed_generation(backend, FixtureVisibility).unwrap();
-            assert_eq!(generation, None);
-            let owner_id = "00000000000000000000000000000051";
-            let mut record = MetadataRecord::new(ObjectId(1), ObjectKind::File, "first name");
-            record.source_app = Some(AppId::from_identifier(b"org.nagi.files"));
-            record.location = Some("first name".into());
-            record
-                .attributes
-                .insert(FILES_DURABLE_ID.into(), owner_id.into());
-            search.upsert_record(record.clone()).unwrap();
-            record.title = "second name".into();
-            record.location = Some("second name".into());
-            search.upsert_record(record).unwrap();
-            Ok(())
+    let owner_id = root
+        .with_active_root(|root| {
+            root.create_directory(Path::new(".nagi-files"))?;
+            root.create_directory(Path::new(".nagi-files/search-index-v1"))?;
+            root.create_file_new(Path::new("first name"), b"indexed file")?;
+            let (_, owner_id) = root.observe_durable_entry(Path::new("first name"))?;
+            root.with_search_index_directory(|index| {
+                let backend = GuestSnapshotBackend::new(FilesIndexSnapshot(index));
+                let (mut search, generation) =
+                    SearchService::open_with_committed_generation(backend, FixtureVisibility)
+                        .unwrap();
+                assert_eq!(generation, None);
+                let mut record = MetadataRecord::new(ObjectId(1), ObjectKind::File, "first name");
+                record.source_app = Some(AppId::from_identifier(b"org.nagi.files"));
+                record.location = Some("first name".into());
+                record
+                    .attributes
+                    .insert(FILES_DURABLE_ID.into(), format!("{owner_id:032x}"));
+                search.upsert_record(record.clone()).unwrap();
+                root.rename_without_replacement(Path::new("first name"), Path::new("second name"))?;
+                record.title = "second name".into();
+                record.location = Some("second name".into());
+                search.upsert_record(record).unwrap();
+
+                // This exact title would otherwise outrank the valid Files hit.
+                let mut unrelated = MetadataRecord::new(ObjectId(2), ObjectKind::File, "name");
+                unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
+                search.upsert_record(unrelated).unwrap();
+                Ok(DurableResourceId::from_owner_id(&format!("{owner_id:032x}")).unwrap())
+            })
         })
-    })
-    .unwrap()
-    .unwrap();
+        .unwrap()
+        .unwrap();
 
     let query = SearchQuery {
         text: Some("name".into()),
+        limit: 1,
         ..SearchQuery::default()
     };
     let allowed = AccessContext::for_application(AppId(1), AppSessionId(2));
@@ -282,13 +306,25 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(reopened.generation, 2);
+    assert_eq!(reopened.generation, 3);
     assert_eq!(
         reopened.references,
         vec![IndexedFilesReference {
             location: Location::parse("second name").unwrap(),
-            owner_id: DurableResourceId::from_owner_id("00000000000000000000000000000051").unwrap(),
+            owner_id,
         }]
+    );
+
+    let present = root
+        .with_active_root(|root| {
+            let owner_id = u128::from_str_radix(&owner_id.to_string(), 16).unwrap();
+            root.verify_durable_entry(Path::new("second name"), owner_id)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        present.is_some(),
+        "the indexed candidate still names the live Files entry"
     );
 
     let mut files = FilesService::new(
@@ -305,7 +341,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(generation, 2);
+    assert_eq!(generation, 3);
     assert!(
         visible.is_empty(),
         "current Files permissions deny the indexed reference"
@@ -319,7 +355,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(denied.generation, 2);
+    assert_eq!(denied.generation, 3);
     assert!(denied.references.is_empty());
     let error = denied
         .recheck(&mut files, "name", &mut || {
