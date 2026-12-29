@@ -1,4 +1,4 @@
-use libnagi::launch::{AppManifest, GrantCheck, GrantDecision, LaunchPlacement, LaunchRegistry};
+use libnagi::launch::{GrantCheck, GrantDecision, LaunchPlacement, LaunchRegistry};
 use libnagi::security::{AccountStore, Role};
 use nagi_installer::{
     AppSdkManifestAdapter, Installer, ManifestAdapter, PackageSource, VirtualFile,
@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 #[path = "../fixtures/intent.rs"]
 mod intent;
 use intent::{greeting, APP, HELLO_INTENT};
+mod signed_package;
 const ENTRY: &str = "bin/hello-nagi";
 const DECLARED: &str = "files.search";
 const UNDECLARED: &[u8] = b"files.move";
@@ -31,7 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let executable = std::fs::read(executable)?;
     run_sample(&executable, &store.join("basic"), false)?;
     run_sample(&executable, &store.join("intent"), true)?;
-    println!("External SDK build, installed native launch, Host grants, and intent opt-in passed.");
+    println!("External SDK build, signed package readback, installed native launch, Host grants, and intent opt-in passed.");
     Ok(())
 }
 
@@ -77,13 +78,14 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
         greeting_opted_in, enable_intent,
         "installer input intent opt-in"
     );
+    let verified = signed_package::install_and_reopen(executable, &sdk, &store.join("signed"))?;
     let metadata = AppSdkManifestAdapter.adapt(&sdk)?;
     let installer = Installer::open(store)?;
     let installed = installer.install(PackageSource::from_virtual_files(
         metadata,
         vec![VirtualFile {
             path: ENTRY.into(),
-            contents: executable.to_vec(),
+            contents: verified.executable.clone(),
             executable: true,
         }],
     )?)?;
@@ -91,20 +93,12 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
     let installer = Installer::open(store)?;
     assert_eq!(installer.installed(APP)?, Some(installed.clone()));
     assert_eq!(installed.required_capabilities, [DECLARED]);
+    assert_eq!(installed.app_id, sdk.identity.identifier());
 
-    // This is the Host launch registry contract. It neither configures a host
-    // sandbox nor substitutes for the product's signed launch path.
+    // This registry observes the verified declaration in a synthetic Host Session.
     let mut registry = LaunchRegistry::new();
-    let declaration = AppManifest::from_declaration(
-        installed.app_id.as_bytes(),
-        installed
-            .required_capabilities
-            .iter()
-            .map(|id| id.as_bytes()),
-    )
-    .expect("installed launch declaration");
     let app_id = registry
-        .register_manifest(declaration)
+        .register_manifest(verified.declaration)
         .expect("app registration");
     assert_eq!(app_id, sdk.identity.app_id());
     assert_eq!(app_id, HELLO_APP_ID);
@@ -131,7 +125,9 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
     registry
         .check_launch(app_id, placement)
         .expect("launch precheck");
-    let mut command = Command::new(installer.package_path(&installed)?.join(ENTRY));
+    let installed_entry = installer.package_path(&installed)?.join(ENTRY);
+    assert_eq!(std::fs::read(&installed_entry)?, verified.executable);
+    let mut command = Command::new(installed_entry);
     if greeting_opted_in {
         command.arg("--intent");
     }
