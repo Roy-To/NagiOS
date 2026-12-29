@@ -1028,7 +1028,7 @@ pub(super) fn event_detail(
         canvas.text(
             8,
             8,
-            text(locale, screen.name.as_str()),
+            fitting_start(text(locale, screen.name.as_str()), hint_width),
             rgba(ColorRole::TextPrimary),
         );
     }
@@ -1053,11 +1053,13 @@ pub(super) fn event_detail(
         for (row, line) in lines.iter().take(1 + extra).enumerate() {
             let readable = if row == extra && lines.len() > 1 + extra {
                 let start = fitting_start(line, body_width - text_width("..."));
-                canvas.text(12, y, &format!("{start}..."), rgba(role));
+                let abbreviated = format!("{start}...");
+                canvas.text(12, y, fitting_start(&abbreviated, body_width), rgba(role));
                 start
             } else {
-                canvas.text(12, y, line, rgba(role));
-                fitting_start(line, body_width)
+                let readable = fitting_start(line, body_width);
+                canvas.text(12, y, readable, rgba(role));
+                readable
             };
             names_event |= index == 0 && !readable.trim().is_empty();
             y += line_pitch;
@@ -1069,7 +1071,7 @@ pub(super) fn event_detail(
             canvas.text(
                 8,
                 hint_y + row as i32 * line_pitch,
-                line,
+                fitting_start(line, hint_width),
                 rgba(ColorRole::TextSecondary),
             );
         }
@@ -1107,6 +1109,8 @@ fn scrolled_detail(
     scroll: usize,
 ) -> usize {
     let (width, height) = (i32::from(canvas.width), i32::from(canvas.height));
+    let hint_width = width - 16;
+    let body_width = width - 24;
     // Each line with its color and the space above it.
     let rows: Vec<(&str, ColorRole, i32)> = blocks
         .iter()
@@ -1163,7 +1167,7 @@ fn scrolled_detail(
     // Place the hint below at least one line, without its margins if needed.
     let with_hint = |scrolls: bool| {
         let screen = detail_screen(DetailMode::Read, scrolls);
-        let hint = detail_hint_lines(&screen, locale, width - 16);
+        let hint = detail_hint_lines(&screen, locale, hint_width);
         let hint_height = hint.len() as i32 * DETAIL_LINE_PITCH;
         let (hint_y, bottom) = [
             (height - hint_height - 7, height - hint_height - 10),
@@ -1188,18 +1192,18 @@ fn scrolled_detail(
     };
 
     if layout.show_name {
-        let name = text(locale, layout.screen.name.as_str());
+        let name = fitting_start(text(locale, layout.screen.name.as_str()), hint_width);
         canvas.text(8, 8, name, rgba(ColorRole::TextPrimary));
     }
     let first = scroll.min(layout.max_scroll);
     for (y, value, role) in placed(first, layout.top, layout.bottom) {
-        canvas.text(12, y, value, rgba(role));
+        canvas.text(12, y, fitting_start(value, body_width), rgba(role));
     }
     for (row, line) in layout.hint.iter().enumerate() {
         canvas.text(
             8,
             layout.hint_y + row as i32 * DETAIL_LINE_PITCH,
-            line,
+            fitting_start(line, hint_width),
             rgba(ColorRole::TextSecondary),
         );
     }
