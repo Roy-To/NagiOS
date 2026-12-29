@@ -372,6 +372,8 @@ pub struct OwnerEnd {
     unanswered: Option<HomeOperation>,
     /// The search that the newest request overtook, until it is answered.
     overtaken: Option<u64>,
+    /// The resource IDs actually written in the last search reply, without display text.
+    returned_resources: Vec<(SearchTarget, String)>,
     closed: bool,
 }
 
@@ -403,8 +405,28 @@ impl OwnerEnd {
         }
         self.closed = false;
         self.last_request_id = request_id;
+        if matches!(operation, HomeOperation::Search { .. }) {
+            self.returned_resources.clear();
+        }
         self.unanswered = Some(operation.clone());
         Ok(operation)
+    }
+
+    /// The outstanding resource selection, if this channel returned it in its
+    /// last search reply. The owner still checks current Session, permission
+    /// and resource identity before it performs any open operation.
+    pub fn returned_resource_selection(&self) -> Option<(SearchTarget, &str)> {
+        if self.closed || self.overtaken.is_some() {
+            return None;
+        }
+        let HomeOperation::OpenSearchObject { target, object_id } = self.unanswered.as_ref()?
+        else {
+            return None;
+        };
+        self.returned_resources
+            .iter()
+            .any(|(sent_target, sent_id)| sent_target == target && sent_id == object_id)
+            .then_some((*target, object_id.as_str()))
     }
 
     /// Tell Home that the last request overtook the search before it.
@@ -440,8 +462,15 @@ impl OwnerEnd {
         if self.overtaken.is_some() || !answers(operation, result) {
             return Err(misuse());
         }
+        if matches!(operation, HomeOperation::OpenSearchObject { .. })
+            && matches!(result, HomeResult::OpenAccepted)
+            && self.returned_resource_selection().is_none()
+        {
+            return Err(misuse());
+        }
         check_result(result).map_err(|_| misuse())?;
         let (version, request_id) = (request_version(operation), self.last_request_id);
+        let mut returned = None;
         let frame = match result {
             HomeResult::Apps { apps } => encode_frame(&WireReply::Apps {
                 version,
@@ -474,13 +503,21 @@ impl OwnerEnd {
                 request_id,
             }),
             HomeResult::Found { items, unavailable } => {
-                encode_found(request_id, items, unavailable)
+                let (frame, count) = encode_found(request_id, items, unavailable)?;
+                returned = Some(&items[..count]);
+                Ok(frame)
             }
         }?;
 
         self.closed = true;
         self.unanswered = None;
         send(writer, &frame)?;
+        if let Some(items) = returned {
+            self.returned_resources = items
+                .iter()
+                .map(|item| (item.kind.target(), item.object_id.clone()))
+                .collect();
+        }
         self.closed = *result == HomeResult::OpenAccepted;
         Ok(())
     }
@@ -745,7 +782,7 @@ fn encode_found(
     request_id: u64,
     items: &[FoundItem],
     unavailable: &[SearchTarget],
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(Vec<u8>, usize)> {
     let message = |items: &[FoundItem]| WireReply::Found {
         version: VERSION,
         request_id,
@@ -762,7 +799,7 @@ fn encode_found(
         }
         fitting += 1;
     }
-    encode_frame(&message(&items[..fitting]))
+    Ok((encode_frame(&message(&items[..fitting]))?, fitting))
 }
 
 /// The peer answers only what has left this side, so a buffer is emptied too.
