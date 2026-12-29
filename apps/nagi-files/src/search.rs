@@ -111,7 +111,7 @@ impl FilesSearchProvider {
             if !matches!(candidate.kind, EntryKind::File | EntryKind::Folder) {
                 continue;
             }
-            match service.observe_durable_resource(&candidate.location) {
+            match service.observe_current_durable_resource(&candidate.location, candidate.resource_id) {
                 Ok((entry, resource_id))
                     if entry.id == candidate.resource_id
                         && entry.child_location() == candidate.location
@@ -127,7 +127,10 @@ impl FilesSearchProvider {
                     });
                 }
                 Ok(_) => {}
-                Err(error) if inaccessible(error.kind) || vanished(error.kind) => {}
+                Err(error)
+                    if inaccessible(error.kind)
+                        || vanished(error.kind)
+                        || error.kind == FilesErrorKind::Conflict => {}
                 Err(error) => return Err(error),
             }
         }
@@ -185,7 +188,8 @@ impl FilesSearchProvider {
         let mut records = Vec::with_capacity(listed.len());
         for (location, listed_id, listed_kind) in listed {
             check_active()?;
-            let (entry, resource_id) = service.observe_durable_resource(&location)?;
+            let (entry, resource_id) =
+                service.observe_current_durable_resource(&location, listed_id)?;
             if entry.id != listed_id
                 || entry.kind != listed_kind
                 || entry.child_location() != location

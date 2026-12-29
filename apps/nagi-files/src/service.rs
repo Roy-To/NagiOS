@@ -314,6 +314,20 @@ where
         })
     }
 
+    /// Assign or read the identity only if the selected entry still matches
+    /// the authorized listing. The owner performs that check at the open.
+    pub(crate) fn observe_current_durable_resource(
+        &mut self,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.observe_current_durable_resource(location, expected)
+        })
+    }
+
     /// Recheck Read authority and compare an existing durable identity. An
     /// unrelated entry at the supplied location cannot receive an ID here.
     pub fn verify_durable_resource(
@@ -1485,10 +1499,17 @@ mod tests {
     fn durable_observation_checks_read_authority_before_provider_lookup() {
         let mut provider = InMemoryProvider::new();
         let location = Location::parse("report.txt").unwrap();
-        provider.insert_file(&location, b"report").unwrap();
+        let observed = provider.insert_file(&location, b"report").unwrap();
         let mut service = FilesService::new(provider, CapabilitySet::from_grants([]));
         assert_eq!(
             service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&location, observed.id)
+                .unwrap_err()
+                .kind,
             FilesErrorKind::PermissionDenied
         );
         assert_eq!(
@@ -1510,6 +1531,13 @@ mod tests {
             .grant(CapabilityGrant::allow(location.clone(), CapabilityRight::Read));
         assert_eq!(
             service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&location, observed.id)
+                .unwrap_err()
+                .kind,
             FilesErrorKind::ProviderUnavailable
         );
     }
