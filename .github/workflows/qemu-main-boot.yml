@@ -37,6 +37,7 @@ jobs:
       - name: Bundle builder host tests
         run: |
           python3 -B -m unittest discover -s tools/linux-boot -p 'test_build_main_image.py' -v
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_release_system_image.py' -v
           cargo +nightly-2025-08-01 clippy --locked --manifest-path tools/linux-boot/main-boot-image/Cargo.toml \
             -- -D warnings
       - name: Fetch and verify the published v0.1.1 kernel and its modules
