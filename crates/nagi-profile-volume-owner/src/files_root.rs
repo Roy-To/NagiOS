@@ -97,6 +97,13 @@ impl FilesRootView<'_> {
         self.symlink_metadata(relative)
     }
 
+    /// Resolve the durable identity on a regular file or directory. An older
+    /// entry without an identity is assigned one and synced before returning.
+    /// Call this only after authorizing access to the target entry.
+    pub fn durable_entry_id(&self, relative: &Path) -> io::Result<u128> {
+        linux_data::durable_files_entry_id(self.directory, relative)
+    }
+
     /// Create a new private file exclusively, write all bytes, sync it and its
     /// parent, and return only metadata.
     pub fn create_file_new(
@@ -404,6 +411,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN and a filesystem supporting trusted attributes"]
+    fn durable_entry_id_survives_rename_and_reopen_without_aliasing_a_copy() {
+        let directory = TestDir::new();
+        let file = Path::new("file");
+        let moved = Path::new("moved");
+        let copy = Path::new("copy");
+        let old_id = {
+            let root: OwnedFd = File::open(&directory.0).unwrap().into();
+            let view = FilesRootView::new(&root);
+            view.create_file_new(file, b"persisted").unwrap();
+            let id = view.durable_entry_id(file).unwrap();
+            view.rename_without_replacement(file, moved).unwrap();
+            view.copy_path(moved, copy, || false).unwrap();
+            id
+        };
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        assert_eq!(view.durable_entry_id(moved).unwrap(), old_id);
+        assert_ne!(view.durable_entry_id(copy).unwrap(), old_id);
+        view.unlink(moved).unwrap();
+        view.create_file_new(moved, b"replacement").unwrap();
+        assert_ne!(view.durable_entry_id(moved).unwrap(), old_id);
     }
 
     #[test]
