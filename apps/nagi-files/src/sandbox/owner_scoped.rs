@@ -2593,9 +2593,14 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let id = with_files_service(root, rights.clone(), |files| {
-                    let entry = files.metadata(&original).unwrap();
-                    files.trash(&entry, Actor::User).unwrap().0.id
+                let (id, original_durable_id) = with_files_service(root, rights.clone(), |files| {
+                    let (entry, durable_id) = files.observe_durable_resource(&original).unwrap();
+                    let trashed = files.trash(&entry, Actor::User).unwrap().0;
+                    assert_eq!(
+                        files.observe_durable_resource(&original).unwrap_err().kind,
+                        FilesErrorKind::NotFound
+                    );
+                    (trashed.id, durable_id)
                 });
                 root.with_active_root(|view| {
                     view.create_file_new(Path::new(original.as_str()), b"replacement")
@@ -2633,7 +2638,13 @@ mod tests {
                     assert!(matches!(reply, Reply::Changed { entry } if entry.id == id.to_string()));
                     assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
                     assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
-                    assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
+                    let (restored, restored_durable_id) =
+                        reopened.observe_durable_resource(&recovered).unwrap();
+                    assert_eq!(restored.id, id);
+                    assert_eq!(restored_durable_id, original_durable_id);
+                    let (_, replacement_durable_id) =
+                        reopened.observe_durable_resource(&original).unwrap();
+                    assert_ne!(replacement_durable_id, original_durable_id);
                     assert!(reopened.list_trash().unwrap().is_empty());
                 });
             },
