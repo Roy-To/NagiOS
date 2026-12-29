@@ -82,7 +82,7 @@ class ActivityReadbackTests(unittest.TestCase):
             marker.write_bytes(original_marker)
             snapshot.rename(objects / "retained-reserved-snapshot")
             with self.assertRaises(DataError):
-                latest_notes_target(profile)
+                read_activity_reference(profile)
 
     def test_reference_requires_the_edited_live_note_and_an_independent_comparison_note(self):
         with tempfile.TemporaryDirectory() as scratch:
