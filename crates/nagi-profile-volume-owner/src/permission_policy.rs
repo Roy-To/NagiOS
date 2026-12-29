@@ -325,6 +325,7 @@ mod tests {
             .read_confirmed(ObjectId(42))
             .unwrap()
             .unwrap();
+        let policy_revision = policy.revision;
         let (_, store) = decode_policy(Some(policy)).unwrap();
         let document = store.snapshot().unwrap();
         let revoked = document
@@ -333,6 +334,50 @@ mod tests {
             .find(|grant| grant.id == persistent)
             .unwrap();
         assert_eq!(revoked.revoked_at, Some(now));
+
+        // A policy saved for an earlier Session remains readable, but cannot
+        // authorize an operation in a new Session on the same Profile.
+        use nagi_capability::SessionId;
+        let old_session = SessionId::new("session_old").unwrap();
+        let new_session = SessionId::new("session_new").unwrap();
+        let mut session_policy =
+            PermissionEvaluator::new(registry.clone(), InMemoryPolicyStore::new());
+        session_policy
+            .grant(
+                &request,
+                GrantLifetime::Session {
+                    session_id: old_session.clone(),
+                },
+                GrantSource::User,
+                None,
+                now,
+                None,
+            )
+            .unwrap();
+        let bytes = session_policy.into_store().to_json().unwrap();
+        let mut other_policy = other_policy;
+        assert!(matches!(
+            other_policy.with_active_snapshot(|key, provider| {
+                provider.compare_and_replace(key, Some(policy_revision), bytes.as_bytes())
+            }),
+            Ok(ConditionalWriteOutcome::Applied { .. })
+        ));
+        drop(other_policy);
+        let other_policy = open(&other);
+        for (session, expected) in [
+            (old_session, DecisionReason::AuthorizedByGrant),
+            (new_session, DecisionReason::WrongSession),
+        ] {
+            assert_eq!(
+                other_policy.with_permission_decision(
+                    registry.clone(),
+                    &request,
+                    &EvaluationContext::new(now, Some(session)),
+                    |decision| decision.reason(),
+                ),
+                Ok(expected)
+            );
+        }
         assert_eq!(reason(&reopened), Ok(DecisionReason::ExplicitlyDenied));
         selected.revoke().unwrap();
         assert_eq!(
