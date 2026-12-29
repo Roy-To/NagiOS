@@ -158,6 +158,18 @@ class TerminalInputTests(unittest.TestCase):
                         "same_data_reboot": ["system", "data"],
                     },
                     "input_and_reopen": True,
+                    "command_output_frames": {
+                        phase: {
+                            "output": output,
+                            "sha256": hashlib.sha256(
+                                frame([(16, subject.INK, f"  {output}")])
+                            ).hexdigest(),
+                        }
+                        for phase, output in (
+                            ("initial_boot", "terminal-ready"),
+                            ("same_data_reboot", "terminal-reopened"),
+                        )
+                    },
                 })
                 self.assertEqual(guests[0].type.call_args_list, [
                     call("echo terminal-ready"), call(f"mkdir {subject.ITEM}"), call("ls"), call("exit"),
@@ -197,9 +209,11 @@ class TerminalInputTests(unittest.TestCase):
                     else:
                         data.unlink()
 
+                echoed = frame([(16, subject.INK, "  terminal-ready")])
+                observed = [subject.DESKTOP_COLORS[0], True, echoed, True, True]
                 with patch.object(subject, "Guest") as guest, \
                      patch.object(subject, "Flow"), \
-                     patch.object(subject, "wait_for_frame", return_value=True):
+                     patch.object(subject, "wait_for_frame", side_effect=observed):
                     guest.return_value.stop.side_effect = change_data_path
                     with self.assertRaisesRegex(subject.FlowError, "original Terminal Data copy"):
                         subject.exercise(bundle, scratch, identity, "en", "keyboard")
