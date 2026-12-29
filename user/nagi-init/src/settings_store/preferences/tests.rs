@@ -449,6 +449,59 @@ fn a_gap_in_storage_revisions_requires_a_fresh_profile_snapshot() {
 }
 
 #[test]
+fn a_missing_confirmed_write_forces_resnapshot_even_when_the_tail_matches() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(12).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    let mut commits = Vec::new();
+    for choice in [
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        ProfileChoiceUpdate::Notifications(false),
+    ] {
+        let revision = watch
+            .store
+            .save_profile_choice(Locale::EnUs, choice)
+            .unwrap();
+        let saved = watch.store.scope.storage.snapshot.as_ref().unwrap();
+        commits.push(ConfirmedSettingsCommit::from_applied(revision.get(), &saved.bytes).unwrap());
+    }
+    // The newest commit still matches storage, but an interior revision
+    // was lost before the subscriber received the batch.
+    commits.remove(1);
+    watch.refresh_confirmed(&commits).unwrap();
+
+    let Changes::Resnapshot(replacement) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("a missing revision must prevent replay of the two notification changes");
+    };
+    assert_ne!(replacement.cursor, initial.cursor);
+    assert_eq!(replacement.settings.language, Language::EnUs);
+    assert!(!replacement.settings.notifications);
+    assert_eq!(replacement.settings.model, ModelPreference::Lite);
+    assert_eq!(
+        watch.changes_since(replacement.cursor),
+        Ok(Changes::Events(vec![]))
+    );
+
+    watch
+        .store
+        .save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Standard),
+        )
+        .unwrap();
+    let Changes::Events(events) = watch.changes_since(replacement.cursor).unwrap() else {
+        panic!("a later confirmed value must continue from the replacement cursor");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].update, Update::Model(ModelPreference::Standard));
+}
+
+#[test]
 fn an_unrecognized_saved_locale_cannot_confirm_a_queued_language_change() {
     let (mut watch, _) = ProfileSettingsWatch::open(
         IssuedSettingsScope::default(),

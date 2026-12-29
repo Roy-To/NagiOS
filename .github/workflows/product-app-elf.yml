@@ -3,7 +3,7 @@ name: Product app executables
 # Builds the Notes, Settings, Calendar and Terminal product executables and
 # checks that the release PID 1 can start them (issue #1110). Files is
 # checked in ci.yml.
-# Nothing is signed, packaged or booted here.
+# The XAPP size test builds containers in memory. Nothing is signed or booted here.
 on:
   pull_request:
     branches: [main]
@@ -17,6 +17,7 @@ on:
       - tools/linux-boot/build_main_image.py
       - tools/linux-boot/check_product_app_elfs.py
       - tools/linux-boot/test_check_product_app_elfs.py
+      - tools/nagi-pkg/**
       - user/**
   push:
     branches: [main]
@@ -30,6 +31,7 @@ on:
       - tools/linux-boot/build_main_image.py
       - tools/linux-boot/check_product_app_elfs.py
       - tools/linux-boot/test_check_product_app_elfs.py
+      - tools/nagi-pkg/**
       - user/**
 
 permissions:
@@ -59,3 +61,16 @@ jobs:
           python3 -I .github/scripts/check_static_product_elf.py --self-test
       - name: Build, inspect and start the product apps
         run: python3 -B tools/linux-boot/check_product_app_elfs.py . "$RUNNER_TEMP/target"
+      - name: Check Settings and Calendar fit in XAPP v1
+        env:
+          NAGI_SETTINGS_ELF: ${{ runner.temp }}/target/x86_64-unknown-linux-musl/release/nagi-settings
+          NAGI_CALENDAR_ELF: ${{ runner.temp }}/target/x86_64-unknown-linux-musl/release/nagi-calendar-product
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        shell: bash
+        run: |
+          set -o pipefail
+          selector=contract_tests::current_settings_and_calendar_elfs_fit_xapp_v1_under_the_shared_limit
+          log="$RUNNER_TEMP/xapp-product-size-test.log"
+          cargo +nightly-2025-08-01 test --locked --manifest-path tools/nagi-pkg/Cargo.toml \
+            --bin nagi-pkg "$selector" -- --ignored --exact --color never | tee "$log"
+          grep -Fx "test $selector ... ok" "$log"

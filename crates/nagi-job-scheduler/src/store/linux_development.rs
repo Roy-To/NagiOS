@@ -1905,6 +1905,75 @@ mod tests {
     }
 
     #[test]
+    fn reopened_runtime_runs_dependent_once_after_prerequisite_succeeds() {
+        let directory = TestDirectory::new();
+        let worker = Arc::new(CountingHandler {
+            calls: AtomicU64::new(0),
+        });
+        let open = || {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(worker.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock("00000000-0000-0000-0000-000000000001"),
+                Arc::new(TestAuthority::default()),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let caller =
+            CallerRef::from_authenticated_adapter(PrincipalRef::new("user.test").unwrap(), None);
+        let request = |key| {
+            JobRequest::new(handler()).with_idempotency_key(IdempotencyKey::new(key).unwrap())
+        };
+        let runtime = open();
+        let prerequisite = runtime
+            .enqueue_idempotent(&caller, request("prerequisite"))
+            .unwrap()
+            .record;
+        let dependent = runtime
+            .enqueue_idempotent(
+                &caller,
+                request("dependent").with_dependencies(
+                    vec![DependencyRef::success(prerequisite.id().clone())],
+                    DependencyFailurePolicy::Block,
+                ),
+            )
+            .unwrap()
+            .record;
+
+        assert_eq!(dependent.state(), &JobState::WaitingOnDependency);
+        let DispatchResult::Completed(finished) = runtime.dispatch_one().unwrap() else {
+            panic!("the prerequisite should complete first");
+        };
+        assert_eq!(finished.id(), prerequisite.id());
+        assert_eq!(finished.state(), &JobState::Succeeded);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        drop(runtime);
+
+        let reopened = open();
+        let DispatchResult::Completed(finished) = reopened.dispatch_one().unwrap() else {
+            panic!("the dependent should run after reopening");
+        };
+        assert_eq!(finished.id(), dependent.id());
+        assert_eq!(finished.state(), &JobState::Succeeded);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+        drop(reopened);
+
+        let reopened = open();
+        for id in [prerequisite.id(), dependent.id()] {
+            let saved = reopened.store().get(id).unwrap().unwrap();
+            assert_eq!(saved.state(), &JobState::Succeeded);
+            assert_eq!(saved.attempt_count(), 1);
+        }
+        assert_eq!(reopened.dispatch_one().unwrap(), DispatchResult::Idle);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn reopened_runtime_checks_current_authority_for_the_persisted_profile() {
         let directory = TestDirectory::new();
         let worker = Arc::new(CountingHandler {
@@ -1925,58 +1994,78 @@ mod tests {
             .unwrap()
         };
         let revoked_profile = OwnerProfileRef::new("profile.revoked").unwrap();
-        let enqueue = |runtime: &LinuxDevelopmentRuntime, profile, key| {
+        let request = |key| {
+            JobRequest::new(handler()).with_idempotency_key(IdempotencyKey::new(key).unwrap())
+        };
+        let enqueue = |runtime: &LinuxDevelopmentRuntime, profile, request| {
             let caller = CallerRef::from_authenticated_adapter(
                 PrincipalRef::new("user.test").unwrap(),
                 Some(profile),
             );
-            runtime
-                .enqueue_idempotent(
-                    &caller,
-                    JobRequest::new(handler())
-                        .with_idempotency_key(IdempotencyKey::new(key).unwrap()),
-                )
-                .unwrap()
-                .record
+            runtime.enqueue_idempotent(&caller, request).unwrap().record
         };
         let runtime = open(TestAuthority::default());
-        let revoked = enqueue(&runtime, revoked_profile.clone(), "revoked-job");
+        let prerequisite = enqueue(&runtime, revoked_profile.clone(), request("prerequisite"));
+        let dependent = enqueue(
+            &runtime,
+            revoked_profile.clone(),
+            request("dependent").with_dependencies(
+                vec![DependencyRef::success(prerequisite.id().clone())],
+                DependencyFailurePolicy::Block,
+            ),
+        );
+        let revoked = enqueue(&runtime, revoked_profile.clone(), request("revoked-job"));
         let allowed = enqueue(
             &runtime,
             OwnerProfileRef::new("profile.allowed").unwrap(),
-            "allowed-job",
+            request("allowed-job"),
         );
+        assert_eq!(dependent.state(), &JobState::WaitingOnDependency);
         assert_eq!(revoked.state(), &JobState::Queued);
         assert_eq!(allowed.state(), &JobState::Queued);
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+        let DispatchResult::Completed(finished) = runtime.dispatch_one().unwrap() else {
+            panic!("the prerequisite should complete before the profile loses authority");
+        };
+        assert_eq!(finished.id(), prerequisite.id());
+        assert_eq!(finished.state(), &JobState::Succeeded);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
         drop(runtime);
 
         let reopened = open(TestAuthority {
             denied_profile: Some(revoked_profile),
         });
-        for _ in 0..2 {
+        let mut denied = Vec::new();
+        for _ in 0..3 {
             let before = worker.calls.load(Ordering::SeqCst);
             let DispatchResult::Completed(record) = reopened.dispatch_one().unwrap() else {
                 panic!("the persisted job should settle after the authority check");
             };
-            if record.id() == revoked.id() {
+            if record.id() == allowed.id() {
+                assert_eq!(record.state(), &JobState::Succeeded);
+                assert_eq!(worker.calls.load(Ordering::SeqCst), before + 1);
+            } else {
                 assert_eq!(
                     record.state(),
                     &JobState::Failed(JobFailureCode::PermissionDenied)
                 );
                 assert_eq!(worker.calls.load(Ordering::SeqCst), before);
-            } else {
-                assert_eq!(record.id(), allowed.id());
-                assert_eq!(record.state(), &JobState::Succeeded);
-                assert_eq!(worker.calls.load(Ordering::SeqCst), before + 1);
+                denied.push(record.id().clone());
             }
         }
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(denied.len(), 2);
+        assert!(denied.contains(dependent.id()));
+        assert!(denied.contains(revoked.id()));
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
         drop(reopened);
 
         let readback = open(TestAuthority::default());
         let records = readback.store().list().unwrap();
         for (id, state) in [
+            (prerequisite.id(), JobState::Succeeded),
+            (
+                dependent.id(),
+                JobState::Failed(JobFailureCode::PermissionDenied),
+            ),
             (
                 revoked.id(),
                 JobState::Failed(JobFailureCode::PermissionDenied),
@@ -1992,6 +2081,8 @@ mod tests {
                 &state
             );
         }
+        assert_eq!(readback.dispatch_one().unwrap(), DispatchResult::Idle);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
