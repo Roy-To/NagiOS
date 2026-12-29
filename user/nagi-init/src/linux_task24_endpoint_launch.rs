@@ -204,6 +204,11 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
+    #[cfg(nagi_dev_sdk_sample)]
+    (
+        "hello-nagi-dev.xapp",
+        include_bytes!("../../../samples/hello-nagi/manifest-linux-dev.manifest"),
+    ),
 ];
 
 #[cfg(nagi_release_build)]

@@ -173,6 +173,20 @@ compile_error!("PID 1 safety smoke and dev preview smoke must be built separatel
 ))]
 compile_error!("linux_dev_terminal_session_end is only for the release Desktop");
 
+#[cfg(all(
+    nagi_dev_sdk_sample,
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))
+))]
+compile_error!(
+    "nagi_dev_sdk_sample is only for the Linux development image with the release Desktop"
+);
+
 const EX_USAGE: u8 = 64;
 const EX_SOFTWARE: u8 = 70;
 const EX_IOERR: u8 = 74;
@@ -2078,6 +2092,8 @@ enum ProcessFilesystemPolicy {
         linux_task24_initial_login_runtime
     ))]
     BrokeredHomeWithOwnerChannel(C3ApplicationHomeChannelPolicy),
+    #[cfg(nagi_dev_sdk_sample)]
+    DevelopmentSdkSample(crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard),
 }
 
 impl ProcessFilesystemPolicy {
@@ -2115,6 +2131,8 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredHomeWithOwnerChannel(_) => true,
+            #[cfg(nagi_dev_sdk_sample)]
+            Self::DevelopmentSdkSample(_) => true,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2549,7 +2567,17 @@ impl LinuxExecutionIdentity {
         gid: APP_HOME_GID,
     };
 
+    #[cfg(nagi_dev_sdk_sample)]
+    const DEV_SDK_SAMPLE: Self = Self {
+        uid: 65_526,
+        gid: 65_526,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
+        #[cfg(nagi_dev_sdk_sample)]
+        if app_id == nagi_sdk::HELLO_APP_ID {
+            return Some(Self::DEV_SDK_SAMPLE);
+        }
         #[cfg(feature = "linux-home-app")]
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.home") {
             return Some(Self::APP_HOME);
@@ -4410,8 +4438,11 @@ mod linux_x86_64_process {
         /// The exit code, or the signal that ended the child. A child that
         /// PID 1 had to kill reports the signal.
         #[cfg_attr(
-            not(any(test, feature = "linux-home-app")),
-            expect(dead_code, reason = "only Home's launch reads it")
+            not(any(test, feature = "linux-home-app", nagi_dev_sdk_sample)),
+            expect(
+                dead_code,
+                reason = "only selected release Desktop launch paths read it"
+            )
         )]
         pub(super) fn exit_status(&self) -> ServiceExitStatus {
             self.exit_status
@@ -8854,6 +8885,16 @@ mod linux_x86_64_process {
                     }
                     policy.channel.child_endpoint.as_raw_fd()
                 }
+                #[cfg(nagi_dev_sdk_sample)]
+                ProcessFilesystemPolicy::DevelopmentSdkSample(session) => {
+                    if execution_identity != LinuxExecutionIdentity::DEV_SDK_SAMPLE
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || session.with_live_session_effect(|| ()).is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    -1
+                }
                 _ => -1,
             };
             let private_filesystem =
@@ -9765,6 +9806,10 @@ where
         ))]
         ProcessFilesystemPolicy::BrokeredHomeWithOwnerChannel(policy) => {
             (policy.app_id(), policy.session_guard())
+        }
+        #[cfg(nagi_dev_sdk_sample)]
+        ProcessFilesystemPolicy::DevelopmentSdkSample(session) => {
+            (nagi_sdk::HELLO_APP_ID, session.clone())
         }
         _ => return Err(BackendError::IdentityRejected),
     };
