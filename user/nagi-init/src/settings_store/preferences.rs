@@ -234,10 +234,18 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         let read = self.store.reload()?;
         let effective = self.store.observed_profile_settings(self.fallback_locale)?;
         let revision = self.store.observed_storage_revision();
+        // A fallback language cannot confirm a queued write. Replay only
+        // when the owner's newest snapshot supplies the same stored language.
+        let confirmed = match read {
+            ReadPreferences::Restored {
+                preferences,
+                invalid_locale: false,
+                ..
+            } => self.confirmed_sequence(commits, revision, preferences.locale)?,
+            _ => None,
+        };
         let mut fallback_locale = self.fallback_locale;
-        let changes = if let Some((sequence, last_locale)) =
-            self.confirmed_sequence(commits, revision)?
-        {
+        let changes = if let Some((sequence, last_locale)) = confirmed {
             fallback_locale = last_locale;
             sequence
                 .into_iter()
@@ -273,8 +281,12 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         &self,
         commits: &[ConfirmedSettingsCommit],
         final_revision: u64,
+        saved_locale: Locale,
     ) -> Result<Option<(Vec<Settings>, Locale)>, PreferencesError> {
-        if commits.is_empty() {
+        if !commits
+            .last()
+            .is_some_and(|commit| commit.locale == Some(saved_locale))
+        {
             return Ok(None);
         }
         let mut revision = self.storage_revision;

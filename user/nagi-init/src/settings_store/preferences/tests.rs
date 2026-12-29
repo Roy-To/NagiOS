@@ -449,6 +449,56 @@ fn a_gap_in_storage_revisions_requires_a_fresh_profile_snapshot() {
 }
 
 #[test]
+fn an_unrecognized_saved_locale_cannot_confirm_a_queued_language_change() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::MIN,
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    watch.store.save(DARK_JAPANESE).unwrap();
+    let language = watch.store.scope.storage.snapshot.clone().unwrap();
+    watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    let notifications = watch.store.scope.storage.snapshot.clone().unwrap();
+    let commits = [language, notifications].map(|snapshot| {
+        ConfirmedSettingsCommit::from_applied(snapshot.revision.get(), &snapshot.bytes).unwrap()
+    });
+    // A replacement at the same revision has no recognized language. Its
+    // notification value alone cannot confirm the queued Japanese settings.
+    let revision = NonZeroU64::new(2).unwrap();
+    let bytes = super::super::codec::encode_container(
+        revision,
+        br#"{"schema":1,"locale":"unknown","theme":"dark","notifications_enabled":true}"#,
+    )
+    .unwrap();
+    watch.store.scope.storage.snapshot = Some(Snapshot::new(Revision::new(2).unwrap(), bytes));
+    watch.refresh_confirmed(&commits).unwrap();
+    let Changes::Resnapshot(current) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("unconfirmed history must be replaced with the current values");
+    };
+    assert_eq!(current.settings.language, Language::EnUs);
+    assert!(current.settings.notifications);
+    assert_eq!(current.settings.model, ModelPreference::Automatic);
+
+    watch
+        .store
+        .save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        )
+        .unwrap();
+    let Changes::Events(events) = watch.changes_since(current.cursor).unwrap() else {
+        panic!("the new model preference must follow the recovered snapshot");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].update, Update::Model(ModelPreference::Lite));
+}
+
+#[test]
 fn consecutive_confirmed_saves_replay_in_owner_order_after_one_authorized_read() {
     let (mut watch, _) = ProfileSettingsWatch::open(
         IssuedSettingsScope::default(),
