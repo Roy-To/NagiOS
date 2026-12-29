@@ -904,8 +904,7 @@ fn home_activity_action_resolves_only_the_current_visible_note() {
     host.notes.close_note(original.id).unwrap();
     let event_id = {
         let history = host.history.state.lock().unwrap();
-        history
-            .activity
+        history.activity
             .query_visible(
                 ActivityQuery::default().target(original.id),
                 crate::PREVIEW_USER,
@@ -925,18 +924,11 @@ fn home_activity_action_resolves_only_the_current_visible_note() {
     };
     assert_eq!(opened, latest);
     assert!(matches!(
-        host.open(
-            &action,
-            &nagi_home_search::CapabilityContext::from_visible_grants([])
-        ),
+        host.open(&action, &nagi_home_search::CapabilityContext::from_visible_grants([])),
         Err(crate::OpenObjectError::PermissionDenied)
     ));
     assert_eq!(
-        host.open_activity_note(
-            &action,
-            Actor::new(ActorId(2), ActorKind::User),
-            &capabilities
-        ),
+        host.open_activity_note(&action, Actor::new(ActorId(2), ActorKind::User), &capabilities),
         Err(crate::OpenObjectError::NotFound)
     );
     host.notes.delete_note(original.id).unwrap();
