@@ -24,6 +24,10 @@ use super::super::files_app::LinuxUserFilesAuthorizer;
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
+#[cfg(test)]
+#[path = "linux_release_files_index.rs"]
+mod index;
+
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
 
