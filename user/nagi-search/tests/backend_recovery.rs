@@ -365,10 +365,10 @@ fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation()
 
     let second = vec![2; GUEST_FILE_BYTES + 1];
     let third = vec![3; 2 * GUEST_FILE_BYTES + 1];
-    for (fault, expected) in [
-        (Fault::ManifestAfter, &second),
-        (Fault::FlushBefore(2), &second),
-        (Fault::FlushAfter(2), &third),
+    for (fault, expected_generation, expected_bytes) in [
+        (Fault::ManifestAfter, 2, &second),
+        (Fault::FlushBefore(2), 2, &second),
+        (Fault::FlushAfter(2), 3, &third),
     ] {
         let files = Files::new();
         let mut backend = GuestSnapshotBackend::new(files.clone());
@@ -384,17 +384,15 @@ fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation()
 
         let mut recovered = restart(&files);
         let effects = files.effects();
-        assert_eq!(
-            recovered.load_snapshot().unwrap().as_ref(),
-            Some(expected),
-            "{fault:?}"
-        );
+        let (generation, bytes) = recovered.load_committed_snapshot().unwrap().unwrap();
+        assert_eq!(generation, expected_generation, "{fault:?}");
+        assert_eq!(&bytes, expected_bytes, "{fault:?}");
         assert_eq!(files.effects(), effects);
         recovered.write_snapshot(b"after restart").unwrap();
         drop(recovered);
         assert_eq!(
-            restart(&files).load_snapshot().unwrap(),
-            Some(b"after restart".to_vec()),
+            restart(&files).load_committed_snapshot().unwrap(),
+            Some((expected_generation + 1, b"after restart".to_vec())),
             "{fault:?}"
         );
     }
@@ -772,6 +770,11 @@ fn failed_decode_does_not_unlock_either_store() {
     let mut fixture = GuestSnapshotBackend::new(files.clone());
     let original = fixture.load_snapshot().unwrap().unwrap();
     fixture.write_snapshot(b"invalid payload").unwrap();
+    let invalid_open = SearchService::open_with_committed_generation(fixture, DenyAllVisibility);
+    assert!(matches!(
+        invalid_open,
+        Err(MetadataStoreError::CorruptSnapshot)
+    ));
     assert_eq!(service.reload(), Err(MetadataStoreError::CorruptSnapshot));
     assert!(service.requires_reload());
     assert_eq!(service.next_object_id(), Some(ObjectId(2)));
@@ -780,7 +783,12 @@ fn failed_decode_does_not_unlock_either_store() {
     assert!(service.upsert_record(record(2)).is_err());
     assert_eq!(files.image(), saved);
     assert_eq!(files.effects(), effects);
+    let mut fixture = GuestSnapshotBackend::new(files.clone());
     fixture.write_snapshot(&original).unwrap();
+    let (reopened, generation) =
+        SearchService::open_with_committed_generation(fixture, DenyAllVisibility).unwrap();
+    assert_eq!(generation, Some(3));
+    assert_eq!(reopened.next_object_id(), Some(ObjectId(2)));
     service.reload().unwrap();
     service.upsert_record(record(2)).unwrap();
 
