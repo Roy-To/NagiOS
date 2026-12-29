@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import run_terminal_input as subject
 
@@ -93,6 +93,66 @@ class TerminalInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(subject.FlowError, "does not contain Terminal"):
                     subject.run(bundle, "source")
                 exercise.assert_not_called()
+
+    def test_both_launch_routes_reuse_data_and_only_create_the_directory_on_first_boot(self):
+        ink, paper = bytes((25, 37, 43)), bytes((232, 239, 239))
+        desktop = desktop_frame(ink, paper)
+        prompt = frame([(4, subject.INK, "nsh>")])
+        echoed = frame([(16, subject.INK, "  terminal-ready")])
+        listed = frame([(28, subject.INK, f"  {subject.ITEM}/")])
+        for route in ("keyboard", "pointer"):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as work:
+                bundle = Path(work)
+                scratch = bundle / "guest"
+                scratch.mkdir()
+                template = b"synthetic Data template"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
+                guests = [Mock(), Mock()]
+                for guest in guests:
+                    guest.boot_media.return_value = ["system", "data"]
+                    guest.ppm_frame.side_effect = [desktop, prompt, echoed, listed, desktop]
+
+                data = scratch / "data.raw"
+
+                def store_witness():
+                    with data.open("ab") as handle:
+                        handle.write(b" plus the first boot's write")
+
+                guests[0].stop.side_effect = store_witness
+                with patch.object(subject, "Guest", side_effect=guests) as guest_factory, \
+                     patch.object(subject, "Flow") as flow:
+                    report = subject.exercise(bundle, scratch, identity, "ja", route)
+
+                flow.assert_called_once_with(bundle, scratch, "ja")
+                flow.return_value.register_and_unlock.assert_called_once_with(guests[0])
+                flow.return_value.unlock.assert_called_once_with(guests[1], "after reboot with the same Data")
+                self.assertEqual(guest_factory.call_args_list, [call(bundle, scratch, 1), call(bundle, scratch, 2)])
+                self.assertEqual(data.read_bytes(), template + b" plus the first boot's write")
+                self.assertEqual(report, {
+                    "boot_media": {
+                        "initial_boot": ["system", "data"],
+                        "same_data_reboot": ["system", "data"],
+                    },
+                    "input_and_reopen": True,
+                })
+                self.assertEqual(guests[0].type.call_args_list, [
+                    call("echo terminal-ready"), call(f"mkdir {subject.ITEM}"), call("ls"), call("exit"),
+                ])
+                self.assertEqual(guests[1].type.call_args_list, [
+                    call("echo terminal-ready"), call("ls"), call("exit"),
+                ])
+                for guest in guests:
+                    guest.stop.assert_called_once_with()
+                    keys = [call("ret")] * guest.type.call_count
+                    if route == "pointer":
+                        guest.move_pointer.assert_called_once_with(*subject.TERMINAL_TILE)
+                        guest.click_pointer.assert_called_once_with()
+                    else:
+                        guest.move_pointer.assert_not_called()
+                        guest.click_pointer.assert_not_called()
+                        keys.insert(0, call("tab", "tab", "tab", "tab", "ret"))
+                    self.assertEqual(guest.keys.call_args_list, keys)
 
     def test_a_missing_or_replaced_data_copy_prevents_the_second_boot(self):
         for replace in (False, True):
