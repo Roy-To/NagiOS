@@ -156,15 +156,16 @@ impl SearchProvider for NotesSearchProvider {
                 .map(|block| (block.id, block.search_text()))
                 .collect::<Vec<_>>();
             if title_matches || !matching_tags.is_empty() {
+                let snippet = if title_matches {
+                    bounded_snippet(&note.title, &terms, 160)
+                } else {
+                    bounded_snippet(&matching_tags.join(", "), &terms, 160)
+                };
                 hits.push(SearchHit {
                     object_id: note.id,
                     block_id: None,
                     title: note.title.clone(),
-                    snippet: if title_matches {
-                        note.title.clone()
-                    } else {
-                        matching_tags.join(", ")
-                    },
+                    snippet,
                     modified_at: note.updated_at,
                     workspace_id: note.workspace_id,
                     workspace_ids: note.workspace_ids.clone(),

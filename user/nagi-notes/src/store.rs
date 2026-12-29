@@ -13,7 +13,7 @@ use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::{HostObjectIdSource, ObjectIdSource};
 use crate::markdown::{decode_stored_v1, encode_stored_checked, encode_stored_v1, MarkdownError};
 
-const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[path = "store/profile_object.rs"]
@@ -410,6 +410,14 @@ impl HostPreviewStore {
         let contents = encode_stored_v1(&saved);
         if contents.len() > MAX_STORED_NOTE_BYTES {
             return Err(StoreError::InvalidDocument("note exceeds 16 MiB"));
+        }
+        let decoded = decode_stored_v1(&contents, self.ids.as_ref()).map_err(|_| {
+            StoreError::InvalidDocument("stored Markdown cannot reproduce this Notes document")
+        })?;
+        if decoded != saved {
+            return Err(StoreError::InvalidDocument(
+                "stored Markdown would change this Notes document",
+            ));
         }
         let directory = self
             .note_dir(note.id, true)?
