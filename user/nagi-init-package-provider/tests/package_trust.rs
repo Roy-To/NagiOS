@@ -697,12 +697,71 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
     restored
         .install_with_persistent_storage(&other, policy, &mut blobs, &mut index)
         .expect("new install follows the highest restored generation");
-    assert_eq!(
-        restored
+    let other_generation = restored
+        .capture_for_system_service(&other, b"org.nagi.other")
+        .unwrap();
+    assert_eq!(other_generation.generation(), 3);
+
+    let visible_inventory = |owner: &PackageServiceSessionOwner<'_>| {
+        let generation = owner
             .capture_for_system_service(&other, b"org.nagi.other")
-            .unwrap()
-            .generation(),
-        3
+            .unwrap();
+        let lease = owner
+            .lease_for_system_service_dispatch(&generation)
+            .expect("read the live package inventory");
+        let peer = PackageView::parse(&other).unwrap().manifest();
+        let mut installed = [InstalledPackage {
+            manifest: peer,
+            generation: 0,
+        }; MAX_SLOTS];
+        let provider = PackageSecurityProvider::new(Some(&trusted_key), lease.inventory());
+        let count = provider.list_installed(&mut installed).unwrap();
+        let mut items = installed[..count]
+            .iter()
+            .map(|item| {
+                (
+                    item.manifest.id().to_owned(),
+                    item.manifest.version().to_owned(),
+                    item.generation,
+                )
+            })
+            .collect::<Vec<_>>();
+        items.sort_unstable();
+        items
+    };
+    let peer = (b"org.nagi.other".to_vec(), b"1.0.0".to_vec(), 3);
+    assert_eq!(
+        visible_inventory(&restored),
+        [
+            (b"org.nagi.fixture".to_vec(), b"2.0.0".to_vec(), 2),
+            peer.clone()
+        ]
+    );
+
+    restored
+        .remove_with_digest_index(AppId::from_identifier(b"org.nagi.fixture"), &mut index)
+        .expect("remove the active fixture from the persistent index");
+    assert_eq!(visible_inventory(&restored), [peer.clone()]);
+    drop(restored);
+    drop(index);
+    drop(blobs);
+    let blobs = persistence.open_adapter();
+    let index = persistence.open_adapter();
+    let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trusted_key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .expect("reopen the remaining installed package from disk");
+    assert_eq!(visible_inventory(&reopened), [peer]);
+    assert_eq!(
+        reopened.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
+        Err(PackageServiceSessionOwnerError::NotInstalled)
+    );
+    assert_eq!(
+        reopened.read_installed_system_service_package(b"org.nagi.other", &blobs),
+        Ok(other)
     );
 }
 
