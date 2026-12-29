@@ -719,7 +719,8 @@ pub(super) fn event_editor_view(
         }
     }
     if show_title {
-        canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
+        let title = fitting_start(text(locale, title), i32::from(width) - 16);
+        canvas.text(8, 8, title, rgba(ColorRole::TextPrimary));
     }
 
     let form = editor_form(editor, error);
@@ -810,13 +811,15 @@ pub(super) fn event_editor_view(
             rgba(ColorRole::TextPrimary),
         );
     }
-    if let (Some(error), Some(error_y)) = (&form.error, error_y) {
-        canvas.text(
-            12,
-            error_y,
-            text(locale, error.name.as_str()),
-            rgba(ColorRole::TextSecondary),
-        );
+    if let (Some(alert), Some(error_y)) = (&form.error, error_y) {
+        let message = text(locale, alert.name.as_str());
+        // The discard question already has its own full-text layout.
+        let message = if error == Some(EditorError::DiscardAsked) {
+            message
+        } else {
+            fitting_start(message, i32::from(width) - 24)
+        };
+        canvas.text(12, error_y, message, rgba(ColorRole::TextSecondary));
     }
     for (line, hint) in hint_lines.iter().enumerate().filter(|_| show_hint) {
         canvas.text(

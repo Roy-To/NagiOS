@@ -422,6 +422,55 @@ fn editor_metadata_matches_the_drawn_labels_focus_and_form_error() {
 }
 
 #[test]
+fn narrow_editor_keeps_whole_title_and_error_glyphs_inside_margins() {
+    let editor = editor("Plan1", 0);
+    let width = 42;
+    let height = 64;
+    for locale in LOCALES {
+        for (creating, title_key) in [
+            (true, "calendar.create_title"),
+            (false, "calendar.edit_title"),
+        ] {
+            let frame = event_editor(
+                ready(width, height),
+                locale,
+                &editor,
+                creating,
+                Some(EditorError::InvalidInput),
+            );
+            for (key, color, margin, y) in [
+                (title_key, ColorRole::TextPrimary, 8, 8),
+                (
+                    "calendar.invalid_edit",
+                    ColorRole::TextSecondary,
+                    12,
+                    i32::from(height) - 14,
+                ),
+            ] {
+                let value = text(locale, key);
+                let right = i32::from(width) - margin;
+                let shown = super::fitting_start(value, right - margin);
+                assert!(!shown.is_empty() && shown.len() < value.len());
+                assert!(
+                    readable_at(&frame, shown, rgba(color), margin, y),
+                    "{locale:?} {key}: visible glyphs"
+                );
+                let text_end = margin + super::text_width(shown);
+                for x in text_end..i32::from(width) {
+                    for row in y..y + super::GLYPH_HEIGHT {
+                        assert_eq!(
+                            pixel(&frame, x, row),
+                            Some(rgba(ColorRole::Canvas)),
+                            "{locale:?} {key}: blank after last whole glyph at ({x}, {row})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn title_only_editor_exposes_and_draws_one_field() {
     let (_, events) = stored_events();
     let editor = CalendarEditor::edit(events[0].draft.clone());
