@@ -430,6 +430,76 @@ mod tests {
     }
 
     #[test]
+    fn reopened_search_reports_the_generation_used_for_authorized_results() {
+        use crate::{
+            AccessContext, MetadataRecord, ObjectKind, SearchQuery, SearchService,
+            VisibilityFilter, Workspace,
+        };
+        use nagi_model::{AppId, AppSessionId, ObjectId};
+
+        struct CurrentCaller;
+        impl VisibilityFilter for CurrentCaller {
+            fn can_read_object(&self, access: AccessContext, _: &MetadataRecord) -> bool {
+                access.app_id == Some(AppId(1))
+            }
+            fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+                false
+            }
+        }
+
+        let files = MemoryFiles::default();
+        let (mut service, generation) = SearchService::open_with_committed_generation(
+            GuestSnapshotBackend::new(files.clone()),
+            CurrentCaller,
+        )
+        .unwrap();
+        assert_eq!(generation, None);
+
+        let id = ObjectId(42);
+        service
+            .upsert_record(MetadataRecord::new(
+                id,
+                ObjectKind::File,
+                "Report before rename",
+            ))
+            .unwrap();
+        service
+            .upsert_record(MetadataRecord::new(
+                id,
+                ObjectKind::File,
+                "Report after rename",
+            ))
+            .unwrap();
+        drop(service);
+
+        let allowed = AccessContext::for_application(AppId(1), AppSessionId(2));
+        let denied = AccessContext::for_application(AppId(2), AppSessionId(3));
+        let query = SearchQuery {
+            text: Some("Report".into()),
+            ..SearchQuery::default()
+        };
+        for (expected_generation, title) in
+            [(2, "Report after rename"), (1, "Report before rename")]
+        {
+            let (reopened, generation) = SearchService::open_with_committed_generation(
+                GuestSnapshotBackend::new(files.clone()),
+                CurrentCaller,
+            )
+            .unwrap();
+            assert_eq!(generation, Some(expected_generation));
+            let results = reopened.search(allowed, &query).unwrap();
+            assert_eq!(results.objects.len(), 1);
+            let record = &results.objects[0].record;
+            assert_eq!(record.object_id, id);
+            assert_eq!(record.title, title);
+            assert!(reopened.search(denied, &query).unwrap().objects.is_empty());
+            if expected_generation == 2 {
+                files.corrupt(SnapshotSlot::B, 20);
+            }
+        }
+    }
+
+    #[test]
     fn returned_file_store_preserves_generations_and_drops_obsolete_chunks() {
         let mut backend = GuestSnapshotBackend::new(MemoryFiles::default());
         let first = vec![0x11; super::MAX_GUEST_SNAPSHOT_BYTES];

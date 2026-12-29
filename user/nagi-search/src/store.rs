@@ -60,11 +60,18 @@ pub(crate) struct MetadataStore<B> {
 
 impl<B: SnapshotBackend> MetadataStore<B> {
     pub(crate) fn open(mut backend: B) -> Result<Self, MetadataStoreError> {
-        let state = match backend
+        let snapshot = backend
             .load_snapshot()
-            .map_err(MetadataStoreError::Backend)?
-        {
-            Some(snapshot) => codec::decode(&snapshot)?,
+            .map_err(MetadataStoreError::Backend)?;
+        Self::from_snapshot(backend, snapshot.as_deref())
+    }
+
+    pub(crate) fn from_snapshot(
+        backend: B,
+        snapshot: Option<&[u8]>,
+    ) -> Result<Self, MetadataStoreError> {
+        let state = match snapshot {
+            Some(snapshot) => codec::decode(snapshot)?,
             None => StoreState::default(),
         };
         Ok(Self {
