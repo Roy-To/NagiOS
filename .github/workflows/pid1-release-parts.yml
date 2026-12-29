@@ -62,9 +62,9 @@ jobs:
             linux_init::linux_release_desktop:: \
             linux_init::linux_startup_stop:: \
             profile_volume_notes_owner:: \
-            settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference \
             settings_store::preferences::tests::a_confirmed_sequence_that_disagrees_with_storage_never_replays_intermediate_values \
             settings_store::preferences::tests::an_unrecognized_saved_locale_cannot_confirm_a_queued_language_change \
+            settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference \
             desktop_shell_model:: | tee "$log"
           # A renamed or compiled-out test must fail here, not vanish.
           desktop=linux_init::linux_release_desktop
