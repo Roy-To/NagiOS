@@ -43,7 +43,11 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
              package_bootstrap_interrupt=False,
-             home_registry_open=False, sdk_sample=False):
+             home_registry_open=False, terminal_input=False, sdk_sample=False):
+    if terminal_input and any((include_home, package_inventory, bootstrap_recovery,
+                               profile_settings, notification_reboot, home_notification_display,
+                               package_bootstrap_interrupt, home_registry_open, sdk_sample)):
+        raise ValueError("Terminal input requires its dedicated development fixture")
     if sdk_sample and any((include_home, package_inventory, bootstrap_recovery, profile_settings,
                            notification_reboot, home_notification_display, package_bootstrap_interrupt,
                            home_registry_open)):
@@ -80,6 +84,35 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     )
     success = outcome == "success"
     identity = {"source": start["source"], "artifacts": pins}
+    if terminal_input:
+        scope = "development_terminal_input"
+        result = flows.get("terminal")
+        receipt = {**start, "state": "completed", "outcome": outcome,
+                   "scope": "incomplete", "artifacts": pins if verified else {},
+                   "guest_flows": {"terminal": False}, "release_accepted": False}
+        if success:
+            expected = {"scope", "passed", "release_accepted", "source", "artifacts", "observations"}
+            if (not verified or build.get("terminal_input") is not True
+                    or set(flows) != {"terminal"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != scope
+                    or result["passed"] is not True or result["release_accepted"] is not False):
+                raise ValueError("successful run lacks matching Terminal input evidence")
+            require_fixed_guest_identity(result, identity)
+            observations = result["observations"]
+            if not isinstance(observations, dict) or set(observations) != {"en", "ja"}:
+                raise ValueError("expected Terminal input evidence in both locales")
+            for routes in observations.values():
+                if not isinstance(routes, dict) or set(routes) != {"keyboard", "pointer"}:
+                    raise ValueError("expected both Terminal input routes")
+                for observation in routes.values():
+                    if (not isinstance(observation, dict)
+                            or set(observation) != {"boot_media", "input_and_reopen"}
+                            or observation["input_and_reopen"] is not True):
+                        raise ValueError("expected Terminal input and same-Data reopen")
+                    require_boot_media(observation["boot_media"])
+            receipt.update(scope=scope, guest_flows={"terminal": True}, terminal_input=observations)
+        write(directory / "completed.json", receipt)
+        return receipt
     if sdk_sample:
         result = flows.get("sdk-sample")
         receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
@@ -267,6 +300,7 @@ def main():
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     finish.add_argument("--home-registry-open", action="store_true")
     finish.add_argument("--sdk-sample", action="store_true")
+    finish.add_argument("--terminal-input", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -295,6 +329,8 @@ def main():
             routes = ("package-interrupt",)
         if args.sdk_sample:
             routes = ("sdk-sample",)
+        if args.terminal_input:
+            routes = ("terminal",)
         for locale in routes:
             result = args.flows / locale / "result.json"
             try:
@@ -312,7 +348,8 @@ def main():
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
                  home_notification_display=args.home_notification_display,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
-                 home_registry_open=args.home_registry_open, sdk_sample=args.sdk_sample)
+                 home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
+                 sdk_sample=args.sdk_sample)
         print("Wrote pinned candidate completion receipt.")
 
 

@@ -307,7 +307,11 @@ pub(super) fn run(
                             feature = "linux-settings-surface"
                         ))]
                         let allowed_notifications = notifications
-                            .filter(|_| app == AppId::Home && settings.home_notifications_enabled())
+                            .filter(|_| {
+                                app == AppId::Home
+                                    && settings.home_notifications_enabled()
+                                    && settings.home_focus_allows_notifications()
+                            })
                             .map(|source| source as &dyn HomeNotificationSource);
                         #[cfg(all(
                             feature = "linux-home-app",
@@ -546,25 +550,33 @@ fn run_development_sdk_sample(
         stream
             .set_read_timeout(Some(TIMEOUT))
             .map_err(|_| BackendError::TransportFailure)?;
-        stream
-            .set_write_timeout(Some(TIMEOUT))
-            .map_err(|_| BackendError::TransportFailure)?;
         let mut actual = [0; 8];
         stream
             .read_exact(&mut actual)
             .map_err(|_| BackendError::TransportFailure)?;
-        let authorized = session
-            .with_live_session_effect(|| {
-                crate::supervisor::resolve(owner.process_id()) == Some(*owner.launch_record())
-                    && crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
-                        == GrantCheck::NotDeclared
-            })
-            .map_err(|_| BackendError::Revoked)?;
-        if u64::from_le_bytes(actual) != app_id.0 || !authorized {
+        if u64::from_le_bytes(actual) != app_id.0 {
             return Err(BackendError::IdentityRejected);
         }
+        // Acknowledge under the same lease that checks the launch and grant.
+        // A blocked test stream must not keep the Session lease active.
         stream
-            .write_all(&[0])
+            .set_nonblocking(true)
+            .map_err(|_| BackendError::TransportFailure)?;
+        session
+            .with_live_session_effect(|| {
+                if crate::supervisor::resolve(owner.process_id()) != Some(*owner.launch_record())
+                    || crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
+                        != GrantCheck::NotDeclared
+                {
+                    return Err(BackendError::IdentityRejected);
+                }
+                stream
+                    .write_all(&[0])
+                    .map_err(|_| BackendError::TransportFailure)
+            })
+            .map_err(|_| BackendError::Revoked)??;
+        stream
+            .set_nonblocking(false)
             .map_err(|_| BackendError::TransportFailure)?;
         if stream
             .read(&mut [0])

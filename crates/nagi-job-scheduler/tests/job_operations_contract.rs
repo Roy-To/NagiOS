@@ -3,7 +3,7 @@
 //! Every provider and authorization decision is a deterministic host fake.
 use nagi_job_scheduler::*;
 use std::io::{self, Read};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -799,12 +799,24 @@ fn run_host_fixture(test: &str) -> Output {
 }
 
 fn run_host_fixture_until(test: &str, timeout: Duration) -> io::Result<Output> {
-    let mut child = Command::new(std::env::current_exe()?)
+    wait_for_host_fixture(spawn_host_fixture(test)?, timeout, None)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "Host fixture was cancelled"))
+}
+
+fn spawn_host_fixture(test: &str) -> io::Result<Child> {
+    Command::new(std::env::current_exe()?)
         .args(["--ignored", "--exact", test, "--nocapture"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+}
+
+fn wait_for_host_fixture(
+    mut child: Child,
+    timeout: Duration,
+    cancellation: Option<&CancellationToken>,
+) -> io::Result<Option<Output>> {
     let stdout = child.stdout.take().expect("piped worker stdout");
     let stderr = child.stderr.take().expect("piped worker stderr");
     std::thread::scope(|scope| {
@@ -812,28 +824,34 @@ fn run_host_fixture_until(test: &str, timeout: Duration) -> io::Result<Output> {
         let stderr = scope.spawn(move || read_fixture_stream(stderr));
         let deadline = Instant::now() + timeout;
         let status = loop {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                break Ok(None);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("Host fixture {test} did not exit before its deadline"),
+                    "Host fixture did not exit before its deadline",
                 ));
             }
             match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
+                Ok(Some(status)) => break Ok(Some(status)),
                 Ok(None) => std::thread::sleep(remaining.min(Duration::from_millis(5))),
                 Err(error) => break Err(error),
             }
         };
-        if status.is_err() {
+        if !matches!(status, Ok(Some(_))) {
             let _ = child.kill();
             child.wait()?;
         }
-        Ok(Output {
-            status: status?,
+        let Some(status) = status? else {
+            return Ok(None);
+        };
+        Ok(Some(Output {
+            status,
             stdout: stdout.join().expect("worker stdout reader did not panic")?,
             stderr: stderr.join().expect("worker stderr reader did not panic")?,
-        })
+        }))
     })
 }
 
@@ -936,6 +954,13 @@ fn host_fixture_checks_each_stream_and_accepts_the_exact_limit() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
+fn fixture_completed(output: &Output) -> bool {
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "sample job: completed")
+}
+
 struct SampleProcessHandler {
     reference: HandlerRef,
     fixture: &'static str,
@@ -952,12 +977,8 @@ impl JobHandler for SampleProcessHandler {
     }
 
     fn execute(&self, _: &mut HandlerContext) -> HandlerOutcome {
-        let succeeded = run_host_fixture_until(self.fixture, self.timeout).is_ok_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .any(|line| line == "sample job: completed")
-        });
+        let succeeded = run_host_fixture_until(self.fixture, self.timeout)
+            .is_ok_and(|output| fixture_completed(&output));
         if succeeded {
             HandlerOutcome::Succeeded
         } else {
@@ -970,6 +991,198 @@ impl JobHandler for SampleProcessHandler {
 #[ignore = "launched by the Host manager acceptance case"]
 fn sample_job_worker_process() {
     println!("sample job: completed");
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct HostWorkerExecution {
+    pid: u32,
+    job: JobId,
+    attempt: u8,
+}
+
+struct HostWorkerSupervisor {
+    pending: Mutex<Option<(HostWorkerExecution, Child)>>,
+    starts: Arc<AtomicUsize>,
+    reaps: Arc<AtomicUsize>,
+    started: Option<mpsc::Sender<()>>,
+}
+
+impl RegisteredWorkerSupervisor for HostWorkerSupervisor {
+    type Registration = &'static str;
+    type Execution = HostWorkerExecution;
+
+    fn start(
+        &self,
+        registration: &Self::Registration,
+        job: &JobRecord,
+        cancellation: &CancellationToken,
+    ) -> Result<Self::Execution, WorkerStartError> {
+        let unavailable = || WorkerStartError::NotStarted(JobFailureCode::HandlerUnavailable);
+        let mut slot = self.pending.lock().map_err(|_| unavailable())?;
+        if slot.is_some() || cancellation.is_cancelled() {
+            return Err(unavailable());
+        }
+        let child = spawn_host_fixture(registration).map_err(|_| unavailable())?;
+        let execution = HostWorkerExecution {
+            pid: child.id(),
+            job: job.id().clone(),
+            attempt: job.attempt_count(),
+        };
+        *slot = Some((execution.clone(), child));
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        if let Some(started) = &self.started {
+            let _ = started.send(());
+        }
+        Ok(execution)
+    }
+
+    fn finish(
+        &self,
+        execution: &Self::Execution,
+        cancellation: &CancellationToken,
+    ) -> Result<WorkerCompletion<Self::Execution>, JobFailureCode> {
+        let unavailable = JobFailureCode::HandlerUnavailable;
+        let mut slot = self.pending.lock().map_err(|_| unavailable)?;
+        if !slot.as_ref().is_some_and(|(owned, _)| owned == execution) {
+            return Err(unavailable);
+        }
+        let (owned, child) = slot.take().ok_or(unavailable)?;
+        let output = wait_for_host_fixture(child, SAMPLE_WORKER_TIMEOUT, Some(cancellation))
+            .map_err(|_| unavailable)?;
+        self.reaps.fetch_add(1, Ordering::SeqCst);
+        let exit = match output {
+            None => WorkerExit::Cancelled,
+            Some(output) if fixture_completed(&output) => WorkerExit::Completed,
+            Some(_) => WorkerExit::Failed(JobFailureCode::Permanent),
+        };
+        Ok(WorkerCompletion {
+            job: owned.job.clone(),
+            attempt: owned.attempt,
+            execution: owned,
+            exit,
+        })
+    }
+}
+
+fn register_host_worker(
+    harness: &Harness,
+    fixture: &'static str,
+    started: Option<mpsc::Sender<()>>,
+) -> (HandlerRef, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let handler = HandlerRef::new(
+        OpaqueRef::new("operations").unwrap(),
+        OpaqueRef::new("registered-host-worker").unwrap(),
+        1,
+    )
+    .unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let reaps = Arc::new(AtomicUsize::new(0));
+    let supervisor = HostWorkerSupervisor {
+        pending: Mutex::new(None),
+        starts: Arc::clone(&starts),
+        reaps: Arc::clone(&reaps),
+        started,
+    };
+    harness
+        .providers
+        .register(Arc::new(RegisteredWorker::new(
+            handler.clone(),
+            fixture,
+            supervisor,
+        )))
+        .unwrap();
+    (handler, starts, reaps)
+}
+
+#[test]
+fn registered_host_worker_reaps_its_exact_child_and_does_not_replay_after_reopen() {
+    let mut harness = Harness::new();
+    let (handler, starts, reaps) =
+        register_host_worker(&harness, "sample_job_worker_process", None);
+    let job = harness.enqueue(JobRequest::new(handler));
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("registered Host child did not settle");
+    };
+    assert_eq!(completed.id(), &job);
+    assert_eq!(completed.attempt_count(), 1);
+    assert_eq!(completed.state(), &JobState::Succeeded);
+
+    harness.reopen_scheduler();
+    assert_eq!(harness.inspect(&job).state(), &JobState::Succeeded);
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(reaps.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn queued_registered_host_worker_does_not_start_after_authority_is_denied() {
+    let mut harness = Harness::new();
+    let (handler, starts, reaps) =
+        register_host_worker(&harness, "sample_job_worker_process", None);
+    let denied = harness.enqueue(JobRequest::new(handler.clone()));
+    harness.authority.deny_handler.store(true, Ordering::SeqCst);
+
+    harness.scheduler.dispatch_one().unwrap();
+    let denied_state = JobState::Failed(JobFailureCode::PermissionDenied);
+    assert_eq!(harness.inspect(&denied).state(), &denied_state);
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(reaps.load(Ordering::SeqCst), 0);
+
+    harness
+        .authority
+        .deny_handler
+        .store(false, Ordering::SeqCst);
+    harness.reopen_scheduler();
+    let fresh = harness.enqueue(JobRequest::new(handler));
+    let DispatchResult::Completed(completion) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("newly authorized Host worker must complete");
+    };
+    assert_eq!(completion.id(), &fresh);
+    assert_eq!(completion.state(), &JobState::Succeeded);
+    assert_eq!(harness.inspect(&denied).state(), &denied_state);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(reaps.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[ignore = "launched by the registered Host cancellation test"]
+fn sample_registered_worker_waits_for_cancellation() {
+    std::thread::sleep(SAMPLE_WORKER_TIMEOUT);
+}
+
+#[test]
+fn cancelling_a_registered_host_worker_reaps_it_before_the_job_settles() {
+    let mut harness = Harness::new();
+    let (started, entered) = mpsc::channel();
+    let (handler, starts, reaps) = register_host_worker(
+        &harness,
+        "sample_registered_worker_waits_for_cancellation",
+        Some(started),
+    );
+    let job = harness.enqueue(JobRequest::new(handler));
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| harness.scheduler.dispatch_one().unwrap());
+        entered.recv_timeout(SAMPLE_WORKER_TIMEOUT).unwrap();
+        assert_eq!(reaps.load(Ordering::SeqCst), 0);
+        let requested = harness.scheduler.cancel(&harness.caller, &job).unwrap();
+        assert_eq!(requested.state(), &JobState::CancelRequested);
+        let DispatchResult::Completed(completed) = runner.join().unwrap() else {
+            panic!("registered Host child did not settle after cancellation");
+        };
+        assert_eq!(completed.id(), &job);
+        assert_eq!(completed.state(), &JobState::Cancelled);
+        assert_eq!(reaps.load(Ordering::SeqCst), 1);
+    });
+    harness.reopen_scheduler();
+    assert_eq!(harness.inspect(&job).state(), &JobState::Cancelled);
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]

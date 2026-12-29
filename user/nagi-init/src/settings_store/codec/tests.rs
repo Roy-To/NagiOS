@@ -212,3 +212,45 @@ fn profile_choice_updates_keep_raw_legacy_fields() {
         }
     }
 }
+
+#[test]
+fn notification_focus_defaults_off_and_preserves_other_choices() {
+    let old = container(
+        7,
+        br#"{"schema":1,"locale":"ja-JP","theme":"dark","notifications_enabled":true,"model_preference":"lite","future":[1]}"#,
+    );
+    assert!(!decode(&old).unwrap().preferences.notification_focus);
+
+    let (next_revision, focused) = encode_update(
+        Some(&old),
+        Locale::EnUs,
+        ThemeMode::Light,
+        Some(ProfileChoiceUpdate::NotificationFocus(true)),
+    )
+    .unwrap();
+    assert_eq!(next_revision.get(), 8);
+    let saved = decode(&focused).unwrap().preferences;
+    assert!(saved.notification_focus);
+    assert_eq!(saved.notifications_enabled, Some(true));
+    assert_eq!(saved.model_preference, Some(ModelPreference::Lite));
+    assert_eq!(saved.unknown["future"], serde_json::json!([1]));
+    assert_eq!((saved.locale, saved.theme), (Locale::JaJp, ThemeMode::Dark));
+
+    let (_, later) = encode_replacement(Some(&focused), Locale::EnUs, ThemeMode::Light).unwrap();
+    assert!(decode(&later).unwrap().preferences.notification_focus);
+
+    let (_, unfocused) = encode_update(
+        Some(&later),
+        Locale::EnUs,
+        ThemeMode::Light,
+        Some(ProfileChoiceUpdate::NotificationFocus(false)),
+    )
+    .unwrap();
+    assert!(!decode(&unfocused).unwrap().preferences.notification_focus);
+
+    let malformed = container(1, br#"{"schema":1,"notification_focus":"false"}"#);
+    assert!(matches!(
+        decode(&malformed),
+        Err(DecodeError::InvalidNotificationFocus)
+    ));
+}

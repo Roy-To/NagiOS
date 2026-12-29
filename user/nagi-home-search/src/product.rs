@@ -28,7 +28,7 @@ use crate::search::{
     SearchIdentity, SearchProvider, SearchQuery, SearchText,
 };
 use crate::surface::{
-    draw_home_with_targets, draw_with_targets, FooterTarget, RowTarget, SearchImage,
+    draw_home_with_targets, draw_with_targets, CategoryTarget, FooterTarget, RowTarget, SearchImage,
 };
 use crate::{
     ActionAvailability, AppRegistry, CapabilityContext, CapabilityId, HomeController,
@@ -404,6 +404,7 @@ struct Session {
     /// Search while it covers Home.
     search: Option<SearchScreen>,
     search_targets: Vec<RowTarget<u64>>,
+    category_targets: Vec<CategoryTarget>,
     reload_due: bool,
     search_due: bool,
     draw_due: bool,
@@ -449,6 +450,7 @@ impl Session {
             wheel: VerticalWheel::default(),
             search: None,
             search_targets: Vec::new(),
+            category_targets: Vec::new(),
             reload_due: true,
             search_due: false,
             draw_due: true,
@@ -489,10 +491,10 @@ impl Session {
                 let selected = frame.rows.iter().any(|row| row.selected);
                 self.home_targets.clear();
                 let close_label = LocalizationCatalog.resolve("search.key_close", self.locale);
-                let (image, targets, footer) =
-                    draw_with_targets(&frame, width, height, Some(&close_label));
-                self.search_targets = targets;
-                self.footer_target = footer;
+                let (image, targets) = draw_with_targets(&frame, width, height, Some(&close_label));
+                self.search_targets = targets.rows;
+                self.category_targets = targets.categories;
+                self.footer_target = targets.footer;
                 (image, selected)
             }
             None => {
@@ -500,6 +502,7 @@ impl Session {
                 let selected = frame.rows.iter().any(|row| row.selected);
                 let (image, targets, footer) = draw_home_with_targets(&frame, width, height);
                 self.search_targets.clear();
+                self.category_targets.clear();
                 self.home_targets = targets;
                 self.footer_target = footer;
                 (image, selected)
@@ -658,6 +661,13 @@ impl Session {
                 } else {
                     self.apply_to_home(Press::Navigation(KeyCode::Tab))
                 };
+            }
+            if let Some(search) = self.search.as_mut() {
+                if let Some(tab) = self.category_targets.iter().find(|tab| tab.contains(x, y)) {
+                    search.select_drawn_category(tab.category);
+                    self.draw_due = true;
+                    return None;
+                }
             }
             return self.open_clicked_row(x, y);
         }
@@ -823,12 +833,17 @@ mod tests {
         assert!(session.settle().is_none());
         assert!(session.home.frame().rows.is_empty());
 
+        let other_id = "org.nagi.registry-first-fixture";
+        let other_name = "Registry Archive";
         let app_id = "org.nagi.registry-fixture";
         let app_name = "Registry Example";
         end.reply(
             &mut pid_one,
             &HomeResult::Apps {
-                apps: vec![HomeApp::from_manifest(app_id, app_name.as_bytes())],
+                apps: vec![
+                    HomeApp::from_manifest(other_id, other_name.as_bytes()),
+                    HomeApp::from_manifest(app_id, app_name.as_bytes()),
+                ],
             },
         )
         .unwrap();
@@ -836,12 +851,18 @@ mod tests {
         assert!(session.settle().is_some());
 
         let home = session.home.frame();
-        assert_eq!(home.rows.len(), 1);
+        let registered: Vec<_> = home
+            .rows
+            .iter()
+            .map(|row| (row.app_id, row.name.as_str()))
+            .collect();
         assert_eq!(
-            home.rows[0].app_id,
-            AppId::from_identifier(app_id.as_bytes())
+            registered,
+            [
+                (AppId::from_identifier(other_id.as_bytes()), other_name),
+                (AppId::from_identifier(app_id.as_bytes()), app_name),
+            ]
         );
-        assert_eq!(home.rows[0].name, app_name);
 
         assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
         for letter in "registry".chars() {
@@ -849,9 +870,20 @@ mod tests {
         }
         assert!(session.settle().is_some());
         let search = session.search.as_ref().unwrap().frame();
-        assert_eq!(search.rows.len(), 1);
-        assert_eq!(search.rows[0].title, app_name);
-        assert!(search.rows[0].can_open);
+        assert_eq!(search.rows.len(), 2);
+        assert!(search.rows.iter().any(|row| row.title == other_name));
+        assert!(search.rows.iter().any(|row| row.title == app_name));
+        assert!(search.rows.iter().all(|row| row.can_open));
+
+        // Narrow the same query to the second registered app. Opening this
+        // row must use its owner-issued ID, not the first matching app's ID.
+        for letter in " example".chars() {
+            assert_eq!(session.apply_to_search(Press::Text(letter)), None);
+        }
+        assert!(session.settle().is_some());
+        let filtered = session.search.as_ref().unwrap().frame();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0].title, app_name);
 
         assert_eq!(
             session.apply_to_search(Press::Navigation(KeyCode::ArrowDown)),
@@ -873,7 +905,8 @@ mod tests {
         assert!(session.settle().is_some());
         assert!(session.search.is_none());
         let home = session.home.frame();
-        assert!(home.rows[0].selected);
+        assert!(!home.rows[0].selected);
+        assert!(home.rows[1].selected);
         assert_eq!(
             home.status,
             LocalizationCatalog.resolve("home.open_refused", Locale::EnUs)
@@ -1138,6 +1171,105 @@ mod tests {
             .rows
             .iter()
             .any(|row| row.selected && row.app_id == refused));
+    }
+
+    #[test]
+    fn clicking_a_drawn_category_filters_results_without_opening_a_row() {
+        use crate::search::{MatchReason, SearchRequestId, SearchResponse, SearchResult};
+        use nagi_model::ObjectId;
+
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut session = Session::new(
+                (320, 200),
+                locale,
+                Arc::new(NoAppList),
+                None,
+                CapabilityContext::default(),
+            );
+            assert!(session.settle().is_some());
+            assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+            let search = session.search.as_mut().unwrap();
+            let request_id = SearchRequestId(1);
+            search.set_query("Plan");
+            search
+                .begin(
+                    request_id,
+                    SearchContext::default(),
+                    CapabilityContext::default(),
+                )
+                .unwrap();
+            let result = |id, category| SearchResult {
+                result_id: id,
+                provider_id: ProviderId::new("example").unwrap(),
+                identity: SearchIdentity::Object(ObjectId(id)),
+                category,
+                title: format!("Plan {id}"),
+                subtitle: None,
+                score: 1,
+                match_reason: MatchReason::TitlePrefix,
+                action: Some(TypedAction::OpenObject {
+                    object_id: ObjectId(id),
+                    app_id: AppId(7),
+                }),
+                action_availability: Some(ActionAvailability::Ready),
+                preview: None,
+                is_fixture: false,
+            };
+            search.receive(
+                request_id,
+                Ok(SearchResponse {
+                    request_id,
+                    results: vec![
+                        result(1, SearchCategory::Files),
+                        result(2, SearchCategory::Notes),
+                    ],
+                    provider_issues: Vec::new(),
+                }),
+            );
+            assert!(session.settle().is_some());
+            assert_eq!(session.search.as_ref().unwrap().frame().rows.len(), 2);
+            let tab = session
+                .category_targets
+                .iter()
+                .find(|tab| tab.category == Some(SearchCategory::Files))
+                .unwrap();
+            let (x, y) = (0..200)
+                .flat_map(|y| (0..320).map(move |x| (x, y)))
+                .find(|&(x, y)| tab.contains(x, y))
+                .expect("drawn Files tab");
+
+            assert_eq!(
+                session.apply(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence: 1,
+                    kind: SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed: true,
+                        x,
+                        y,
+                    },
+                }),
+                None
+            );
+            assert!(session.settle().is_some());
+            let filtered = session.search.as_ref().unwrap().frame();
+            assert!(filtered.categories_focused);
+            assert_eq!(filtered.rows.len(), 1);
+            assert_eq!(filtered.rows[0].category, SearchCategory::Files);
+            assert!(!filtered.rows[0].selected);
+            assert_eq!(filtered.query, "Plan");
+
+            // A pointer selection joins the existing keyboard category navigation.
+            assert_eq!(
+                session.apply_to_search(Press::Navigation(KeyCode::ArrowRight)),
+                None
+            );
+            let filtered = session.search.as_ref().unwrap().frame();
+            assert_eq!(filtered.rows.len(), 1);
+            assert_eq!(filtered.rows[0].category, SearchCategory::Notes);
+        }
     }
 
     #[test]

@@ -209,6 +209,11 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "hello-nagi-dev.xapp",
         include_bytes!("../../../samples/hello-nagi/manifest-linux-dev.manifest"),
     ),
+    #[cfg(all(nagi_dev_terminal_input_acceptance, feature = "linux-terminal-app"))]
+    (
+        "terminal.xapp",
+        include_bytes!("../manifests/org.nagi.terminal.manifest"),
+    ),
 ];
 
 #[cfg(nagi_release_build)]
