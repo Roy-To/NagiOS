@@ -41,7 +41,10 @@ def begin(directory, candidate, workflow, run, attempt):
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
-             profile_settings=False, notification_reboot=False, home_notification_display=False):
+             profile_settings=False, notification_reboot=False, home_notification_display=False,
+             home_registry_open=False):
+    if home_registry_open and (not include_home or profile_settings or notification_reboot):
+        raise ValueError("Home registry launch requires the standard five-app input pair")
     if home_notification_display and (not include_home or not profile_settings or notification_reboot):
         raise ValueError("Home notification display requires the Home and Profile Settings input pair")
     if notification_reboot and (not include_home or package_inventory or bootstrap_recovery or profile_settings):
@@ -162,6 +165,12 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                or any(value is not True for value in report.values()) for report in observations.values()):
             raise ValueError("expected Home notification display for each locale and input route")
         receipt["home_notification_display"] = observations
+    if success and home_registry_open:
+        observations = {locale: result.get("home_registry_open") for locale, result in flows.items()}
+        if any(not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}
+               or any(value is not True for value in report.values()) for report in observations.values()):
+            raise ValueError("expected registered app launch for each locale and input route")
+        receipt["home_registry_open"] = observations
     write(directory / "completed.json", receipt)
     return receipt
 
@@ -184,6 +193,7 @@ def main():
     finish.add_argument("--profile-settings", action="store_true")
     finish.add_argument("--notification-reboot", action="store_true")
     finish.add_argument("--home-notification-display", action="store_true")
+    finish.add_argument("--home-registry-open", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -220,7 +230,8 @@ def main():
                  package_inventory=args.package_inventory,
                  bootstrap_recovery=args.package_bootstrap_recovery,
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
-                 home_notification_display=args.home_notification_display)
+                 home_notification_display=args.home_notification_display,
+                 home_registry_open=args.home_registry_open)
         print("Wrote pinned candidate completion receipt.")
 
 

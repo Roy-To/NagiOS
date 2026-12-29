@@ -129,6 +129,27 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(result["release_accepted"])
 
+            registry_path = path / "home-registry-open"
+            registry_path.mkdir()
+            begin(registry_path, source, "2" * 40, 101, 1)
+            opts = dict(include_home=True, home_registry_open=True)
+            for flow in flows.values():
+                flow["home_registry_open"] = {"keyboard": True, "pointer": True}
+            for invalid in (False, 1, "true"):
+                bad = deepcopy(flows)
+                bad["ja"]["home_registry_open"]["pointer"] = invalid
+                with self.assertRaisesRegex(ValueError, "registered app launch"):
+                    complete(registry_path, 101, 1, "success", build, bad, pins, **opts)
+            extra = deepcopy(flows)
+            extra["en"]["home_registry_open"]["diagnostics"] = True
+            with self.assertRaisesRegex(ValueError, "registered app launch"):
+                complete(registry_path, 101, 1, "success", build, extra, pins, **opts)
+            result = complete(registry_path, 101, 1, "success", build, flows, pins, **opts)
+            self.assertEqual(result["home_registry_open"], {
+                locale: {"keyboard": True, "pointer": True} for locale in ("en", "ja")
+            })
+            self.assertFalse(result["release_accepted"])
+
             path = path / "inventory"
             path.mkdir()
             begin(path, source, "2" * 40, 101, 1)
