@@ -530,6 +530,68 @@ fn release_index_bootstrap_recovers_staging_without_resetting_used_store() {
     fs::remove_file(&index_path).unwrap();
     assert!(reopened.initialize_empty_index().is_err());
     assert!(!index_path.exists());
+
+    // An interrupted first-install staging file must not make a used store
+    // look fresh when its committed index is missing.
+    fs::write(&staging, b"interrupted").unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(reopened.initialize_empty_index().is_err());
+    assert!(!index_path.exists());
+    assert_eq!(fs::read(&staging).unwrap(), b"interrupted");
+
+    fs::write(&index_path, &expected_bytes).unwrap();
+    fs::set_permissions(&index_path, fs::Permissions::from_mode(0o600)).unwrap();
+    reopened.initialize_empty_index().unwrap();
+    let restored = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&key),
+        policy,
+        &reopened,
+        &reopened,
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .read_installed_system_service_package(b"org.nagi.fixture", &reopened)
+            .unwrap(),
+        bytes
+    );
+    assert_eq!(fs::read(&index_path).unwrap(), expected_bytes);
+}
+
+#[cfg(all(target_os = "linux", feature = "dev-bootstrap-interruption"))]
+#[test]
+fn development_bootstrap_pause_observes_unpublished_index_and_skips_recovery() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fresh = TestPackagePersistence::new();
+    let staging_name = ".package-index-bootstrap.tmp";
+    let index_name = "package-digest-index.v1";
+    let mut observations = 0;
+    let mut staged = Vec::new();
+    fresh
+        .open_adapter()
+        .initialize_empty_index_with_development_pause(&mut || {
+            assert!(!fresh.path.join(index_name).exists());
+            staged = fs::read(fresh.path.join(staging_name)).unwrap();
+            observations += 1;
+        })
+        .unwrap();
+    assert_eq!(observations, 1);
+    assert!(!fresh.path.join(staging_name).exists());
+    assert_eq!(fs::read(fresh.path.join(index_name)).unwrap(), staged);
+
+    let interrupted = TestPackagePersistence::new();
+    let resumed_stage = interrupted.path.join(staging_name);
+    fs::write(&resumed_stage, &staged).unwrap();
+    fs::set_permissions(&resumed_stage, fs::Permissions::from_mode(0o600)).unwrap();
+    interrupted
+        .open_adapter()
+        .initialize_empty_index_with_development_pause(&mut || {
+            panic!("resume must not pause a second time");
+        })
+        .unwrap();
+    assert!(!resumed_stage.exists());
+    assert_eq!(fs::read(interrupted.path.join(index_name)).unwrap(), staged);
 }
 
 #[test]

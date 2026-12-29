@@ -111,6 +111,24 @@ impl LinuxInstalledPackagePersistence {
     /// normal index lock and never replace a missing index in a used store.
     #[cfg(target_os = "linux")]
     pub fn initialize_empty_index(&self) -> Result<(), InstalledPackageDigestIndexError> {
+        self.initialize_empty_index_inner(None)
+    }
+
+    /// Observe the durable staging write on a fresh development Data image.
+    /// A retry with a residue completes through the normal recovery path.
+    #[cfg(all(target_os = "linux", feature = "dev-bootstrap-interruption"))]
+    pub fn initialize_empty_index_with_development_pause(
+        &self,
+        pause: &mut dyn FnMut(),
+    ) -> Result<(), InstalledPackageDigestIndexError> {
+        self.initialize_empty_index_inner(Some(pause))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn initialize_empty_index_inner(
+        &self,
+        fresh_store_pause: Option<&mut dyn FnMut()>,
+    ) -> Result<(), InstalledPackageDigestIndexError> {
         const STAGING: &str = ".package-index-bootstrap.tmp";
 
         let _lock = self
@@ -150,7 +168,12 @@ impl LinuxInstalledPackagePersistence {
             unlink_at(self.root.as_raw_fd(), &name)
                 .map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         }
-        self.publish_index_durably(&encode_snapshot(&[])?, STAGING)
+        let pause = if staging_found {
+            None
+        } else {
+            fresh_store_pause
+        };
+        self.publish_index_durably(&encode_snapshot(&[])?, STAGING, pause)
     }
 
     fn lock(&self, mode: c_int) -> io::Result<AdvisoryLock> {
@@ -236,13 +259,14 @@ impl LinuxInstalledPackagePersistence {
     }
 
     fn replace_index_durably(&self, bytes: &[u8]) -> Result<(), InstalledPackageDigestIndexError> {
-        self.publish_index_durably(bytes, &temp_name("index"))
+        self.publish_index_durably(bytes, &temp_name("index"), None)
     }
 
     fn publish_index_durably(
         &self,
         bytes: &[u8],
         staging: &str,
+        before_publish: Option<&mut dyn FnMut()>,
     ) -> Result<(), InstalledPackageDigestIndexError> {
         let temp = c_string(staging).map_err(|_| InstalledPackageDigestIndexError::Failed)?;
         let final_name =
@@ -255,6 +279,12 @@ impl LinuxInstalledPackagePersistence {
             }
         };
         drop(file);
+        if let Some(pause) = before_publish {
+            self.root
+                .sync_all()
+                .map_err(|_| InstalledPackageDigestIndexError::OutcomeUnknown)?;
+            pause();
+        }
         // SAFETY: both names are NUL-terminated single path components and the
         // same trusted directory descriptor is used for source and destination.
         if unsafe {

@@ -230,6 +230,26 @@ pub(super) fn restore_release_system_packages<'key>(
         require_signature: true,
     };
     let persistence = open_store()?;
+    #[cfg(all(
+        feature = "linux-dev-package-bootstrap-interruption",
+        nagi_dev_package_bootstrap_interrupt
+    ))]
+    persistence
+        .initialize_empty_index_with_development_pause(&mut || {
+            super::log_pid1_stderr(format_args!(
+                "NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish"
+            ));
+            // The development runner stops the guest here. A subsequent boot
+            // with the persisted staging file does not enter the pause.
+            loop {
+                std::thread::park();
+            }
+        })
+        .map_err(|_| BackendError::IdentityRejected)?;
+    #[cfg(not(all(
+        feature = "linux-dev-package-bootstrap-interruption",
+        nagi_dev_package_bootstrap_interrupt
+    )))]
     persistence
         .initialize_empty_index()
         .map_err(|_| BackendError::IdentityRejected)?;
