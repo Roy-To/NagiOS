@@ -1033,7 +1033,10 @@ mod tests {
         AuthorizationError, CallerRef, JobAction, JobOwner, OwnerProfileRef, PrincipalRef,
     };
     use crate::diagnostics::NoopJobDiagnosticSink;
-    use crate::model::{HandlerRef, IdempotencyKey, OpaqueRef, RecoveryPolicy};
+    use crate::model::{
+        DependencyFailurePolicy, DependencyRef, HandlerRef, IdempotencyKey, OpaqueRef,
+        RecoveryPolicy,
+    };
     use crate::scheduler::{HandlerContext, HandlerOutcome, JobHandler};
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicU64;
@@ -1809,6 +1812,87 @@ mod tests {
         assert!(after_restart_duplicate.deduplicated);
         assert_eq!(after_restart_duplicate.record.id(), first.record.id());
         assert_eq!(handler_calls.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reopened_runtime_keeps_cancelled_prerequisite_policies() {
+        let directory = TestDirectory::new();
+        let worker = Arc::new(CountingHandler {
+            calls: AtomicU64::new(0),
+        });
+        let open = || {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(worker.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock("00000000-0000-0000-0000-000000000001"),
+                Arc::new(AllowAuthority),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let caller =
+            CallerRef::from_authenticated_adapter(PrincipalRef::new("user.test").unwrap(), None);
+        let request = |key| {
+            JobRequest::new(handler()).with_idempotency_key(IdempotencyKey::new(key).unwrap())
+        };
+        let runtime = open();
+        let prerequisite = runtime
+            .enqueue_idempotent(&caller, request("prerequisite"))
+            .unwrap()
+            .record;
+        let dependency = vec![DependencyRef::success(prerequisite.id().clone())];
+        let blocked = runtime
+            .enqueue_idempotent(
+                &caller,
+                request("blocked")
+                    .with_dependencies(dependency.clone(), DependencyFailurePolicy::Block),
+            )
+            .unwrap()
+            .record;
+        let cancelled = runtime
+            .enqueue_idempotent(
+                &caller,
+                request("cancelled")
+                    .with_dependencies(dependency, DependencyFailurePolicy::CancelDependent),
+            )
+            .unwrap()
+            .record;
+        let unrelated = runtime
+            .enqueue_idempotent(&caller, request("unrelated"))
+            .unwrap()
+            .record;
+
+        assert_eq!(blocked.state(), &JobState::WaitingOnDependency);
+        assert_eq!(cancelled.state(), &JobState::WaitingOnDependency);
+        runtime
+            .scheduler
+            .cancel(&caller, prerequisite.id())
+            .unwrap();
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+        drop(runtime);
+
+        let reopened = open();
+        let DispatchResult::Completed(executed) = reopened.dispatch_one().unwrap() else {
+            panic!("the unrelated job should still execute");
+        };
+        assert_eq!(executed.id(), unrelated.id());
+        assert_eq!(executed.state(), &JobState::Succeeded);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        let recovered = reopened.store().list().unwrap();
+        for (id, expected) in [
+            (prerequisite.id(), JobState::Cancelled),
+            (blocked.id(), JobState::WaitingOnDependency),
+            (cancelled.id(), JobState::Cancelled),
+        ] {
+            assert_eq!(
+                recovered.iter().find(|job| job.id() == id).unwrap().state(),
+                &expected
+            );
+        }
     }
 
     #[test]

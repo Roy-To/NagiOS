@@ -58,7 +58,8 @@ jobs:
             --features linux-development-runtime --lib \
             store::linux_development::tests:: | tee "$RUNNER_TEMP/nagi-job-runtime-tests.log"
           for test in linux_runtime_uses_system_clock_and_persists_idempotent_execution \
-            runtime_requires_idempotency_key_and_keeps_authorization_injected; do
+            runtime_requires_idempotency_key_and_keeps_authorization_injected \
+            reopened_runtime_keeps_cancelled_prerequisite_policies; do
             grep -Fx "test store::linux_development::tests::$test ... ok" \
               "$RUNNER_TEMP/nagi-job-runtime-tests.log"
           done
