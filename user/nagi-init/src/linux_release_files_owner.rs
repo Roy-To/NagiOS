@@ -30,6 +30,39 @@ mod index;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
+const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+struct SearchIndexRefresh {
+    dirty: bool,
+    last_attempt: Option<Instant>,
+}
+
+impl SearchIndexRefresh {
+    fn note_mutation(&mut self, reply: &Reply) {
+        self.dirty |= matches!(
+            reply,
+            Reply::Changed { .. }
+                | Reply::Trashed { .. }
+                | Reply::PermanentlyDeleted
+                | Reply::ReconciliationRequired
+        );
+    }
+
+    fn start_after_search(&mut self, reply: &Reply, eligible: bool, now: Instant) -> bool {
+        if !eligible
+            || !matches!(reply, Reply::SearchResults { .. })
+            || !self.dirty
+            || self
+                .last_attempt
+                .is_some_and(|last| now.duration_since(last) < INDEX_REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        self.dirty = false;
+        self.last_attempt = Some(now);
+        true
+    }
+}
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
@@ -152,7 +185,10 @@ fn serve(
         OwnerScopedSandboxProvider::new(root.owner_only_scope()),
         authorizer.clone(),
     );
-    let mut index_refresh_attempted = false;
+    let mut index_refresh = SearchIndexRefresh {
+        dirty: true,
+        last_attempt: None,
+    };
     let mut index_hints = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
@@ -193,14 +229,13 @@ fn serve(
             }
             Ok(())
         };
+        let mut searchable_query = false;
         let reply = wire::complete_request(request, check_child, |request| match request {
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
-                if index_hints.is_none()
-                    && query.len() <= wire::MAX_SEARCH_QUERY_BYTES
-                    && query.chars().any(|character| !character.is_whitespace())
-                    && consent.allowed().is_ok()
-                {
+                searchable_query = query.len() <= wire::MAX_SEARCH_QUERY_BYTES
+                    && query.chars().any(|character| !character.is_whitespace());
+                if index_hints.is_none() && searchable_query && consent.allowed().is_ok() {
                     let owner = root.owner_only_scope();
                     let read = session.as_app_session().with_live_session_effect(|| {
                         check_child()?;
@@ -282,11 +317,10 @@ fn serve(
             }
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
         })?;
+        index_refresh.note_mutation(&reply);
         let search_results = matches!(&reply, Reply::SearchResults { .. });
         let encoded = wire::encode_message(&reply, wire::MAX_REPLY);
-        let refresh_index = !index_refresh_attempted
-            && encoded.is_ok()
-            && matches!(&reply, Reply::SearchResults { entries } if !entries.is_empty());
+        let eligible_search = searchable_query && encoded.is_ok();
         let frame = encoded.or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
         let deadline = Instant::now() + TRANSFER_BUDGET;
         let mut sent = 0;
@@ -321,11 +355,9 @@ fn serve(
                 Err(error) => return Err(error),
             }
         }
-        if refresh_index {
-            // Keep the normal search reply independent of index maintenance.
-            // Bound each launch to one attempt, even on a large profile or
-            // when a concurrent refresh wins.
-            index_refresh_attempted = true;
+        if index_refresh.start_after_search(&reply, eligible_search, Instant::now()) {
+            // Keep the reply independent of index maintenance. Mutations
+            // coalesce until a later authorized search, even when it has no hits.
             let deadline = Instant::now() + TRANSFER_BUDGET;
             let check_connection = || {
                 if Instant::now() >= deadline {
@@ -570,6 +602,31 @@ impl Read for RequestReader<'_> {
 mod tests {
     use super::*;
     use nagi_files::InMemoryProvider;
+
+    #[test]
+    fn files_index_refresh_coalesces_mutations_and_ignores_failed_changes() {
+        let mut refresh = SearchIndexRefresh {
+            dirty: true,
+            last_attempt: None,
+        };
+        let now = Instant::now();
+        let empty = Reply::SearchResults {
+            entries: Vec::new(),
+        };
+        assert!(!refresh.start_after_search(&empty, false, now));
+        assert!(!refresh.start_after_search(&Reply::Rejected, true, now));
+        assert!(refresh.start_after_search(&empty, true, now));
+
+        refresh.note_mutation(&Reply::Conflict);
+        refresh.note_mutation(&Reply::Rejected);
+        assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
+
+        refresh.note_mutation(&Reply::Trashed { id: "trash".into() });
+        refresh.note_mutation(&Reply::ReconciliationRequired);
+        assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL / 2));
+        assert!(refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
+        assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL * 2));
+    }
 
     #[test]
     fn owner_channel_close_is_detected_without_waiting_for_another_request() {

@@ -108,6 +108,7 @@ jobs:
             "$desktop::files_owner::index::files_index_slot_names_are_disjoint_and_bounded"
             "$desktop::files_owner::index::files_index_candidate_requires_the_explicit_files_owner_reference"
             "$desktop::files_owner::index::files_index_projects_private_owner_metadata_and_rejects_duplicate_entries"
+            "$desktop::files_owner::tests::files_index_refresh_coalesces_mutations_and_ignores_failed_changes"
           )
           missing=0
           for name in "${expected[@]}"; do
