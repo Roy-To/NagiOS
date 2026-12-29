@@ -167,13 +167,13 @@ impl Terminal {
             Key::Left => self.input.left(),
             Key::Right => self.input.right(),
             Key::Up => {
-                if let Some(line) = self.history.older(self.input.text()) {
-                    self.input.set(&line);
+                if let Some(line) = self.history.older_line(&self.input) {
+                    self.input = line;
                 }
             }
             Key::Down => {
-                if let Some(line) = self.history.newer() {
-                    self.input.set(&line);
+                if let Some(line) = self.history.newer_line() {
+                    self.input = line;
                 }
             }
             Key::PageUp => {
