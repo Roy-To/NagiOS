@@ -96,6 +96,15 @@ def command(guest: Guest, text: str) -> None:
     guest.keys("ret")
 
 
+def require_same_data_file(path: Path, original: os.stat_result) -> None:
+    try:
+        current = path.lstat()
+    except FileNotFoundError as error:
+        raise FlowError("the original Terminal Data copy is missing") from error
+    if not os.path.samestat(original, current):
+        raise FlowError("the original Terminal Data copy was replaced")
+
+
 def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: str) -> dict:
     flow = Flow(bundle, scratch, locale)
     data = scratch / "data.raw"
@@ -106,9 +115,9 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
     with data.open("rb") as original:
         if hashlib.file_digest(original, "sha256").hexdigest() != identity["artifacts"]["data-template.raw"]:
             raise FlowError("Terminal Data copy differs from the pinned template")
+        original_stat = os.fstat(original.fileno())
         for boot, phase in enumerate(PHASES, start=1):
-            if not os.path.samestat(os.fstat(original.fileno()), data.lstat()):
-                raise FlowError("the original Terminal Data copy was replaced")
+            require_same_data_file(data, original_stat)
             guest = Guest(bundle, scratch, boot)
             try:
                 media[phase] = guest.boot_media(bundle)
@@ -144,8 +153,7 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
             else:
                 # Normal stop follows the synced directory and Desktop witnesses.
                 guest.stop()
-            if not os.path.samestat(os.fstat(original.fileno()), data.lstat()):
-                raise FlowError("the original Terminal Data copy was replaced")
+            require_same_data_file(data, original_stat)
     require_boot_media(media)
     return {"boot_media": media, "input_and_reopen": True}
 

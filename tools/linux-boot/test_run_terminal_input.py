@@ -1,5 +1,6 @@
 """Host-only checks for the dedicated Terminal guest runner."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -92,6 +93,34 @@ class TerminalInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(subject.FlowError, "does not contain Terminal"):
                     subject.run(bundle, "source")
                 exercise.assert_not_called()
+
+    def test_a_missing_or_replaced_data_copy_prevents_the_second_boot(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace), tempfile.TemporaryDirectory() as work:
+                bundle = Path(work)
+                scratch = bundle / "guest"
+                scratch.mkdir()
+                data = scratch / "data.raw"
+                template = b"synthetic Data template"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
+
+                def change_data_path():
+                    if replace:
+                        next_file = scratch / "replacement.raw"
+                        next_file.write_bytes(template)
+                        next_file.replace(data)
+                    else:
+                        data.unlink()
+
+                with patch.object(subject, "Guest") as guest, \
+                     patch.object(subject, "Flow"), \
+                     patch.object(subject, "wait_for_frame", return_value=True):
+                    guest.return_value.stop.side_effect = change_data_path
+                    with self.assertRaisesRegex(subject.FlowError, "original Terminal Data copy"):
+                        subject.exercise(bundle, scratch, identity, "en", "keyboard")
+                    guest.assert_called_once_with(bundle, scratch, 1)
+                    guest.return_value.stop.assert_called_once()
 
     def test_all_routes_and_locales_are_required_for_success(self):
         with tempfile.TemporaryDirectory() as work:
