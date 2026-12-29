@@ -6,7 +6,8 @@
 
 use nagi_ai::{
     BrowserContextApiError, BrowserContextRequest, BrowserPageSnapshot, CallerIdentity,
-    MAX_BROWSER_URL_BYTES,
+    MAX_BROWSER_SELECTED_TEXT_BYTES, MAX_BROWSER_TITLE_BYTES, MAX_BROWSER_URL_BYTES,
+    MAX_BROWSER_VISIBLE_TEXT_BYTES,
 };
 use nagi_model::AppId;
 use url::Url;
@@ -142,8 +143,7 @@ pub fn read_current_page(
 
 /// Whether two addresses differ at most in the position within the page.
 fn is_same_page(before: &str, after: &str) -> bool {
-    let page = |address: &str| address.split('#').next().map(str::to_owned);
-    page(before) == page(after)
+    before.split('#').next() == after.split('#').next()
 }
 
 /// The address the assistant may see, or `None` when there is none to give.
@@ -177,17 +177,28 @@ pub fn page_snapshot(
     include_selected: bool,
     include_visible: bool,
 ) -> BrowserPageSnapshot {
-    let keep = |text: Option<String>, include: bool| {
-        text.filter(|_| include)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+    let keep = |text: Option<String>, include: bool, max_bytes: usize| {
+        let text = text.as_deref().filter(|_| include)?.trim();
+        let mut end = text.len().min(max_bytes);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (end > 0).then(|| text[..end].to_owned())
     };
     BrowserPageSnapshot::new(
         tab_id,
         url.as_deref().and_then(shareable_address),
-        keep(title, true),
-        keep(selected_text, include_selected),
-        keep(visible_text, include_visible),
+        keep(title, true, MAX_BROWSER_TITLE_BYTES),
+        keep(
+            selected_text,
+            include_selected,
+            MAX_BROWSER_SELECTED_TEXT_BYTES,
+        ),
+        keep(
+            visible_text,
+            include_visible,
+            MAX_BROWSER_VISIBLE_TEXT_BYTES,
+        ),
     )
 }
 
@@ -511,6 +522,28 @@ mod tests {
         assert_eq!(context.visible_text(), Some("本文"));
         assert_eq!(context.selected_text(), Some("選択"));
         assert_eq!(context.title(), None, "a blank title is omitted");
+    }
+
+    #[test]
+    fn snapshot_keeps_complete_characters_within_each_public_limit() {
+        let sample = |limit| format!("  {}日  ", "a".repeat(limit - 1));
+        let snapshot = page_snapshot(
+            1,
+            None,
+            Some(sample(MAX_BROWSER_TITLE_BYTES)),
+            Some(sample(MAX_BROWSER_SELECTED_TEXT_BYTES)),
+            Some(sample(MAX_BROWSER_VISIBLE_TEXT_BYTES)),
+            true,
+            true,
+        );
+        let expected = BrowserPageSnapshot::new(
+            1,
+            None,
+            Some("a".repeat(MAX_BROWSER_TITLE_BYTES - 1)),
+            Some("a".repeat(MAX_BROWSER_SELECTED_TEXT_BYTES - 1)),
+            Some("a".repeat(MAX_BROWSER_VISIBLE_TEXT_BYTES - 1)),
+        );
+        assert_eq!(snapshot, expected);
     }
 
     #[test]

@@ -241,16 +241,21 @@ fn names_scheme(input: &str) -> bool {
 
 /// Normalize a typed address without accepting script or privileged schemes.
 pub fn normalize_address(input: &str) -> Result<String, AddressError> {
-    // The URL parser ignores these anywhere. Drop them first, so that both see
-    // the same scheme.
-    let input = input.replace(['\t', '\n', '\r'], "");
+    // Ignore the same whitespace as the URL parser. Cap the bytes retained
+    // during the scan, so the limit also bounds this intermediate string.
     let input = input.trim();
     if input.is_empty() {
         return Err(AddressError::Empty);
     }
-    if input.len() > crate::ime::MAX_TEXT_BYTES {
-        return Err(AddressError::TooLong);
+    let limit = crate::ime::MAX_TEXT_BYTES;
+    let mut address = String::with_capacity(input.len().min(limit));
+    for ch in input.chars().filter(|ch| !matches!(ch, '\t' | '\n' | '\r')) {
+        if address.len() + ch.len_utf8() > limit {
+            return Err(AddressError::TooLong);
+        }
+        address.push(ch);
     }
+    let input = address.as_str();
     let lower = input.to_ascii_lowercase();
     let unsupported_scheme = ["javascript:", "file:", "data:", "blob:"]
         .iter()
@@ -426,6 +431,18 @@ mod tests {
         let long_path = format!("https://example.test/{}", "日".repeat(1100));
         assert!(long_path.len() < crate::ime::MAX_TEXT_BYTES);
         assert_eq!(normalize_address(&long_path), Err(AddressError::TooLong));
+    }
+
+    #[test]
+    fn pasted_addresses_apply_the_limit_after_ignoring_whitespace() {
+        let prefix = "https://example.test/";
+        let path = "x".repeat(crate::ime::MAX_TEXT_BYTES - prefix.len());
+        let pasted = format!(" \t{prefix}\r\n{path}\t ");
+        assert_eq!(normalize_address(&pasted), Ok(format!("{prefix}{path}")));
+        assert_eq!(
+            normalize_address(&format!("{pasted}x")),
+            Err(AddressError::TooLong)
+        );
     }
 
     #[test]
