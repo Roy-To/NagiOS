@@ -223,12 +223,8 @@ impl<B: ModelBackend, A: ModelArtifactSource, C: ModelServiceClock> LazyModelSer
             .len()
             .checked_add(request.system_prompt.map_or(0, str::len));
         if request.request_id == 0
-            || request.input.trim().is_empty()
+            || !request.has_valid_text()
             || bytes.is_none_or(|bytes| bytes > self.limits.max_input_bytes)
-            || request.input.contains('\0')
-            || request
-                .system_prompt
-                .is_some_and(|prompt| prompt.contains('\0'))
             || request.max_output_tokens == 0
             || request.max_output_tokens > self.limits.max_output_tokens
             || request.max_output_tokens > manifest.context.max_output_tokens
