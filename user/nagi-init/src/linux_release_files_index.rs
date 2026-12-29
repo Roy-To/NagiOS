@@ -1,13 +1,14 @@
 //! Candidate adapter for the existing SearchService snapshot format and the
 //! reserved Files index directory. Its lifetime is bounded by the owner lock.
 
+use std::collections::BTreeSet;
 use std::io;
 
 use nagi_files::{
-    CapabilityAuthorizer, DurableResourceId, DurableSearchRecord, FilesError, FilesSearchProvider,
-    FilesService, FilesystemProvider, Location,
+    CapabilityAuthorizer, DurableResourceId, DurableSearchRecord, EntryKind, FilesError,
+    FilesSearchProvider, FilesService, FilesystemProvider, Location,
 };
-use nagi_model::AppId;
+use nagi_model::{AppId, ObjectId};
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
     encode_metadata_records, AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord,
@@ -124,6 +125,41 @@ fn read_committed_candidates(
     }
 }
 
+/// Project the owner inventory into a private, metadata-only snapshot.
+fn inventory_records(inventory: Vec<DurableSearchRecord>) -> io::Result<Vec<MetadataRecord>> {
+    let mut identities = BTreeSet::new();
+    let mut locations = BTreeSet::new();
+    let mut records = Vec::with_capacity(inventory.len());
+    for entry in inventory {
+        if !matches!(entry.kind, EntryKind::File | EntryKind::Folder)
+            || entry.location.is_root()
+            || !identities.insert(entry.resource_id)
+            || !locations.insert(entry.location.clone())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or repeated Files index entry",
+            ));
+        }
+
+        // Search keys are local to this snapshot. Only the owner ID can
+        // resolve an entry after the snapshot lock is released.
+        let mut record = MetadataRecord::new(
+            ObjectId(records.len() as u64 + 1),
+            ObjectKind::File,
+            entry.title,
+        );
+        record.location = Some(entry.location.as_str().into());
+        record.source_app = Some(AppId::from_identifier(b"org.nagi.files"));
+        record.modified_at = entry.modified_at;
+        record
+            .attributes
+            .insert(FILES_DURABLE_ID.into(), entry.resource_id.to_string());
+        records.push(record);
+    }
+    Ok(records)
+}
+
 /// Stage the complete metadata before locking the index. One storage write
 /// publishes the new generation, including when the complete set is empty.
 fn commit_index_records(
@@ -232,6 +268,46 @@ fn files_index_candidate_requires_the_explicit_files_owner_reference() {
 }
 
 #[test]
+fn files_index_projects_private_owner_metadata_and_rejects_duplicate_entries() {
+    let entry = DurableSearchRecord {
+        resource_id: DurableResourceId::from_owner_id("00000000000000000000000000000051").unwrap(),
+        title: "却下済み".into(),
+        location: Location::parse("確認/却下済み").unwrap(),
+        kind: EntryKind::Folder,
+        modified_at: Some(42),
+    };
+    let records = inventory_records(vec![entry.clone()]).unwrap();
+    let record = &records[0];
+    assert_eq!(record.object_id, ObjectId(1));
+    assert_eq!(record.title, entry.title);
+    assert_eq!(record.modified_at, entry.modified_at);
+    assert_eq!(record.visibility, nagi_search::VisibilityScope::Private);
+    assert_eq!(
+        indexed_files_reference(record).unwrap(),
+        IndexedFilesReference {
+            location: entry.location.clone(),
+            owner_id: entry.resource_id,
+        }
+    );
+
+    let mut replacement = entry.clone();
+    replacement.resource_id =
+        DurableResourceId::from_owner_id("00000000000000000000000000000052").unwrap();
+    assert_eq!(
+        inventory_records(vec![entry.clone(), replacement])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData,
+    );
+    let mut moved = entry.clone();
+    moved.location = Location::parse("移動先/却下済み").unwrap();
+    assert_eq!(
+        inventory_records(vec![entry, moved]).unwrap_err().kind(),
+        io::ErrorKind::InvalidData,
+    );
+}
+
+#[test]
 #[ignore = "requires a root-owned Linux Files Data fixture"]
 fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     use nagi_model::{AppSessionId, ObjectId, UserId};
@@ -284,22 +360,25 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             root.create_directory(Path::new(".nagi-files/search-index-v1"))?;
             root.create_file_new(Path::new("first name"), b"indexed file")?;
             let (_, owner_id) = root.observe_durable_entry(Path::new("first name"))?;
-            let mut record = MetadataRecord::new(ObjectId(1), ObjectKind::File, "first name");
-            record.source_app = Some(AppId::from_identifier(b"org.nagi.files"));
-            record.location = Some("first name".into());
-            record
-                .attributes
-                .insert(FILES_DURABLE_ID.into(), format!("{owner_id:032x}"));
-            commit_index_records(&root, [record.clone()])?;
+            let mut entry = DurableSearchRecord {
+                resource_id: DurableResourceId::from_owner_id(&format!("{owner_id:032x}")).unwrap(),
+                title: "first name".into(),
+                location: Location::parse("first name").unwrap(),
+                kind: EntryKind::File,
+                modified_at: None,
+            };
+            commit_index_records(&root, inventory_records(vec![entry.clone()])?)?;
 
             root.rename_without_replacement(Path::new("first name"), Path::new("second name"))?;
-            record.title = "second name".into();
-            record.location = Some("second name".into());
+            entry.title = "second name".into();
+            entry.location = Location::parse("second name").unwrap();
 
             // This exact title would otherwise outrank the valid Files hit.
             let mut unrelated = MetadataRecord::new(ObjectId(2), ObjectKind::File, "name");
             unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
-            commit_index_records(&root, [record, unrelated])?;
+            let mut records = inventory_records(vec![entry])?;
+            records.push(unrelated);
+            commit_index_records(&root, records)?;
 
             let invalid = MetadataRecord::new(ObjectId(3), ObjectKind::File, "");
             assert_eq!(
