@@ -62,7 +62,7 @@ impl FilesRootView<'_> {
     /// Missing directories are left untouched.
     pub fn with_search_index_directory<R>(
         &self,
-        effect: impl for<'index> FnOnce(FilesRootDirView<'index>) -> io::Result<R>,
+        effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
     ) -> io::Result<R> {
         let internal = linux_data::open_files_path(
             self.directory,
@@ -81,8 +81,9 @@ impl FilesRootView<'_> {
         // Each call opens an independent description. Dropping it releases
         // the lock, including when the callback returns an error.
         flock(&index, FlockOperation::NonBlockingLockExclusive)?;
-        effect(FilesRootDirView {
-            directory: index.as_fd(),
+        let index: OwnedFd = index.into();
+        effect(FilesSearchIndexView {
+            root: FilesRootView::new(&index),
         })
     }
 
@@ -328,6 +329,67 @@ impl FilesRootView<'_> {
     }
 }
 
+/// Index-only file operations on a directory held under its owner lock.
+pub struct FilesSearchIndexView<'index> {
+    root: FilesRootView<'index>,
+}
+
+impl FilesSearchIndexView<'_> {
+    pub fn read_file(&self, name: &str, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        let relative = search_index_file_name(name)?;
+        match self.root.with_open_file(
+            relative,
+            OFlags::RDONLY | OFlags::NONBLOCK,
+            Mode::empty(),
+            |file| {
+                let metadata = file.metadata()?;
+                let length = usize::try_from(metadata.len())
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                if !metadata.is_file() || length > buffer.len() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                file.read_exact(&mut buffer[..length])?;
+                if file.read(&mut [0])? != 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(length)
+            },
+        ) {
+            Ok(length) => Ok(Some(length)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Atomically replace this index file, then sync its parent directory.
+    pub fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let relative = search_index_file_name(name)?;
+        let temporary_name = format!(".{name}.tmp");
+        self.root
+            .write_temp_and_replace(Path::new(&temporary_name), relative, bytes)
+    }
+
+    pub fn remove_file(&self, name: &str) -> io::Result<()> {
+        match self.root.unlink(search_index_file_name(name)?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        self.root.sync_root()
+    }
+}
+
+fn search_index_file_name(name: &str) -> io::Result<&Path> {
+    // The snapshot slot names are alphanumeric. Temporary names occupy a
+    // separate namespace in the same private directory.
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(Path::new(name))
+}
+
 /// A directory view borrowed only for one open-directory callback.
 pub struct FilesRootDirView<'dir> {
     directory: BorrowedFd<'dir>,
@@ -510,7 +572,8 @@ mod tests {
 
         first
             .with_search_index_directory(|index_view| {
-                assert!(index_view.entries()?.is_empty());
+                assert_eq!(index_view.read_file("am", &mut [0; 16])?, None);
+                index_view.write_file("am", b"generation-one")?;
                 assert_eq!(
                     second
                         .with_search_index_directory(|_| Ok(()))
@@ -523,7 +586,19 @@ mod tests {
             .unwrap();
         second
             .with_search_index_directory(|index_view| {
-                assert!(index_view.entries()?.is_empty());
+                let mut buffer = [0; 32];
+                let length = index_view.read_file("am", &mut buffer)?.unwrap();
+                assert_eq!(&buffer[..length], b"generation-one");
+                assert_eq!(
+                    index_view.read_file("am", &mut [0; 1]).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                index_view.write_file("am", b"generation-two")?;
+                let length = index_view.read_file("am", &mut buffer)?.unwrap();
+                assert_eq!(&buffer[..length], b"generation-two");
+                index_view.remove_file("am")?;
+                index_view.sync()?;
+                assert_eq!(index_view.read_file("am", &mut buffer)?, None);
                 Ok(())
             })
             .unwrap();

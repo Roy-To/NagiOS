@@ -23,7 +23,7 @@ mod files_root;
 #[cfg(target_os = "linux")]
 pub use files_root::{
     FilesRootDirView, FilesRootEntry, FilesRootEntryKind, FilesRootFileView, FilesRootMetadata,
-    FilesRootView,
+    FilesRootView, FilesSearchIndexView,
 };
 
 mod snapshot;
