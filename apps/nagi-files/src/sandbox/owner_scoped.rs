@@ -1443,11 +1443,32 @@ fn read_index_text(root: &FilesRootView<'_>, path: &Path) -> Result<Option<Strin
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
     let mut bytes = Vec::new();
-    root.with_open_file(path, OFlags::RDONLY, Mode::empty(), |file| {
-        let mut bounded = (&mut *file).take((MAX_METADATA_INDEX_BYTES as u64).saturating_add(1));
-        bounded.read_to_end(&mut bytes)
-    })
-    .map_err(map_io_error)?;
+    root.with_open_file(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK,
+        Mode::empty(),
+        |file| {
+            use std::os::unix::fs::MetadataExt;
+
+            let opened = file.metadata()?;
+            if !opened.is_file()
+                || opened.dev() != metadata.device
+                || opened.ino() != metadata.inode
+                || opened.len() > MAX_METADATA_INDEX_BYTES as u64
+            {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut bounded = file.take(MAX_METADATA_INDEX_BYTES as u64 + 1);
+            bounded.read_to_end(&mut bytes)
+        },
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            FilesError::new(FilesErrorKind::CorruptMetadata)
+        } else {
+            map_io_error(error)
+        }
+    })?;
     if bytes.len() > MAX_METADATA_INDEX_BYTES {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
