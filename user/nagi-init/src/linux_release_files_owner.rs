@@ -384,7 +384,7 @@ fn serve(
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 check_child()?;
-                channel_is_live(channel)
+                index_channel_is_idle(channel)
             };
             let check_active = || {
                 check_connection()?;
@@ -571,6 +571,13 @@ fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
 
 fn channel_is_live(channel: &UnixStream) -> io::Result<()> {
     channel_has_input(channel).map(|_| ())
+}
+
+fn index_channel_is_idle(channel: &UnixStream) -> io::Result<()> {
+    if channel_has_input(channel)? {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
 }
 
 fn channel_has_input(channel: &UnixStream) -> io::Result<bool> {
@@ -765,6 +772,47 @@ mod tests {
         time.set(start + INDEX_REFRESH_INTERVAL * 2);
         assert_eq!(read(&|| Some(42)), Some(42));
         assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn files_index_capture_yields_to_a_queued_list_request() {
+        let (channel, mut peer) = UnixStream::pair().unwrap();
+        let request = Request::List {
+            directory: String::new(),
+            trash: false,
+            after: None,
+            before: None,
+        };
+        let frame = wire::encode_message(&request, wire::MAX_REQUEST).unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("report").unwrap(), b"fixture body")
+            .unwrap();
+        let mut service = FilesService::new(provider, LinuxUserFilesAuthorizer);
+        let mut checks = 0;
+        let mut deferred = None;
+        let result = FilesSearchProvider::default().capture_durable_index(
+            &mut service,
+            index::MAX_INDEX_ENTRIES,
+            &mut || {
+                checks += 1;
+                if checks == 3 {
+                    // The inventory has begun visiting the root directory.
+                    peer.write_all(&frame).unwrap();
+                }
+                index_channel_is_idle(&channel).map_err(|error| {
+                    deferred = Some(error.kind());
+                    FilesError::new(FilesErrorKind::ProviderUnavailable)
+                })
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(deferred, Some(io::ErrorKind::WouldBlock));
+
+        let request = wire::read_message(&channel, wire::MAX_REQUEST).unwrap();
+        let reply = wire::dispatch_with_check(&mut service, request, &mut || Ok(()));
+        assert!(matches!(reply, Reply::Listed { entries, .. } if entries.len() == 1));
+        index_channel_is_idle(&channel).unwrap();
     }
 
     #[test]

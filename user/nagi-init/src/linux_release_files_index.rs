@@ -439,6 +439,8 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     };
     use rustix::fs::{statx, AtFlags, StatxFlags};
     use std::fs::{self, DirBuilder, File};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
 
@@ -527,6 +529,31 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 io::ErrorKind::PermissionDenied
             );
             assert_eq!(read_index_baseline(&root)?.0, initial.0);
+
+            let (channel, mut peer) = UnixStream::pair()?;
+            let request = super::wire::Request::List {
+                directory: String::new(),
+                trash: false,
+                after: None,
+                before: None,
+            };
+            let frame = super::wire::encode_message(&request, super::wire::MAX_REQUEST)?;
+            assert_eq!(
+                commit_index_records(&root, &initial, records.clone(), |replace| {
+                    peer.write_all(&frame)?;
+                    super::index_channel_is_idle(&channel)?;
+                    replace()
+                })
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::WouldBlock,
+            );
+            assert_eq!(read_index_baseline(&root)?.0, initial.0);
+            assert!(matches!(
+                super::wire::read_message(&channel, super::wire::MAX_REQUEST)?,
+                super::wire::Request::List { trash: false, .. }
+            ));
+
             commit_index_records(&root, &initial, records.clone(), |replace| replace())?;
             let current = read_index_baseline(&root)?;
             assert_eq!(current.0.as_ref().unwrap().0, 2);
