@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 mod intent;
 use intent::{greeting, APP, HELLO_INTENT};
 mod signed_package;
-const ENTRY: &str = "bin/hello-nagi";
+const ENTRY: &str = "hello-nagi";
 const DECLARED: &str = "files.search";
 const UNDECLARED: &[u8] = b"files.move";
 

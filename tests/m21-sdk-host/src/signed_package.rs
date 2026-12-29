@@ -3,7 +3,8 @@ use libnagi::launch::AppManifest;
 use nagi_init_package_provider::{
     linux_package_persistence::LinuxInstalledPackagePersistence,
     package_trust::{
-        PackageServiceSessionOwner, PackageServiceSessionOwnerError, SdkManifestInstallError,
+        InstalledPackageDigestIndex, PackageServiceSessionOwner, PackageServiceSessionOwnerError,
+        SdkManifestInstallError,
     },
 };
 use nagi_package::{
@@ -68,9 +69,9 @@ pub(crate) fn install_and_reopen(
         developer_mode: false,
         require_signature: true,
     };
-    let persistence = open()?;
+    let mut persistence = open()?;
     persistence
-        .initialize_empty_index()
+        .replace_snapshot(&[])
         .map_err(|error| format!("initialize fixture index: {error:?}"))?;
     let reopen = || {
         PackageServiceSessionOwner::restore_from_persistent_storage(
