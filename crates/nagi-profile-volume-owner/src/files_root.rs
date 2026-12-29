@@ -5,7 +5,7 @@
 //! metadata are plain owned values.
 
 use super::linux_data;
-use rustix::fs::{fsync, Mode, OFlags};
+use rustix::fs::{flock, fsync, FlockOperation, Mode, OFlags};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -54,6 +54,36 @@ impl FilesRootView<'_> {
     /// Sync the owner-selected root directory without exposing its descriptor.
     pub fn sync_root(&self) -> io::Result<()> {
         fsync(self.directory).map_err(io::Error::from)
+    }
+
+    /// Use the existing private Files search-index directory under one
+    /// exclusive, nonblocking lock. The callback uses the locked directory
+    /// view, so it does not reopen the path for its reads or commit.
+    /// Missing directories are left untouched.
+    pub fn with_search_index_directory<R>(
+        &self,
+        effect: impl for<'index> FnOnce(FilesRootDirView<'index>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let internal = linux_data::open_files_path(
+            self.directory,
+            Path::new(".nagi-files"),
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?;
+        require_private_index_directory(&internal)?;
+        let index = linux_data::open_files_path(
+            &internal,
+            Path::new("search-index-v1"),
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?;
+        require_private_index_directory(&index)?;
+        // Each call opens an independent description. Dropping it releases
+        // the lock, including when the callback returns an error.
+        flock(&index, FlockOperation::NonBlockingLockExclusive)?;
+        effect(FilesRootDirView {
+            directory: index.as_fd(),
+        })
     }
 
     /// Sync a directory beneath this root, or the root itself for empty or dot.
@@ -410,6 +440,16 @@ fn with_open_file<R>(
     effect(&mut FilesRootFileView { file: &mut file })
 }
 
+fn require_private_index_directory(directory: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = directory.metadata()?;
+    if metadata.uid() != 0 || metadata.mode() & 0o7777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 fn is_root_path(relative: &Path) -> bool {
     relative.as_os_str().is_empty() || relative == Path::new(".")
 }
@@ -444,6 +484,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a root-owned Linux Files index fixture"]
+    fn files_search_index_lock_is_shared_across_independent_owner_views() {
+        let directory = TestDir::new();
+        let first: OwnedFd = File::open(&directory.0).unwrap().into();
+        let second: OwnedFd = File::open(&directory.0).unwrap().into();
+        let first = FilesRootView::new(&first);
+        let second = FilesRootView::new(&second);
+        let internal = Path::new(".nagi-files");
+        let index = internal.join("search-index-v1");
+
+        assert_eq!(
+            first
+                .with_search_index_directory(|_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!directory.0.join(internal).exists());
+        first.create_directory(internal).unwrap();
+        first.create_directory(&index).unwrap();
+
+        first
+            .with_search_index_directory(|index_view| {
+                assert!(index_view.entries()?.is_empty());
+                assert_eq!(
+                    second
+                        .with_search_index_directory(|_| Ok(()))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                Ok(())
+            })
+            .unwrap();
+        second
+            .with_search_index_directory(|index_view| {
+                assert!(index_view.entries()?.is_empty());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
