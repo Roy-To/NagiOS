@@ -713,6 +713,7 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
         require_frame(guest, phase + "-match",
                       lambda frame: files_search_reply(frame, glyphs, target=target))
 
+    initial_identity = None
     for phase in ("initial_boot", "same_data_reboot"):
         guest = s.boot()
         try:
@@ -736,6 +737,15 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
         finally:
             guest.stop()
         s.verify_data_identity()
+        stopped_data = read_files_inodes(s.data, ())
+        fixture_inode = stopped_data.entries.get(target)
+        if fixture_inode is None:
+            raise DataError("Files consent reboot fixture is missing from stopped Data")
+        identity = (stopped_data.filesystem_uuid, stopped_data.profile_root, fixture_inode)
+        if initial_identity is None:
+            initial_identity = identity
+        elif identity != initial_identity:
+            raise DataError("Files consent reboot fixture identity changed")
     require_boot_media(media)
     s.info["Files consent reboot media"] = media
     return {

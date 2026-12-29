@@ -235,7 +235,10 @@ class FilesSearchConsentTests(unittest.TestCase):
 
     def test_reboot_requires_new_consent_and_reads_the_persisted_name(self):
         fixture, started, reopened, _ = self.reboot_fixture()
-        self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]) as readback:
+            self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        self.assertEqual(readback.call_count, 2)
         fixture.register.assert_called_once_with(started)
         self.assertEqual(fixture.boot.call_count, 2)
         self.assertEqual(fixture.verify_data_identity.call_count, 2)
@@ -247,16 +250,35 @@ class FilesSearchConsentTests(unittest.TestCase):
 
     def test_reboot_recognizes_results_with_the_search_toolbar(self):
         fixture, started, reopened, _ = self.reboot_fixture(search_controls=True)
-        self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]):
+            self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
         for guest in (started, reopened):
             guest.stop.assert_called_once_with()
 
     def test_reboot_rejects_a_result_before_fresh_consent(self):
         fixture, _, reopened, matched = self.reboot_fixture()
         reopened.ppm_frame.side_effect = [matched]
-        with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
-            scenarios.files_search_consent_reboot(fixture)
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", return_value=view):
+            with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
+                scenarios.files_search_consent_reboot(fixture)
         reopened.stop.assert_called_once_with()
+
+    def test_reboot_rejects_a_different_saved_files_identity(self):
+        initial = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        for second in (
+            FilesInodeView(initial.profile_root, initial.entries, bytes([2]) * 16),
+            FilesInodeView(("profile_demo", 10, 21), initial.entries, initial.filesystem_uuid),
+            FilesInodeView(initial.profile_root, {"m23-reboot": 31}, initial.filesystem_uuid),
+            FilesInodeView(initial.profile_root, {}, initial.filesystem_uuid),
+        ):
+            with self.subTest(second=second):
+                fixture, _, reopened, _ = self.reboot_fixture()
+                with patch.object(scenarios, "read_files_inodes", side_effect=[initial, second]):
+                    with self.assertRaisesRegex(scenarios.DataError, "Files consent reboot fixture"):
+                        scenarios.files_search_consent_reboot(fixture)
+                reopened.stop.assert_called_once_with()
 
     def test_rejects_an_empty_result_when_the_query_text_is_visible(self):
         empty = search_reply_frame((82, "m23-seed"), (134, "Top search results"))
