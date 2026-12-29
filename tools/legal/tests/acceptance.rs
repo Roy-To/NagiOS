@@ -245,13 +245,15 @@ fn generated_spdx_is_deterministic_except_for_creation_time_and_has_valid_shape(
 #[test]
 fn sbom_and_notice_outputs_exclude_host_paths_credentials_and_upstream_text() {
     let fixture = Fixture::new();
+    let fixture_password = "fixture-passphrase";
     fixture.write(
         "Cargo.toml",
         "[package]\nname = \"fixture-app\"\nversion = \"0.1.0\"\nlicense-file = \"/Users/alice/private/LICENSE\"\n",
     );
     fixture.write(
         "Cargo.lock",
-        r#"version = 4
+        &format!(
+            r#"version = 4
 
 [[package]]
 name = "fixture-app"
@@ -260,15 +262,16 @@ version = "0.1.0"
 [[package]]
 name = "private-git-crate"
 version = "2.0.0"
-source = "git+https://alice:topsecret@example.invalid/private.git#abcdef0123456789"
-"#,
+source = "git+https://alice:{fixture_password}@example.invalid/private.git#abcdef0123456789"
+"#
+        ),
     );
     let inventory = fixture.scan();
     let spdx =
         build_spdx_document(&inventory, "2026-09-28T00:00:00Z").expect("SPDX document builds");
     let serialized = serde_json::to_string(&spdx).expect("serialize SPDX");
     let notice = render_notice_candidate(&inventory);
-    for private in ["/Users/alice", "topsecret", "alice:"] {
+    for private in ["/Users/alice", fixture_password, "alice:"] {
         assert!(!serialized.contains(private));
         assert!(!notice.contains(private));
     }
@@ -736,9 +739,13 @@ license = "MIT OR"
 #[test]
 fn model_evidence_is_repository_relative_and_model_license_claims_are_validated() {
     let fixture = Fixture::new();
+    let fixture_password = "fixture-passphrase";
+    let fixture_query = "fixture-query-marker";
+    let terms_reference =
+        format!("https://alice:{fixture_password}@example.org/terms?token={fixture_query}");
     fixture.write(
         "docs/legal/model-assets.json",
-        r#"{
+        &r#"{
   "schema_version": 1,
   "assets": [{
     "model_id": "fixture.model",
@@ -749,14 +756,14 @@ fn model_evidence_is_repository_relative_and_model_license_claims_are_validated(
     "inclusion_status": "fixture-only",
     "artifact_present": false,
     "opaque_license_identifier": "provider-terms:fixture",
-    "terms_reference": "https://alice:topsecret@example.org/terms?token=topsecret",
+    "terms_reference": "FIXTURE_TERMS_REFERENCE",
     "acknowledgement_required": null,
     "notices": [{"notice_id": "model-notice", "reference": "provider-notice:fixture", "required": true}],
     "declared_license_expression": "DefinitelyNotAnSpdxId",
     "review_status": "manual_review_required",
     "evidence_source": "/Users/alice/private/model.json"
   }]
-}"#,
+}"#.replace("FIXTURE_TERMS_REFERENCE", &terms_reference),
     );
     let inventory = fixture.scan();
     let record = &inventory.model_assets[0];
@@ -777,7 +784,8 @@ fn model_evidence_is_repository_relative_and_model_license_claims_are_validated(
             && finding.severity == "review"));
     let notice = render_notice_candidate(&inventory);
     assert!(!notice.contains("/Users/alice"));
-    assert!(!notice.contains("topsecret"));
+    assert!(!notice.contains(fixture_password));
+    assert!(!notice.contains(fixture_query));
 }
 
 #[test]
