@@ -2,6 +2,7 @@ name: Minagi release boot smoke
 
 on:
   push:
+    branches: [main]
     paths:
       - '.github/workflows/qemu-release-smoke.yml'
       - 'tools/linux-boot/run_release_boot_smoke.py'
@@ -12,6 +13,10 @@ on:
       - 'tools/linux-boot/run_release_boot_smoke.py'
       - 'tools/linux-boot/run_qemu_child.py'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
