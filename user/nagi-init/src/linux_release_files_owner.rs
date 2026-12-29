@@ -295,15 +295,27 @@ fn serve(
             // when a concurrent refresh wins.
             index_refresh_attempted = true;
             let deadline = Instant::now() + TRANSFER_BUDGET;
-            let check_active = || {
+            let check_connection = || {
                 if Instant::now() >= deadline {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 check_child()?;
-                channel_is_live(channel)?;
+                channel_is_live(channel)
+            };
+            let check_active = || {
+                check_connection()?;
                 consent.with_declarations(|| consent.allowed())
             };
-            let _ = refresh_search_index(root, check_active);
+            let publish = |replace: &mut dyn FnMut() -> io::Result<()>| {
+                // Slot I/O and sync run outside the launch registry lock.
+                // Only the final atomic rename is ordered with retirement.
+                consent.with_declarations(|| {
+                    check_connection()?;
+                    consent.allowed()?;
+                    replace()
+                })
+            };
+            let _ = refresh_search_index(root, check_active, publish);
         }
     }
 }
@@ -311,6 +323,7 @@ fn serve(
 fn refresh_search_index(
     root: &AuthorizedFilesRoot,
     check_active: impl Fn() -> io::Result<()>,
+    publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<()> {
     let owner = root.owner_only_scope();
     let session = root.broker_session_guard();
@@ -340,7 +353,7 @@ fn refresh_search_index(
             check_active()?;
             owner
                 .with_files_root(|view| {
-                    index::commit_index_records(&view, &baseline, records, check_active)
+                    index::commit_index_records(&view, &baseline, records, publish)
                 })
                 .map_err(|_| revoked())?
         })

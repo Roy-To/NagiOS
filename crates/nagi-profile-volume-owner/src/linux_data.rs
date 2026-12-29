@@ -1202,6 +1202,7 @@ pub(super) fn replace_files_temp(
     root: &impl AsFd,
     temporary: &Path,
     destination: &Path,
+    publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mount_id = files_mount_id(root)?;
     validate_files_path(temporary, false)?;
@@ -1226,7 +1227,9 @@ pub(super) fn replace_files_temp(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    renameat(&parent, &temporary_name, &parent, &destination_name)?;
+    publish(&mut || {
+        renameat(&parent, &temporary_name, &parent, &destination_name).map_err(io::Error::from)
+    })?;
     rustix::fs::fsync(&parent)?;
     Ok(())
 }

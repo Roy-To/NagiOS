@@ -14,7 +14,7 @@ use nagi_model::{AppId, ObjectId};
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
     encode_metadata_records, BackendError, GuestSnapshotBackend, MetadataRecord, ObjectKind,
-    SnapshotBackend, SnapshotFile, SnapshotFileStore, SnapshotSlot, GUEST_FILE_BYTES,
+    SnapshotFile, SnapshotFileStore, SnapshotSlot, GUEST_FILE_BYTES,
 };
 #[cfg(test)]
 use nagi_search::{AccessContext, SearchQuery, SearchService, VisibilityFilter, Workspace};
@@ -191,7 +191,7 @@ pub(super) fn commit_index_records(
     root: &FilesRootView<'_>,
     baseline: &IndexBaseline,
     records: impl IntoIterator<Item = MetadataRecord>,
-    check_active: impl FnOnce() -> io::Result<()>,
+    publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<()> {
     let bytes = encode_metadata_records(records)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
@@ -207,8 +207,32 @@ pub(super) fn commit_index_records(
                 "Files search index changed during inventory collection",
             ));
         }
-        check_active()?;
-        backend.write_snapshot(&bytes).map_err(index_storage_error)
+        let mut rejection = None;
+        let result = backend.write_snapshot_with_manifest(&bytes, |store, slot, manifest| {
+            let name = slot_file_name(slot, SnapshotFile::Manifest)?;
+            store
+                .0
+                .write_file_with_publish(name, manifest, |replace| {
+                    let mut started = false;
+                    let result = publish(&mut || {
+                        started = true;
+                        replace()
+                    });
+                    if !started {
+                        let kind = result
+                            .err()
+                            .map_or(io::ErrorKind::PermissionDenied, |error| error.kind());
+                        rejection = Some(kind);
+                        return Err(kind.into());
+                    }
+                    result
+                })
+                .map_err(|_| BackendError::Io)
+        });
+        match rejection {
+            Some(error) => Err(error.into()),
+            None => result.map_err(index_storage_error),
+        }
     })
 }
 
@@ -423,7 +447,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 &root,
                 &empty,
                 inventory_records(vec![entry.clone()])?,
-                || Ok(()),
+                |replace| replace(),
             )?;
             let initial = read_index_baseline(&root)?;
             assert_eq!(initial.0.as_ref().unwrap().0, 1);
@@ -438,7 +462,10 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             let mut records = inventory_records(vec![entry])?;
             records.push(unrelated);
             assert_eq!(
-                commit_index_records(&root, &initial, records.clone(), || {
+                commit_index_records(&root, &initial, records.clone(), |_| {
+                    assert!(root
+                        .metadata(Path::new(".nagi-files/search-index-v1/.bm.tmp"))
+                        .is_ok());
                     Err(io::ErrorKind::PermissionDenied.into())
                 })
                 .unwrap_err()
@@ -446,11 +473,11 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 io::ErrorKind::PermissionDenied
             );
             assert_eq!(read_index_baseline(&root)?.0, initial.0);
-            commit_index_records(&root, &initial, records, || Ok(()))?;
+            commit_index_records(&root, &initial, records, |replace| replace())?;
             let current = read_index_baseline(&root)?;
             assert_eq!(current.0.as_ref().unwrap().0, 2);
             assert_eq!(
-                commit_index_records(&root, &initial, [], || Ok(()))
+                commit_index_records(&root, &initial, [], |replace| replace())
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::WouldBlock
@@ -459,7 +486,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
 
             let invalid = MetadataRecord::new(ObjectId(3), ObjectKind::File, "");
             assert_eq!(
-                commit_index_records(&root, &current, [invalid], || Ok(()))
+                commit_index_records(&root, &current, [invalid], |replace| replace())
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -574,7 +601,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
 
     root.with_active_root(|root| {
         let baseline = read_index_baseline(&root)?;
-        commit_index_records(&root, &baseline, [], || Ok(()))?;
+        commit_index_records(&root, &baseline, [], |replace| replace())?;
         let empty = read_committed_candidates(&root, allowed, &query, visibility)?.unwrap();
         assert_eq!(empty.generation, 3);
         assert!(empty.references.is_empty());

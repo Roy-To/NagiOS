@@ -269,6 +269,16 @@ impl FilesRootView<'_> {
         destination: &Path,
         contents: &[u8],
     ) -> io::Result<()> {
+        self.write_temp_and_replace_with(temporary, destination, contents, |replace| replace())
+    }
+
+    fn write_temp_and_replace_with(
+        &self,
+        temporary: &Path,
+        destination: &Path,
+        contents: &[u8],
+        publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if temporary == destination {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -286,7 +296,7 @@ impl FilesRootView<'_> {
             Err(error) => return Err(error),
         }
         self.create_file_new(temporary, contents)?;
-        linux_data::replace_files_temp(self.directory, temporary, destination)
+        linux_data::replace_files_temp(self.directory, temporary, destination, publish)
     }
 
     /// Open a file under the root and expose only a scoped file-operation view.
@@ -356,8 +366,8 @@ impl FilesSearchIndexView<'_> {
             Mode::empty(),
             |file| {
                 let metadata = file.metadata()?;
-                let length = usize::try_from(metadata.len())
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                let length =
+                    usize::try_from(metadata.len()).map_err(|_| io::ErrorKind::InvalidData)?;
                 if !metadata.is_file() || length > buffer.len() {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -376,10 +386,21 @@ impl FilesSearchIndexView<'_> {
 
     /// Atomically replace this index file, then sync its parent directory.
     pub fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_file_with_publish(name, bytes, |replace| replace())
+    }
+
+    /// Stage the file before admission, then synchronize after publication.
+    /// The callback wraps only the atomic replacement of the prepared file.
+    pub fn write_file_with_publish(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let relative = search_index_file_name(name)?;
         let temporary_name = format!(".{name}.tmp");
         self.root
-            .write_temp_and_replace(Path::new(&temporary_name), relative, bytes)
+            .write_temp_and_replace_with(Path::new(&temporary_name), relative, bytes, publish)
     }
 
     pub fn remove_file(&self, name: &str) -> io::Result<()> {

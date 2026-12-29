@@ -200,12 +200,15 @@ impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
     }
 }
 
-impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
-    fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
-        Ok(self.load_committed_snapshot()?.map(|(_, bytes)| bytes))
-    }
-
-    fn write_snapshot(&mut self, snapshot: &[u8]) -> Result<(), BackendError> {
+impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
+    /// Stage and sync the inactive slot, then publish its manifest via the
+    /// caller's storage policy. The callback must commit the supplied manifest
+    /// once and report errors if publication failed or is uncertain.
+    pub fn write_snapshot_with_manifest(
+        &mut self,
+        snapshot: &[u8],
+        publish: impl FnOnce(&mut F, SnapshotSlot, &[u8]) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
         if self.recovery_required {
             return Err(BackendError::RecoveryRequired);
         }
@@ -242,13 +245,25 @@ impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
         // An error from the manifest write itself may follow a visible write.
         // Retain the latch on either error; only a fenced load can clear it.
         self.recovery_required = true;
-        self.write_file(target_slot, SnapshotFile::Manifest, &manifest)
+        publish(&mut self.files, target_slot, &manifest)
             .map_err(|_| BackendError::RecoveryRequired)?;
         self.files
             .flush()
             .map_err(|_| BackendError::RecoveryRequired)?;
         self.recovery_required = false;
         Ok(())
+    }
+}
+
+impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
+    fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+        Ok(self.load_committed_snapshot()?.map(|(_, bytes)| bytes))
+    }
+
+    fn write_snapshot(&mut self, snapshot: &[u8]) -> Result<(), BackendError> {
+        self.write_snapshot_with_manifest(snapshot, |store, slot, manifest| {
+            store.write_file(slot, SnapshotFile::Manifest, manifest)
+        })
     }
 }
 
@@ -410,6 +425,42 @@ mod tests {
         fn flush(&mut self) -> Result<(), BackendError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn declining_manifest_publication_keeps_the_previous_committed_generation() {
+        let files = MemoryFiles::default();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        backend.write_snapshot(b"committed").unwrap();
+
+        let candidate = b"candidate";
+        let error = backend
+            .write_snapshot_with_manifest(candidate, |store, slot, _| {
+                let mut chunk: [u8; GUEST_FILE_BYTES] = [0; GUEST_FILE_BYTES];
+                assert_eq!(
+                    store.read_file(slot, SnapshotFile::Chunk(0), &mut chunk)?,
+                    Some(candidate.len()),
+                );
+                assert_eq!(&chunk[..candidate.len()], candidate);
+                assert_eq!(
+                    store.read_file(slot, SnapshotFile::Manifest, &mut chunk)?,
+                    None
+                );
+                Err(BackendError::Io)
+            })
+            .unwrap_err();
+        assert_eq!(error, BackendError::RecoveryRequired);
+
+        let mut reopened = GuestSnapshotBackend::reopen_fenced(files).unwrap();
+        assert_eq!(
+            reopened.load_committed_snapshot().unwrap(),
+            Some((1, b"committed".to_vec())),
+        );
+        reopened.write_snapshot(candidate).unwrap();
+        assert_eq!(
+            reopened.load_committed_snapshot().unwrap(),
+            Some((2, candidate.to_vec())),
+        );
     }
 
     #[test]
