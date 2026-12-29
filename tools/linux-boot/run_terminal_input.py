@@ -162,12 +162,10 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                 command(guest, "exit")
                 wait_for_frame(guest, lambda frame: desktop_returned(frame, desktop, desktop_font, font),
                                "Terminal did not return to the Desktop")
-            except BaseException:
+            finally:
                 guest.stop()
-                raise
-            else:
-                # Normal stop follows the synced directory and Desktop witnesses.
-                guest.stop()
+            if guest.process.returncode != 0:
+                raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
             require_same_data_file(data, original_stat)
     require_boot_media(media)
     return {

@@ -130,6 +130,7 @@ class TerminalInputTests(unittest.TestCase):
                 guests = [Mock(), Mock()]
                 for guest, output in zip(guests, ("terminal-ready", "terminal-reopened")):
                     guest.boot_media.return_value = ["system", "data"]
+                    guest.process.returncode = 0
                     echoed = frame([(16, subject.INK, f"  {output}")])
                     frames = [desktop, prompt, echoed, listed, desktop]
                     if output == "terminal-reopened":
@@ -214,11 +215,42 @@ class TerminalInputTests(unittest.TestCase):
                 with patch.object(subject, "Guest") as guest, \
                      patch.object(subject, "Flow"), \
                      patch.object(subject, "wait_for_frame", side_effect=observed):
+                    guest.return_value.process.returncode = 0
                     guest.return_value.stop.side_effect = change_data_path
                     with self.assertRaisesRegex(subject.FlowError, "original Terminal Data copy"):
                         subject.exercise(bundle, scratch, identity, "en", "keyboard")
                     guest.assert_called_once_with(bundle, scratch, 1)
                     guest.return_value.stop.assert_called_once()
+
+    def test_abnormal_stop_cannot_credit_either_boot(self):
+        for failed_boot, phase in enumerate(subject.PHASES, start=1):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as work:
+                bundle = Path(work)
+                scratch = bundle / "guest"
+                scratch.mkdir()
+                template = b"synthetic Data template"
+                (bundle / "data-template.raw").write_bytes(template)
+                identity = {"artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()}}
+                guests = [Mock(), Mock()]
+                witnessed_frames = []
+                for boot, (guest, output) in enumerate(
+                    zip(guests, ("terminal-ready", "terminal-reopened")), start=1
+                ):
+                    guest.boot_media.return_value = ["system", "data"]
+                    guest.process.returncode = 1 if boot == failed_boot else 0
+                    echoed = frame([(16, subject.INK, f"  {output}")])
+                    witnessed_frames.extend([subject.DESKTOP_COLORS[0], True, echoed, True, True])
+
+                with patch.object(subject, "Guest", side_effect=guests) as guest_factory, \
+                     patch.object(subject, "Flow"), \
+                     patch.object(subject, "wait_for_frame", side_effect=witnessed_frames):
+                    with self.assertRaisesRegex(subject.FlowError, f"{phase} did not stop cleanly"):
+                        subject.exercise(bundle, scratch, identity, "en", "keyboard")
+                self.assertEqual(guest_factory.call_count, failed_boot)
+                for guest in guests[:failed_boot]:
+                    guest.stop.assert_called_once_with()
+                if failed_boot == 1:
+                    guests[1].stop.assert_not_called()
 
     def test_all_routes_and_locales_are_required_for_success(self):
         with tempfile.TemporaryDirectory() as work:
