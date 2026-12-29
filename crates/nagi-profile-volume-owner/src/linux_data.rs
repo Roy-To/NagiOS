@@ -47,6 +47,10 @@ fn storage_layout(kind: AppStorageKind) -> (&'static str, &'static str) {
             "profile-logical-sessions-v1",
             "NAGI-LOGICAL-SESSIONS-PROFILE-1",
         ),
+        AppStorageKind::PermissionPolicy => (
+            "profile-permission-policy-v1",
+            "NAGI-PERMISSION-POLICY-PROFILE-1",
+        ),
         AppStorageKind::Notifications => {
             ("profile-notifications-v1", "NAGI-NOTIFICATIONS-PROFILE-1")
         }
@@ -183,7 +187,8 @@ pub(super) fn reserve(
         }
         AppStorageKind::Notifications
         | AppStorageKind::Activity
-        | AppStorageKind::LogicalSessions => None,
+        | AppStorageKind::LogicalSessions
+        | AppStorageKind::PermissionPolicy => None,
         AppStorageKind::UserFiles => return Err(io::ErrorKind::InvalidInput.into()),
     };
     profile_root.sync_all()?;
@@ -2914,6 +2919,11 @@ mod tests {
                 LogicalSessions,
                 "profile-logical-sessions-v1",
                 "NAGI-LOGICAL-SESSIONS-PROFILE-1",
+            ),
+            (
+                PermissionPolicy,
+                "profile-permission-policy-v1",
+                "NAGI-PERMISSION-POLICY-PROFILE-1",
             ),
             (
                 Notifications,

@@ -42,6 +42,7 @@ pub enum AppStorageKind {
     Notifications,
     Activity,
     LogicalSessions,
+    PermissionPolicy,
 }
 
 /// Linux identity assigned to the only app currently allowed to receive the
@@ -466,6 +467,7 @@ pub struct AppStorageOwners {
     notifications: ProfileVolumeAppOwner,
     activity: ProfileVolumeAppOwner,
     logical_sessions: ProfileVolumeAppOwner,
+    permission_policy: ProfileVolumeAppOwner,
 }
 
 impl AppStorageOwners {
@@ -479,6 +481,7 @@ impl AppStorageOwners {
             notifications: ProfileVolumeAppOwner::pending_for(AppStorageKind::Notifications),
             activity: ProfileVolumeAppOwner::pending_for(AppStorageKind::Activity),
             logical_sessions: ProfileVolumeAppOwner::pending_for(AppStorageKind::LogicalSessions),
+            permission_policy: ProfileVolumeAppOwner::pending_for(AppStorageKind::PermissionPolicy),
         }
     }
 
@@ -515,6 +518,10 @@ impl AppStorageOwners {
     /// The authenticated Desktop owner attaches logical-session storage lazily.
     pub fn logical_sessions(&mut self) -> &mut ProfileVolumeAppOwner {
         &mut self.logical_sessions
+    }
+
+    pub fn permission_policy(&mut self) -> &mut ProfileVolumeAppOwner {
+        &mut self.permission_policy
     }
 
     pub fn owners_mut(&mut self) -> [&mut ProfileVolumeAppOwner; 4] {
@@ -568,6 +575,7 @@ impl AppStorageOwners {
             .and(transition(&mut self.notifications))
             .and(transition(&mut self.activity))
             .and(transition(&mut self.logical_sessions))
+            .and(transition(&mut self.permission_policy))
     }
 }
 
@@ -1093,6 +1101,13 @@ impl ProfileSnapshotStorage {
         bundle: ProfileVolumeNotesBundle,
     ) -> Result<Self, ProfileVolumeNotesOwnerError> {
         bundle.validate_kind(AppStorageKind::LogicalSessions)?;
+        Self::open(bundle)
+    }
+
+    pub fn open_permission_policy(
+        bundle: ProfileVolumeNotesBundle,
+    ) -> Result<Self, ProfileVolumeNotesOwnerError> {
+        bundle.validate_kind(AppStorageKind::PermissionPolicy)?;
         Self::open(bundle)
     }
 
@@ -1714,6 +1729,13 @@ mod tests {
             "logical-sessions",
             "profile",
         );
+        *owners.permission_policy() = attach(AppStorageKind::PermissionPolicy, "policy", "profile");
+        assert!(matches!(
+            ProfileSnapshotStorage::open_permission_policy(
+                owners.settings().issue_bundle().unwrap()
+            ),
+            Err(ProfileVolumeNotesOwnerError::ForeignAttachment)
+        ));
         assert!(matches!(
             ProfileSnapshotStorage::open_logical_sessions(
                 owners.activity().issue_bundle().unwrap()
@@ -1787,7 +1809,18 @@ mod tests {
         first(&mut logical_sessions, b"logical-sessions");
         drop(logical_sessions);
         let mut logical_sessions = open_sessions(&mut owners);
+        let open_policy = |owners: &mut AppStorageOwners| {
+            ProfileSnapshotStorage::open_permission_policy(
+                owners.permission_policy().issue_bundle().unwrap(),
+            )
+            .unwrap()
+        };
+        let mut policy = open_policy(&mut owners);
+        first(&mut policy, b"permission policy");
+        drop(policy);
+        let mut policy = open_policy(&mut owners);
         for (storage, expected) in [
+            (&mut policy, &b"permission policy"[..]),
             (&mut logical_sessions, &b"logical-sessions"[..]),
             (&mut activity, &b"activity"[..]),
             (&mut notifications, &b"notifications"[..]),
@@ -1823,6 +1856,7 @@ mod tests {
         let mut next = ProfileSnapshotStorage::open_notifications(next_bundle).unwrap();
         first(&mut next, b"next notifications");
         for storage in [
+            &mut policy,
             &mut settings,
             &mut calendar,
             &mut notifications,
@@ -1835,6 +1869,7 @@ mod tests {
             );
         }
         drop((
+            policy,
             settings,
             calendar,
             notifications,

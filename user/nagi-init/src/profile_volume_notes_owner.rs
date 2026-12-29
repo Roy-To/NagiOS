@@ -533,6 +533,8 @@ pub(crate) enum ProfileSnapshotKind {
     Activity,
     #[allow(dead_code)]
     LogicalSessions,
+    #[allow(dead_code)]
+    PermissionPolicy,
     Settings,
     Calendar,
 }
@@ -1100,7 +1102,9 @@ impl AppStorageOwners {
     ) -> Result<AuthorizedProfileSnapshot, ProfileVolumeNotesOwnerError> {
         validate_c1_revalidation_binding(caller, identity, revalidation)?;
         let storage = match kind {
-            ProfileSnapshotKind::Activity | ProfileSnapshotKind::LogicalSessions => {
+            ProfileSnapshotKind::Activity
+            | ProfileSnapshotKind::LogicalSessions
+            | ProfileSnapshotKind::PermissionPolicy => {
                 use ProfileVolumeNotesOwnerError::Unavailable;
 
                 if identity.kind() != SessionKind::LocalUser {
@@ -1110,10 +1114,20 @@ impl AppStorageOwners {
                 let boot_volume = self.boot_volume.as_ref().ok_or(Unavailable)?;
                 let profile = identity.profile_id().as_str();
                 let principal = identity.principal_id().as_str();
-                let owner = if matches!(kind, ProfileSnapshotKind::Activity) {
-                    self.inner.activity()
-                } else {
-                    self.inner.logical_sessions()
+                let (owner, open): (_, fn(_) -> _) = match kind {
+                    ProfileSnapshotKind::Activity => (
+                        self.inner.activity(),
+                        ProfileSnapshotStorage::open_activity,
+                    ),
+                    ProfileSnapshotKind::LogicalSessions => (
+                        self.inner.logical_sessions(),
+                        ProfileSnapshotStorage::open_logical_sessions,
+                    ),
+                    ProfileSnapshotKind::PermissionPolicy => (
+                        self.inner.permission_policy(),
+                        ProfileSnapshotStorage::open_permission_policy,
+                    ),
+                    ProfileSnapshotKind::Settings | ProfileSnapshotKind::Calendar => unreachable!(),
                 };
                 if owner.status() == ProfileVolumeNotesOwnerStatus::Pending {
                     owner.attach_linux_profile(
@@ -1129,11 +1143,7 @@ impl AppStorageOwners {
                 bundle.validate_scope(principal, profile)?;
                 bundle
                     .validate_data_mount(&boot_volume.directory, boot_volume.identity.mount_id)?;
-                if matches!(kind, ProfileSnapshotKind::Activity) {
-                    ProfileSnapshotStorage::open_activity(bundle)
-                } else {
-                    ProfileSnapshotStorage::open_logical_sessions(bundle)
-                }
+                open(bundle)
             }
             ProfileSnapshotKind::Settings => {
                 self.attach_session_profile(caller, identity, AppStorageKind::Settings)?;
