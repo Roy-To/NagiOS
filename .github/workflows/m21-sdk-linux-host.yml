@@ -51,4 +51,6 @@ jobs:
           cargo fetch --locked --manifest-path tools/nagi-pkg/Cargo.toml
           python3 sdk/tests/check_hello_external.py
       - name: Roundtrip SDK contract fixtures through external C and Rust clients
-        run: python3 sdk/tests/check_application.py
+        run: |
+          cargo fetch --locked
+          python3 sdk/tests/check_application.py
