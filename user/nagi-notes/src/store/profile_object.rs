@@ -479,6 +479,7 @@ mod tests {
         writes: usize,
         syncs: usize,
         replay_sync_unknown: bool,
+        write_outcome_unknown: bool,
         allow_initial_index: bool,
     }
 
@@ -526,6 +527,9 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
             self.0.bytes = Some(bytes.to_vec());
             self.0.writes += 1;
+            if self.0.write_outcome_unknown {
+                return Err(StoreError::OutcomeUnknown);
+            }
             Ok(())
         }
 
@@ -639,6 +643,30 @@ mod tests {
             Err(StoreError::SessionGateRejected)
         );
         assert_eq!(access.counts().1, writes + 1);
+    }
+
+    #[test]
+    fn restore_returns_unknown_when_the_provider_cannot_confirm_the_write() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let first = store.commit(&note(), 0).unwrap();
+        let mut next = first.clone();
+        next.title = "current note".to_owned();
+        let current = store.commit(&next, first.revision).unwrap();
+
+        let writes = access.counts().1;
+        access.state.lock().unwrap().write_outcome_unknown = true;
+        assert_eq!(
+            store.restore_saved_revision(first.id, first.revision, current.revision, Timestamp(9)),
+            Err(StoreError::OutcomeUnknown)
+        );
+        assert_eq!(access.counts().1, writes + 1);
+        let reopened = ProfileNotesObjectStore::new(access);
+        assert_eq!(
+            reopened.load_revision(first.id, current.revision).unwrap(),
+            Some(current)
+        );
     }
 
     #[test]
