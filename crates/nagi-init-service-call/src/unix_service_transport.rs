@@ -825,9 +825,30 @@ mod tests {
         );
         let request = svc_request(44, b"roundtrip request");
         let service_client = ServiceClient::new(Arc::new(transport));
-        service_client
-            .resolve(request.service_id(), request.contract_version())
-            .unwrap();
+        let missing = ServiceId::new("candidate.missing").unwrap();
+        assert_eq!(
+            service_client.resolve(&missing, request.contract_version()),
+            Err(IpcError::new(IpcErrorCode::ServiceNotFound))
+        );
+        let unsupported = ContractVersion::new(2, 0).unwrap();
+        assert_eq!(
+            service_client.resolve(request.service_id(), unsupported),
+            Err(IpcError::unsupported_version(
+                unsupported,
+                [request.contract_version()]
+            ))
+        );
+        assert_eq!(
+            service_client.descriptors(),
+            vec![provider.descriptor.clone()]
+        );
+        assert_eq!(
+            service_client
+                .resolve(request.service_id(), request.contract_version())
+                .unwrap(),
+            provider.descriptor
+        );
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 0);
         let response = poll_ready(service_client.call_with_deadline(
             request.clone(),
             CancellationToken::new(),
