@@ -1,8 +1,8 @@
 use std::{borrow::Cow, cmp::Ordering};
 
 use crate::{
-    CapabilityAuthorizer, EntryKind, FileEntry, FilesError, FilesErrorKind, FilesService,
-    FilesystemProvider, Location, ResourceId,
+    CapabilityAuthorizer, DurableResourceId, EntryKind, FileEntry, FilesError, FilesErrorKind,
+    FilesService, FilesystemProvider, Location, ResourceId,
 };
 
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
@@ -16,6 +16,16 @@ pub struct SearchRecord {
     pub size_bytes: Option<u64>,
     pub modified_at: Option<i64>,
     pub tags: Vec<String>,
+}
+
+/// A current, authorized Files search hit suitable for an owner consumer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableSearchRecord {
+    pub resource_id: DurableResourceId,
+    pub title: String,
+    pub location: Location,
+    pub kind: EntryKind,
+    pub modified_at: Option<i64>,
 }
 
 pub struct FilesSearchProvider {
@@ -58,6 +68,54 @@ impl FilesSearchProvider {
         A: CapabilityAuthorizer,
     {
         self.search_inner(service, start, query, limit, Some(check_active))
+    }
+
+    /// Search through the existing bounded traversal, then observe each
+    /// returned entry again under Read. Dispatchers must pass their existing
+    /// live grant and cancellation check. No result survives a failed check.
+    pub fn search_durable<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        let limit = limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
+        let ranked = self.search_cancellable(service, start, query, limit, check_active)?;
+        let query = normalize_search_text(query);
+        let mut records = Vec::with_capacity(ranked.len());
+        for candidate in ranked {
+            check_active()?;
+            if !matches!(candidate.kind, EntryKind::File | EntryKind::Folder) {
+                continue;
+            }
+            match service.observe_durable_resource(&candidate.location) {
+                Ok((entry, resource_id))
+                    if entry.child_location() == candidate.location
+                        && matches!(entry.kind, EntryKind::File | EntryKind::Folder)
+                        && matches_query(&entry, &candidate.location, &query) =>
+                {
+                    records.push(DurableSearchRecord {
+                        resource_id,
+                        title: entry.name.to_string(),
+                        location: candidate.location,
+                        kind: entry.kind,
+                        modified_at: entry.modified_at,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if inaccessible(error.kind) || vanished(error.kind) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        check_active()?;
+        Ok(records)
     }
 
     fn search_inner<P, A>(
@@ -232,7 +290,24 @@ fn normalize_search_text(value: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_search_text;
+    use super::{
+        normalize_search_text, FilesError, FilesErrorKind, FilesSearchProvider, FilesService,
+        Location,
+    };
+
+    #[test]
+    fn durable_search_checks_the_dispatchers_live_grant_even_for_an_empty_query() {
+        let mut service = FilesService::new(
+            crate::InMemoryProvider::new(),
+            crate::CapabilitySet::from_grants([]),
+        );
+        let error = FilesSearchProvider::default()
+            .search_durable(&mut service, &Location::root(), "", 1, &mut || {
+                Err(FilesError::new(FilesErrorKind::PermissionDenied))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn search_normalization_reuses_simple_ascii_and_preserves_unicode_rules() {

@@ -2342,6 +2342,15 @@ mod tests {
                     assert_eq!(found.len(), 1);
                     assert_eq!(found[0].location, visible);
                     assert_eq!(found[0].resource_id, entry.id);
+                    let durable = search
+                        .search_durable(files, &Location::root(), "report", 10, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(durable.len(), 1);
+                    assert_eq!(durable[0].location, visible);
+                    assert_eq!(
+                        files.verify_durable_resource(&visible, durable[0].resource_id).unwrap().id,
+                        entry.id
+                    );
                     let hit = &found[0];
                     assert!(matches!(
                         owner_channel_round_trip(
