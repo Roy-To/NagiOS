@@ -2080,13 +2080,16 @@ mod tests {
     #[test]
     #[ignore = "requires the privileged Linux Files owner fixture"]
     fn owner_scoped_folder_creation_assigns_durable_id_before_read_permission() {
+        use crate::owner_channel::{Kind, Reference, Reply, Request};
+        use crate::CapabilityRight;
+
         let name = FileName::parse("new-folder").unwrap();
         let location = Location::root().join(&name);
         let fixture_root = RefCell::new(PathBuf::new());
         with_owner_scoped_root(
-            |data, _| {
+            |data, root| {
                 fixture_root.replace(files_root_fixture_path(data));
-                Ok(())
+                root.create_directory(Path::new("destination"))
             },
             |root| {
                 let entry = with_files_service(
@@ -2111,10 +2114,56 @@ mod tests {
                 assert_eq!(count, record.len());
                 assert_eq!(record[0], 1);
                 let expected = DurableResourceId(u128::from_be_bytes(record[1..].try_into().unwrap()));
-                with_files_service(root, owner_grants(&[crate::CapabilityRight::Read]), |files| {
-                    let (observed, durable_id) = files.observe_durable_resource(&location).unwrap();
+                let renamed = Location::parse("renamed-folder").unwrap();
+                let destination = Location::parse("destination").unwrap();
+                let moved = destination.join(&FileName::parse("renamed-folder").unwrap());
+                let resource_at = |location: &Location| Reference {
+                    location: location.as_str().to_owned(),
+                    id: entry.id.to_string(),
+                };
+                with_files_service(
+                    root,
+                    owner_grants(&[
+                        CapabilityRight::Read,
+                        CapabilityRight::Rename,
+                        CapabilityRight::Move,
+                        CapabilityRight::Create,
+                    ]),
+                    |files| {
+                        let (observed, durable_id) =
+                            files.observe_durable_resource(&location).unwrap();
+                        assert_eq!(observed.id, entry.id);
+                        assert_eq!(durable_id, expected);
+
+                        let rename = Request::Rename {
+                            resource: resource_at(&location),
+                            name: "renamed-folder".into(),
+                        };
+                        let move_request = Request::Move {
+                            resource: resource_at(&renamed),
+                            destination: destination.as_str().to_owned(),
+                            name: "renamed-folder".into(),
+                        };
+                        for request in [rename, move_request] {
+                            assert!(matches!(
+                                owner_channel_round_trip(files, request),
+                                Reply::Changed { entry: changed }
+                                    if changed.id == entry.id.to_string()
+                                        && matches!(changed.kind, Kind::Folder)
+                            ));
+                        }
+                    },
+                );
+                with_files_service(root, owner_grants(&[CapabilityRight::Read]), |files| {
+                    let (observed, durable_id) = files.observe_durable_resource(&moved).unwrap();
                     assert_eq!(observed.id, entry.id);
                     assert_eq!(durable_id, expected);
+                    for old in [&location, &renamed] {
+                        assert_eq!(
+                            files.metadata(old).unwrap_err().kind,
+                            FilesErrorKind::NotFound,
+                        );
+                    }
                 });
             },
         );
