@@ -11797,6 +11797,7 @@ impl InitBackend for UnconnectedBackend {
                                     feature = "desktop-login"
                                 ))]
                                 {
+                                    pid1_log!("nagi-init: release Login blocked by failed Identity authentication");
                                     self.startup_stop =
                                         self.release_identity_data.as_ref().map(|data| {
                                             data.startup_stop(
@@ -11918,6 +11919,7 @@ impl InitBackend for UnconnectedBackend {
                                     feature = "desktop-login"
                                 ))]
                                 {
+                                    pid1_log!("nagi-init: release Login blocked by failed Identity recovery");
                                     self.startup_stop = self
                                         .release_identity_data
                                         .as_ref()
