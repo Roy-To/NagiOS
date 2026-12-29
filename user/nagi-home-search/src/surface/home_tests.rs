@@ -258,7 +258,7 @@ fn loading_empty_and_failed_lists_each_say_so_and_only_a_failure_reloads() {
             assert!(find(&image, &text(locale, "home.title"), ColorRole::TextPrimary).is_some());
             assert!(!image.shows_selection && frame.rows.is_empty());
             let items = home_items(&frame);
-            assert_eq!(items.len(), 1);
+            assert_eq!(items.len(), 2);
             assert_eq!(
                 (items[0].node.role, items[0].node.name.as_str()),
                 (role, message)
@@ -349,7 +349,7 @@ fn a_list_with_missing_apps_says_so_and_can_be_loaded_again() {
                 .filter(|item| item.node.role == AccessibleRole::Alert);
             let names: Vec<_> = alerts.map(|item| item.node.name.as_str()).collect();
             assert_eq!(names, ["home.apps_incomplete"]);
-            assert_eq!(items.len(), if count == 0 { 1 } else { 2 + count });
+            assert_eq!(items.len(), if count == 0 { 2 } else { 3 + count });
 
             assert_eq!(screen.handle_key(KeyCode::Enter), HomeKeyAction::Reload);
             // Until the answer nothing is listed, and Enter asks only once.
@@ -444,6 +444,16 @@ fn tab_opens_search_whatever_became_of_the_app_list() {
         ] {
             let before = screen.frame();
             let hint = text(locale, "home.key_search");
+            let items = screen.items();
+            let shortcut = items
+                .last()
+                .filter(|item| item.node.name.as_str() == "home.key_search")
+                .expect("the Search shortcut appears after the app list");
+            assert_eq!(shortcut.node.role, AccessibleRole::Command);
+            assert_eq!(shortcut.text.as_deref(), Some(hint.as_str()));
+            assert!(!shortcut.node.focusable);
+            assert!(!shortcut.node.state.focused);
+            assert!(!shortcut.node.state.disabled);
             for (width, height) in [(320, 200), (240, 200), (640, 480)] {
                 let image = draw_home(&before, width, height);
                 assert!(find(&image, &hint, ColorRole::TextSecondary).is_some());
@@ -626,7 +636,7 @@ fn the_public_home_frame_keeps_its_existing_initializer_shape() {
         incomplete: false,
         rows: Vec::new(),
         keys: Vec::new(),
-        search_key: "Search".to_owned(),
+        search_key: String::new(),
     };
 
     let items = home_items(&frame);
@@ -646,7 +656,9 @@ fn each_app_has_a_role_a_name_and_its_reason() {
         let works = text(locale, "availability.available");
         let reason = text(locale, "availability.coming_soon");
         let expected = [format!("App 10: {works}"), format!("App 11: {reason}")];
-        for (index, (item, name)) in items[1..].iter().zip(&expected).enumerate() {
+        let app_items = &items[1..items.len() - 1];
+        assert_eq!(app_items.len(), expected.len());
+        for (index, (item, name)) in app_items.iter().zip(&expected).enumerate() {
             let state = item.node.state;
             assert_eq!(item.node.role, AccessibleRole::ListItem);
             assert_eq!(item.text.as_ref(), Some(name));
