@@ -63,6 +63,15 @@ impl NotesActivitySnapshot {
         self.get(EventId::new(self.entries.len() as u64).ok()?)
     }
 
+    /// The existing Home edit slot only advertises ordinary edits.
+    pub fn latest_edit(&self) -> Option<ActivityEvent> {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|(_, action)| *action == ActionKind::ObjectChanged)?;
+        self.get(EventId::new(index as u64 + 1).ok()?)
+    }
+
     pub fn get(&self, id: EventId) -> Option<ActivityEvent> {
         let index = usize::try_from(id.get().checked_sub(1)?).ok()?;
         let &(edit, action) = self.entries.get(index)?;
@@ -214,6 +223,7 @@ fn legacy_edits_keep_their_event_ids_when_an_explicit_restore_is_appended() {
     assert!(bytes.starts_with(ACTION_VERSION));
     let reopened = NotesActivitySnapshot::decode(&bytes).unwrap();
     assert_eq!(reopened.get(first), source.get(first));
+    assert_eq!(reopened.latest_edit().unwrap().id(), first);
     assert_eq!(
         reopened.get(second).unwrap().action(),
         ActionKind::ObjectRestored
