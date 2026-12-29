@@ -23,6 +23,10 @@ on:
         description: Verify Files search confirmation and renewal on the five-app development bundle
         default: false
         type: boolean
+      files_delete_confirmation:
+        description: Verify Files trash denial and permanent deletion on stopped development Data
+        default: false
+        type: boolean
       notes_logical_reboot:
         description: Verify the Notes logical session across two development boots
         default: false
@@ -74,6 +78,7 @@ jobs:
       NOTES_LOGICAL_REBOOT: ${{ inputs.notes_logical_reboot }}
       FILES_MOVE: ${{ inputs.files_move }}
       FILES_SEARCH_CONSENT: ${{ inputs.files_search_consent }}
+      FILES_DELETE_CONFIRMATION: ${{ inputs.files_delete_confirmation }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
       PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
       PACKAGE_BOOTSTRAP_INTERRUPT: ${{ inputs.package_bootstrap_interrupt }}
@@ -92,11 +97,13 @@ jobs:
           [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           [[ "$NOTES_ACTIVITY" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           [[ "$FILES_SEARCH_CONSENT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$FILES_DELETE_CONFIRMATION" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]] || exit 1
           [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then
             [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
             [[ "$FILES_SEARCH_CONSENT" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]] || exit 1
+            [[ "$FILES_DELETE_CONFIRMATION" != true ]] || exit 1
           fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then
             [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
@@ -126,7 +133,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
-          if [[ "$FILES_MOVE" == true || "$FILES_SEARCH_CONSENT" == true || "$NOTES_ACTIVITY" == true ]]; then
+          if [[ "$FILES_MOVE" == true || "$FILES_SEARCH_CONSENT" == true ||
+                "$FILES_DELETE_CONFIRMATION" == true || "$NOTES_ACTIVITY" == true ]]; then
             python3 -B -m unittest discover -s tools/linux-boot -p test_main_image_scenarios.py
           fi
           if [[ "$NOTES_LOGICAL_REBOOT" == true ]]; then
@@ -135,6 +143,9 @@ jobs:
           fi
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
+          if [[ "$FILES_DELETE_CONFIRMATION" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_files_trash_readback.py
+          fi
           rustup toolchain install nightly-2025-08-01 --profile minimal \
             --component rust-src --target x86_64-unknown-linux-musl
           cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
@@ -258,13 +269,28 @@ jobs:
         if: inputs.files_search_consent && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
         run: |
           python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
-            "$RUNNER_TEMP/files-search-consent" --scenario files-search-consent --locale en --source "$CANDIDATE"
+            "$RUNNER_TEMP/files-search-consent" --scenario files-search-consent --locale en --source "$CANDIDATE" --files-public-result > "$RUNNER_TEMP/files-search-consent.log" 2>&1
       - name: Retain only the Files search consent result
         if: '!cancelled() && inputs.files_search_consent && steps.files_search_consent.outcome != ''skipped'''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: files-search-consent-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/files-search-consent/result.json
+          path: ${{ runner.temp }}/files-search-consent/public-result.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify Files permanent deletion and denial
+        id: files_delete_confirmation
+        if: inputs.files_delete_confirmation && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          python3 -B tools/linux-boot/run_main_image_scenarios.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/files-delete-confirmation" --scenario files-delete-confirmation --locale en \
+            --source "$CANDIDATE" --files-public-result > "$RUNNER_TEMP/files-delete-confirmation.log" 2>&1
+      - name: Retain only the Files deletion result
+        if: '!cancelled() && inputs.files_delete_confirmation && steps.files_delete_confirmation.outcome != ''skipped'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: files-delete-confirmation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/files-delete-confirmation/public-result.json
           if-no-files-found: error
           retention-days: 14
       - name: Verify the Notes logical session after a development reboot
@@ -294,7 +320,8 @@ jobs:
             if [[ "${{ steps.package_interrupt.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
             if [[ ( "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ) &&
-                  ( "$FILES_SEARCH_CONSENT" != true || "${{ steps.files_search_consent.outcome }}" == success ) ]]; then
+                  ( "$FILES_SEARCH_CONSENT" != true || "${{ steps.files_search_consent.outcome }}" == success ) &&
+                  ( "$FILES_DELETE_CONFIRMATION" != true || "${{ steps.files_delete_confirmation.outcome }}" == success ) ]]; then
               outcome=success
             fi
           fi

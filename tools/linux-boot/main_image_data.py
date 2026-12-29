@@ -413,14 +413,34 @@ def read_data_tree(image: Path, *, validate_image=None):
             raise DataError(f"could not read the saved data: {error}") from error
 
 
-def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
-    """Read ext4 directory inodes from a repaired copy of a single-profile fixture."""
+@dataclass(frozen=True)
+class FilesInodeView:
+    profile_root: tuple[str, int, int]
+    entries: dict[str, int]
+    filesystem_uuid: bytes
+
+
+def read_files_volume_id(image: Path) -> bytes:
+    with image.open("rb") as stream:
+        stream.seek(1024)
+        superblock = stream.read(0x78)
+    filesystem_uuid = superblock[0x68:0x78]
+    if (superblock[0x38:0x3a] != b"\x53\xef"
+            or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
+        raise DataError("Files readback requires a valid ext4 identity")
+    return filesystem_uuid
+
+
+def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
+    """Read the Files root identity and directory inodes from a fresh copy."""
     with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
         scratch = Path(directory) / "data.raw"
         shutil.copyfile(image, scratch)
         fsck = subprocess.run(["e2fsck", "-fy", str(scratch)], capture_output=True, text=True)
         if fsck.returncode > 1 or repairs(fsck.stdout):
             raise DataError("Files inode readback requires an undamaged ext4 image")
+
+        filesystem_uuid = read_files_volume_id(scratch)
 
         def directories(path: str) -> dict[str, int]:
             listing = subprocess.run(
@@ -442,14 +462,18 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> dict[str, int]:
         profile = next(iter(profiles))
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
             raise DataError("unexpected Files fixture profile name")
-        root = f"/profile-files-v1/{profile}/root"
+        profile_dir = f"/profile-files-v1/{profile}"
+        root_inode = directories(profile_dir).get("root")
+        if root_inode is None:
+            raise DataError("missing Files fixture root")
+        root = f"{profile_dir}/root"
         result = directories(root)
         for parent in parents:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
                 raise DataError("missing Files fixture parent")
             result.update({f"{parent}/{name}": inode
                            for name, inode in directories(f"{root}/{parent}").items()})
-        return result
+        return FilesInodeView((profile, profiles[profile], root_inode), result, filesystem_uuid)
 
 
 def read_data(image: Path) -> DataView:
