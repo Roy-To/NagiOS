@@ -169,7 +169,7 @@ mod tests {
         assert!(slot.refresh(false, Timestamp(9), || panic!(
             "ended session must not read"
         )));
-        assert!(HomeNotification::default().view.is_none());
+        assert!(slot.view.is_none());
     }
 
     #[test]

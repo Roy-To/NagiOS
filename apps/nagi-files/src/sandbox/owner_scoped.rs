@@ -2404,6 +2404,33 @@ mod tests {
                         .pop()
                         .unwrap();
 
+                    let assert_identity_unassigned = || {
+                        let file = File::open(fixture_directory.join(name)).unwrap();
+                        assert_eq!(
+                            rustix::fs::fgetxattr(
+                                &file,
+                                "trusted.nagi.files.identity",
+                                &mut [0u8; 32][..],
+                            ),
+                            Err(rustix::io::Errno::NODATA),
+                        );
+                    };
+                    let mut cancelled_checks = 0;
+                    assert_eq!(
+                        search
+                            .search_durable(files, &directory, "report", 1, &mut || {
+                                cancelled_checks += 1;
+                                if cancelled_checks == ranking_checks + 2 {
+                                    return Err(FilesError::new(FilesErrorKind::Cancelled));
+                                }
+                                Ok(())
+                            })
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Cancelled,
+                    );
+                    assert_identity_unassigned();
+
                     let delivered = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
                         .unwrap()
@@ -2443,15 +2470,7 @@ mod tests {
                             .kind,
                         FilesErrorKind::Conflict,
                     );
-                    let replacement_file = File::open(fixture_directory.join(name)).unwrap();
-                    assert_eq!(
-                        rustix::fs::fgetxattr(
-                            &replacement_file,
-                            "trusted.nagi.files.identity",
-                            &mut [0u8; 32][..],
-                        ),
-                        Err(rustix::io::Errno::NODATA),
-                    );
+                    assert_identity_unassigned();
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
                         .unwrap();

@@ -1033,7 +1033,10 @@ mod tests {
         AuthorizationError, CallerRef, JobAction, JobOwner, OwnerProfileRef, PrincipalRef,
     };
     use crate::diagnostics::NoopJobDiagnosticSink;
-    use crate::model::{HandlerRef, IdempotencyKey, OpaqueRef, RecoveryPolicy};
+    use crate::model::{
+        DependencyFailurePolicy, DependencyRef, HandlerRef, IdempotencyKey, JobFailureCode,
+        OpaqueRef, RecoveryPolicy,
+    };
     use crate::scheduler::{HandlerContext, HandlerOutcome, JobHandler};
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicU64;
@@ -1684,9 +1687,11 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct AllowAuthority;
+    struct TestAuthority {
+        denied_profile: Option<OwnerProfileRef>,
+    }
 
-    impl JobAuthorization for AllowAuthority {
+    impl JobAuthorization for TestAuthority {
         fn owner_for(&self, caller: &CallerRef) -> Result<JobOwner, AuthorizationError> {
             Ok(JobOwner::from_authenticated_adapter(
                 caller.principal().clone(),
@@ -1716,9 +1721,16 @@ mod tests {
 
         fn authorize_handler(
             &self,
-            _owner: &JobOwner,
+            owner: &JobOwner,
             _handler: &HandlerRef,
         ) -> Result<(), AuthorizationError> {
+            if self
+                .denied_profile
+                .as_ref()
+                .is_some_and(|profile| owner.profile() == Some(profile))
+            {
+                return Err(AuthorizationError::denied());
+            }
             Ok(())
         }
     }
@@ -1753,7 +1765,7 @@ mod tests {
         providers.register(handler_calls.clone()).unwrap();
         let runtime = LinuxDevelopmentRuntime::open_linux(
             &directory.0,
-            Arc::new(AllowAuthority),
+            Arc::new(TestAuthority::default()),
             Arc::new(NoopJobDiagnosticSink),
             providers,
             SchedulerConfig::default(),
@@ -1795,7 +1807,7 @@ mod tests {
         providers.register(handler_calls.clone()).unwrap();
         let reopened = LinuxDevelopmentRuntime::open_linux(
             &directory.0,
-            Arc::new(AllowAuthority),
+            Arc::new(TestAuthority::default()),
             Arc::new(NoopJobDiagnosticSink),
             providers,
             SchedulerConfig::default(),
@@ -1812,6 +1824,177 @@ mod tests {
     }
 
     #[test]
+    fn reopened_runtime_keeps_cancelled_prerequisite_policies() {
+        let directory = TestDirectory::new();
+        let worker = Arc::new(CountingHandler {
+            calls: AtomicU64::new(0),
+        });
+        let open = || {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(worker.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock("00000000-0000-0000-0000-000000000001"),
+                Arc::new(TestAuthority::default()),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let caller =
+            CallerRef::from_authenticated_adapter(PrincipalRef::new("user.test").unwrap(), None);
+        let request = |key| {
+            JobRequest::new(handler()).with_idempotency_key(IdempotencyKey::new(key).unwrap())
+        };
+        let runtime = open();
+        let prerequisite = runtime
+            .enqueue_idempotent(&caller, request("prerequisite"))
+            .unwrap()
+            .record;
+        let dependency = vec![DependencyRef::success(prerequisite.id().clone())];
+        let blocked = runtime
+            .enqueue_idempotent(
+                &caller,
+                request("blocked")
+                    .with_dependencies(dependency.clone(), DependencyFailurePolicy::Block),
+            )
+            .unwrap()
+            .record;
+        let cancelled = runtime
+            .enqueue_idempotent(
+                &caller,
+                request("cancelled")
+                    .with_dependencies(dependency, DependencyFailurePolicy::CancelDependent),
+            )
+            .unwrap()
+            .record;
+        let unrelated = runtime
+            .enqueue_idempotent(&caller, request("unrelated"))
+            .unwrap()
+            .record;
+
+        assert_eq!(blocked.state(), &JobState::WaitingOnDependency);
+        assert_eq!(cancelled.state(), &JobState::WaitingOnDependency);
+        runtime
+            .scheduler
+            .cancel(&caller, prerequisite.id())
+            .unwrap();
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+        drop(runtime);
+
+        let reopened = open();
+        let DispatchResult::Completed(executed) = reopened.dispatch_one().unwrap() else {
+            panic!("the unrelated job should still execute");
+        };
+        assert_eq!(executed.id(), unrelated.id());
+        assert_eq!(executed.state(), &JobState::Succeeded);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        let recovered = reopened.store().list().unwrap();
+        for (id, expected) in [
+            (prerequisite.id(), JobState::Cancelled),
+            (blocked.id(), JobState::WaitingOnDependency),
+            (cancelled.id(), JobState::Cancelled),
+        ] {
+            assert_eq!(
+                recovered.iter().find(|job| job.id() == id).unwrap().state(),
+                &expected
+            );
+        }
+    }
+
+    #[test]
+    fn reopened_runtime_checks_current_authority_for_the_persisted_profile() {
+        let directory = TestDirectory::new();
+        let worker = Arc::new(CountingHandler {
+            calls: AtomicU64::new(0),
+        });
+        let open = |authority| {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(worker.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock("00000000-0000-0000-0000-000000000001"),
+                Arc::new(authority),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let revoked_profile = OwnerProfileRef::new("profile.revoked").unwrap();
+        let enqueue = |runtime: &LinuxDevelopmentRuntime, profile, key| {
+            let caller = CallerRef::from_authenticated_adapter(
+                PrincipalRef::new("user.test").unwrap(),
+                Some(profile),
+            );
+            runtime
+                .enqueue_idempotent(
+                    &caller,
+                    JobRequest::new(handler())
+                        .with_idempotency_key(IdempotencyKey::new(key).unwrap()),
+                )
+                .unwrap()
+                .record
+        };
+        let runtime = open(TestAuthority::default());
+        let revoked = enqueue(&runtime, revoked_profile.clone(), "revoked-job");
+        let allowed = enqueue(
+            &runtime,
+            OwnerProfileRef::new("profile.allowed").unwrap(),
+            "allowed-job",
+        );
+        assert_eq!(revoked.state(), &JobState::Queued);
+        assert_eq!(allowed.state(), &JobState::Queued);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+        drop(runtime);
+
+        let reopened = open(TestAuthority {
+            denied_profile: Some(revoked_profile),
+        });
+        for _ in 0..2 {
+            let before = worker.calls.load(Ordering::SeqCst);
+            let DispatchResult::Completed(record) = reopened.dispatch_one().unwrap() else {
+                panic!("the persisted job should settle after the authority check");
+            };
+            if record.id() == revoked.id() {
+                assert_eq!(
+                    record.state(),
+                    &JobState::Failed(JobFailureCode::PermissionDenied)
+                );
+                assert_eq!(worker.calls.load(Ordering::SeqCst), before);
+            } else {
+                assert_eq!(record.id(), allowed.id());
+                assert_eq!(record.state(), &JobState::Succeeded);
+                assert_eq!(worker.calls.load(Ordering::SeqCst), before + 1);
+            }
+        }
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        drop(reopened);
+
+        let readback = open(TestAuthority::default());
+        let records = readback.store().list().unwrap();
+        for (id, state) in [
+            (
+                revoked.id(),
+                JobState::Failed(JobFailureCode::PermissionDenied),
+            ),
+            (allowed.id(), JobState::Succeeded),
+        ] {
+            assert_eq!(
+                records
+                    .iter()
+                    .find(|record| record.id() == id)
+                    .unwrap()
+                    .state(),
+                &state
+            );
+        }
+    }
+
+    #[test]
     fn runtime_requires_idempotency_key_and_keeps_authorization_injected() {
         let directory = TestDirectory::new();
         let clock = stable_clock("00000000-0000-0000-0000-000000000001");
@@ -1823,7 +2006,7 @@ mod tests {
         let runtime = LinuxDevelopmentRuntime::open_with_components(
             &directory.0,
             clock.clone(),
-            Arc::new(AllowAuthority),
+            Arc::new(TestAuthority::default()),
             Arc::new(NoopJobDiagnosticSink),
             providers,
             SchedulerConfig::default(),
@@ -1860,7 +2043,7 @@ mod tests {
         let reopened = LinuxDevelopmentRuntime::open_with_components(
             &directory.0,
             clock,
-            Arc::new(AllowAuthority),
+            Arc::new(TestAuthority::default()),
             Arc::new(NoopJobDiagnosticSink),
             providers,
             SchedulerConfig::default(),

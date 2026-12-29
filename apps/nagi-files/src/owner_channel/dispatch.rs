@@ -47,7 +47,7 @@ pub fn dispatch_search_with_index_hints<P: FilesystemProvider, A: CapabilityAuth
 ) -> Reply {
     let mut check =
         || check_grants().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable));
-    if query.len() > super::MAX_SEARCH_QUERY_BYTES || check().is_err() {
+    if query.len() > super::MAX_SEARCH_QUERY_BYTES || query.trim().is_empty() || check().is_err() {
         return Reply::Rejected;
     }
     let Ok(records) = FilesSearchProvider::default().search_with_index_hints(
@@ -389,6 +389,18 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, entry.id.to_string());
         assert_eq!(entries[0].name, "visible-report");
+    }
+
+    #[test]
+    fn blank_search_is_rejected_before_consent_is_requested() {
+        let mut files =
+            FilesService::new(InMemoryProvider::new(), CapabilitySet::from_grants([]));
+        for query in ["", "  ", "　", "\t　\n"] {
+            let reply = dispatch_search(&mut files, query, &mut || {
+                panic!("a blank search must not reach the consent callback")
+            });
+            assert!(matches!(reply, Reply::Rejected));
+        }
     }
 
     #[test]

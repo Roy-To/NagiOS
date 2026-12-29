@@ -192,7 +192,10 @@ pub(crate) fn encode_update(
     Ok((revision, encode_container(revision, &payload)?))
 }
 
-fn encode_container(revision: NonZeroU64, payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
+pub(super) fn encode_container(
+    revision: NonZeroU64,
+    payload: &[u8],
+) -> Result<Vec<u8>, DecodeError> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(DecodeError::PayloadTooLarge);
     }
