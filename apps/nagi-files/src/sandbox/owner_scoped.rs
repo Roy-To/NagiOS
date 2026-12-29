@@ -993,23 +993,16 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.entry_from_metadata(&state, location, metadata)
     }
 
-    fn durable_resource_id(
+    fn observe_durable_resource(
         &self,
         location: &Location,
-        expected: ResourceId,
-    ) -> Result<DurableResourceId, FilesError> {
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         let path = self.public_path(location)?;
-        let metadata = self
-            .root
-            .metadata(&path)
+        let (metadata, id) = self.root.observe_durable_entry(&path)
             .map_err(|error| map_io_error(error).at(location.clone()))?;
-        if resource_id(metadata) != expected {
-            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
-        }
-        self.root
-            .durable_entry_id(&path, metadata)
-            .map(DurableResourceId)
-            .map_err(|error| map_io_error(error).at(location.clone()))
+        let state = self.ensure_state()?;
+        let entry = self.entry_from_metadata(&state, location, metadata)?;
+        Ok((entry, DurableResourceId(id)))
     }
 
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {

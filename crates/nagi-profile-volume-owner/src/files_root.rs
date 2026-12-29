@@ -97,15 +97,11 @@ impl FilesRootView<'_> {
         self.symlink_metadata(relative)
     }
 
-    /// Resolve the durable identity on a regular file or directory. An older
-    /// entry without an identity is assigned one and synced before returning.
-    /// Supply the metadata observed for the authorized entry. A replacement
-    /// at the same path must not receive that entry's identity lookup.
-    pub fn durable_entry_id(
-        &self,
-        relative: &Path,
-        expected: FilesRootMetadata,
-    ) -> io::Result<u128> {
+    /// Observe the current entry and its durable identity together, after the
+    /// caller has authorized the location. Metadata comes from the same opened
+    /// entry as the identity. A caller cannot supply a legacy resource key.
+    pub fn observe_durable_entry(&self, relative: &Path) -> io::Result<(FilesRootMetadata, u128)> {
+        let expected = self.symlink_metadata(relative)?;
         linux_data::durable_files_entry_id(self.directory, relative, expected)
     }
 
@@ -429,32 +425,20 @@ mod tests {
             let root: OwnedFd = File::open(&directory.0).unwrap().into();
             let view = FilesRootView::new(&root);
             view.create_file_new(file, b"persisted").unwrap();
-            let id = view
-                .durable_entry_id(file, view.metadata(file).unwrap())
-                .unwrap();
+            let id = view.observe_durable_entry(file).unwrap().1;
             view.rename_without_replacement(file, moved).unwrap();
             view.copy_path(moved, copy, || false).unwrap();
             id
         };
         let root: OwnedFd = File::open(&directory.0).unwrap().into();
         let view = FilesRootView::new(&root);
-        assert_eq!(
-            view.durable_entry_id(moved, view.metadata(moved).unwrap())
-                .unwrap(),
-            old_id
-        );
-        assert_ne!(
-            view.durable_entry_id(copy, view.metadata(copy).unwrap())
-                .unwrap(),
-            old_id
-        );
+        let (opened, moved_id) = view.observe_durable_entry(moved).unwrap();
+        assert_eq!(opened, view.metadata(moved).unwrap());
+        assert_eq!(moved_id, old_id);
+        assert_ne!(view.observe_durable_entry(copy).unwrap().1, old_id);
         view.unlink(moved).unwrap();
         view.create_file_new(moved, b"replacement").unwrap();
-        assert_ne!(
-            view.durable_entry_id(moved, view.metadata(moved).unwrap())
-                .unwrap(),
-            old_id
-        );
+        assert_ne!(view.observe_durable_entry(moved).unwrap().1, old_id);
     }
 
     #[test]
@@ -468,8 +452,7 @@ mod tests {
             let root: OwnedFd = File::open(&directory.0).unwrap().into();
             let view = FilesRootView::new(&root);
             start.wait();
-            view.durable_entry_id(relative, view.metadata(relative).unwrap())
-                .unwrap()
+            view.observe_durable_entry(relative).unwrap().1
         };
         let pair = std::thread::scope(|threads| {
             let first = threads.spawn(&read);
@@ -490,21 +473,15 @@ mod tests {
         let root: OwnedFd = File::open(&directory.0).unwrap().into();
         let view = FilesRootView::new(&root);
         assert_eq!(
-            view.durable_entry_id(
-                Path::new("symlink"),
-                view.metadata(Path::new("symlink")).unwrap()
-            )
-            .unwrap_err()
-            .kind(),
+            view.observe_durable_entry(Path::new("symlink"))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
         assert_eq!(
-            view.durable_entry_id(
-                Path::new("hardlink"),
-                view.metadata(Path::new("hardlink")).unwrap()
-            )
-            .unwrap_err()
-            .kind(),
+            view.observe_durable_entry(Path::new("hardlink"))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
     }
@@ -520,7 +497,7 @@ mod tests {
         fs::rename(directory.0.join(relative), directory.0.join("old")).unwrap();
         fs::write(directory.0.join(relative), b"replacement").unwrap();
         assert_eq!(
-            view.durable_entry_id(relative, expected)
+            linux_data::durable_files_entry_id(&root, relative, expected)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData

@@ -280,17 +280,17 @@ where
         self.with_operation(|service| service.metadata(location))
     }
 
-    /// Reauthorizes an observed entry and resolves its durable identity inside
-    /// the same provider operation. The result is a reference, not a grant.
-    pub fn durable_resource_id(
+    /// Get the current entry and its durable reference under one Read
+    /// authorization. This is a fresh observation, never a conversion of an
+    /// earlier FileEntry or its transient resource key.
+    pub fn observe_durable_resource(
         &mut self,
-        entry: &FileEntry,
-    ) -> Result<DurableResourceId, FilesError> {
-        let location = entry.child_location();
+        location: &Location,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         self.with_operation(|service| {
             service.ensure_available()?;
-            service.authorize(CapabilityRight::Read, &location)?;
-            service.provider.durable_resource_id(&location, entry.id)
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.observe_durable_resource(location)
         })
     }
 
@@ -1416,20 +1416,20 @@ mod tests {
     use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
 
     #[test]
-    fn durable_resource_id_checks_read_authority_before_provider_lookup() {
+    fn durable_observation_checks_read_authority_before_provider_lookup() {
         let mut provider = InMemoryProvider::new();
         let location = Location::parse("report.txt").unwrap();
-        let entry = provider.insert_file(&location, b"report").unwrap();
+        provider.insert_file(&location, b"report").unwrap();
         let mut service = FilesService::new(provider, CapabilitySet::from_grants([]));
         assert_eq!(
-            service.durable_resource_id(&entry).unwrap_err().kind,
+            service.observe_durable_resource(&location).unwrap_err().kind,
             FilesErrorKind::PermissionDenied
         );
         service
             .authorizer
-            .grant(CapabilityGrant::allow(location, CapabilityRight::Read));
+            .grant(CapabilityGrant::allow(location.clone(), CapabilityRight::Read));
         assert_eq!(
-            service.durable_resource_id(&entry).unwrap_err().kind,
+            service.observe_durable_resource(&location).unwrap_err().kind,
             FilesErrorKind::ProviderUnavailable
         );
     }
