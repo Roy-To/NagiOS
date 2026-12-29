@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_search_rechecks_parent_enumeration_after_ranking() {
+    fn durable_search_rechecks_cancellation_and_parent_enumeration_after_ranking() {
         use crate::{
             CapabilityAuthorizer, CapabilityRequest, CapabilityRight, InMemoryProvider,
             PermissionDecision,
@@ -371,6 +371,21 @@ mod tests {
                 .unwrap_err()
                 .kind,
             FilesErrorKind::ProviderUnavailable,
+        );
+
+        let mut cancelled_checks = 0;
+        assert_eq!(
+            search
+                .search_durable(&mut files, &start, "budget", 1, &mut || {
+                    cancelled_checks += 1;
+                    if cancelled_checks == ranking_checks + 2 {
+                        return Err(FilesError::new(FilesErrorKind::Cancelled));
+                    }
+                    Ok(())
+                })
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::Cancelled,
         );
 
         let mut checks = 0;
