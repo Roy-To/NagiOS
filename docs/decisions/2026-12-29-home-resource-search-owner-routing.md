@@ -47,9 +47,11 @@ arriving in fragments. The client buffers at most one frame and can send
 the open between bounded reads. It finishes decoding the search frame
 before reading the answer to the open. The channel verifies reply order and
 discards the rows of an overtaken search.
-If the search expires before its reply begins, Home marks the targets
-unavailable and retains the channel so an explicit open can overtake the
-expired lookup. A later search reply is drained without displaying its rows.
+At the search display deadline, Home marks the targets unavailable and
+retains the channel so an explicit open can overtake the expired lookup.
+It drains a late or partially delivered search frame within a separate
+deadline, without displaying its rows. An invalid frame or an incomplete
+drain closes the channel.
 The Desktop and resource owners authorize the operation and perform the open.
 
 ## Scope and verification

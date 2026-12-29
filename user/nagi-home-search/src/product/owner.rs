@@ -558,7 +558,16 @@ mod tests {
 
     #[test]
     fn an_expired_search_still_lets_the_user_open_a_listed_app() {
-        use nagi_home_owner_channel::HomeApp;
+        open_after_search_expiry(false);
+    }
+
+    #[test]
+    fn a_search_frame_that_spans_its_deadline_does_not_close_the_launch_channel() {
+        open_after_search_expiry(true);
+    }
+
+    fn open_after_search_expiry(fragmented: bool) {
+        use nagi_home_owner_channel::{FoundKind, HomeApp};
 
         let (home, mut peer) = UnixStream::pair().unwrap();
         let time_limit = Duration::from_secs(2);
@@ -592,10 +601,31 @@ mod tests {
         };
         assert!(owner.ask(
             search.clone(),
-            Instant::now() + Duration::from_millis(100),
+            Instant::now() + Duration::from_millis(250),
             Waiting::Search(request),
         ));
         assert_eq!(end.receive(&mut peer).unwrap(), search);
+        let mut reply = Vec::new();
+        if fragmented {
+            end.reply(
+                &mut reply,
+                &HomeResult::Found {
+                    items: vec![FoundItem {
+                        kind: FoundKind::File,
+                        object_id: "fixture-report".into(),
+                        title: "Report".into(),
+                        title_cut: false,
+                        location: String::new(),
+                        location_cut: false,
+                        modified_unix_seconds: None,
+                        app_id: "org.nagi.files".into(),
+                    }],
+                    unavailable: Vec::new(),
+                },
+            )
+            .unwrap();
+            peer.write_all(&reply[..5]).unwrap();
+        }
         let Incoming::ResourceSearchExpired(id, unavailable) =
             inbox.recv_timeout(time_limit).unwrap()
         else {
@@ -604,6 +634,18 @@ mod tests {
         assert_eq!(id, request);
         assert_eq!(unavailable, targets);
 
+        if fragmented {
+            peer.write_all(&reply[5..]).unwrap();
+            let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
+                panic!("expected the search frame to be drained");
+            };
+            assert!(matches!(
+                owner.receive(waiting, answer),
+                Some(Event::SearchSettled { request: actual, items, unavailable })
+                    if actual == request && items.is_empty() && unavailable.is_empty()
+            ));
+        }
+
         assert!(owner.ask_to_open(AppId::from_identifier(b"org.nagi.files")));
         assert_eq!(
             end.receive(&mut peer).unwrap(),
@@ -611,7 +653,9 @@ mod tests {
                 id: "org.nagi.files".into()
             },
         );
-        end.supersede(&mut peer).unwrap();
+        if !fragmented {
+            end.supersede(&mut peer).unwrap();
+        }
         end.reply(&mut peer, &HomeResult::OpenAccepted).unwrap();
         let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
             panic!("expected the launch answer");
