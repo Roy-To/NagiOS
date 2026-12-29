@@ -20,6 +20,18 @@ from run_main_image_flow import DISPLAY_READY, Flow, Guest
 
 
 PAUSE = "NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish"
+LOGIN_MARKER = "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN"
+
+
+def require_login_package_witness(lines: list[str], inventory: dict) -> None:
+    login = inventory["org.nagi.login"]
+    expected = " ".join((
+        LOGIN_MARKER, str(login["generation"]),
+        login["signed_package_sha256"], login["executable_sha256"],
+    ))
+    observed = [line.strip() for line in lines if line.strip().startswith(LOGIN_MARKER)]
+    if observed != [expected]:
+        raise DataError("live Login package differs from the recovered signed inventory")
 
 
 def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_tool: Path) -> dict:
@@ -40,8 +52,11 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
         try:
             media["interrupted_boot"] = guest.boot_media(bundle)
             guest.wait_for(PAUSE, 120)
-            if sum(line.strip() == PAUSE for line in guest.lines()) != 1:
+            interrupted = guest.lines()
+            if sum(line.strip() == PAUSE for line in interrupted) != 1:
                 raise DataError("expected a single unpublished package-index witness")
+            if any(line.strip().startswith(LOGIN_MARKER) for line in interrupted):
+                raise DataError("Login ran before the first package index was published")
             guest.process.kill()
             guest.process.wait(timeout=20)
         finally:
@@ -67,6 +82,7 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
             inventory[label] = read_installed_inventory(
                 data_path, system, public_key, inventory_tool, require_bootstrap_recovery=True,
             )
+            require_login_package_witness(guest.lines(), inventory[label])
         require_inventory_readback(inventory, include_home=False)
     return {
         **identity,
@@ -77,6 +93,7 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
         "index_staged_before_cut": True,
         "package_bootstrap_recovered": True,
         "same_data_inventory_preserved": True,
+        "login_used_recovered_package": True,
     }
 
 

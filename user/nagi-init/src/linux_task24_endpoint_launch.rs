@@ -1071,6 +1071,24 @@ pub(super) fn run_release_login(
                             "login_child",
                         ));
                     }
+                    #[cfg(all(
+                        feature = "linux-dev-package-bootstrap-interruption",
+                        nagi_dev_package_bootstrap_interrupt
+                    ))]
+                    if _readiness.is_some() {
+                        // The development runner matches this live Login package
+                        // lease against the signed inventory after guest shutdown.
+                        let snapshot = package.generation.snapshot();
+                        let hex = |digest: &[u8; 32]| -> String {
+                            digest.iter().map(|byte| format!("{byte:02x}")).collect()
+                        };
+                        super::log_pid1_stderr(format_args!(
+                            "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN {} {} {}",
+                            snapshot.generation(),
+                            hex(snapshot.signed_package_sha256()),
+                            hex(snapshot.executable_sha256()),
+                        ));
+                    }
                     #[cfg(feature = "linux-notification-owner")]
                     let notifications = {
                         use super::linux_notification_runtime::DesktopNotificationOwner;

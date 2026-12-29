@@ -83,7 +83,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
         }
         if success:
             flags = {"index_staged_before_cut", "package_bootstrap_recovered",
-                     "same_data_inventory_preserved"}
+                     "same_data_inventory_preserved", "login_used_recovered_package"}
             scope = "development_package_bootstrap_interrupt"
             expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
             if (not verified or build.get("package_bootstrap_interrupt") is not True
