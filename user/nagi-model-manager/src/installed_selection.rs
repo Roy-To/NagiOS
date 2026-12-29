@@ -2199,6 +2199,35 @@ mod tests {
             }
         }
         #[test]
+        fn invalid_request_text_preserves_the_resident_model_and_request_ids() {
+            let (mut service, _, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            for (input, system_prompt) in [
+                ("", None),
+                (" \t\n", None),
+                ("a\0b", None),
+                ("hello", Some("a\0b")),
+            ] {
+                let request = ModelRequest {
+                    input,
+                    system_prompt,
+                    ..generation(&cap, 1)
+                };
+                assert_eq!(
+                    service.generate(1, &1, &request, &NeverCancel),
+                    Err(InstalledSelectionError::AdmissionRejected)
+                );
+            }
+            assert_eq!(service.backend().inner.infer_count, 0);
+            assert_eq!(service.backend().inner.unload_count, 0);
+            let response = service
+                .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                .unwrap();
+            assert_eq!(response.model_id, id);
+            assert_eq!(service.backend().inner.load_count, 1);
+        }
+
+        #[test]
         fn combined_utf8_input_limit_rejects_before_consuming_the_request() {
             let (mut service, _, cap, id) = setup();
             selected(&mut service, &cap, &id);
