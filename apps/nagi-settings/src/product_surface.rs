@@ -75,6 +75,7 @@ enum ProductSettingsKeyInput {
 #[derive(Default)]
 struct ProductSettingsKeyboard {
     shift: [bool; 2],
+    focus_generation: Option<u64>,
 }
 
 impl ProductSettingsKeyboard {
@@ -222,6 +223,28 @@ impl<'a, S: PreferencesPersistence> ProductSettings<'a, S> {
         } else {
             result
         }
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            unix,
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "m10-desktop"
+        )
+    ))]
+    fn handle_surface_event(
+        &mut self,
+        keyboard: &mut ProductSettingsKeyboard,
+        event: nagi_desktop_surface_contract::SurfaceInputEvent,
+    ) -> ProductSettingsAction {
+        let previous = keyboard.focus_generation.replace(event.focus_generation);
+        if previous != Some(event.focus_generation) {
+            // A release may have happened while another surface had focus.
+            keyboard.shift = [false; 2];
+        }
+        self.handle_surface_input(keyboard, event.kind)
     }
 
     #[cfg(any(
@@ -575,7 +598,7 @@ mod client {
             };
             Ok(Some(
                 self.settings
-                    .handle_surface_input(&mut self.keyboard, event.kind),
+                    .handle_surface_event(&mut self.keyboard, event),
             ))
         }
 

@@ -686,6 +686,7 @@ jobs:
       - name: Test Settings product surface and owner channel
         run: |
           for selector in \
+            settings_forgets_held_shift_when_surface_focus_changes \
             initial_frame_uses_desktop_assigned_correlation_id \
             settings_owner_deadline_applies_across_a_split_reply \
             profile_choices_survive_reopening_the_settings_owner_channel \
