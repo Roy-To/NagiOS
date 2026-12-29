@@ -260,6 +260,13 @@ pub trait FilesystemProvider {
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
     }
+    fn verify_durable_resource(
+        &self,
+        location: &Location,
+        _id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
     fn verify_resource(
         &self,
         id: ResourceId,

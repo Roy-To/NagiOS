@@ -294,6 +294,20 @@ where
         })
     }
 
+    /// Recheck Read authority and compare an existing durable identity. An
+    /// unrelated entry at the supplied location cannot receive an ID here.
+    pub fn verify_durable_resource(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
     pub fn read_file(&mut self, location: &Location) -> Result<Vec<u8>, FilesError> {
         self.with_operation(|service| service.read_file(location))
     }
@@ -1423,6 +1437,13 @@ mod tests {
         let mut service = FilesService::new(provider, CapabilitySet::from_grants([]));
         assert_eq!(
             service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .verify_durable_resource(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
             FilesErrorKind::PermissionDenied
         );
         service

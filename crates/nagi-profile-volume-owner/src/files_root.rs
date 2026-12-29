@@ -105,6 +105,17 @@ impl FilesRootView<'_> {
         linux_data::durable_files_entry_id(self.directory, relative, expected)
     }
 
+    /// Read metadata only if the opened entry carries the supplied durable ID.
+    /// Missing identities are never assigned by this operation.
+    pub fn verify_durable_entry(
+        &self,
+        relative: &Path,
+        id: u128,
+    ) -> io::Result<Option<FilesRootMetadata>> {
+        let expected = self.symlink_metadata(relative)?;
+        linux_data::verify_files_entry_id(self.directory, relative, expected, id)
+    }
+
     /// Create a new private file exclusively, write all bytes, sync it and its
     /// parent, and return only metadata.
     pub fn create_file_new(

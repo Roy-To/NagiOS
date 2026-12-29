@@ -1018,6 +1018,21 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         Ok((entry, DurableResourceId(id)))
     }
 
+    fn verify_durable_resource(
+        &self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        let path = self.public_path(location)?;
+        let metadata = self
+            .root
+            .verify_durable_entry(&path, id.0)
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+            .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(location.clone()))?;
+        let state = self.ensure_state()?;
+        self.entry_from_metadata(&state, location, metadata)
+    }
+
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {
         self.read_file_with_expected_resource(location, None, max_bytes)
     }
@@ -2587,8 +2602,10 @@ mod tests {
             CapabilityRight::Delete,
             CapabilityRight::Restore,
         ]);
+        let fixture_root = RefCell::new(PathBuf::new());
         with_owner_scoped_root(
-            |_, root| {
+            |data, root| {
+                fixture_root.replace(files_root_fixture_path(data));
                 root.create_file_new(Path::new(original.as_str()), b"original")?;
                 Ok(())
             },
@@ -2642,6 +2659,31 @@ mod tests {
                         reopened.observe_durable_resource(&recovered).unwrap();
                     assert_eq!(restored.id, id);
                     assert_eq!(restored_durable_id, original_durable_id);
+                    assert_eq!(
+                        reopened
+                            .verify_durable_resource(&recovered, original_durable_id)
+                            .unwrap()
+                            .id,
+                        id
+                    );
+                    assert_eq!(
+                        reopened
+                            .verify_durable_resource(&original, original_durable_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict
+                    );
+                    let replacement =
+                        File::open(fixture_root.borrow().join(original.as_str())).unwrap();
+                    let mut record = [0; 17];
+                    assert_eq!(
+                        rustix::fs::fgetxattr(
+                            &replacement,
+                            "trusted.nagi.files.identity",
+                            &mut record[..],
+                        ),
+                        Err(rustix::io::Errno::NODATA)
+                    );
                     let (_, replacement_durable_id) =
                         reopened.observe_durable_resource(&original).unwrap();
                     assert_ne!(replacement_durable_id, original_durable_id);
