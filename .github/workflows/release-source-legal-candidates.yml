@@ -6,19 +6,27 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - '!v0.1.0'
       - '!v0.1.1'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-source-legal-candidates.yml'
+      - 'tools/legal/**'
 
 permissions:
   contents: read
 
 jobs:
   source-legal-candidates:
-    if: github.repository == 'Roy-To/NagiOS' && github.event.created && !github.event.deleted
+    if: >-
+      github.repository == 'Roy-To/NagiOS' &&
+      (github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && github.event.created && !github.event.deleted))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       CARGO_BUILD_JOBS: '2'
     steps:
-      - name: Check out the release tag
+      - name: Check out the candidate revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -27,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff --quiet HEAD --
+          test -z "$(git status --porcelain --untracked-files=all)"
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/release-source-legal-target"
           output="$RUNNER_TEMP/release-source-legal-candidates"
@@ -42,9 +50,11 @@ jobs:
           (
             cd "$output"
             sha256sum source-revision.txt source-candidate.spdx.json NOTICE.candidate.txt > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
           )
 
       - name: Upload source candidates for review
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-source-legal-candidates-${{ github.run_id }}-${{ github.run_attempt }}
