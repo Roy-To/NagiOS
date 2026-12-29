@@ -2333,9 +2333,17 @@ mod tests {
         use crate::{CapabilityRight, FilesSearchProvider};
 
         let name = Path::new("report.txt");
+        let fixture_directory = RefCell::new(None);
         with_owner_scoped_root(
-            |_, root| root.create_file_new(name, b"original").map(|_| ()),
+            |data, root| {
+                *fixture_directory.borrow_mut() = Some(files_root_fixture_path(data));
+                root.create_file_new(name, b"original")?;
+                root.create_file_new(Path::new("standby"), b"replacement")?;
+                Ok(())
+            },
             |root| {
+                let fixture_directory = fixture_directory.borrow();
+                let fixture_directory = fixture_directory.as_ref().unwrap();
                 let grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
                 with_files_service(root, grants, |files| {
                     let directory = Location::root();
@@ -2356,13 +2364,12 @@ mod tests {
                             checks += 1;
                             // The initial live check and the traversal have completed.
                             if checks == ranking_checks + 2 {
-                                root.with_active_root(|view| {
-                                    view.rename_without_replacement(name, Path::new("original"))?;
-                                    view.create_file_new(name, b"replacement")?;
-                                    Ok::<_, io::Error>(())
-                                })
-                                .unwrap()
-                                .unwrap();
+                                // The provider already holds the Profile owner lock.
+                                // Model the second writer on the synthetic backing
+                                // directory without reentering that lock.
+                                let target = fixture_directory.join(name);
+                                fs::rename(&target, fixture_directory.join("original")).unwrap();
+                                fs::rename(fixture_directory.join("standby"), &target).unwrap();
                             }
                             Ok(())
                         })
