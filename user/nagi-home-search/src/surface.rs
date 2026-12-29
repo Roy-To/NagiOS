@@ -139,7 +139,8 @@ pub(crate) fn draw_with_targets(
     let needed = FIELD_HEIGHT + 4 + status_height + list_height;
     let show_strip = strip_fits(&frame.categories, &frame.status, width, height);
     let needed = needed + if show_strip { STRIP_HEIGHT } else { 0 };
-    let (show_title, show_keys) = if 20 + needed + keys_height <= surface_height {
+    let title_fits = width_of(&frame.title) <= text_width;
+    let (show_title, show_keys) = if title_fits && 20 + needed + keys_height <= surface_height {
         (true, true)
     } else {
         (false, needed + keys_height <= surface_height)
