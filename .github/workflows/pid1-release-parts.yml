@@ -8,24 +8,28 @@ on:
     paths:
       - .github/workflows/pid1-release-parts.yml
       - rust-toolchain.toml
+      - apps/nagi-files/**
       - crates/nagi-desktop-surface-contract/**
       - crates/nagi-identity-session/**
       - crates/nagi-profile-volume-owner/**
       - crates/nagi-settings-owner-channel/**
       - user/nagi-init/**
       - user/nagi-localization/**
+      - user/nagi-search/**
       - user/nagi-ui/**
   push:
     branches: [main]
     paths:
       - .github/workflows/pid1-release-parts.yml
       - rust-toolchain.toml
+      - apps/nagi-files/**
       - crates/nagi-desktop-surface-contract/**
       - crates/nagi-identity-session/**
       - crates/nagi-profile-volume-owner/**
       - crates/nagi-settings-owner-channel/**
       - user/nagi-init/**
       - user/nagi-localization/**
+      - user/nagi-search/**
       - user/nagi-ui/**
 
 permissions:
