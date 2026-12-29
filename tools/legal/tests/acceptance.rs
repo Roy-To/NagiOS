@@ -246,6 +246,7 @@ fn generated_spdx_is_deterministic_except_for_creation_time_and_has_valid_shape(
 fn sbom_and_notice_outputs_exclude_host_paths_credentials_and_upstream_text() {
     let fixture = Fixture::new();
     let fixture_password = "fixture-passphrase";
+    let fixture_userinfo = format!("alice:{fixture_password}");
     fixture.write(
         "Cargo.toml",
         "[package]\nname = \"fixture-app\"\nversion = \"0.1.0\"\nlicense-file = \"/Users/alice/private/LICENSE\"\n",
@@ -262,7 +263,7 @@ version = "0.1.0"
 [[package]]
 name = "private-git-crate"
 version = "2.0.0"
-source = "git+https://alice:{fixture_password}@example.invalid/private.git#abcdef0123456789"
+source = "git+https://{fixture_userinfo}@example.invalid/private.git#abcdef0123456789"
 "#
         ),
     );
@@ -740,9 +741,10 @@ license = "MIT OR"
 fn model_evidence_is_repository_relative_and_model_license_claims_are_validated() {
     let fixture = Fixture::new();
     let fixture_password = "fixture-passphrase";
+    let fixture_userinfo = format!("alice:{fixture_password}");
     let fixture_query = "fixture-query-marker";
     let terms_reference =
-        format!("https://alice:{fixture_password}@example.org/terms?token={fixture_query}");
+        format!("https://{fixture_userinfo}@example.org/terms?token={fixture_query}");
     fixture.write(
         "docs/legal/model-assets.json",
         &r#"{
