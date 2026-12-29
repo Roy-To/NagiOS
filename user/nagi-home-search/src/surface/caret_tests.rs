@@ -93,6 +93,32 @@ fn drawing_a_frame_aligns_caret_offsets_to_the_query() {
     }
 }
 
+#[cfg(all(unix, feature = "linux-product-entry"))]
+#[test]
+fn pointer_caret_stays_on_visible_character_boundaries() {
+    let frame = typed("a検é").frame();
+    let (_, targets) = draw_with_targets(&frame, 320, 200, None);
+    let field = targets.field.unwrap();
+    let left = FIELD_TEXT_LEFT as u16;
+    let boundary = |value: &str| left + width_of(value) as u16;
+    assert_eq!(field.caret_at(&frame.query, left, 25), Some(0));
+    assert_eq!(field.caret_at(&frame.query, boundary("a"), 25), Some(1));
+    assert_eq!(field.caret_at(&frame.query, boundary("a検"), 25), Some(4));
+    assert_eq!(field.caret_at(&frame.query, boundary("a検é"), 25), Some(6));
+    assert_eq!(field.caret_at(&frame.query, 1, 25), None);
+
+    let frame = typed(&"a検é".repeat(14)).frame();
+    let (_, targets) = draw_with_targets(&frame, 60, 200, None);
+    let field = targets.field.unwrap();
+    let first = field.caret_at(&frame.query, left, 25).unwrap();
+    assert!(first > 0);
+    assert!(frame.query.is_char_boundary(first));
+    assert_eq!(
+        field.caret_at(&frame.query, 51, 25),
+        Some(frame.query.len())
+    );
+}
+
 #[test]
 fn text_set_by_the_host_is_edited_from_its_end() {
     let mut screen = typed("a long query");

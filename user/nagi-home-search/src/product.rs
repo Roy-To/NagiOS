@@ -668,12 +668,12 @@ impl Session {
                 };
             }
             if let Some(search) = self.search.as_mut() {
-                if self
+                if let Some(caret) = self
                     .search_field_target
                     .as_ref()
-                    .is_some_and(|field| field.contains(x, y))
+                    .and_then(|field| field.caret_at(search.query(), x, y))
                 {
-                    self.draw_due |= search.focus_search_field();
+                    self.draw_due |= search.focus_search_field(caret);
                     return None;
                 }
                 if let Some(tab) = self.category_targets.iter().find(|tab| tab.contains(x, y)) {
@@ -1293,7 +1293,7 @@ mod tests {
                     kind: SurfaceInputKind::PointerButton {
                         button: 1,
                         pressed: true,
-                        x: 32,
+                        x: 22,
                         y: 28,
                     },
                 }),
@@ -1304,6 +1304,7 @@ mod tests {
             assert!(!focused.categories_focused);
             assert_eq!(focused.rows[0].category, SearchCategory::Notes);
             let last_caret = focused.caret;
+            assert!((1..focused.query.len()).contains(&last_caret));
             assert_eq!(
                 session.apply_to_search(Press::Navigation(KeyCode::ArrowLeft)),
                 None

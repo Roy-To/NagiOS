@@ -544,8 +544,11 @@ impl SearchScreen {
     }
 
     #[cfg(all(unix, feature = "linux-product-entry"))]
-    pub(crate) fn focus_search_field(&mut self) -> bool {
-        std::mem::take(&mut self.categories_focused)
+    pub(crate) fn focus_search_field(&mut self, caret: usize) -> bool {
+        debug_assert!(self.query.is_char_boundary(caret));
+        let focus_changed = std::mem::take(&mut self.categories_focused);
+        let caret_changed = std::mem::replace(&mut self.caret, caret) != caret;
+        focus_changed || caret_changed
     }
 
     pub fn selected_result(&self) -> Option<&SearchResult> {

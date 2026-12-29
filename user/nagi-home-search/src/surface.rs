@@ -4,6 +4,8 @@
 //! input device and calls no provider; a host presents the image and passes
 //! key presses to [`SearchScreen::handle_key`](crate::SearchScreen::handle_key).
 
+use std::ops::Range;
+
 use nagi_ui::interaction::ComponentKind;
 use nagi_ui::text::MessageKey;
 use nagi_ui::{
@@ -29,6 +31,7 @@ const GLYPH_HEIGHT: i32 = 9;
 const LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const MARGIN: i32 = 8;
 const FIELD_HEIGHT: i32 = 18;
+const FIELD_TEXT_LEFT: i32 = MARGIN + 5;
 /// Two lines of text inside the selection frame.
 const ROW_HEIGHT: i32 = 26;
 /// One line of text inside the frame of the selected category.
@@ -161,7 +164,7 @@ pub(crate) fn draw_with_targets(
     // Typing goes to the field from anywhere, so without a strip on the image
     // the field keeps the focus frame.
     let strip_focused = show_strip && frame.categories_focused;
-    draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
+    let visible_query = draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
 
     let mut bottom = surface_height;
     let mut targets = SearchTargets {
@@ -169,6 +172,7 @@ pub(crate) fn draw_with_targets(
             top: field_y,
             bottom: (field_y + FIELD_HEIGHT).min(surface_height),
             width: text_width,
+            visible_query,
         }),
         ..SearchTargets::default()
     };
@@ -224,7 +228,13 @@ pub(crate) fn draw_with_targets(
     )
 }
 
-fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focused: bool) {
+fn draw_field(
+    canvas: &mut Canvas,
+    frame: &SearchFrame,
+    y: i32,
+    width: i32,
+    focused: bool,
+) -> Range<usize> {
     canvas.fill(MARGIN, y, width, FIELD_HEIGHT, ColorRole::Surface);
     let border = if focused {
         ColorRole::Focus
@@ -232,9 +242,9 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focu
         ColorRole::Border
     };
     canvas.frame(MARGIN, y, width, FIELD_HEIGHT, border);
-    let (x, room) = (MARGIN + 5, width - 12);
+    let (x, room) = (FIELD_TEXT_LEFT, width - 12);
     let text_y = y + 5;
-    let (before, after) = around_caret(&frame.query, frame.caret, room);
+    let (caret_offset, before, after) = around_caret(&frame.query, frame.caret, room);
     let caret = x + width_of(before);
     canvas.text(x, text_y, before, ColorRole::TextPrimary);
     canvas.text(caret, text_y, after, ColorRole::TextPrimary);
@@ -245,6 +255,7 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focu
     if focused && room > 0 {
         canvas.fill(caret, y + 4, 1, FIELD_HEIGHT - 8, ColorRole::TextPrimary);
     }
+    (caret_offset - before.len())..(caret_offset + after.len())
 }
 
 /// Draws the categories on one line. Where they do not all fit, the line starts
@@ -330,13 +341,27 @@ pub(crate) struct SearchFieldTarget {
     top: i32,
     bottom: i32,
     width: i32,
+    visible_query: Range<usize>,
 }
 
 #[cfg(all(unix, feature = "linux-product-entry"))]
 impl SearchFieldTarget {
-    pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
-        (MARGIN..MARGIN + self.width).contains(&i32::from(x))
-            && (self.top..self.bottom).contains(&i32::from(y))
+    pub(crate) fn caret_at(&self, query: &str, x: u16, y: u16) -> Option<usize> {
+        let (x, y) = (i32::from(x), i32::from(y));
+        if !(MARGIN..MARGIN + self.width).contains(&x) || !(self.top..self.bottom).contains(&y) {
+            return None;
+        }
+
+        let visible = query.get(self.visible_query.clone())?;
+        let mut left = FIELD_TEXT_LEFT;
+        for (offset, character) in visible.char_indices() {
+            let advance = glyph(character).advance;
+            if x < left + advance / 2 {
+                return Some(self.visible_query.start + offset);
+            }
+            left += advance;
+        }
+        Some(self.visible_query.end)
     }
 }
 
@@ -592,7 +617,7 @@ fn fitting_start(value: &str, width: i32) -> &str {
 
 /// The parts of a one-line field to show before and after the caret: as much as
 /// fits, with some of the text after the caret where there is any.
-fn around_caret(text: &str, caret: usize, room: i32) -> (&str, &str) {
+fn around_caret(text: &str, caret: usize, room: i32) -> (usize, &str, &str) {
     let mut caret = caret.min(text.len());
     while !text.is_char_boundary(caret) {
         caret -= 1;
@@ -600,7 +625,7 @@ fn around_caret(text: &str, caret: usize, room: i32) -> (&str, &str) {
     let (before, after) = text.split_at(caret);
     let ahead = width_of(after).min(room / 3);
     let before = fitting_end(before, room - ahead);
-    (before, fitting_start(after, room - width_of(before)))
+    (caret, before, fitting_start(after, room - width_of(before)))
 }
 
 /// The longest end of `value` that fits in `width`.
