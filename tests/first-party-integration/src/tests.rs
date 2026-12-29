@@ -1634,38 +1634,68 @@ fn wayback_keeps_separate_prewrite_versions_for_one_files_resource() {
 fn failed_files_operation_is_recorded_as_failure_without_success_wording() {
     let host = IntegratedHost::new().unwrap();
     let source = Location::parse("source.txt").unwrap();
+    let destination = Location::parse("occupied.txt").unwrap();
     {
         let mut files = host.files.lock().unwrap();
         insert_preview_file(files.provider_mut(), source.as_str(), b"source").unwrap();
         insert_preview_file(files.provider_mut(), "occupied.txt", b"destination").unwrap();
     }
 
-    let error = {
+    let (error, source_id, destination_id) = {
         let mut files = host.files.lock().unwrap();
         let entry = files.metadata(&source).unwrap();
-        files
+        let destination_entry = files.metadata(&destination).unwrap();
+        let source_id = entry.id;
+        let error = files
             .rename(
                 &entry,
                 &FileName::parse("occupied.txt").unwrap(),
                 FilesActor::User,
             )
-            .unwrap_err()
+            .unwrap_err();
+        (error, source_id, destination_entry.id)
     };
     assert_eq!(error.kind, nagi_files::FilesErrorKind::Conflict);
 
+    {
+        let mut files = host.files.lock().unwrap();
+        assert_eq!(files.metadata(&source).unwrap().id, source_id);
+        assert_eq!(files.metadata(&destination).unwrap().id, destination_id);
+        assert_eq!(files.read_file(&source).unwrap(), b"source");
+        assert_eq!(files.read_file(&destination).unwrap(), b"destination");
+    }
+
     let failed_en = host.search("An operation failed", Locale::EnUs).unwrap();
-    assert!(failed_en.results.iter().any(|result| {
-        result.provider_id.as_str() == "activity"
-            && result.title == "An operation failed"
-            && result.subtitle.as_deref() == Some("failed")
-            && matches!(result.action, Some(TypedAction::OpenActivityEvent { .. }))
-    }));
+    let english = failed_en
+        .results
+        .iter()
+        .filter(|result| {
+            result.provider_id.as_str() == "activity" && result.title == "An operation failed"
+        })
+        .collect::<Vec<_>>();
+    let [english] = english.as_slice() else {
+        panic!("expected one failed Activity result");
+    };
+    assert_eq!(english.subtitle.as_deref(), Some("failed"));
+    assert!(matches!(
+        english.action,
+        Some(TypedAction::OpenActivityEvent { .. })
+    ));
+
     let failed_ja = host.search("操作に失敗しました", Locale::JaJp).unwrap();
-    assert!(failed_ja.results.iter().any(|result| {
-        result.provider_id.as_str() == "activity"
-            && result.title == "操作に失敗しました"
-            && result.subtitle.as_deref() == Some("失敗")
-    }));
+    let japanese = failed_ja
+        .results
+        .iter()
+        .filter(|result| {
+            result.provider_id.as_str() == "activity" && result.title == "操作に失敗しました"
+        })
+        .collect::<Vec<_>>();
+    let [japanese] = japanese.as_slice() else {
+        panic!("expected one Japanese failed Activity result");
+    };
+    assert_eq!(japanese.identity, english.identity);
+    assert_eq!(japanese.action, english.action);
+    assert_eq!(japanese.subtitle.as_deref(), Some("失敗"));
     assert!(host
         .search("Moved an item", Locale::EnUs)
         .unwrap()
