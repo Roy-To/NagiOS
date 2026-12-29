@@ -7,6 +7,7 @@ key presses, keeps a PNG of every stage and then reads the Data image itself
 on-disk text is what the user typed.
 
 Scenarios:
+  notes-activity  open an edited note from Home and verify its stored target.
   files-move  duplicate a folder, then move the copy and verify its inode on
               the same Data disk after reopening the app.
   files-search-consent  check trusted Desktop confirmation across Files launches.
@@ -57,6 +58,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from activity_notes_readback import check_saved_activity, notes_activity_observations
 from main_image_data import DataError, DataView, read_data, read_files_inodes, repairs
 from main_image_evidence import evidence
 from run_main_image_flow import (
@@ -1270,6 +1272,66 @@ def fast_typing(s: Scenario) -> dict[str, bool]:
     return checks
 
 
+def notes_activity(s: Scenario) -> dict[str, bool]:
+    """Open an edited note from Home while a different note is newest."""
+    title = "Activity target"
+    original = "original body"
+    edited_body = "edited activity body"
+    comparison_title = "Comparison note"
+    guest = s.boot()
+
+    def stable(name: str, description: str) -> bytes:
+        filename = f"{len(s.steps) + 1:02d}-{name}.png"
+        image = guest.settle(s.output / filename, require_stable=True)
+        s.steps.append({"step": description, "screen": filename,
+                        "sha256": hashlib.sha256(image).hexdigest()})
+        return image
+
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock-activity")
+        guest.keys("ret")
+        stable("notes-initial", "Opened Notes")
+        s.note(guest, title, original, first=True)
+        stable("notes-original", "Saved original Notes body")
+        guest.keys("tab")
+        guest.pause()
+        s.replace(guest, original, edited_body)
+        guest.keys("ret")
+        stable("notes-edited", "Saved the edited Notes body")
+
+        # A new note's first save does not append an edit to Activity.
+        guest.keys("n")
+        guest.pause()
+        guest.type(comparison_title)
+        guest.keys("ret")
+        comparison = stable("notes-comparison", "Saved the newer comparison note")
+        guest.keys("down")
+        edited = stable("notes-target", "Manually selected the edited target")
+        guest.keys("esc")
+        guest.pause()
+        guest.move_pointer(*flow.DESKTOP_TILES["home"])
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+        stable("activity-home", "Opened Home")
+        guest.keys("tab")
+        stable("activity-empty-search", "Opened Home Search")
+        guest.type("activity")
+        stable("activity-query", "Searched explicitly for Activity")
+        guest.keys("down")
+        search = stable("activity-selection", "Selected the Activity result")
+        guest.keys("ret")
+        opened = stable("activity-result", "Opened the selected Activity target")
+    finally:
+        guest.stop()
+
+    return notes_activity_observations(
+        edited_note=edited, comparison_note=comparison, search_before_selection=search,
+        opened_from_activity=opened,
+        saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
+    )
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -1293,6 +1355,7 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "files-move": files_move, "files-search-consent": files_search_consent,
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
+    "notes-activity": notes_activity,
 }
 
 
@@ -1358,7 +1421,11 @@ def main() -> None:
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--source", help="expected bundle source commit for a pinned run")
+    parser.add_argument("--public-result", action="store_true",
+                        help="write a fixed-field Notes Activity result for artifact upload")
     args = parser.parse_args()
+    if args.public_result and args.scenario != "notes-activity":
+        parser.error("--public-result requires --scenario notes-activity")
     args.output.mkdir(mode=0o700)
     expected_source = args.source or os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
@@ -1366,8 +1433,26 @@ def main() -> None:
     result = run_scenario(
         args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
     )
-    print(json.dumps({key: result.get(key)
-                      for key in ("scenario", "locale", "passed", "checks", "error")}))
+    if args.public_result:
+        checks = result.get("checks", {})
+        fields = {
+            "scope": "development_guest",
+            "scenario": "notes-activity",
+            "locale": args.locale,
+            "source": result.get("source") if result.get("source") == expected_source else None,
+            "release_accepted": False,
+            "passed": result.get("passed") is True,
+            "checks": {key: checks.get(key) is True for key in (
+                "Activity target matches the saved edited Notes object",
+                "edited and comparison Notes screens differ",
+                "Activity search differs from both Notes screens",
+                "Activity opens the edited Notes screen",
+            )},
+        }
+        (args.output / "public-result.json").write_text(json.dumps(fields, indent=2) + "\n")
+    else:
+        print(json.dumps({key: result.get(key)
+                          for key in ("scenario", "locale", "passed", "checks", "error")}))
     sys.exit(exit_code(args.scenario, result))
 
 
