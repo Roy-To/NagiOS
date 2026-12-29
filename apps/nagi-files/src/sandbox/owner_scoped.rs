@@ -2982,7 +2982,8 @@ mod tests {
                     root,
                     owner_grants(&[CapabilityRight::Read, CapabilityRight::Delete]),
                     |files| {
-                        let (entry, durable_id) = files.observe_durable_resource(&original).unwrap();
+                        let (entry, durable_id) =
+                            files.observe_durable_resource(&original).unwrap();
                         let trash = files.trash(&entry, Actor::User).unwrap().0;
                         (trash.id, durable_id)
                     },
@@ -3018,7 +3019,10 @@ mod tests {
                         assert_eq!(restored.child_location(), fallback);
                         assert_eq!(restored.id, id);
                         assert_eq!(
-                            reopened.verify_durable_resource(&fallback, durable_id).unwrap().id,
+                            reopened
+                                .verify_durable_resource(&fallback, durable_id)
+                                .unwrap()
+                                .id,
                             restored.id,
                         );
                         assert_eq!(
