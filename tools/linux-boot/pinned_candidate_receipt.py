@@ -11,7 +11,7 @@ from main_image_evidence import (
     require_profile_settings,
 )
 
-from package_inventory_observation import require_inventory_readback
+from package_inventory_observation import SDK_SAMPLE_PACKAGE, require_inventory_readback
 
 ARTIFACTS = {*BUNDLE_FILES, "init"}
 OUTCOMES = ("success", "failed")
@@ -37,6 +37,10 @@ def begin(directory, candidate, workflow, run, attempt):
                "run_id": run, "run_attempt": attempt, "state": "started"}
     write(directory / "started.json", receipt)
     return receipt
+
+
+def package_digests(observation):
+    return {field: observation[field] for field in ("signed_package_sha256", "executable_sha256")}
 
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
@@ -138,6 +142,11 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                     or sample["executable_sha256"] != build.get("sdk_sample_executable_sha256")
                     or sample["no_undeclared_grant"] is not True or sample["retired"] is not True):
                 raise ValueError("SDK sample evidence does not match the installed and retired executable")
+            if "system_packages" in build:
+                packages = build["system_packages"]
+                sample_digests = package_digests(sample)
+                if not isinstance(packages, dict) or packages.get(f"{SDK_SAMPLE_PACKAGE}.xapp") != sample_digests:
+                    raise ValueError("SDK sample evidence differs from its System build record")
             receipt.update(scope=result["scope"], boot_media=result["boot_media"],
                            guest_flows={"sdk-sample": True}, sdk_sample=sample)
         write(directory / "completed.json", receipt)
@@ -241,6 +250,13 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 elif initial != reference_inventory:
                     raise ValueError("package inventory differs across input routes or locales")
             observations[locale] = report
+        if "system_packages" in build:
+            observed_packages = {
+                f"{identifier.removeprefix('org.nagi.')}.xapp": package_digests(entry)
+                for identifier, entry in reference_inventory.items()
+            }
+            if build["system_packages"] != observed_packages:
+                raise ValueError("package inventory differs from its System build record")
         receipt["package_inventory"] = observations
         if bootstrap_recovery:
             if any(result.get("package_bootstrap_recovered") is not True for result in flows.values()):
