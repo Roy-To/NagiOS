@@ -25,6 +25,14 @@ IDENTITY = {"source": SOURCE, "artifacts": {
 }}
 
 
+def reboot_frame_digests():
+    return {
+        f"{boot}-{stage}": hashlib.sha256(f"{boot}-{stage}".encode()).hexdigest()
+        for boot in ("initial_boot", "same_data_reboot")
+        for stage in ("confirm", "allow-focused", "confirm-closed", "match")
+    }
+
+
 def delete_confirmation_frame(target, *, approve=False):
     pixels = bytearray(b"\xff" * 320 * 200 * 3)
     ink = bytes((25, 37, 43))
@@ -155,6 +163,71 @@ def search_reply_frame(*lines):
     return b"P6\n320 200\n255\n" + pixels
 
 class FilesSearchConsentTests(unittest.TestCase):
+    def test_pixel_evidence_records_the_exact_saved_capture(self):
+        frame = search_prompt_frame()
+        guest = Mock()
+
+        def save_capture(path, *, expected_frame, accept_unchanged):
+            self.assertTrue(accept_unchanged and expected_frame(frame))
+            path.write_bytes(frame)
+            return frame
+
+        guest.settle.side_effect = save_capture
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            scenario = scenarios.Scenario(output, output, "en")
+            self.assertEqual(
+                scenario.shot(guest, "confirm", "Confirmation",
+                              expected_frame=scenarios.files_search_prompt),
+                frame,
+            )
+            filename = "01-confirm.ppm"
+            self.assertEqual((output / filename).read_bytes(), frame)
+            self.assertEqual(scenario.steps, [{
+                "step": "Confirmation", "screen": filename,
+                "sha256": hashlib.sha256(frame).hexdigest(),
+            }])
+
+    def test_capture_waits_for_the_expected_stable_focus_or_times_out(self):
+        old_focus = search_prompt_frame()
+        new_focus = search_prompt_frame(156)
+        for frames, should_match in (([old_focus] * 4 + [new_focus] * 4, True),
+                                     ([old_focus] * 8, False)):
+            with self.subTest(should_match=should_match), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                scenario = scenarios.Scenario(output, output, "en")
+                guest = object.__new__(scenarios.Guest)
+                guest.last = old_focus
+                captures = iter(frames)
+                elapsed = 0.0
+
+                def screen(path):
+                    frame = next(captures, old_focus)
+                    path.write_bytes(frame)
+                    return frame
+
+                def sleep(delay):
+                    nonlocal elapsed
+                    elapsed += delay
+
+                def goal(frame):
+                    return scenarios.files_search_prompt(frame, allow_focused=True)
+
+                with (patch.object(guest, "screen", side_effect=screen),
+                      patch.object(scenarios.flow.time, "sleep", side_effect=sleep),
+                      patch.object(scenarios.flow.time, "monotonic", side_effect=lambda: elapsed)):
+                    if should_match:
+                        image = scenario.shot(guest, "allow-focused", "Confirmation", expected_frame=goal)
+                        self.assertEqual(image, new_focus)
+                        self.assertEqual((output / "01-allow-focused.ppm").read_bytes(), image)
+                        self.assertEqual(scenario.steps[0]["sha256"], hashlib.sha256(image).hexdigest())
+                        self.assertEqual(elapsed, 3)
+                    else:
+                        with self.assertRaisesRegex(scenarios.FlowError, "capture deadline"):
+                            scenario.shot(guest, "allow-focused", "Confirmation", expected_frame=goal)
+                        self.assertEqual(elapsed, 20)
+                        self.assertEqual(scenario.steps, [])
+
     def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
@@ -228,14 +301,37 @@ class FilesSearchConsentTests(unittest.TestCase):
         matched = search_reply_frame((heading, "Top search results"), (heading + 12, "m23-reboot"))
         for guest in (started, reopened):
             guest.boot_media.return_value = ["system", "data"]
-            guest.ppm_frame.side_effect = [
-                search_prompt_frame(), search_prompt_frame(156), matched, matched,
-            ]
-        return fixture, started, reopened, matched
+            guest.process.returncode = 0
+            guest.ppm_frame.side_effect = AssertionError("must judge the saved frame")
+        frames = {
+            f"{phase}-{stage}": frame
+            for phase in ("initial_boot", "same_data_reboot")
+            for stage, frame in (
+                ("confirm", search_prompt_frame()),
+                ("allow-focused", search_prompt_frame(156)),
+                ("confirm-closed", matched),
+                ("match", matched),
+            )
+        }
+        def saved_frame(guest, name, step, *, expected_frame=None):
+            frame = frames.get(name, b"")
+            if expected_frame is not None and not expected_frame(frame):
+                raise scenarios.FlowError("screen did not settle before the capture deadline")
+            return frame
+
+        fixture.shot.side_effect = saved_frame
+        return fixture, started, reopened, matched, frames
 
     def test_reboot_requires_new_consent_and_reads_the_persisted_name(self):
-        fixture, started, reopened, _ = self.reboot_fixture()
-        self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        fixture, started, reopened, _, _ = self.reboot_fixture()
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]) as readback:
+            self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        self.assertEqual(readback.call_count, 2)
+        validated = [call.kwargs["expected_frame"] for call in fixture.shot.call_args_list
+                     if "expected_frame" in call.kwargs]
+        self.assertEqual(len(validated), 8)
+        self.assertTrue(all(callable(predicate) for predicate in validated))
         fixture.register.assert_called_once_with(started)
         self.assertEqual(fixture.boot.call_count, 2)
         self.assertEqual(fixture.verify_data_identity.call_count, 2)
@@ -244,19 +340,61 @@ class FilesSearchConsentTests(unittest.TestCase):
         self.assertEqual(fixture.info["Files consent reboot media"], {
             "initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"],
         })
+        self.assertEqual(
+            fixture.info["Files consent reboot frames"]["same_data_reboot-confirm"],
+            hashlib.sha256(search_prompt_frame()).hexdigest(),
+        )
 
     def test_reboot_recognizes_results_with_the_search_toolbar(self):
-        fixture, started, reopened, _ = self.reboot_fixture(search_controls=True)
-        self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        fixture, started, reopened, _, _ = self.reboot_fixture(search_controls=True)
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]):
+            self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
         for guest in (started, reopened):
             guest.stop.assert_called_once_with()
 
     def test_reboot_rejects_a_result_before_fresh_consent(self):
-        fixture, _, reopened, matched = self.reboot_fixture()
-        reopened.ppm_frame.side_effect = [matched]
-        with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
-            scenarios.files_search_consent_reboot(fixture)
+        fixture, _, reopened, matched, frames = self.reboot_fixture()
+        frames["same_data_reboot-confirm"] = matched
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", return_value=view):
+            with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
+                scenarios.files_search_consent_reboot(fixture)
         reopened.stop.assert_called_once_with()
+
+    def test_reboot_rejects_guest_exit_failure_before_reading_stopped_data(self):
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        for phase, successful_boots, status in (
+            ("initial_boot", 0, -9),
+            ("same_data_reboot", 1, 1),
+        ):
+            with self.subTest(phase=phase):
+                fixture, started, reopened, _, _ = self.reboot_fixture()
+                failed_guest = (started, reopened)[successful_boots]
+                failed_guest.process.returncode = status
+                with patch.object(scenarios, "read_files_inodes", return_value=view) as readback:
+                    with self.assertRaisesRegex(scenarios.FlowError, phase + " did not stop cleanly"):
+                        scenarios.files_search_consent_reboot(fixture)
+                failed_guest.stop.assert_called_once_with()
+                self.assertEqual(fixture.verify_data_identity.call_count, successful_boots)
+                self.assertEqual(readback.call_count, successful_boots)
+                self.assertEqual(fixture.boot.call_count, successful_boots + 1)
+                self.assertEqual(fixture.info, {})
+
+    def test_reboot_rejects_a_different_saved_files_identity(self):
+        initial = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        for second in (
+            FilesInodeView(initial.profile_root, initial.entries, bytes([2]) * 16),
+            FilesInodeView(("profile_demo", 10, 21), initial.entries, initial.filesystem_uuid),
+            FilesInodeView(initial.profile_root, {"m23-reboot": 31}, initial.filesystem_uuid),
+            FilesInodeView(initial.profile_root, {}, initial.filesystem_uuid),
+        ):
+            with self.subTest(second=second):
+                fixture, _, reopened, _, _ = self.reboot_fixture()
+                with patch.object(scenarios, "read_files_inodes", side_effect=[initial, second]):
+                    with self.assertRaisesRegex(scenarios.DataError, "Files consent reboot fixture"):
+                        scenarios.files_search_consent_reboot(fixture)
+                reopened.stop.assert_called_once_with()
 
     def test_rejects_an_empty_result_when_the_query_text_is_visible(self):
         empty = search_reply_frame((82, "m23-seed"), (134, "Top search results"))
@@ -302,10 +440,13 @@ class FilesPublicResultTests(unittest.TestCase):
                     "passed": True, "release_accepted": False,
                     "checks": dict.fromkeys(names, True),
                     "info": {"private": "/tmp/private-fixture.raw"},
-                    "recorded": {"Files consent reboot media": {
-                        "initial_boot": ["system", "data"],
-                        "same_data_reboot": ["system", "data"],
-                    }},
+                    "recorded": {
+                        "Files consent reboot media": {
+                            "initial_boot": ["system", "data"],
+                            "same_data_reboot": ["system", "data"],
+                        },
+                        "Files consent reboot frames": reboot_frame_digests(),
+                    },
                 }
                 public = scenarios.files_public_result(scenario, SOURCE, raw)
                 self.assertTrue(public["passed"])
@@ -346,13 +487,19 @@ class FilesPublicResultTests(unittest.TestCase):
     def test_consent_reboot_projection_requires_both_boots_and_the_fixed_source(self):
         scenario = "files-search-consent-reboot"
         media = {"initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"]}
+        digests = reboot_frame_digests()
         raw = {"scope": "development_guest", "scenario": scenario, "source": SOURCE,
                "passed": True, "release_accepted": False,
                "checks": dict.fromkeys(scenarios.FILES_PUBLIC_CHECKS[scenario], True),
-               "recorded": {"Files consent reboot media": media, "private": "/tmp/fixture.raw"}}
+               "recorded": {
+                   "Files consent reboot media": media,
+                   "Files consent reboot frames": digests,
+                   "private": "/tmp/fixture.raw",
+               }}
         public = scenarios.files_public_result(scenario, SOURCE, raw)
         self.assertTrue(public["passed"])
         self.assertEqual(public["boot_media"], media)
+        self.assertEqual(public["frame_sha256"], digests)
         self.assertNotIn("fixture.raw", json.dumps(public))
         for invalid in ({"initial_boot": ["system", "data"]},
                         {**media, "same_data_reboot": ["system", "/tmp/fixture.raw"]}):
@@ -363,6 +510,16 @@ class FilesPublicResultTests(unittest.TestCase):
             self.assertNotIn("fixture.raw", json.dumps(public))
         raw["recorded"]["Files consent reboot media"] = media
         self.assertFalse(scenarios.files_public_result(scenario, "2" * 40, raw)["passed"])
+        missing_second_confirmation = dict(digests)
+        missing_second_confirmation.pop("same_data_reboot-confirm")
+        for invalid in (None, missing_second_confirmation, {**digests, "extra": "1" * 64},
+                        {**digests, "same_data_reboot-confirm": "/tmp/fixture.raw"}):
+            with self.subTest(invalid=invalid):
+                raw["recorded"]["Files consent reboot frames"] = invalid
+                public = scenarios.files_public_result(scenario, SOURCE, raw)
+                self.assertFalse(public["passed"])
+                self.assertNotIn("frame_sha256", public)
+                self.assertNotIn("fixture.raw", json.dumps(public))
 
     def test_failure_diagnostics_and_unverified_source_are_not_public(self):
         scenario = "files-delete-confirmation"
