@@ -89,9 +89,13 @@ fn search_text(app: &AppDescriptor, locale: Locale) -> SearchText {
         .map(|other| app.display_name(&catalog, other))
         .filter(|name| *name != title)
         .collect();
-    if !named_by_manifest && app.localization_name_key == "app.terminal" {
-        // Keep the Japanese search term after both display names became Terminal.
-        tags.push("ターミナル".to_owned());
+    if !named_by_manifest {
+        let previous_name = match app.localization_name_key.as_str() {
+            "app.terminal" => Some("ターミナル"),
+            "app.notes" => Some("ノート"),
+            _ => None,
+        };
+        tags.extend(previous_name.map(str::to_owned));
     }
     SearchText {
         subtitle: (!shared_description).then(|| app.description(&catalog, locale)),
