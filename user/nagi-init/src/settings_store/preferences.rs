@@ -208,6 +208,12 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         Ok(self.changes.snapshot())
     }
 
+    /// Use only after a successful authorized refresh, so the focus value
+    /// and notification preference describe the same observed Profile.
+    pub(crate) fn observed_notification_focus(&self) -> Result<bool, PreferencesError> {
+        self.store.observed_notification_focus()
+    }
+
     pub(crate) fn changes_since(&mut self, cursor: Cursor) -> Result<Changes, PreferencesError> {
         self.refresh_preferences()?;
         Ok(self.changes.changes_since(cursor))
@@ -373,16 +379,7 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
         &self,
         fallback_locale: Locale,
     ) -> Result<Settings, PreferencesError> {
-        let (_, snapshot) = self
-            .observed
-            .current
-            .as_ref()
-            .ok_or(PreferencesError::ReloadRequired)?;
-        let saved = snapshot
-            .as_ref()
-            .map(|value| decode(&value.bytes))
-            .transpose()
-            .map_err(PreferencesError::Invalid)?;
+        let saved = self.observed_payload()?;
         let locale = saved
             .as_ref()
             .filter(|value| !value.invalid_locale)
@@ -397,6 +394,27 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
                 .and_then(|value| value.preferences.model_preference)
                 .unwrap_or(ModelPreference::Automatic),
         })
+    }
+
+    pub(crate) fn observed_notification_focus(&self) -> Result<bool, PreferencesError> {
+        Ok(self
+            .observed_payload()?
+            .is_some_and(|value| value.preferences.notification_focus))
+    }
+
+    fn observed_payload(
+        &self,
+    ) -> Result<Option<super::codec::DecodedSettings<'_>>, PreferencesError> {
+        let (_, snapshot) = self
+            .observed
+            .current
+            .as_ref()
+            .ok_or(PreferencesError::ReloadRequired)?;
+        snapshot
+            .as_ref()
+            .map(|value| decode(&value.bytes))
+            .transpose()
+            .map_err(PreferencesError::Invalid)
     }
 
     // A missing object precedes the first persisted revision (1). Callers use
