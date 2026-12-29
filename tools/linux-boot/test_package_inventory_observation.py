@@ -65,9 +65,11 @@ class PackageInventoryObservationTests(unittest.TestCase):
                     app = argv[2].removeprefix("cat /").removesuffix(".xapp")
                     return CompletedProcess(argv, 0, stdout=packages[app])
                 self.assertEqual(argv[:4], [str(tool), str(store), str(store.stat().st_uid), str(public)])
-                app = argv[-1].removeprefix("org.nagi.")
+                identifier, expected_count = argv[-2:]
+                self.assertEqual(expected_count, str(len(packages)))
+                app = identifier.removeprefix("org.nagi.")
                 return CompletedProcess(
-                    argv, 0, stdout=receipt(argv[-1], packages[app], hashlib.sha256(bytes(32)).hexdigest())
+                    argv, 0, stdout=receipt(identifier, packages[app], hashlib.sha256(bytes(32)).hexdigest())
                 )
 
             with patch("package_inventory_observation.read_data_tree", extracted), patch(
@@ -115,9 +117,11 @@ class PackageInventoryObservationTests(unittest.TestCase):
                 if argv[0] != str(tool):
                     return run_real(argv, **kwargs)
                 self.assertEqual((Path(argv[1]) / "package-digest-index.v1").read_bytes(), b"owner snapshot")
-                app = argv[-1].removeprefix("org.nagi.")
+                identifier, expected_count = argv[-2:]
+                self.assertEqual(expected_count, str(len(packages)))
+                app = identifier.removeprefix("org.nagi.")
                 return CompletedProcess(
-                    argv, 0, stdout=receipt(argv[-1], packages[app], hashlib.sha256(bytes(32)).hexdigest())
+                    argv, 0, stdout=receipt(identifier, packages[app], hashlib.sha256(bytes(32)).hexdigest())
                 )
 
             with patch("package_inventory_observation.subprocess.run", side_effect=run):

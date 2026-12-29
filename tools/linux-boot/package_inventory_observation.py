@@ -161,7 +161,8 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
                 if not package:
                     raise DataError(f"the fixed System package is absent: {identifier}")
                 receipt = subprocess.run(
-                    [str(receipt_tool), str(store), str(store.stat().st_uid), str(public_key), identifier],
+                    [str(receipt_tool), str(store), str(store.stat().st_uid), str(public_key),
+                     identifier, str(len(packages))],
                     check=True, capture_output=True, text=True, encoding="utf-8", timeout=20,
                 ).stdout
             except (subprocess.SubprocessError, UnicodeError) as error:
