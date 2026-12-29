@@ -298,12 +298,13 @@ where
     /// the authorized listing. The owner performs that check at the open.
     pub(crate) fn observe_current_durable_resource(
         &mut self,
+        start: &Location,
         location: &Location,
         expected: ResourceId,
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         self.with_operation(|service| {
             service.ensure_available()?;
-            service.authorize(CapabilityRight::Read, location)?;
+            service.authorize_search_path(start, location)?;
             service.provider.observe_current_durable_resource(location, expected)
         })
     }
@@ -332,12 +333,7 @@ where
     ) -> Result<FileEntry, FilesError> {
         self.with_operation(|service| {
             service.ensure_available()?;
-            let mut ancestor = location.parent();
-            while let Some(directory) = ancestor {
-                service.authorize(CapabilityRight::Enumerate, &directory)?;
-                ancestor = directory.parent();
-            }
-            service.authorize(CapabilityRight::Read, location)?;
+            service.authorize_search_path(&Location::root(), location)?;
             service.provider.verify_durable_resource(location, id)
         })
     }
@@ -1270,6 +1266,25 @@ where
         }
     }
 
+    fn authorize_search_path(
+        &self,
+        start: &Location,
+        location: &Location,
+    ) -> Result<(), FilesError> {
+        if location == start || !location.is_within(start) {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(location.clone()));
+        }
+        let mut ancestor = location.parent();
+        while let Some(directory) = ancestor {
+            self.authorize(CapabilityRight::Enumerate, &directory)?;
+            if directory == *start {
+                break;
+            }
+            ancestor = directory.parent();
+        }
+        self.authorize(CapabilityRight::Read, location)
+    }
+
     fn ensure_available(&self) -> Result<(), FilesError> {
         match self.provider.availability() {
             ProviderAvailability::Available => Ok(()),
@@ -1494,7 +1509,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .observe_current_durable_resource(&location, observed.id)
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
                 .unwrap_err()
                 .kind,
             FilesErrorKind::PermissionDenied
@@ -1522,10 +1537,10 @@ mod tests {
         );
         assert_eq!(
             service
-                .observe_current_durable_resource(&location, observed.id)
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
                 .unwrap_err()
                 .kind,
-            FilesErrorKind::ProviderUnavailable
+            FilesErrorKind::PermissionDenied
         );
         assert_eq!(
             service
@@ -1538,6 +1553,13 @@ mod tests {
             Location::root(),
             CapabilityRight::Enumerate,
         ));
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
         assert_eq!(
             service
                 .resolve_durable_search_hit(&location, DurableResourceId(1))
