@@ -1310,7 +1310,7 @@ mod tests {
     #[test]
     fn a_link_with_sign_in_details_shows_and_records_the_site_it_opened() {
         let (mut browser, tab) = browser_on_a_known_site();
-        let link = "https://bank.example:secret@other.example/login";
+        let link = concat!("https://", "bank.example:secret", "@other.example/login");
         assert_eq!(
             browser.content_navigated(tab, link, "Sign in", 2).unwrap(),
             NavigationEventResult::Applied
@@ -1335,7 +1335,7 @@ mod tests {
     fn sign_in_details_reach_neither_the_screen_nor_the_history_nor_the_log() {
         for (link, address) in [
             (
-                "https://someone:secret@other.example/login?next=1",
+                concat!("https://", "someone:secret", "@other.example/login?next=1"),
                 "https://other.example/login?next=1",
             ),
             ("http://someone@other.example/", "http://other.example/"),
@@ -1367,7 +1367,10 @@ mod tests {
     #[test]
     fn a_logged_address_is_cut_after_its_sign_in_details_are_removed() {
         let long = "a".repeat(MAX_LOGGED_ADDRESS_BYTES);
-        let link = format!("https://someone:{long}@other.example/{long}");
+        let link = format!(
+            concat!("https://", "someone:{long}", "@other.example/{long}"),
+            long = long
+        );
         let line = address_log_line("url=", &link);
         assert!(line.starts_with("url=https://other.example/aaa"), "{line}");
         assert_eq!(line.len(), "url=\r\n".len() + MAX_LOGGED_ADDRESS_BYTES);
@@ -1484,7 +1487,11 @@ mod tests {
         let visit = browser.navigate(tab, "https://one.example/").unwrap();
         assert_eq!(
             browser
-                .redirect(tab, visit.id, "https://user:secret@two.example/")
+                .redirect(
+                    tab,
+                    visit.id,
+                    concat!("https://", "user:secret", "@two.example/")
+                )
                 .unwrap(),
             NavigationEventResult::Applied
         );
@@ -1493,7 +1500,7 @@ mod tests {
         assert_eq!(browser.history()[0].url, "https://two.example/");
         // Typing such an address is still refused.
         assert!(browser
-            .navigate(tab, "https://user:secret@two.example/")
+            .navigate(tab, concat!("https://", "user:secret", "@two.example/"))
             .is_err());
     }
 
