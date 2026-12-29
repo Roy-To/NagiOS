@@ -13,7 +13,7 @@ use crate::{
 };
 
 pub const MAX_REQUEST: usize = 8192;
-pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+pub use crate::search::MAX_SEARCH_QUERY_BYTES;
 pub const MAX_REPLY: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -5,6 +5,8 @@ use crate::{
     FilesystemProvider, Location, ResourceId,
 };
 
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchRecord {
     pub resource_id: ResourceId,
@@ -70,6 +72,9 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
         let query = normalize_search_text(query);
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
