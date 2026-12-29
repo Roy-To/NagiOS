@@ -265,6 +265,15 @@ pub(crate) fn commit_frame_length(document: String) -> io::Result<usize> {
 /// Execute exactly one request. The caller owns the C1 gate around this
 /// dispatch; each NoteStore method performs one complete storage operation.
 pub fn dispatch(store: &impl NoteStore, request: Request) -> Reply {
+    dispatch_observing_commit(store, request, |_, _| {})
+}
+
+/// Observe a successful commit after the store operation has returned.
+pub fn dispatch_observing_commit(
+    store: &impl NoteStore,
+    request: Request,
+    committed: impl FnOnce(u64, &crate::NoteDocument),
+) -> Reply {
     match request {
         Request::List { include_deleted } => match store.list(include_deleted) {
             Ok(notes) => Reply::Listed {
@@ -301,9 +310,12 @@ pub fn dispatch(store: &impl NoteStore, request: Request) -> Reply {
                 note
             });
             match candidate.and_then(|note| store.commit(&note, expected_revision)) {
-                Ok(note) => Reply::Committed {
-                    document: encode_stored(&note),
-                },
+                Ok(note) => {
+                    committed(expected_revision, &note);
+                    Reply::Committed {
+                        document: encode_stored(&note),
+                    }
+                }
                 Err(error) => rejected(error),
             }
         }

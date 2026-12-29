@@ -250,6 +250,7 @@ name = "nagi-app-context-contract"
 version = "0.1.0"
 dependencies = [
  "nagi-model",
+ "nagi-persistence-contract",
 ]
 
 [[package]]

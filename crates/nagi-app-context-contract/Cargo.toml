@@ -6,5 +6,6 @@ publish = false
 
 [dependencies]
 nagi-model = { path = "../nagi-model" }
+nagi-persistence-contract = { path = "../nagi-persistence-contract" }
 
 [workspace]

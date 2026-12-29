@@ -8,6 +8,8 @@
 //! The lock is held only to look at the state or to change it, never while
 //! checking an app, using the channel or waiting for anything else.
 
+#[cfg(feature = "linux-notes-app")]
+use nagi_model::ObjectId;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,13 @@ const DELIVERY_GRACE: Duration = Duration::from_millis(100);
 /// How long Home may take to exit after the answer was written.
 const EXIT_LIMIT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in super::super) enum Destination {
+    App(String),
+    #[cfg(feature = "linux-notes-app")]
+    Note(ObjectId),
+}
+
 /// `App` is the launch thread's own name for an app. The ID that Home sent goes
 /// no further than the check.
 enum State<App> {
@@ -25,7 +34,7 @@ enum State<App> {
     /// The launch thread has to check this ID.
     Asked {
         number: u64,
-        id: String,
+        destination: Destination,
     },
     Refused {
         number: u64,
@@ -86,15 +95,21 @@ impl<App: Copy> Choice<App> {
 
     // The thread that answers Home.
 
-    /// Asks the launch thread to check `id`. `None` once a choice was held or
+    /// Asks the launch thread to check the destination. `None` once a choice was held or
     /// dropped; the caller then ends without an answer.
-    pub(crate) fn ask(&self, id: String) -> Option<u64> {
+    pub(crate) fn ask(&self, destination: Destination) -> Option<u64> {
         let mut state = self.lock();
         if !matches!(state.1, State::Idle) {
             return None;
         }
         let number = state.0.checked_add(1)?;
-        *state = (number, State::Asked { number, id });
+        *state = (
+            number,
+            State::Asked {
+                number,
+                destination,
+            },
+        );
         Some(number)
     }
 
@@ -175,9 +190,12 @@ impl<App: Copy> Choice<App> {
     // The launch thread.
 
     /// The ID to check now, with the number to answer it by.
-    pub(crate) fn question(&self) -> Option<(u64, String)> {
+    pub(crate) fn question(&self) -> Option<(u64, Destination)> {
         match &self.lock().1 {
-            State::Asked { number, id } => Some((*number, id.clone())),
+            State::Asked {
+                number,
+                destination,
+            } => Some((*number, destination.clone())),
             _ => None,
         }
     }

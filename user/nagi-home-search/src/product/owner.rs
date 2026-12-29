@@ -36,6 +36,7 @@ pub(super) type Answer = io::Result<HomeResult>;
 pub(super) enum Event {
     /// The registry now has the list, or has none to give.
     AppsSettled,
+    ActivitySettled(Option<u64>),
     Opened,
     NotOpened(AppId),
 }
@@ -48,6 +49,7 @@ struct Request {
 #[derive(Clone, Copy)]
 enum Waiting {
     Apps,
+    Activity,
     Open(AppId),
 }
 
@@ -166,6 +168,24 @@ impl OwnerLink {
         asked
     }
 
+    pub(super) fn ask_for_activity(&mut self) -> bool {
+        self.ask(
+            HomeOperation::LatestActivity,
+            Instant::now() + LIST_LIMIT,
+            Waiting::Activity,
+        )
+    }
+
+    pub(super) fn ask_to_open_activity(&mut self, event_id: u64) -> bool {
+        let asked = self.ask(
+            HomeOperation::OpenActivity { event_id },
+            Instant::now() + OPEN_LIMIT,
+            Waiting::Open(AppId::from_identifier(b"org.nagi.notes")),
+        );
+        self.open_unanswered |= asked;
+        asked
+    }
+
     fn ask(&mut self, operation: HomeOperation, deadline: Instant, waiting: Waiting) -> bool {
         let request = Request {
             operation,
@@ -188,6 +208,13 @@ impl OwnerLink {
             self.requests = None;
         }
         // The channel lets through only an answer that fits the request.
+        if matches!(waiting, Some(Waiting::Activity)) {
+            let event = match answer {
+                Ok(HomeResult::LatestNotesEdit { event_id }) => Some(event_id),
+                _ => None,
+            };
+            return Event::ActivitySettled(event);
+        }
         let Some(Waiting::Open(app_id)) = waiting else {
             if let Ok(HomeResult::Apps { apps }) = answer {
                 if let (Ok(apps), Ok(mut known)) = (registered_apps(&apps), self.apps.0.lock()) {
