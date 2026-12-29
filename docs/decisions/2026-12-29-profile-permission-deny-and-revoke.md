@@ -1,0 +1,30 @@
+# Profile-owned permission denial and revocation
+
+Status: Proposed for M28.06.
+
+The authenticated Desktop owner should persist explicit denials and revocations
+of existing allows in a dedicated snapshot held by the existing Profile owner.
+It derives the principal, registered capability, and scope from the live Session
+and the existing operation. The application cannot select the Profile or snapshot
+object. The operations do not grant permissions or change an application
+declaration.
+
+Revoke an allow only if the grant ID, principal, capability, and scope match
+within the same store transaction. Keep the exact scope comparison so a request
+for a child resource cannot revoke an allow covering a parent. Leave explicit
+denials intact. Keep the existing versioned policy document and its validation.
+The old caller-facing permission contract remains unchanged until the owner
+and normal authorization path are wired together.
+
+The Profile owner must distinguish an unapplied write from an unknown result.
+If publication may have succeeded but durability is unconfirmed, withhold
+success and refuse authorization from that store until safe readback is
+established. A visible snapshot alone does not confirm parent directory sync.
+An older system without this owner path cannot enforce the new decisions.
+Keep the dedicated snapshot intact and require a compatible system to reopen
+it. Reverting cannot be counted as satisfying the restart guarantee.
+
+The first implementation slice supplies the exact-match revoke transaction.
+Acceptance also requires a fixed Linux image to demonstrate an allowed
+control request, explicit denial and revocation, continued refusal after a
+restart on the same Data, and isolation from a different Profile.
