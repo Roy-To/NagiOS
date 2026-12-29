@@ -246,7 +246,7 @@ fn desktop_with_paused_autosave(
     let before_edit = Instant::now();
     let starting = thread::spawn(move || desktop(stream));
     let session = thread::spawn(move || {
-        run_surface_session(app, LOCALES[0], Some(store), None, || before_edit)
+        run_surface_session(app, LOCALES[0], Some(store), None, None, || before_edit)
     });
     (starting.join().unwrap(), session)
 }

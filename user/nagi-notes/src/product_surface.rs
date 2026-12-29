@@ -30,6 +30,7 @@ use nagi_ui::{
 };
 
 use crate::{
+    owner_channel::OwnerChannelNoteStore,
     surface::{NotesRgbaFrame, NotesSurfaceAdapter, NotesSurfaceError},
     BlockKind, Clock, Locale, Localizer, NoteDocument, NoteStore, NoteSummary, ObjectId,
     SystemClock,
@@ -53,6 +54,7 @@ const INPUT_KEY_NEW_NOTE: u16 = 49;
 /// The letter that opens the trash, and leaves it again.
 const TRASH_KEY: u8 = b't';
 const INPUT_KEY_TRASH: u16 = 20;
+const INPUT_KEY_PREVIOUS_REVISION: u16 = 19;
 // The release Desktop numbers surface buttons separately from evdev.
 const SURFACE_PRIMARY_BUTTON: u16 = 1;
 const POINTER_CONTROL_HEIGHT: i32 = 12;
@@ -98,7 +100,7 @@ pub fn run_product_surface_session_with_store(
     locale: Locale,
     store: Option<Arc<dyn NoteStore>>,
 ) -> io::Result<()> {
-    run_surface_session(stream, locale, store, None, Instant::now)
+    run_surface_session(stream, locale, store, None, None, Instant::now)
 }
 
 /// Opens the exact live note selected by the authenticated Desktop owner.
@@ -109,7 +111,31 @@ pub fn run_product_surface_session_opening_note(
     store: Arc<dyn NoteStore>,
     target: ObjectId,
 ) -> io::Result<()> {
-    run_surface_session(stream, locale, Some(store), Some(target), Instant::now)
+    run_surface_session(
+        stream,
+        locale,
+        Some(store),
+        Some(target),
+        None,
+        Instant::now,
+    )
+}
+
+/// Use the inherited Notes owner for both ordinary saves and explicit restore.
+pub fn run_product_surface_session_with_owner(
+    stream: UnixStream,
+    locale: Locale,
+    owner: Arc<OwnerChannelNoteStore>,
+    target: Option<ObjectId>,
+) -> io::Result<()> {
+    run_surface_session(
+        stream,
+        locale,
+        Some(owner.clone()),
+        target,
+        Some(owner),
+        Instant::now,
+    )
 }
 
 fn run_surface_session(
@@ -117,6 +143,7 @@ fn run_surface_session(
     locale: Locale,
     store: Option<Arc<dyn NoteStore>>,
     target: Option<ObjectId>,
+    restore_owner: Option<Arc<OwnerChannelNoteStore>>,
     now: impl Fn() -> Instant,
 ) -> io::Result<()> {
     let has_store = store.is_some();
@@ -136,6 +163,7 @@ fn run_surface_session(
         (None, None) => NotesProductView::new(locale),
         (None, Some(_)) => return Err(note_target_unavailable()),
     };
+    view.restore_owner = restore_owner;
     let (sender, events) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
     let reader = thread::Builder::new()
         .name("nagi-notes-surface-input".to_owned())
@@ -339,9 +367,18 @@ impl Autosave {
     }
 }
 
+struct RevisionRestore {
+    preview: NoteDocument,
+    expected_revision: u64,
+    shown: bool,
+}
+
 struct NotesProductView {
     localizer: Localizer,
     store: Option<Arc<dyn NoteStore>>,
+    restore_owner: Option<Arc<OwnerChannelNoteStore>>,
+    revision_restore: Option<RevisionRestore>,
+    restore_notice: Option<&'static str>,
     notes: Vec<NoteSummary>,
     selected_index: usize,
     selected_document: Option<NoteDocument>,
@@ -425,6 +462,9 @@ impl NotesProductView {
         Self {
             localizer: Localizer::new(locale),
             store: None,
+            restore_owner: None,
+            revision_restore: None,
+            restore_notice: None,
             notes: Vec::new(),
             selected_index: 0,
             selected_document: None,
@@ -781,6 +821,17 @@ impl NotesProductView {
             INPUT_KEY_KEYPAD_ENTER => INPUT_KEY_ENTER,
             code => code,
         };
+        if let Some(restore) = self.revision_restore.take() {
+            if code == INPUT_KEY_ENTER {
+                if restore.shown {
+                    return self.confirm_revision_restore(restore);
+                }
+                self.revision_restore = Some(restore);
+                return ProductInputOutcome::Unchanged;
+            }
+            return ProductInputOutcome::Refresh;
+        }
+        self.restore_notice = None;
         let delete = std::mem::take(&mut self.delete);
         let discard_asked = std::mem::take(&mut self.discard_asked);
         if code == INPUT_KEY_ESCAPE && !discard_asked && self.has_unsaved_text() {
@@ -804,6 +855,12 @@ impl NotesProductView {
     }
 
     fn control_labels(&self) -> Vec<(Option<u16>, &'static str)> {
+        if self.revision_restore.is_some() {
+            return vec![
+                (Some(INPUT_KEY_ENTER), "product.pointer_restore"),
+                (Some(INPUT_KEY_ESCAPE), "product.pointer_cancel"),
+            ];
+        }
         if self.discard_asked {
             return vec![
                 (None, "product.pointer_keep"),
@@ -852,6 +909,12 @@ impl NotesProductView {
                     (Some(INPUT_KEY_DELETE), "product.pointer_delete"),
                 ]);
             }
+            if self.can_preview_revision() {
+                controls.push((
+                    Some(INPUT_KEY_PREVIOUS_REVISION),
+                    "product.pointer_previous_revision",
+                ));
+            }
             if self.can_open_trash() {
                 controls.push((Some(INPUT_KEY_TRASH), "product.pointer_trash"));
             }
@@ -885,6 +948,7 @@ impl NotesProductView {
             INPUT_KEY_DOWN => self.move_selection(1),
             INPUT_KEY_PAGE_UP | INPUT_KEY_PAGE_DOWN => self.scroll_body(code),
             INPUT_KEY_TAB => self.begin_body_edit(),
+            INPUT_KEY_PREVIOUS_REVISION if self.can_preview_revision() => self.preview_revision(),
             // Nothing was typed, so there is no save to reject.
             INPUT_KEY_ENTER if self.note_unreadable => ProductInputOutcome::Unchanged,
             INPUT_KEY_ENTER => {
@@ -908,6 +972,69 @@ impl NotesProductView {
             _ if key_alphanumeric(code) == Some(NEW_NOTE_KEY) => self.begin_new_note(),
             _ if toggles_trash && self.can_open_trash() => self.open_trash(),
             _ => ProductInputOutcome::Unchanged,
+        }
+    }
+
+    fn can_preview_revision(&self) -> bool {
+        self.restore_owner.is_some()
+            && !self.trash
+            && self.reads_saved_note()
+            && !self.has_unsaved_text()
+            && !self.write_outcome_unknown
+            && self
+                .selected_document
+                .as_ref()
+                .is_some_and(|note| note.revision > 1)
+    }
+
+    fn preview_revision(&mut self) -> ProductInputOutcome {
+        let Some((store, current)) = self
+            .restore_owner
+            .as_ref()
+            .zip(self.selected_document.as_ref())
+        else {
+            return ProductInputOutcome::Unchanged;
+        };
+        let saved_revision = current.revision - 1;
+        match store.load_revision(current.id, saved_revision) {
+            Ok(Some(preview))
+                if preview.id == current.id
+                    && preview.revision == saved_revision
+                    && !preview.deleted =>
+            {
+                self.revision_restore = Some(RevisionRestore {
+                    preview,
+                    expected_revision: current.revision,
+                    shown: false,
+                });
+                ProductInputOutcome::Refresh
+            }
+            _ => {
+                self.restore_notice = Some("product.revision_unavailable");
+                ProductInputOutcome::Refresh
+            }
+        }
+    }
+
+    fn confirm_revision_restore(&mut self, restore: RevisionRestore) -> ProductInputOutcome {
+        let Some(store) = self.restore_owner.as_ref() else {
+            return ProductInputOutcome::Unchanged;
+        };
+        let id = restore.preview.id;
+        match store.restore_saved_revision(id, restore.preview.revision, restore.expected_revision)
+        {
+            Ok((_, activity_recorded)) => {
+                self.reload_notes(Some(id));
+                if !activity_recorded {
+                    self.restore_notice = Some("product.restore_activity_unconfirmed");
+                }
+                ProductInputOutcome::Refresh
+            }
+            Err(error) => {
+                self.write_outcome_unknown = matches!(error, crate::StoreError::OutcomeUnknown);
+                self.restore_notice = Some("product.restore_rejected");
+                ProductInputOutcome::SaveRejected
+            }
         }
     }
 
@@ -1579,6 +1706,9 @@ impl NotesProductView {
             .filter(|_| self.can_scroll_with_pointer());
         self.pointer_controls = shown.pointer_controls;
         self.named_on_screen = shown.names_note;
+        if let Some(restore) = &mut self.revision_restore {
+            restore.shown = shown.revision_restore_question;
+        }
         if matches!(self.delete, DeleteState::Asked | DeleteState::Shown) {
             self.delete = if shown.delete_question {
                 DeleteState::Shown
@@ -1764,6 +1894,7 @@ impl<'a> ScreenContent<'a> {
         let editing = focused.is_some();
 
         let (notice, detail) = match view.storage_state {
+            _ if view.revision_restore.is_some() => ("product.previous_revision", None),
             _ if view.note_unreadable => ("product.unreadable_notice", None),
             ProductStorageState::Unavailable => {
                 ("product.storage_notice", Some("product.storage_detail"))
@@ -1795,6 +1926,10 @@ impl<'a> ScreenContent<'a> {
         let trash = (optional.trash && view.can_open_trash()).then(|| text("product.trash_hint"));
         let asking = matches!(view.delete, DeleteState::Asked | DeleteState::Shown);
         let (lead_hint, key_hints) = match view.storage_state {
+            _ if view.revision_restore.is_some() => (
+                Vec::new(),
+                vec![text("product.restore_hint"), text("product.cancel_hint")],
+            ),
             _ if asking => (
                 Vec::new(),
                 vec![text("product.delete_hint"), text("product.cancel_hint")],
@@ -1839,7 +1974,11 @@ impl<'a> ScreenContent<'a> {
             _ => (Vec::new(), vec![close]),
         };
 
-        let note = view.selected_document.as_ref();
+        let note = view
+            .revision_restore
+            .as_ref()
+            .map(|restore| &restore.preview)
+            .or(view.selected_document.as_ref());
         // The list names the note that could not be read.
         let unreadable = view
             .notes
@@ -1895,6 +2034,12 @@ impl<'a> ScreenContent<'a> {
             body,
             caret,
             error: match view.delete {
+                _ if view.revision_restore.is_some() => {
+                    wrap_text(text("product.restore_previous_confirm"), text_width)
+                }
+                _ if view.restore_notice.is_some() => view
+                    .restore_notice
+                    .map_or_else(Vec::new, |notice| wrap_text(text(notice), text_width)),
                 _ if asking => wrap_text(text("product.delete_confirm"), text_width),
                 _ if view.discard_asked => {
                     let mut warning = wrap_text(text("product.discard_confirm"), text_width);
@@ -2144,6 +2289,7 @@ struct Shown {
     delete_question: bool,
     /// The question whether to discard the typed text is on the screen.
     discard_question: bool,
+    revision_restore_question: bool,
 }
 
 /// What is drawn, and where.
@@ -2425,6 +2571,8 @@ impl NotesProductCanvas {
         });
         let delete_question = names_note && content.asking && parts.contains(&Part::Error);
         let discard_question = view.discard_asked && parts.contains(&Part::Error);
+        let revision_restore_question =
+            view.revision_restore.is_some() && names_note && parts.contains(&Part::Error);
         let mut pointer_controls = Vec::new();
         let control_y = if parts.contains(&Part::Heading) {
             layout.card_y + 1
@@ -2438,6 +2586,9 @@ impl NotesProductCanvas {
                 if (view.trash && code == Some(INPUT_KEY_ENTER) && !names_note)
                     || (content.asking && code == Some(INPUT_KEY_DELETE) && !delete_question)
                     || (view.discard_asked && !discard_question)
+                    || (view.revision_restore.is_some()
+                        && code == Some(INPUT_KEY_ENTER)
+                        && !revision_restore_question)
                 {
                     continue;
                 }
@@ -2478,6 +2629,7 @@ impl NotesProductCanvas {
             names_note,
             delete_question,
             discard_question,
+            revision_restore_question,
             pointer_controls,
         }
     }
@@ -3203,6 +3355,68 @@ mod tests {
                 None => panic!("product Notes closed before committing its frame"),
             }
         }
+    }
+
+    #[test]
+    fn previous_revision_restore_requires_a_drawn_confirmation_and_exact_revision() {
+        use super::INPUT_KEY_PREVIOUS_REVISION;
+        use crate::owner_channel::{self as wire, OwnerChannelNoteStore, Reply, Request};
+        let (app, mut owner) = UnixStream::pair().unwrap();
+        let channel = Arc::new(OwnerChannelNoteStore::new(app).unwrap());
+        let id = ObjectId(7);
+        let store = Arc::new(InMemoryNoteStore::new());
+        let first = store
+            .commit(&NoteDocument::new(id, "Old title", Timestamp(1)), 0)
+            .unwrap();
+        let mut current = first.clone();
+        current.title = "Current title".to_owned();
+        let current = store.commit(&current, 1).unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.restore_owner = Some(channel);
+        let thread = std::thread::spawn(move || {
+            let preview = wire::read_request(&mut owner).unwrap();
+            assert!(matches!(
+                preview,
+                Request::LoadRevision { id: 7, revision: 1 }
+            ));
+            wire::write_reply(&mut owner, &wire::dispatch(&*store, preview)).unwrap();
+            let request = wire::read_request(&mut owner).unwrap();
+            assert!(matches!(
+                request,
+                Request::RestoreRevision {
+                    id: 7,
+                    saved_revision: 1,
+                    expected_revision: 2
+                }
+            ));
+            let mut restored = first;
+            restored.revision = current.revision;
+            let restored = store.commit(&restored, 2).unwrap();
+            let reply: Reply = wire::restored(&restored, false);
+            wire::write_reply(&mut owner, &reply).unwrap();
+        });
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_PREVIOUS_REVISION, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Unchanged
+        );
+        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+        view.draw(&mut canvas);
+        assert!(view.revision_restore.as_ref().unwrap().shown);
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert_eq!(view.selected_document.as_ref().unwrap().revision, 3);
+        assert_eq!(view.selected_document.as_ref().unwrap().title, "Old title");
+        assert_eq!(
+            view.restore_notice,
+            Some("product.restore_activity_unconfirmed")
+        );
+        thread.join().unwrap();
     }
 
     #[test]
