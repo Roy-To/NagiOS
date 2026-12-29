@@ -7,10 +7,13 @@ use nagi_init_package_provider::{
         SdkManifestInstallError,
     },
 };
+use nagi_installer::{AppSdkManifestAdapter, InstallerError, ManifestAdapter};
 use nagi_package::{
     build_xapp, InstallPolicy, PackageError, PackageView, MAX_PACKAGE_BYTES, SIGNATURE_BYTES,
 };
-use nagi_sdk::app_contract::AppManifestContract;
+use nagi_sdk::app_contract::{
+    AppManifestContract, AppStateVersion, ManifestDiagnostic, StateCompatibility,
+};
 use std::error::Error;
 use std::fs::{DirBuilder, File};
 use std::io::Read;
@@ -89,6 +92,26 @@ pub(crate) fn install_and_reopen(
         Err(PackageServiceSessionOwnerError::NotInstalled)
     );
 
+    let mut invalid_manifest = *sdk;
+    invalid_manifest.state = StateCompatibility {
+        current: AppStateVersion(1),
+        minimum_readable: AppStateVersion(2),
+    };
+    let diagnostic = ManifestDiagnostic::UnreadableCurrentVersion;
+    assert_eq!(invalid_manifest.validate_detailed(), Err(diagnostic));
+    assert!(matches!(
+        AppSdkManifestAdapter.adapt(&invalid_manifest),
+        Err(InstallerError::InvalidMetadata(message)) if message == format!("SDK manifest: {diagnostic}")
+    ));
+    assert!(matches!(
+        owner.install_with_sdk_manifest(&signed, &invalid_manifest, policy, &mut open()?, &mut open()?),
+        Err(SdkManifestInstallError::InvalidManifest(actual)) if actual == diagnostic
+    ));
+    assert_eq!(
+        reopen()?.read_installed_system_service_package(identifier, &persistence),
+        Err(PackageServiceSessionOwnerError::NotInstalled)
+    );
+
     let mut invalid = signed.clone();
     invalid[body_len] ^= 1;
     assert!(matches!(
@@ -122,9 +145,14 @@ pub(crate) fn install_and_reopen(
     let package =
         PackageView::parse(&bytes).map_err(|error| format!("read fixture XAPP: {error:?}"))?;
     assert_eq!(package.executable(), executable);
-    let declaration =
-        AppManifest::from_declaration(package.manifest().id(), package.manifest().grants())
-            .expect("verified installed launch declaration");
+    let manifest = package.manifest();
+    assert_eq!(manifest.id(), identifier);
+    assert_eq!(manifest.name(), sdk.display_name.en_us.as_bytes());
+    assert_eq!(manifest.version(), sdk.identity.version().as_bytes());
+    assert_eq!(manifest.entry(), sdk.entrypoint.target.as_bytes());
+    assert!(manifest.grants().eq([capability.id.as_bytes()]));
+    let declaration = AppManifest::from_declaration(manifest.id(), manifest.grants())
+        .expect("verified installed launch declaration");
     Ok(VerifiedSample {
         executable: package.executable().to_vec(),
         declaration,
