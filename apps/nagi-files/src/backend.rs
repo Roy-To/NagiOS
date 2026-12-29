@@ -260,6 +260,16 @@ pub trait FilesystemProvider {
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
     }
+    /// Observe a previously listed entry without assigning an identity to
+    /// an unrelated replacement. Unsupported providers fail closed.
+    fn observe_current_durable_resource(
+        &self,
+        location: &Location,
+        _expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
     fn verify_durable_resource(
         &self,
         location: &Location,

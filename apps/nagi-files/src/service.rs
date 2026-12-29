@@ -294,6 +294,21 @@ where
         })
     }
 
+    /// Assign or read the identity only if the selected entry still matches
+    /// the authorized listing. The owner performs that check at the open.
+    pub(crate) fn observe_current_durable_resource(
+        &mut self,
+        start: &Location,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize_search_path(start, location)?;
+            service.provider.observe_current_durable_resource(location, expected)
+        })
+    }
+
     /// Recheck Read authority and compare an existing durable identity. An
     /// unrelated entry at the supplied location cannot receive an ID here.
     pub fn verify_durable_resource(
@@ -304,6 +319,21 @@ where
         self.with_operation(|service| {
             service.ensure_available()?;
             service.authorize(CapabilityRight::Read, location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
+    /// Resolve a previously shown search result under the current Files
+    /// owner scope. The caller supplies the location from its own delivered
+    /// results and must hold the existing live caller authorization.
+    pub fn resolve_durable_search_hit(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize_search_path(&Location::root(), location)?;
             service.provider.verify_durable_resource(location, id)
         })
     }
@@ -1236,6 +1266,25 @@ where
         }
     }
 
+    fn authorize_search_path(
+        &self,
+        start: &Location,
+        location: &Location,
+    ) -> Result<(), FilesError> {
+        if location == start || !location.is_within(start) {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(location.clone()));
+        }
+        let mut ancestor = location.parent();
+        while let Some(directory) = ancestor {
+            self.authorize(CapabilityRight::Enumerate, &directory)?;
+            if directory == *start {
+                break;
+            }
+            ancestor = directory.parent();
+        }
+        self.authorize(CapabilityRight::Read, location)
+    }
+
     fn ensure_available(&self) -> Result<(), FilesError> {
         match self.provider.availability() {
             ProviderAvailability::Available => Ok(()),
@@ -1460,10 +1509,17 @@ mod tests {
     fn durable_observation_checks_read_authority_before_provider_lookup() {
         let mut provider = InMemoryProvider::new();
         let location = Location::parse("report.txt").unwrap();
-        provider.insert_file(&location, b"report").unwrap();
+        let observed = provider.insert_file(&location, b"report").unwrap();
         let mut service = FilesService::new(provider, CapabilitySet::from_grants([]));
         assert_eq!(
             service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
             FilesErrorKind::PermissionDenied
         );
         assert_eq!(
@@ -1485,6 +1541,38 @@ mod tests {
             .grant(CapabilityGrant::allow(location.clone(), CapabilityRight::Read));
         assert_eq!(
             service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        service.authorizer.grant(CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        ));
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
             FilesErrorKind::ProviderUnavailable
         );
     }

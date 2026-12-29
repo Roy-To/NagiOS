@@ -246,6 +246,28 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
         }
     }
 
+    fn observe_durable_resource_with_expected_id(
+        &self,
+        location: &Location,
+        expected_id: Option<ResourceId>,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        let path = self.public_path(location)?;
+        let observed = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if expected_id.is_some_and(|id| id != resource_id(observed)) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
+        }
+        let (metadata, id) = self
+            .root
+            .observe_durable_entry_with_metadata(&path, observed)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        let state = self.ensure_state()?;
+        let entry = self.entry_from_metadata(&state, location, metadata)?;
+        Ok((entry, DurableResourceId(id)))
+    }
+
     /// Load metadata only after FilesService has entered this operation's
     /// capability-authorized provider path. The state is retained only for
     /// this callback-scoped owner view.
@@ -1010,12 +1032,15 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         &self,
         location: &Location,
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
-        let path = self.public_path(location)?;
-        let (metadata, id) = self.root.observe_durable_entry(&path)
-            .map_err(|error| map_io_error(error).at(location.clone()))?;
-        let state = self.ensure_state()?;
-        let entry = self.entry_from_metadata(&state, location, metadata)?;
-        Ok((entry, DurableResourceId(id)))
+        self.observe_durable_resource_with_expected_id(location, None)
+    }
+
+    fn observe_current_durable_resource(
+        &self,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.observe_durable_resource_with_expected_id(location, Some(expected))
     }
 
     fn verify_durable_resource(
@@ -2358,6 +2383,46 @@ mod tests {
                         .pop()
                         .unwrap();
 
+                    let assert_identity_unassigned = || {
+                        let file = File::open(fixture_directory.join(name)).unwrap();
+                        assert_eq!(
+                            rustix::fs::fgetxattr(
+                                &file,
+                                "trusted.nagi.files.identity",
+                                &mut [0u8; 32][..],
+                            ),
+                            Err(rustix::io::Errno::NODATA),
+                        );
+                    };
+                    let mut cancelled_checks = 0;
+                    assert_eq!(
+                        search
+                            .search_durable(files, &directory, "report", 1, &mut || {
+                                cancelled_checks += 1;
+                                if cancelled_checks == ranking_checks + 2 {
+                                    return Err(FilesError::new(FilesErrorKind::Cancelled));
+                                }
+                                Ok(())
+                            })
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Cancelled,
+                    );
+                    assert_identity_unassigned();
+
+                    let delivered = search
+                        .search_durable(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    assert_eq!(
+                        files
+                            .resolve_durable_search_hit(&delivered.location, delivered.resource_id)
+                            .unwrap()
+                            .id,
+                        original.resource_id,
+                    );
+
                     let mut checks = 0;
                     let found = search
                         .search_durable(files, &directory, "report", 1, &mut || {
@@ -2377,6 +2442,14 @@ mod tests {
                     assert!(found.is_empty());
                     let replacement = files.metadata(&original.location).unwrap();
                     assert_ne!(replacement.id, original.resource_id);
+                    assert_eq!(
+                        files
+                            .resolve_durable_search_hit(&delivered.location, delivered.resource_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict,
+                    );
+                    assert_identity_unassigned();
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
                         .unwrap();
@@ -2465,8 +2538,8 @@ mod tests {
                 });
                 let read_grants =
                     owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
-                with_files_service(root, read_grants, |reopened| {
-                    let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
+                let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
+                let durable_id = with_files_service(root, read_grants.clone(), |reopened| {
                     let entry = reopened.metadata(&nested).unwrap();
                     let found = FilesSearchProvider::default()
                         .search(reopened, &closed_folder, "nested-report.txt", 10)
@@ -2474,6 +2547,29 @@ mod tests {
                     assert_eq!(found.len(), 1);
                     assert_eq!(found[0].location, nested);
                     assert_eq!(found[0].resource_id, entry.id);
+                    let (_, durable_id) = reopened.observe_durable_resource(&nested).unwrap();
+                    assert_eq!(
+                        reopened.resolve_durable_search_hit(&nested, durable_id).unwrap().id,
+                        entry.id,
+                    );
+                    durable_id
+                });
+                let mut restricted = read_grants;
+                restricted.grant(CapabilityGrant::deny(
+                    closed_folder.clone(),
+                    CapabilityRight::Enumerate,
+                ));
+                with_files_service(root, restricted, |reopened| {
+                    // Read on the entry still succeeds; selecting a search
+                    // result must also recheck permission on its parent.
+                    reopened.verify_durable_resource(&nested, durable_id).unwrap();
+                    assert_eq!(
+                        reopened
+                            .resolve_durable_search_hit(&nested, durable_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::PermissionDenied,
+                    );
                 });
             },
         );

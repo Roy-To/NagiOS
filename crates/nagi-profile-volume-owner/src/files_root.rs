@@ -102,6 +102,17 @@ impl FilesRootView<'_> {
     /// entry as the identity. A caller cannot supply a legacy resource key.
     pub fn observe_durable_entry(&self, relative: &Path) -> io::Result<(FilesRootMetadata, u128)> {
         let expected = self.symlink_metadata(relative)?;
+        self.observe_durable_entry_with_metadata(relative, expected)
+    }
+
+    /// Bind lazy ID assignment to the kind, device and inode previously
+    /// observed by the owner. The identity check and attribute access use
+    /// the same opened file.
+    pub fn observe_durable_entry_with_metadata(
+        &self,
+        relative: &Path,
+        expected: FilesRootMetadata,
+    ) -> io::Result<(FilesRootMetadata, u128)> {
         linux_data::durable_files_entry_id(self.directory, relative, expected)
     }
 
