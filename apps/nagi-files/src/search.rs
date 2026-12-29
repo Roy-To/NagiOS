@@ -239,6 +239,45 @@ impl FilesSearchProvider {
         Ok(found)
     }
 
+    /// Check every candidate in the bounded owner snapshot before ranking or
+    /// applying the result cap. Cached metadata cannot suppress a live match.
+    pub fn recheck_indexed_candidates<'a, P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        candidates: impl IntoIterator<Item = (&'a Location, DurableResourceId)>,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
+        let mut results = Vec::new();
+        for (location, owner_id) in candidates {
+            if let Some(hit) =
+                self.recheck_indexed_candidate(service, location, owner_id, query, check_active)?
+            {
+                results.push(hit);
+            }
+        }
+        let query = normalize_search_text(query);
+        results.sort_by(|left, right| {
+            compare_search_entries(
+                (&left.title, &left.location),
+                (&right.title, &right.location),
+                &query,
+            )
+        });
+        results.truncate(limit.min(crate::backend::DIRECTORY_PAGE_SIZE));
+        check_active()?;
+        Ok(results)
+    }
+
     fn search_inner<P, A>(
         &self,
         service: &mut FilesService<P, A>,
@@ -354,12 +393,24 @@ fn retain_highest_ranked(records: &mut Vec<SearchRecord>, query: &str, limit: us
 }
 
 fn compare_rank(left: &SearchRecord, right: &SearchRecord, query: &str) -> Ordering {
-    let left_title = normalize_search_text(&left.title);
-    let right_title = normalize_search_text(&right.title);
+    compare_search_entries(
+        (&left.title, &left.location),
+        (&right.title, &right.location),
+        query,
+    )
+}
+
+fn compare_search_entries(
+    left: (&str, &Location),
+    right: (&str, &Location),
+    query: &str,
+) -> Ordering {
+    let left_title = normalize_search_text(left.0);
+    let right_title = normalize_search_text(right.0);
     (right_title == query)
         .cmp(&(left_title == query))
         .then_with(|| left_title.cmp(&right_title))
-        .then_with(|| left.location.cmp(&right.location))
+        .then_with(|| left.1.cmp(right.1))
 }
 
 fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {

@@ -30,7 +30,6 @@ mod index;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
-const INDEX_REFRESH_ENTRIES: usize = 32;
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
@@ -343,7 +342,7 @@ fn refresh_search_index(
         LinuxUserFilesAuthorizer,
     );
     let inventory = FilesSearchProvider::default()
-        .capture_durable_index(&mut service, INDEX_REFRESH_ENTRIES, &mut || {
+        .capture_durable_index(&mut service, index::MAX_INDEX_ENTRIES, &mut || {
             check_active().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable))
         })
         .map_err(io::Error::other)?;

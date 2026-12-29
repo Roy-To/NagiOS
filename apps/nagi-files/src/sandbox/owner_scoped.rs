@@ -2429,7 +2429,11 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                let mut grants = owner_grants(&[
+                    CapabilityRight::Enumerate,
+                    CapabilityRight::Read,
+                    CapabilityRight::SetMetadata,
+                ]);
                 with_files_service(root, grants.clone(), |files| {
                     let search = FilesSearchProvider::default();
                     let backing = backing.borrow();
@@ -2526,6 +2530,34 @@ mod tests {
                             )
                             .unwrap(),
                         durable.first().cloned()
+                    );
+                    let indexed = search
+                        .recheck_indexed_candidates(
+                            files,
+                            [(&nested, nested_id), (&visible, durable[0].resource_id)],
+                            "report",
+                            1,
+                            &mut || Ok(()),
+                        )
+                        .unwrap();
+                    assert_eq!(indexed, durable);
+                    let cached = [(&visible, durable[0].resource_id)];
+                    assert!(search
+                        .recheck_indexed_candidates(files, cached, "新しいタグ", 1, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
+                    files
+                        .set_tags(
+                            &entry,
+                            &[crate::Tag::parse("新しいタグ").unwrap()],
+                            crate::Actor::User,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        search
+                            .recheck_indexed_candidates(files, cached, "新しいタグ", 1, &mut || Ok(()))
+                            .unwrap(),
+                        durable,
                     );
                     assert_eq!(files.observe_durable_resource(&nested).unwrap().1, nested_id);
                     assert!(search

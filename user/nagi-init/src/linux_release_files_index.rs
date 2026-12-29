@@ -20,6 +20,7 @@ use nagi_search::{
 use nagi_search::{AccessContext, SearchQuery, SearchService, VisibilityFilter, Workspace};
 
 const FILES_DURABLE_ID: &str = "files.durable_id";
+pub(super) const MAX_INDEX_ENTRIES: usize = 32;
 
 #[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
@@ -43,23 +44,18 @@ impl CommittedFilesCandidates {
         self,
         files: &mut FilesService<P, A>,
         query: &str,
+        limit: usize,
         check_active: &mut dyn FnMut() -> Result<(), FilesError>,
     ) -> Result<(u64, Vec<DurableSearchRecord>), FilesError> {
-        check_active()?;
-        let provider = FilesSearchProvider::default();
-        let mut results = Vec::new();
-        for entry in self.references {
-            if let Some(hit) = provider.recheck_indexed_candidate(
-                files,
-                &entry.location,
-                entry.owner_id,
-                query,
-                check_active,
-            )? {
-                results.push(hit);
-            }
-        }
-        check_active()?;
+        let results = FilesSearchProvider::default().recheck_indexed_candidates(
+            files,
+            self.references
+                .iter()
+                .map(|entry| (&entry.location, entry.owner_id)),
+            query,
+            limit,
+            check_active,
+        )?;
         Ok((self.generation, results))
     }
 }
@@ -99,7 +95,6 @@ impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
 fn read_committed_candidates(
     root: &FilesRootView<'_>,
     access: AccessContext,
-    query: &SearchQuery,
     visibility: impl VisibilityFilter,
 ) -> io::Result<Option<CommittedFilesCandidates>> {
     match root.with_search_index_directory(|index| {
@@ -114,9 +109,23 @@ fn read_committed_candidates(
         let Some(generation) = generation else {
             return Ok(None);
         };
+        // The stored fields may predate a tag or metadata change. Load all
+        // visible Files references and apply the live Files matcher later.
         let reply = search
-            .search(access, query)
+            .search(
+                access,
+                &SearchQuery {
+                    limit: MAX_INDEX_ENTRIES + 1,
+                    ..SearchQuery::default()
+                },
+            )
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("{error:?}")))?;
+        if reply.objects.len() > MAX_INDEX_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many Files index entries",
+            ));
+        }
         let references = reply
             .objects
             .iter()
@@ -476,7 +485,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             entry.title = "second name".into();
             entry.location = Location::parse("second name").unwrap();
 
-            // This exact title would otherwise outrank the valid Files hit.
+            // A different producer in the snapshot cannot become a Files reference.
             let mut unrelated = MetadataRecord::new(ObjectId(2), ObjectKind::File, "name");
             unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
             let mut records = inventory_records(vec![entry])?;
@@ -519,11 +528,6 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap();
 
-    let query = SearchQuery {
-        text: Some("name".into()),
-        limit: 1,
-        ..SearchQuery::default()
-    };
     let previous_session = AppSessionId(1);
     let resumed_session = AppSessionId(2);
     let before_restart = root
@@ -531,7 +535,6 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             read_committed_candidates(
                 &root,
                 AccessContext::for_application(AppId(1), previous_session),
-                &query,
                 FixtureVisibility(previous_session),
             )
         })
@@ -558,7 +561,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     let denied = AccessContext::for_application(AppId(2), resumed_session);
     let stale = AccessContext::for_application(AppId(1), previous_session);
     let reopened = root
-        .with_active_root(|root| read_committed_candidates(&root, allowed, &query, visibility))
+        .with_active_root(|root| read_committed_candidates(&root, allowed, visibility))
         .unwrap()
         .unwrap()
         .unwrap();
@@ -591,7 +594,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     );
     let mut live_checks = 0;
     let (generation, visible) = reopened
-        .recheck(&mut files, "name", &mut || {
+        .recheck(&mut files, "name", 1, &mut || {
             root.with_active_root(|root| root.with_search_index_directory(|_| Ok(())))
                 .unwrap()
                 .unwrap();
@@ -607,7 +610,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     assert!(live_checks > 1);
 
     let stale = root
-        .with_active_root(|root| read_committed_candidates(&root, stale, &query, visibility))
+        .with_active_root(|root| read_committed_candidates(&root, stale, visibility))
         .unwrap()
         .unwrap()
         .unwrap();
@@ -615,14 +618,14 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     assert!(stale.references.is_empty());
 
     let denied = root
-        .with_active_root(|root| read_committed_candidates(&root, denied, &query, visibility))
+        .with_active_root(|root| read_committed_candidates(&root, denied, visibility))
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(denied.generation, 2);
     assert!(denied.references.is_empty());
     let error = denied
-        .recheck(&mut files, "name", &mut || {
+        .recheck(&mut files, "name", 1, &mut || {
             Err(FilesError::new(
                 nagi_files::FilesErrorKind::PermissionDenied,
             ))
@@ -633,7 +636,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     root.with_active_root(|root| {
         let baseline = read_index_baseline(&root)?;
         commit_index_records(&root, &baseline, [], |replace| replace())?;
-        let empty = read_committed_candidates(&root, allowed, &query, visibility)?.unwrap();
+        let empty = read_committed_candidates(&root, allowed, visibility)?.unwrap();
         assert_eq!(empty.generation, 3);
         assert!(empty.references.is_empty());
         Ok::<_, io::Error>(())
