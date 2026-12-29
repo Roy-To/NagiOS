@@ -50,6 +50,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from main_image_data import DataError, calendar_titles, read_data
@@ -102,14 +103,44 @@ def rss_kib(guest: Guest) -> int:
     raise ValueError("missing or invalid host QEMU resident memory")
 
 
-def qemu_resources(guest: Guest) -> tuple[int, int]:
+def descriptor_kind(target: str) -> str:
+    if target.startswith("socket:["):
+        return "socket"
+    if target.startswith("pipe:["):
+        return "pipe"
+    if target.startswith(("memfd:", "/memfd:")):
+        return "memfd"
+    if target.startswith("anon_inode:kvm"):
+        return "kvm"
+    if target.startswith("anon_inode:"):
+        name = target.removeprefix("anon_inode:").strip("[]")
+        if name in ("eventfd", "eventpoll", "timerfd", "signalfd", "io_uring", "inotify"):
+            return name
+        return "anon_inode_other"
+    return "path" if target.startswith("/") else "other"
+
+
+def descriptor_counts(directory: Path) -> dict[str, int]:
+    # Sample the directory once. A raced readlink still contributes to the
+    # original total, with an unknown kind. Never record descriptor targets.
+    counts: Counter[str] = Counter()
+    for entry in list(directory.iterdir()):
+        try:
+            kind = descriptor_kind(str(entry.readlink()))
+        except OSError:
+            kind = "unavailable"
+        counts[kind] += 1
+    return dict(sorted(counts.items()))
+
+
+def qemu_resources(guest: Guest) -> tuple[int, dict[str, int]]:
     if guest.process.poll() is not None:
         raise FlowError("QEMU stopped before a resource sample")
     rss = rss_kib(guest)
-    descriptors = sum(1 for _ in Path(f"/proc/{guest.process.pid}/fd").iterdir())
-    if guest.process.poll() is not None or not descriptors:
+    counts = descriptor_counts(Path(f"/proc/{guest.process.pid}/fd"))
+    if guest.process.poll() is not None or not counts:
         raise FlowError("QEMU did not have a live descriptor sample")
-    return rss, descriptors
+    return rss, counts
 
 
 def first_change(guest: Guest, key: str, scratch: Path, timeout: float = 30.0) -> float:
@@ -138,7 +169,7 @@ class LongRun:
         self.sizes: dict[str, object] = {}
         self.repairs: dict[str, list[str]] = {}  # e2fsck repairs, by when
         self.unlock_screen = b""
-        self.same_boot_samples: list[dict[str, int]] = []
+        self.same_boot_samples: list[dict[str, int | dict[str, int]]] = []
 
     def start(self, cycle: int) -> tuple[Guest, dict]:
         s = self.s
@@ -350,9 +381,10 @@ class LongRun:
                     guest.keys("esc")
                     if guest.settle(scratch, require_stable=True) != desktop:
                         raise FlowError("the round trip did not return to the opening Desktop")
-                rss, descriptors = qemu_resources(guest)
+                rss, counts = qemu_resources(guest)
                 self.same_boot_samples.append({
-                    "cycle": cycle, "rss_kib": rss, "open_fds": descriptors,
+                    "cycle": cycle, "rss_kib": rss,
+                    "open_fds": sum(counts.values()), "fd_kinds": counts,
                 })
         finally:
             guest.stop()
