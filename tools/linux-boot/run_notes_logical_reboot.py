@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -25,12 +26,14 @@ def run(bundle: Path, scratch: Path, source: str) -> dict:
 
     flow = Flow(bundle, scratch, "en", include_home=True)
     captures = []
+    boot_media = {}
     with pin_notification_data(image) as pinned:
         for boot in (1, 2):
             pinned.verify()
             guest = Guest(bundle, scratch, boot)
             try:
-                guest.boot_media(bundle)
+                label = "initial_boot" if boot == 1 else "same_data_reboot"
+                boot_media[label] = guest.boot_media(bundle)
                 if boot == 1:
                     flow.register_and_unlock(guest)
                     before_input = flow.opened_app(guest, "notes", "notes-first", "Opened Notes")
@@ -59,7 +62,9 @@ def run(bundle: Path, scratch: Path, source: str) -> dict:
         raise DataError("Notes logical session or owner changed across boots")
     return {
         "scope": "development_notes_logical_reboot",
-        "source": source,
+        "source": preflight["source"],
+        "artifacts": preflight["artifacts"],
+        "boot_media": boot_media,
         "release_accepted": False,
         "same_data": True,
         "saved_note_reopened": True,
@@ -79,7 +84,7 @@ def main() -> int:
         with args.result.open("x", encoding="utf-8") as stream:
             json.dump(result, stream, indent=2)
             stream.write("\n")
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         parser.exit(1, "Notes logical-session development verification failed.\n")
     return 0
 

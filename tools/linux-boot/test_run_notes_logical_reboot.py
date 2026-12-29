@@ -16,7 +16,10 @@ class NotesLogicalRebootTests(unittest.TestCase):
             bundle.mkdir()
             payload = b"test image"
             (bundle / "data-template.raw").write_bytes(payload)
-            expected = {"artifacts": {"data-template.raw": hashlib.sha256(payload).hexdigest()}}
+            expected = {
+                "source": "1" * 40,
+                "artifacts": {"data-template.raw": hashlib.sha256(payload).hexdigest()},
+            }
             for unequal, wrong_screen, missing_note in (
                 (False, False, False), (True, False, False),
                 (False, True, False), (False, False, True),
@@ -24,6 +27,8 @@ class NotesLogicalRebootTests(unittest.TestCase):
                 with self.subTest(unequal=unequal, wrong_screen=wrong_screen, missing_note=missing_note):
                     pin = Mock()
                     guests = [Mock(process=Mock(returncode=0)) for _ in range(2)]
+                    for guest in guests:
+                        guest.boot_media.return_value = ["system", "data"]
                     captured = []
 
                     def read(image):
@@ -53,6 +58,12 @@ class NotesLogicalRebootTests(unittest.TestCase):
                             result = runner.run(bundle, root, "1" * 40)
                             self.assertTrue(result["same_owner_and_logical_id"])
                             self.assertTrue(result["saved_note_reopened"])
+                            self.assertEqual(result["source"], expected["source"])
+                            self.assertEqual(result["artifacts"], expected["artifacts"])
+                            self.assertEqual(result["boot_media"], {
+                                "initial_boot": ["system", "data"],
+                                "same_data_reboot": ["system", "data"],
+                            })
                             self.assertFalse(result["release_accepted"])
                     self.assertEqual(captured, [0] if wrong_screen or missing_note else [0, 1])
                     self.assertEqual([call.args for call in boot.call_args_list],
