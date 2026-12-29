@@ -8,6 +8,7 @@ on-disk text is what the user typed.
 
 Scenarios:
   notes-activity  open an edited note from Home and verify its stored target.
+  notes-activity-reboot  reopen the saved Activity target after booting the same Data.
   files-move  duplicate a folder, then move the copy and verify its inode on
               the same Data disk after reopening the app.
   files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
@@ -59,7 +60,9 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from activity_notes_readback import check_saved_activity, notes_activity_observations
+from activity_notes_readback import (
+    check_saved_activity, notes_activity_observations, read_stopped_activity_reference,
+)
 from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
 from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
 from main_image_evidence import evidence
@@ -1564,7 +1567,7 @@ def fast_typing(s: Scenario) -> dict[str, bool]:
     return checks
 
 
-def notes_activity(s: Scenario) -> dict[str, bool]:
+def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     """Open an edited note from Home while a different note is newest."""
     title = "Activity target"
     original = "original body"
@@ -1578,6 +1581,20 @@ def notes_activity(s: Scenario) -> dict[str, bool]:
         s.steps.append({"step": description, "screen": filename,
                         "sha256": hashlib.sha256(image).hexdigest()})
         return image
+
+    def open_from_activity() -> tuple[bytes, bytes]:
+        guest.move_pointer(*flow.DESKTOP_TILES["home"])
+        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        guest.click_pointer()
+        stable("activity-home", "Opened Home")
+        guest.keys("tab")
+        stable("activity-empty-search", "Opened Home Search")
+        guest.type("activity")
+        stable("activity-query", "Searched explicitly for Activity")
+        guest.keys("down")
+        search = stable("activity-selection", "Selected the Activity result")
+        guest.keys("ret")
+        return search, stable("activity-result", "Opened the selected Activity target")
 
     try:
         s.register(guest)
@@ -1602,26 +1619,44 @@ def notes_activity(s: Scenario) -> dict[str, bool]:
         edited = stable("notes-target", "Manually selected the edited target")
         guest.keys("esc")
         guest.pause()
-        guest.move_pointer(*flow.DESKTOP_TILES["home"])
-        guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
-        guest.click_pointer()
-        stable("activity-home", "Opened Home")
-        guest.keys("tab")
-        stable("activity-empty-search", "Opened Home Search")
-        guest.type("activity")
-        stable("activity-query", "Searched explicitly for Activity")
-        guest.keys("down")
-        search = stable("activity-selection", "Selected the Activity result")
-        guest.keys("ret")
-        opened = stable("activity-result", "Opened the selected Activity target")
+        search, opened = open_from_activity()
     finally:
         guest.stop()
 
-    return notes_activity_observations(
+    checks = notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
         opened_from_activity=opened,
         saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
     )
+
+
+    if not reboot:
+        return checks
+
+    if not all(checks.values()):
+        raise FlowError("the first boot did not establish the Activity target")
+    before = read_stopped_activity_reference(s.data)
+
+    guest = s.boot()
+    try:
+        if not s.try_start(guest, "unlock-activity-reboot", "after the Activity edit"):
+            raise FlowError("the second boot did not reach the Desktop")
+        search, reopened = open_from_activity()
+    finally:
+        guest.stop()
+
+    after = read_stopped_activity_reference(s.data)
+    checks.update({
+        "same reserved Activity event persists across two boots": before == after,
+        "retained Activity opens the edited Notes screen after reboot": (
+            reopened == edited and reopened not in (comparison, search)
+        ),
+    })
+    return checks
+
+
+def notes_activity_reboot(s: Scenario) -> dict[str, bool]:
+    return notes_activity(s, reboot=True)
 
 
 # Checks that fail today because of a known product bug. The run still
@@ -1649,6 +1684,7 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
     "data-full-start": data_full_start, "fast-typing": fast_typing,
     "notes-activity": notes_activity,
+    "notes-activity-reboot": notes_activity_reboot,
 }
 
 

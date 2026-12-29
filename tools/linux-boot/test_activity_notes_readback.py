@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from activity_notes_readback import (
-    ACTIVITY_MAGIC, ACTIVITY_ROW, activity_matches_notes, latest_notes_target,
-    notes_activity_observations,
+    ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference, activity_matches_notes,
+    notes_activity_observations, read_activity_reference,
 )
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from test_run_main_audit_checks import profile_record
@@ -50,7 +50,14 @@ class ActivityReadbackTests(unittest.TestCase):
             snapshot = objects / "snapshot-0000000000000002"
             snapshot.write_bytes(store(ACTIVITY_MAGIC + first + latest))
             (objects / "snapshot-0000000000000003").write_bytes(store(ACTIVITY_MAGIC + first))
-            self.assertEqual(latest_notes_target(profile), (2, "000000000000000c"))
+            reference = read_activity_reference(profile)
+            self.assertEqual((reference.event_id, reference.notes_target), (2, "000000000000000c"))
+            self.assertEqual(reference.object_id, "0000000000000002")
+            snapshot.write_bytes(store(ACTIVITY_MAGIC + first + latest, revision=2))
+            changed = read_activity_reference(profile)
+            self.assertEqual(changed.event_id, reference.event_id)
+            self.assertEqual(changed.notes_target, reference.notes_target)
+            self.assertNotEqual(changed, reference)
 
             for malformed in (
                 store(ACTIVITY_MAGIC + first, 0),
@@ -62,7 +69,7 @@ class ActivityReadbackTests(unittest.TestCase):
             ):
                 snapshot.write_bytes(malformed)
                 with self.assertRaises(DataError):
-                    latest_notes_target(profile)
+                    read_activity_reference(profile)
             snapshot.write_bytes(store(ACTIVITY_MAGIC + first + latest))
             original_marker = marker.read_bytes()
             for invalid_marker in (
@@ -71,7 +78,7 @@ class ActivityReadbackTests(unittest.TestCase):
             ):
                 marker.write_bytes(invalid_marker)
                 with self.assertRaises(DataError):
-                    latest_notes_target(profile)
+                    read_activity_reference(profile)
             marker.write_bytes(original_marker)
             snapshot.rename(objects / "retained-reserved-snapshot")
             with self.assertRaises(DataError):
@@ -191,6 +198,55 @@ class ActivityReadbackTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs["require_stable"] for call in guest.settle.call_args_list))
         guest.type.assert_any_call("activity")
 
+
+    def test_reboot_requires_unchanged_reserved_reference_and_same_target_screen(self):
+        from run_main_image_scenarios import notes_activity_reboot
+
+        reference = ActivityReference((b"owner",), "2", b"digest", 1, "12")
+        changed = reference._replace(snapshot_digest=b"updated")
+
+        for after, reopened, expected in (
+            (reference, b"target", (True, True)),
+            (changed, b"target", (False, True)),
+            (reference, b"comparison", (True, False)),
+        ):
+            with self.subTest(after=after, reopened=reopened):
+                first = Mock(run=Path("first"))
+                first.settle.side_effect = (
+                    b"initial", b"original", b"edited", b"comparison", b"target",
+                    b"pointer", b"home", b"search", b"query", b"selection", b"target",
+                )
+                second = Mock(run=Path("second"))
+                second.settle.side_effect = (
+                    b"pointer", b"home", b"search", b"query", b"selection", reopened,
+                )
+                scenario = Mock(steps=[], output=Path("output"), data=Path("same-data"))
+                scenario.boot.side_effect = (first, second)
+                captures = Mock(side_effect=(reference, after))
+
+                def readback(image):
+                    self.assertEqual(image, scenario.data)
+                    first.stop.assert_called_once_with()
+                    self.assertEqual(second.stop.call_count, captures.call_count)
+                    return captures(image)
+
+                with (
+                    patch("run_main_image_scenarios.check_saved_activity", return_value=True),
+                    patch("run_main_image_scenarios.read_stopped_activity_reference",
+                          side_effect=readback),
+                ):
+                    result = notes_activity_reboot(scenario)
+                self.assertEqual(scenario.boot.call_count, 2)
+                scenario.register.assert_called_once_with(first)
+                scenario.try_start.assert_called_once_with(
+                    second, "unlock-activity-reboot", "after the Activity edit",
+                )
+                second.stop.assert_called_once_with()
+                self.assertEqual(captures.call_count, 2)
+                self.assertEqual((
+                    result["same reserved Activity event persists across two boots"],
+                    result["retained Activity opens the edited Notes screen after reboot"],
+                ), expected)
 
     def test_public_result_withholds_unverified_source_and_private_diagnostics(self):
         from run_main_image_scenarios import main
