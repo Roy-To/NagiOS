@@ -134,8 +134,9 @@ fn read_committed_candidates(
 
 /// Project the owner inventory into a private, metadata-only snapshot.
 pub(super) fn inventory_records(
-    inventory: Vec<DurableSearchRecord>,
+    mut inventory: Vec<DurableSearchRecord>,
 ) -> io::Result<Vec<MetadataRecord>> {
+    inventory.sort_unstable_by(|left, right| left.location.cmp(&right.location));
     let mut identities = BTreeSet::new();
     let mut locations = BTreeSet::new();
     let mut records = Vec::with_capacity(inventory.len());
@@ -197,15 +198,22 @@ pub(super) fn commit_index_records(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
     root.with_search_index_update(|index| {
         let mut backend = reopen_index(index)?;
-        if backend
+        let committed = backend
             .load_committed_snapshot()
-            .map_err(index_storage_error)?
-            != baseline.0
-        {
+            .map_err(index_storage_error)?;
+        if committed != baseline.0 {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Files search index changed during inventory collection",
             ));
+        }
+        // A fresh owner reopening unchanged Files data keeps the existing
+        // committed generation instead of rewriting identical slot bytes.
+        if committed
+            .as_ref()
+            .is_some_and(|(_, previous)| previous == &bytes)
+        {
+            return Ok(());
         }
         let mut rejection = None;
         let result = backend.write_snapshot_with_manifest(&bytes, |store, slot, manifest| {
@@ -368,6 +376,18 @@ fn files_index_projects_private_owner_metadata_and_rejects_duplicate_entries() {
             .kind(),
         io::ErrorKind::InvalidData,
     );
+    let mut other = entry.clone();
+    other.location = Location::parse("another").unwrap();
+    other.resource_id =
+        DurableResourceId::from_owner_id("00000000000000000000000000000053").unwrap();
+    let ordered = inventory_records(vec![other.clone(), entry.clone()]).unwrap();
+    let reversed = inventory_records(vec![entry.clone(), other.clone()]).unwrap();
+    assert_eq!(ordered, reversed);
+    assert_eq!(
+        ordered[0].location.as_deref(),
+        Some(other.location.as_str())
+    );
+
     let mut moved = entry.clone();
     moved.location = Location::parse("移動先/却下済み").unwrap();
     assert_eq!(
@@ -431,7 +451,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     }
 
     let (initial_owner, root) = attach(&fixture.0);
-    let owner_id = root
+    let (owner_id, repeated_inventory) = root
         .with_active_root(|root| {
             root.create_file_new(Path::new("first name"), b"indexed file")?;
             let (_, owner_id) = root.observe_durable_entry(Path::new("first name"))?;
@@ -473,7 +493,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 io::ErrorKind::PermissionDenied
             );
             assert_eq!(read_index_baseline(&root)?.0, initial.0);
-            commit_index_records(&root, &initial, records, |replace| replace())?;
+            commit_index_records(&root, &initial, records.clone(), |replace| replace())?;
             let current = read_index_baseline(&root)?;
             assert_eq!(current.0.as_ref().unwrap().0, 2);
             assert_eq!(
@@ -491,9 +511,10 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                     .kind(),
                 io::ErrorKind::InvalidData
             );
-            Ok::<_, io::Error>(
+            Ok::<_, io::Error>((
                 DurableResourceId::from_owner_id(&format!("{owner_id:032x}")).unwrap(),
-            )
+                records,
+            ))
         })
         .unwrap()
         .unwrap();
@@ -522,6 +543,16 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     drop(root);
     drop(initial_owner);
     let (_resumed_owner, root) = attach(&fixture.0);
+    root.with_active_root(|root| {
+        let baseline = read_index_baseline(&root)?;
+        commit_index_records(&root, &baseline, repeated_inventory, |_| {
+            panic!("identical inventory must keep the committed generation")
+        })?;
+        assert_eq!(read_index_baseline(&root)?.0, baseline.0);
+        Ok::<_, io::Error>(())
+    })
+    .unwrap()
+    .unwrap();
     let visibility = FixtureVisibility(resumed_session);
     let allowed = AccessContext::for_application(AppId(1), resumed_session);
     let denied = AccessContext::for_application(AppId(2), resumed_session);
