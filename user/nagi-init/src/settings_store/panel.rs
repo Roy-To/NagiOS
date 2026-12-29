@@ -69,9 +69,9 @@ pub(crate) const ROW_STEP: i32 = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProfileChoices {
-    pub(super) notifications: bool,
-    pub(super) model: ModelPreference,
-    pub(super) notification_focus: bool,
+    pub(crate) notifications: bool,
+    pub(crate) model: ModelPreference,
+    pub(crate) notification_focus: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

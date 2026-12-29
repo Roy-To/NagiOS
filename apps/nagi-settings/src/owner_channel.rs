@@ -18,6 +18,7 @@ use nagi_settings_owner_channel::{
 
 use crate::settings_store::{
     codec::ProfileChoiceUpdate,
+    panel::ProfileChoices,
     preferences::{PreferencesError, SettingsSnapshotScope, SettingsStore},
     runtime::PreferencesPersistence,
 };
@@ -272,8 +273,8 @@ impl PreferencesPersistence for OwnerChannelSettingsProvider {
         self.store.save(preferences)
     }
 
-    fn profile_choices(&self, fallback: Locale) -> Option<nagi_settings_watch_contract::Settings> {
-        self.store.observed_profile_settings(fallback).ok()
+    fn profile_choices(&self, fallback: Locale) -> Option<ProfileChoices> {
+        self.store.profile_choices(fallback)
     }
 
     fn save_profile_choice(
@@ -436,7 +437,7 @@ mod tests {
 
     #[test]
     fn profile_choices_survive_reopening_the_settings_owner_channel() {
-        use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+        use nagi_settings_watch_contract::ModelPreference;
 
         let (client, owner) = UnixStream::pair().unwrap();
         let (reopen, next_owner) = UnixStream::pair().unwrap();
@@ -449,8 +450,8 @@ mod tests {
         provider.reload().unwrap();
         assert_eq!(
             provider.profile_choices(Locale::JaJp),
-            Some(Settings {
-                language: Language::JaJp,
+            Some(ProfileChoices {
+                notification_focus: false,
                 notifications: false,
                 model: ModelPreference::Automatic,
             })
@@ -464,14 +465,39 @@ mod tests {
                 ProfileChoiceUpdate::Model(ModelPreference::Lite),
             )
             .unwrap();
+        // The two existing settings create an older snapshot without focus.
+        provider.reload().unwrap();
+        assert_eq!(
+            provider.profile_choices(Locale::EnUs),
+            Some(ProfileChoices {
+                notification_focus: false,
+                notifications: true,
+                model: ModelPreference::Lite,
+            })
+        );
+        provider
+            .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::NotificationFocus(true))
+            .unwrap();
         drop(provider);
 
         let mut provider = OwnerChannelSettingsProvider::new(shared_client(reopen));
         provider.reload().unwrap();
         assert_eq!(
             provider.profile_choices(Locale::EnUs),
-            Some(Settings {
-                language: Language::JaJp,
+            Some(ProfileChoices {
+                notification_focus: true,
+                notifications: true,
+                model: ModelPreference::Lite,
+            })
+        );
+        provider
+            .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::NotificationFocus(false))
+            .unwrap();
+        provider.reload().unwrap();
+        assert_eq!(
+            provider.profile_choices(Locale::EnUs),
+            Some(ProfileChoices {
+                notification_focus: false,
                 notifications: true,
                 model: ModelPreference::Lite,
             })
