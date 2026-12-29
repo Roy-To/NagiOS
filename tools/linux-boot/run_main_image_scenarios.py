@@ -319,9 +319,28 @@ def files_delete_prompt(
     return True
 
 
+FILES_DELETE_STAGES = (
+    "files_opened",
+    "fixtures_created",
+    "fixtures_seeded",
+    "fixtures_trashed",
+    "initial_trash_verified",
+    "denial_prompt_verified",
+    "denial_answer_sent",
+    "denial_readback_verified",
+    "approval_prompt_verified",
+    "approval_focus_verified",
+    "approval_answer_sent",
+    "approval_readback_compared",
+)
+
+
 def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
     target, sibling = "target", "keep"
     glyphs = desktop_ascii_glyphs()
+
+    def completed(stage: str) -> None:
+        s.info["deletion stage"] = stage
 
     def open_files(guest: Guest) -> None:
         guest.keys("ret")  # Notes
@@ -340,6 +359,7 @@ def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
         s.register(guest)
         s.unlock(guest, "unlock")
         open_files(guest)
+        completed("files_opened")
         for name in (target, sibling):
             guest.keys("n")
             guest.pause()
@@ -349,7 +369,9 @@ def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
     s.verify_data_identity()
+    completed("fixtures_created")
     seed_files_deletion_bodies(s.data)
+    completed("fixtures_seeded")
 
     guest = s.boot()
     try:
@@ -364,12 +386,15 @@ def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
     s.verify_data_identity()
+    completed("fixtures_trashed")
     before = read_files_trash(s.data)
     if {target, sibling} & before.root_names or set(before.entries) != {target, sibling} or any(
         before.entries[name].body_sha256 != hashlib.sha256(body).digest()
         for name, body in FILES_DELETE_BODIES.items()
     ):
         raise FlowError("both seeded directories must reach the trash with their original bytes")
+
+    completed("initial_trash_verified")
 
     def confirm(step: str, *, approve: bool, position: int) -> FilesTrashReadback:
         guest = s.boot()
@@ -385,13 +410,16 @@ def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
             s.shot(guest, f"{step}-confirm", "Trusted Files permanent deletion confirmation")
             if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=False):
                 raise FlowError("expected the selected target on the trusted confirmation")
+            completed("approval_prompt_verified" if approve else "denial_prompt_verified")
             if approve:
                 guest.keys("tab")
                 s.shot(guest, f"{step}-focused", "Permanent deletion approval focused")
                 if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=True):
                     raise FlowError("expected approval focus for the same target")
+                completed("approval_focus_verified")
             guest.keys("ret" if approve else "esc")
             s.shot(guest, f"{step}-returned", "Returned to Files after confirmation")
+            completed("approval_answer_sent" if approve else "denial_answer_sent")
         finally:
             guest.stop()
         s.verify_data_identity()
@@ -400,8 +428,11 @@ def files_delete_confirmation(s: Scenario) -> dict[str, bool]:
     denied = confirm("denied", approve=False, position=list(before.entries).index(target))
     if denied != before:
         raise FlowError("denial changed the stopped Files trash")
+    completed("denial_readback_verified")
     deleted = confirm("approved", approve=True, position=list(denied.entries).index(target))
-    return compare_files_deletion(before, denied, deleted, target, sibling)
+    checks = compare_files_deletion(before, denied, deleted, target, sibling)
+    completed("approval_readback_compared")
+    return checks
 
 
 def files_search_prompt(frame: bytes, *, allow_focused: bool = False) -> bool:
@@ -1713,6 +1744,13 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
             name: source_matches and isinstance(recorded, dict) and recorded.get(name) is True
             for name in FILES_SEARCH_OBSERVATIONS
         }
+    if scenario == "files-delete-confirmation":
+        recorded = result.get("recorded")
+        stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None
+        public["last_completed_stage"] = (
+            stage if source_matches and result.get("scope") == "development_guest"
+            and result.get("scenario") == scenario and stage in FILES_DELETE_STAGES else None
+        )
     return public
 
 
