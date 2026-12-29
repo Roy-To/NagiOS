@@ -491,21 +491,21 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     let path = std::env::temp_dir().join(format!("nagi-files-index-data-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&path).unwrap();
     let fixture = Fixture(path);
-    fn attach(path: &Path) -> (ProfileVolumeAppOwner, ProfileFilesRoot) {
+    const ORIGINAL_PROFILE: &str = "profile_files_search_index";
+    const ORIGINAL_PRINCIPAL: &str = "principal_files_search_index";
+    fn attach(
+        path: &Path,
+        user: UserId,
+        profile: &str,
+        principal: &str,
+    ) -> (ProfileVolumeAppOwner, ProfileFilesRoot) {
         let data = File::open(path).unwrap();
         let mount = statx(&data, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
             .unwrap()
             .stx_mnt_id;
         let mut owner = ProfileVolumeAppOwner::pending_for(AppStorageKind::UserFiles);
         owner
-            .attach_linux_profile(
-                &data,
-                mount,
-                &[0x73; 32],
-                UserId(73),
-                "profile_files_search_index",
-                "principal_files_search_index",
-            )
+            .attach_linux_profile(&data, mount, &[0x73; 32], user, profile, principal)
             .expect("attach the Files search index fixture to the Data profile");
         let root = owner
             .issue_files_root()
@@ -513,7 +513,8 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         (owner, root)
     }
 
-    let (initial_owner, root) = attach(&fixture.0);
+    let (initial_owner, root) =
+        attach(&fixture.0, UserId(73), ORIGINAL_PROFILE, ORIGINAL_PRINCIPAL);
     let (owner_id, repeated_inventory) = root
         .with_active_root(|root| {
             root.create_file_new(Path::new("first name"), b"indexed file")?;
@@ -624,7 +625,48 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
 
     drop(root);
     drop(initial_owner);
-    let (_resumed_owner, root) = attach(&fixture.0);
+    let (other_owner, other_root) = attach(
+        &fixture.0,
+        UserId(74),
+        "profile_files_search_other",
+        "principal_files_search_other",
+    );
+    let files_app = AppId::from_identifier(b"org.nagi.files");
+    other_root
+        .with_active_root(|other| {
+            // This profile shares the Data volume and can have the same
+            // relative name without seeing the original profile's index.
+            let filename = Path::new("second name");
+            let location = Location::parse("second name").unwrap();
+            other.create_file_new(filename, b"other profile file")?;
+            let (_, other_id) = other.observe_durable_entry(filename)?;
+            let other_id = DurableResourceId::from_owner_id(&format!("{other_id:032x}")).unwrap();
+            assert_ne!(other_id, owner_id);
+            let empty = read_index_baseline(&other)?;
+            assert!(empty.0.is_none());
+            assert!(read_search_hints(&other, files_app, resumed_session)?.is_empty());
+            let own_inventory = inventory_records(vec![DurableSearchRecord {
+                resource_id: other_id,
+                title: "second name".into(),
+                location: location.clone(),
+                kind: EntryKind::File,
+                modified_at: None,
+            }])?;
+            commit_index_records(&other, &empty, own_inventory, |replace| replace())?;
+            assert_eq!(read_index_baseline(&other)?.0.unwrap().0, 1);
+            assert_eq!(
+                read_search_hints(&other, files_app, resumed_session)?,
+                BTreeMap::from([(location, other_id)])
+            );
+            Ok::<_, io::Error>(())
+        })
+        .unwrap()
+        .unwrap();
+    drop(other_root);
+    drop(other_owner);
+
+    let (_resumed_owner, root) =
+        attach(&fixture.0, UserId(73), ORIGINAL_PROFILE, ORIGINAL_PRINCIPAL);
     let expected_hints = search_hints_from_inventory(&repeated_inventory);
     root.with_active_root(|root| {
         let baseline = read_index_baseline(&root)?;
@@ -637,7 +679,6 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     .unwrap()
     .unwrap();
     root.with_active_root(|root| {
-        let files_app = AppId::from_identifier(b"org.nagi.files");
         let hints = read_search_hints(&root, files_app, resumed_session)?;
         assert_eq!(hints, expected_hints);
         assert_eq!(
