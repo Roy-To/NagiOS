@@ -253,6 +253,10 @@ pub(super) fn restore_release_system_packages<'key>(
     persistence
         .initialize_empty_index()
         .map_err(|_| BackendError::IdentityRejected)?;
+    // This is the first open of the release Data inventory for this boot.
+    persistence
+        .reclaim_unreferenced_at_boot()
+        .map_err(|_| BackendError::IdentityRejected)?;
     let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
         Some(product_key),
         policy,
