@@ -1,5 +1,6 @@
 from copy import deepcopy
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -82,6 +83,29 @@ class PackageInventoryObservationTests(unittest.TestCase):
             for app, package in packages.items():
                 self.assertEqual(entries[f"org.nagi.{app}"]["signed_package_sha256"],
                                  hashlib.sha256(package).hexdigest())
+
+            build_manifest = system.with_name("build.json")
+            pinned = {
+                f"{app}.xapp": {
+                    "signed_package_sha256": hashlib.sha256(package).hexdigest(),
+                    "executable_sha256": "a" * 64,
+                }
+                for app, package in packages.items()
+            }
+            with patch("package_inventory_observation.read_data_tree", extracted), patch(
+                "package_inventory_observation.subprocess.run", side_effect=run
+            ):
+                build_manifest.write_text(json.dumps({"system_packages": pinned}))
+                self.assertEqual(read_installed_inventory(
+                    data, system, public, tool, include_home=True), entries)
+                pinned["home.xapp"]["executable_sha256"] = "c" * 64
+                build_manifest.write_text(json.dumps({"system_packages": pinned}))
+                with self.assertRaisesRegex(DataError, "installed package evidence: org.nagi.home"):
+                    read_installed_inventory(data, system, public, tool, include_home=True)
+                del pinned["home.xapp"]
+                build_manifest.write_text(json.dumps({"system_packages": pinned}))
+                with self.assertRaisesRegex(DataError, "fixed System package set"):
+                    read_installed_inventory(data, system, public, tool, include_home=True)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("mke2fs", "debugfs", "e2fsck")),
                          "ext4 tools are required")

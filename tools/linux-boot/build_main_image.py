@@ -235,6 +235,16 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
     return bytes(output)
 
 
+def staged_package_digests(staging, built):
+    return {
+        package.name: {
+            "signed_package_sha256": sha256(package.read_bytes()),
+            "executable_sha256": sha256(built[package.name].read_bytes()),
+        }
+        for package in sorted(staging.glob("*.xapp"))
+    }
+
+
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
           package_bootstrap_interrupt: bool = False, sdk_sample: bool = False) -> None:
@@ -331,6 +341,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
               for name in ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")}
     init_bytes = built["init"].read_bytes()
     record["init"] = sha256(init_bytes)
+    record["system_packages"] = staged_package_digests(staging, built)
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"

@@ -152,6 +152,16 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
         packages = [(app, f"org.nagi.{app}") for app in apps]
         if include_sdk_sample:
             packages.append((SDK_SAMPLE_PACKAGE, SDK_SAMPLE_ID))
+        build_manifest = system.with_name("build.json")
+        build = json.loads(build_manifest.read_text()) if build_manifest.is_file() else {}
+        if not isinstance(build, dict):
+            raise DataError("invalid bundle build manifest")
+        recorded_packages = build.get("system_packages")
+        if "system_packages" in build and (
+            not isinstance(recorded_packages, dict)
+            or set(recorded_packages) != {f"{app}.xapp" for app, _ in packages}
+        ):
+            raise DataError("build manifest differs from the fixed System package set")
         for app, identifier in packages:
             try:
                 package = subprocess.run(
@@ -167,7 +177,13 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
                 ).stdout
             except (subprocess.SubprocessError, UnicodeError) as error:
                 raise DataError(f"could not read the fixed package inventory: {identifier}") from error
-            inventory[identifier] = package_receipt(receipt, identifier, package, key_digest)
+            observation = package_receipt(receipt, identifier, package, key_digest)
+            if recorded_packages is not None:
+                expected = {field: observation[field]
+                            for field in ("signed_package_sha256", "executable_sha256")}
+                if recorded_packages[f"{app}.xapp"] != expected:
+                    raise DataError(f"build manifest differs from installed package evidence: {identifier}")
+            inventory[identifier] = observation
     return inventory
 
 
