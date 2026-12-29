@@ -186,7 +186,12 @@ pub(crate) fn draw_with_targets(
     let mut y = field_y + FIELD_HEIGHT + 4;
     for line in &status {
         if y + GLYPH_HEIGHT <= bottom {
-            canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
+            canvas.text(
+                MARGIN,
+                y,
+                fitting_start(line, text_width),
+                ColorRole::TextSecondary,
+            );
             y += LINE_PITCH;
         }
     }
