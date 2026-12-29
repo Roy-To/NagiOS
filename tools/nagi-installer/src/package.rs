@@ -60,6 +60,13 @@ impl PackageSource {
 
         let mut files = Vec::new();
         enumerate_directory(&canonical_root, &canonical_root, &mut files)?;
+        // Preserve the component-by-component order of the original directory walk.
+        files.sort_by(|left, right| {
+            left.path
+                .as_str()
+                .split('/')
+                .cmp(right.path.as_str().split('/'))
+        });
         validate_files(&metadata, &files)?;
         Ok(Self {
             metadata,
@@ -210,13 +217,12 @@ fn enumerate_directory(
     directory: &Path,
     output: &mut Vec<PackageFile>,
 ) -> Result<(), InstallerError> {
-    let mut entries = fs::read_dir(directory)
-        .map_err(|error| crate::error::io_error("enumerate package directory", error))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| crate::error::io_error("read package directory entry", error))?;
-    entries.sort_by_key(|entry| entry.file_name());
+    let entries = fs::read_dir(directory)
+        .map_err(|error| crate::error::io_error("enumerate package directory", error))?;
 
     for entry in entries {
+        let entry =
+            entry.map_err(|error| crate::error::io_error("read package directory entry", error))?;
         let path = entry.path();
         let file_type = entry
             .file_type()
@@ -235,6 +241,11 @@ fn enumerate_directory(
             return Err(InstallerError::InvalidPackage(format!(
                 "package contains an unsupported special file: {}",
                 path.display()
+            )));
+        }
+        if output.len() >= MAX_PACKAGE_FILES {
+            return Err(InstallerError::InvalidPackage(format!(
+                "package contains more than {MAX_PACKAGE_FILES} files"
             )));
         }
         let relative = path.strip_prefix(root).map_err(|_| {
@@ -261,11 +272,6 @@ fn enumerate_directory(
             executable,
             sha256,
         });
-        if output.len() > MAX_PACKAGE_FILES {
-            return Err(InstallerError::InvalidPackage(format!(
-                "package contains more than {MAX_PACKAGE_FILES} files"
-            )));
-        }
     }
     Ok(())
 }
@@ -285,4 +291,61 @@ fn hash_file(path: &Path) -> Result<[u8; 32], InstallerError> {
         hasher.update(&buffer[..count]);
     }
     Ok(hasher.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_does_not_collect_an_entry_past_the_file_limit() {
+        let root =
+            std::env::temp_dir().join(format!("nagi-directory-limit-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("last.napp"), b"fixture").unwrap();
+        let mut files = vec![
+            PackageFile {
+                path: PackageRelativePath::parse("previous.napp").unwrap(),
+                size: 0,
+                executable: false,
+                sha256: [0; 32],
+            };
+            MAX_PACKAGE_FILES
+        ];
+        let result = enumerate_directory(&root, &root, &mut files);
+        fs::remove_dir_all(root).unwrap();
+        assert!(matches!(result, Err(InstallerError::InvalidPackage(_))));
+        assert_eq!(files.len(), MAX_PACKAGE_FILES);
+    }
+
+    #[test]
+    fn directory_package_keeps_component_order_after_enumeration() {
+        let root =
+            std::env::temp_dir().join(format!("nagi-directory-order-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        for name in ["dir-name", "dir/nested", "app.napp"] {
+            fs::write(root.join(name), b"fixture").unwrap();
+        }
+        let source = PackageSource::from_directory(
+            &root,
+            PackageMetadata {
+                app_id: "com.nagi.directory-order".into(),
+                version: "1.0.0".into(),
+                manifest_schema_version: nagi_sdk::app_contract::APP_MANIFEST_SCHEMA_VERSION,
+                entrypoint: "app.napp".into(),
+                required_capabilities: Vec::new(),
+                references: crate::MetadataReferences::default(),
+            },
+        );
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            source
+                .unwrap()
+                .files()
+                .map(|(path, ..)| path)
+                .collect::<Vec<_>>(),
+            ["app.napp", "dir/nested", "dir-name"]
+        );
+    }
 }

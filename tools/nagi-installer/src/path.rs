@@ -8,15 +8,16 @@ pub struct PackageRelativePath(String);
 impl PackageRelativePath {
     pub fn parse(value: &str) -> Result<Self, InstallerError> {
         if value.is_empty()
+            || value.len() > 4096
             || value.starts_with('/')
             || value.starts_with('\\')
             || value.contains('\\')
             || value.contains(':')
-            || value.len() > 4096
         {
-            return Err(InstallerError::UnsafePath(format!(
-                "package path is absolute, non-portable, or too long: {value:?}"
-            )));
+            return Err(unsafe_path(
+                "package path is absolute, non-portable, or too long",
+                value,
+            ));
         }
         let mut segments = Vec::new();
         for segment in value.split('/') {
@@ -31,9 +32,10 @@ impl PackageRelativePath {
                 })
                 || is_windows_device_name(segment)
             {
-                return Err(InstallerError::UnsafePath(format!(
-                    "package path contains an unsafe or non-portable component: {value:?}"
-                )));
+                return Err(unsafe_path(
+                    "package path contains an unsafe or non-portable component",
+                    value,
+                ));
             }
             segments.push(segment);
         }
@@ -59,6 +61,14 @@ impl PackageRelativePath {
             prefix.clone()
         })
     }
+}
+
+fn unsafe_path(reason: &str, value: &str) -> InstallerError {
+    let message = match value.char_indices().nth(64) {
+        Some((end, _)) => format!("{reason}: {:?}…", &value[..end]),
+        None => format!("{reason}: {value:?}"),
+    };
+    InstallerError::UnsafePath(message)
 }
 
 fn is_windows_device_name(segment: &str) -> bool {
@@ -99,4 +109,17 @@ pub(crate) fn validate_destination_paths<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsafe_path_diagnostic_has_a_bounded_preview() {
+        let value = format!("/{}", "作業/".repeat(2000));
+        let error = PackageRelativePath::parse(&value).unwrap_err().to_string();
+        assert!(error.len() < 512);
+        assert!(error.contains("too long"));
+    }
 }

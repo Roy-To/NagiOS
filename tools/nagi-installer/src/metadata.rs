@@ -94,16 +94,10 @@ impl PackageMetadata {
             ));
         }
         PackageRelativePath::parse(&self.entrypoint)?;
-        let mut capabilities = BTreeSet::new();
-        for capability in &self.required_capabilities {
-            if capability.is_empty()
-                || !valid_capability_id(capability)
-                || !capabilities.insert(capability)
-            {
-                return Err(InstallerError::InvalidMetadata(
-                    "required capability IDs must be unique canonical ASCII identifiers".into(),
-                ));
-            }
+        if !valid_capability_list(&self.required_capabilities) {
+            return Err(InstallerError::InvalidMetadata(
+                "required capability IDs must be unique canonical ASCII identifiers".into(),
+            ));
         }
         for reference in [
             self.references.sbom.as_deref(),
@@ -121,6 +115,13 @@ impl PackageMetadata {
         }
         Ok(())
     }
+}
+
+pub(crate) fn valid_capability_list(capabilities: &[String]) -> bool {
+    let mut unique = BTreeSet::new();
+    capabilities
+        .iter()
+        .all(|id| valid_capability_id(id) && unique.insert(id.as_str()))
 }
 
 fn valid_capability_id(value: &str) -> bool {
