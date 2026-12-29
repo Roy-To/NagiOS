@@ -183,6 +183,51 @@ fn wrapped_japanese_command_errors_keep_their_text_and_error_pixels() {
 }
 
 #[test]
+fn narrow_terminal_preserves_error_markers_without_drawing_partial_cells() {
+    for locale in [Locale::EnUs, Locale::JaJp] {
+        let mut terminal = Terminal::new(locale);
+        terminal.submit("foo");
+        let error = terminal
+            .scrollback()
+            .lines()
+            .find(|line| line.kind == nagi_terminal::scrollback::LineKind::Error)
+            .unwrap()
+            .text
+            .clone();
+
+        for columns in 1..=4 {
+            let screen = Screen::new((CELL_WIDTH * columns + 8) as u16, 200);
+            screen.fit(&mut terminal);
+            let rows = screen.layout(&terminal);
+            assert!(rows.iter().all(|row| screen.width_of(&row.text) <= columns));
+            assert!(rows
+                .iter()
+                .filter(|row| row.kind == RowKind::Error)
+                .all(|row| row.text.starts_with('!')));
+            assert!(rows.iter().any(|row| row.kind == RowKind::Error));
+
+            let rgba = screen.render(&terminal);
+            let stride = usize::from(screen.width()) * 4;
+            for scanline in rgba.chunks_exact(stride) {
+                assert!(scanline[stride - 16..]
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == BACKGROUND));
+            }
+        }
+
+        let wide = Screen::new(320, 200);
+        wide.fit(&mut terminal);
+        let visible: String = wide
+            .layout(&terminal)
+            .iter()
+            .filter(|row| row.kind == RowKind::Error)
+            .map(|row| row.text.strip_prefix("! ").unwrap())
+            .collect();
+        assert_eq!(visible, error);
+    }
+}
+
+#[test]
 fn screen_size_is_clamped_to_the_surface_contract() {
     let screen = Screen::new(5000, 5000);
     assert_eq!((screen.width(), screen.height()), (1024, 768));
