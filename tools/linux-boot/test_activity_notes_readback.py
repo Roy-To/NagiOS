@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from activity_notes_readback import (
-    ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference, activity_matches_notes,
+    ACTIVITY_ACTION_MAGIC, ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference, activity_matches_notes,
     notes_activity_observations, read_activity_reference,
 )
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
@@ -59,9 +59,17 @@ class ActivityReadbackTests(unittest.TestCase):
             self.assertEqual(changed.notes_target, reference.notes_target)
             self.assertNotEqual(changed, reference)
 
+            snapshot.write_bytes(store(ACTIVITY_ACTION_MAGIC + first + b"\x00" + latest + b"\x01"))
+            upgraded = read_activity_reference(profile)
+            self.assertEqual((upgraded.event_id, upgraded.notes_target),
+                             (reference.event_id, reference.notes_target))
+            self.assertNotEqual(upgraded.snapshot_digest, reference.snapshot_digest)
+
             for malformed in (
                 store(ACTIVITY_MAGIC + first, 0),
                 store(b"UNKNOWN1" + first),
+                store(ACTIVITY_ACTION_MAGIC + first + b"\x02"),
+                store(ACTIVITY_ACTION_MAGIC + (first + b"\x01") * 129),
                 store(ACTIVITY_MAGIC + first[:-1]),
                 store(ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 0, 10, 0)),
                 store(ACTIVITY_MAGIC + ACTIVITY_ROW.pack(1, 6, 1, 12, 10, 1_000_000_000)),

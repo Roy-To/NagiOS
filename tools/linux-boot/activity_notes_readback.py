@@ -15,8 +15,10 @@ from main_image_data import (
 
 ACTIVITY_MAGIC = b"NAGNOTE1"
 ACTIVITY_ROW = struct.Struct("<QQQQqI")
+ACTIVITY_ACTION_MAGIC = b"NAGNOTE2"
+ACTIVITY_ACTION_ROW = struct.Struct("<QQQQqIB")
 MAX_EVENTS = 128
-MAX_SNAPSHOT_BYTES = SNAPSHOT_HEADER.size + len(ACTIVITY_MAGIC) + MAX_EVENTS * ACTIVITY_ROW.size
+MAX_SNAPSHOT_BYTES = SNAPSHOT_HEADER.size + len(ACTIVITY_MAGIC) + MAX_EVENTS * ACTIVITY_ACTION_ROW.size
 
 
 def read_reservation(profile: Path, heading: bytes) -> tuple[tuple[bytes, ...], str]:
@@ -63,16 +65,22 @@ def read_activity_reference(profile: Path) -> ActivityReference:
     if magic != SNAPSHOT_MAGIC or revision == 0 or length != len(stored) - SNAPSHOT_HEADER.size:
         raise DataError("invalid Activity snapshot envelope")
     body = stored[SNAPSHOT_HEADER.size:]
+    if body.startswith(ACTIVITY_MAGIC):
+        row = ACTIVITY_ROW
+    elif body.startswith(ACTIVITY_ACTION_MAGIC):
+        row = ACTIVITY_ACTION_ROW
+    else:
+        raise DataError("invalid Notes Activity payload")
     payload = body[len(ACTIVITY_MAGIC):]
-    if not body.startswith(ACTIVITY_MAGIC) or not payload or len(payload) % ACTIVITY_ROW.size:
+    if not payload or len(payload) % row.size or len(payload) // row.size > MAX_EVENTS:
         raise DataError("invalid Notes Activity payload")
     target = 0
-    for _, _, _, target, _, nanos in ACTIVITY_ROW.iter_unpack(payload):
-        if target == 0 or nanos >= 1_000_000_000:
+    for _, _, _, target, _, nanos, *action in row.iter_unpack(payload):
+        if target == 0 or nanos >= 1_000_000_000 or (action and action[0] not in (0, 1)):
             raise DataError("invalid Notes Activity record")
     return ActivityReference(
         scope, object_id, hashlib.sha256(stored).digest(),
-        len(payload) // ACTIVITY_ROW.size, f"{target:016x}",
+        len(payload) // row.size, f"{target:016x}",
     )
 
 
