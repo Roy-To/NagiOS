@@ -1052,6 +1052,32 @@ fn search_provider_snippet_keeps_separated_terms_after_a_long_prefix() {
 }
 
 #[test]
+fn search_provider_bounds_title_and_tag_snippets() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let title = format!("{}titlematch", "前".repeat(200));
+    let tags = (0..8)
+        .map(|index| format!("{}tagmatch{index}", "間".repeat(8)))
+        .collect();
+    let session = app.create_note(&title).unwrap();
+    session.set_tags(tags).unwrap();
+    session.flush().unwrap();
+    let provider = NotesSearchProvider::new(store);
+
+    for term in ["titlematch", "tagmatch"] {
+        let hits = provider.search(term).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, title);
+        assert!(hits[0].snippet.contains(term));
+        assert!(hits[0].snippet.chars().count() <= 160);
+    }
+}
+
+#[test]
 fn app_bound_search_includes_unsaved_edits_and_stable_block_ids() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = Arc::new(make_app(
