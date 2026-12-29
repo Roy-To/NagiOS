@@ -646,6 +646,36 @@ mod tests {
     }
 
     #[test]
+    fn restore_refuses_an_unavailable_source_without_writing() {
+        let access = FakeAccess::new(true);
+        let store = ProfileNotesObjectStore::new(access.clone());
+        store.ensure_initialized().unwrap();
+        let original = store.commit(&note(), 0).unwrap();
+        let mut deleted = original.clone();
+        deleted.deleted = true;
+        let deleted = store.commit(&deleted, original.revision).unwrap();
+
+        let writes = access.counts().1;
+        assert_eq!(
+            store.restore_saved_revision(
+                original.id,
+                original.revision,
+                deleted.revision,
+                Timestamp(9)
+            ),
+            Err(StoreError::InvalidDocument("cannot restore a deleted note"))
+        );
+        assert_eq!(
+            store.restore_saved_revision(original.id, 99, deleted.revision, Timestamp(9)),
+            Err(StoreError::InvalidDocument(
+                "requested revision is unavailable"
+            ))
+        );
+        assert_eq!(access.counts().1, writes);
+        assert_eq!(store.load(original.id).unwrap(), Some(deleted));
+    }
+
+    #[test]
     fn restore_returns_unknown_when_the_provider_cannot_confirm_the_write() {
         let access = FakeAccess::new(true);
         let store = ProfileNotesObjectStore::new(access.clone());
