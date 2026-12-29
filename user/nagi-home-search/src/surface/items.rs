@@ -27,8 +27,8 @@ pub(super) fn plain_node(kind: ComponentKind, name: &'static str) -> AccessibleN
     }
 }
 
-/// The text field, the status, the categories, the provider problems and the
-/// results. Up and Down select a result while the field or the strip keeps the
+/// The text field, status, categories, provider problems, results, and the
+/// close shortcut. Up and Down select a result while the field or the strip keeps the
 /// focus, so a result is selected but never focused. Every received result of
 /// the chosen category is listed, also where the image has no room for it.
 pub fn search_items(frame: &SearchFrame) -> Vec<ScreenItem> {
@@ -73,5 +73,10 @@ pub fn search_items(frame: &SearchFrame) -> Vec<ScreenItem> {
         let drawn = list_row(row);
         items.push(item(node, &format!("{}: {}", drawn.title, drawn.detail)));
     }
+    // Escape closes Search from either the field or the categories.
+    items.push(ScreenItem {
+        node: plain_node(ComponentKind::ShortcutHint, "search.key_close"),
+        text: None,
+    });
     items
 }
