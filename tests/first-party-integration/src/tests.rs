@@ -1789,7 +1789,7 @@ fn home_registry_and_primary_search_paths_are_bilingual() {
     );
     assert_eq!(
         host.home_apps(Locale::JaJp).unwrap(),
-        vec!["ノート".to_owned(), "ファイル".to_owned()]
+        vec!["メモ".to_owned(), "ファイル".to_owned()]
     );
     let note = create_note(&host, "Integration design", "二言語の検索対象");
     assert!(host

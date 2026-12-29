@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     assert!(english_apps.contains(&"Notes".to_owned()));
     assert!(english_apps.contains(&"Files".to_owned()));
-    assert!(japanese_apps.contains(&"ノート".to_owned()));
+    assert!(japanese_apps.contains(&"メモ".to_owned()));
     assert!(japanese_apps.contains(&"ファイル".to_owned()));
     assert!(saved_note.revision > 0);
     assert!(resource_action.is_some_and(|action| matches!(action, TypedAction::OpenObject { .. })));
