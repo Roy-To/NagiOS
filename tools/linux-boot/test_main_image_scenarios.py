@@ -51,6 +51,14 @@ def delete_confirmation_frame(target, *, approve=False):
 
 
 class FilesDeleteConfirmationTests(unittest.TestCase):
+    def test_modal_uses_desktop_primary_glyph_before_fallback(self):
+        glyphs = scenarios.desktop_ascii_glyphs()
+
+        # The Desktop's bundled primary table has a different lowercase t
+        # from the generated fallback. A fixture using the same parser would
+        # otherwise agree with an incorrect expected frame.
+        self.assertEqual(glyphs["t"], (0x10, 0x10, 0x3C, 0x10, 0x10, 0x12, 0x0C))
+
     def test_modal_checks_full_target_and_focus(self):
         glyphs = scenarios.desktop_ascii_glyphs()
         deny = delete_confirmation_frame("target")
