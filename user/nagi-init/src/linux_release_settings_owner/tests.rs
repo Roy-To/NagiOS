@@ -337,6 +337,64 @@ fn applied_owner_writes_reach_the_profile_subscriber_in_order() {
 }
 
 #[test]
+fn a_full_owner_queue_requires_an_authoritative_profile_resnapshot() {
+    use crate::settings_store::preferences::ProfileSettingsWatch;
+    use codec::ProfileChoiceUpdate;
+    use nagi_settings_watch_contract::{Changes, Language, ModelPreference, Settings};
+    use std::num::NonZeroU64;
+
+    let scope = Scope::new(None);
+    let (mut watch, _) =
+        ProfileSettingsWatch::open(scope.clone(), NonZeroU64::new(1).unwrap(), Locale::EnUs)
+            .unwrap();
+    let initial = watch.snapshot().unwrap();
+    let mut worker = serve_scope(&scope);
+    let mut previous = None;
+    for (revision, choice) in (1..).zip([
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Notifications(false),
+        ProfileChoiceUpdate::Model(ModelPreference::Standard),
+    ]) {
+        let (_, bytes) = codec::encode_update(
+            previous.as_deref(),
+            Locale::JaJp,
+            ThemeMode::Dark,
+            Some(choice),
+        )
+        .unwrap();
+        let expected = (revision > 1).then_some(revision - 1);
+        assert_eq!(
+            worker.ask(&replace(expected, &bytes)),
+            outcome(SettingsOwnerWriteOutcome::Applied { revision })
+        );
+        previous = Some(bytes);
+    }
+
+    // The worker's test publisher can hold only two records. A missed final
+    // event must not turn the valid prefix into a complete replay.
+    let commits = worker.committed.try_iter().collect::<Vec<_>>();
+    assert_eq!(commits.len(), 2);
+    watch.refresh_confirmed(&commits).unwrap();
+    let Changes::Resnapshot(replacement) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("the subscriber must discard the incomplete event history");
+    };
+    assert_ne!(replacement.cursor, initial.cursor);
+    assert_eq!(
+        replacement.settings,
+        Settings {
+            language: Language::JaJp,
+            notifications: false,
+            model: ModelPreference::Standard,
+        }
+    );
+    assert_eq!(
+        watch.changes_since(replacement.cursor).unwrap(),
+        Changes::Events(Vec::new())
+    );
+    worker.close();
+}
+
+#[test]
 fn invalid_replacements_never_reach_storage() {
     let first = first(Locale::JaJp, ThemeMode::Dark);
     let second = encode_replacement(Some(&first), Locale::EnUs, ThemeMode::Dark)
