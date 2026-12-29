@@ -440,8 +440,8 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     use rustix::fs::{statx, AtFlags, StatxFlags};
     use std::fs::{self, DirBuilder, File};
     use std::io::Write;
-    use std::os::unix::net::UnixStream;
     use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
 
     #[derive(Clone, Copy)]
