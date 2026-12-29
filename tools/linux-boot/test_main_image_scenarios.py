@@ -8,7 +8,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from files_trash_readback import FilesTrashReadback, TrashedDirectory
 from main_image_data import DataView, FilesInodeView, Note, parse_notes
@@ -195,13 +195,25 @@ class FilesSearchConsentTests(unittest.TestCase):
         fixture.boot.assert_called_once_with()
         fixture.boot.return_value.stop.assert_called_once_with()
 
-    def test_search_toolbar_layout_dismisses_results_before_reopening_files(self):
-        fixture = self.scenario(search_controls=True)
-        self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
-        stages = [item.args[1] for item in fixture.shot.call_args_list]
-        dismissed = stages.index("after-allow-search-dismissed")
-        self.assertEqual(stages[dismissed + 1], "after-allow-desktop")
-        fixture.boot.return_value.stop.assert_called_once_with()
+    def test_search_layouts_send_the_correct_escape_sequence_before_reopening(self):
+        for search_controls, escape_count in ((False, 1), (True, 2)):
+            with self.subTest(search_controls=search_controls):
+                fixture = self.scenario(search_controls=search_controls)
+                guest = fixture.boot.return_value
+                self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
+                steps = fixture.mock_calls
+                restored = steps.index(call.shot(guest, "search-restored", "Files search reply"))
+                desktop = steps.index(call.shot(guest, "after-allow-desktop", "Files closed"))
+                reopened = steps.index(call.shot(guest, "after-allow-files", "Files reopened"))
+                keys_before_close = [
+                    step for step in steps[restored + 1:desktop] if step[0] == "boot().keys"
+                ]
+                keys_after_close = [
+                    step for step in steps[desktop + 1:reopened] if step[0] == "boot().keys"
+                ]
+                self.assertEqual(keys_before_close, [call.boot().keys("esc")] * escape_count)
+                self.assertEqual(keys_after_close, [call.boot().keys("ret")])
+                guest.stop.assert_called_once_with()
 
     def test_search_result_caption_and_target_must_use_the_same_layout(self):
         glyphs = scenarios.files_ascii_glyphs()
