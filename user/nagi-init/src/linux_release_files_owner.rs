@@ -399,12 +399,10 @@ fn serve(
                     replace()
                 })
             };
-            let result = refresh_search_index(root, check_active, publish);
+            let result = refresh_search_index(root, check_active, publish).map(|hints| {
+                index_hints = Some(hints);
+            });
             index_refresh.finish(&result);
-            if result.is_ok() {
-                index_hints = None;
-                last_index_hint_attempt = None;
-            }
         }
     }
 }
@@ -432,7 +430,7 @@ fn refresh_search_index(
     root: &AuthorizedFilesRoot,
     check_active: impl Fn() -> io::Result<()>,
     publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<BTreeMap<Location, DurableResourceId>> {
     let owner = root.owner_only_scope();
     let session = root.broker_session_guard();
     let session = session.as_app_session();
@@ -470,6 +468,7 @@ fn refresh_search_index(
         })
     })?;
     let records = index::inventory_records(inventory)?;
+    let hints = index::search_hints_from_inventory(&records);
     session
         .with_live_session_effect(|| {
             check_active()?;
@@ -479,7 +478,10 @@ fn refresh_search_index(
                 })
                 .map_err(|_| revoked())?
         })
-        .map_err(|_| revoked())?
+        .map_err(|_| revoked())??;
+    // A successful commit also covers an identical verified generation.
+    // Reuse its in-memory projection without reopening the index.
+    Ok(hints)
 }
 
 fn confirm_delete<P: FilesystemProvider>(

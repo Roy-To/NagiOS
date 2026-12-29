@@ -200,6 +200,16 @@ pub(super) fn inventory_records(
     Ok(records)
 }
 
+pub(super) fn search_hints_from_inventory(
+    records: &[MetadataRecord],
+) -> BTreeMap<Location, DurableResourceId> {
+    records
+        .iter()
+        .filter_map(indexed_files_reference)
+        .map(|entry| (entry.location, entry.owner_id))
+        .collect()
+}
+
 pub(super) struct IndexBaseline(Option<(u64, Vec<u8>)>);
 
 /// Observe the committed contents before collecting an inventory. Exact bytes
@@ -389,6 +399,10 @@ fn files_index_projects_private_owner_metadata_and_rejects_duplicate_entries() {
     };
     let records = inventory_records(vec![entry.clone()]).unwrap();
     let record = &records[0];
+    assert_eq!(
+        search_hints_from_inventory(&records),
+        BTreeMap::from([(entry.location.clone(), entry.resource_id)]),
+    );
     assert_eq!(record.object_id, ObjectId(1));
     assert_eq!(record.title, entry.title);
     assert_eq!(record.modified_at, entry.modified_at);
