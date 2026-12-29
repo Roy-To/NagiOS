@@ -111,7 +111,11 @@ impl FilesSearchProvider {
             if !matches!(candidate.kind, EntryKind::File | EntryKind::Folder) {
                 continue;
             }
-            match service.observe_current_durable_resource(&candidate.location, candidate.resource_id) {
+            match service.observe_current_durable_resource(
+                start,
+                &candidate.location,
+                candidate.resource_id,
+            ) {
                 Ok((entry, resource_id))
                     if entry.id == candidate.resource_id
                         && entry.child_location() == candidate.location
@@ -188,8 +192,11 @@ impl FilesSearchProvider {
         let mut records = Vec::with_capacity(listed.len());
         for (location, listed_id, listed_kind) in listed {
             check_active()?;
-            let (entry, resource_id) =
-                service.observe_current_durable_resource(&location, listed_id)?;
+            let (entry, resource_id) = service.observe_current_durable_resource(
+                &Location::root(),
+                &location,
+                listed_id,
+            )?;
             if entry.id != listed_id
                 || entry.kind != listed_kind
                 || entry.child_location() != location
@@ -521,6 +528,76 @@ mod tests {
             .capture_durable_index(&mut service, 1, &mut || Ok(()))
             .unwrap_err();
         assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn durable_search_rechecks_parent_enumeration_after_ranking() {
+        use crate::{
+            CapabilityAuthorizer, CapabilityRequest, CapabilityRight, InMemoryProvider,
+            PermissionDecision,
+        };
+        use std::cell::Cell;
+
+        struct SearchPolicy<'a> {
+            start: &'a Location,
+            enumerate: &'a Cell<bool>,
+        }
+        impl CapabilityAuthorizer for SearchPolicy<'_> {
+            fn decide(&self, request: &CapabilityRequest) -> PermissionDecision {
+                if request.right == CapabilityRight::Read
+                    || (request.right == CapabilityRight::Enumerate
+                        && request.location == *self.start
+                        && self.enumerate.get())
+                {
+                    PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Deny
+                }
+            }
+        }
+
+        let start = Location::parse("records").unwrap();
+        let entry = Location::parse("records/budget.txt").unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider.insert_folder(&start).unwrap();
+        provider.insert_file(&entry, b"budget").unwrap();
+        let enumerate = Cell::new(true);
+        let mut files = FilesService::new(
+            provider,
+            SearchPolicy {
+                start: &start,
+                enumerate: &enumerate,
+            },
+        );
+        let search = FilesSearchProvider::default();
+        let mut ranking_checks = 0;
+        let ranked = search
+            .search_cancellable(&mut files, &start, "budget", 1, &mut || {
+                ranking_checks += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ranked[0].location, entry);
+        assert_eq!(
+            search
+                .search_durable(&mut files, &start, "budget", 1, &mut || Ok(()))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable,
+        );
+
+        let mut checks = 0;
+        let results = search
+            .search_durable(&mut files, &start, "budget", 1, &mut || {
+                checks += 1;
+                if checks == ranking_checks + 2 {
+                    enumerate.set(false);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!enumerate.get());
+        assert!(results.is_empty());
     }
 
     #[test]
