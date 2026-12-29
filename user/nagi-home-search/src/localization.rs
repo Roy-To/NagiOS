@@ -310,7 +310,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "ask.answer" => "回答例：Home でアプリを開き、ファイルやメモを検索できます。",
         "home.title" => "ホーム",
         "home.subtitle" => "前回の作業を続けましょう。",
-        "home.search_placeholder" => "アプリ、ファイル、ノート、履歴、アクションを検索",
+        "home.search_placeholder" => "アプリ、ファイル、メモ、履歴、アクションを検索",
         "home.workspace_section" => "現在のワークスペース",
         "home.continue_section" => "続きから",
         "home.apps_section" => "アプリ",
@@ -355,7 +355,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "search.match_workspace" => "このワークスペースに関連",
         "search.category.apps" => "アプリ",
         "search.category.files" => "ファイル",
-        "search.category.notes" => "ノート",
+        "search.category.notes" => "メモ",
         "search.category.activity" => "アクティビティ",
         "search.category.actions" => "アクション",
         "search.category.workspaces" => "ワークスペース",
@@ -392,8 +392,8 @@ fn japanese(key: &str) -> Option<&'static str> {
         "app.albert.description" => "このプレビューでは Nagi ブラウザーを起動できません。",
         "app.files" => "ファイル",
         "app.files.description" => "Nagi のリソースを参照・整理します。",
-        "app.notes" => "ノート",
-        "app.notes.description" => "ノートを記録し、他の作業と関連付けます。",
+        "app.notes" => "メモ",
+        "app.notes.description" => "メモを記録し、他の作業と関連付けます。",
         "app.settings" => "設定",
         "app.calendar" => "カレンダー",
         "app.terminal" => "Terminal",
@@ -446,6 +446,30 @@ mod tests {
             assert_eq!(catalog.resolve(key, Locale::EnUs), english);
             assert_eq!(catalog.resolve(key, Locale::JaJp), japanese);
         }
+    }
+
+    #[test]
+    fn japanese_home_and_search_use_the_desktop_notes_name() {
+        let catalog = LocalizationCatalog;
+        for (key, expected) in [
+            ("app.notes", "メモ"),
+            (
+                "app.notes.description",
+                "メモを記録し、他の作業と関連付けます。",
+            ),
+            ("search.category.notes", "メモ"),
+            (
+                "home.search_placeholder",
+                "アプリ、ファイル、メモ、履歴、アクションを検索",
+            ),
+        ] {
+            assert_eq!(catalog.resolve(key, Locale::JaJp), expected, "{key}");
+        }
+        assert_eq!(catalog.resolve("app.notes", Locale::EnUs), "Notes");
+        assert_eq!(
+            catalog.resolve("search.category.notes", Locale::EnUs),
+            "Notes"
+        );
     }
 
     #[test]

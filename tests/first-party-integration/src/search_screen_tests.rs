@@ -124,7 +124,7 @@ fn one_query_finds_a_file_and_a_note_and_opens_the_selected_one() {
     search(&host, &mut screen, "旅行");
     let frame = screen.frame();
     assert!(frame.issues.is_empty(), "{:?}", frame.issues);
-    for (title, category) in [("旅行 plan", "ノート"), ("旅行 tickets.txt", "ファイル")]
+    for (title, category) in [("旅行 plan", "メモ"), ("旅行 tickets.txt", "ファイル")]
     {
         let row = frame.rows.iter().find(|row| row.title == title).unwrap();
         assert_eq!(row.category_label, category);
