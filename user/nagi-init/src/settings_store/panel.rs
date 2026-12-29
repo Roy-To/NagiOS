@@ -7,6 +7,7 @@ use libnagi::{
 };
 use nagi_localization::Locale;
 use nagi_settings_watch_contract::ModelPreference;
+use nagi_ui::focus::{FocusDirection, FocusManager, FocusTarget};
 use nagi_ui::ThemeMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +77,7 @@ pub(crate) struct ProfileChoices {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SettingsPanel {
-    focus: usize,
+    focus: FocusManager<{ ROWS.len() }>,
     preferences: Preferences,
     status: SettingsStatus,
     profile_choices: Option<ProfileChoices>,
@@ -86,7 +87,7 @@ pub(crate) struct SettingsPanel {
 impl SettingsPanel {
     pub(crate) fn new(preferences: Preferences) -> Self {
         Self {
-            focus: 0,
+            focus: row_focus(ROWS.len() - 1, 0),
             preferences,
             status: SettingsStatus::Idle,
             profile_choices: None,
@@ -104,8 +105,9 @@ impl SettingsPanel {
         self.profile_choices = choices;
         if choices.is_none() {
             self.profile_page = false;
-            self.focus = self.focus.min(ROWS.len() - 2);
         }
+        let visible = self.rows().len();
+        self.focus = row_focus(visible, self.focus().min(visible - 1));
     }
 
     fn rows(&self) -> &'static [Row] {
@@ -119,7 +121,7 @@ impl SettingsPanel {
     }
 
     pub(crate) fn focus(&self) -> usize {
-        self.focus
+        usize::from(self.focus.focused().unwrap_or(0))
     }
 
     pub(crate) fn pointer_row(&self, x: u16, y: u16) -> Option<usize> {
@@ -187,17 +189,16 @@ impl SettingsPanel {
         if event.event_type != INPUT_EVENT_KEY || event.value != 1 {
             return SettingsAction::Ignored;
         }
-        let rows = self.rows();
         match event.code {
             INPUT_KEY_TAB | INPUT_KEY_DOWN => {
-                self.focus = (self.focus + 1) % rows.len();
+                self.focus.advance(FocusDirection::Forward);
                 SettingsAction::Redraw
             }
             INPUT_KEY_UP => {
-                self.focus = (self.focus + rows.len() - 1) % rows.len();
+                self.focus.advance(FocusDirection::Backward);
                 SettingsAction::Redraw
             }
-            INPUT_KEY_ENTER | INPUT_KEY_SPACE => self.activate(rows[self.focus]),
+            INPUT_KEY_ENTER | INPUT_KEY_SPACE => self.activate(self.rows()[self.focus()]),
             INPUT_KEY_ESCAPE => SettingsAction::Close,
             _ => SettingsAction::Ignored,
         }
@@ -207,10 +208,10 @@ impl SettingsPanel {
         let Some(index) = self.pointer_row(x, y) else {
             return SettingsAction::Ignored;
         };
-        if self.focus == index {
+        if self.focus() == index {
             return SettingsAction::Ignored;
         }
-        self.focus = index;
+        self.focus.focus(index as u16);
         SettingsAction::Redraw
     }
 
@@ -218,7 +219,7 @@ impl SettingsPanel {
         let Some(index) = self.pointer_row(x, y) else {
             return SettingsAction::Ignored;
         };
-        self.focus = index;
+        self.focus.focus(index as u16);
         self.activate(self.rows()[index])
     }
 
@@ -242,12 +243,12 @@ impl SettingsPanel {
             Row::Close => return SettingsAction::Close,
             Row::Profile => {
                 self.profile_page = true;
-                self.focus = 0;
+                self.focus = row_focus(self.rows().len(), 0);
                 return SettingsAction::Redraw;
             }
             Row::Back => {
                 self.profile_page = false;
-                self.focus = ROWS.len() - 1;
+                self.focus = row_focus(self.rows().len(), ROWS.len() - 1);
                 return SettingsAction::Redraw;
             }
             Row::Notifications => {
@@ -331,6 +332,15 @@ impl SettingsPanel {
         };
         painter.text(8, status_top, label(error), pixel(ColorRole::Danger));
     }
+}
+
+/// Rows use visible positions as focus IDs and rebuild the scope on a page change.
+fn row_focus(visible: usize, focused: usize) -> FocusManager<{ ROWS.len() }> {
+    let mut focus = FocusManager::new(std::array::from_fn(|index| {
+        FocusTarget::new(index as u16, index < visible)
+    }));
+    focus.focus(focused as u16);
+    focus
 }
 
 fn row_at(x: u16, y: u16, rows: usize) -> Option<usize> {
