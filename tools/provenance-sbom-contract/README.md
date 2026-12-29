@@ -119,9 +119,9 @@ files when each checkout used the same absolute path and its own empty Cargo
 target directory. Moving the second checkout to a different absolute path
 produced a different ELF with the same pinned toolchain and flags.
 
-From an existing clone that contains the pinned commit, use the installed
-nightly and x86-64 musl target. Set `NAGI_REBUILD_SCRATCH_ROOT` to a scratch
-directory on the approved build disk. This Bash example keeps both artifacts
+From an existing clone that contains the pinned commit, put rustup's tool
+proxies on PATH and use the installed nightly and x86-64 musl target. Set
+`NAGI_REBUILD_SCRATCH_ROOT` to a scratch directory on the approved build disk. This Bash example keeps both artifacts
 and removes only the temporary worktree it creates for each build.
 
 ```bash
@@ -163,6 +163,12 @@ The absolute path and build host are part of that measurement, so compare the
 two files from the same experiment. The test ran on macOS and compared the
 Linux-target CLI files. Linux execution and the full unsigned product build
 still require separate verification.
+
+After the package validation and installer rollback fixes merged, the same
+comparison at main `a20b6e396df96845b9571098a13f7860007d7278` again produced
+two byte-identical x86-64 musl CLI ELFs. Both had SHA-256
+`a1524708976b8dc0f82e7359aa15daf86bb7d794c9e9d2d8206801f0ae7b42f5`
+in that scratch path.
 
 Host validation does not activate runtime features or satisfy the M30 release gate.
 
