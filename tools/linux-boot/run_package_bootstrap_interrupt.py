@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from main_image_data import DataError
-from main_image_evidence import evidence
+from main_image_evidence import PACKAGE_LOGIN_WITNESS, evidence
 from notification_snapshot_receipt import pin_notification_data
 from package_inventory_observation import (
     read_installed_inventory,
@@ -22,10 +22,23 @@ from run_main_image_flow import DISPLAY_READY, Flow, Guest
 PAUSE = "NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish"
 
 
+def require_login_package_witness(lines: list[str], inventory: dict) -> None:
+    login = inventory["org.nagi.login"]
+    expected = " ".join((
+        PACKAGE_LOGIN_WITNESS, str(login["generation"]),
+        login["signed_package_sha256"], login["executable_sha256"],
+    ))
+    observed = [line.strip() for line in lines if line.strip().startswith(PACKAGE_LOGIN_WITNESS)]
+    if observed != [expected]:
+        raise DataError("live Login package differs from the recovered signed inventory")
+
+
 def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_tool: Path) -> dict:
     identity = evidence(bundle, source)
-    if json.loads((bundle / "build.json").read_text()).get("package_bootstrap_interrupt") is not True:
+    build = json.loads((bundle / "build.json").read_text())
+    if build.get("package_bootstrap_interrupt") is not True:
         raise DataError("the pinned bundle does not contain the package bootstrap interruption fixture")
+    require_login_witness = build.get("package_login_witness") is True
     data_path = scratch / "data.raw"
     system = bundle / "system.raw"
     shutil.copyfile(bundle / "data-template.raw", data_path)
@@ -40,8 +53,11 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
         try:
             media["interrupted_boot"] = guest.boot_media(bundle)
             guest.wait_for(PAUSE, 120)
-            if sum(line.strip() == PAUSE for line in guest.lines()) != 1:
+            interrupted = guest.lines()
+            if sum(line.strip() == PAUSE for line in interrupted) != 1:
                 raise DataError("expected a single unpublished package-index witness")
+            if any(line.strip().startswith(PACKAGE_LOGIN_WITNESS) for line in interrupted):
+                raise DataError("Login ran before the first package index was published")
             guest.process.kill()
             guest.process.wait(timeout=20)
         finally:
@@ -67,8 +83,10 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
             inventory[label] = read_installed_inventory(
                 data_path, system, public_key, inventory_tool, require_bootstrap_recovery=True,
             )
+            if require_login_witness:
+                require_login_package_witness(guest.lines(), inventory[label])
         require_inventory_readback(inventory, include_home=False)
-    return {
+    result = {
         **identity,
         "scope": "development_package_bootstrap_interrupt",
         "passed": True,
@@ -78,6 +96,9 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, inventory_to
         "package_bootstrap_recovered": True,
         "same_data_inventory_preserved": True,
     }
+    if require_login_witness:
+        result["login_used_recovered_package"] = True
+    return result
 
 
 def main() -> None:

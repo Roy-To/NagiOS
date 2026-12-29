@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boot_acceptance import _parse_newc_records  # noqa: E402
 from build_dev_service_cpio import _entry  # noqa: E402
+from main_image_evidence import PACKAGE_LOGIN_WITNESS  # noqa: E402
 from task24_release_gate import (  # noqa: E402
     EXPECTED_MARKERS, check_rustflags, validate_login_markers, validate_marker_counts,
 )
@@ -300,7 +301,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     shutil.copyfile(assets / "kernel.bzImage", output / "kernel.bzImage")
     record = {name: sha256((output / name).read_bytes())
               for name in ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")}
-    record["init"] = sha256(built["init"].read_bytes())
+    init_bytes = built["init"].read_bytes()
+    record["init"] = sha256(init_bytes)
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
@@ -310,6 +312,9 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         record["home_notification_display"] = True
     if package_bootstrap_interrupt:
         record["package_bootstrap_interrupt"] = True
+        # A pinned candidate may predate this additional development witness.
+        if PACKAGE_LOGIN_WITNESS.encode("ascii") in init_bytes:
+            record["package_login_witness"] = True
     (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
 
 

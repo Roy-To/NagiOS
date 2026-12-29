@@ -7,6 +7,7 @@ import subprocess
 from boot_acceptance import _init_from_newc
 
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
+PACKAGE_LOGIN_WITNESS = "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN"
 INPUT_ACCEPTANCE_APPS = ("calendar", "files", "home", "notes", "settings")
 INPUT_ACCEPTANCE_PACKAGES = tuple(f"{app}.xapp" for app in INPUT_ACCEPTANCE_APPS)
 REQUIRED_CRITERIA = frozenset(
@@ -95,9 +96,12 @@ def evidence(bundle, expected_source):
     for name in BUNDLE_FILES:
         with (bundle / name).open("rb") as stream:
             artifacts[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    artifacts["init"] = hashlib.sha256(
-        _init_from_newc((bundle / "initramfs.cpio").read_bytes())
-    ).hexdigest()
+    init = _init_from_newc((bundle / "initramfs.cpio").read_bytes())
+    artifacts["init"] = hashlib.sha256(init).hexdigest()
+    has_login_witness = PACKAGE_LOGIN_WITNESS.encode("ascii") in init
+    if (has_login_witness != (build.get("package_login_witness") is True)
+            or (has_login_witness and build.get("package_bootstrap_interrupt") is not True)):
+        raise ValueError("bundle Login witness does not match the package bootstrap mode")
     for name, actual in artifacts.items():
         if build.get(name) != actual:
             raise ValueError(f"bundle digest mismatch: {name}")
