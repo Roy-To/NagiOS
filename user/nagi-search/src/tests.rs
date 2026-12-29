@@ -222,6 +222,26 @@ fn public_workspace(id: u64, title: &str) -> Workspace {
     workspace
 }
 
+#[test]
+fn metadata_only_snapshot_keeps_the_last_record_and_supports_an_empty_index() {
+    let records = [public_record(1, "old title"), public_record(1, "current title")];
+    let reopen = |bytes| {
+        SearchService::open(MemoryBackend::with_snapshot(bytes), FixtureVisibility::default())
+            .unwrap()
+    };
+    let latest = reopen(crate::encode_metadata_records(records).unwrap());
+    assert_eq!(
+        latest.get_object(access(), ObjectId(1)).unwrap().title,
+        "current title"
+    );
+    let empty = reopen(crate::encode_metadata_records([]).unwrap());
+    assert!(empty.get_object(access(), ObjectId(1)).is_none());
+    assert!(matches!(
+        crate::encode_metadata_records([public_record(1, "")]),
+        Err(MetadataStoreError::InvalidRecord(crate::ModelError::EmptyTitle))
+    ));
+}
+
 fn service() -> SearchService<MemoryBackend, FixtureVisibility> {
     SearchService::open(MemoryBackend::default(), FixtureVisibility::default()).expect("open")
 }

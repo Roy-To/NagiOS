@@ -10,9 +10,9 @@ use nagi_files::{
 use nagi_model::AppId;
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
-    AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord, ObjectKind, SearchQuery,
-    SearchService, SnapshotFile, SnapshotFileStore, SnapshotSlot, VisibilityFilter, Workspace,
-    GUEST_FILE_BYTES,
+    encode_metadata_records, AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord,
+    ObjectKind, SearchQuery, SearchService, SnapshotBackend, SnapshotFile, SnapshotFileStore,
+    SnapshotSlot, VisibilityFilter, Workspace, GUEST_FILE_BYTES,
 };
 
 const FILES_DURABLE_ID: &str = "files.durable_id";
@@ -119,6 +119,23 @@ fn read_committed_candidates(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         result => result,
     }
+}
+
+/// Stage the complete metadata before locking the index. One storage write
+/// publishes the new generation, including when the complete set is empty.
+fn commit_index_records(
+    root: &FilesRootView<'_>,
+    records: impl IntoIterator<Item = MetadataRecord>,
+) -> io::Result<()> {
+    let bytes = encode_metadata_records(records)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
+    root.with_search_index_directory(|index| {
+        GuestSnapshotBackend::new(FilesIndexSnapshot(index))
+            .write_snapshot(&bytes)
+            .map_err(|error| {
+                io::Error::other(format!("could not commit Files search index: {error:?}"))
+            })
+    })
 }
 
 struct FilesIndexSnapshot<'index>(FilesSearchIndexView<'index>);
@@ -264,30 +281,31 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             root.create_directory(Path::new(".nagi-files/search-index-v1"))?;
             root.create_file_new(Path::new("first name"), b"indexed file")?;
             let (_, owner_id) = root.observe_durable_entry(Path::new("first name"))?;
-            root.with_search_index_directory(|index| {
-                let backend = GuestSnapshotBackend::new(FilesIndexSnapshot(index));
-                let (mut search, generation) =
-                    SearchService::open_with_committed_generation(backend, FixtureVisibility)
-                        .unwrap();
-                assert_eq!(generation, None);
-                let mut record = MetadataRecord::new(ObjectId(1), ObjectKind::File, "first name");
-                record.source_app = Some(AppId::from_identifier(b"org.nagi.files"));
-                record.location = Some("first name".into());
-                record
-                    .attributes
-                    .insert(FILES_DURABLE_ID.into(), format!("{owner_id:032x}"));
-                search.upsert_record(record.clone()).unwrap();
-                root.rename_without_replacement(Path::new("first name"), Path::new("second name"))?;
-                record.title = "second name".into();
-                record.location = Some("second name".into());
-                search.upsert_record(record).unwrap();
+            let mut record = MetadataRecord::new(ObjectId(1), ObjectKind::File, "first name");
+            record.source_app = Some(AppId::from_identifier(b"org.nagi.files"));
+            record.location = Some("first name".into());
+            record
+                .attributes
+                .insert(FILES_DURABLE_ID.into(), format!("{owner_id:032x}"));
+            commit_index_records(&root, [record.clone()])?;
 
-                // This exact title would otherwise outrank the valid Files hit.
-                let mut unrelated = MetadataRecord::new(ObjectId(2), ObjectKind::File, "name");
-                unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
-                search.upsert_record(unrelated).unwrap();
-                Ok(DurableResourceId::from_owner_id(&format!("{owner_id:032x}")).unwrap())
-            })
+            root.rename_without_replacement(Path::new("first name"), Path::new("second name"))?;
+            record.title = "second name".into();
+            record.location = Some("second name".into());
+
+            // This exact title would otherwise outrank the valid Files hit.
+            let mut unrelated = MetadataRecord::new(ObjectId(2), ObjectKind::File, "name");
+            unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
+            commit_index_records(&root, [record, unrelated])?;
+
+            let invalid = MetadataRecord::new(ObjectId(3), ObjectKind::File, "");
+            assert_eq!(
+                commit_index_records(&root, [invalid]).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            Ok::<_, io::Error>(
+                DurableResourceId::from_owner_id(&format!("{owner_id:032x}")).unwrap(),
+            )
         })
         .unwrap()
         .unwrap();
@@ -306,7 +324,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(reopened.generation, 3);
+    assert_eq!(reopened.generation, 2);
     assert_eq!(
         reopened.references,
         vec![IndexedFilesReference {
@@ -341,7 +359,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(generation, 3);
+    assert_eq!(generation, 2);
     assert!(
         visible.is_empty(),
         "current Files permissions deny the indexed reference"
@@ -355,7 +373,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(denied.generation, 3);
+    assert_eq!(denied.generation, 2);
     assert!(denied.references.is_empty());
     let error = denied
         .recheck(&mut files, "name", &mut || {
@@ -365,4 +383,14 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
         })
         .unwrap_err();
     assert_eq!(error.kind, nagi_files::FilesErrorKind::PermissionDenied);
+
+    root.with_active_root(|root| {
+        commit_index_records(&root, [])?;
+        let empty = read_committed_candidates(&root, allowed, &query, FixtureVisibility)?.unwrap();
+        assert_eq!(empty.generation, 3);
+        assert!(empty.references.is_empty());
+        Ok::<_, io::Error>(())
+    })
+    .unwrap()
+    .unwrap();
 }

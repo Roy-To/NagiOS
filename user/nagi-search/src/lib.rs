@@ -35,7 +35,10 @@ pub use semantic::{
     MAX_SEMANTIC_CHUNK_BYTES, MAX_SEMANTIC_EMBEDDING_DIMENSIONS, MAX_SEMANTIC_QUERY_BYTES,
     MAX_SEMANTIC_RESULTS, MAX_SEMANTIC_SOURCE_BYTES, MIN_SEMANTIC_CHUNK_BYTES,
 };
-pub use store::{BackendError, MetadataStoreError, SnapshotBackend, CURRENT_STORE_VERSION};
+pub use store::{
+    encode_metadata_records, BackendError, MetadataStoreError, SnapshotBackend,
+    CURRENT_STORE_VERSION,
+};
 
 #[cfg(test)]
 mod tests;
