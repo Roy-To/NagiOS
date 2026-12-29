@@ -501,6 +501,9 @@ impl Installer {
         plan: InstallPlan,
         failures: &mut dyn FailureInjector,
     ) -> Result<InstalledPackage, InstallerError> {
+        // Recovery removes the version named by the journal. Refuse an
+        // occupied destination before giving the journal ownership of it.
+        self.unoccupied_package_destination(&plan.active_location)?;
         let target = InstalledPackage {
             app_id: plan.source.metadata.app_id.clone(),
             version: plan.source.metadata.version.clone(),
@@ -687,22 +690,27 @@ impl Installer {
 
     fn promote_package(&self, plan: &InstallPlan) -> Result<(), InstallerError> {
         let source = self.resolve_store_location(&format!("{}/payload", plan.staging_location))?;
-        let destination = self.resolve_store_location(&plan.active_location)?;
         self.ensure_existing_path_has_no_symlinks(&source)?;
-        self.ensure_existing_path_has_no_symlinks(&destination)?;
+        let destination = self.unoccupied_package_destination(&plan.active_location)?;
         let parent = destination.parent().ok_or_else(|| {
             InstallerError::UnsafePath("package destination has no parent".into())
         })?;
         self.create_directory_path(parent)?;
+        fs::rename(&source, &destination)
+            .map_err(|error| InstallerError::CommitFailure(error.to_string()))?;
+        sync_directory(parent)?;
+        Ok(())
+    }
+
+    fn unoccupied_package_destination(&self, location: &str) -> Result<PathBuf, InstallerError> {
+        let destination = self.resolve_store_location(location)?;
+        self.ensure_existing_path_has_no_symlinks(&destination)?;
         if path_exists(&destination)? {
             return Err(InstallerError::CommitFailure(
                 "package transaction destination already exists".into(),
             ));
         }
-        fs::rename(&source, &destination)
-            .map_err(|error| InstallerError::CommitFailure(error.to_string()))?;
-        sync_directory(parent)?;
-        Ok(())
+        Ok(destination)
     }
 
     fn revalidate_source(&self, source: &PackageSource) -> Result<(), InstallerError> {

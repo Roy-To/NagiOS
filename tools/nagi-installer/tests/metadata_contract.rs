@@ -470,6 +470,49 @@ fn sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_packa
 }
 
 #[test]
+fn update_preserves_an_occupied_version_destination() {
+    const PEER: &str = "com.nagi.metadata-peer";
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let original = installer.install(sdk_package("1.0.0")).unwrap();
+    let peer = installer.install(sdk_package_for(PEER, "2.0.0")).unwrap();
+    let data = root.0.join("data").join(APP);
+    fs::create_dir_all(&data).unwrap();
+    let saved = data.join("saved");
+    fs::write(&saved, b"saved data").unwrap();
+
+    let plan = installer.plan_install(sdk_package("2.0.0")).unwrap();
+    let destination = root.0.join(plan.active_destination());
+    fs::create_dir(&destination).unwrap();
+    let existing = destination.join("existing");
+    fs::write(&existing, b"unrelated directory content").unwrap();
+    let inventory = root.0.join("inventory.json");
+    let before = fs::read(&inventory).unwrap();
+
+    let error = installer
+        .execute_install_with(plan, &mut NoopPolicy, &mut NoFailureInjector)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::CommitFailure);
+    assert_eq!(fs::read(&existing).unwrap(), b"unrelated directory content");
+    assert_eq!(fs::read(&inventory).unwrap(), before);
+    assert_eq!(
+        fs::read_dir(root.0.join("transactions")).unwrap().count(),
+        0
+    );
+    assert_eq!(fs::read_dir(root.0.join("staging")).unwrap().count(), 0);
+
+    drop(installer);
+    let reopened = Installer::open(&root.0).unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(original));
+    assert_eq!(reopened.installed(PEER).unwrap(), Some(peer.clone()));
+    let updated = reopened.install(sdk_package("2.0.0")).unwrap();
+    assert_eq!(reopened.installed(APP).unwrap(), Some(updated));
+    assert_eq!(reopened.installed(PEER).unwrap(), Some(peer));
+    assert_eq!(fs::read(existing).unwrap(), b"unrelated directory content");
+    assert_eq!(fs::read(saved).unwrap(), b"saved data");
+}
+
+#[test]
 fn rollback_restores_only_the_interrupted_sdk_update() {
     const PEER: &str = "com.nagi.metadata-peer";
     let root = TestRoot::new();
