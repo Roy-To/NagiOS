@@ -3758,26 +3758,37 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         sender.send(Ok(Some(key(INPUT_KEY_TAB, true)))).unwrap();
         sender.send(Ok(Some(key(30, true)))).unwrap();
-        let mut sender = Some(sender);
+        // Close the input even when a regression leaves drive_surface waiting
+        // for a key with no autosave deadline.
+        let (finished, watchdog) = std::sync::mpsc::channel();
+        let close_input = thread::spawn(move || {
+            let _ = watchdog.recv_timeout(std::time::Duration::from_secs(5));
+            drop(sender);
+        });
         let autosave_at = std::cell::Cell::new(std::time::Instant::now());
         let mut write_rejected = false;
-        super::drive_surface(
+        let driven = super::drive_surface(
             &mut view,
             &receiver,
             || autosave_at.get(),
             |view| {
                 if view.autosave.failure() == Some(super::Refusal::Unconfirmed) {
                     write_rejected = true;
-                    sender.take();
+                    let _ = finished.send(());
                 } else if let Some(deadline) = view.autosave.deadline() {
                     autosave_at.set(deadline);
                 }
                 Ok(())
             },
-        )
-        .unwrap();
+        );
+        drop(finished);
+        close_input.join().unwrap();
+        driven.unwrap();
 
-        assert!(write_rejected);
+        assert!(
+            write_rejected,
+            "timed save never reached the owner rejection"
+        );
         assert_eq!(view.body_draft.as_ref().unwrap().1, "beforea");
         assert_eq!(view.selected_document.as_ref(), Some(&original));
         assert_eq!(
