@@ -169,15 +169,17 @@ class FilesSearchConsentTests(unittest.TestCase):
         ):
             self.assertFalse(scenarios.files_search_prompt(other))
 
-    def scenario(self, *, matched=None, reopened=None, trashed=None, after_allow=None):
+    def scenario(self, *, matched=None, reopened=None, trashed=None, after_allow=None,
+                 search_controls=False):
         fixture = Mock()
         fixture.info = {}
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
-        result = search_reply_frame((134, "Top search results"), (146, "m23-seed"))
+        caption = 154 if search_controls else 134
+        result = search_reply_frame((caption, "Top search results"), (caption + 12, "m23-seed"))
         rejected = search_reply_frame((146, "You do not have permission"))
-        empty = search_reply_frame((146, "No matching files or folders"))
-        updated = search_reply_frame((134, "Top search results"), (146, "m23-renamed"))
+        empty = search_reply_frame((caption + 12, "No matching files or folders"))
+        updated = search_reply_frame((caption, "Top search results"), (caption + 12, "m23-renamed"))
         fixture.boot.return_value.ppm_frame.side_effect = [
             deny, rejected, rejected, deny, allow,
             rejected if after_allow is None else after_allow,
@@ -193,11 +195,25 @@ class FilesSearchConsentTests(unittest.TestCase):
         fixture.boot.assert_called_once_with()
         fixture.boot.return_value.stop.assert_called_once_with()
 
-    def reboot_fixture(self):
+    def test_search_toolbar_layout_dismisses_results_before_reopening_files(self):
+        fixture = self.scenario(search_controls=True)
+        self.assertTrue(all(scenarios.files_search_consent(fixture).values()))
+        stages = [item.args[1] for item in fixture.shot.call_args_list]
+        dismissed = stages.index("after-allow-search-dismissed")
+        self.assertEqual(stages[dismissed + 1], "after-allow-desktop")
+        fixture.boot.return_value.stop.assert_called_once_with()
+
+    def test_search_result_caption_and_target_must_use_the_same_layout(self):
+        glyphs = scenarios.files_ascii_glyphs()
+        mixed = search_reply_frame((134, "Top search results"), (166, "m23-seed"))
+        self.assertFalse(scenarios.files_search_reply(mixed, glyphs, target="m23-seed"))
+
+    def reboot_fixture(self, *, search_controls=False):
         fixture = Mock(locale="en", info={})
         started, reopened = Mock(), Mock()
         fixture.boot.side_effect = [started, reopened]
-        matched = search_reply_frame((134, "Top search results"), (146, "m23-reboot"))
+        heading = 154 if search_controls else 134
+        matched = search_reply_frame((heading, "Top search results"), (heading + 12, "m23-reboot"))
         for guest in (started, reopened):
             guest.boot_media.return_value = ["system", "data"]
             guest.ppm_frame.side_effect = [
@@ -216,6 +232,12 @@ class FilesSearchConsentTests(unittest.TestCase):
         self.assertEqual(fixture.info["Files consent reboot media"], {
             "initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"],
         })
+
+    def test_reboot_recognizes_results_with_the_search_toolbar(self):
+        fixture, started, reopened, _ = self.reboot_fixture(search_controls=True)
+        self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
+        for guest in (started, reopened):
+            guest.stop.assert_called_once_with()
 
     def test_reboot_rejects_a_result_before_fresh_consent(self):
         fixture, _, reopened, matched = self.reboot_fixture()
