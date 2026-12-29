@@ -670,13 +670,13 @@ pub(super) fn event_editor_view(
 
     // Lay out from the bottom: hint, then a line kept free for the error, then
     // the fields in what remains, so none of them can cover another.
-    let hint_lines = wrap_hint(
-        text(locale, "calendar.edit_text_hint"),
-        i32::from(width) - 16,
-    );
+    let hint_width = i32::from(width) - 16;
+    let mut hint_lines = wrap_hint(text(locale, "calendar.edit_text_hint"), hint_width);
+    // An individual shortcut can still be wider than the available line.
+    hint_lines.retain(|line| text_width(line) <= hint_width);
     let line_pitch = GLYPH_HEIGHT + 2;
     let bottom = i32::from(height);
-    let hint_y = bottom - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
+    let hint_y = bottom - 14 - hint_lines.len().saturating_sub(1) as i32 * line_pitch;
     let error_above_hint = hint_y - GLYPH_HEIGHT - 4;
     let error_at_bottom = bottom - 14;
     let bottom_without_hint = if error.is_some() {
@@ -687,15 +687,16 @@ pub(super) fn event_editor_view(
     // The Desktop may assign any nonzero size. Where one field does not fit,
     // leave out the hint, then the title, then the error.
     let field_fits = |top: i32, limit: i32| top + EDITOR_BOX_HEIGHT <= limit;
-    let (show_title, show_hint, error_y, fields_bottom) = if field_fits(20, error_above_hint - 2) {
-        (true, true, Some(error_above_hint), error_above_hint - 2)
-    } else if field_fits(20, bottom_without_hint) {
-        (true, false, Some(error_at_bottom), bottom_without_hint)
-    } else if field_fits(0, bottom_without_hint) {
-        (false, false, Some(error_at_bottom), bottom_without_hint)
-    } else {
-        (false, false, None, bottom)
-    };
+    let (show_title, show_hint, error_y, fields_bottom) =
+        if !hint_lines.is_empty() && field_fits(20, error_above_hint - 2) {
+            (true, true, Some(error_above_hint), error_above_hint - 2)
+        } else if field_fits(20, bottom_without_hint) {
+            (true, false, Some(error_at_bottom), bottom_without_hint)
+        } else if field_fits(0, bottom_without_hint) {
+            (false, false, Some(error_at_bottom), bottom_without_hint)
+        } else {
+            (false, false, None, bottom)
+        };
     if error == Some(EditorError::DiscardAsked) {
         let question = text(locale, EditorError::DiscardAsked.message().as_str());
         let beside_field = error_y.is_some() && 12 + text_width(question) <= i32::from(width);

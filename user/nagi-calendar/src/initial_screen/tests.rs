@@ -471,6 +471,44 @@ fn narrow_editor_keeps_whole_title_and_error_glyphs_inside_margins() {
 }
 
 #[test]
+fn narrow_editor_only_draws_complete_keyboard_shortcuts() {
+    let editor = editor("Plan1", 0);
+    let height = 164;
+    let hint_color = ColorRole::TextSecondary;
+    for locale in LOCALES {
+        let hints = text(locale, "calendar.edit_text_hint");
+        let shortest = hints
+            .split("  ")
+            .min_by_key(|part| super::text_width(part))
+            .unwrap();
+        let width = (16 + super::text_width(shortest)) as u16;
+        let frame = event_editor(ready(width, height), locale, &editor, true, None);
+        assert!(find(&frame, shortest, hint_color).is_some(), "{locale:?}");
+        let hint_rows = wrap_hint(hints, i32::from(width) - 16).len() as i32;
+        let start = i32::from(height) - 14 - (hint_rows - 1) * (super::GLYPH_HEIGHT + 2);
+        for y in start..i32::from(height) {
+            for x in i32::from(width) - 8..i32::from(width) {
+                assert_eq!(
+                    pixel(&frame, x, y),
+                    Some(rgba(ColorRole::Canvas)),
+                    "{locale:?}: shortcut spills into the right margin at ({x}, {y})"
+                );
+            }
+        }
+        let tiny = event_editor(ready(16, height), locale, &editor, true, None);
+        for y in start..i32::from(height) {
+            for x in 0..16 {
+                assert_eq!(
+                    pixel(&tiny, x, y),
+                    Some(rgba(ColorRole::Canvas)),
+                    "{locale:?}: partial shortcut at ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn title_only_editor_exposes_and_draws_one_field() {
     let (_, events) = stored_events();
     let editor = CalendarEditor::edit(events[0].draft.clone());
