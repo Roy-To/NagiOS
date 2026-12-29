@@ -1084,8 +1084,14 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.root
             .create_directory(&path)
             .map_err(|error| map_destination_error(error).at(target.clone()))?;
-        self.metadata(&target)
-            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
+        let readback = || {
+            let metadata = self.public_metadata(&target)?;
+            self.root
+                .durable_entry_id(&path, metadata)
+                .map_err(map_io_error)?;
+            self.metadata(&target)
+        };
+        readback().map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
     }
 
     fn rename(&mut self, source: &Location, name: &FileName) -> Result<FileEntry, FilesError> {
@@ -1951,6 +1957,47 @@ mod tests {
             .expect("enter the active Files owner scope")
             .expect("prepare Files fixture");
         exercise(&files_root)
+    }
+
+    #[test]
+    #[ignore = "requires the privileged Linux Files owner fixture"]
+    fn owner_scoped_folder_creation_assigns_durable_id_before_read_permission() {
+        let name = FileName::parse("new-folder").unwrap();
+        let location = Location::root().join(&name);
+        let fixture_root = RefCell::new(PathBuf::new());
+        with_owner_scoped_root(
+            |data, _| {
+                fixture_root.replace(files_root_fixture_path(data));
+                Ok(())
+            },
+            |root| {
+                let entry = with_files_service(
+                    root,
+                    owner_grants(&[crate::CapabilityRight::Create]),
+                    |files| {
+                        let (entry, _) = files
+                            .create_folder(&Location::root(), &name, crate::Actor::User)
+                            .unwrap();
+                        assert_eq!(
+                            files.durable_resource_id(&entry).unwrap_err().kind,
+                            FilesErrorKind::PermissionDenied
+                        );
+                        entry
+                    },
+                );
+                let folder = File::open(fixture_root.borrow().join(location.as_str())).unwrap();
+                let mut record = [0; 17];
+                let count =
+                    rustix::fs::fgetxattr(&folder, "trusted.nagi.files.identity", &mut record[..])
+                        .unwrap();
+                assert_eq!(count, record.len());
+                assert_eq!(record[0], 1);
+                let expected = DurableResourceId(u128::from_be_bytes(record[1..].try_into().unwrap()));
+                with_files_service(root, owner_grants(&[crate::CapabilityRight::Read]), |files| {
+                    assert_eq!(files.durable_resource_id(&entry).unwrap(), expected);
+                });
+            },
+        );
     }
 
     fn root_names(root: &FilesRootView<'_>) -> io::Result<Vec<String>> {
