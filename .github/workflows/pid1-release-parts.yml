@@ -87,6 +87,7 @@ jobs:
             "$desktop::saved_settings::tests::an_unknown_value_keeps_only_its_own_current_value"
             "$desktop::saved_settings::tests::a_failed_login_screen_copy_is_written_again_until_it_succeeds"
             "$desktop::settings_owner::tests::a_child_saves_and_reads_back_its_settings"
+            "$desktop::settings_owner::tests::applied_owner_writes_reach_the_profile_subscriber_in_order"
             "$desktop::settings_owner::tests::invalid_replacements_never_reach_storage"
             "$desktop::settings_owner::tests::unsupported_values_are_rejected"
             "$desktop::settings_owner::tests::write_results_keep_their_meaning"

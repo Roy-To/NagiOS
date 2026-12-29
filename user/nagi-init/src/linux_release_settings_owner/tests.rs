@@ -262,6 +262,81 @@ fn a_child_saves_and_reads_back_its_settings() {
 }
 
 #[test]
+fn applied_owner_writes_reach_the_profile_subscriber_in_order() {
+    use crate::settings_store::preferences::ProfileSettingsWatch;
+    use codec::ProfileChoiceUpdate;
+    use nagi_settings_watch_contract::{Changes, Language, ModelPreference, Settings, Update};
+    use std::num::NonZeroU64;
+
+    let scope = Scope::new(None);
+    let (mut watch, _) =
+        ProfileSettingsWatch::open(scope.clone(), NonZeroU64::new(1).unwrap(), Locale::EnUs)
+            .unwrap();
+    let mut cursor = watch.snapshot().unwrap().cursor;
+    let mut worker = serve_scope(&scope);
+    let mut previous = None;
+
+    for (revision, choice, update) in [
+        (1, None, Update::Language(Language::JaJp)),
+        (
+            2,
+            Some(ProfileChoiceUpdate::Notifications(true)),
+            Update::Notifications(true),
+        ),
+        (
+            3,
+            Some(ProfileChoiceUpdate::Model(ModelPreference::Standard)),
+            Update::Model(ModelPreference::Standard),
+        ),
+    ] {
+        let (_, bytes) =
+            codec::encode_update(previous.as_deref(), Locale::JaJp, ThemeMode::Dark, choice)
+                .unwrap();
+        let expected = (revision > 1).then_some(revision - 1);
+        assert_eq!(
+            worker.ask(&replace(expected, &bytes)),
+            outcome(SettingsOwnerWriteOutcome::Applied { revision })
+        );
+        let commits = worker.committed.try_iter().collect::<Vec<_>>();
+        assert_eq!(commits.len(), 1);
+        watch.refresh_confirmed(&commits).unwrap();
+        let Changes::Events(events) = watch.changes_since(cursor).unwrap() else {
+            panic!("the subscriber must receive one incremental update");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].update, update);
+        cursor = watch.snapshot().unwrap().cursor;
+        previous = Some(bytes);
+    }
+
+    let saved = watch.snapshot().unwrap();
+    assert_eq!(
+        saved.settings,
+        Settings {
+            language: Language::JaJp,
+            notifications: true,
+            model: ModelPreference::Standard,
+        }
+    );
+    assert_eq!(scope.writes(), 3);
+    let persisted = scope.current();
+    assert_eq!(
+        worker.ask(&replace(Some(2), previous.as_ref().unwrap())),
+        outcome(SettingsOwnerWriteOutcome::Conflict {
+            current_revision: Some(3),
+        })
+    );
+    assert!(worker.committed.try_recv().is_err());
+    assert_eq!(watch.snapshot().unwrap(), saved);
+    assert_eq!(scope.current(), persisted);
+    worker.close();
+
+    let (mut reopened, _) =
+        ProfileSettingsWatch::open(scope, NonZeroU64::new(2).unwrap(), Locale::EnUs).unwrap();
+    assert_eq!(reopened.snapshot().unwrap().settings, saved.settings);
+}
+
+#[test]
 fn invalid_replacements_never_reach_storage() {
     let first = first(Locale::JaJp, ThemeMode::Dark);
     let second = encode_replacement(Some(&first), Locale::EnUs, ThemeMode::Dark)
