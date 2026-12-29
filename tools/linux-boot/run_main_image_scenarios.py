@@ -686,6 +686,10 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         guest.stop()
 
 
+FILES_REBOOT_PHASES = ("initial_boot", "same_data_reboot")
+FILES_REBOOT_FRAME_STAGES = ("confirm", "allow-focused", "confirm-closed", "match")
+
+
 def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     """Require fresh trusted consent after rebooting the same Data copy."""
     if s.locale != "en":
@@ -693,11 +697,13 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     target = "m23-reboot"
     glyphs = files_ascii_glyphs()
     media = {}
+    frame_digests = {}
 
     def require_frame(guest: Guest, stage: str, predicate) -> None:
         frame = s.shot(guest, stage, "Files reboot consent evidence", pixel_evidence=True)
         if not predicate(frame):
             raise FlowError(f"missing Files consent reboot evidence at {stage}")
+        frame_digests[stage] = hashlib.sha256(frame).hexdigest()
 
     def submit(guest: Guest) -> None:
         guest.keys("f3")
@@ -723,7 +729,7 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
                       lambda frame: files_search_reply(frame, glyphs, target=target))
 
     initial_identity = None
-    for phase in ("initial_boot", "same_data_reboot"):
+    for phase in FILES_REBOOT_PHASES:
         guest = s.boot()
         try:
             media[phase] = guest.boot_media(s.bundle)
@@ -757,6 +763,7 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
             raise DataError("Files consent reboot fixture identity changed")
     require_boot_media(media)
     s.info["Files consent reboot media"] = media
+    s.info["Files consent reboot frames"] = frame_digests
     return {
         "M23.06 the same saved folder needs fresh consent after reboot": True,
         "M23.06 the saved folder is visible after fresh consent": True,
@@ -1916,14 +1923,27 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         }
     if scenario == "files-search-consent-reboot":
         recorded = result.get("recorded")
-        media = recorded.get("Files consent reboot media") if isinstance(recorded, dict) else None
+        if not isinstance(recorded, dict):
+            recorded = {}
+        media = recorded.get("Files consent reboot media")
+        frame_digests = recorded.get("Files consent reboot frames")
+        expected_stages = {
+            f"{phase}-{stage}" for phase in FILES_REBOOT_PHASES for stage in FILES_REBOOT_FRAME_STAGES
+        }
+        valid_frames = (
+            isinstance(frame_digests, dict) and frame_digests.keys() == expected_stages
+            and all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for digest in frame_digests.values())
+        )
         try:
             require_boot_media(media)
         except ValueError:
             public["passed"] = False
         else:
+            public["passed"] = public["passed"] and valid_frames
             if public["passed"]:
                 public["boot_media"] = media
+                public["frame_sha256"] = frame_digests
     if scenario == "files-delete-confirmation":
         recorded = result.get("recorded")
         stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None

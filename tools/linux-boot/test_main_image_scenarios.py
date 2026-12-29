@@ -25,6 +25,14 @@ IDENTITY = {"source": SOURCE, "artifacts": {
 }}
 
 
+def reboot_frame_digests():
+    return {
+        f"{boot}-{stage}": hashlib.sha256(f"{boot}-{stage}".encode()).hexdigest()
+        for boot in ("initial_boot", "same_data_reboot")
+        for stage in ("confirm", "allow-focused", "confirm-closed", "match")
+    }
+
+
 def delete_confirmation_frame(target, *, approve=False):
     pixels = bytearray(b"\xff" * 320 * 200 * 3)
     ink = bytes((25, 37, 43))
@@ -282,6 +290,10 @@ class FilesSearchConsentTests(unittest.TestCase):
         self.assertEqual(fixture.info["Files consent reboot media"], {
             "initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"],
         })
+        self.assertEqual(
+            fixture.info["Files consent reboot frames"]["same_data_reboot-confirm"],
+            hashlib.sha256(search_prompt_frame()).hexdigest(),
+        )
 
     def test_reboot_recognizes_results_with_the_search_toolbar(self):
         fixture, started, reopened, _, _ = self.reboot_fixture(search_controls=True)
@@ -359,10 +371,13 @@ class FilesPublicResultTests(unittest.TestCase):
                     "passed": True, "release_accepted": False,
                     "checks": dict.fromkeys(names, True),
                     "info": {"private": "/tmp/private-fixture.raw"},
-                    "recorded": {"Files consent reboot media": {
-                        "initial_boot": ["system", "data"],
-                        "same_data_reboot": ["system", "data"],
-                    }},
+                    "recorded": {
+                        "Files consent reboot media": {
+                            "initial_boot": ["system", "data"],
+                            "same_data_reboot": ["system", "data"],
+                        },
+                        "Files consent reboot frames": reboot_frame_digests(),
+                    },
                 }
                 public = scenarios.files_public_result(scenario, SOURCE, raw)
                 self.assertTrue(public["passed"])
@@ -403,13 +418,19 @@ class FilesPublicResultTests(unittest.TestCase):
     def test_consent_reboot_projection_requires_both_boots_and_the_fixed_source(self):
         scenario = "files-search-consent-reboot"
         media = {"initial_boot": ["system", "data"], "same_data_reboot": ["system", "data"]}
+        digests = reboot_frame_digests()
         raw = {"scope": "development_guest", "scenario": scenario, "source": SOURCE,
                "passed": True, "release_accepted": False,
                "checks": dict.fromkeys(scenarios.FILES_PUBLIC_CHECKS[scenario], True),
-               "recorded": {"Files consent reboot media": media, "private": "/tmp/fixture.raw"}}
+               "recorded": {
+                   "Files consent reboot media": media,
+                   "Files consent reboot frames": digests,
+                   "private": "/tmp/fixture.raw",
+               }}
         public = scenarios.files_public_result(scenario, SOURCE, raw)
         self.assertTrue(public["passed"])
         self.assertEqual(public["boot_media"], media)
+        self.assertEqual(public["frame_sha256"], digests)
         self.assertNotIn("fixture.raw", json.dumps(public))
         for invalid in ({"initial_boot": ["system", "data"]},
                         {**media, "same_data_reboot": ["system", "/tmp/fixture.raw"]}):
@@ -420,6 +441,16 @@ class FilesPublicResultTests(unittest.TestCase):
             self.assertNotIn("fixture.raw", json.dumps(public))
         raw["recorded"]["Files consent reboot media"] = media
         self.assertFalse(scenarios.files_public_result(scenario, "2" * 40, raw)["passed"])
+        missing_second_confirmation = dict(digests)
+        missing_second_confirmation.pop("same_data_reboot-confirm")
+        for invalid in (None, missing_second_confirmation, {**digests, "extra": "1" * 64},
+                        {**digests, "same_data_reboot-confirm": "/tmp/fixture.raw"}):
+            with self.subTest(invalid=invalid):
+                raw["recorded"]["Files consent reboot frames"] = invalid
+                public = scenarios.files_public_result(scenario, SOURCE, raw)
+                self.assertFalse(public["passed"])
+                self.assertNotIn("frame_sha256", public)
+                self.assertNotIn("fixture.raw", json.dumps(public))
 
     def test_failure_diagnostics_and_unverified_source_are_not_public(self):
         scenario = "files-delete-confirmation"
