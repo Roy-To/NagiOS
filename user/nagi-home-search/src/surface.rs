@@ -519,8 +519,10 @@ fn row_text_width(width: i32) -> i32 {
 
 fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     let (x, room) = (MARGIN + 5, row_text_width(width));
-    let title = visible_title(row.title, room);
-    if row.selected && title.is_some() {
+    let Some(title) = visible_title(row.title, room) else {
+        return false;
+    };
+    if row.selected {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
     }
@@ -529,12 +531,10 @@ fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     } else {
         ColorRole::TextSecondary
     };
-    if let Some(title) = &title {
-        canvas.text(x, y + 3, title, title_role);
-    }
+    canvas.text(x, y + 3, &title, title_role);
     let detail = shortened(&row.detail, room);
     canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
-    title.is_some()
+    true
 }
 
 /// Break text at spaces, or anywhere in text without them.
