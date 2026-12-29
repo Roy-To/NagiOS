@@ -187,5 +187,12 @@ after `--`. Set `NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY` to
 `$checkout/release/linux-0.1/public/ed25519.raw`. Compare the two
 `x86_64-unknown-linux-musl/release/nagi-init` files.
 
+A third clean build used a different absolute checkout path and a fresh
+target directory with the same revision, compiler, key, and build options.
+Its ELF was 5,336,016 bytes and had SHA-256
+`6e1f4b51c19c589df9630c1a82591da867982488a3c1c53dbed2086dad03b2d2`.
+The `.text` section changed from 3,101,695 to 3,099,871 bytes. Reuse the
+tested absolute checkout path when repeating the comparison.
+
 This comparison covers the PID 1 executable. The kernel, signed boot bundle,
 System image, and release execution require separate evidence.
