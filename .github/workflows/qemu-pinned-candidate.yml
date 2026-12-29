@@ -51,6 +51,10 @@ on:
         description: Verify localized Home notifications with both input routes
         default: false
         type: boolean
+      home_registry_open:
+        description: Verify registered Notes opens from Home Search on both input routes
+        default: false
+        type: boolean
       notification_reboot:
         description: Run only the two-boot notification flow on one synthetic Data image
         default: false
@@ -85,6 +89,7 @@ jobs:
       PROFILE_SETTINGS: ${{ inputs.profile_settings }}
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
+      HOME_REGISTRY_OPEN: ${{ inputs.home_registry_open }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -113,7 +118,10 @@ jobs:
             [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
             [[ "$HOME_NOTIFICATION_DISPLAY" != true ]] || exit 1
           fi
-          [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]]
+          [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then
+            [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+          fi
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
@@ -145,6 +153,9 @@ jobs:
           sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
           if [[ "$FILES_DELETE_CONFIRMATION" == true ]]; then
             python3 -B -m unittest discover -s tools/linux-boot -p test_files_trash_readback.py
+          fi
+          if [[ "$FIVE_APP_INPUT" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_run_main_image_flow.py
           fi
           rustup toolchain install nightly-2025-08-01 --profile minimal \
             --component rust-src --target x86_64-unknown-linux-musl
@@ -217,6 +228,7 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
@@ -234,6 +246,7 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Verify Files duplicate and move on Data
@@ -339,6 +352,7 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
+          if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

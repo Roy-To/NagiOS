@@ -408,6 +408,55 @@ class HomeInputTests(unittest.TestCase):
             call.shot(guest, "home", "Home opened", require_stable=True),
         ])
 
+    def test_selected_search_result_requires_a_complete_and_unambiguous_focus_outline(self):
+        width = 320
+        pixels = bytearray(width * 200 * 3)
+
+        def outline(top, height):
+            ink = bytes((0, 116, 108))
+            for y in range(top, top + height):
+                for x in range(8, 312):
+                    if y in (top, top + height - 1) or x in (8, 311):
+                        offset = (y * width + x) * 3
+                        pixels[offset:offset + 3] = ink
+
+        def frame():
+            return b"P6\n320 200\n255\n" + pixels
+
+        outline(20, 18)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one selected"):
+            flow.selected_search_result_point(frame())
+        outline(70, 25)
+        self.assertEqual(flow.selected_search_result_point(frame()), (160, 82))
+        outline(106, 25)
+        with self.assertRaisesRegex(flow.FlowError, "exactly one selected"):
+            flow.selected_search_result_point(frame())
+
+    def test_registry_launch_requires_the_same_notes_screen_for_each_route(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.home_footer.return_value = (120, 190)
+                runner = flow.Flow(Path("bundle"), Path("report"), "ja", pointer_launch=pointer,
+                                   include_home=True, home_registry_open=True)
+                with patch.object(runner, "opened_app") as opened, patch.object(runner, "shot"), \
+                     patch.object(runner, "click_after_stable_frame") as click, \
+                     patch.object(flow, "selected_search_result_point", return_value=(160, 82)), \
+                     patch.object(runner, "notes_reference_frame", side_effect=[b"notes", b"files"]):
+                    runner.open_notes_from_registry(guest, b"notes")
+                    guest.type.assert_called_once_with("notes")
+                    opened.assert_called_once_with(guest, "home", "registry-home",
+                                                   "Home opened for registry search", advance=True)
+                    if pointer:
+                        self.assertEqual(click.call_args_list, [call(guest, (120, 190)),
+                                                                call(guest, (160, 82))])
+                        self.assertEqual(guest.keys.call_args_list, [call("down")])
+                    else:
+                        click.assert_not_called()
+                        self.assertEqual(guest.keys.call_args_list, [call("tab"), call("down"), call("ret")])
+                    with self.assertRaisesRegex(flow.FlowError, "did not open the Notes screen"):
+                        runner.open_notes_from_registry(guest, b"notes")
+
     def test_home_mode_preflights_before_starting_a_guest(self):
         with tempfile.TemporaryDirectory() as output:
             runner = flow.Flow(Path("bundle"), Path(output), "ja", include_home=True)
