@@ -275,6 +275,16 @@ mod tests {
         let mut other_policy = open(&other);
         assert_eq!(reason(&other_policy), Ok(DecisionReason::NoGrant));
         let mut policy = PermissionEvaluator::new(registry.clone(), InMemoryPolicyStore::new());
+        let persistent = policy
+            .grant(
+                &request,
+                GrantLifetime::Persistent,
+                GrantSource::User,
+                None,
+                now,
+                None,
+            )
+            .unwrap();
         policy
             .grant(
                 &request,
@@ -292,12 +302,37 @@ mod tests {
             }),
             Ok(ConditionalWriteOutcome::Applied { .. })
         ));
+        assert_eq!(reason(&other_policy), Ok(DecisionReason::AuthorizedByGrant));
+        assert_eq!(
+            other_policy.restrict_permission(
+                registry.clone(),
+                &request,
+                PermissionPolicyChange::Revoke(persistent),
+                now,
+            ),
+            Ok(PermissionPolicyOutcome::Applied(Revision::new(2).unwrap()))
+        );
+        drop(other_policy);
+        let other_policy = open(&other);
         assert_eq!(
             other_policy.with_permission_decision(registry.clone(), &request, &context, |_| {
                 panic!("unconsumed one-shot grant reached the protected effect")
             }),
             Err::<(), _>(ProfileVolumeNotesOwnerError::Unavailable)
         );
+        let policy = other_policy
+            .provider
+            .read_confirmed(ObjectId(42))
+            .unwrap()
+            .unwrap();
+        let (_, store) = decode_policy(Some(policy)).unwrap();
+        let document = store.snapshot().unwrap();
+        let revoked = document
+            .grants()
+            .iter()
+            .find(|grant| grant.id == persistent)
+            .unwrap();
+        assert_eq!(revoked.revoked_at, Some(now));
         assert_eq!(reason(&reopened), Ok(DecisionReason::ExplicitlyDenied));
         selected.revoke().unwrap();
         assert_eq!(
