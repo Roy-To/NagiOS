@@ -68,6 +68,30 @@ pub enum Changes {
     Resnapshot(Snapshot),
 }
 
+impl Snapshot {
+    /// Apply a complete subscriber response. An invalid event sequence leaves
+    /// both the old settings and the old cursor intact.
+    pub fn apply_changes(&mut self, changes: Changes) -> bool {
+        let mut next = *self;
+        match changes {
+            Changes::Resnapshot(snapshot) => next = snapshot,
+            Changes::Events(events) => {
+                for event in events {
+                    if event.cursor.stream != next.cursor.stream
+                        || Some(event.cursor.revision) != next.cursor.revision.checked_add(1)
+                    {
+                        return false;
+                    }
+                    event.update.apply(&mut next.settings);
+                    next.cursor = event.cursor;
+                }
+            }
+        }
+        *self = next;
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RevisionExhausted;
 
@@ -186,6 +210,36 @@ impl SettingsWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscribers_apply_each_committed_change_once_and_replace_on_a_new_stream() {
+        let initial = Settings {
+            language: Language::EnUs,
+            notifications: false,
+            model: ModelPreference::Automatic,
+        };
+        let mut watch = SettingsWatch::new(NonZeroU64::MIN, NonZeroUsize::new(3).unwrap(), initial);
+        let mut view = watch.snapshot();
+        for update in [
+            Update::Language(Language::JaJp),
+            Update::Notifications(true),
+            Update::Model(ModelPreference::Lite),
+        ] {
+            let before = view;
+            let change = watch.apply(update).unwrap().unwrap();
+            assert!(view.apply_changes(watch.changes_since(view.cursor)));
+            assert_eq!(view, watch.snapshot());
+            assert!(!view.apply_changes(Changes::Events(vec![change])));
+            assert_eq!(view, watch.snapshot());
+            let mut observer = before;
+            assert!(!observer.apply_changes(Changes::Events(vec![change, change])));
+            assert_eq!(observer, before);
+        }
+
+        let restarted = SettingsWatch::new(NonZeroU64::new(2).unwrap(), NonZeroUsize::MIN, initial);
+        assert!(view.apply_changes(restarted.changes_since(view.cursor)));
+        assert_eq!(view, restarted.snapshot());
+    }
 
     #[test]
     fn a_cursor_ahead_of_the_current_revision_replaces_the_view() {

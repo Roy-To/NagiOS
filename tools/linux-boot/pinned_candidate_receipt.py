@@ -43,7 +43,11 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
              package_bootstrap_interrupt=False,
-             home_registry_open=False):
+             home_registry_open=False, sdk_sample=False):
+    if sdk_sample and any((include_home, package_inventory, bootstrap_recovery, profile_settings,
+                           notification_reboot, home_notification_display, package_bootstrap_interrupt,
+                           home_registry_open)):
+        raise ValueError("SDK sample requires its dedicated development run")
     if home_registry_open and (not include_home or profile_settings or notification_reboot):
         raise ValueError("Home registry launch requires the standard five-app input pair")
     if home_notification_display and (not include_home or not profile_settings or notification_reboot):
@@ -76,6 +80,35 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     )
     success = outcome == "success"
     identity = {"source": start["source"], "artifacts": pins}
+    if sdk_sample:
+        result = flows.get("sdk-sample")
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {},
+                   "guest_flows": {"sdk-sample": False}, "release_accepted": False}
+        if success:
+            expected = {"source", "artifacts", "scope", "passed", "release_accepted", "boot_media", "sample"}
+            if (not verified or build.get("sdk_sample") is not True
+                    or set(flows) != {"sdk-sample"} or not isinstance(result, dict)
+                    or set(result) != expected or result["scope"] != "development_sdk_sample"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or result["boot_media"] != ["system", "data"]):
+                raise ValueError("successful run lacks matching SDK sample evidence")
+            require_fixed_guest_identity(result, identity)
+            sample = result["sample"]
+            expected_sample = {"version", "generation", "signed_package_sha256", "executable_sha256",
+                               "no_undeclared_grant", "retired"}
+            if (not isinstance(sample, dict) or set(sample) != expected_sample
+                    or not isinstance(sample["version"], str) or not sample["version"]
+                    or type(sample["generation"]) is not int or sample["generation"] < 1
+                    or any(not isinstance(sample[key], str) or not re.fullmatch("[0-9a-f]{64}", sample[key])
+                           for key in ("signed_package_sha256", "executable_sha256"))
+                    or sample["executable_sha256"] != build.get("sdk_sample_executable_sha256")
+                    or sample["no_undeclared_grant"] is not True or sample["retired"] is not True):
+                raise ValueError("SDK sample evidence does not match the installed and retired executable")
+            receipt.update(scope=result["scope"], boot_media=result["boot_media"],
+                           guest_flows={"sdk-sample": True}, sdk_sample=sample)
+        write(directory / "completed.json", receipt)
+        return receipt
     if package_bootstrap_interrupt:
         result = flows.get("package-interrupt")
         receipt = {
@@ -233,6 +266,7 @@ def main():
     finish.add_argument("--home-notification-display", action="store_true")
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     finish.add_argument("--home-registry-open", action="store_true")
+    finish.add_argument("--sdk-sample", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -259,6 +293,8 @@ def main():
             routes = ("notification",)
         if args.package_bootstrap_interrupt:
             routes = ("package-interrupt",)
+        if args.sdk_sample:
+            routes = ("sdk-sample",)
         for locale in routes:
             result = args.flows / locale / "result.json"
             try:
@@ -276,7 +312,7 @@ def main():
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
                  home_notification_display=args.home_notification_display,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
-                 home_registry_open=args.home_registry_open)
+                 home_registry_open=args.home_registry_open, sdk_sample=args.sdk_sample)
         print("Wrote pinned candidate completion receipt.")
 
 

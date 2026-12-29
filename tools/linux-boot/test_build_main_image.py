@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for build_main_image.py (no Cargo or QEMU)."""
 
+import json
 import subprocess
 import tempfile
 import struct
@@ -14,6 +15,48 @@ import run_main_image_flow as flow
 import run_main_image_longrun as longrun
 import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
+
+
+class SdkSampleImageTests(unittest.TestCase):
+    def test_sdk_sample_is_opt_in_and_requires_matching_pid1(self):
+        repo = Path(__file__).resolve().parents[2]
+        for enabled, marker_present in ((False, False), (True, True), (False, True), (True, False)):
+            with self.subTest(enabled=enabled, marker_present=marker_present):
+                with tempfile.TemporaryDirectory() as tmp:
+                    work = Path(tmp)
+                    elf = work / "fixture.elf"
+                    sample_marker = subject.SDK_SAMPLE_PACKAGE.encode("ascii") if marker_present else b""
+                    elf.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7 + sample_marker)
+                    with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                         mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                         mock.patch.object(subject, "build_sdk_sample", return_value=elf) as sample, \
+                         mock.patch.object(subject, "check_rustflags"), \
+                         mock.patch.object(subject, "validate_marker_counts"), \
+                         mock.patch.object(subject, "validate_login_markers"):
+                        if enabled != marker_present:
+                            with self.assertRaisesRegex(RuntimeError, "SDK sample installer does not match"):
+                                subject.build_executables(repo, work, work / "public", sdk_sample=enabled)
+                        else:
+                            built = subject.build_executables(repo, work, work / "public", sdk_sample=enabled)
+                            self.assertEqual(subject.SDK_SAMPLE_PACKAGE in built, enabled)
+                        self.assertEqual(sample.call_count, int(enabled))
+                        self.assertEqual("nagi_dev_sdk_sample" in cargo.call_args.args[5], enabled)
+
+    def test_sdk_sample_requires_a_separate_development_run(self):
+        repo = Path(__file__).resolve().parents[2]
+        for mode in ("package_bootstrap_interrupt", "notification_reboot", "home_notification_display"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "separate development run"):
+                subject.build_executables(repo, repo, repo, sdk_sample=True, **{mode: True})
+
+    def test_native_manifest_matches_the_public_sample_projection(self):
+        repo = Path(__file__).resolve().parents[2]
+        sdk = json.loads((repo / "samples/hello-nagi/manifest.json").read_text())
+        native = dict(line.split("=", 1) for line in
+                      (repo / subject.SDK_SAMPLE_MANIFEST).read_text().splitlines())
+        self.assertEqual(native, {"id": sdk["id"], "name": sdk["displayName"]["en-US"],
+                                  "version": sdk["version"], "entry": subject.SDK_SAMPLE_BINARY,
+                                  "surfaces": "compact"})
+        self.assertEqual(sdk["requestedCapabilities"], [])
 
 
 class HomeImageTests(unittest.TestCase):
@@ -476,7 +519,8 @@ class KeySwapTests(unittest.TestCase):
             seen = []
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
-                     home_notification_display, package_bootstrap_interrupt):
+                     home_notification_display, package_bootstrap_interrupt, sdk_sample):
+                self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)
                 self.assertFalse(notification_reboot)
                 self.assertFalse(home_notification_display)

@@ -221,6 +221,21 @@ pub(super) fn run(
     console.finish_desktop_display_observation(initial_frame.is_ok());
     initial_frame?;
     eprintln!("nagi-init: release Desktop initial frame committed");
+    #[cfg(nagi_dev_sdk_sample)]
+    {
+        let sample_session = authority
+            .desktop_session_revalidation(login_lease)
+            .map_err(|_| BackendError::Revoked)?;
+        if let Err(error) =
+            run_development_sdk_sample(&mut children, packages, blobs, sample_session, locale)
+        {
+            if children.active_len() != 0 {
+                fence_app_cleanup(console, false, children);
+            }
+            return Err(error);
+        }
+        placement_id += 1;
+    }
     loop {
         check_desktop_liveness(boot, &mut login_live, "before_input")?;
         desktop
@@ -456,6 +471,145 @@ pub(super) fn release_login_revoked(stage: &'static str, cause: &'static str) ->
         "nagi-init: release Login revoked stage={stage} cause={cause}"
     ));
     BackendError::Revoked
+}
+
+#[cfg(nagi_dev_sdk_sample)]
+fn run_development_sdk_sample(
+    children: &mut AppLifecycle,
+    packages: &PackageServiceSessionOwner<'_>,
+    blobs: &dyn InstalledPackageBlobStore,
+    session: Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    locale: nagi_localization::Locale,
+) -> Result<(), BackendError> {
+    use libnagi::launch::GrantCheck;
+    use std::io::{Read, Write};
+
+    const ID: &str = "com.example.hello-nagi";
+    const CAPABILITY: &[u8] = b"apps.discover";
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    let placement = LaunchPlacement {
+        app_session_id: nagi_model::AppSessionId(1),
+        node_id: nagi_model::NodeId(1),
+        workspace_id: None,
+    };
+    let app_id = nagi_sdk::HELLO_APP_ID;
+    let bytes = packages
+        .read_installed_system_service_package(ID.as_bytes(), blobs)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let snapshot = packages
+        .capture_for_system_service(&bytes, ID.as_bytes())
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let generation = packages
+        .lease_for_system_service_dispatch(&snapshot)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let key = super::linux_boot_package_inputs::boot_catalog_public_key()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let security = PackageSecurityProvider::new(Some(key), generation.inventory());
+    let filesystem_policy = super::ProcessFilesystemPolicy::DevelopmentSdkSample(
+        crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard::without_storage(
+            Arc::clone(&session),
+        ),
+    );
+    let handoff = match spawn_with_supervisor(
+        children,
+        &security,
+        &bytes,
+        ServiceId::new(ID).map_err(|_| BackendError::ProtocolViolation)?,
+        app_id,
+        false,
+        placement,
+        &[],
+        filesystem_policy,
+        locale,
+        None,
+        TIMEOUT,
+        Duration::from_millis(10),
+        || session.check_live().is_err(),
+    ) {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            super::task24_login_cancellation::wait_for_release_child_cleanup(|| {
+                if children.shutdown(revoke_login_record).is_ok() && children.active_len() == 0 {
+                    super::task24_login_cancellation::LoginCleanupPoll::Complete
+                } else {
+                    super::task24_login_cancellation::LoginCleanupPoll::Pending
+                }
+            });
+            return Err(error);
+        }
+    };
+    let (owner, pidfd, mut stream, owner_channel) = handoff.into_parts_with_owner_channel();
+    let outcome = (|| {
+        if owner_channel.is_some() {
+            return Err(BackendError::ProtocolViolation);
+        }
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .map_err(|_| BackendError::TransportFailure)?;
+        stream
+            .set_write_timeout(Some(TIMEOUT))
+            .map_err(|_| BackendError::TransportFailure)?;
+        let mut actual = [0; 8];
+        stream
+            .read_exact(&mut actual)
+            .map_err(|_| BackendError::TransportFailure)?;
+        let authorized = session
+            .with_live_session_effect(|| {
+                crate::supervisor::resolve(owner.process_id()) == Some(*owner.launch_record())
+                    && crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
+                        == GrantCheck::NotDeclared
+            })
+            .map_err(|_| BackendError::Revoked)?;
+        if u64::from_le_bytes(actual) != app_id.0 || !authorized {
+            return Err(BackendError::IdentityRejected);
+        }
+        stream
+            .write_all(&[0])
+            .map_err(|_| BackendError::TransportFailure)?;
+        if stream
+            .read(&mut [0])
+            .map_err(|_| BackendError::TransportFailure)?
+            != 0
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+        Ok(())
+    })();
+    drop(stream);
+    drop(owner_channel);
+    drop(pidfd);
+    if outcome.is_ok() {
+        let deadline = Instant::now() + TIMEOUT;
+        while owner.exact_reap_receipt().is_none() && Instant::now() < deadline {
+            if children.poll(revoke_login_record).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let exit = children.reap_application_surface_for_release(&owner, revoke_login_record)?;
+    outcome?;
+    if exit.exit_status()
+        != (ServiceExitStatus {
+            exit_code: Some(0),
+            signal: None,
+        })
+        || crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
+            != GrantCheck::NotLive
+    {
+        return Err(BackendError::IdentityRejected);
+    }
+
+    let executable: String = snapshot
+        .executable_sha256()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: development SDK sample exact reap generation={} executable_sha256={} no_undeclared_grant=true retired=true",
+        snapshot.generation(), executable
+    ));
+    Ok(())
 }
 
 fn check_desktop_liveness(

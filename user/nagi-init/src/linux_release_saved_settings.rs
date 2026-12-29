@@ -7,6 +7,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use nagi_localization::Locale;
 
+#[cfg(any(test, feature = "linux-home-app"))]
+use nagi_settings_watch_contract::Snapshot;
+
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
 use crate::settings_store::preferences::{
     ConfirmedSettingsCommit, Preferences, PreferencesError, ProfileSettingsWatch, ReadPreferences,
@@ -21,6 +24,8 @@ pub(super) struct SessionSettings {
     watch: Option<ProfileSettingsWatch<AuthorizedProfileSnapshot>>,
     committed: Receiver<ConfirmedSettingsCommit>,
     publisher: SyncSender<ConfirmedSettingsCommit>,
+    #[cfg(feature = "linux-home-app")]
+    home_settings: Option<Snapshot>,
 }
 
 impl SessionSettings {
@@ -34,6 +39,8 @@ impl SessionSettings {
             watch: None,
             committed,
             publisher,
+            #[cfg(feature = "linux-home-app")]
+            home_settings: None,
         }
     }
 
@@ -57,6 +64,10 @@ impl SessionSettings {
         } else {
             issue_scope().map(|scope| self.open_watch(scope))
         };
+        #[cfg(feature = "linux-home-app")]
+        if self.watch.is_none() {
+            self.home_settings = None;
+        }
         self.current = apply(self.current, saved, login_locale, mirror);
         self.current
     }
@@ -66,10 +77,14 @@ impl SessionSettings {
         let Some(watch) = self.watch.as_mut() else {
             return false;
         };
-        match watch.snapshot() {
-            Ok(snapshot) => snapshot.settings.notifications,
+        match refresh_subscriber(watch, self.home_settings) {
+            Ok(snapshot) => {
+                self.home_settings = Some(snapshot);
+                snapshot.settings.notifications
+            }
             Err(_) => {
                 self.watch = None;
+                self.home_settings = None;
                 false
             }
         }
@@ -90,6 +105,20 @@ impl SessionSettings {
         self.watch = Some(watch);
         Ok(saved)
     }
+}
+
+#[cfg(any(test, feature = "linux-home-app"))]
+fn refresh_subscriber<S: crate::settings_store::preferences::SettingsSnapshotScope>(
+    watch: &mut ProfileSettingsWatch<S>,
+    previous: Option<Snapshot>,
+) -> Result<Snapshot, PreferencesError> {
+    if let Some(mut view) = previous {
+        let changes = watch.changes_since(view.cursor)?;
+        if view.apply_changes(changes) {
+            return Ok(view);
+        }
+    }
+    watch.snapshot()
 }
 
 /// Read the saved Settings after sign-in or after Settings closed. Anything
@@ -222,6 +251,36 @@ mod tests {
         bytes[28..32].copy_from_slice(&checksum.to_le_bytes());
         bytes.extend_from_slice(payload.as_bytes());
         bytes
+    }
+
+    #[test]
+    fn fresh_home_settings_owner_replaces_the_previous_subscriber_view() {
+        let (mut old_watch, _) = ProfileSettingsWatch::open(
+            Stored(Ok(Some(saved()))),
+            NonZeroU64::new(1).unwrap(),
+            CURRENT.locale,
+        )
+        .unwrap();
+        let old_view = refresh_subscriber(&mut old_watch, None).unwrap();
+        assert_eq!(
+            old_view.settings.language,
+            nagi_settings_watch_contract::Language::JaJp
+        );
+
+        let (mut restarted, _) = ProfileSettingsWatch::open(
+            Stored(Ok(None)),
+            NonZeroU64::new(2).unwrap(),
+            CURRENT.locale,
+        )
+        .unwrap();
+        let current_view = refresh_subscriber(&mut restarted, Some(old_view)).unwrap();
+        assert_ne!(current_view.cursor, old_view.cursor);
+        assert_eq!(current_view, restarted.snapshot().unwrap());
+        assert_eq!(
+            current_view.settings.language,
+            nagi_settings_watch_contract::Language::EnUs
+        );
+        assert!(!current_view.settings.notifications);
     }
 
     #[test]

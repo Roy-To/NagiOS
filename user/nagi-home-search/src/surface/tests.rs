@@ -364,6 +364,46 @@ fn long_titles_are_marked_and_narrow_surfaces_wrap() {
 }
 
 #[test]
+fn compact_home_and_search_draw_headings_only_when_the_full_title_fits() {
+    for locale in LOCALES {
+        let home = crate::HomeScreen::new(locale).frame();
+        let search = SearchScreen::new(locale).frame();
+        let home_width = (2 * MARGIN + width_of(&home.title)) as u16;
+        let search_width = (2 * MARGIN + width_of(&search.title)) as u16;
+        for (title, full, compact) in [
+            (
+                &home.title,
+                draw_home(&home, home_width, 200),
+                draw_home(&home, home_width - MARGIN as u16, 200),
+            ),
+            (
+                &search.title,
+                draw(&search, search_width, 200),
+                draw(&search, search_width - MARGIN as u16, 200),
+            ),
+        ] {
+            assert!(readable_at(
+                &full,
+                title,
+                rgba(ColorRole::TextPrimary),
+                MARGIN,
+                7,
+            ));
+            let right = i32::from(compact.width);
+            for y in 7..7 + GLYPH_HEIGHT {
+                for x in right - MARGIN..right {
+                    assert_eq!(
+                        pixel(&compact, x, y),
+                        Some(rgba(ColorRole::Canvas)),
+                        "{locale:?} {title:?} title ink outside its column at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn small_surfaces_never_draw_half_a_line() {
     for locale in LOCALES {
         let mut screen = answered(
