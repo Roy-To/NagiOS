@@ -39,19 +39,26 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/release-source-legal-target"
           output="$RUNNER_TEMP/release-source-legal-candidates"
-          mkdir "$output"
+          repeat="$RUNNER_TEMP/release-source-legal-repeat"
+          candidate_files=(source-revision.txt source-candidate.spdx.json NOTICE.candidate.txt)
 
           cargo build --locked --manifest-path tools/legal/Cargo.toml
           legal="$CARGO_TARGET_DIR/debug/nagi-legal"
           "$legal" check --root "$PWD"
-          "$legal" sbom --root "$PWD" --output "$output/source-candidate.spdx.json"
-          "$legal" notice --root "$PWD" --output "$output/NOTICE.candidate.txt"
-          git rev-parse HEAD > "$output/source-revision.txt"
-          (
-            cd "$output"
-            sha256sum source-revision.txt source-candidate.spdx.json NOTICE.candidate.txt > SHA256SUMS
-            sha256sum --check --strict SHA256SUMS
-          )
+          for directory in "$output" "$repeat"; do
+            mkdir "$directory"
+            "$legal" sbom --root "$PWD" --output "$directory/source-candidate.spdx.json"
+            "$legal" notice --root "$PWD" --output "$directory/NOTICE.candidate.txt"
+            git rev-parse HEAD > "$directory/source-revision.txt"
+            (
+              cd "$directory"
+              sha256sum "${candidate_files[@]}" > SHA256SUMS
+              sha256sum --check --strict SHA256SUMS
+            )
+          done
+          for file in "${candidate_files[@]}" SHA256SUMS; do
+            cmp "$output/$file" "$repeat/$file"
+          done
 
       - name: Upload source candidates for review
         if: github.event_name == 'push'
