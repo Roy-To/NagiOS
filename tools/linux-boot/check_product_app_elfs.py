@@ -5,7 +5,8 @@ The release PID 1 refuses an executable whose entry point is not inside an
 executable PT_LOAD segment. Issue #1095 was such a build: the C runtime start
 file was not linked, so the entry point was 0. This script builds each std
 product app with the flags of the main boot image (build_main_image.py) and
-runs .github/scripts/check_static_product_elf.py on the result.
+runs .github/scripts/check_static_product_elf.py on the result. The standalone
+Terminal product executable uses the same flags and is checked here too.
 
 On an x86_64 Linux host it also starts each app without the Desktop surface.
 The app must reach its own main and exit with an error status, not a signal.
@@ -31,10 +32,18 @@ from build_main_image import APPS, TOOLCHAIN, cargo_build, run  # noqa: E402
 COVERED_ELSEWHERE = ("login.xapp", "files.xapp")
 CHECKER = Path(".github/scripts/check_static_product_elf.py")
 START_TIMEOUT_SECONDS = 30
+TERMINAL_BINARY = "nagi-terminal-product"
+TERMINAL_MISSING_SURFACE = "nagi-terminal: inherited surface fd 3:"
 
 
 def checked_apps():
     return [app for app in APPS if app[0] not in COVERED_ELSEWHERE]
+
+
+def executable_recipes():
+    for _, _, manifest, binary, features in checked_apps():
+        yield manifest, binary, features
+    yield "user/nagi-terminal/Cargo.toml", TERMINAL_BINARY, "linux-product-entry"
 
 
 def app_environment(environ, sysroot: str, host: str, target_dir: Path) -> dict[str, str]:
@@ -62,7 +71,7 @@ def host_triple(version: str) -> str:
                 if line.startswith("host: "))
 
 
-def start_failure(command) -> str | None:
+def start_failure(command, expected_diagnostic: str | None = None) -> str | None:
     """Start one app without its surface; return why the result is wrong."""
     try:
         # close_fds (the default) leaves fd 3 and 4 closed in the child.
@@ -71,11 +80,16 @@ def start_failure(command) -> str | None:
                                 timeout=START_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return f"still running after {START_TIMEOUT_SECONDS} seconds without a surface"
-    print(result.stdout.decode(errors="replace").rstrip())
+    output = result.stdout.decode(errors="replace")
+    print(output.rstrip())
     if result.returncode < 0:
         return f"ended by signal {-result.returncode}"
     if result.returncode == 0:
         return "reported success without a surface"
+    if expected_diagnostic and not any(
+        line.startswith(expected_diagnostic) for line in output.splitlines()
+    ):
+        return "exited without the expected startup diagnostic"
     return None
 
 
@@ -90,13 +104,14 @@ def main(argv=None) -> int:
                           host_triple(rustc_output("-vV")), args.target_dir.resolve())
     can_start = platform.system() == "Linux" and platform.machine() == "x86_64"
     failures = []
-    for _, _, manifest, binary, features in checked_apps():
+    for manifest, binary, features in executable_recipes():
         executable = cargo_build(repo, manifest, binary, features, env)
         checked = subprocess.run([sys.executable, "-I", repo / CHECKER, binary, executable])
         if checked.returncode != 0:
             failures.append(f"{binary}: PID 1 would refuse this executable")
         elif can_start:
-            reason = start_failure([executable, "--locale", "en-US"])
+            expected = TERMINAL_MISSING_SURFACE if binary == TERMINAL_BINARY else None
+            reason = start_failure([executable, "--locale", "en-US"], expected)
             if reason:
                 failures.append(f"{binary}: {reason}")
             else:

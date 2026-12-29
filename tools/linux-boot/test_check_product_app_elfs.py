@@ -20,6 +20,11 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual([app[3] for app in subject.checked_apps()],
                          ["nagi-notes-linux-product", "nagi-settings", "nagi-calendar-product"])
 
+    def test_terminal_is_checked_without_adding_it_to_the_boot_image(self):
+        terminal = ("user/nagi-terminal/Cargo.toml", "nagi-terminal-product", "linux-product-entry")
+        self.assertIn(terminal, subject.executable_recipes())
+        self.assertFalse(any(app[3] == terminal[1] for app in build_main_image.APPS))
+
     def test_build_settings_match_the_boot_image(self):
         """A flag changed in only one of the two scripts must fail here."""
         built = {}
@@ -68,6 +73,17 @@ class StartTests(unittest.TestCase):
         self.assertIn("success", self.start("pass"))
         self.assertIn("signal", self.start("import os; os.kill(os.getpid(), 9)"))
 
+    def test_terminal_must_reach_the_missing_surface_check(self):
+        expected = "nagi-terminal: inherited surface fd 3:"
+        command = [sys.executable, "-I", "-c"]
+        self.assertIsNone(subject.start_failure(
+            [*command, f"print({expected!r}); raise SystemExit(1)"], expected
+        ))
+        self.assertIn("expected startup diagnostic", subject.start_failure(
+            [*command, "print('nagi-terminal: could not add the seccomp filter'); raise SystemExit(1)"],
+            expected,
+        ))
+
     def test_surface_descriptors_are_closed(self):
         self.assertIsNone(self.start("import os\ntry: os.fstat(3)\nexcept OSError: raise SystemExit(1)"))
 
@@ -77,6 +93,22 @@ class StartTests(unittest.TestCase):
 
 
 class FailureTests(unittest.TestCase):
+    def test_terminal_startup_failure_reaches_the_workflow_exit_code(self):
+        executable = Path("/test/nagi-terminal-product")
+        recipe = ("user/nagi-terminal/Cargo.toml", executable.name, "linux-product-entry")
+        failure = "exited without the expected startup diagnostic"
+        with mock.patch.object(subject, "executable_recipes", return_value=[recipe]), \
+                mock.patch.object(subject, "cargo_build", return_value=executable), \
+                mock.patch.object(subject, "rustc_output", return_value=f"host: {HOST}\n"), \
+                mock.patch.object(subject.platform, "system", return_value="Linux"), \
+                mock.patch.object(subject.platform, "machine", return_value="x86_64"), \
+                mock.patch.object(subject.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(subject, "start_failure", return_value=failure) as start:
+            self.assertEqual(subject.main([".", "."]), 1)
+        start.assert_called_once_with(
+            [executable, "--locale", "en-US"], "nagi-terminal: inherited surface fd 3:"
+        )
+
     def test_an_executable_without_an_entry_point_fails_the_check(self):
         repo = Path(subject.__file__).resolve().parents[2]
         spec = importlib.util.spec_from_file_location("checker", repo / subject.CHECKER)
@@ -90,7 +122,7 @@ class FailureTests(unittest.TestCase):
                     mock.patch.object(subject, "rustc_output", return_value=f"host: {HOST}\n"), \
                     mock.patch.object(subject, "start_failure") as start:
                 self.assertEqual(subject.main([str(repo), scratch]), 1)
-        self.assertEqual(build.call_count, len(subject.checked_apps()))
+        self.assertEqual(build.call_count, len(list(subject.executable_recipes())))
         start.assert_not_called()
 
 
