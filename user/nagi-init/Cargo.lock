@@ -587,6 +587,7 @@ dependencies = [
  "nagi-model",
  "nagi-package",
  "nagi-sdk",
+ "rustix",
  "sha2",
 ]
 

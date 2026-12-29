@@ -10,6 +10,8 @@ from pathlib import Path
 from main_image_data import DataError, read_data_tree
 
 BASE_APPS = ("login", "notes", "files", "settings", "calendar")
+SDK_SAMPLE_ID = "com.example.hello-nagi"
+SDK_SAMPLE_PACKAGE = "hello-nagi-dev"
 BOOT_PHASES = ("initial_boot", "same_data_reboot")
 RECEIPT_FIELDS = {
     "identifier", "version", "generation", "signed_package_bytes",
@@ -128,7 +130,8 @@ def require_unpublished_bootstrap_index(data):
 
 
 def read_installed_inventory(data, system, public_key, receipt_tool, *,
-                             include_home=False, require_bootstrap_recovery=False):
+                             include_home=False, require_bootstrap_recovery=False,
+                             include_sdk_sample=False):
     """Use the normal signed-store reader on extracted Data, for fixed built-ins."""
     with public_key.open("rb") as stream:
         key = stream.read(33)
@@ -145,8 +148,11 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
         residue = store / BOOTSTRAP_STAGE
         if require_bootstrap_recovery and (residue.exists() or residue.is_symlink()):
             raise DataError("package bootstrap residue remains after the guest boot")
-        for app in (*BASE_APPS, "home") if include_home else BASE_APPS:
-            identifier = f"org.nagi.{app}"
+        apps = (*BASE_APPS, "home") if include_home else BASE_APPS
+        packages = [(app, f"org.nagi.{app}") for app in apps]
+        if include_sdk_sample:
+            packages.append((SDK_SAMPLE_PACKAGE, SDK_SAMPLE_ID))
+        for app, identifier in packages:
             try:
                 package = subprocess.run(
                     ["debugfs", "-R", f"cat /{app}.xapp", str(system)],

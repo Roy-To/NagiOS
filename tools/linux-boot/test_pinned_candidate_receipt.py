@@ -5,6 +5,7 @@ import unittest
 
 from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
+from run_sdk_sample import MARKER, checked_sample
 
 
 BOOT_MEDIA = {
@@ -47,6 +48,10 @@ class PinnedReceiptTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
                          terminal_input=True, include_home=True)
+            with self.assertRaisesRegex(ValueError, "Terminal input requires its dedicated"):
+                complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                         terminal_input=True, sdk_sample=True)
+
 
             failed_path = path / "failed"
             failed_path.mkdir()
@@ -58,6 +63,40 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(receipt["scope"], "development_terminal_input")
             self.assertEqual(receipt["terminal_input"], observations)
             self.assertEqual(receipt["guest_flows"], {"terminal": True})
+
+    def test_sdk_sample_matches_the_exact_stopped_data_and_built_elf(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            installed = {"generation": 8, "version": "0.1.0",
+                         "signed_package_sha256": "b" * 64, "executable_sha256": "c" * 64}
+            line = (f"{MARKER} generation=8 executable_sha256=" + "c" * 64
+                    + " no_undeclared_grant=true retired=true")
+            for lines in ([], [line, line], [line.replace("generation=8", "generation=9")],
+                          [line.replace("c" * 64, "d" * 64)]):
+                with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, "stopped Data generation"):
+                    checked_sample(lines, installed)
+            sample = checked_sample([line], installed)
+            build = {"source": source, "sdk_sample": True,
+                     "sdk_sample_executable_sha256": installed["executable_sha256"], **pins}
+            begin(directory, source, "2" * 40, 130, 1)
+            flow = {"scope": "development_sdk_sample", "source": source, "artifacts": pins,
+                    "boot_media": ["system", "data"], "passed": True, "release_accepted": False,
+                    "sample": sample}
+            for invalid in (dict(flow, sample={**sample, "executable_sha256": "d" * 64}),
+                            dict(flow, sample={**sample, "retired": False}),
+                            dict(flow, sample={**sample, "no_undeclared_grant": False}),
+                            dict(flow, boot_media=["data", "system"]), dict(flow, release_accepted=True)):
+                with self.assertRaises(ValueError):
+                    complete(directory, 130, 1, "success", build, {"sdk-sample": invalid}, pins,
+                             sdk_sample=True)
+            receipt = complete(directory, 130, 1, "success", build, {"sdk-sample": flow}, pins,
+                               sdk_sample=True)
+            self.assertEqual(receipt["guest_flows"], {"sdk-sample": True})
+            self.assertEqual(receipt["sdk_sample"], sample)
             self.assertFalse(receipt["release_accepted"])
 
     def test_notification_completion_requires_only_the_fixed_public_evidence(self):
