@@ -682,6 +682,7 @@ jobs:
             home_notification::tests::refresh_clears_a_dismissed_projection_before_expiry \
             home_notification::tests::paints_only_the_desktop_strip_and_clips_to_complete_glyphs \
             home_notification::tests::revoked_notice_requests_one_repaint_at_the_next_owner_poll \
+            linux_init::linux_release_desktop::tests::cached_home_frame_repaint_erases_revoked_notice_without_changing_child_pixels \
             home_notification::tests::expiry_requests_repaint_without_waiting_for_another_owner_read
           do
             output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
