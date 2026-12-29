@@ -287,17 +287,28 @@ fn notice_and_diff_redact_and_flatten_component_metadata() {
     let before = fixture.scan();
     let lock_path = fixture.root.join("Cargo.lock");
     let lock = fs::read_to_string(&lock_path).expect("read lock fixture");
-    let lock = lock
-        .replace("version = \"1.2.3\"", "version = \"1.2.3\\n## INJECTED\"")
-        .replace("version = \"0.9.0\"", "version = \"/Users/alice/private\"");
-    fs::write(&lock_path, lock).expect("write injected lock fixture");
+    let absolute_paths = [
+        "/Users/alice/private",
+        r"C:\Users\alice\private",
+        r"\\fixture-host\private\file",
+        r"\private\file",
+    ];
+    for path in absolute_paths {
+        let injected_lock = lock
+            .replace("version = \"1.2.3\"", "version = \"1.2.3\\n## INJECTED\"")
+            .replace("version = \"0.9.0\"", &format!("version = '{path}'"));
+        fs::write(&lock_path, injected_lock).expect("write injected lock fixture");
 
-    let after = fixture.scan();
-    let notice = render_notice_candidate(&after);
-    let diff = render_diff(&compare_inventories(&before, &after));
-    for output in [&notice, &diff] {
-        assert!(!output.contains("\n## INJECTED"));
-        assert!(!output.contains("/Users/alice"));
+        let after = fixture.scan();
+        let notice = render_notice_candidate(&after);
+        let diff = render_diff(&compare_inventories(&before, &after));
+        for output in [&notice, &diff] {
+            assert!(!output.contains("\n## INJECTED"));
+            assert!(
+                !output.contains(path),
+                "absolute path was preserved: {path}"
+            );
+        }
     }
 }
 

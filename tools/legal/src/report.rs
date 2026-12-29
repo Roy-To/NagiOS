@@ -296,7 +296,8 @@ fn safe_metadata_value(value: &str) -> String {
             .as_bytes()
             .get(2)
             .is_some_and(|byte| matches!(byte, b'/' | b'\\'));
-    if std::path::Path::new(value).is_absolute() || windows_absolute || value.starts_with("file:") {
+    // Metadata can originate on a different OS from the report renderer.
+    if value.starts_with(['/', '\\']) || windows_absolute || value.starts_with("file:") {
         return "[unsafe reference redacted]".to_owned();
     }
     if let Some((scheme, rest)) = value.split_once("://") {
