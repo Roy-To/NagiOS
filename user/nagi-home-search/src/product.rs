@@ -996,9 +996,11 @@ mod tests {
             end.receive(&mut pid_one).unwrap(),
             HomeOperation::LatestActivity
         );
-        // Leave the Activity query while its answer is still outstanding.
+        // Leave and re-enter the same query before the first answer arrives.
         assert_eq!(session.apply_to_search(Press::Backspace), None);
-        session.search.as_mut().unwrap().set_query("Notes");
+        assert!(!session.is_searching_activity());
+        assert_eq!(session.apply_to_search(Press::Text('ｙ')), None);
+        assert!(session.is_searching_activity());
         assert!(session.settle().is_some());
         end.reply(&mut pid_one, &HomeResult::LatestNotesEdit { event_id: 41 })
             .unwrap();
@@ -1012,10 +1014,8 @@ mod tests {
         );
         assert!(session.search.as_ref().unwrap().frame().rows.is_empty());
 
-        session.search.as_mut().unwrap().set_query("Activity");
-        session.search_due = true;
-        session.draw_due = true;
-        assert!(session.settle().is_some());
+        // The old answer did not fill the row. Settling requests a fresh one.
+        assert!(session.settle().is_none());
         assert_eq!(
             end.receive(&mut pid_one).unwrap(),
             HomeOperation::LatestActivity
