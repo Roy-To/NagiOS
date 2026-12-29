@@ -385,6 +385,7 @@ struct NotesProductView {
     /// The selected note was last drawn with what tells it from the others.
     named_on_screen: bool,
     shift: HeldShift,
+    input_focus_generation: Option<u64>,
 }
 
 /// Which Shift keys are down.
@@ -453,6 +454,7 @@ impl NotesProductView {
             body_wheel: VerticalWheel::default(),
             named_on_screen: false,
             shift: HeldShift::default(),
+            input_focus_generation: None,
         }
     }
 
@@ -691,7 +693,12 @@ impl NotesProductView {
             || matches!(code, INPUT_KEY_LEFT_SHIFT | INPUT_KEY_RIGHT_SHIFT)
             || editing
                 && (matches!(code, INPUT_KEY_BACKSPACE | INPUT_KEY_DELETE)
-                    || typed_character(code, self.shift.is_held()).is_some())
+                    || typed_character(
+                        code,
+                        self.input_focus_generation == Some(event.focus_generation)
+                            && self.shift.is_held(),
+                    )
+                    .is_some())
     }
 
     fn can_scroll_with_pointer(&self) -> bool {
@@ -713,6 +720,13 @@ impl NotesProductView {
     }
 
     fn apply_input(&mut self, event: SurfaceInputEvent) -> ProductInputOutcome {
+        if self.input_focus_generation.replace(event.focus_generation)
+            != Some(event.focus_generation)
+        {
+            // A release may have been delivered to a different surface.
+            self.shift = HeldShift::default();
+        }
+
         if let SurfaceInputKind::PointerMotion { x, y } = event.kind {
             if !self.pointer_over_scrollable_body(x, y) {
                 self.body_wheel = VerticalWheel::default();
@@ -3359,6 +3373,34 @@ mod tests {
                 ProductInputOutcome::Close
             );
         }
+    }
+
+    #[test]
+    fn refocused_notes_drops_shift_from_the_previous_focus() {
+        let store = Arc::new(InMemoryNoteStore::new());
+        store
+            .commit(&NoteDocument::new(ObjectId(7), "Title", Timestamp(1)), 0)
+            .unwrap();
+        let mut view = NotesProductView::with_store(Locale::EnUs, store);
+
+        view.apply_input(key(INPUT_KEY_ENTER, true));
+        view.apply_input(key(super::INPUT_KEY_LEFT_SHIFT, true));
+        view.apply_input(key(30, true));
+        view.apply_input(SurfaceInputEvent {
+            focus_generation: 2,
+            ..key(30, true)
+        });
+        assert_eq!(view.title_draft.as_deref(), Some("TitleAa"));
+
+        view.apply_input(SurfaceInputEvent {
+            focus_generation: 2,
+            ..key(super::INPUT_KEY_RIGHT_SHIFT, true)
+        });
+        view.apply_input(SurfaceInputEvent {
+            focus_generation: 2,
+            ..key(30, true)
+        });
+        assert_eq!(view.title_draft.as_deref(), Some("TitleAaA"));
     }
 
     #[test]
