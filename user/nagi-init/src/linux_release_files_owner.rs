@@ -21,6 +21,7 @@ use nagi_files::{
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
+use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
@@ -54,17 +55,15 @@ impl SearchConsent {
     pub(super) fn allow_once(
         &self,
         session: &nagi_identity_session::SessionLeaseRevalidationHandle,
-        child_live: impl FnOnce() -> bool,
+        login: &RetainedLoginChild,
+        surface_live: impl FnOnce() -> bool,
     ) -> io::Result<()> {
         session
             .with_live_session_effect(|| {
-                self.with_declarations(|| {
-                    if child_live() && self.state.allow_once() {
-                        Ok(())
-                    } else {
-                        Err(revoked())
-                    }
+                crate::supervisor::commit_files_search_consent(login.record(), &self.record, || {
+                    login.pidfd_is_live() && surface_live() && self.state.allow_once()
                 })
+                .map_err(|_| revoked())
             })
             .map_err(|_| revoked())?
     }
