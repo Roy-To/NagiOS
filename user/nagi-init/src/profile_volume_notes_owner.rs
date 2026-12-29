@@ -963,7 +963,7 @@ impl AuthorizedAppStorageSessionGuard {
     /// whether the C1 Session is still live.
     #[cfg(all(
         nagi_release_build,
-        feature = "linux-home-app",
+        any(feature = "linux-home-app", nagi_dev_sdk_sample),
         linux_task24_initial_login_runtime
     ))]
     pub(crate) fn without_storage(

@@ -336,6 +336,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
     if sdk_sample:
         record["sdk_sample"] = True
+        record["sdk_sample_executable_sha256"] = sha256(built[SDK_SAMPLE_PACKAGE].read_bytes())
     if notification_reboot:
         record["notification_reboot"] = True
     if home_notification_display:
