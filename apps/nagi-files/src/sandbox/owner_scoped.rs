@@ -2967,6 +2967,7 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_restore_to_root_rechecks_the_fallback_destination() {
+        use crate::owner_channel::{dispatch_search_with_index_hints, Reply};
         use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet};
 
         let original = Location::parse("missing/document.txt").unwrap();
@@ -2980,11 +2981,38 @@ mod tests {
             |root| {
                 let (id, durable_id) = with_files_service(
                     root,
-                    owner_grants(&[CapabilityRight::Read, CapabilityRight::Delete]),
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Delete,
+                    ]),
                     |files| {
                         let (entry, durable_id) =
                             files.observe_durable_resource(&original).unwrap();
+                        let hint =
+                            |location: &Location| (location == &original).then_some(durable_id);
+                        assert!(matches!(
+                            dispatch_search_with_index_hints(
+                                files,
+                                "document",
+                                &hint,
+                                &mut || Ok(()),
+                            ),
+                            Reply::SearchResults { entries }
+                                if entries.len() == 1
+                                    && entries[0].parent == "missing"
+                                    && entries[0].id == entry.id.to_string()
+                        ));
                         let trash = files.trash(&entry, Actor::User).unwrap().0;
+                        assert!(matches!(
+                            dispatch_search_with_index_hints(
+                                files,
+                                "document",
+                                &hint,
+                                &mut || Ok(()),
+                            ),
+                            Reply::SearchResults { entries } if entries.is_empty()
+                        ));
                         (trash.id, durable_id)
                     },
                 );
@@ -3030,6 +3058,20 @@ mod tests {
                             b"document",
                         );
                         assert!(reopened.list_trash().unwrap().is_empty());
+                        // The stored hint still points at the original
+                        // location. The live search must find the restored file.
+                        assert!(matches!(
+                            dispatch_search_with_index_hints(
+                                reopened,
+                                "document",
+                                &|location| (location == &original).then_some(durable_id),
+                                &mut || Ok(()),
+                            ),
+                            Reply::SearchResults { entries }
+                                if entries.len() == 1
+                                    && entries[0].parent.is_empty()
+                                    && entries[0].id == restored.id.to_string()
+                        ));
                     },
                 );
             },
