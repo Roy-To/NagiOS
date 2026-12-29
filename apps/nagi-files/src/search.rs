@@ -231,7 +231,7 @@ impl FilesSearchProvider {
             return Ok(None);
         }
 
-        let found = match service.verify_indexed_search_resource(location, resource_id) {
+        let found = match service.resolve_durable_search_hit(location, resource_id) {
             Ok(entry)
                 if matches!(entry.kind, EntryKind::File | EntryKind::Folder)
                     && entry.child_location() == *location

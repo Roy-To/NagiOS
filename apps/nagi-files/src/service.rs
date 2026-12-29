@@ -296,24 +296,6 @@ where
         })
     }
 
-    pub(crate) fn verify_indexed_search_resource(
-        &mut self,
-        location: &Location,
-        id: DurableResourceId,
-    ) -> Result<FileEntry, FilesError> {
-        self.with_operation(|service| {
-            service.ensure_available()?;
-            // An indexed path cannot skip the ancestor checks in a live walk.
-            let mut ancestor = location.parent();
-            while let Some(directory) = ancestor {
-                service.authorize(CapabilityRight::Enumerate, &directory)?;
-                ancestor = directory.parent();
-            }
-            service.authorize(CapabilityRight::Read, location)?;
-            service.provider.verify_durable_resource(location, id)
-        })
-    }
-
     /// Assign or read the identity only if the selected entry still matches
     /// the authorized listing. The owner performs that check at the open.
     pub(crate) fn observe_current_durable_resource(
@@ -337,6 +319,26 @@ where
     ) -> Result<FileEntry, FilesError> {
         self.with_operation(|service| {
             service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
+    /// Resolve a previously shown search result under the current Files
+    /// owner scope. The caller supplies the location from its own delivered
+    /// results and must hold the existing live caller authorization.
+    pub fn resolve_durable_search_hit(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            let mut ancestor = location.parent();
+            while let Some(directory) = ancestor {
+                service.authorize(CapabilityRight::Enumerate, &directory)?;
+                ancestor = directory.parent();
+            }
             service.authorize(CapabilityRight::Read, location)?;
             service.provider.verify_durable_resource(location, id)
         })
@@ -1536,6 +1538,24 @@ mod tests {
         assert_eq!(
             service
                 .observe_current_durable_resource(&location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        service.authorizer.grant(CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        ));
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
                 .unwrap_err()
                 .kind,
             FilesErrorKind::ProviderUnavailable
