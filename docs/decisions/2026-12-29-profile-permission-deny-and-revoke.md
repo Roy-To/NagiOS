@@ -26,9 +26,14 @@ it. Reverting cannot be counted as satisfying the restart guarantee.
 
 The owner adapter uses the exact-match revoke transaction and applies each
 restriction with one compare-and-replace on the reserved object. It returns
-conflict, unavailable, and unknown outcomes to the caller. The Settings caller,
-live authorization read path, and handling of unknown durability still need
-product integration.
+conflict, unavailable, and unknown outcomes to the caller. Policy reads
+validate the retained directory and lock and sync the directory while holding
+its exclusive lock. The provider that encountered an uncertain write refuses a
+policy read, even when inspection can see the published bytes. A fresh provider
+can establish a confirmed read without retrying the write.
+The Settings caller and live authorization path still need integration. The
+caller must serialize decisions and their protected effects with policy
+changes and hold the exact live Session throughout.
 Acceptance also requires a fixed Linux image to demonstrate an allowed
 control request, explicit denial and revocation, continued refusal after a
 restart on the same Data, and isolation from a different Profile.

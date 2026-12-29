@@ -3,8 +3,8 @@ use crate::{
     Revision, SnapshotStorage,
 };
 use nagi_capability::{
-    AccessRequest, CapabilityRegistry, GrantId, GrantLifetime, GrantSource, InMemoryPolicyStore,
-    PermissionEvaluator, UnixTimestamp,
+    AccessRequest, CapabilityRegistry, Decision, EvaluationContext, GrantId, GrantLifetime,
+    GrantSource, InMemoryPolicyStore, PermissionEvaluator, UnixTimestamp,
 };
 use nagi_model::ObjectId;
 
@@ -38,15 +38,66 @@ impl ProfileSnapshotStorage {
     ) -> Result<PermissionPolicyOutcome, ProfileVolumeNotesOwnerError> {
         self.bundle
             .validate_kind(AppStorageKind::PermissionPolicy)?;
-        self.with_active_snapshot(|key, storage| {
-            restrict_snapshot(storage, key, registry, request, change, now)
+        let key = self.bundle.object_id();
+        self.bundle.with_active(|| {
+            let current = match self.provider.read_confirmed(key) {
+                Ok(snapshot) => snapshot,
+                Err(_) => return PermissionPolicyOutcome::Unavailable,
+            };
+            apply_restriction(
+                &mut self.provider,
+                key,
+                current,
+                registry,
+                request,
+                change,
+                now,
+            )
         })
+    }
+
+    /// Use a confirmed decision under the same directory lock that serializes
+    /// policy changes. An error must stop the protected operation. The caller
+    /// holds the exact live Session and checks its other authorization
+    /// requirements. The effect must not re-enter this provider or its owner.
+    pub fn with_permission_decision<R>(
+        &self,
+        registry: CapabilityRegistry,
+        request: &AccessRequest,
+        context: &EvaluationContext,
+        effect: impl FnOnce(Decision) -> R,
+    ) -> Result<R, ProfileVolumeNotesOwnerError> {
+        self.bundle
+            .validate_kind(AppStorageKind::PermissionPolicy)?;
+        self.bundle.with_active(|| {
+            self.provider
+                .with_confirmed_snapshot(self.bundle.object_id(), |snapshot| {
+                    let (_, store) =
+                        decode_policy(snapshot).ok_or(ProfileVolumeNotesOwnerError::Unavailable)?;
+                    Ok(effect(
+                        PermissionEvaluator::new(registry, store).explain(request, context),
+                    ))
+                })
+                .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+        })?
     }
 }
 
-fn restrict_snapshot<S: SnapshotStorage + ?Sized>(
+fn decode_policy(
+    snapshot: Option<crate::Snapshot>,
+) -> Option<(Option<Revision>, InMemoryPolicyStore)> {
+    match snapshot {
+        Some(snapshot) => InMemoryPolicyStore::from_json(&snapshot.bytes)
+            .ok()
+            .map(|store| (Some(snapshot.revision), store)),
+        None => Some((None, InMemoryPolicyStore::new())),
+    }
+}
+
+fn apply_restriction<S: SnapshotStorage + ?Sized>(
     storage: &mut S,
     key: ObjectId,
+    snapshot: Option<crate::Snapshot>,
     registry: CapabilityRegistry,
     request: &AccessRequest,
     change: PermissionPolicyChange,
@@ -54,13 +105,8 @@ fn restrict_snapshot<S: SnapshotStorage + ?Sized>(
 ) -> PermissionPolicyOutcome {
     use PermissionPolicyOutcome::*;
 
-    let (revision, store) = match storage.read(key) {
-        Ok(Some(snapshot)) => match InMemoryPolicyStore::from_json(&snapshot.bytes) {
-            Ok(store) => (Some(snapshot.revision), store),
-            Err(_) => return Unavailable,
-        },
-        Ok(None) => (None, InMemoryPolicyStore::new()),
-        Err(_) => return Unavailable,
+    let Some((revision, store)) = decode_policy(snapshot) else {
+        return Unavailable;
     };
     let mut evaluator = PermissionEvaluator::new(registry, store);
     let result = match change {
@@ -134,26 +180,95 @@ mod tests {
         }
     }
 
-    #[test]
-    fn policy_restrictions_keep_the_snapshot_write_outcome() {
+    fn restrict_snapshot(
+        provider: &mut Provider,
+        key: ObjectId,
+        registry: CapabilityRegistry,
+        request: &AccessRequest,
+        change: PermissionPolicyChange,
+        now: UnixTimestamp,
+    ) -> PermissionPolicyOutcome {
+        let snapshot = provider.read(key).unwrap();
+        apply_restriction(provider, key, snapshot, registry, request, change, now)
+    }
+
+    fn permission_fixture() -> (AccessRequest, CapabilityRegistry, UnixTimestamp) {
         let capability = CapabilityId::new("filesystem.read").unwrap();
         let request = AccessRequest::new(
             PrincipalId::new("app:example.notes").unwrap(),
             capability.clone(),
             CapabilityScope::Unscoped,
         );
-        let registry = || {
-            let mut registry = CapabilityRegistry::new();
-            registry
-                .register(CapabilityDefinition {
-                    id: capability.clone(),
-                    description: "Read selected filesystem resources".into(),
-                })
-                .unwrap();
-            registry
+        let mut registry = CapabilityRegistry::new();
+        registry
+            .register(CapabilityDefinition {
+                id: capability.clone(),
+                description: "Read selected filesystem resources".into(),
+            })
+            .unwrap();
+        (request, registry, UnixTimestamp::from_unix_seconds(2))
+    }
+
+    #[test]
+    fn confirmed_policy_survives_reopen_and_stays_in_its_profile() {
+        use crate::ProfileVolumeAppOwner;
+        use std::fs::{self, File};
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("nagi-policy-owner-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let owner_for = |profile: &str| {
+            let root = path.join(profile);
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            ProfileVolumeAppOwner::verified_fixture_for(
+                AppStorageKind::PermissionPolicy,
+                "principal",
+                profile,
+                File::open(root).unwrap().into(),
+                ObjectId(42),
+            )
         };
-        let now = UnixTimestamp::from_unix_seconds(2);
-        let mut evaluator = PermissionEvaluator::new(registry(), InMemoryPolicyStore::new());
+        let mut selected = owner_for("selected");
+        let other = owner_for("other");
+        let open = |owner: &ProfileVolumeAppOwner| {
+            ProfileSnapshotStorage::open_permission_policy(owner.issue_bundle().unwrap()).unwrap()
+        };
+        let (request, registry, now) = permission_fixture();
+        let context = EvaluationContext::new(now, None);
+        let reason = |storage: &ProfileSnapshotStorage| {
+            storage.with_permission_decision(registry.clone(), &request, &context, |decision| {
+                decision.reason()
+            })
+        };
+        let mut first = open(&selected);
+        assert_eq!(reason(&first), Ok(DecisionReason::NoGrant));
+        assert_eq!(
+            first.restrict_permission(
+                registry.clone(),
+                &request,
+                PermissionPolicyChange::Deny,
+                now
+            ),
+            Ok(PermissionPolicyOutcome::Applied(Revision::new(1).unwrap()))
+        );
+        drop(first);
+
+        let reopened = open(&selected);
+        assert_eq!(reason(&reopened), Ok(DecisionReason::ExplicitlyDenied));
+        assert_eq!(reason(&open(&other)), Ok(DecisionReason::NoGrant));
+        selected.revoke().unwrap();
+        assert_eq!(
+            reason(&reopened),
+            Err(ProfileVolumeNotesOwnerError::Revoked)
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn policy_restrictions_keep_the_snapshot_write_outcome() {
+        let (request, registry, now) = permission_fixture();
+        let mut evaluator = PermissionEvaluator::new(registry.clone(), InMemoryPolicyStore::new());
         let allow = evaluator
             .grant(
                 &request,
@@ -187,7 +302,7 @@ mod tests {
                 restrict_snapshot(
                     &mut provider,
                     ObjectId(42),
-                    registry(),
+                    registry.clone(),
                     &request,
                     change,
                     now
@@ -196,7 +311,7 @@ mod tests {
             );
             assert_eq!(provider.writes, 1);
             let store = InMemoryPolicyStore::from_json(&provider.snapshot.bytes).unwrap();
-            let reopened = PermissionEvaluator::new(registry(), store);
+            let reopened = PermissionEvaluator::new(registry.clone(), store);
             assert_eq!(
                 reopened
                     .explain(&request, &EvaluationContext::new(now, None))
@@ -230,7 +345,7 @@ mod tests {
                 restrict_snapshot(
                     &mut provider,
                     ObjectId(42),
-                    registry(),
+                    registry.clone(),
                     &request,
                     PermissionPolicyChange::Revoke(allow),
                     now
@@ -250,7 +365,7 @@ mod tests {
             restrict_snapshot(
                 &mut provider,
                 ObjectId(42),
-                registry(),
+                registry.clone(),
                 &request,
                 PermissionPolicyChange::Deny,
                 now
