@@ -314,7 +314,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M19.04 | 一部 | `activity_and_checkpoint_results_keep_distinct_canonical_identity` | 時間で絞る照会の試験 |
 | M19.05 | 一部 | `apps/nagi-files` の `workspace_action_adds_a_reference_without_moving_the_file` | 検索基盤の Workspace として target で確かめる |
 | M19.06 | ある（Host のみ） | `user/nagi-search` の `basic_lexical_search_works_when_the_semantic_provider_is_disabled` が、埋め込み provider の Unavailable と lexical 検索の成功を同じ試験で確かめる（#1181。実行: L） | なし（Host のみ） |
-| M19.07 | 一部 | 固定 `f94fe25a` の HostFileBackend を開き直し、検索結果が同じ安定IDを返すことを確認。Hostの `backend_recovery` は不確定書込み後に確定世代を復元し、再度書けることを確認 | Linux target で同一Data再起動前後に再検索し、名前と型付き資源IDの一致を確認する |
+| M19.07 | 一部 | 固定 `f94fe25a` の HostFileBackend を開き直し、検索結果が同じ安定IDを返すことを確認。Hostの `backend_recovery` は不確定書込み後に確定世代を復元し、再度書けることを確認 | Linux target の同一 Data 再起動後に、正規の検索 provider が直前の確定索引世代を再度開いたことを確認する。その索引で再検索し、再起動前と同じ名前・型付き資源 ID が返ることを確かめる。 |
 
 ### M20 Context / App Session / Surface
 
@@ -395,7 +395,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M26.01 | 一部 | 製品 Home が Desktop owner の登録簿から許可済みアプリを受け取ることを固定 Ubuntu Host で確認。固定 `9a680610` の[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、英日・キーボードとポインターの4通りで、登録済み Notes を同一 Data 再起動後に Home Search から開いた | 複数の登録アプリの一覧と導入・起動可否の変化を製品 Linux で確認する |
-| M26.02 | ある | `coming_soon_app_is_not_launchable`、`enter_starts_exactly_the_apps_the_registry_and_the_permissions_allow`（実行: HS） | なし（Host のみ） |
+| M26.02 | ある | 起動不可と登録・権限による起動制限を既存Host試験で確認。[#1471取込後の固定Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52439743417/job/162219669347)（`a20b6e39`）で、Desktop ownerが起動を拒否すると理由を表示し、明示Enterの後だけ次の型付き起動要求を送り、受理後に初めて起動成功とすることを確認 | なし（Host のみ）。開発ゲストの登録済みNotes起動はM26.07を参照 |
 | M26.03 | 一部 | 製品 Home は登録アプリと選択可能な Notes の Activity を既存 owner に照会する。実装済みの owner では、一般の検索依頼に対して対象の提供者は利用不可となる。Host の統合環境は `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` を確認 | Linux target で Files と Notes の提供者を照会し、実データを検索する |
 | M26.04 | 一部 | `home_drops_workspace_and_continuation_metadata_without_visibility_rights` | target での確認 |
 | M26.05 | ある | `a_slow_older_search_does_not_replace_the_newer_rows`（実行: HS） | なし（Host のみ） |
