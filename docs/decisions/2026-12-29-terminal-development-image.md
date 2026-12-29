@@ -20,8 +20,9 @@ The focused Host test checks the opt-in build recipe, the unchanged default,
 and the grant-free manifest. The Ubuntu guest follow-up must open Terminal
 from the Desktop by keyboard and pointer, exercise the Terminal surface, confirm that its initial Desktop header returns
 after exit, and read back a synthetic directory after a reboot using the same
-Data image. Terminal syncs the new directory and its parent as part of creating
-the directory. The runner requires a clean listing before the first stop. Keep
+Data image. The Linux product syncs the new directory and its parent as part
+of creation. Other hosts use their usual directory creation behavior. The
+runner requires a clean listing before the first stop. Keep
 that guest result separate from product acceptance.
 
 See [DEC-130](../product-decisions/DEC-130-terminal-0.2-scope.md) and

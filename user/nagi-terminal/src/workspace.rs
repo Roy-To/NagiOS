@@ -204,16 +204,20 @@ impl Workspace for DirWorkspace {
 
     fn create_dir(&self, path: &str) -> Result<()> {
         let host = self.host(path)?;
-        let parent = host.parent().ok_or(WorkspaceError::Failed)?;
         fs::create_dir(&host).map_err(map)?;
-        // Persist the new inode and the parent's directory entry before
-        // reporting that mkdir has completed.
-        fs::File::open(&host)
-            .and_then(|dir| dir.sync_all())
-            .map_err(map)?;
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(map)
+        #[cfg(target_os = "linux")]
+        {
+            // The Linux product needs both the inode and its directory entry
+            // synced before reporting successful creation.
+            let parent = host.parent().ok_or(WorkspaceError::Failed)?;
+            fs::File::open(&host)
+                .and_then(|dir| dir.sync_all())
+                .map_err(map)?;
+            fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(map)?;
+        }
+        Ok(())
     }
 
     fn create_file(&self, path: &str) -> Result<()> {
