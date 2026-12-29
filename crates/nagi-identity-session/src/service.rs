@@ -9019,6 +9019,27 @@ mod durable_store_failure_tests {
             ),
             Err(StorageRootFailure::CrossProfile)
         );
+        for (requested_access, requested_profile, expected) in [
+            (
+                &other_access,
+                &profile_id,
+                StorageRootFailure::CallerMismatch,
+            ),
+            (&access, &other_profile, StorageRootFailure::CrossProfile),
+        ] {
+            assert_eq!(
+                storage.with_live_root_effect(
+                    requested_access,
+                    &root,
+                    requested_profile,
+                    &mut root_authorizer,
+                    |_| -> Result<(), StorageRootFailure> {
+                        panic!("mismatched scope reached a protected root effect")
+                    },
+                ),
+                Err(expected),
+            );
+        }
         assert_eq!(
             *calls.lock().unwrap(),
             vec!["open", "read"],
