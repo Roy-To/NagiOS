@@ -15637,7 +15637,11 @@ mod linux_process_resource_tests {
             match wait_for_next_event(&mut table) {
                 LifecycleEvent::ServiceExited {
                     service: "tracked-second",
-                    status: ServiceExitStatus { exit_code: Some(29), signal: None },
+                    status:
+                        ServiceExitStatus {
+                            exit_code: Some(29),
+                            signal: None,
+                        },
                     required: false,
                 } => {}
                 _ => panic!("out-of-order tracked child status was misrouted"),
