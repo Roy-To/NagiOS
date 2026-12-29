@@ -7,7 +7,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use nagi_localization::Locale;
 
-#[cfg(feature = "linux-home-app")]
+#[cfg(any(test, feature = "linux-home-app"))]
 use nagi_settings_watch_contract::Snapshot;
 
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
@@ -107,7 +107,7 @@ impl SessionSettings {
     }
 }
 
-#[cfg(feature = "linux-home-app")]
+#[cfg(any(test, feature = "linux-home-app"))]
 fn refresh_subscriber<S: crate::settings_store::preferences::SettingsSnapshotScope>(
     watch: &mut ProfileSettingsWatch<S>,
     previous: Option<Snapshot>,
@@ -253,7 +253,6 @@ mod tests {
         bytes
     }
 
-    #[cfg(feature = "linux-home-app")]
     #[test]
     fn fresh_home_settings_owner_replaces_the_previous_subscriber_view() {
         let (mut old_watch, _) = ProfileSettingsWatch::open(

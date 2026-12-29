@@ -82,6 +82,7 @@ jobs:
             "$desktop::worker::tests::sync_loss_delivers_the_keys_read_before_it_then_releases_the_held_ones"
             "$desktop::worker::tests::a_closing_key_ends_the_batch_and_leaves_later_keys_for_the_desktop"
             "$desktop::worker::tests::a_read_error_or_a_finished_worker_ends_input_after_the_keys_already_read"
+            "$desktop::saved_settings::tests::fresh_home_settings_owner_replaces_the_previous_subscriber_view"
             "$desktop::saved_settings::tests::saved_language_and_theme_replace_the_current_ones"
             "$desktop::saved_settings::tests::missing_or_unreadable_settings_keep_the_current_ones"
             "$desktop::saved_settings::tests::an_unknown_value_keeps_only_its_own_current_value"
