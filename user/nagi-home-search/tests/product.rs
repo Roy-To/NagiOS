@@ -268,6 +268,16 @@ fn next_app_operation(end: &mut OwnerEnd, socket: &mut UnixStream) -> HomeOperat
 
 #[test]
 fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
+    open_during_resource_search(false);
+}
+
+#[test]
+fn opening_a_listed_app_does_not_wait_for_the_rest_of_a_resource_reply() {
+    open_during_resource_search(true);
+}
+
+fn open_during_resource_search(fragmented: bool) {
+    use std::io::Write;
     let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
     pid_one
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -292,6 +302,23 @@ fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
         HomeOperation::Search { .. }
     ));
 
+    let mut search_reply = Vec::new();
+    if fragmented {
+        end.reply(
+            &mut search_reply,
+            &HomeResult::Found {
+                items: Vec::new(),
+                unavailable: Vec::new(),
+            },
+        )
+        .unwrap();
+        // Deliver the header and part of the body. The final bytes will wait
+        // until we've read the OpenApp request on the same socket.
+        pid_one.write_all(&search_reply[..2]).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        pid_one.write_all(&search_reply[2..6]).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
     desktop.press(DOWN);
     desktop.send(ENTER, true);
     let start = Instant::now();
@@ -305,7 +332,11 @@ fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
         "Home sent OpenApp after {:.1} ms while search was unanswered",
         start.elapsed().as_secs_f64() * 1000.0
     );
-    end.supersede(&mut pid_one).unwrap();
+    if fragmented {
+        pid_one.write_all(&search_reply[6..]).unwrap();
+    } else {
+        end.supersede(&mut pid_one).unwrap();
+    }
     end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
     assert_eq!(desktop.end(), SessionEnd::Opened);
 }

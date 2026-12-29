@@ -1,8 +1,8 @@
 //! Home's side of the owner channel.
 //!
 //! A thread waits for each answer, so Home goes on reading keys and drawing.
-//! Every request has a deadline. When it passes, or the channel breaks, the
-//! channel is closed and an answer that comes later is never used.
+//! Every request has a deadline. An expired search keeps the channel usable
+//! for an app launch, and its result rows are discarded.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nagi_home_owner_channel::{FoundItem, HomeEnd, HomeOperation, HomeResult, SearchTarget};
+use nagi_home_owner_channel::{
+    FoundItem, HomeEnd, HomeOperation, HomeResult, SearchTarget, MAX_FRAME_BYTES,
+};
 use nagi_model::AppId;
 
 use super::{registered_apps, Incoming, RegisteredApps};
@@ -329,9 +331,8 @@ fn complete_request(
     (waiting, answer)
 }
 
-// While no reply frame has started, give an explicit open priority over
-// lookup. Once the first byte is here, finish the frame within its deadline
-// so that a read timeout never turns a partial frame into a second header.
+// Read one bounded search frame in slices. An open can be written between
+// slices, but the old reply must be drained first to preserve wire order.
 fn read_search_or_open(
     end: &mut HomeEnd,
     stream: &mut Limited<'_>,
@@ -340,59 +341,89 @@ fn read_search_or_open(
     waiting: &mut Waiting,
     report_expiry: impl FnOnce() -> io::Result<()>,
 ) -> Answer {
+    const HEADER_BYTES: usize = std::mem::size_of::<u32>();
+
     end.send(stream, operation)?;
+    let search_deadline = stream.deadline;
     let mut report_expiry = Some(report_expiry);
-    let mut first = [0];
+    let mut open_deadline = None;
+    let mut drain_deadline = None;
+    let mut reply = vec![0; HEADER_BYTES];
+    let mut filled = 0;
     loop {
-        match requests.try_recv() {
-            Ok(request) => {
-                *waiting = request.waiting;
-                stream.deadline = request.deadline;
-                return call_until(end, stream, &request.operation, request.deadline);
+        if open_deadline.is_none() {
+            match requests.try_recv() {
+                Ok(request) => {
+                    *waiting = request.waiting;
+                    stream.deadline = request.deadline;
+                    end.send(stream, &request.operation)?;
+                    open_deadline = Some(request.deadline);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
-            Err(mpsc::TryRecvError::Empty) => {}
         }
         let now = Instant::now();
-        if now >= stream.deadline {
+        let slice_end = now + SEARCH_READ_SLICE;
+        let deadline = if let Some(deadline) = open_deadline {
+            deadline
+        } else if now < search_deadline {
+            search_deadline
+        } else {
             if let Some(report) = report_expiry.take() {
-                // The outstanding request stays in HomeEnd so an Open can
-                // overtake it. Expiring a lookup does not close the channel.
+                // Keep the request in HomeEnd so an Open can still overtake it.
                 report()?;
             }
-        }
-        let slice_end = now + SEARCH_READ_SLICE;
+            if filled == 0 {
+                slice_end
+            } else {
+                *drain_deadline.get_or_insert(now + LIST_LIMIT)
+            }
+        };
+        remaining(deadline)?;
         let mut slice = Limited {
             stream: stream.stream,
-            deadline: if report_expiry.is_some() {
-                stream.deadline.min(slice_end)
-            } else {
-                slice_end
-            },
+            deadline: deadline.min(slice_end),
         };
-        match slice.read(&mut first) {
+        match slice.read(&mut reply[filled..]) {
             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-            Ok(_) => break,
+            Ok(bytes) => filled += bytes,
             Err(error)
                 if matches!(
                     error.kind(),
                     ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                continue
+            }
             Err(error) => return Err(error),
         }
+        if filled == reply.len() {
+            if filled != HEADER_BYTES {
+                break;
+            }
+            let header: [u8; HEADER_BYTES] = reply.as_slice().try_into().unwrap();
+            let body_size = u32::from_be_bytes(header) as usize;
+            if !(1..=MAX_FRAME_BYTES - HEADER_BYTES).contains(&body_size) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            reply.resize(HEADER_BYTES + body_size, 0);
+        }
     }
-    let expired = report_expiry.is_none() || Instant::now() >= stream.deadline;
-    if expired {
+
+    let answer = end.receive(&mut reply.as_slice())?;
+    if let Some(deadline) = open_deadline {
+        if answer.is_some() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let opened = end.receive(stream)?;
+        remaining(deadline)?;
+        return opened.ok_or_else(|| ErrorKind::InvalidData.into());
+    }
+    if Instant::now() >= search_deadline {
         if let Some(report) = report_expiry {
             report()?;
         }
-        // Drain the late frame with a separate bound. Its rows are expired.
-        stream.deadline = Instant::now() + LIST_LIMIT;
-    }
-    let deadline = stream.deadline;
-    let answer = end.receive(&mut first.as_slice().chain(stream))?;
-    remaining(deadline)?;
-    if expired {
         return Ok(HomeResult::Found {
             items: Vec::new(),
             unavailable: Vec::new(),

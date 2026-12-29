@@ -42,10 +42,11 @@ without a reason. Starting another query or closing Search clears the rows
 and their tokens.
 
 The Home client keeps the newest unsent query while one search is in flight.
-An explicit open may overtake a search that has not started replying. The
-client observes queued opens during bounded reads and finishes reading any
-reply frame already in progress before sending another request. The channel
-still correlates replies and discards the answer to an overtaken search.
+An explicit open may overtake a search while its reply is pending or
+arriving in fragments. The client buffers at most one frame and can send
+the open between bounded reads. It finishes decoding the search frame
+before reading the answer to the open. The channel verifies reply order and
+discards the rows of an overtaken search.
 If the search expires before its reply begins, Home marks the targets
 unavailable and retains the channel so an explicit open can overtake the
 expired lookup. A later search reply is drained without displaying its rows.
