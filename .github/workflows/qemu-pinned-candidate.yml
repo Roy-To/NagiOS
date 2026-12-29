@@ -59,6 +59,10 @@ on:
         description: Verify registered Notes opens from Home Search on both input routes
         default: false
         type: boolean
+      terminal_input:
+        description: Verify Terminal in both locales and input routes across a development reboot
+        default: false
+        type: boolean
       notification_reboot:
         description: Run only the two-boot notification flow on one synthetic Data image
         default: false
@@ -100,6 +104,7 @@ jobs:
       SDK_SAMPLE: ${{ inputs.sdk_sample }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
       HOME_REGISTRY_OPEN: ${{ inputs.home_registry_open }}
+      TERMINAL_INPUT: ${{ inputs.terminal_input }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -132,6 +137,12 @@ jobs:
           [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then
             [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+          fi
+          if [[ "$TERMINAL_INPUT" == true ]]; then
+            [[ "$FIVE_APP_INPUT" != true && "$PACKAGE_INVENTORY" != true &&
+               "$PACKAGE_BOOTSTRAP_INTERRUPT" != true && "$NOTIFICATION_REBOOT" != true &&
+               "$PROFILE_SETTINGS" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true &&
+               "$HOME_NOTIFICATION_DISPLAY" != true && "$HOME_REGISTRY_OPEN" != true && "$SDK_SAMPLE" != true ]] || exit 1
           fi
           if [[ "$SDK_SAMPLE" == true ]]; then
             for mode in "$FIVE_APP_INPUT" "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" "$NOTES_LOGICAL_REBOOT" \
@@ -179,6 +190,9 @@ jobs:
           if [[ "$FIVE_APP_INPUT" == true ]]; then
             python3 -B -m unittest discover -s tools/linux-boot -p test_run_main_image_flow.py
           fi
+          if [[ "$TERMINAL_INPUT" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_run_terminal_input.py
+          fi
           rustup toolchain install nightly-2025-08-01 --profile minimal \
             --component rust-src --target x86_64-unknown-linux-musl
           cargo +nightly-2025-08-01 run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml \
@@ -209,6 +223,7 @@ jobs:
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
+          if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--include-terminal); fi
           python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
@@ -246,9 +261,15 @@ jobs:
             "$RUNNER_TEMP/flows/sdk-sample/result.json" --source "$CANDIDATE" \
             --public-key "$RUNNER_TEMP/work/test-public.raw" \
             --receipt-tool "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt"
+      - name: Verify Terminal input on the development guest
+        id: terminal
+        if: inputs.terminal_input
+        run: |
+          python3 -B tools/linux-boot/run_terminal_input.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/flows/terminal/result.json" --source "$CANDIDATE"
       - name: Run the English development guest flow
         id: en
-        if: '!inputs.notification_reboot && !inputs.package_bootstrap_interrupt && !inputs.sdk_sample'
+        if: '!inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -266,7 +287,7 @@ jobs:
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
-        if: '!cancelled() && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && !inputs.sdk_sample && steps.build.outcome == ''success'''
+        if: '!cancelled() && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -364,6 +385,8 @@ jobs:
           outcome=failed
           if [[ "$SDK_SAMPLE" == true ]]; then
             if [[ "${{ steps.sdk_sample.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "$TERMINAL_INPUT" == true ]]; then
+            if [[ "${{ steps.terminal.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "$NOTIFICATION_REBOOT" == true ]]; then
             if [[ "${{ steps.notification.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
@@ -391,6 +414,7 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
+          if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--terminal-input); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"
