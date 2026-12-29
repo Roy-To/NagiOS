@@ -59,6 +59,8 @@ APPS = (
 )
 HOME_APP = ("home.xapp", "user/nagi-init/manifests/org.nagi.home.manifest",
             "user/nagi-home-search/Cargo.toml", "nagi-home-product", "linux-product-entry")
+TERMINAL_APP = ("terminal.xapp", "user/nagi-init/manifests/org.nagi.terminal.manifest",
+                "user/nagi-terminal/Cargo.toml", "nagi-terminal-product", "linux-product-entry")
 CATALOG_DOMAIN = b"Nagi Linux boot system service catalog v1\0"
 SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
 SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
@@ -121,20 +123,21 @@ def cargo_build(repo: Path, manifest: str, binary: str, features, env: dict, ext
     return Path(paths[0])
 
 
-def app_packages(include_home: bool):
-    return (*APPS, HOME_APP) if include_home else APPS
+def app_packages(include_home: bool, include_terminal: bool = False):
+    packages = (*APPS, HOME_APP) if include_home else APPS
+    return (*packages, TERMINAL_APP) if include_terminal else packages
 
 
 def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
     notification_reboot: bool = False, home_notification_display: bool = False,
-    package_bootstrap_interrupt: bool = False,
+    package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
 ) -> dict[str, Path]:
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
-    if package_bootstrap_interrupt and include_home:
+    if package_bootstrap_interrupt and (include_home or include_terminal):
         raise ValueError("the package bootstrap interruption fixture requires the base image")
     sysroot = run(["rustc", f"+{TOOLCHAIN}", "--print", "sysroot"], capture_output=True,
                   text=True).stdout.strip()
@@ -159,7 +162,7 @@ def build_executables(
     # is the development fixture and identifies as org.nagi.dev.task24-identity.
     built = {"task24-identity-ready.elf": cargo_build(
         repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
-    for index, (name, _, manifest, binary, features) in enumerate(app_packages(include_home)):
+    for index, (name, _, manifest, binary, features) in enumerate(app_packages(include_home, include_terminal)):
         built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
     # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
     # requires a clean tree and therefore cannot run with the swapped key.
@@ -171,6 +174,9 @@ def build_executables(
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+    if include_terminal:
+        features += ",linux-terminal-app"
+        cfgs.extend(("--cfg", "nagi_dev_terminal_input_acceptance"))
     if notification_reboot or home_notification_display:
         features += ",linux-notification-owner"
     if notification_reboot:
@@ -215,13 +221,15 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
 
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
-          package_bootstrap_interrupt: bool = False) -> None:
+          package_bootstrap_interrupt: bool = False, include_terminal: bool = False) -> None:
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     if include_home and not (repo / HOME_APP[1]).is_file():
         raise ValueError("the pinned source does not contain the Home development manifest")
+    if include_terminal and not (repo / TERMINAL_APP[1]).is_file():
+        raise ValueError("the pinned source does not contain the Terminal development manifest")
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
     signer = Signer()  # cleans up after itself if key generation fails
@@ -232,7 +240,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         built = build_executables(repo, work, public, include_home=include_home,
                                   notification_reboot=notification_reboot,
                                   home_notification_display=home_notification_display,
-                                  package_bootstrap_interrupt=package_bootstrap_interrupt)
+                                  package_bootstrap_interrupt=package_bootstrap_interrupt,
+                                  include_terminal=include_terminal)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -240,7 +249,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
 
         staging = work / "system"
         staging.mkdir(mode=0o755)
-        for name, manifest, *_ in app_packages(include_home):
+        for name, manifest, *_ in app_packages(include_home, include_terminal):
             if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
                 manifest = work / "org.nagi.files.manifest"
                 manifest.write_bytes((repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest")
@@ -306,6 +315,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
+    if include_terminal:
+        record["terminal_input"] = True
     if notification_reboot:
         record["notification_reboot"] = True
     if home_notification_display:
@@ -326,6 +337,8 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new bundle directory")
     parser.add_argument("--include-home", action="store_true",
                         help="include Home for the pinned five-app development input check")
+    parser.add_argument("--include-terminal", action="store_true",
+                        help="include Terminal in this disposable-key development image")
     parser.add_argument("--notification-reboot", action="store_true",
                         help="enable the notification receipt probe in the Home development image")
     parser.add_argument("--home-notification-display", action="store_true",
@@ -333,7 +346,7 @@ def main() -> None:
     parser.add_argument("--package-bootstrap-interrupt", action="store_true",
                         help="pause the fresh package store after syncing its first staging index")
     args = parser.parse_args()
-    if args.package_bootstrap_interrupt and args.include_home:
+    if args.package_bootstrap_interrupt and (args.include_home or args.include_terminal):
         parser.error("--package-bootstrap-interrupt requires the base image")
     if args.notification_reboot and not args.include_home:
         parser.error("--notification-reboot requires --include-home")
@@ -343,7 +356,8 @@ def main() -> None:
     build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve(),
           include_home=args.include_home, notification_reboot=args.notification_reboot,
           home_notification_display=args.home_notification_display,
-          package_bootstrap_interrupt=args.package_bootstrap_interrupt)
+          package_bootstrap_interrupt=args.package_bootstrap_interrupt,
+          include_terminal=args.include_terminal)
 
 
 if __name__ == "__main__":
