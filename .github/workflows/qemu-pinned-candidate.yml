@@ -35,6 +35,10 @@ on:
         description: Seed a fresh Data copy with an interrupted package index fixture
         default: false
         type: boolean
+      package_bootstrap_interrupt:
+        description: Stop the base development guest before the first package index is published
+        default: false
+        type: boolean
       profile_settings:
         description: Verify Profile Settings before and after the same-Data reboot
         default: false
@@ -72,6 +76,7 @@ jobs:
       FILES_DELETE_CONFIRMATION: ${{ inputs.files_delete_confirmation }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
       PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
+      PACKAGE_BOOTSTRAP_INTERRUPT: ${{ inputs.package_bootstrap_interrupt }}
       PROFILE_SETTINGS: ${{ inputs.profile_settings }}
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
@@ -83,20 +88,25 @@ jobs:
       - name: Check pinned source and record start
         run: |
           set -euo pipefail
-          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]]
-          [[ "$NOTES_ACTIVITY" != true || "$FIVE_APP_INPUT" == true ]]
-          [[ "$FILES_SEARCH_CONSENT" != true || "$FIVE_APP_INPUT" == true ]]
-          [[ "$FILES_DELETE_CONFIRMATION" != true || "$FIVE_APP_INPUT" == true ]]
-          [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]]
-          [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]]
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$FILES_MOVE" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$NOTES_ACTIVITY" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$FILES_SEARCH_CONSENT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$FILES_DELETE_CONFIRMATION" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]] || exit 1
+          [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then
-            [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]]
-            [[ "$FILES_SEARCH_CONSENT" != true && "$FILES_DELETE_CONFIRMATION" != true ]]
-            [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]]
+            [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
+            [[ "$FILES_SEARCH_CONSENT" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]] || exit 1
+            [[ "$FILES_DELETE_CONFIRMATION" != true ]] || exit 1
           fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then
-            [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]]
+            [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+          fi
+          if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
+            [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
+            [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+            [[ "$HOME_NOTIFICATION_DISPLAY" != true ]] || exit 1
           fi
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -154,11 +164,12 @@ jobs:
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
           python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
-          if [[ "$PACKAGE_INVENTORY" == true ]]; then
+          if [[ "$PACKAGE_INVENTORY" == true || "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
             cargo +nightly-2025-08-01 build --locked \
               --manifest-path "$RUNNER_TEMP/candidate/user/nagi-init-package-provider/Cargo.toml" \
               --example installed_package_receipt --target-dir "$RUNNER_TEMP/inventory-tool"
@@ -171,9 +182,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/flows/notification"
           python3 -B tools/linux-boot/run_notification_reboot.py "$RUNNER_TEMP/bundle" \
             "$RUNNER_TEMP/flows/notification/result.json" --source "$CANDIDATE"
+      - name: Interrupt and recover the first package index
+        id: package_interrupt
+        if: inputs.package_bootstrap_interrupt
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flows/package-interrupt"
+          python3 -B tools/linux-boot/run_package_bootstrap_interrupt.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/flows/package-interrupt/result.json" --source "$CANDIDATE" \
+            --package-inventory "$RUNNER_TEMP/work/test-public.raw" \
+            "$RUNNER_TEMP/inventory-tool/debug/examples/installed_package_receipt"
       - name: Run the English development guest flow
         id: en
-        if: '!inputs.notification_reboot'
+        if: '!inputs.notification_reboot && !inputs.package_bootstrap_interrupt'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -190,7 +211,7 @@ jobs:
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
-        if: '!cancelled() && !inputs.notification_reboot && steps.build.outcome == ''success'''
+        if: '!cancelled() && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -270,6 +291,8 @@ jobs:
           outcome=failed
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then
             if [[ "${{ steps.notification.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
+            if [[ "${{ steps.package_interrupt.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
             if [[ ( "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ) &&
                   ( "$FILES_SEARCH_CONSENT" != true || "${{ steps.files_search_consent.outcome }}" == success ) &&
@@ -287,6 +310,7 @@ jobs:
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
+          if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

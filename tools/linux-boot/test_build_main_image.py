@@ -51,6 +51,33 @@ class HomeImageTests(unittest.TestCase):
                           if line.startswith("grant=")], ["grant=apps.discover", "grant=apps.launch"])
 
 
+    def test_package_bootstrap_interruption_builds_only_the_base_image_with_the_pause(self):
+        repo = Path(__file__).resolve().parents[2]
+        for interrupt, marker in ((True, True), (False, True), (True, False)):
+            with self.subTest(interrupt=interrupt, marker=marker), tempfile.TemporaryDirectory() as tmp:
+                elf = Path(tmp) / "fixture.elf"
+                probe = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" if marker else b""
+                elf.write_bytes(bytes(24) + bytes([1]) + bytes(7) + probe)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                     mock.patch.object(subject, "validate_marker_counts"), \
+                     mock.patch.object(subject, "validate_login_markers"), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    if interrupt != marker:
+                        with self.assertRaisesRegex(RuntimeError, "bootstrap pause does not match"):
+                            subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                      package_bootstrap_interrupt=interrupt)
+                    else:
+                        built = subject.build_executables(repo, Path(tmp), Path(tmp) / "public",
+                                                          package_bootstrap_interrupt=interrupt)
+                        self.assertNotIn("home.xapp", built)
+                        init = cargo.call_args.args
+                        self.assertIn("linux-dev-package-bootstrap-interruption", init[3].split(","))
+                        self.assertIn("nagi_dev_package_bootstrap_interrupt", init[5])
+        with self.assertRaisesRegex(ValueError, "requires the base image"):
+            subject.build_executables(repo, repo, repo,
+                                      include_home=True, package_bootstrap_interrupt=True)
+
     def test_notification_fixture_checks_the_linked_probe(self):
         repo = Path(__file__).resolve().parents[2]
         for notification_reboot in (False, True):
@@ -448,10 +475,12 @@ class KeySwapTests(unittest.TestCase):
             work.mkdir()
             seen = []
 
-            def fail(_repo, _work, public, *, include_home, notification_reboot, home_notification_display):
+            def fail(_repo, _work, public, *, include_home, notification_reboot,
+                     home_notification_display, package_bootstrap_interrupt):
                 self.assertFalse(include_home)
                 self.assertFalse(notification_reboot)
                 self.assertFalse(home_notification_display)
+                self.assertFalse(package_bootstrap_interrupt)
                 seen.append((key.read_bytes(), public.read_bytes()))
                 raise RuntimeError("stop")
 
