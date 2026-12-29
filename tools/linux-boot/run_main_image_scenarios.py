@@ -1818,6 +1818,10 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
 
 
 FILES_PUBLIC_CHECKS = {
+    "files-search-consent-reboot": (
+        "M23.06 the same saved folder needs fresh consent after reboot",
+        "M23.06 the saved folder is visible after fresh consent",
+    ),
     "files-search-consent": (
         "M23.06 the dismissed search shows denial",
         "M23.06 allowed search displays the fixture in the result row",
@@ -1866,6 +1870,16 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
             name: source_matches and isinstance(recorded, dict) and recorded.get(name) is True
             for name in FILES_SEARCH_OBSERVATIONS
         }
+    if scenario == "files-search-consent-reboot":
+        recorded = result.get("recorded")
+        media = recorded.get("Files consent reboot media") if isinstance(recorded, dict) else None
+        try:
+            require_boot_media(media)
+        except ValueError:
+            public["passed"] = False
+        else:
+            if public["passed"]:
+                public["boot_media"] = media
     if scenario == "files-delete-confirmation":
         recorded = result.get("recorded")
         stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None
