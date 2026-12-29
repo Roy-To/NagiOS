@@ -63,6 +63,7 @@ jobs:
             linux_init::linux_startup_stop:: \
             profile_volume_notes_owner:: \
             settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference \
+            settings_store::panel::tests::settings_focus_wraps_within_currently_visible_rows \
             desktop_shell_model:: | tee "$log"
           # A renamed or compiled-out test must fail here, not vanish.
           desktop=linux_init::linux_release_desktop
@@ -102,6 +103,7 @@ jobs:
             "$desktop::settings_owner::tests::malformed_requests_close_the_channel"
             "$desktop::settings_owner::tests::existing_profile_choices_can_change_without_replacing_legacy_display_fields"
             settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference
+            settings_store::panel::tests::settings_focus_wraps_within_currently_visible_rows
           )
           missing=0
           for name in "${expected[@]}"; do
