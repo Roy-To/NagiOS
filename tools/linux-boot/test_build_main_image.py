@@ -63,6 +63,18 @@ class HomeImageTests(unittest.TestCase):
                                                   notification_reboot=notification_reboot)
 
 
+class FilesManifestTests(unittest.TestCase):
+    def test_files_manifest_grants_only_the_two_search_capabilities(self):
+        repo = Path(__file__).resolve().parents[2]
+        manifest = repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest"
+        fields = manifest.read_text().splitlines()
+        self.assertEqual([line for line in fields if line.startswith("id=")], ["id=org.nagi.files"])
+        self.assertCountEqual(
+            [line for line in fields if line.startswith("grant=")],
+            ["grant=search.query", "grant=files.search"],
+        )
+
+
 class NewcTests(unittest.TestCase):
     def test_archive_parses_with_device_numbers(self):
         archive = subject.newc(
