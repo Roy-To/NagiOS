@@ -15,7 +15,7 @@ LOGIN_INVENTORY = {
         "generation": 1, "signed_package_sha256": "a" * 64, "executable_sha256": "b" * 64,
     }
 }
-LOGIN_WITNESS = f"{runner.LOGIN_MARKER} 1 {'a' * 64} {'b' * 64}"
+LOGIN_WITNESS = f"{runner.PACKAGE_LOGIN_WITNESS} 1 {'a' * 64} {'b' * 64}"
 
 
 class PackageBootstrapInterruptRunnerTests(unittest.TestCase):
@@ -38,7 +38,9 @@ class PackageBootstrapInterruptRunnerTests(unittest.TestCase):
             bundle.mkdir()
             scratch.mkdir()
             (bundle / "data-template.raw").write_bytes(b"data fixture")
-            (bundle / "build.json").write_text(json.dumps({"package_bootstrap_interrupt": True}))
+            (bundle / "build.json").write_text(json.dumps({
+                "package_bootstrap_interrupt": True, "package_login_witness": True,
+            }))
             identity = {
                 "source": "1" * 40,
                 "artifacts": {"data-template.raw": hashlib.sha256(b"data fixture").hexdigest()},
