@@ -126,8 +126,11 @@ def app_packages(include_home: bool):
 
 def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
-    notification_reboot: bool = False, package_bootstrap_interrupt: bool = False,
+    notification_reboot: bool = False, home_notification_display: bool = False,
+    package_bootstrap_interrupt: bool = False,
 ) -> dict[str, Path]:
+    if home_notification_display and (not include_home or notification_reboot):
+        raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     if package_bootstrap_interrupt and include_home:
@@ -167,8 +170,9 @@ def build_executables(
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
-    if notification_reboot:
+    if notification_reboot or home_notification_display:
         features += ",linux-notification-owner"
+    if notification_reboot:
         cfgs.extend(("--cfg", "nagi_dev_notification_reboot"))
     if package_bootstrap_interrupt:
         features += ",linux-dev-package-bootstrap-interruption"
@@ -209,7 +213,10 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
 
 
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
-          notification_reboot: bool = False, package_bootstrap_interrupt: bool = False) -> None:
+          notification_reboot: bool = False, home_notification_display: bool = False,
+          package_bootstrap_interrupt: bool = False) -> None:
+    if home_notification_display and (not include_home or notification_reboot):
+        raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     if include_home and not (repo / HOME_APP[1]).is_file():
@@ -223,6 +230,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         public.write_bytes(signer.public)
         built = build_executables(repo, work, public, include_home=include_home,
                                   notification_reboot=notification_reboot,
+                                  home_notification_display=home_notification_display,
                                   package_bootstrap_interrupt=package_bootstrap_interrupt)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
@@ -298,6 +306,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
     if notification_reboot:
         record["notification_reboot"] = True
+    if home_notification_display:
+        record["home_notification_display"] = True
     if package_bootstrap_interrupt:
         record["package_bootstrap_interrupt"] = True
     (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -313,6 +323,8 @@ def main() -> None:
                         help="include Home for the pinned five-app development input check")
     parser.add_argument("--notification-reboot", action="store_true",
                         help="enable the notification receipt probe in the Home development image")
+    parser.add_argument("--home-notification-display", action="store_true",
+                        help="enable the existing notification owner without the reboot probe")
     parser.add_argument("--package-bootstrap-interrupt", action="store_true",
                         help="pause the fresh package store after syncing its first staging index")
     args = parser.parse_args()
@@ -320,9 +332,12 @@ def main() -> None:
         parser.error("--package-bootstrap-interrupt requires the base image")
     if args.notification_reboot and not args.include_home:
         parser.error("--notification-reboot requires --include-home")
+    if args.home_notification_display and (not args.include_home or args.notification_reboot):
+        parser.error("--home-notification-display requires --include-home without --notification-reboot")
     args.work.mkdir(mode=0o700)
     build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve(),
           include_home=args.include_home, notification_reboot=args.notification_reboot,
+          home_notification_display=args.home_notification_display,
           package_bootstrap_interrupt=args.package_bootstrap_interrupt)
 
 

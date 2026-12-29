@@ -41,9 +41,12 @@ def begin(directory, candidate, workflow, run, attempt):
 
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
-             profile_settings=False, notification_reboot=False, package_bootstrap_interrupt=False):
+             profile_settings=False, notification_reboot=False, home_notification_display=False,
+             package_bootstrap_interrupt=False):
+    if home_notification_display and (not include_home or not profile_settings or notification_reboot):
+        raise ValueError("Home notification display requires the Home and Profile Settings input pair")
     if package_bootstrap_interrupt and any((include_home, package_inventory, bootstrap_recovery,
-                                            profile_settings, notification_reboot)):
+                                            profile_settings, notification_reboot, home_notification_display)):
         raise ValueError("the package bootstrap interruption receipt requires its dedicated base fixture")
     if notification_reboot and (not include_home or package_inventory or bootstrap_recovery or profile_settings):
         raise ValueError("the notification reboot receipt requires its dedicated Home fixture")
@@ -186,6 +189,15 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             require_profile_settings(report, locale, paired=True)
             observations[locale] = report
         receipt["profile_settings"] = observations
+    if success and home_notification_display:
+        if build.get("home_notification_display") is not True:
+            raise ValueError("pinned Home notification display bundle is missing its mode")
+        observations = {locale: result.get("home_notification_display")
+                        for locale, result in flows.items()}
+        if any(not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}
+               or any(value is not True for value in report.values()) for report in observations.values()):
+            raise ValueError("expected Home notification display for each locale and input route")
+        receipt["home_notification_display"] = observations
     write(directory / "completed.json", receipt)
     return receipt
 
@@ -207,6 +219,7 @@ def main():
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
     finish.add_argument("--profile-settings", action="store_true")
     finish.add_argument("--notification-reboot", action="store_true")
+    finish.add_argument("--home-notification-display", action="store_true")
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
@@ -249,6 +262,7 @@ def main():
                  package_inventory=args.package_inventory,
                  bootstrap_recovery=args.package_bootstrap_recovery,
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
+                 home_notification_display=args.home_notification_display,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt)
         print("Wrote pinned candidate completion receipt.")
 
