@@ -1080,9 +1080,7 @@ impl OwnerView {
             TypeRole::Caption,
             ColorRole::TextSecondary,
         );
-        self.search_focus = self
-            .search_focus
-            .filter(|&index| width > 12 && drawn_search.get(index) == Some(&true));
+
         for (index, line) in lines.iter().enumerate() {
             let row = FilesCanvasRect::new(
                 6,
@@ -1090,7 +1088,9 @@ impl OwnerView {
                 width - 12,
                 OVERLAY_LINE_HEIGHT,
             );
-            if drawn_search.get(index) == Some(&true) && row.width > 0 {
+            if drawn_search.get(index) == Some(&true)
+                && crate::surface_canvas::caption_shows_filename(line, row.width)
+            {
                 self.search_rows.push((index, row));
                 if self.search_focus == Some(index) {
                     canvas.frame_rect(row, ColorRole::Focus);
@@ -1103,6 +1103,9 @@ impl OwnerView {
                 }
             }
         }
+        self.search_focus = self
+            .search_focus
+            .filter(|index| self.search_rows.iter().any(|(row, _)| row == index));
         top
     }
 }
@@ -2343,6 +2346,31 @@ mod tests {
         assert_eq!(view.search_focus, Some(0));
         view.on_input(&mut app, key_input(DOWN)).unwrap();
         assert_eq!(view.search_focus, Some(1));
+        for width in [13, 17] {
+            let top = view.draw_overlay(&mut canvas, width, 200, Locale::EnUs);
+            assert!(view.search_rows.is_empty());
+            let row = FilesCanvasRect::new(6, top + 14, width - 12, OVERLAY_LINE_HEIGHT);
+            assert_eq!(
+                view.on_input(&mut app, pointer_input(row)).unwrap(),
+                InputDisposition::Unchanged
+            );
+            for code in [DOWN, ENTER] {
+                assert_eq!(
+                    view.on_input(&mut app, key_input(code)).unwrap(),
+                    InputDisposition::Unchanged
+                );
+            }
+        }
+        // The root file has text at this width. The nested hit shows only its
+        // parent path, so it is still unavailable to pointer and keyboard focus.
+        view.draw_overlay(&mut canvas, 67, 200, Locale::EnUs);
+        assert_eq!(
+            view.search_rows
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            [0]
+        );
         view.draw_overlay(&mut canvas, 320, 70, Locale::EnUs);
         assert_eq!(
             view.on_input(&mut app, key_input(ENTER)).unwrap(),

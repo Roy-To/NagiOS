@@ -126,8 +126,7 @@ impl FilesCanvas for FilesSurfaceCanvas {
         if bounds.width <= 0 || bounds.height <= 0 {
             return;
         }
-        let tokens = nagi_ui::typography(typography);
-        let scale = if tokens.size_px >= 20 { 2 } else { 1 };
+        let scale = text_scale(typography);
         let mut cursor_x = bounds.x;
         let rgba = rgba(role);
         let (shown, ellipsis) = fit_line(value, bounds.width / scale);
@@ -153,6 +152,26 @@ impl FilesRgba8Canvas for FilesSurfaceCanvas {
 }
 
 const ELLIPSIS: char = '\u{2026}';
+
+fn text_scale(typography: TypeRole) -> i32 {
+    if nagi_ui::typography(typography).size_px >= 20 {
+        2
+    } else {
+        1
+    }
+}
+
+/// A clipped path is actionable only if the caption paints part of its
+/// basename. A painted parent or an ellipsis cannot identify the file.
+pub(crate) fn caption_shows_filename(path: &str, width: i32) -> bool {
+    let filename_start = path.rfind('/').map_or(0, |slash| slash + 1);
+    let (shown, _) = fit_line(path, width / text_scale(TypeRole::Caption));
+    shown.get(filename_start..).is_some_and(|filename| {
+        filename.chars().any(|character| {
+            character != ELLIPSIS && glyph(character).rows.iter().any(|&row| row != 0)
+        })
+    })
+}
 
 /// Returns the part of `value` that fits `max_width` unscaled pixels, and the
 /// ellipsis to draw after it when the line had to be shortened. A box too
@@ -489,6 +508,22 @@ mod tests {
                     "{locale:?} inspector location must render {terminal} at width {width}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn filename_visibility_matches_the_rendered_caption_prefix() {
+        use super::{caption_shows_filename, glyph, ELLIPSIS};
+
+        for name in ["report.txt", "報告.txt"] {
+            assert_eq!(paint(name, 1), paint("", 1));
+            assert!(!caption_shows_filename(name, 1));
+            let ellipsis = ELLIPSIS.to_string();
+            let width = i32::from(glyph(ELLIPSIS).width);
+            assert_eq!(paint(name, width), paint(&ellipsis, width));
+            assert!(!caption_shows_filename(name, width));
+            assert!(caption_shows_filename(name, 100));
+            assert_ne!(paint(name, 100), paint("", 100));
         }
     }
 
