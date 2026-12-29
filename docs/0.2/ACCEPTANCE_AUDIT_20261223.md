@@ -308,13 +308,13 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M19.01 | 一部 | 共有検索の完全・前方・部分一致の順序試験に加え、固定 `f94fe25a` の統合Hostで日本語の完全一致が前方・部分一致より先に並び、型付き操作で同じ Files リソースの内容を読めた | Linux target で AI なしの完全一致検索と選択結果の起動を確かめる |
+| M19.01 | 一部 | 固定 `f94fe25a` の統合Hostでは日本語の完全一致が前方・部分一致より先に並び、型付き操作で同じFiles資源の内容を読めた。[Files専用の英語開発ゲスト票](https://github.com/Roy-To/NagiOS/actions/runs/52433258966/artifacts/18109062310)（候補 `cea9d139`、attempt 1）では、同意後に既知の合成フォルダ名を検索し、一致候補の表示と非一致時の空結果を確認 | Linux製品で日本語の完全一致と検索結果を開く操作、Home Searchの実providerを確認する |
 | M19.02 | 一部 | `notes_search_policy_filters_before_candidate_text_is_returned`、`files_search_respects_the_service_capability_authorizer` | 存在そのものが漏れないことを target で確かめる |
 | M19.03 | 一部 | `files_rename_trash_and_restore_replace_search_candidates`、`notes_update_and_delete_replace_search_candidates` | target での差分更新 |
 | M19.04 | 一部 | `activity_and_checkpoint_results_keep_distinct_canonical_identity` | 時間で絞る照会の試験 |
 | M19.05 | 一部 | `apps/nagi-files` の `workspace_action_adds_a_reference_without_moving_the_file` | 検索基盤の Workspace として target で確かめる |
 | M19.06 | ある（Host のみ） | `user/nagi-search` の `basic_lexical_search_works_when_the_semantic_provider_is_disabled` が、埋め込み provider の Unavailable と lexical 検索の成功を同じ試験で確かめる（#1181。実行: L） | なし（Host のみ） |
-| M19.07 | 一部 | 固定 `f94fe25a` の HostFileBackend を開き直し、検索結果が同じ安定IDを返すことを確認。同固定の `backend_recovery` は不確定な書込み後の障害を与え、確定世代を復元して再度書けることを確認 | Linux target の同一 Data を再起動し、同じ検索が同じリソースを返すことを確かめる |
+| M19.07 | 一部 | 固定 `f94fe25a` の HostFileBackend を開き直し、検索結果が同じ安定IDを返すことを確認。Hostの `backend_recovery` は不確定書込み後に確定世代を復元し、再度書けることを確認 | Linux target で同一Data再起動前後に再検索し、名前と型付き資源IDの一致を確認する |
 
 ### M20 Context / App Session / Surface
 
