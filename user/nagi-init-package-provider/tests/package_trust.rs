@@ -4,10 +4,10 @@ use ed25519_dalek::{Signer, SigningKey};
 use nagi_init_package_provider::{
     linux_package_persistence::LinuxInstalledPackagePersistence,
     package_trust::{
-        InstallationState, InstalledPackageDigestIndex, InstalledPackageDigestRecord,
-        InstalledPackageInventory, InventoryReadError, OwnedPackageInventorySnapshot,
-        PackageProviderError, PackageSecurityProvider, PackageServiceSessionOwner,
-        PackageServiceSessionOwnerError,
+        InstallationState, InstalledPackageBlobStore, InstalledPackageDigestIndex,
+        InstalledPackageDigestRecord, InstalledPackageInventory, InventoryReadError,
+        OwnedPackageInventorySnapshot, PackageProviderError, PackageSecurityProvider,
+        PackageServiceSessionOwner, PackageServiceSessionOwnerError,
     },
 };
 use nagi_model::AppId;
@@ -762,6 +762,67 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
     assert_eq!(
         reopened.read_installed_system_service_package(b"org.nagi.other", &blobs),
         Ok(other)
+    );
+}
+
+#[test]
+fn persistent_update_retry_keeps_the_old_generation_until_the_index_commits() {
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trusted_key = key.verifying_key().to_bytes();
+    let previous = signed_package(MANIFEST, &key);
+    let update_manifest =
+        b"id=org.nagi.fixture\nname=Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\n";
+    let update = signed_package_with_executable(update_manifest, b"updated fixture ELF", &key);
+    let update_digest = Sha256::digest(&update).into();
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = TestPackagePersistence::new();
+    let before;
+    {
+        let mut blobs = persistence.open_adapter();
+        let mut index = persistence.open_adapter();
+        let mut owner = PackageServiceSessionOwner::new(Some(&trusted_key), PackageService::new());
+        owner
+            .install_with_persistent_storage(&previous, policy, &mut blobs, &mut index)
+            .unwrap();
+        before = durable_index_snapshot(&persistence);
+
+        // The real installer publishes the immutable blob before replacing
+        // the installed-generation index. Stop at that durable boundary.
+        blobs.insert_immutable(&update_digest, &update).unwrap();
+        let mut staged = vec![0; update.len()];
+        blobs.read_immutable(&update_digest, &mut staged).unwrap();
+        assert_eq!(staged, update);
+        assert_eq!(durable_index_snapshot(&persistence), before);
+    }
+
+    let mut blobs = persistence.open_adapter();
+    let mut index = persistence.open_adapter();
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trusted_key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .unwrap();
+    assert_eq!(
+        owner.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
+        Ok(previous)
+    );
+    assert_eq!(durable_index_snapshot(&persistence), before);
+
+    owner
+        .install_with_persistent_storage(&update, policy, &mut blobs, &mut index)
+        .expect("retry the same signed update");
+    let (_, records) = durable_index_snapshot(&persistence);
+    let committed = records.into_iter().flatten().next().unwrap();
+    assert_eq!(committed.generation(), 2);
+    assert_eq!(committed.signed_package_sha256(), &update_digest);
+    assert_eq!(
+        owner.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
+        Ok(update)
     );
 }
 
