@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import struct
 from pathlib import Path
+from typing import NamedTuple
 
 from main_image_data import (
     DataError, DataView, MAX_PROFILE_NOTES_BYTES, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC,
@@ -39,9 +41,17 @@ def read_reservation(profile: Path, heading: bytes) -> tuple[tuple[bytes, ...], 
     return tuple(fields[1:4]), fields[4].decode("ascii")
 
 
-def latest_notes_target(profile: Path) -> tuple[int, str]:
-    """Return the last Activity EventId and the exact Notes ObjectId it names."""
-    _, object_id = read_reservation(profile, b"NAGI-ACTIVITY-PROFILE-1")
+class ActivityReference(NamedTuple):
+    scope: tuple[bytes, ...]
+    object_id: str
+    snapshot_digest: bytes
+    event_id: int
+    notes_target: str
+
+
+def read_activity_reference(profile: Path) -> ActivityReference:
+    """Read the identity and latest target of the reserved Activity object."""
+    scope, object_id = read_reservation(profile, b"NAGI-ACTIVITY-PROFILE-1")
     snapshot = profile / "objects" / f"snapshot-{object_id}"
     if snapshot.is_symlink() or not snapshot.is_file():
         raise DataError("reserved Activity snapshot is missing")
@@ -60,7 +70,28 @@ def latest_notes_target(profile: Path) -> tuple[int, str]:
     for _, _, _, target, _, nanos in ACTIVITY_ROW.iter_unpack(payload):
         if target == 0 or nanos >= 1_000_000_000:
             raise DataError("invalid Notes Activity record")
-    return len(payload) // ACTIVITY_ROW.size, f"{target:016x}"
+    return ActivityReference(
+        scope, object_id, hashlib.sha256(stored).digest(),
+        len(payload) // ACTIVITY_ROW.size, f"{target:016x}",
+    )
+
+
+def read_stopped_activity_reference(image: Path) -> ActivityReference:
+    """Read the reserved Activity reference with the development guest stopped."""
+    with read_data_tree(image) as (tree, _fsck_code, fixed):
+        if fixed:
+            raise DataError("Activity readback requires undamaged Data")
+        return read_activity_reference(activity_profile(tree))
+
+
+def activity_profile(tree: Path) -> Path:
+    root = tree / "profile-activity-v1"
+    if root.is_symlink() or not root.is_dir():
+        raise DataError("missing Activity storage")
+    profiles = sorted(root.iterdir())
+    if len(profiles) != 1 or not profiles[0].is_dir() or profiles[0].is_symlink():
+        raise DataError("expected one development Activity profile")
+    return profiles[0]
 
 
 def notes_activity_observations(
@@ -101,23 +132,17 @@ def check_saved_activity(
 def activity_matches_notes(
     tree: Path, expected_title: str, expected_body: str, comparison_title: str,
 ) -> bool:
-    root = tree / "profile-activity-v1"
-    if root.is_symlink() or not root.is_dir():
-        raise DataError("missing Activity storage")
-    profiles = sorted(root.iterdir())
-    if len(profiles) != 1 or not profiles[0].is_dir():
-        raise DataError("expected one development Activity profile")
-    _, target = latest_notes_target(profiles[0])
+    profile = activity_profile(tree)
+    reference = read_activity_reference(profile)
     notes_root = tree / "profile-notes-v1"
     if notes_root.is_symlink() or not notes_root.is_dir():
         raise DataError("missing Notes storage")
     notes_profiles = sorted(notes_root.iterdir())
     if (len(notes_profiles) != 1 or notes_profiles[0].is_symlink()
-            or notes_profiles[0].name != profiles[0].name or not notes_profiles[0].is_dir()):
+            or notes_profiles[0].name != profile.name or not notes_profiles[0].is_dir()):
         raise DataError("Activity and Notes must belong to the same development profile")
-    scope, _ = read_reservation(profiles[0], b"NAGI-ACTIVITY-PROFILE-1")
     notes_scope, note_store = read_reservation(notes_profiles[0], b"NAGI-NOTES-PROFILE-2")
-    if scope != notes_scope:
+    if reference.scope != notes_scope:
         raise DataError("Activity and Notes owner scopes differ")
     snapshot = notes_profiles[0] / "objects" / note_store
     if snapshot.is_symlink() or not snapshot.is_file():
@@ -132,7 +157,7 @@ def activity_matches_notes(
         previous = records.notes.get(object_id)
         if previous is None or note.revision > previous.revision:
             records.notes[object_id] = note
-    note = records.notes.get(target)
+    note = records.notes.get(reference.notes_target)
     expected_note = records.note(expected_title)
     comparison = records.note(comparison_title)
     return (note is not None and note is expected_note and not note.deleted
