@@ -267,6 +267,50 @@ fn next_app_operation(end: &mut OwnerEnd, socket: &mut UnixStream) -> HomeOperat
 }
 
 #[test]
+fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(
+        &mut pid_one,
+        &HomeResult::Apps {
+            apps: vec![owner_app("org.nagi.files", "Files")],
+        },
+    )
+    .unwrap();
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    assert!(matches!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::Search { .. }
+    ));
+
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    let start = Instant::now();
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned(),
+        },
+    );
+    eprintln!(
+        "Home sent OpenApp after {:.1} ms while search was unanswered",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    end.supersede(&mut pid_one).unwrap();
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
+
+#[test]
 fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
     let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
     let owner = std::thread::spawn(move || {

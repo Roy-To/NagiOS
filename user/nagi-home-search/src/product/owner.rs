@@ -32,6 +32,7 @@ const LIST_LIMIT: Duration = Duration::from_secs(2);
 const OPEN_LIMIT: Duration = Duration::from_secs(3);
 // Both resource providers have a two-second budget plus reply delivery.
 const SEARCH_LIMIT: Duration = Duration::from_secs(5);
+const SEARCH_READ_SLICE: Duration = Duration::from_millis(20);
 
 /// What came of one request. Any error has ended the channel.
 pub(super) type Answer = io::Result<HomeResult>;
@@ -52,10 +53,11 @@ pub(super) enum Event {
 struct Request {
     operation: HomeOperation,
     deadline: Instant,
+    waiting: Waiting,
 }
 
-#[derive(Clone, Copy)]
-enum Waiting {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Waiting {
     Apps,
     Activity,
     Search(SearchRequestId),
@@ -111,21 +113,13 @@ impl OwnerLink {
             .name("nagi-home-owner".to_owned())
             .spawn(move || {
                 let mut end = HomeEnd::new();
-                for Request {
-                    operation,
-                    deadline,
-                } in asked
-                {
-                    let mut limited = Limited {
-                        stream: &channel,
-                        deadline,
-                    };
-                    let answer = call_until(&mut end, &mut limited, &operation, deadline);
+                while let Ok(request) = asked.recv() {
+                    let (waiting, answer) = complete_request(&mut end, &channel, request, &asked);
                     let ended = matches!(answer, Err(_) | Ok(HomeResult::OpenAccepted));
                     if ended {
                         let _ = channel.shutdown(Shutdown::Both);
                     }
-                    if answers.send(Incoming::Owner(answer)).is_err() || ended {
+                    if answers.send(Incoming::Owner(waiting, answer)).is_err() || ended {
                         return;
                     }
                 }
@@ -149,8 +143,8 @@ impl OwnerLink {
         self.waiting.is_some()
     }
 
-    pub(super) fn is_searching_resources(&self) -> bool {
-        matches!(self.waiting, Some(Waiting::Search(_)))
+    pub(super) fn can_open(&self) -> bool {
+        matches!(self.waiting, None | Some(Waiting::Search(_)))
     }
 
     /// Whether the list was asked for. It is not when it is known already, or
@@ -234,8 +228,10 @@ impl OwnerLink {
         let request = Request {
             operation,
             deadline,
+            waiting,
         };
-        let asked = self.waiting.is_none()
+        let asked = (self.waiting.is_none()
+            || (matches!(waiting, Waiting::Open(_)) && self.can_open()))
             && self
                 .requests
                 .as_ref()
@@ -246,7 +242,10 @@ impl OwnerLink {
         asked
     }
 
-    pub(super) fn receive(&mut self, answer: Answer) -> Event {
+    pub(super) fn receive(&mut self, completed: Waiting, answer: Answer) -> Option<Event> {
+        if self.waiting != Some(completed) && answer.is_ok() {
+            return None;
+        }
         let waiting = self.waiting.take();
         if answer.is_err() {
             self.requests = None;
@@ -257,18 +256,18 @@ impl OwnerLink {
                 Ok(HomeResult::LatestNotesEdit { event_id }) => Some(event_id),
                 _ => None,
             };
-            return Event::ActivitySettled(event);
+            return Some(Event::ActivitySettled(event));
         }
         if let Some(Waiting::Search(request)) = waiting {
             let (items, unavailable) = match answer {
                 Ok(HomeResult::Found { items, unavailable }) => (items, unavailable),
                 _ => (Vec::new(), Vec::new()),
             };
-            return Event::SearchSettled {
+            return Some(Event::SearchSettled {
                 request,
                 items,
                 unavailable,
-            };
+            });
         }
         let Some(Waiting::Open(app_id)) = waiting else {
             if let Ok(HomeResult::Apps { apps }) = answer {
@@ -276,15 +275,15 @@ impl OwnerLink {
                     *known = Some(apps);
                 }
             }
-            return Event::AppsSettled;
+            return Some(Event::AppsSettled);
         };
         if answer.is_ok() {
             self.open_unanswered = false;
         }
-        match answer {
+        Some(match answer {
             Ok(HomeResult::OpenAccepted) => Event::Opened,
             _ => Event::NotOpened(app_id),
-        }
+        })
     }
 
     /// Closes the channel. Whether an open was sent and its answer not read.
@@ -294,6 +293,71 @@ impl OwnerLink {
         let _ = self.thread.join();
         self.open_unanswered
     }
+}
+
+fn complete_request(
+    end: &mut HomeEnd,
+    channel: &UnixStream,
+    request: Request,
+    requests: &mpsc::Receiver<Request>,
+) -> (Waiting, Answer) {
+    let mut waiting = request.waiting;
+    let mut limited = Limited {
+        stream: channel,
+        deadline: request.deadline,
+    };
+    let answer = if matches!(waiting, Waiting::Search(_)) {
+        read_search_or_open(end, &mut limited, request.operation, requests, &mut waiting)
+    } else {
+        call_until(end, &mut limited, &request.operation, request.deadline)
+    };
+    (waiting, answer)
+}
+
+// While no reply frame has started, give an explicit open priority over
+// lookup. Once the first byte is here, finish the frame within its deadline
+// so that a read timeout never turns a partial frame into a second header.
+fn read_search_or_open(
+    end: &mut HomeEnd,
+    stream: &mut Limited<'_>,
+    operation: HomeOperation,
+    requests: &mpsc::Receiver<Request>,
+    waiting: &mut Waiting,
+) -> Answer {
+    end.send(stream, &operation)?;
+    let mut first = [0];
+    loop {
+        match requests.try_recv() {
+            Ok(request) => {
+                *waiting = request.waiting;
+                stream.deadline = request.deadline;
+                return call_until(end, stream, &request.operation, request.deadline);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let mut slice = Limited {
+            stream: stream.stream,
+            deadline: stream.deadline.min(Instant::now() + SEARCH_READ_SLICE),
+        };
+        match slice.read(&mut first) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) =>
+            {
+                remaining(stream.deadline)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let deadline = stream.deadline;
+    let answer = end.receive(&mut first.as_slice().chain(stream))?;
+    remaining(deadline)?;
+    answer.ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
 /// The clock is read again once the whole answer is here. The thread may have

@@ -42,7 +42,7 @@ use crate::{
 mod keys;
 mod owner;
 use keys::{Keys, Press};
-use owner::{Answer, OwnerLink};
+use owner::{Answer, OwnerLink, Waiting};
 
 pub const APP_IDENTIFIER: &[u8] = b"org.nagi.home";
 
@@ -251,7 +251,7 @@ type Received = Result<Option<SurfaceInputEvent>, SurfaceClientError>;
 /// What the loop waits for.
 enum Incoming {
     Input(Received),
-    Owner(Answer),
+    Owner(Waiting, Answer),
 }
 
 impl Incoming {
@@ -296,7 +296,7 @@ fn drive(
             present(&image)?;
         }
         let mut event = match inbox.next() {
-            Incoming::Owner(answer) => match session.receive_answer(answer) {
+            Incoming::Owner(waiting, answer) => match session.receive_answer(waiting, answer) {
                 Some(end) => return Ok(end),
                 None => continue,
             },
@@ -411,7 +411,6 @@ struct Session {
     resource_request: Option<SearchRequestId>,
     resource_query: Option<String>,
     resource_items: Vec<FoundItem>,
-    open_after_search: Option<TypedAction>,
     search_targets: Vec<RowTarget<u64>>,
     category_targets: Vec<CategoryTarget>,
     search_field_target: Option<SearchFieldTarget>,
@@ -462,7 +461,6 @@ impl Session {
             resource_request: None,
             resource_query: None,
             resource_items: Vec::new(),
-            open_after_search: None,
             search_targets: Vec::new(),
             category_targets: Vec::new(),
             search_field_target: None,
@@ -571,8 +569,8 @@ impl Session {
     }
 
     /// Takes what the owner answered, or that it did not in time.
-    fn receive_answer(&mut self, answer: Answer) -> Option<SessionEnd> {
-        match self.owner.as_mut()?.receive(answer) {
+    fn receive_answer(&mut self, waiting: Waiting, answer: Answer) -> Option<SessionEnd> {
+        match self.owner.as_mut()?.receive(waiting, answer)? {
             owner::Event::AppsSettled => {
                 self.read_apps();
                 // Search may have been opened during the wait, without apps.
@@ -610,9 +608,6 @@ impl Session {
                         self.draw_due = true;
                     }
                 }
-                if let Some(action) = self.open_after_search.take() {
-                    return self.open(action);
-                }
             }
             owner::Event::Opened => return Some(SessionEnd::Opened),
             owner::Event::NotOpened(app_id) => self.show_not_opened(app_id),
@@ -633,7 +628,6 @@ impl Session {
         self.resource_request = None;
         self.resource_query = None;
         self.resource_items.clear();
-        self.open_after_search = None;
     }
 
     fn run_search(&mut self) {
@@ -843,10 +837,7 @@ impl Session {
         let Some(owner) = self.owner.as_mut() else {
             return Some(SessionEnd::Action(action));
         };
-        if owner.is_waiting() {
-            if owner.is_searching_resources() {
-                self.open_after_search = Some(action);
-            }
+        if !owner.can_open() {
             return None;
         }
         self.resource_query = None;
@@ -943,11 +934,12 @@ mod tests {
         );
         let mut end = OwnerEnd::new();
         let receive = |session: &mut Session| {
-            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            let Incoming::Owner(waiting, answer) =
+                answers.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected an owner answer");
             };
-            session.receive_answer(answer)
+            session.receive_answer(waiting, answer)
         };
 
         assert!(session.settle().is_none());
@@ -1076,11 +1068,12 @@ mod tests {
         );
         let mut end = OwnerEnd::new();
         let receive = |session: &mut Session| {
-            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            let Incoming::Owner(waiting, answer) =
+                answers.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected an owner answer");
             };
-            session.receive_answer(answer)
+            session.receive_answer(waiting, answer)
         };
         session.settle();
         assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
@@ -1189,11 +1182,12 @@ mod tests {
         );
         let mut end = OwnerEnd::new();
         let receive = |session: &mut Session| {
-            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            let Incoming::Owner(waiting, answer) =
+                answers.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected an owner answer");
             };
-            assert_eq!(session.receive_answer(answer), None);
+            assert_eq!(session.receive_answer(waiting, answer), None);
         };
 
         assert!(session.settle().is_none());
@@ -1265,11 +1259,12 @@ mod tests {
         );
         let mut end = OwnerEnd::new();
         let receive = |session: &mut Session| {
-            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            let Incoming::Owner(waiting, answer) =
+                answers.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
                 panic!("expected an owner answer");
             };
-            session.receive_answer(answer)
+            session.receive_answer(waiting, answer)
         };
 
         assert!(session.settle().is_none());
@@ -1763,18 +1758,21 @@ mod tests {
             send_key(1, 107, true, true); // End would select the last app.
             send_key(2, 28, true, true);
             sender
-                .send(Incoming::Owner(Ok(HomeResult::Apps {
-                    apps: vec![
-                        OwnerApp {
-                            id: "org.nagi.files".to_owned(),
-                            name: "Files".to_owned(),
-                        },
-                        OwnerApp {
-                            id: "org.nagi.notes".to_owned(),
-                            name: "Notes".to_owned(),
-                        },
-                    ],
-                })))
+                .send(Incoming::Owner(
+                    Waiting::Apps,
+                    Ok(HomeResult::Apps {
+                        apps: vec![
+                            OwnerApp {
+                                id: "org.nagi.files".to_owned(),
+                                name: "Files".to_owned(),
+                            },
+                            OwnerApp {
+                                id: "org.nagi.notes".to_owned(),
+                                name: "Notes".to_owned(),
+                            },
+                        ],
+                    }),
+                ))
                 .unwrap();
 
             send_key(3, 96, true, true); // Received after the list but before presentation.
@@ -1860,7 +1858,10 @@ mod tests {
             },
         );
         sender
-            .send(Incoming::Owner(Ok(HomeResult::Apps { apps: vec![files] })))
+            .send(Incoming::Owner(
+                Waiting::Apps,
+                Ok(HomeResult::Apps { apps: vec![files] }),
+            ))
             .unwrap();
         send_input(
             2,
