@@ -24,8 +24,8 @@ use crate::registry::{
     AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
 use crate::search::{
-    ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate, SearchCategory,
-    SearchIdentity, SearchProvider, SearchQuery, SearchText,
+    normalize_search_text, ProviderDescriptor, ProviderError, ProviderId, SearchAction,
+    SearchCandidate, SearchCategory, SearchIdentity, SearchProvider, SearchQuery, SearchText,
 };
 use crate::surface::{
     draw_home_with_targets, draw_with_targets, CategoryTarget, FooterTarget, RowTarget,
@@ -336,9 +336,12 @@ fn drive(
 }
 
 fn is_activity_query(query: &str, locale: Locale) -> bool {
-    let query = query.trim();
-    query.eq_ignore_ascii_case("activity")
-        || query == LocalizationCatalog.resolve("search.category.activity", locale)
+    let query = normalize_search_text(query);
+    query == "activity"
+        || query
+            == normalize_search_text(
+                &LocalizationCatalog.resolve("search.category.activity", locale),
+            )
 }
 
 struct LatestActivity {
@@ -982,7 +985,11 @@ mod tests {
         assert!(session.settle().is_some());
 
         assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
-        session.search.as_mut().unwrap().set_query("Activity");
+        session
+            .search
+            .as_mut()
+            .unwrap()
+            .set_query("Ａｃｔｉｖｉｔｙ");
         session.search_due = true;
         assert!(session.settle().is_some());
         assert_eq!(
@@ -1057,8 +1064,12 @@ mod tests {
                 Locale::EnUs,
             )
         };
-        assert_eq!(provider.search(&query("activity")).unwrap().len(), 1);
-        assert!(provider.search(&query("notes")).unwrap().is_empty());
+        for explicit in ["activity", " Ａｃｔｉｖｉｔｙ　"] {
+            assert_eq!(provider.search(&query(explicit)).unwrap().len(), 1);
+        }
+        for ordinary in ["notes", "activity notes", "Ａｃｔｉｖｉｔｙ　ノート"] {
+            assert!(provider.search(&query(ordinary)).unwrap().is_empty());
+        }
     }
 
     #[test]
