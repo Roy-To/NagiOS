@@ -59,18 +59,18 @@
 
 | 判定 | 項目数 |
 | --- | --- |
-| ある | 70 |
-| 一部 | 108 |
+| ある | 73 |
+| 一部 | 105 |
 | ない | 25 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 9 件で、上の数に含まれます。「ある」のうち 35 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 8 件で、上の数に含まれます。「ある」のうち 36 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
 
 12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった8項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06です。`1c31c59` 以降の PR では、M05.03、M05.04、M09.04、M12.02、M15.08、M17.04、M20.01、M20.04、M23.04の9項目を追加で「ある」にしました。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」、M12.05は0.1.1の XAPP v1 互換対照はあるが0.1形式からの移行がないため「ない」のままです。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
 
 12/27 の追補で、別プロセスの Ubuntu Host 証拠がそろった M20.03 を「一部」に更新しました。12/28 の追補で、版表と既知の制限の文書がそろった M29.02 と M29.03 を「ある」に更新しました。
 
-「ある」の 70 件のうち、M00.04 は承認の文書、M29.02 と M29.03 は 0.2 向けの文書で確認しました。残りの 67 件は、根拠の試験を実行して通った記録があります。そのうち 49 件はリンクのある実行（CI と起動試験）で、18 件（M03.01、12/26 の Host 点検17項目）は固定 `main` の点検実行 L/H または 12/24 の手元実行だけです。
+「ある」の 71 件のうち、M00.04 は承認の文書、M29.02 と M29.03 は 0.2 向けの文書、M29.06 は承認済みの機器対応方針とリリース条件で確認しました。残りの 67 件は、根拠の試験を実行して通った記録があります。そのうち 49 件はリンクのある実行（CI と起動試験）で、18 件（M03.01、12/26 の Host 点検17項目）は固定 `main` の点検実行 L/H または 12/24 の手元実行だけです。
 
 大きく足りないところ:
 
@@ -169,7 +169,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M07.02 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Tab と Enter だけでデスクトップのフォーカスを動かし、各アプリを開く。Tab で次のアプリへ移れたことは、各アプリの入力が Data に保存されたことで確かめた。フォーカスの表示は比べていない（B1）。フォーカスの状態は Host の `focus_cannot_be_assigned_to_disabled_targets` ほか（実行: B1、CI） | なし（QEMU の起動イメージ。PID 1 は開発用の設定付き、5章） |
 | M07.03 | 一部 | `english_and_japanese_layout_use_resolved_text_and_bounded_sizes` | 実アプリで個別の調整なしに両言語が収まることを確かめる |
 | M07.04 | 一部 | `accessibility_metadata_keeps_role_name_state_and_keyboard_contract` | 代表アプリの実際の部品にメタデータがあることを確かめる |
-| M07.05 | 一部 | `nagi-ui` を使うのは Home/Search、Notes、Calendar、nagi-init など | 一人称アプリが独自の部品を持っていないことの点検 |
+| M07.05 | 一部 | 共有 `nagi-ui` のフォーカス表示を、Calendar #1333 の予定一覧2件と Notes #1335 の狭幅編集欄1件で固定 `434912cc` の macOS Host にて確認。Settings #1340 の Desktop 経由のフォーカス画素は [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52024494027/job/160886503296) の該当試験で確認 | 未点検の部品と Linux の実画面を確認する |
 
 ### M08 ID・Session・Capability・権限
 
@@ -222,7 +222,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M12.01 | ある | `user/nagi-package`、`user/nagi-init-package-provider` の `parses_real_package_bytes_and_rejects_duplicate_or_missing_manifest_fields`（実行: CI） | なし |
 | M12.02 | ある（Host のみ） | `tools/nagi-pkg/tests/manifest_diagnostics.rs` の `one_public_manifest_entry_rejects_invalid_id_version_and_capability` が同じ公開 manifest の不正 ID・版・capability を拒否し、`tools/nagi-installer/tests/metadata_contract.rs` の `sdk_adapter_preserves_the_manifest_rejection_reason` が SDK 投影でも拒否理由を保つ。7/7、14/14（実行: H） | なし（Host のみ） |
 | M12.03 | ある | `rejects_duplicate_single_fields_duplicate_surfaces_and_missing_fields`、`tools/nagi-installer` の `duplicate_capabilities_in_prior_and_target_are_rejected_before_recovery_writes`（実行: CI） | なし |
-| M12.04 | 一部 | #1257 取込済みの `validated_sdk_json_reaches_the_signed_install_without_a_second_parser` は公開 SDK 型を導入側へ渡し、同じ署名済み世代から Home の一覧と起動参照を取得する。版・権限が一致しない更新は拒否し旧世代を保つ（`f6880c81` の macOS Host 1/1） | 製品で同じ SDK manifest を信頼済み入力として受け取り、Installer・Home・Supervisor が必要な項目を保って変換する経路を確認する |
+| M12.04 | 一部 | #1257 の Host 結合試験は公開 SDK 型を導入側へ渡し、同じ署名済み世代から Home の一覧と起動参照を取得する。#1396 は SDK・CLI・Installer の版成分を同じ u64 範囲にそろえ、範囲外を同じ理由で拒否する。実 main `434912cc` と同じ対象ソースで SDK 68件・Package Provider 15件が成功 | 現製品は XAPP v1 の署名済み投影を使用する。言語別表示・intent・状態互換性など、投影にない項目には同じ署名済み世代に結び付いた信頼済みの SDK manifest 入力が必要。Installer・Home・Supervisor への変換と全入口の拒否理由を確認する |
 | M12.05 | ない | `user/nagi-package/src/lib.rs` の `accepts_v01_xapp_without_rewriting_the_signed_bytes` と `rejects_an_unknown_xapp_format_even_when_signed_by_the_fixture_key` が、0.1.1 の XAPP v1 を書き換えずに受け入れ、未知形式を拒否する Host 対照（3/3、実行: H）。ただし 0.1 形式から 0.2 への移行そのものではない | 案: 0.2 でも XAPP v1 を維持し、形式移行は設けない。製品のパッケージ受入は別途確認する |
 
 ### M13 App Supervisor と背景ジョブ
@@ -249,7 +249,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M14.04 | 一部 | `sensitive_content_is_redacted_before_storage_query_ui_export_and_diagnostics`。#1072 の試験と、復元・移行した記録に平文の非公開値があれば拒む #1083 の試験（NT で通過） | target での確認 |
 | M14.05 | 一部 | `action_resolution_revalidates_source_and_permission_without_executing_payload` に加え、#1195 の `m14_05_action_activation_does_not_expose_unreadable_notification_state` ほか4件が、操作時に現在の Read と ResolveAction を確かめ、現在の Read 権限で読めない通知の存在・期限・状態を同じ NotFound に隠し、実行を呼ばないことを確認した（実行: L） | target での確認 |
 | M14.06 | 一部 | `quiet_focus_policy_permit_defer_suppress_and_provider_failure_are_explicit`。#1072 で足した Host の試験（NT で通過） | 実際の集中モード設定との接続 |
-| M14.07 | 一部 | `atomic_commit_rejects_stale_writers_and_nonconsecutive_generations`、`corrupt_store_recovers_to_read_only_empty_state_without_inventing_records` | サービスとして再起動後も状態が残ることを確かめる |
+| M14.07 | 一部 | [固定開発ゲスト試験](https://github.com/Roy-To/NagiOS/actions/runs/52407300282)（`0ad27496`、attempt 1）の[完了票](https://github.com/Roy-To/NagiOS/actions/runs/52407300282/artifacts/18094704970)で、同じ合成 Data と同じ通知 owner を使った2 boot を確認。既読は再起動後も保持され、再起動後の却下が保存された | リリース候補の通常起動経路で、同じ状態遷移を確認する |
 | M14.08 | ない | UI アダプタが見つからない | 代表的な通知を UI に表示する |
 
 ### M15 更新 / インストール
@@ -257,9 +257,9 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M15.01 | ある | `tools/nagi-installer`（36 件）（実行: CI） | なし |
-| M15.02 | 一部 | `boot_launch_uses_the_installed_package_from_the_reopened_store` が、合成の署名つきパッケージを永続ストアに導入し、再openしたストアから取得した実行バイトを模擬起動担当へ渡す（`f6880c81` の macOS Host 1/1） | 参照パッケージを target でインストールして起動する |
-| M15.03 | 一部 | Installer の Host 対照で初回導入と一部書込み後の更新を復旧して再試行（`f6880c81` の14件に含む）。B4 は新しい開発 Data に置いた初回 index の中断残骸が初回起動後に消え、署名済み在庫が同一 Data 再起動後も一致することを確認 | 実際の書込み中断と回復、および一般アプリの更新中断を target で確認する |
-| M15.04 | 一部 | アプリは `rollback_restores_only_the_interrupted_sdk_update` が対象だけを旧版へ戻し、別アプリの確定済み更新を保持（同 Host 14件に含む）。システムは `authenticated_slot_images_allow_retry_without_changing_the_confirmed_slot` が合成バンドルの途中書込み拒否、確定スロット保持、再試行を確認（`f6880c81` の macOS Host 8/8） | target での切り替え失敗と巻き戻し（システム A/B とアプリは別に） |
+| M15.02 | ある（開発ゲスト） | [開発ゲスト実行 52429194998](https://github.com/Roy-To/NagiOS/actions/runs/52429194998)（固定 `5dbd2c53`、attempt 1）の[完了票](https://github.com/Roy-To/NagiOS/actions/runs/52429194998/artifacts/18106026940)で、初回索引の復旧後と同一 Data の再起動後に、認証済み Login が使った導入世代、署名 XAPP と実行物の SHA-256 が停止後の署名済み在庫に一致。組込み Login を開発ゲストの参照パッケージとして確認。 `release_accepted=false` | なし（開発ゲストの参照パッケージ）。配布候補の確認は M30、外部 SDK の製品導入は M21.02 |
+| M15.03 | 一部 | Installer の Host 対照では初回導入と一部書込み後の更新の復旧・再試行を確認（`f6880c81` の14件に含む）。[固定開発ゲスト試験](https://github.com/Roy-To/NagiOS/actions/runs/52421159473)（`f12c81cd`、attempt 1）の[完了票](https://github.com/Roy-To/NagiOS/actions/runs/52421159473/artifacts/18102274335)で、初回索引の一時ファイルを同期した直後、公開前にゲストを停止。同一の合成 Data で復旧と再起動を行い、署名済み組込みパッケージの在庫が一致した。3回の起動はいずれも System/Data の2媒体、`release_accepted=false` | 一般アプリの更新中断と復旧を target で確認する |
+| M15.04 | 一部 | アプリは `rollback_restores_only_the_interrupted_sdk_update` が対象だけを旧版へ戻し、別アプリの確定済み更新を保持（同 Host 14件に含む）。システムは `authenticated_slot_images_allow_retry_without_changing_the_confirmed_slot` が合成バンドルの途中書込み拒否、確定スロット保持、再試行を確認（`f6880c81` の macOS Host 8/8） | target での切り替え失敗と巻き戻し（System A/B とアプリは別に）。[#1468](https://github.com/Roy-To/NagiOS/pull/1468) の Host 子プロセス中断と [#1470](https://github.com/Roy-To/NagiOS/pull/1470) の占有済み更新先保全は固定 Draft で検証中 |
 | M15.05 | ある | `directory_source_rejects_symlinks`、`corrupt_inventory_and_symlinked_package_sources_fail_closed`、`rejects_traversal_and_unsigned_install_without_developer_mode`（実行: CI） | なし（Host のみ） |
 | M15.06 | 一部 | `inventory_round_trip_keeps_apps_isolated_and_uninstall_preserves_user_data`。アプリ更新の `sdk_update_retains_app_data_and_keeps_inventory_aligned_with_the_active_package` は中断後の書込み内容と同じファイルの device/inode を再open、回復と再試行後に照合（同 Host 14件に含む） | アプリとシステムの更新でデータが残ることを target で確かめる |
 | M15.07 | 一部 | Installer の Host 対照で一覧切替前の旧版を復旧。B4 は固定 System の署名済み組込み6件を、英日・両入力・両 boot の停止後 Data から読戻し、版・世代・パッケージと実行物の SHA-256 が8回とも一致したことを確認 | 製品の一覧を通常の導入・更新・削除後に取得し、永続状態と照合する |
@@ -326,19 +326,16 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 この項目は段階6（条件付き）です。`sdk` は別の担当で、#246 は別の PR です。
 
-[試験専用 Draft #1232](https://github.com/Roy-To/NagiOS/pull/1232) の
-固定 `40fa3cf2` で、[Ubuntu Host の専用ジョブ](https://github.com/Roy-To/NagiOS/actions/runs/51908386551/job/160487735109)
-が成功しました。M21.01〜.03 の補足根拠です。Draft の試験は
-`main` の判定・集計とは分けて扱います。
+[#1232](https://github.com/Roy-To/NagiOS/pull/1232) と [#1234](https://github.com/Roy-To/NagiOS/pull/1234) の Ubuntu Host 試験は main に取込済みです。[固定実行 52310915257](https://github.com/Roy-To/NagiOS/actions/runs/52310915257)（`fe2ff386`）では、checkout 外の SDK ビルドと導入・起動・権限・intent のジョブが成功しました。試験、workflow、使用する SDK・Installer・依存クレートのソースは固定 main `40f28ca7` と一致します。 署名つきの見本を扱う [#1461](https://github.com/Roy-To/NagiOS/pull/1461) の試験と workflow は、固定実行 `75597435` と取込後の main `434912cc` で同じ内容です。
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M21.01 | 一部 | `samples/hello-nagi`。#1232 の Ubuntu Host では checkout 外の新規 Cargo プロジェクトが公開 Rust SDK だけを依存先としてネイティブの見本をビルドした | main に取り込まれた手順で、同じ外部ビルドを確認する |
-| M21.02 | ない | #1232 の Ubuntu Host で SDK 型の検証、インストーラによる一時ストアへの導入、再オープン後の一覧、導入済みバイナリの別プロセス起動と終了出力を確認。製品の署名つき起動経路の実行記録はない | Linux 製品の経路で検証・導入・起動を確認する |
-| M21.03 | ない（推測） | #1232 の Ubuntu Host で、起動中の見本アプリのセッションに対し、宣言と同意がある権限は許可、未宣言の権限は拒否、終了後は旧セッションの許可が失効すると `LaunchRegistry` が判断することを確認 | 製品で見本アプリが受け取る実効権限を確認する。Draft は Host の判定契約を対象とし、OS の隔離や権限の実行を構成しない |
+| M21.01 | 一部 | Ubuntu Host で checkout 外の Cargo プロジェクトが公開 Rust SDK だけを直接依存にしてネイティブの見本をビルド。[#1458 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52422746263)（`f3ea2481`） では公開手順の外部実行と、独立した作業領域から生成した NAPP・XAPP のバイト一致も確認 | 0.2 で配布する SDK の固定版でも外部ビルドを確認する |
+| M21.02 | ない | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700)（`75597435`） で、試験鍵で署名した公開 SDK サンプルを使用。不正な署名を拒否し、在庫を再オープンして未導入を確認。正規導入後は Package Provider から読み戻した署名済みパッケージと同じ実行バイトを Host Installer から別プロセスで起動 | 署名つきパッケージを Linux 製品の経路で検証・導入し、監督による起動を確認する |
+| M21.03 | ない（推測） | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700)（`75597435`） で、署名済みの起動宣言に対し、宣言と同意がある権限は許可、未宣言は拒否、終了後の旧セッションの許可は失効と Host の `LaunchRegistry` が判断 | 製品の起動と IPC を通じ、見本アプリが受け取る実効権限と拒否時に処理が実行されないことを確認する |
 | M21.04 | ある | `sdk/rust` の `manifest_contract_rejects_incompatible_sdk_major_version`（実行: CI） | なし |
-| M21.05 | 一部 | `error_envelope_roundtrips_stable_code_and_localization_key`。固定 `f6880c81` の macOS Host で `sdk/tests/check_application.py` が生成3ファイルのバイト一致、C クライアント実行、Rust のサービス／操作 ID と画面種別の対照2/2を確認 | 生成バインディングで IPC エラーなどの契約 fixture を往復させる |
-| M21.06 | ない | [#1234 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/51911337641/job/160497092736)（`1579e2b6`）で、見本が intent の未宣言を拒否し、明示した宣言で受理し、異なる版を拒否することを確認。未取込 Draft の補足根拠 | main に段階的な見本を用意し、製品の IPC と intent 配送を確認する |
+| M21.05 | ある（Host のみ） | [#1458 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52422746263)（`f3ea2481`） で `sdk/tests/check_application.py` が生成物3点のバイト一致を検査。外部 C・Rust の共通 `application@1` fixture、Rust の IPC エラーのコードとローカライズキーを含む4件を確認。実行時の workflow は `a7b5ae40` の main に同じ内容で取込済み | なし（Host のみ） |
+| M21.06 | ない | 同じ Ubuntu Host で、見本が intent の未宣言を拒否し、明示した宣言で受理し、異なる版を拒否することを確認 | 製品の IPC で intent を配送し、宣言がある場合とない場合をそれぞれ確認する |
 
 ### M22 一人称アプリの共通枠組み
 
@@ -393,23 +390,23 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M26.01 | 一部 | `user/nagi-home-search` の `first_party_apps_are_data_driven_and_unavailable_apps_are_not_fake_ready`、`a_source_that_cannot_be_read_takes_only_its_own_apps_away`（#1075） | 実際の登録簿（M12）から一覧を作る |
+| M26.01 | 一部 | 製品 Home が Desktop owner の登録簿から許可済みアプリを受け取ることを固定 Ubuntu Host で確認。固定 `9a680610` の[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、英日・キーボードとポインターの4通りで、登録済み Notes を同一 Data 再起動後に Home Search から開いた | 複数の登録アプリの一覧と導入・起動可否の変化を製品 Linux で確認する |
 | M26.02 | ある | `coming_soon_app_is_not_launchable`、`enter_starts_exactly_the_apps_the_registry_and_the_permissions_allow`（実行: HS） | なし（Host のみ） |
 | M26.03 | 一部 | `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` | target で実際の提供者を照会する |
 | M26.04 | 一部 | `home_drops_workspace_and_continuation_metadata_without_visibility_rights` | target での確認 |
 | M26.05 | ある | `a_slow_older_search_does_not_replace_the_newer_rows`（実行: HS） | なし（Host のみ） |
 | M26.06 | ある（Host のみ） | `user/nagi-home-search` の `home_lexical_search_works_when_the_ai_provider_is_disabled` が、AI provider の Unavailable を問題として記録しつつ、Home の字句検索結果を返す。基盤側の同じ対照は M19.06（#1181。実行: L） | なし（Host のみ） |
-| M26.07 | 一部 | `file_and_note_fixtures_return_typed_open_object_actions`、`an_action_for_another_app_is_refused` | target の UI で型付きの Action を使う |
+| M26.07 | 一部 | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427863814)で Home の選択から Desktop owner へ型付き `OpenApp` が届くことを確認。[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、同一 Data 再起動後に英日・両入力で登録済み Notes を Home Search から開いた | Files/Notes のリソース選択から型付き `OpenObject` が製品 Linux に届くことを確認する |
 
 ### M27 Albert / Terminal / 中核体験
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M27.01 | ない | 現在の Linux target で実際の HTTPS サイトを描画した記録がない（旧ゲスト経路は引き継がない） | Servo を固定し、Linux で実サイトを描画する |
-| M27.02 | 一部 | `user/nagi-albert/src/assistant_context.rs` の `a_page_that_changes_while_it_is_read_is_not_shared`、`sign_in_details_in_the_address_are_not_shared`（#1033） | target での確認 |
-| M27.03 | 一部 | #1089 のブックマーク製品実装と `bookmarking_a_page_again_after_a_restart_keeps_every_bookmark`、`a_page_that_cannot_be_stored_does_not_spoil_the_saved_session` | target での確認 |
+| M27.02 | 一部 | 固定 `45dde13f` の Albert Host 14件で、ユーザーによる許可、Nagi Bar 限定、ページ切替時の読取拒否、公開 Context のサイズ制限を確認 | 実ブラウザーのページと選択を Linux target の公開 Context 経路で確認する |
+| M27.03 | 一部 | 固定 `45dde13f` の Albert Host 7件で、再起動後に既存ブックマークを保つこと、保存できないページがあっても履歴とセッションの復元を妨げないことを確認 | Linux target のブラウザーで実際のセッション、履歴、ブックマークを保存し再起動で復元する |
 | M27.04 | 一部 | `user/nagi-notes` の `albert_page_and_selection_reference_survives_host_persistence` | target で公開契約を通して受け渡す |
-| M27.05 | 一部 | `user/nagi-terminal`：解析とコマンド表（#1071）、作業領域のコマンド（#1100・#1101）、画面とキー入力（#1104・#1114・#1115）、`/data` を作業領域として開く（#1138）、起動直後に自分で seccomp を足して `execve`・`execveat`・`memfd_create` を拒む（#1139、`tests/self_restrict.rs`）。80 件が TM で通過。外部プログラムを動かさない作り | [起動の設計書](../architecture/terminal-0.2-launch-design.md)の P3〜P7（保存領域の種類と片付け、PID 1 からの起動、タイル、パッケージとイメージ、起動試験）。P3〜P6 は別の担当で、署名とイメージは 12/26 より後。権限の境界を越えないことの target 試験 |
+| M27.05 | 一部 | Terminalのコマンド境界・作業領域・画面を既存Host試験で確認。[固定 Ubuntu release-desktop](https://github.com/Roy-To/NagiOS/actions/runs/52429095658/job/162183838176)（`5dbd2c53`）では、Desktopのキーボード起動とポインターによるタイル選択、Terminalだけへの専用保存領域の割当を確認 | 署名済みの対象を開発イメージに含め、実ゲストの起動・終了と作業領域の受入を確かめる |
 | M27.06 | ない（推測） | Linux 0.1 にブラウザは含まれない | 対応表の案（振る舞いの等価 fixture）で代替を合意する |
 
 ### M28 全体統合 / 安全 / 負荷 / アクセシビリティ
@@ -425,7 +422,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M28.07 | ない | 同上 | 1サービスのクラッシュで他が壊れないことの注入試験 |
 | M28.08 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py`：同じ Data で3回起動し、保存した文字が残ることを Data から読み戻して確かめた（B1）。長時間の試験で同じ Data を 30 回起動しても前の回までの内容が残った（B3）。power-cut の場面で、電源断の後も前に保存した内容が残った（B2）。#1189 の Files 保存障害試験4件は、tag 索引の同期、trash 移動前後、二重 trash の再開後の整合を Host で確かめる（実行: L） | サービス単体の再起動をまたいだ確認。Data の空きが 0 になると起動できなくなり、保存した内容を開けなくなる（#1119、v0.1.1 でも起きる） |
 | M28.09 | 一部（推測） | 部品単位では `tests/writer-core/acceptance.rs` の `h01_create_insert_move_delete_and_read_without_ai`、`tests/m24-embedding/contract.rs` の `missing_model_is_reported_as_unavailable`。中核アプリをモデルなしで通した記録はない | AI なしでの通し試験（target） |
-| M28.10 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py` は Notes・Calendar・Files をキーボードだけで操作し、入力が Data に保存されたことまで確かめた（B1）。Settings は画面を撮るだけで、合否には入っていない。Host では Settings のキーボード試験、`user/nagi-ui` | Home・Search・Terminal など起動イメージにない中核アプリと、Settings の操作結果を target で確かめる |
+| M28.10 | 一部 | [開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52179560468/artifacts/18003987361)（`7c7a99b7`）でHome、Notes、Calendar、Files、Settingsの開く・操作・戻るを英日・両入力で60/60、Settingsの同一Data再起動後の読戻しを4/4確認。[別の開発完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)（`9a680610`）でHome SearchからNotesを開く操作を4/4確認 | 開発イメージ未収録のTerminalと正式候補の入力・フォーカス経路を確認する |
 | M28.11 | ある | 起動試験 `tools/linux-boot/run_main_audit_checks.py`（B1）と、毎日の起動試験の登録から再起動して読み戻す流れ（B2）が、英語と日本語の両方で通った（実行: B1、B2） | なし（簡易試験の範囲。基準負荷での統合試験は M28 のほかの項目。PID 1 は開発用の設定付き、5章） |
 | M28.12 | 一部 | 起動試験 `tools/linux-boot/run_main_audit_checks.py` の `result.json` に、ソースのコミットと起動イメージの各ファイルのハッシュを記録（B1） | 基準負荷での統合結果を固定のビルド指紋に結びつける |
 
@@ -433,12 +430,12 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M29.01 | 一部 | `release-kernel-provenance.yml`、`tools/nagi-release/verify_draft_provenance.py` | クリーンな checkout から 0.2 のビルドを再現する |
+| M29.01 | 一部 | 固定 `0ad27496` の `nagi-pkg` と固定 `3363b5ff` の `nagi-init` を Linux x86-64 musl 向けにクロスビルド。同じ絶対パスに順に作った独立 clean checkout と別々の空 Cargo target では、各 ELF が全バイト一致。異なる絶対パスでは差が残った | Linux 製品の固定入力から未署名の出力一式を再現する |
 | M29.02 | ある | [Package と SDK の契約版表](PACKAGE_SDK_CONTRACT_VERSIONS.md) に独立した公開契約18件の版と互換条件を記載。固定 `01f33d32` の版表・来歴の Host 検査30件成功 | なし（文書） |
 | M29.03 | ある | [0.2 の参照環境と既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) に既存の開発結果と、正式受入に必要な追加証拠を記載（#1401） | なし（文書） |
-| M29.04 | 一部 | `tools/legal`（M03） | リリース用の SBOM / NOTICE 候補を作る |
+| M29.04 | 一部 | 同じ2つの実 ELF に対応する Cargo 依存を独立ビルドの記録で照合し、`tools/legal` で SPDX と NOTICE の候補を各2回生成。CLI は31、PID 1は107の依存名と版の組を含み、それぞれ同一バイト。2つの候補に含まれるレジストリアーカイブは重複を除いて53件で、固定 lock の checksum と一致。固定アーカイブの宣言のうち既存SPDX構文検査を通ったCLI 25件、PID 1 50件を候補に記載し、審査状態とライセンス結論（`NOASSERTION`）を保持。同じ53アーカイブ内のライセンス・通知の参照ファイル123点を実バイトで照合。リンクしたツールチェーンの入力も別台帳で照合。固定 `f94fe25a` の Homeを含む開発構成のアプリ5本、Login、Identity、PID 1の計8 ELFも、実ビルドと依存を照合してSPDXとNOTICEの候補を各2回生成。8 ELFに対応する59アーカイブ（重複除外）を各ビルドの固定 lock と照合し、全アーカイブのライセンス・通知の参照ファイル138点のSHA-256を記録。固定アーカイブの宣言のうち既存SPDX構文検査を通った56件を候補へ反映し、ライセンス結論は全件 `NOASSERTION` のまま | 固定リリース全体の同梱物を照合し、ライセンスの未判定を解消する |
 | M29.05 | ない | `docs/0.2/SECURITY_AUTHORITY_DISPOSITIONS.md` が未解決事項を `OPEN; release-blocking` として列挙し、AUTH・APP・NOTIFY・CONTRACT・KERNEL・RELEASE などの未解決項目が残る。`test_security_authority_dispositions.py` 1/1（実行: H）は文書と項目の整合を確かめるが、未解決のリリース阻害欠陥は解消していない | 安全と権限の欠陥を解消し、未解決がないことを記録する |
-| M29.06 | 一部（推測） | 方針は対応表と M00 の承認文書 | 幅広い機器対応を前提にしていないことの確認 |
+| M29.06 | ある | [0.2 仕様 §5.1〜5.2](Nagi_OS_0.2_Codex_Implementation_Spec.md#51-physical-hardware-policy) と [DEC-102](../product-decisions/DEC-102-hardware-support-staged-multidevice-linux-drivers.md) は、任意 PC や幅広い機器への対応を 0.2 のリリース条件から外している。[M30 の受入](Nagi_OS_0.2_Codex_Implementation_Spec.md#02-m30--nagi-os-02-release) はリリース候補の QEMU 受入を求める | なし（方針）。選定機器での検証は M29.07 |
 | M29.07 | 一部 | [0.2 の仮想参照機と実機の計画](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md)。B4 は同じ QEMU 構成の英日・両入力で操作60件と、初回・同一 Data 再起動の System/Data 媒体8件を確認 | 別構成や選定した実機で、同じ上位サービスの契約とデータ読戻しを比較する |
 
 ### M30 Nagi OS 0.2 のリリース
