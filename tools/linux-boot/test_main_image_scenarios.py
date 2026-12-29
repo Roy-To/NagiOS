@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from main_image_data import DataView, Note, parse_notes
+from files_trash_readback import FilesTrashReadback, TrashedDirectory
+from main_image_data import DataView, FilesInodeView, Note, parse_notes
 from test_run_main_audit_checks import profile_record
 
 import run_main_image_scenarios as scenarios
@@ -18,9 +19,96 @@ import run_main_image_scenarios as scenarios
 
 SOURCE = "1" * 40
 FIXTURE = b"fixture"
+FILESYSTEM_UUID = bytes([1]) * 16
 IDENTITY = {"source": SOURCE, "artifacts": {
     "data-template.raw": hashlib.sha256(FIXTURE).hexdigest(),
 }}
+
+
+def delete_confirmation_frame(target, *, approve=False):
+    pixels = bytearray(b"\xff" * 320 * 200 * 3)
+    ink = bytes((25, 37, 43))
+    focus = bytes((0, 116, 108))
+    left = 156 if approve else 28
+
+    def paint(x, y, rgb):
+        index = (y * 320 + x) * 3
+        pixels[index:index + 3] = rgb
+
+    font = scenarios.desktop_ascii_glyphs()
+    for cell, character in enumerate(target):
+        for y, row in enumerate(font[character]):
+            for x in range(6):
+                if row & (32 >> x):
+                    paint(18 + cell * 7 + x, 43 + y, ink)
+    for x in range(left, left + 116):
+        paint(x, 163, focus)
+        paint(x, 186, focus)
+    for y in range(163, 187):
+        paint(left, y, focus)
+        paint(left + 115, y, focus)
+    return b"P6\n320 200\n255\n" + pixels
+
+
+class FilesDeleteConfirmationTests(unittest.TestCase):
+    def test_modal_checks_full_target_and_focus(self):
+        glyphs = scenarios.desktop_ascii_glyphs()
+        deny = delete_confirmation_frame("target")
+        approve = delete_confirmation_frame("target", approve=True)
+        self.assertTrue(scenarios.files_delete_prompt(deny, glyphs, "target", approve=False))
+        self.assertTrue(scenarios.files_delete_prompt(approve, glyphs, "target", approve=True))
+        self.assertFalse(scenarios.files_delete_prompt(deny, glyphs, "target", approve=True))
+        for name in ("keep", "target2"):
+            self.assertFalse(scenarios.files_delete_prompt(
+                delete_confirmation_frame(name), glyphs, "target", approve=False,
+            ))
+
+    def scenario(self):
+        fixture = Mock()
+        guests = [Mock() for _ in range(4)]
+        fixture.boot.side_effect = guests
+        guests[2].ppm_frame.return_value = delete_confirmation_frame("target")
+        guests[3].ppm_frame.side_effect = [
+            delete_confirmation_frame("target"), delete_confirmation_frame("target", approve=True),
+        ]
+        entries = {
+            name: TrashedDirectory(name, f"{index}-100", hashlib.sha256(body).digest())
+            for index, (name, body) in enumerate(scenarios.FILES_DELETE_BODIES.items(), 1)
+        }
+        before = FilesTrashReadback(FILESYSTEM_UUID, b"owner", frozenset(), entries)
+        deleted = FilesTrashReadback(FILESYSTEM_UUID, b"owner", frozenset(), {
+            "keep": entries["keep"],
+        })
+        return fixture, guests, before, deleted
+
+    def test_captures_stopped_data_before_denied_and_approved(self):
+        fixture, guests, before, deleted = self.scenario()
+        captures = iter(zip(guests[1:], (before, before, deleted)))
+
+        def read_after_stop(image):
+            guest, view = next(captures)
+            guest.stop.assert_called_once_with()
+            return view
+
+        with patch.object(scenarios, "seed_files_deletion_bodies") as seed, patch.object(
+            scenarios, "read_files_trash", side_effect=read_after_stop
+        ):
+            self.assertTrue(all(scenarios.files_delete_confirmation(fixture).values()))
+            seed.assert_called_once_with(fixture.data)
+        guests[0].stop.assert_called_once_with()
+        guests[2].keys.assert_any_call("esc")
+        self.assertEqual(guests[3].keys.call_args.args, ("ret",))
+
+    def test_approval_is_not_sent_to_a_different_name(self):
+        fixture, guests, before, deleted = self.scenario()
+        guests[3].ppm_frame.side_effect = [delete_confirmation_frame("keep")]
+        with patch.object(scenarios, "seed_files_deletion_bodies"), patch.object(
+            scenarios, "read_files_trash", side_effect=[before, before, deleted]
+        ):
+            with self.assertRaisesRegex(scenarios.FlowError, "selected target"):
+                scenarios.files_delete_confirmation(fixture)
+        self.assertEqual(guests[3].keys.call_args.args, ("delete",))
+        guests[3].stop.assert_called_once_with()
 
 
 def search_prompt_frame(focused=28, *, capability_caption=True, button_y=105):
@@ -70,16 +158,21 @@ class FilesSearchConsentTests(unittest.TestCase):
         ):
             self.assertFalse(scenarios.files_search_prompt(other))
 
-    def scenario(self, *, matched=None, reopened=None):
+    def scenario(self, *, matched=None, reopened=None, trashed=None, after_allow=None):
         fixture = Mock()
+        fixture.info = {}
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
         result = search_reply_frame((134, "Top search results"), (146, "m23-seed"))
         rejected = search_reply_frame((146, "You do not have permission"))
         empty = search_reply_frame((146, "No matching files or folders"))
+        updated = search_reply_frame((134, "Top search results"), (146, "m23-renamed"))
         fixture.boot.return_value.ppm_frame.side_effect = [
-            deny, rejected, deny, allow, result if matched is None else matched,
-            empty, result, deny if reopened is None else reopened,
+            deny, rejected, rejected, deny, allow,
+            rejected if after_allow is None else after_allow,
+            result if matched is None else matched,
+            empty, result, empty, updated, empty if trashed is None else trashed,
+            updated, deny if reopened is None else reopened,
         ]
         return fixture
 
@@ -101,11 +194,80 @@ class FilesSearchConsentTests(unittest.TestCase):
         result = scenarios.files_search_consent(fixture)
         self.assertFalse(result["M23.06 allowed search displays the fixture in the result row"])
 
+    def test_rejects_a_stale_search_row_while_the_folder_is_in_trash(self):
+        stale = search_reply_frame((134, "Top search results"), (146, "m23-renamed"))
+        fixture = self.scenario(trashed=stale)
+        result = scenarios.files_search_consent(fixture)
+        self.assertFalse(result["M19.03 search excludes the trashed folder"])
+        self.assertTrue(result["M19.03 search finds the restored folder"])
+
+    def test_unclosed_allow_prompt_blocks_the_next_query(self):
+        fixture = self.scenario(after_allow=search_prompt_frame(156))
+        with self.assertRaisesRegex(scenarios.FlowError, "did not close at after-allow-once"):
+            scenarios.files_search_consent(fixture)
+        guest = fixture.boot.return_value
+        self.assertEqual(guest.keys.call_args_list[-1].args, ("ret",))
+        guest.stop.assert_called_once_with()
+        self.assertEqual(fixture.info, dict(zip(scenarios.FILES_SEARCH_OBSERVATIONS, [True, False])))
+
     def test_missing_reopened_prompt_fails_and_still_stops_the_guest(self):
         fixture = self.scenario(reopened=b"invalid")
         with self.assertRaisesRegex(scenarios.FlowError, "search-new-launch"):
             scenarios.files_search_consent(fixture)
         fixture.boot.return_value.stop.assert_called_once_with()
+
+
+class FilesPublicResultTests(unittest.TestCase):
+    def test_only_fixed_development_checks_leave_the_private_result(self):
+        for scenario, names in scenarios.FILES_PUBLIC_CHECKS.items():
+            with self.subTest(scenario=scenario):
+                raw = {
+                    "source": SOURCE, "scope": "development_guest", "scenario": scenario,
+                    "passed": True, "release_accepted": False,
+                    "checks": dict.fromkeys(names, True),
+                    "info": {"private": "/tmp/private-fixture.raw"},
+                }
+                public = scenarios.files_public_result(scenario, SOURCE, raw)
+                self.assertTrue(public["passed"])
+                self.assertEqual(public["checks"], raw["checks"])
+                self.assertNotIn("private-fixture", json.dumps(public))
+                raw["checks"]["unexpected"] = True
+                rejected = scenarios.files_public_result(scenario, SOURCE, raw)
+                self.assertFalse(rejected["passed"])
+                self.assertEqual(rejected["checks"], dict.fromkeys(names, False))
+
+    def test_search_completion_only_publishes_fixed_transition_flags(self):
+        raw = {"source": SOURCE, "recorded": {
+            scenarios.FILES_SEARCH_OBSERVATIONS[0]: True,
+            scenarios.FILES_SEARCH_OBSERVATIONS[1]: "private fixture path",
+            "unexpected": True,
+        }}
+        public = scenarios.files_public_result("files-search-consent", SOURCE, raw)
+        self.assertEqual(public["observations"], dict(zip(scenarios.FILES_SEARCH_OBSERVATIONS,
+                                                        [True, False])))
+        self.assertNotIn("private fixture path", json.dumps(public))
+        self.assertNotIn("unexpected", json.dumps(public))
+
+    def test_failure_diagnostics_and_unverified_source_are_not_public(self):
+        scenario = "files-delete-confirmation"
+        raw = {"source": "2" * 40, "passed": True, "error": "/tmp/private-fixture.raw"}
+        public = scenarios.files_public_result(scenario, SOURCE, raw)
+        self.assertFalse(public["passed"])
+        self.assertIsNone(public["source"])
+        self.assertFalse(public["release_accepted"])
+        self.assertNotIn("private-fixture", json.dumps(public))
+
+
+class FilesManifestTests(unittest.TestCase):
+    def test_files_manifest_grants_only_the_two_search_capabilities(self):
+        repo = Path(__file__).resolve().parents[2]
+        manifest = repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest"
+        fields = manifest.read_text().splitlines()
+        self.assertEqual([line for line in fields if line.startswith("id=")], ["id=org.nagi.files"])
+        self.assertCountEqual(
+            [line for line in fields if line.startswith("grant=")],
+            ["grant=search.query", "grant=files.search"],
+        )
 
 
 class ScenarioEvidenceTests(unittest.TestCase):
@@ -123,15 +285,53 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 scenario = Mock()
                 first, second = Mock(), Mock()
                 scenario.boot.side_effect = [first, second]
-                with patch.object(scenarios, "read_files_inodes", side_effect=[before, after]):
+                root = ("fixture-owner", 4, 5)
+                views = [
+                    FilesInodeView(root, before, FILESYSTEM_UUID),
+                    FilesInodeView(root, after, FILESYSTEM_UUID),
+                ]
+                with patch.object(scenarios, "read_files_inodes", side_effect=views):
                     result = scenarios.files_move(scenario)
                 self.assertIs(all(result.values()), expected)
                 first.stop.assert_called_once_with()
                 second.stop.assert_called_once_with()
 
+    def test_files_move_rejects_a_different_profile_or_root(self):
+        source = "z-m23-source"
+        copy = f"{source} copy"
+        moved = f"a-m23-destination/{copy}"
+        before = {source: 10, copy: 11}
+
+        root = ("first-fixture-owner", 4, 5)
+        for changed in [("second-fixture-owner", 4, 5), ("first-fixture-owner", 4, 6)]:
+            with self.subTest(changed=changed):
+                scenario = Mock()
+                before_view = FilesInodeView(root, before, FILESYSTEM_UUID)
+                after_view = FilesInodeView(changed, {source: 10, moved: 11}, FILESYSTEM_UUID)
+                with patch.object(scenarios, "read_files_inodes", side_effect=[before_view, after_view]):
+                    result = scenarios.files_move(scenario)
+                self.assertFalse(result["M23.03 reboot reopens the same Files owner root"])
+                self.assertFalse(result["M23.03 same-volume move retains the owner inode"])
+                self.assertNotIn(changed[0], json.dumps(result))
+
+    def test_files_move_rejects_a_different_filesystem_with_the_same_root_and_inodes(self):
+        source = "z-m23-source"
+        copy = f"{source} copy"
+        moved = f"a-m23-destination/{copy}"
+        root = ("fixture-owner", 4, 5)
+        views = [
+            FilesInodeView(root, {source: 10, copy: 11}, bytes([1]) * 16),
+            FilesInodeView(root, {source: 10, moved: 11}, bytes([2]) * 16),
+        ]
+        with patch.object(scenarios, "read_files_inodes", side_effect=views):
+            result = scenarios.files_move(Mock())
+        self.assertFalse(result["M23.03 same-volume move retains the owner inode"])
+        self.assertTrue(all(type(value) is bool for value in result.values()))
+
     def test_missing_duplicate_fails_before_move(self):
         scenario = Mock()
-        with patch.object(scenarios, "read_files_inodes", return_value={"z-m23-source": 10}):
+        view = FilesInodeView(("fixture-owner", 4, 5), {"z-m23-source": 10}, FILESYSTEM_UUID)
+        with patch.object(scenarios, "read_files_inodes", return_value=view):
             checks = scenarios.files_move(scenario)
         self.assertFalse(all(checks.values()))
         scenario.boot.assert_called_once_with()
@@ -147,6 +347,30 @@ class ScenarioEvidenceTests(unittest.TestCase):
             body.assert_not_called()
             self.assertIs(result["passed"], False)
             self.assertIn("source", result["error"])
+
+    def test_replaced_data_with_identical_bytes_fails_the_receipt(self):
+        for reboot in (False, True):
+            with self.subTest(reboot=reboot), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "data-template.raw").write_bytes(FIXTURE)
+                output = root / "output"
+
+                def observed(scenario):
+                    replacement = root / "replacement.raw"
+                    replacement.write_bytes(FIXTURE)
+                    replacement.replace(scenario.data)
+                    if reboot:
+                        scenario.boot()
+                    return {"saved": True}
+
+                with (patch.dict(scenarios.SCENARIOS, {"fixture": observed}),
+                      patch.object(scenarios, "evidence", return_value=IDENTITY),
+                      patch.object(scenarios, "Guest") as guest):
+                    result = scenarios.run_scenario("fixture", root, output, "en", SOURCE)
+
+                guest.assert_not_called()
+                self.assertFalse(result["passed"], result)
+                self.assertIn("original Data copy was replaced", result["error"])
 
     def test_retains_qemu_and_serial_logs_before_removing_the_private_work_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
