@@ -20,6 +20,45 @@ impl Display for ResourceId {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DurableResourceId(pub(crate) u128);
 
+impl DurableResourceId {
+    /// Decode the Files owner part of a shared resource reference. The caller
+    /// must still validate the issuer and kind, then authorize the lookup.
+    pub fn from_owner_id(value: &str) -> Option<Self> {
+        if value.len() != 32
+            || !value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let id = u128::from_str_radix(value, 16).ok()?;
+        (id != 0).then_some(Self(id))
+    }
+}
+
+impl Display for DurableResourceId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn durable_owner_id_requires_canonical_nonzero_files_encoding() {
+    let expected = DurableResourceId(0xaf);
+    let value = "000000000000000000000000000000af";
+    assert_eq!(expected.to_string(), value);
+    assert_eq!(DurableResourceId::from_owner_id(value), Some(expected));
+    for invalid in [
+        "af",
+        "000000000000000000000000000000AF",
+        "00000000000000000000000000000000",
+        "000000000000000000000000000000/f",
+    ] {
+        assert_eq!(DurableResourceId::from_owner_id(invalid), None);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TransactionId(pub u64);
 

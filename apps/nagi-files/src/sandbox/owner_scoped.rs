@@ -748,13 +748,19 @@ fn copy_owner_scoped_tree(
     destination_created: &mut bool,
 ) -> Result<(), OwnerCopyError> {
     if source_kind == FilesRootEntryKind::RegularFile {
-        return copy_owner_scoped_file(root, source, destination, cancellation, check_active);
+        copy_owner_scoped_file(root, source, destination, cancellation, check_active)?;
+        *destination_created = true;
+        return root
+            .assign_durable_id(destination)
+            .map_err(OwnerCopyError::Io);
     }
 
     poll_copy_activity(cancellation, check_active)?;
     root.create_directory(destination)
         .map_err(OwnerCopyError::Io)?;
     *destination_created = true;
+    root.assign_durable_id(destination)
+        .map_err(OwnerCopyError::Io)?;
     let mut directories = vec![(source.to_path_buf(), destination.to_path_buf())];
     while let Some((source_directory, destination_directory)) = directories.pop() {
         poll_copy_activity(cancellation, check_active)?;
@@ -773,14 +779,16 @@ fn copy_owner_scoped_tree(
                     &destination_entry,
                     cancellation,
                     check_active,
-                ),
-                FilesRootEntryKind::Directory => match root.create_directory(&destination_entry) {
-                    Ok(()) => {
-                        directories.push((source_entry, destination_entry));
-                        Ok(())
-                    }
-                    Err(error) => Err(OwnerCopyError::Io(error)),
-                },
+                )
+                .and_then(|()| {
+                    root.assign_durable_id(&destination_entry)
+                        .map_err(OwnerCopyError::Io)
+                }),
+                FilesRootEntryKind::Directory => root
+                    .create_directory(&destination_entry)
+                    .and_then(|()| root.assign_durable_id(&destination_entry))
+                    .map(|()| directories.push((source_entry, destination_entry)))
+                    .map_err(OwnerCopyError::Io),
                 FilesRootEntryKind::Symlink => Err(OwnerCopyError::Io(
                     std::io::ErrorKind::PermissionDenied.into(),
                 )),
@@ -838,6 +846,7 @@ fn copy_owner_scoped_file(
 }
 
 trait OwnerCopyRoot {
+    fn assign_durable_id(&self, path: &Path) -> std::io::Result<()>;
     fn create_directory(&self, path: &Path) -> std::io::Result<()>;
     fn visit_directory(
         &self,
@@ -855,6 +864,10 @@ trait OwnerCopyRoot {
 }
 
 impl OwnerCopyRoot for FilesRootView<'_> {
+    fn assign_durable_id(&self, path: &Path) -> std::io::Result<()> {
+        self.observe_durable_entry(path).map(|_| ())
+    }
+
     fn create_directory(&self, path: &Path) -> std::io::Result<()> {
         FilesRootView::create_directory(self, path)
     }
@@ -1005,8 +1018,44 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         Ok((entry, DurableResourceId(id)))
     }
 
+    fn verify_durable_resource(
+        &self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        let path = self.public_path(location)?;
+        let metadata = self
+            .root
+            .verify_durable_entry(&path, id.0)
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+            .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(location.clone()))?;
+        let state = self.ensure_state()?;
+        self.entry_from_metadata(&state, location, metadata)
+    }
+
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {
         self.read_file_with_expected_resource(location, None, max_bytes)
+    }
+
+    fn read_file_for_durable_resource(
+        &self,
+        location: &Location,
+        id: DurableResourceId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        let path = self.public_path(location)?;
+        let mut contents = Vec::new();
+        self.root
+            .with_verified_durable_file(&path, id.0, |file| {
+                file.take((max_bytes as u64).saturating_add(1))
+                    .read_to_end(&mut contents)
+            })
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+            .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(location.clone()))?;
+        if contents.len() > max_bytes {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        Ok(contents)
     }
 
     fn read_file_for_resource(
@@ -1077,8 +1126,11 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.root
             .create_directory(&path)
             .map_err(|error| map_destination_error(error).at(target.clone()))?;
-        self.metadata(&target)
-            .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
+        let readback = || {
+            self.root.observe_durable_entry(&path).map_err(map_io_error)?;
+            self.metadata(&target)
+        };
+        readback().map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
     }
 
     fn rename(&mut self, source: &Location, name: &FileName) -> Result<FileEntry, FilesError> {
@@ -1718,6 +1770,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeCopyRoot {
+        reject_durable_id: Cell<bool>,
         entries: RefCell<BTreeMap<PathBuf, FakeCopyKind>>,
     }
 
@@ -1759,6 +1812,17 @@ mod tests {
     }
 
     impl OwnerCopyRoot for FakeCopyRoot {
+        fn assign_durable_id(&self, path: &Path) -> io::Result<()> {
+            let entries = self.entries.borrow();
+            if !entries.contains_key(path) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if self.reject_durable_id.get() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+
         fn create_directory(&self, path: &Path) -> io::Result<()> {
             let mut entries = self.entries.borrow_mut();
             if entries.contains_key(path) {
@@ -1828,6 +1892,27 @@ mod tests {
                 .retain(|entry, _| !entry.starts_with(path));
             Ok(())
         }
+    }
+
+    #[test]
+    fn owner_scoped_copy_cleans_new_destination_when_identity_assignment_fails() {
+        let root = FakeCopyRoot::default();
+        root.insert("source", FakeCopyKind::RegularFile);
+        root.reject_durable_id.set(true);
+        let result = copy_owner_scoped_path(
+            &root,
+            Path::new("source"),
+            Path::new("copy"),
+            FilesRootEntryKind::RegularFile,
+            &CancellationToken::new(),
+            &mut || Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(OwnerCopyError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(root.contains("source"));
+        assert!(!root.contains("copy"));
     }
 
     #[test]
@@ -1944,6 +2029,49 @@ mod tests {
             .expect("enter the active Files owner scope")
             .expect("prepare Files fixture");
         exercise(&files_root)
+    }
+
+    #[test]
+    #[ignore = "requires the privileged Linux Files owner fixture"]
+    fn owner_scoped_folder_creation_assigns_durable_id_before_read_permission() {
+        let name = FileName::parse("new-folder").unwrap();
+        let location = Location::root().join(&name);
+        let fixture_root = RefCell::new(PathBuf::new());
+        with_owner_scoped_root(
+            |data, _| {
+                fixture_root.replace(files_root_fixture_path(data));
+                Ok(())
+            },
+            |root| {
+                let entry = with_files_service(
+                    root,
+                    owner_grants(&[crate::CapabilityRight::Create]),
+                    |files| {
+                        let (entry, _) = files
+                            .create_folder(&Location::root(), &name, crate::Actor::User)
+                            .unwrap();
+                        assert_eq!(
+                            files.observe_durable_resource(&location).unwrap_err().kind,
+                            FilesErrorKind::PermissionDenied
+                        );
+                        entry
+                    },
+                );
+                let folder = File::open(fixture_root.borrow().join(location.as_str())).unwrap();
+                let mut record = [0; 17];
+                let count =
+                    rustix::fs::fgetxattr(&folder, "trusted.nagi.files.identity", &mut record[..])
+                        .unwrap();
+                assert_eq!(count, record.len());
+                assert_eq!(record[0], 1);
+                let expected = DurableResourceId(u128::from_be_bytes(record[1..].try_into().unwrap()));
+                with_files_service(root, owner_grants(&[crate::CapabilityRight::Read]), |files| {
+                    let (observed, durable_id) = files.observe_durable_resource(&location).unwrap();
+                    assert_eq!(observed.id, entry.id);
+                    assert_eq!(durable_id, expected);
+                });
+            },
+        );
     }
 
     fn root_names(root: &FilesRootView<'_>) -> io::Result<Vec<String>> {
@@ -2094,7 +2222,7 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let (original_id, copy_id, old_copy_path, moved_path) = with_files_service(
+                let (original_id, copy_id, copy_durable_id, old_copy_path, moved_path) = with_files_service(
                     root,
                     owner_grants(&[
                         CapabilityRight::Enumerate,
@@ -2103,7 +2231,8 @@ mod tests {
                         CapabilityRight::Move,
                     ]),
                     |files| {
-                        let source = files.metadata(&original).unwrap();
+                        let (source, original_durable_id) =
+                            files.observe_durable_resource(&original).unwrap();
                         let Reply::Changed { entry: copy } = owner_channel_round_trip(
                             files,
                             Request::Duplicate {
@@ -2117,6 +2246,10 @@ mod tests {
                         };
                         assert_ne!(source.id.to_string(), copy.id);
                         let old_copy_path = Location::parse(&copy.name).unwrap();
+                        let (copy_entry, copy_durable_id) =
+                            files.observe_durable_resource(&old_copy_path).unwrap();
+                        assert_eq!(copy_entry.id.to_string(), copy.id);
+                        assert_ne!(copy_durable_id, original_durable_id);
                         assert!(matches!(
                             owner_channel_round_trip(
                                 files,
@@ -2151,6 +2284,7 @@ mod tests {
                         (
                             source.id,
                             copy.id,
+                            copy_durable_id,
                             old_copy_path,
                             archive.join(&FileName::parse(&moved.name).unwrap()),
                         )
@@ -2160,6 +2294,10 @@ mod tests {
                     owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
                 with_files_service(root, read_grants, |reopened| {
                     assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
+                    let (moved_entry, moved_durable_id) =
+                        reopened.observe_durable_resource(&moved_path).unwrap();
+                    assert_eq!(moved_entry.id.to_string(), copy_id);
+                    assert_eq!(moved_durable_id, copy_durable_id);
                     let matches = FilesSearchProvider::default()
                         .search(reopened, &archive, moved_path.file_name().unwrap(), 10)
                         .unwrap();
@@ -2183,6 +2321,71 @@ mod tests {
                     assert_eq!(
                         reopened.metadata(&old_copy_path).unwrap_err().kind,
                         FilesErrorKind::NotFound
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_durable_search_does_not_substitute_a_same_name_replacement() {
+        use crate::{CapabilityRight, FilesSearchProvider};
+
+        let name = Path::new("report.txt");
+        let fixture_directory = RefCell::new(None);
+        with_owner_scoped_root(
+            |data, root| {
+                *fixture_directory.borrow_mut() = Some(files_root_fixture_path(data));
+                root.create_file_new(name, b"original")?;
+                root.create_file_new(Path::new("standby"), b"replacement")?;
+                Ok(())
+            },
+            |root| {
+                let fixture_directory = fixture_directory.borrow();
+                let fixture_directory = fixture_directory.as_ref().unwrap();
+                let grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                with_files_service(root, grants, |files| {
+                    let directory = Location::root();
+                    let search = FilesSearchProvider::default();
+                    let mut ranking_checks = 0;
+                    let original = search
+                        .search_cancellable(files, &directory, "report", 1, &mut || {
+                            ranking_checks += 1;
+                            Ok(())
+                        })
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+
+                    let mut checks = 0;
+                    let found = search
+                        .search_durable(files, &directory, "report", 1, &mut || {
+                            checks += 1;
+                            // The initial live check and the traversal have completed.
+                            if checks == ranking_checks + 2 {
+                                // The provider already holds the Profile owner lock.
+                                // Model the second writer on the synthetic backing
+                                // directory without reentering that lock.
+                                let target = fixture_directory.join(name);
+                                fs::rename(&target, fixture_directory.join("original")).unwrap();
+                                fs::rename(fixture_directory.join("standby"), &target).unwrap();
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert!(found.is_empty());
+                    let replacement = files.metadata(&original.location).unwrap();
+                    assert_ne!(replacement.id, original.resource_id);
+                    let fresh = search
+                        .search_durable(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(fresh.len(), 1);
+                    assert_eq!(
+                        files.verify_durable_resource(&original.location, fresh[0].resource_id)
+                            .unwrap()
+                            .id,
+                        replacement.id
                     );
                 });
             },
@@ -2225,6 +2428,15 @@ mod tests {
                     assert_eq!(found.len(), 1);
                     assert_eq!(found[0].location, visible);
                     assert_eq!(found[0].resource_id, entry.id);
+                    let durable = search
+                        .search_durable(files, &Location::root(), "report", 10, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(durable.len(), 1);
+                    assert_eq!(durable[0].location, visible);
+                    assert_eq!(
+                        files.verify_durable_resource(&visible, durable[0].resource_id).unwrap().id,
+                        entry.id
+                    );
                     let hit = &found[0];
                     assert!(matches!(
                         owner_channel_round_trip(
@@ -2485,15 +2697,22 @@ mod tests {
             CapabilityRight::Delete,
             CapabilityRight::Restore,
         ]);
+        let fixture_root = RefCell::new(PathBuf::new());
         with_owner_scoped_root(
-            |_, root| {
+            |data, root| {
+                fixture_root.replace(files_root_fixture_path(data));
                 root.create_file_new(Path::new(original.as_str()), b"original")?;
                 Ok(())
             },
             |root| {
-                let id = with_files_service(root, rights.clone(), |files| {
-                    let entry = files.metadata(&original).unwrap();
-                    files.trash(&entry, Actor::User).unwrap().0.id
+                let (id, original_durable_id) = with_files_service(root, rights.clone(), |files| {
+                    let (entry, durable_id) = files.observe_durable_resource(&original).unwrap();
+                    let trashed = files.trash(&entry, Actor::User).unwrap().0;
+                    assert_eq!(
+                        files.observe_durable_resource(&original).unwrap_err().kind,
+                        FilesErrorKind::NotFound
+                    );
+                    (trashed.id, durable_id)
                 });
                 root.with_active_root(|view| {
                     view.create_file_new(Path::new(original.as_str()), b"replacement")
@@ -2531,7 +2750,49 @@ mod tests {
                     assert!(matches!(reply, Reply::Changed { entry } if entry.id == id.to_string()));
                     assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
                     assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
-                    assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
+                    let (restored, restored_durable_id) =
+                        reopened.observe_durable_resource(&recovered).unwrap();
+                    assert_eq!(restored.id, id);
+                    assert_eq!(restored_durable_id, original_durable_id);
+                    assert_eq!(
+                        reopened
+                            .verify_durable_resource(&recovered, original_durable_id)
+                            .unwrap()
+                            .id,
+                        id
+                    );
+                    assert_eq!(
+                        reopened
+                            .verify_durable_resource(&original, original_durable_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict
+                    );
+                    assert_eq!(
+                        reopened.read_durable_file(&recovered, original_durable_id).unwrap(),
+                        b"original"
+                    );
+                    assert_eq!(
+                        reopened
+                            .read_durable_file(&original, original_durable_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict
+                    );
+                    let replacement =
+                        File::open(fixture_root.borrow().join(original.as_str())).unwrap();
+                    let mut record = [0; 17];
+                    assert_eq!(
+                        rustix::fs::fgetxattr(
+                            &replacement,
+                            "trusted.nagi.files.identity",
+                            &mut record[..],
+                        ),
+                        Err(rustix::io::Errno::NODATA)
+                    );
+                    let (_, replacement_durable_id) =
+                        reopened.observe_durable_resource(&original).unwrap();
+                    assert_ne!(replacement_durable_id, original_durable_id);
                     assert!(reopened.list_trash().unwrap().is_empty());
                 });
             },

@@ -981,14 +981,11 @@ fn files_entry_id_rejects_unknown_version_zero_and_wrong_length() {
     assert!(decode_files_entry_id(&record).is_err());
 }
 
-pub(super) fn durable_files_entry_id(
+fn open_files_identity_entry(
     root: &impl AsFd,
     relative: &Path,
     expected: FilesRootMetadata,
-) -> io::Result<(FilesRootMetadata, u128)> {
-    use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
-    use rustix::rand::{getrandom, GetRandomFlags};
-
+) -> io::Result<(OwnedFd, FilesRootMetadata)> {
     validate_files_path(relative, false)?;
     let mount_id = files_mount_id(root)?;
     if !matches!(
@@ -1018,16 +1015,39 @@ pub(super) fn durable_files_entry_id(
         return Err(io::ErrorKind::InvalidData.into());
     }
 
+    Ok((fd, actual))
+}
+
+fn read_files_entry_id(fd: &impl AsFd) -> io::Result<Option<u128>> {
     let mut stored = [0; FILES_ENTRY_ID_BYTES + 1];
-    let mut read = || -> io::Result<Option<u128>> {
-        match fgetxattr(&fd, FILES_ENTRY_ID_ATTRIBUTE, &mut stored[..]) {
-            Ok(count) => decode_files_entry_id(&stored[..count]).map(Some),
-            Err(Errno::NODATA) => Ok(None),
-            Err(Errno::RANGE) => Err(io::ErrorKind::InvalidData.into()),
-            Err(error) => Err(error.into()),
-        }
-    };
-    if let Some(id) = read()? {
+    match rustix::fs::fgetxattr(fd, FILES_ENTRY_ID_ATTRIBUTE, &mut stored[..]) {
+        Ok(count) => decode_files_entry_id(&stored[..count]).map(Some),
+        Err(Errno::NODATA) => Ok(None),
+        Err(Errno::RANGE) => Err(io::ErrorKind::InvalidData.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn open_verified_files_entry(
+    root: &impl AsFd,
+    relative: &Path,
+    expected: FilesRootMetadata,
+    id: u128,
+) -> io::Result<Option<(OwnedFd, FilesRootMetadata)>> {
+    let (fd, actual) = open_files_identity_entry(root, relative, expected)?;
+    Ok((read_files_entry_id(&fd)? == Some(id)).then_some((fd, actual)))
+}
+
+pub(super) fn durable_files_entry_id(
+    root: &impl AsFd,
+    relative: &Path,
+    expected: FilesRootMetadata,
+) -> io::Result<(FilesRootMetadata, u128)> {
+    use rustix::fs::{fsetxattr, XattrFlags};
+    use rustix::rand::{getrandom, GetRandomFlags};
+
+    let (fd, actual) = open_files_identity_entry(root, relative, expected)?;
+    if let Some(id) = read_files_entry_id(&fd)? {
         // A previous initializer may have written the attribute but failed
         // its sync. Do not publish that identity until this sync succeeds.
         fsync(&fd)?;
@@ -1042,7 +1062,7 @@ pub(super) fn durable_files_entry_id(
     let generated = decode_files_entry_id(&new_id)?;
     let id = match fsetxattr(&fd, FILES_ENTRY_ID_ATTRIBUTE, &new_id, XattrFlags::CREATE) {
         Ok(()) => generated,
-        Err(Errno::EXIST) => read()?.ok_or(io::ErrorKind::InvalidData)?,
+        Err(Errno::EXIST) => read_files_entry_id(&fd)?.ok_or(io::ErrorKind::InvalidData)?,
         Err(error) => return Err(error.into()),
     };
     fsync(&fd)?;
