@@ -623,7 +623,13 @@ fn around_caret(text: &str, caret: usize, room: i32) -> (usize, &str, &str) {
         caret -= 1;
     }
     let (before, after) = text.split_at(caret);
-    let ahead = width_of(after).min(room / 3);
+    let next_advance = after.chars().next().map_or(0, |next| glyph(next).advance);
+    // A wide character may need more than the usual share after the caret.
+    let ahead = if next_advance <= room {
+        width_of(after).min(room / 3).max(next_advance)
+    } else {
+        0
+    };
     let before = fitting_end(before, room - ahead);
     (caret, before, fitting_start(after, room - width_of(before)))
 }

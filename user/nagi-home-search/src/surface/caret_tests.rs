@@ -218,3 +218,10 @@ fn a_long_query_shows_the_text_on_both_sides_of_the_caret() {
         }
     }
 }
+
+#[test]
+fn a_wide_glyph_after_the_caret_is_visible_when_it_fits() {
+    let room = width_of("bbb");
+    assert_eq!(around_caret("ab検", 2, room), (2, "b", "検"));
+    assert_eq!(around_caret("ab検", 2, width_of("b")), (2, "b", ""));
+}
