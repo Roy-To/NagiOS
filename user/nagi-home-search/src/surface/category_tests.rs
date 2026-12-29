@@ -165,6 +165,7 @@ fn a_narrow_surface_shortens_the_name_or_leaves_the_strip_out() {
             let strip = find(&image, &start, ColorRole::TextPrimary).is_some();
             assert_eq!(strip, width >= 76, "{locale:?} {width}");
             assert_eq!(targets.categories.is_empty(), !strip, "{locale:?} {width}");
+            assert_eq!(targets.field.is_some(), width > 16, "{locale:?} {width}");
             // Exactly one of the field and the strip has the focus frame.
             let field = pixel(&image, 8, 25) == Some(rgba(ColorRole::Focus))
                 || pixel(&image, 8, 5) == Some(rgba(ColorRole::Focus));

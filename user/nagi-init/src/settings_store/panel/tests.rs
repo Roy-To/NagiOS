@@ -167,6 +167,38 @@ fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
 }
 
 #[test]
+fn settings_focus_wraps_within_currently_visible_rows() {
+    let mut panel = SettingsPanel::new(INITIAL);
+    let choices = ProfileChoices {
+        notification_focus: false,
+        notifications: false,
+        model: ModelPreference::Automatic,
+    };
+    assert_eq!(panel.on_key(press(INPUT_KEY_UP)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 6);
+    assert_eq!(panel.on_key(press(INPUT_KEY_TAB)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 0);
+
+    panel.show_profile_choices(Some(choices));
+    assert_eq!(panel.on_key(press(INPUT_KEY_UP)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 7);
+    assert_eq!(panel.on_key(press(INPUT_KEY_ENTER)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 0);
+    assert_eq!(panel.on_key(press(INPUT_KEY_UP)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), panel.rows().len() - 1);
+    assert_eq!(panel.on_key(press(INPUT_KEY_ENTER)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 7);
+
+    panel.show_profile_choices(None);
+    assert_eq!(panel.focus(), 6);
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 165),
+        SettingsAction::Ignored
+    );
+    assert_eq!(panel.on_key(press(INPUT_KEY_ENTER)), SettingsAction::Close);
+}
+
+#[test]
 fn reload_required_blocks_preference_writes() {
     let mut panel = SettingsPanel::new(INITIAL);
     panel.show_save_error(SettingsStatus::ReloadRequired);

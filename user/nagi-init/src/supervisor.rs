@@ -1063,6 +1063,39 @@ mod tests {
             }),
             Err(LaunchCommitError::RecordMismatch)
         ));
+        assert_eq!(registry.record_exit(files.process_id), Some(files));
+        let next_login = registry
+            .record_launch(login.process_id, login_app, PLACEMENT)
+            .unwrap();
+        let next_files = registry
+            .record_launch(files.process_id, files_app, PLACEMENT)
+            .unwrap();
+        assert_ne!(next_login, login);
+        assert_ne!(next_files, files);
+        let next_consent = FilesSearchConsentState::default();
+        assert!(!next_consent.allowed());
+        next_consent.request();
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &next_login, &files, || {
+                panic!("retired Files reached the commit after PID reuse")
+            }),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &login, &next_files, || {
+                panic!("retired Login reached the new Files commit after PID reuse")
+            }),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+        assert!(next_consent.pending());
+        assert!(commit_files_search_consent_in_registry(
+            &registry,
+            &next_login,
+            &next_files,
+            || { next_consent.allow_once() }
+        )
+        .is_ok());
+        assert!(next_consent.allowed());
     }
 
     #[test]
