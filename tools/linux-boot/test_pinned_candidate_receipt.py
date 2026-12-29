@@ -99,6 +99,32 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(receipt["sdk_sample"], sample)
             self.assertFalse(receipt["release_accepted"])
 
+            current = directory / "current"
+            current.mkdir()
+            begin(current, source, "2" * 40, 131, 1)
+            package = {
+                "signed_package_sha256": installed["signed_package_sha256"],
+                "executable_sha256": installed["executable_sha256"],
+            }
+            for records in (
+                None,
+                {},
+                {"hello-nagi-dev.xapp": {**package, "signed_package_sha256": "d" * 64}},
+                {"hello-nagi-dev.xapp": {**package, "executable_sha256": "d" * 64}},
+            ):
+                with self.subTest(records=records), self.assertRaisesRegex(
+                    ValueError, "SDK sample evidence differs from its System build record"
+                ):
+                    complete(current, 131, 1, "success", {**build, "system_packages": records},
+                             {"sdk-sample": flow}, pins, sdk_sample=True)
+                self.assertFalse((current / "completed.json").exists())
+            records = {"hello-nagi-dev.xapp": package}
+            current_receipt = complete(
+                current, 131, 1, "success", {**build, "system_packages": records},
+                {"sdk-sample": flow}, pins, sdk_sample=True,
+            )
+            self.assertEqual(current_receipt["sdk_sample"], receipt["sdk_sample"])
+
     def test_notification_completion_requires_only_the_fixed_public_evidence(self):
         from main_image_evidence import BUNDLE_FILES
 

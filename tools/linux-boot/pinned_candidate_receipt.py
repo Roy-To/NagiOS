@@ -11,7 +11,7 @@ from main_image_evidence import (
     require_profile_settings,
 )
 
-from package_inventory_observation import require_inventory_readback
+from package_inventory_observation import SDK_SAMPLE_PACKAGE, require_inventory_readback
 
 ARTIFACTS = {*BUNDLE_FILES, "init"}
 OUTCOMES = ("success", "failed")
@@ -138,6 +138,11 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                     or sample["executable_sha256"] != build.get("sdk_sample_executable_sha256")
                     or sample["no_undeclared_grant"] is not True or sample["retired"] is not True):
                 raise ValueError("SDK sample evidence does not match the installed and retired executable")
+            if "system_packages" in build:
+                packages = build["system_packages"]
+                sample_digests = {key: sample[key] for key in ("signed_package_sha256", "executable_sha256")}
+                if not isinstance(packages, dict) or packages.get(f"{SDK_SAMPLE_PACKAGE}.xapp") != sample_digests:
+                    raise ValueError("SDK sample evidence differs from its System build record")
             receipt.update(scope=result["scope"], boot_media=result["boot_media"],
                            guest_flows={"sdk-sample": True}, sdk_sample=sample)
         write(directory / "completed.json", receipt)
