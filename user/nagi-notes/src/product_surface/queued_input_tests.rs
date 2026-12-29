@@ -291,7 +291,7 @@ fn queued(view: &mut NotesProductView, codes: &[u16]) -> Vec<Option<String>> {
                 sequence: 1,
                 kind,
             };
-            sender.send(Ok(Some(event))).unwrap();
+            sender.send(Ok(Some(event.into()))).unwrap();
         }
     }
     sender.send(Ok(None)).unwrap();

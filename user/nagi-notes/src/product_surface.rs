@@ -83,7 +83,21 @@ const INPUT_QUEUE_CAPACITY: usize = 32;
 /// The most keys taken into one frame, so that text shows while typing goes on.
 const MAX_KEYS_PER_FRAME: usize = 32;
 
-type InputMessage = io::Result<Option<SurfaceInputEvent>>;
+struct ReceivedInput {
+    event: SurfaceInputEvent,
+    received_at: Instant,
+}
+
+impl From<SurfaceInputEvent> for ReceivedInput {
+    fn from(event: SurfaceInputEvent) -> Self {
+        Self {
+            event,
+            received_at: Instant::now(),
+        }
+    }
+}
+
+type InputMessage = io::Result<Option<ReceivedInput>>;
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
 /// Without a canonical provider this stays visibly unavailable and never
@@ -168,7 +182,10 @@ fn run_surface_session(
     let reader = thread::Builder::new()
         .name("nagi-notes-surface-input".to_owned())
         .spawn(move || loop {
-            let message = input.receive_input_event().map_err(surface_error);
+            let message = input
+                .receive_input_event()
+                .map(|event| event.map(ReceivedInput::from))
+                .map_err(surface_error);
             let terminal = !matches!(message, Ok(Some(_)));
             if sender.send(message).is_err() || terminal {
                 return;
@@ -213,8 +230,19 @@ fn drive_surface(
     view: &mut NotesProductView,
     events: &Receiver<InputMessage>,
     now: impl Fn() -> Instant,
-    mut draw: impl FnMut(&mut NotesProductView) -> io::Result<()>,
+    mut present: impl FnMut(&mut NotesProductView) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut draw = |view: &mut NotesProductView| -> io::Result<()> {
+        present(view)?;
+        if let Some(restore) = &mut view.revision_restore {
+            if restore.shown {
+                restore.presented_at.get_or_insert_with(&now);
+            } else {
+                restore.presented_at = None;
+            }
+        }
+        Ok(())
+    };
     draw(view)?;
     let mut undrawn_keys = 0;
     loop {
@@ -248,9 +276,31 @@ fn drive_surface(
                 Err(TryRecvError::Disconnected) => None,
             }
         };
-        let Some(event) = message.transpose()?.flatten() else {
+        let Some(ReceivedInput { event, received_at }) = message.transpose()?.flatten() else {
             return Ok(());
         };
+        // Queued confirmation must not authorize a question that was not
+        // yet presented when the input reader received it.
+        if let Some(restore) = &view.revision_restore {
+            let may_confirm = matches!(
+                event.kind,
+                SurfaceInputKind::Key {
+                    code: INPUT_KEY_ENTER | INPUT_KEY_KEYPAD_ENTER,
+                    pressed: true,
+                } | SurfaceInputKind::PointerButton {
+                    button: SURFACE_PRIMARY_BUTTON,
+                    pressed: true,
+                    ..
+                }
+            );
+            if may_confirm
+                && !restore
+                    .presented_at
+                    .is_some_and(|shown| received_at > shown)
+            {
+                continue;
+            }
+        }
         let types_text = view.only_types_text(event);
         if undrawn_keys > 0 && !types_text {
             draw(view)?;
@@ -371,6 +421,7 @@ struct RevisionRestore {
     preview: NoteDocument,
     expected_revision: u64,
     shown: bool,
+    presented_at: Option<Instant>,
 }
 
 struct NotesProductView {
@@ -1006,6 +1057,7 @@ impl NotesProductView {
                     preview,
                     expected_revision: current.revision,
                     shown: false,
+                    presented_at: None,
                 });
                 ProductInputOutcome::Refresh
             }
@@ -3371,7 +3423,16 @@ mod tests {
         check_previous_revision_restore(true);
     }
 
+    #[test]
+    fn queued_restore_confirmation_requires_input_received_after_presentation() {
+        check_previous_revision_restore_input(false, true);
+    }
+
     fn check_previous_revision_restore(reply_unknown: bool) {
+        check_previous_revision_restore_input(reply_unknown, false);
+    }
+
+    fn check_previous_revision_restore_input(reply_unknown: bool, queued: bool) {
         use super::INPUT_KEY_PREVIOUS_REVISION;
         use crate::owner_channel::{self as wire, OwnerChannelNoteStore, Reply, Request};
         let (app, mut owner) = UnixStream::pair().unwrap();
@@ -3416,18 +3477,74 @@ mod tests {
             };
             wire::write_reply(&mut owner, &reply).unwrap();
         });
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_PREVIOUS_REVISION, true)),
+        let outcome = if queued {
+            let clock = std::time::Instant::now();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            for (code, received_at) in [
+                (
+                    INPUT_KEY_PREVIOUS_REVISION,
+                    clock - std::time::Duration::from_millis(2),
+                ),
+                (INPUT_KEY_ENTER, clock - std::time::Duration::from_millis(1)),
+            ] {
+                sender
+                    .send(Ok(Some(super::ReceivedInput {
+                        event: key(code, true),
+                        received_at,
+                    })))
+                    .unwrap();
+            }
+            drop(sender);
+            let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+            let mut frames = 0;
+            super::drive_surface(
+                &mut view,
+                &receiver,
+                || clock,
+                |view| {
+                    frames += 1;
+                    view.draw(&mut canvas);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(frames, 2);
+            assert!(view.revision_restore.is_some());
+            assert_eq!(store.load(id).unwrap().unwrap().revision, 2);
+
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender
+                .send(Ok(Some(super::ReceivedInput {
+                    event: key(INPUT_KEY_ENTER, true),
+                    received_at: clock + std::time::Duration::from_millis(1),
+                })))
+                .unwrap();
+            drop(sender);
+            super::drive_surface(
+                &mut view,
+                &receiver,
+                || clock,
+                |view| {
+                    view.draw(&mut canvas);
+                    Ok(())
+                },
+            )
+            .unwrap();
             ProductInputOutcome::Refresh
-        );
-        assert_eq!(
-            view.apply_input(key(INPUT_KEY_ENTER, true)),
-            ProductInputOutcome::Unchanged
-        );
-        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
-        view.draw(&mut canvas);
-        assert!(view.revision_restore.as_ref().unwrap().shown);
-        let outcome = view.apply_input(key(INPUT_KEY_ENTER, true));
+        } else {
+            assert_eq!(
+                view.apply_input(key(INPUT_KEY_PREVIOUS_REVISION, true)),
+                ProductInputOutcome::Refresh
+            );
+            assert_eq!(
+                view.apply_input(key(INPUT_KEY_ENTER, true)),
+                ProductInputOutcome::Unchanged
+            );
+            let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+            view.draw(&mut canvas);
+            assert!(view.revision_restore.as_ref().unwrap().shown);
+            view.apply_input(key(INPUT_KEY_ENTER, true))
+        };
         thread.join().unwrap();
         let saved = store.load(id).unwrap().unwrap();
         assert_eq!((saved.revision, saved.title.as_str()), (3, "Old title"));
@@ -3932,8 +4049,10 @@ mod tests {
         let original = store.commit(&original, 0).unwrap();
         let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
-        sender.send(Ok(Some(key(INPUT_KEY_TAB, true)))).unwrap();
-        sender.send(Ok(Some(key(30, true)))).unwrap();
+        sender
+            .send(Ok(Some(key(INPUT_KEY_TAB, true).into())))
+            .unwrap();
+        sender.send(Ok(Some(key(30, true).into()))).unwrap();
         let mut sender = Some(sender);
         let start = std::time::Instant::now();
         super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
