@@ -35,6 +35,10 @@ on:
         description: Verify Profile Settings before and after the same-Data reboot
         default: false
         type: boolean
+      home_notification_display:
+        description: Verify localized Home notifications with both input routes
+        default: false
+        type: boolean
       notification_reboot:
         description: Run only the two-boot notification flow on one synthetic Data image
         default: false
@@ -65,6 +69,7 @@ jobs:
       PACKAGE_BOOTSTRAP_RECOVERY: ${{ inputs.package_bootstrap_recovery }}
       PROFILE_SETTINGS: ${{ inputs.profile_settings }}
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
+      HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -83,6 +88,9 @@ jobs:
             [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]]
             [[ "$FILES_SEARCH_CONSENT" != true && "$FILES_DELETE_CONFIRMATION" != true ]]
             [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]]
+          fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then
+            [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]]
           fi
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -139,6 +147,7 @@ jobs:
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
@@ -170,6 +179,7 @@ jobs:
           fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
@@ -186,6 +196,7 @@ jobs:
           fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
       - name: Verify Files duplicate and move on Data
@@ -249,6 +260,7 @@ jobs:
           args=()
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
+          if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
