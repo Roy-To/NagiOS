@@ -199,6 +199,7 @@ fn serve(
         last_attempt: None,
     };
     let mut index_hints: Option<BTreeMap<Location, DurableResourceId>> = None;
+    let mut last_index_hint_attempt = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -348,9 +349,9 @@ fn serve(
         }
         if eligible_search && search_results && index_hints.is_none() {
             // Load optional hints only after the existing reply is sent.
-            // A queued request takes priority, and late hints are discarded.
+            // Skipped or discarded reads leave the hint cache unloaded.
             let pending = || channel_has_input(channel).unwrap_or(true);
-            let hints = load_idle_search_hints(pending, Instant::now, || {
+            let load = || {
                 let owner = root.owner_only_scope();
                 let read = session.as_app_session().with_live_session_effect(|| {
                     check_child()?;
@@ -367,8 +368,9 @@ fn serve(
                         .map_err(|_| revoked())?
                 });
                 read.ok().and_then(Result::ok)
-            });
-            index_hints = Some(hints.unwrap_or_default());
+            };
+            index_hints =
+                load_idle_search_hints(&mut last_index_hint_attempt, pending, Instant::now, load);
         }
         if eligible_search
             && !channel_has_input(channel).unwrap_or(true)
@@ -401,12 +403,14 @@ fn serve(
             index_refresh.finish(&result);
             if result.is_ok() {
                 index_hints = None;
+                last_index_hint_attempt = None;
             }
         }
     }
 }
 
 fn load_idle_search_hints<T>(
+    last_attempt: &mut Option<Instant>,
     input_pending: impl Fn() -> bool,
     now: impl Fn() -> Instant,
     load: impl FnOnce() -> Option<T>,
@@ -414,7 +418,12 @@ fn load_idle_search_hints<T>(
     if input_pending() {
         return None;
     }
-    let deadline = now() + INDEX_HINT_BUDGET;
+    let started = now();
+    if last_attempt.is_some_and(|last| started.duration_since(last) < INDEX_REFRESH_INTERVAL) {
+        return None;
+    }
+    *last_attempt = Some(started);
+    let deadline = started + INDEX_HINT_BUDGET;
     let hints = load()?;
     (now() < deadline && !input_pending()).then_some(hints)
 }
@@ -711,42 +720,51 @@ mod tests {
     fn files_index_hints_yield_to_queued_input_and_discard_late_reads() {
         use std::cell::Cell;
 
-        let time = Cell::new(Instant::now());
+        let start = Instant::now();
+        let time = Cell::new(start);
         let pending = Cell::new(true);
-        let called = Cell::new(false);
-        let read = || {
+        let attempts = Cell::new(0);
+        let mut last_attempt = None;
+        let mut read = |load: &dyn Fn() -> Option<u32>| {
             load_idle_search_hints(
+                &mut last_attempt,
                 || pending.get(),
                 || time.get(),
                 || {
-                    called.set(true);
-                    time.set(time.get() + INDEX_HINT_BUDGET);
-                    Some(42)
+                    attempts.set(attempts.get() + 1);
+                    load()
                 },
             )
         };
-        assert_eq!(read(), None);
-        assert!(!called.get());
+
+        assert_eq!(read(&|| Some(42)), None);
+        assert_eq!(attempts.get(), 0);
 
         pending.set(false);
-        assert_eq!(read(), None);
-        assert!(called.get());
+        assert_eq!(
+            read(&|| {
+                time.set(start + INDEX_HINT_BUDGET);
+                Some(42)
+            }),
+            None,
+        );
+        assert_eq!(read(&|| Some(42)), None);
+        assert_eq!(attempts.get(), 1);
 
+        time.set(start + INDEX_REFRESH_INTERVAL);
         assert_eq!(
-            load_idle_search_hints(
-                || pending.get(),
-                || time.get(),
-                || {
-                    pending.set(true);
-                    Some(42)
-                }
-            ),
-            None
+            read(&|| {
+                pending.set(true);
+                Some(42)
+            }),
+            None,
         );
-        assert_eq!(
-            load_idle_search_hints(|| false, || time.get(), || Some(42)),
-            Some(42)
-        );
+        assert_eq!(attempts.get(), 2);
+
+        pending.set(false);
+        time.set(start + INDEX_REFRESH_INTERVAL * 2);
+        assert_eq!(read(&|| Some(42)), Some(42));
+        assert_eq!(attempts.get(), 3);
     }
 
     #[test]
