@@ -16,6 +16,12 @@ inside the issued root, confirms the opened identity and Data mount, and sets
 the attribute exclusively. A caller racing the assignment reads the winning
 value. Sync the opened entry before returning its identifier. A malformed or
 unknown record is an error. Links and unsupported entry types are ineligible.
+The Files service returns metadata and the durable identity from this one
+observation of an opened entry, under its existing Read check. It does not
+accept a legacy FileEntry or convert an old device/inode key into a durable
+identity. A future Open operation must verify the supplied durable identifier
+against an existing persisted value without assigning one to a replacement.
+
 The owner needs to demonstrate access with its current privileges on the
 product Data mount before this is connected. This design adds no privileges.
 

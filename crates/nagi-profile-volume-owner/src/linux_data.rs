@@ -985,7 +985,7 @@ pub(super) fn durable_files_entry_id(
     root: &impl AsFd,
     relative: &Path,
     expected: FilesRootMetadata,
-) -> io::Result<u128> {
+) -> io::Result<(FilesRootMetadata, u128)> {
     use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
     use rustix::rand::{getrandom, GetRandomFlags};
 
@@ -1031,7 +1031,7 @@ pub(super) fn durable_files_entry_id(
         // A previous initializer may have written the attribute but failed
         // its sync. Do not publish that identity until this sync succeeds.
         fsync(&fd)?;
-        return Ok(id);
+        return Ok((actual, id));
     }
 
     let mut new_id = [0; FILES_ENTRY_ID_BYTES];
@@ -1046,7 +1046,7 @@ pub(super) fn durable_files_entry_id(
         Err(error) => return Err(error.into()),
     };
     fsync(&fd)?;
-    Ok(id)
+    Ok((actual, id))
 }
 
 pub(super) fn create_files_file(

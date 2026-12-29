@@ -252,13 +252,12 @@ pub trait FilesystemProvider {
         Ok(page)
     }
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError>;
-    /// Resolves a durable owner identity for the observed entry. Providers
-    /// without a persistent owner must not substitute their transient ID.
-    fn durable_resource_id(
+    /// Observe current metadata and its durable identity in the same owner
+    /// operation. Preview providers cannot substitute a transient identity.
+    fn observe_durable_resource(
         &self,
         location: &Location,
-        _expected: ResourceId,
-    ) -> Result<DurableResourceId, FilesError> {
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
     }
     fn verify_resource(
