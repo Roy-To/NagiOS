@@ -120,12 +120,19 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
     draw_with_targets(frame, width, height, None).0
 }
 
+#[derive(Default)]
+pub(crate) struct SearchTargets {
+    pub(crate) rows: Vec<RowTarget<u64>>,
+    pub(crate) categories: Vec<CategoryTarget>,
+    pub(crate) footer: Option<FooterTarget>,
+}
+
 pub(crate) fn draw_with_targets(
     frame: &SearchFrame,
     width: u16,
     height: u16,
     close_label: Option<&str>,
-) -> (SearchImage, Vec<RowTarget<u64>>, Option<FooterTarget>) {
+) -> (SearchImage, SearchTargets) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -155,10 +162,10 @@ pub(crate) fn draw_with_targets(
     draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
 
     let mut bottom = surface_height;
-    let mut close_target = None;
+    let mut targets = SearchTargets::default();
     if show_keys {
         bottom -= keys_height;
-        close_target = close_label
+        targets.footer = close_label
             .and_then(|label| draw_footer_button(&mut canvas, &keys, bottom, text_width, label));
         draw_keys(&mut canvas, &keys, bottom);
     }
@@ -171,7 +178,7 @@ pub(crate) fn draw_with_targets(
         }
     }
     if show_strip {
-        draw_strip(&mut canvas, frame, y, text_width);
+        draw_strip(&mut canvas, frame, y, text_width, &mut targets.categories);
         y += STRIP_HEIGHT;
     }
     // Problems go above the results but leave room for one of them.
@@ -190,9 +197,8 @@ pub(crate) fn draw_with_targets(
         ColorRole::Danger,
     );
     let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
-    let mut targets = Vec::new();
     let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |index, top| {
-        targets.push(RowTarget {
+        targets.rows.push(RowTarget {
             id: frame.rows[index].result_id,
             top,
             width: text_width,
@@ -206,7 +212,6 @@ pub(crate) fn draw_with_targets(
             shows_selection,
         },
         targets,
-        close_target,
     )
 }
 
@@ -235,7 +240,13 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focu
 
 /// Draws the categories on one line. Where they do not all fit, the line starts
 /// late enough to show the selected one, and marks tell where the others are.
-fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
+fn draw_strip(
+    canvas: &mut Canvas,
+    frame: &SearchFrame,
+    y: i32,
+    width: i32,
+    targets: &mut Vec<CategoryTarget>,
+) {
     let tabs = &frame.categories;
     let tab_width = |tab: &CategoryTab| width_of(&tab.label) + 2 * TAB_PADDING;
     let selected = tabs.iter().position(|tab| tab.selected).unwrap_or(0);
@@ -277,7 +288,30 @@ fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
             canvas.frame(x, y, label_width, STRIP_HEIGHT - 2, border);
         }
         canvas.text(x + TAB_PADDING, text_y, &label, color);
+        targets.push(CategoryTarget {
+            category: tab.category,
+            left: x,
+            top: y,
+            width: label_width,
+        });
         x += label_width;
+    }
+}
+
+/// One tab actually drawn in the last Search frame.
+#[cfg_attr(not(all(unix, feature = "linux-product-entry")), allow(dead_code))]
+pub(crate) struct CategoryTarget {
+    pub(crate) category: Option<SearchCategory>,
+    left: i32,
+    top: i32,
+    width: i32,
+}
+
+#[cfg(all(unix, feature = "linux-product-entry"))]
+impl CategoryTarget {
+    pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
+        (self.left..self.left + self.width).contains(&i32::from(x))
+            && (self.top..self.top + STRIP_HEIGHT - 2).contains(&i32::from(y))
     }
 }
 
