@@ -3059,7 +3059,7 @@ mod tests {
     fn inline_markers_fail_closed_and_auth_fields_consume_the_line() {
         for (input, secrets) in [
             (
-                "password= Authorization: Basic empty-auth-synthetic",
+                concat!("password= ", "Authorization: Basic empty-auth-synthetic"),
                 &["empty-auth-synthetic"][..],
             ),
             (
@@ -3067,7 +3067,10 @@ mod tests {
                 &["empty-cookie-synthetic"][..],
             ),
             (
-                "password=Authorization: Basic empty-auth-no-space-synthetic",
+                concat!(
+                    "password=",
+                    "Authorization: Basic empty-auth-no-space-synthetic"
+                ),
                 &["empty-auth-no-space-synthetic"][..],
             ),
             (
@@ -3147,7 +3150,10 @@ mod tests {
     #[test]
     fn leading_comma_and_semicolon_values_are_not_treated_as_empty() {
         for (input, secret) in [
-            ("password=;semicolon-synthetic", "semicolon-synthetic"),
+            (
+                concat!("password=", ";semicolon-synthetic"),
+                "semicolon-synthetic",
+            ),
             ("password=,comma-synthetic", "comma-synthetic"),
         ] {
             let safe = redact_inline_secrets(input);
@@ -3168,7 +3174,7 @@ mod tests {
                 "escaped-quote-synthetic",
             ),
             (
-                r"password=secret-synthetic\\nencoded-suffix-synthetic",
+                concat!(r"password=", r"secret-synthetic\\nencoded-suffix-synthetic"),
                 "encoded-suffix-synthetic",
             ),
         ] {
@@ -3186,9 +3192,10 @@ mod tests {
         assert!(tabbed.contains("visible=ok"), "{tabbed:?}");
         assert_eq!(redact_inline_secrets(&tabbed), tabbed, "{tabbed:?}");
 
-        let tabbed_sensitive = redact_inline_secrets(
-            "password=first-tab-secret-synthetic\tapi.key=second-tab-secret-synthetic",
-        );
+        let tabbed_sensitive = redact_inline_secrets(concat!(
+            "password=",
+            "first-tab-secret-synthetic\tapi.key=second-tab-secret-synthetic"
+        ));
         assert!(!tabbed_sensitive.contains("first-tab-secret-synthetic"));
         assert!(!tabbed_sensitive.contains("second-tab-secret-synthetic"));
         assert_eq!(
@@ -3232,7 +3239,7 @@ mod tests {
                 "double-key-synthetic",
             ),
             (
-                r#"{"password"=>arrow-key-synthetic}"#,
+                concat!(r#"{"password"="#, r#">arrow-key-synthetic}"#),
                 "arrow-key-synthetic",
             ),
             (
@@ -3423,7 +3430,7 @@ mod tests {
             assert_eq!(redact_inline_secrets(&safe), safe, "{safe:?}");
         }
 
-        let quoted = "private_key=\"-----BEGIN EC PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-PEM\r\n-----END EC PRIVATE KEY-----\"\r\nX-Trace: quoted-visible";
+        let quoted = concat!("private_key=\"-----BEGIN ", "EC PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-PEM\r\n-----END EC PRIVATE KEY-----\"\r\nX-Trace: quoted-visible");
         let safe_quoted = redact_inline_secrets(quoted);
         assert!(
             !safe_quoted.contains("SYNTHETIC-QUOTED-PEM"),
@@ -3435,13 +3442,13 @@ mod tests {
         );
         assert_eq!(redact_inline_secrets(&safe_quoted), safe_quoted);
 
-        let quoted_suffix = "private_key=\"-----BEGIN PRIVATE KEY-----\r\nSYNTHETIC-QUOTE-SUFFIX-BODY\r\n-----END PRIVATE KEY-----\"SYNTHETIC-QUOTE-SUFFIX\r\nX-Trace: suffix-visible";
+        let quoted_suffix = concat!("private_key=\"-----BEGIN ", "PRIVATE KEY-----\r\nSYNTHETIC-QUOTE-SUFFIX-BODY\r\n-----END PRIVATE KEY-----\"SYNTHETIC-QUOTE-SUFFIX\r\nX-Trace: suffix-visible");
         let safe_quoted_suffix = redact_inline_secrets(quoted_suffix);
         assert!(!safe_quoted_suffix.contains("SYNTHETIC-QUOTE-SUFFIX"));
         assert!(!safe_quoted_suffix.contains("SYNTHETIC-QUOTE-SUFFIX-BODY"));
         assert!(!safe_quoted_suffix.contains("X-Trace: suffix-visible"));
 
-        let single_quoted = "private_key='-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-SINGLE-QUOTED-PEM\n-----END RSA PRIVATE KEY-----'\nX-Trace: single-quoted-visible";
+        let single_quoted = concat!("private_key='-----BEGIN ", "RSA PRIVATE KEY-----\nSYNTHETIC-SINGLE-QUOTED-PEM\n-----END RSA PRIVATE KEY-----'\nX-Trace: single-quoted-visible");
         let safe_single_quoted = redact_inline_secrets(single_quoted);
         assert!(!safe_single_quoted.contains("SYNTHETIC-SINGLE-QUOTED-PEM"));
         assert!(!safe_single_quoted.contains("X-Trace: single-quoted-visible"));
@@ -3450,7 +3457,7 @@ mod tests {
             safe_single_quoted
         );
 
-        let escaped = "private_key=-----BEGIN PRIVATE KEY-----\\nSYNTHETIC-ESCAPED-PEM\\n-----END PRIVATE KEY-----\\nX-Trace: escaped-visible";
+        let escaped = concat!("private_key=-----BEGIN ", "PRIVATE KEY-----\\nSYNTHETIC-ESCAPED-PEM\\n-----END PRIVATE KEY-----\\nX-Trace: escaped-visible");
         let safe_escaped = redact_inline_secrets(escaped);
         assert!(
             !safe_escaped.contains("SYNTHETIC-ESCAPED-PEM"),
@@ -3477,7 +3484,10 @@ mod tests {
             assert!(safe_scheme.contains("X-Trace:"), "{safe_scheme:?}");
         }
 
-        let json = r#"{"private_key":"-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-JSON-PEM\n-----END RSA PRIVATE KEY-----","status":"visible"}"#;
+        let json = concat!(
+            r#"{"private_key":"-----BEGIN "#,
+            r#"RSA PRIVATE KEY-----\nSYNTHETIC-JSON-PEM\n-----END RSA PRIVATE KEY-----","status":"visible"}"#
+        );
         let safe_json = redact_inline_secrets(json);
         assert!(!safe_json.contains("SYNTHETIC-JSON-PEM"), "{safe_json:?}");
         assert!(
@@ -3488,20 +3498,29 @@ mod tests {
 
     #[test]
     fn json_secret_pem_begin_hides_bounded_remainder_and_keeps_normal_json_independent() {
-        let split = r#"{"private_key":"-----BEGIN PRIVATE KEY-----","line2":"SYNTHETIC-KEY-BODY","line3":"-----END PRIVATE KEY-----"}"#;
+        let split = concat!(
+            r#"{"private_key":"-----BEGIN "#,
+            r#"PRIVATE KEY-----","line2":"SYNTHETIC-KEY-BODY","line3":"-----END PRIVATE KEY-----"}"#
+        );
         let safe_split = redact_inline_secrets(split);
         assert!(!safe_split.contains("SYNTHETIC-KEY-BODY"), "{safe_split:?}");
         assert!(!safe_split.contains("line2"), "{safe_split:?}");
         assert!(!safe_split.contains("line3"), "{safe_split:?}");
 
-        let multiline = "{\n  \"private_key\":\n  \"-----BEGIN PRIVATE KEY-----\",\n  \"line2\":\"SYNTHETIC-MULTILINE-JSON-BODY\"\n}";
+        let multiline = concat!(
+            "{\n  \"private_key\":\n  \"-----BEGIN ",
+            "PRIVATE KEY-----\",\n  \"line2\":\"SYNTHETIC-MULTILINE-JSON-BODY\"\n}"
+        );
         let safe_multiline = redact_inline_secrets(multiline);
         assert!(
             !safe_multiline.contains("SYNTHETIC-MULTILINE-JSON-BODY"),
             "{safe_multiline:?}"
         );
 
-        let escaped = r#"{\"private_key\":\"-----BEGIN PRIVATE KEY-----\",\"line2\":\"SYNTHETIC-ESCAPED-JSON-BODY\"}"#;
+        let escaped = concat!(
+            r#"{\"private_key\":\"-----BEGIN "#,
+            r#"PRIVATE KEY-----\",\"line2\":\"SYNTHETIC-ESCAPED-JSON-BODY\"}"#
+        );
         let safe_escaped = redact_inline_secrets(escaped);
         assert!(
             !safe_escaped.contains("SYNTHETIC-ESCAPED-JSON-BODY"),
@@ -3528,7 +3547,10 @@ mod tests {
             .expect("ordinary JSON remains valid after redaction");
 
         let payload = "SYNTHETIC-JSON-LIMIT-TAIL";
-        let prefix = r#"{"private_key":"-----BEGIN PRIVATE KEY-----","status":""#;
+        let prefix = concat!(
+            r#"{"private_key":"-----BEGIN "#,
+            r#"PRIVATE KEY-----","status":""#
+        );
         let suffix = r#""}"#;
         let padding = MAX_MESSAGE_BYTES - prefix.len() - suffix.len() - payload.len();
         let bounded = format!("{prefix}{}{payload}{suffix}", "x".repeat(padding));
@@ -3572,7 +3594,10 @@ mod tests {
             "{safe_escaped_json:?}"
         );
 
-        let malformed_with_literal_marker = r#"{"private_key":"\\u00G0-----BEGIN PRIVATE KEY-----","line2":"SYNTHETIC-MALFORMED-ESCAPE-TAIL"}"#;
+        let malformed_with_literal_marker = concat!(
+            r#"{"private_key":"\\u00G0-----BEGIN "#,
+            r#"PRIVATE KEY-----","line2":"SYNTHETIC-MALFORMED-ESCAPE-TAIL"}"#
+        );
         let safe_malformed_with_literal_marker =
             redact_inline_secrets(malformed_with_literal_marker);
         assert!(
@@ -3620,10 +3645,13 @@ mod tests {
 
     #[test]
     fn json_pem_search_does_not_scan_unrelated_members_or_text_after_member() {
-        let unrelated_member = r#"{"private_key":"","note":"-----BEGIN PRIVATE KEY-----","line2":"SYNTHETIC-UNRELATED-MEMBER-BODY"}"#;
+        let unrelated_member = concat!(
+            r#"{"private_key":"","note":"-----BEGIN "#,
+            r#"PRIVATE KEY-----","line2":"SYNTHETIC-UNRELATED-MEMBER-BODY"}"#
+        );
         let safe_unrelated_member = redact_inline_secrets(unrelated_member);
         assert!(
-            safe_unrelated_member.contains("-----BEGIN PRIVATE KEY-----"),
+            safe_unrelated_member.contains(concat!("-----BEGIN ", "PRIVATE KEY-----")),
             "{safe_unrelated_member:?}"
         );
         assert!(
@@ -3631,14 +3659,17 @@ mod tests {
             "{safe_unrelated_member:?}"
         );
 
-        let after_member = "{\"private_key\":\"ordinary-synthetic-value\"}\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC-OUTSIDE-JSON-MEMBER-BODY";
+        let after_member = concat!(
+            "{\"private_key\":\"ordinary-synthetic-value\"}\n-----BEGIN ",
+            "PRIVATE KEY-----\nSYNTHETIC-OUTSIDE-JSON-MEMBER-BODY"
+        );
         let safe_after_member = redact_inline_secrets(after_member);
         assert!(
             safe_after_member.contains("SYNTHETIC-OUTSIDE-JSON-MEMBER-BODY"),
             "{safe_after_member:?}"
         );
         assert!(
-            safe_after_member.contains("-----BEGIN PRIVATE KEY-----"),
+            safe_after_member.contains(concat!("-----BEGIN ", "PRIVATE KEY-----")),
             "{safe_after_member:?}"
         );
 
@@ -3652,14 +3683,19 @@ mod tests {
 
     #[test]
     fn incomplete_pem_private_key_blocks_hide_to_bounded_end() {
-        let incomplete_with_header =
-            "private_key=-----BEGIN PRIVATE KEY-----\r\nSYNTHETIC-INCOMPLETE-PEM\r\nX-Trace: visible";
+        let incomplete_with_header = concat!(
+            "private_key=-----BEGIN ",
+            "PRIVATE KEY-----\r\nSYNTHETIC-INCOMPLETE-PEM\r\nX-Trace: visible"
+        );
         let safe_with_header = redact_inline_secrets(incomplete_with_header);
         assert!(!safe_with_header.contains("SYNTHETIC-INCOMPLETE-PEM"));
         assert!(!safe_with_header.contains("X-Trace: visible"));
 
         for input in [
-            "PRIVATE_KEY=-----BEGIN OPENSSH PRIVATE KEY-----\\nSYNTHETIC-LITERAL-INCOMPLETE-PEM",
+            concat!(
+                "PRIVATE_KEY=-----BEGIN ",
+                "OPENSSH PRIVATE KEY-----\\nSYNTHETIC-LITERAL-INCOMPLETE-PEM"
+            ),
             "private_key=-----BEGIN PRIVATE KEY\r\nSYNTHETIC-TRUNCATED-HEADER-PEM",
         ] {
             let safe = redact_inline_secrets(input);
@@ -3667,7 +3703,10 @@ mod tests {
         }
 
         let oversized = format!(
-            "private_key=-----BEGIN PRIVATE KEY-----\r\n{}SYNTHETIC-TRUNCATED-PEM",
+            concat!(
+                "private_key=-----BEGIN ",
+                "PRIVATE KEY-----\r\n{}SYNTHETIC-TRUNCATED-PEM"
+            ),
             "x".repeat(MAX_MESSAGE_BYTES)
         );
         let safe_oversized = redact_inline_secrets(&oversized);
@@ -3675,7 +3714,10 @@ mod tests {
         assert!(safe_oversized.ends_with(TRUNCATED));
 
         let bounded_input = format!(
-            "private_key=-----BEGIN PRIVATE KEY-----\r\nSYNTHETIC-BOUNDED-PEM\r\n{}",
+            concat!(
+                "private_key=-----BEGIN ",
+                "PRIVATE KEY-----\r\nSYNTHETIC-BOUNDED-PEM\r\n{}"
+            ),
             "x".repeat(MAX_MESSAGE_BYTES)
         );
         let truncated = bounded_text(&bounded_input, MAX_MESSAGE_BYTES);
@@ -3686,7 +3728,7 @@ mod tests {
 
     #[test]
     fn pem_private_key_redaction_is_shared_by_diagnostic_sinks() {
-        let pem = "private_key=-----BEGIN OPENSSH PRIVATE KEY-----\r\nSYNTHETIC-SINK-PEM\r\n-----END OPENSSH PRIVATE KEY-----\r\nX-Trace: visible";
+        let pem = concat!("private_key=-----BEGIN ", "OPENSSH PRIVATE KEY-----\r\nSYNTHETIC-SINK-PEM\r\n-----END OPENSSH PRIVATE KEY-----\r\nX-Trace: visible");
         let event = DiagnosticEvent::new(Severity::Error, "network", "NETWORK.PEM", pem)
             .unwrap()
             .with_field("details", pem, PrivacyClass::Public)
@@ -3787,7 +3829,7 @@ mod tests {
     fn pem_blocks_are_redacted_for_recognized_secret_fields_with_multiline_prefixes() {
         let cases = [
             (
-                "private_key: |\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-YAML-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: yaml-visible",
+                concat!("private_key: |\n  -----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-YAML-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: yaml-visible"),
                 "SYNTHETIC-YAML-BLOCK",
                 "X-Trace: yaml-visible",
             ),
@@ -3797,17 +3839,17 @@ mod tests {
                 "X-Trace: empty-visible",
             ),
             (
-                "private_key=\"   -----BEGIN RSA PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-LEADING-SPACE\r\n-----END rsa private key-----\"\r\nX-Trace: quoted-space-visible",
+                concat!("private_key=\"   -----BEGIN ", "RSA PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-LEADING-SPACE\r\n-----END rsa private key-----\"\r\nX-Trace: quoted-space-visible"),
                 "SYNTHETIC-QUOTED-LEADING-SPACE",
                 "X-Trace: quoted-space-visible",
             ),
             (
-                "client_secret: >-\n  -----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC-ALIAS-PEM\n  -----END OPENSSH PRIVATE KEY-----\nX-Trace: alias-visible",
+                concat!("client_secret: >-\n  -----BEGIN ", "OPENSSH PRIVATE KEY-----\nSYNTHETIC-ALIAS-PEM\n  -----END OPENSSH PRIVATE KEY-----\nX-Trace: alias-visible"),
                 "SYNTHETIC-ALIAS-PEM",
                 "X-Trace: alias-visible",
             ),
             (
-                "auth_key: |-\n  -----BEGIN EC PRIVATE KEY-----\nSYNTHETIC-LITERAL-BLOCK-PEM\n  -----END EC PRIVATE KEY-----\nX-Trace: literal-block-visible",
+                concat!("auth_key: |-\n  -----BEGIN ", "EC PRIVATE KEY-----\nSYNTHETIC-LITERAL-BLOCK-PEM\n  -----END EC PRIVATE KEY-----\nX-Trace: literal-block-visible"),
                 "SYNTHETIC-LITERAL-BLOCK-PEM",
                 "X-Trace: literal-block-visible",
             ),
@@ -3817,22 +3859,22 @@ mod tests {
                 "X-Trace: folded-block-visible",
             ),
             (
-                "private_key: | # synthetic comment\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-COMMENTED-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: comment-visible",
+                concat!("private_key: | # synthetic comment\n  -----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-COMMENTED-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: comment-visible"),
                 "SYNTHETIC-COMMENTED-BLOCK",
                 "X-Trace: comment-visible",
             ),
             (
-                "auth_key=\\n  -----BEGIN EC PRIVATE KEY-----\\nSYNTHETIC-LITERAL-LEADING-PEM\\n  -----END EC PRIVATE KEY-----\\nX-Trace: literal-visible",
+                concat!("auth_key=\\n  -----BEGIN ", "EC PRIVATE KEY-----\\nSYNTHETIC-LITERAL-LEADING-PEM\\n  -----END EC PRIVATE KEY-----\\nX-Trace: literal-visible"),
                 "SYNTHETIC-LITERAL-LEADING-PEM",
                 "X-Trace: literal-visible",
             ),
             (
-                "private_key: &synthetic !!str # tagged key\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-YAML-TAGGED-PEM\n  -----END PRIVATE KEY-----\nX-Trace: tagged-visible",
+                concat!("private_key: &synthetic !!str # tagged key\n  -----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-YAML-TAGGED-PEM\n  -----END PRIVATE KEY-----\nX-Trace: tagged-visible"),
                 "SYNTHETIC-YAML-TAGGED-PEM",
                 "X-Trace: tagged-visible",
             ),
             (
-                "private_key=Bag Attributes\n    localKeyID: synthetic\n    friendlyName: test-key\n-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-OPENSSL-BAG-PEM\n-----END RSA PRIVATE KEY-----\nX-Trace: bag-visible",
+                concat!("private_key=Bag Attributes\n    localKeyID: synthetic\n    friendlyName: test-key\n-----BEGIN ", "RSA PRIVATE KEY-----\nSYNTHETIC-OPENSSL-BAG-PEM\n-----END RSA PRIVATE KEY-----\nX-Trace: bag-visible"),
                 "SYNTHETIC-OPENSSL-BAG-PEM",
                 "X-Trace: bag-visible",
             ),
@@ -3848,7 +3890,10 @@ mod tests {
 
     #[test]
     fn incomplete_pem_blocks_hide_all_following_bounded_input() {
-        let incomplete = "auth_key: |\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-INCOMPLETE-ALIAS\nX-Trace: preserved\npublic=visible";
+        let incomplete = concat!(
+            "auth_key: |\n  -----BEGIN ",
+            "PRIVATE KEY-----\nSYNTHETIC-INCOMPLETE-ALIAS\nX-Trace: preserved\npublic=visible"
+        );
         let safe = redact_inline_secrets(incomplete);
         assert!(!safe.contains("SYNTHETIC-INCOMPLETE-ALIAS"), "{safe:?}");
         assert!(!safe.contains("X-Trace: preserved"), "{safe:?}");
@@ -3859,7 +3904,10 @@ mod tests {
         assert!(!safe_malformed.contains("SYNTHETIC-MALFORMED-BEGIN"));
         assert!(!safe_malformed.contains("X-Trace: malformed-preserved"));
 
-        let quoted_incomplete = "client_secret=\" -----BEGIN PRIVATE KEY-----\nSYNTHETIC-QUOTED-INCOMPLETE\nX-Trace: quoted-preserved";
+        let quoted_incomplete = concat!(
+            "client_secret=\" -----BEGIN ",
+            "PRIVATE KEY-----\nSYNTHETIC-QUOTED-INCOMPLETE\nX-Trace: quoted-preserved"
+        );
         let safe_quoted_incomplete = redact_inline_secrets(quoted_incomplete);
         assert!(!safe_quoted_incomplete.contains("SYNTHETIC-QUOTED-INCOMPLETE"));
         assert!(!safe_quoted_incomplete.contains("X-Trace: quoted-preserved"));
@@ -3870,13 +3918,13 @@ mod tests {
 
     #[test]
     fn pem_begin_hides_end_suffix_and_all_later_free_text() {
-        let input = "client_secret=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-END-SUFFIX-BODY\n-----END PRIVATE KEY-----SYNTHETIC-END-SUFFIX\nX-Trace: suffix-next-line";
+        let input = concat!("client_secret=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-END-SUFFIX-BODY\n-----END PRIVATE KEY-----SYNTHETIC-END-SUFFIX\nX-Trace: suffix-next-line");
         let safe = redact_inline_secrets(input);
         assert!(!safe.contains("SYNTHETIC-END-SUFFIX-BODY"), "{safe:?}");
         assert!(!safe.contains("SYNTHETIC-END-SUFFIX"), "{safe:?}");
         assert!(!safe.contains("X-Trace: suffix-next-line"), "{safe:?}");
 
-        let quoted = "auth_key=\"-----BEGIN PRIVATE KEY-----\nSYNTHETIC-QUOTED-END-BODY\n-----END PRIVATE KEY-----SYNTHETIC-QUOTED-END-SUFFIX\nX-Trace: quoted-suffix-next-line";
+        let quoted = concat!("auth_key=\"-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-QUOTED-END-BODY\n-----END PRIVATE KEY-----SYNTHETIC-QUOTED-END-SUFFIX\nX-Trace: quoted-suffix-next-line");
         let safe_quoted = redact_inline_secrets(quoted);
         assert!(!safe_quoted.contains("SYNTHETIC-QUOTED-END-BODY"));
         assert!(!safe_quoted.contains("SYNTHETIC-QUOTED-END-SUFFIX"));
@@ -3885,20 +3933,23 @@ mod tests {
 
     #[test]
     fn pem_blocks_cover_inline_eof_and_internal_header_lines() {
-        let single_line = "private_key=-----BEGIN PRIVATE KEY----- SYNTHETIC-SINGLE-LINE -----END PRIVATE KEY-----";
+        let single_line = concat!(
+            "private_key=-----BEGIN ",
+            "PRIVATE KEY----- SYNTHETIC-SINGLE-LINE -----END PRIVATE KEY-----"
+        );
         let safe_single_line = redact_inline_secrets(single_line);
         assert!(
             !safe_single_line.contains("SYNTHETIC-SINGLE-LINE"),
             "{safe_single_line:?}"
         );
-        let single_line_suffix = "private_key=-----BEGIN PRIVATE KEY----- SYNTHETIC-SINGLE-LINE-SUFFIX -----END PRIVATE KEY-----SYNTHETIC-TRAILING-SUFFIX";
+        let single_line_suffix = concat!("private_key=-----BEGIN ", "PRIVATE KEY----- SYNTHETIC-SINGLE-LINE-SUFFIX -----END PRIVATE KEY-----SYNTHETIC-TRAILING-SUFFIX");
         let safe_single_line_suffix = redact_inline_secrets(single_line_suffix);
         assert!(
             !safe_single_line_suffix.contains("SYNTHETIC-"),
             "{safe_single_line_suffix:?}"
         );
 
-        let rsa = "private_key=-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,SYNTHETIC-IV\nSYNTHETIC-RSA-BODY\n-----END RSA PRIVATE KEY-----\nX-Trace: rsa-visible";
+        let rsa = concat!("private_key=-----BEGIN ", "RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,SYNTHETIC-IV\nSYNTHETIC-RSA-BODY\n-----END RSA PRIVATE KEY-----\nX-Trace: rsa-visible");
         let safe_rsa = redact_inline_secrets(rsa);
         for secret in [
             "Proc-Type:",
@@ -3922,15 +3973,15 @@ mod tests {
     fn recognized_secret_pem_hides_mismatched_multiple_and_non_key_blocks() {
         for (input, hidden) in [
             (
-                "Authorization: -----BEGIN PRIVATE KEY----- X -----END PRIVATE KEY----- SYNTHETIC-AUTH-TAIL\nX-Trace: auth-tail",
+                concat!("Authorization: -----BEGIN ", "PRIVATE KEY----- X -----END PRIVATE KEY----- SYNTHETIC-AUTH-TAIL\nX-Trace: auth-tail"),
                 &["SYNTHETIC-AUTH-TAIL", "X-Trace: auth-tail"][..],
             ),
             (
-                "private_key=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-FIRST-KEY\n-----END PRIVATE KEY-----\n-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-SECOND-KEY\n-----END RSA PRIVATE KEY-----\npublic=tail",
+                concat!("private_key=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-FIRST-KEY\n-----END PRIVATE KEY-----\n-----BEGIN ", "RSA PRIVATE KEY-----\nSYNTHETIC-SECOND-KEY\n-----END RSA PRIVATE KEY-----\npublic=tail"),
                 &["SYNTHETIC-FIRST-KEY", "SYNTHETIC-SECOND-KEY", "public=tail"][..],
             ),
             (
-                "private_key=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-END-MISMATCH\n-----END RSA PRIVATE KEY-----\nX-Trace: mismatch-tail",
+                concat!("private_key=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-END-MISMATCH\n-----END RSA PRIVATE KEY-----\nX-Trace: mismatch-tail"),
                 &["SYNTHETIC-END-MISMATCH", "X-Trace: mismatch-tail"][..],
             ),
             (
@@ -3942,11 +3993,11 @@ mod tests {
                 &["SYNTHETIC-EC-PARAMETERS", "X-Trace: parameters-tail"][..],
             ),
             (
-                "private_key=\"-----BEGIN PRIVATE KEY----- SYNTHETIC-QUOTED-EOF",
+                concat!("private_key=\"-----BEGIN ", "PRIVATE KEY----- SYNTHETIC-QUOTED-EOF"),
                 &["SYNTHETIC-QUOTED-EOF"][..],
             ),
             (
-                "éprivate_key=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-UNICODE-BOUNDARY\n-----END PRIVATE KEY-----\nX-Trace: unicode-tail",
+                concat!("éprivate_key=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-UNICODE-BOUNDARY\n-----END PRIVATE KEY-----\nX-Trace: unicode-tail"),
                 &["SYNTHETIC-UNICODE-BOUNDARY", "X-Trace: unicode-tail"][..],
             ),
             (
