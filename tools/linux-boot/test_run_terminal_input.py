@@ -22,6 +22,22 @@ def frame(rows):
     return b"P6\n320 200\n255\n" + pixels
 
 
+def desktop_frame(ink, paper, *, title="Minagi", base=None):
+    font = subject.desktop_ascii_glyphs()
+    prefix = b"P6\n320 200\n255\n"
+    pixels = bytearray((base or frame([]))[len(prefix):])
+    for y in range(16):
+        start = y * 320 * 3
+        pixels[start:start + 320 * 3] = paper * 320
+    for index, char in enumerate(title):
+        for row, bits in enumerate(font[char]):
+            for column in range(6):
+                if bits & (1 << (5 - column)):
+                    offset = ((6 + row) * 320 + 8 + 7 * index + column) * 3
+                    pixels[offset:offset + 3] = ink
+    return prefix + pixels
+
+
 class TerminalInputTests(unittest.TestCase):
     def test_witness_must_be_a_terminal_output_row(self):
         font = subject.files_ascii_glyphs()
@@ -35,16 +51,28 @@ class TerminalInputTests(unittest.TestCase):
         ))
         self.assertFalse(subject.terminal_row(b"invalid ppm", font, witness))
 
+    def test_desktop_header_requires_the_brand_in_a_desktop_palette(self):
+        font = subject.desktop_ascii_glyphs()
+        for ink, paper in (
+            (bytes((25, 37, 43)), bytes((232, 239, 239))),
+            (bytes((237, 243, 246)), bytes((11, 17, 26))),
+        ):
+            with self.subTest(ink=ink):
+                self.assertEqual(subject.desktop_header(desktop_frame(ink, paper), font), (ink, paper))
+                self.assertIsNone(subject.desktop_header(desktop_frame(ink, paper, title="Unlock"), font))
+        self.assertIsNone(subject.desktop_header(desktop_frame(subject.INK, subject.PAPER), font))
+
     def test_terminal_disappearance_does_not_prove_desktop_return(self):
-        font = subject.files_ascii_glyphs()
-        desktop = frame([(6, subject.INK, "Nagi OS")])
-        identity = subject.desktop_header(desktop)
-        self.assertIsNotNone(identity)
-        self.assertTrue(subject.desktop_returned(desktop, identity, font))
-        self.assertFalse(subject.desktop_returned(frame([]), identity, font))
-        self.assertFalse(subject.desktop_returned(b"invalid image", identity, font))
-        both = frame([(6, subject.INK, "Nagi OS"), (16, subject.INK, "nsh>")])
-        self.assertFalse(subject.desktop_returned(both, identity, font))
+        desktop_font = subject.desktop_ascii_glyphs()
+        terminal_font = subject.files_ascii_glyphs()
+        ink, paper = bytes((25, 37, 43)), bytes((232, 239, 239))
+        desktop = desktop_frame(ink, paper)
+        expected = (ink, paper)
+        self.assertTrue(subject.desktop_returned(desktop, expected, desktop_font, terminal_font))
+        for unrelated in (frame([]), b"invalid image", desktop_frame(ink, paper, title="Unlock")):
+            self.assertFalse(subject.desktop_returned(unrelated, expected, desktop_font, terminal_font))
+        both = desktop_frame(ink, paper, base=frame([(16, subject.INK, "nsh>")]))
+        self.assertFalse(subject.desktop_returned(both, expected, desktop_font, terminal_font))
 
     def test_listing_after_a_workspace_error_cannot_be_credited(self):
         font = subject.files_ascii_glyphs()

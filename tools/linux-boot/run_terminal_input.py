@@ -14,12 +14,17 @@ from pathlib import Path
 
 from main_image_evidence import evidence, require_boot_media, system_app_packages
 from run_main_image_flow import DESKTOP_READY, DISPLAY_READY, Flow, FlowError, Guest
-from run_main_image_scenarios import files_ascii_glyphs
+from run_main_image_scenarios import desktop_ascii_glyphs, files_ascii_glyphs
 from task24_rfb_automatic import l9_surface_pixels
 
 INK = bytes((230, 230, 230))
 PAPER = bytes((22, 24, 29))
 ERROR_INK = bytes((255, 138, 128))
+DESKTOP_TITLE = "Minagi"  # desktop.brand.title in both supported locales.
+DESKTOP_COLORS = (
+    (bytes((25, 37, 43)), bytes((232, 239, 239))),  # Light TextPrimary, SurfaceSunken.
+    (bytes((237, 243, 246)), bytes((11, 17, 26))),  # Dark TextPrimary, SurfaceSunken.
+)
 TERMINAL_TILE = (264, 139)  # Centre of the release Desktop Terminal tile.
 ITEM = "terminal-witness"
 PHASES = ("initial_boot", "same_data_reboot")
@@ -43,18 +48,30 @@ def terminal_row(frame: bytes, font: dict, text: str) -> bool:
     )
 
 
-def desktop_header(frame: bytes) -> tuple[bytes, ...] | None:
-    # The Desktop draws its brand at (8, 6), separately from all focus and
-    # pointer targets. Require visible text before accepting the baseline.
+def desktop_header(frame: bytes, font: dict) -> tuple[bytes, bytes] | None:
+    # desktop_chrome draws the brand at (8, 6) in 7-pixel cells, using the
+    # Desktop font's 6x7 glyphs and one blank column between characters.
     pixel = l9_surface_pixels(frame)
     if pixel is None:
         return None
-    header = tuple(pixel(x, y) for y in range(4, 17) for x in range(8, 160))
-    return header if len(set(header)) > 1 else None
+    palette = next((colors for colors in DESKTOP_COLORS if colors[1] == pixel(7, 6)), None)
+    if palette is None:
+        return None
+    ink, paper = palette
+    for index, char in enumerate(DESKTOP_TITLE):
+        for row, bits in enumerate(font[char]):
+            for column in range(7):
+                marked = column < 6 and bits & (1 << (5 - column))
+                if pixel(8 + index * 7 + column, 6 + row) != (ink if marked else paper):
+                    return None
+    return palette
 
 
-def desktop_returned(frame: bytes, expected: tuple[bytes, ...], font: dict) -> bool:
-    return desktop_header(frame) == expected and not terminal_row(frame, font, "nsh>")
+def desktop_returned(frame: bytes, expected: tuple[bytes, bytes],
+                     desktop_font: dict, terminal_font: dict) -> bool:
+    return desktop_header(frame, desktop_font) == expected and not terminal_row(
+        frame, terminal_font, "nsh>",
+    )
 
 
 def durable_item_visible(frame: bytes, font: dict) -> bool:
@@ -85,6 +102,7 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
     shutil.copyfile(bundle / "data-template.raw", data)
     media = {}
     font = files_ascii_glyphs()
+    desktop_font = desktop_ascii_glyphs()
     with data.open("rb") as original:
         if hashlib.file_digest(original, "sha256").hexdigest() != identity["artifacts"]["data-template.raw"]:
             raise FlowError("Terminal Data copy differs from the pinned template")
@@ -100,7 +118,8 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                     guest.wait_for(DISPLAY_READY, 120)
                     flow.unlock(guest, "after reboot with the same Data")
                 guest.wait_for(DESKTOP_READY, 120)
-                desktop = wait_for_frame(guest, desktop_header, "Desktop header was not drawn")
+                desktop = wait_for_frame(guest, lambda frame: desktop_header(frame, desktop_font),
+                                         "Desktop header was not drawn")
                 if route == "pointer":
                     guest.move_pointer(*TERMINAL_TILE)
                     guest.click_pointer()
@@ -117,7 +136,7 @@ def exercise(bundle: Path, scratch: Path, identity: dict, locale: str, route: st
                 wait_for_frame(guest, lambda frame: durable_item_visible(frame, font),
                                "Terminal did not list the synced directory without an error")
                 command(guest, "exit")
-                wait_for_frame(guest, lambda frame: desktop_returned(frame, desktop, font),
+                wait_for_frame(guest, lambda frame: desktop_returned(frame, desktop, desktop_font, font),
                                "Terminal did not return to the Desktop")
             except BaseException:
                 guest.stop()
