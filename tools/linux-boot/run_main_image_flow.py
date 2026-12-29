@@ -25,6 +25,7 @@ import string
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
 
 from main_image_evidence import (
     IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
@@ -273,12 +274,15 @@ class Guest:
         raise FlowError("Settings did not display the selected Dark appearance")
 
     def settle(self, path: Path, timeout: float = 20.0, *, require_stable: bool = False,
-               accept_unchanged: bool = False) -> bytes:
+               accept_unchanged: bool = False,
+               expected_frame: Callable[[bytes], bool] | None = None) -> bytes:
         """Save the screen once it has changed from the last one and holds still.
 
         Three dumps half a second apart must match. A screen that never changes
         is returned after the timeout unless the caller requires a stable capture.
+        An expected frame must be recognized and stable before the same deadline.
         """
+        require_stable = require_stable or expected_frame is not None
         deadline = time.monotonic() + timeout
         previous = self.screen(path)
         same = 0
@@ -288,7 +292,8 @@ class Guest:
             if require_stable and time.monotonic() >= deadline:
                 break
             same = same + 1 if current == previous else 0
-            if same >= 2 and (accept_unchanged or current != self.last):
+            if (same >= 2 and (accept_unchanged or current != self.last)
+                    and (expected_frame is None or expected_frame(current))):
                 self.last = current
                 return current
             previous = current

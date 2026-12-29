@@ -167,8 +167,8 @@ class FilesSearchConsentTests(unittest.TestCase):
         frame = search_prompt_frame()
         guest = Mock()
 
-        def save_capture(path, *, require_stable, accept_unchanged):
-            self.assertTrue(require_stable and accept_unchanged)
+        def save_capture(path, *, expected_frame, accept_unchanged):
+            self.assertTrue(accept_unchanged and expected_frame(frame))
             path.write_bytes(frame)
             return frame
 
@@ -177,7 +177,8 @@ class FilesSearchConsentTests(unittest.TestCase):
             output = Path(directory)
             scenario = scenarios.Scenario(output, output, "en")
             self.assertEqual(
-                scenario.shot(guest, "confirm", "Confirmation", pixel_evidence=True),
+                scenario.shot(guest, "confirm", "Confirmation",
+                              expected_frame=scenarios.files_search_prompt),
                 frame,
             )
             filename = "01-confirm.ppm"
@@ -186,6 +187,46 @@ class FilesSearchConsentTests(unittest.TestCase):
                 "step": "Confirmation", "screen": filename,
                 "sha256": hashlib.sha256(frame).hexdigest(),
             }])
+
+    def test_capture_waits_for_the_expected_stable_focus_or_times_out(self):
+        old_focus = search_prompt_frame()
+        new_focus = search_prompt_frame(156)
+        for frames, should_match in (([old_focus] * 4 + [new_focus] * 4, True),
+                                     ([old_focus] * 8, False)):
+            with self.subTest(should_match=should_match), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                scenario = scenarios.Scenario(output, output, "en")
+                guest = object.__new__(scenarios.Guest)
+                guest.last = old_focus
+                captures = iter(frames)
+                elapsed = 0.0
+
+                def screen(path):
+                    frame = next(captures, old_focus)
+                    path.write_bytes(frame)
+                    return frame
+
+                def sleep(delay):
+                    nonlocal elapsed
+                    elapsed += delay
+
+                def goal(frame):
+                    return scenarios.files_search_prompt(frame, allow_focused=True)
+
+                with (patch.object(guest, "screen", side_effect=screen),
+                      patch.object(scenarios.flow.time, "sleep", side_effect=sleep),
+                      patch.object(scenarios.flow.time, "monotonic", side_effect=lambda: elapsed)):
+                    if should_match:
+                        image = scenario.shot(guest, "allow-focused", "Confirmation", expected_frame=goal)
+                        self.assertEqual(image, new_focus)
+                        self.assertEqual((output / "01-allow-focused.ppm").read_bytes(), image)
+                        self.assertEqual(scenario.steps[0]["sha256"], hashlib.sha256(image).hexdigest())
+                        self.assertEqual(elapsed, 3)
+                    else:
+                        with self.assertRaisesRegex(scenarios.FlowError, "capture deadline"):
+                            scenario.shot(guest, "allow-focused", "Confirmation", expected_frame=goal)
+                        self.assertEqual(elapsed, 20)
+                        self.assertEqual(scenario.steps, [])
 
     def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
         deny = search_prompt_frame()
@@ -272,7 +313,13 @@ class FilesSearchConsentTests(unittest.TestCase):
                 ("match", matched),
             )
         }
-        fixture.shot.side_effect = lambda guest, name, step, **options: frames.get(name, b"")
+        def saved_frame(guest, name, step, *, expected_frame=None):
+            frame = frames.get(name, b"")
+            if expected_frame is not None and not expected_frame(frame):
+                raise scenarios.FlowError("screen did not settle before the capture deadline")
+            return frame
+
+        fixture.shot.side_effect = saved_frame
         return fixture, started, reopened, matched, frames
 
     def test_reboot_requires_new_consent_and_reads_the_persisted_name(self):
@@ -281,8 +328,10 @@ class FilesSearchConsentTests(unittest.TestCase):
         with patch.object(scenarios, "read_files_inodes", side_effect=[view, view]) as readback:
             self.assertTrue(all(scenarios.files_search_consent_reboot(fixture).values()))
         self.assertEqual(readback.call_count, 2)
-        validated = [call.kwargs for call in fixture.shot.call_args_list if call.kwargs]
-        self.assertEqual(validated, [{"pixel_evidence": True}] * 8)
+        validated = [call.kwargs["expected_frame"] for call in fixture.shot.call_args_list
+                     if "expected_frame" in call.kwargs]
+        self.assertEqual(len(validated), 8)
+        self.assertTrue(all(callable(predicate) for predicate in validated))
         fixture.register.assert_called_once_with(started)
         self.assertEqual(fixture.boot.call_count, 2)
         self.assertEqual(fixture.verify_data_identity.call_count, 2)

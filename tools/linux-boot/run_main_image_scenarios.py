@@ -99,12 +99,14 @@ class Scenario:
         self.boots += 1
         return Guest(self.bundle, self.run, self.boots)
 
-    def shot(self, guest: Guest, name: str, step: str, *, pixel_evidence: bool = False) -> bytes:
+    def shot(self, guest: Guest, name: str, step: str, *,
+             expected_frame: Callable[[bytes], bool] | None = None) -> bytes:
         number = len(self.steps) + 1
-        extension = "ppm" if pixel_evidence else "png"
+        extension = "ppm" if expected_frame is not None else "png"
         filename = f"{number:02d}-{name}.{extension}"
-        if pixel_evidence:
-            image = guest.settle(self.output / filename, require_stable=True, accept_unchanged=True)
+        if expected_frame is not None:
+            image = guest.settle(self.output / filename, accept_unchanged=True,
+                                 expected_frame=expected_frame)
             self.steps.append({
                 "step": step, "screen": filename, "sha256": hashlib.sha256(image).hexdigest(),
             })
@@ -700,9 +702,10 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     frame_digests = {}
 
     def require_frame(guest: Guest, stage: str, predicate) -> None:
-        frame = s.shot(guest, stage, "Files reboot consent evidence", pixel_evidence=True)
-        if not predicate(frame):
-            raise FlowError(f"missing Files consent reboot evidence at {stage}")
+        try:
+            frame = s.shot(guest, stage, "Files reboot consent evidence", expected_frame=predicate)
+        except FlowError as error:
+            raise FlowError(f"missing Files consent reboot evidence at {stage}") from error
         frame_digests[stage] = hashlib.sha256(frame).hexdigest()
 
     def submit(guest: Guest) -> None:
