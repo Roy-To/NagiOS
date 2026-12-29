@@ -7,6 +7,7 @@ use semver::Version;
 use serde::Serialize;
 
 use crate::error::{io_error, PolicyName};
+use crate::metadata::valid_capability_list;
 use crate::state::{
     new_transaction_id, CapabilityDelta, InstallOperation, InstalledPackage, InventoryFile,
     InventorySnapshot, JournalOperation, TransactionJournal, TransactionPhase,
@@ -760,14 +761,7 @@ impl Installer {
                     path.as_str()
                 )));
             }
-            if package.required_capabilities.iter().any(String::is_empty)
-                || package
-                    .required_capabilities
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != package.required_capabilities.len()
-            {
+            if !valid_capability_list(&package.required_capabilities) {
                 return Err(InstallerError::InventoryFailure(format!(
                     "invalid capability list for {app_id}"
                 )));
@@ -981,13 +975,7 @@ impl Installer {
         if package.app_id != app_id
             || !is_valid_app_identifier(&package.app_id)
             || Version::parse(&package.version).is_err()
-            || package.required_capabilities.iter().any(String::is_empty)
-            || package
-                .required_capabilities
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != package.required_capabilities.len()
+            || !valid_capability_list(&package.required_capabilities)
             || !valid_transaction_id(&package.transaction_id)
             || package.transaction_id != final_location_component(&package.active_location)
             || package.active_location
