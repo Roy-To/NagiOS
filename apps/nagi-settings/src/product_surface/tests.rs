@@ -1194,3 +1194,57 @@ fn shift_tab_moves_focus_backward_and_tracks_both_shift_keys() {
             if bounds.y == ROWS_TOP + 6 * ROW_STEP
     )));
 }
+
+#[test]
+fn settings_forgets_held_shift_when_surface_focus_changes() {
+    use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
+
+    let mut open = || Ok(UnavailableStore);
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let send_key = |settings: &mut ProductSettings<'_, UnavailableStore>,
+                    keyboard: &mut ProductSettingsKeyboard,
+                    focus_generation,
+                    sequence,
+                    code| {
+        settings.handle_surface_event(
+            keyboard,
+            SurfaceInputEvent {
+                surface_id: 1,
+                surface_generation: 1,
+                focus_generation,
+                sequence,
+                kind: SurfaceInputKind::Key {
+                    code,
+                    pressed: true,
+                },
+            },
+        )
+    };
+
+    assert_eq!(
+        send_key(&mut settings, &mut keyboard, 1, 1, 42),
+        ProductSettingsAction::Ignored
+    );
+    send_key(&mut settings, &mut keyboard, 1, 2, INPUT_KEY_TAB);
+    assert_eq!(settings.presentation().focus(), 6);
+
+    // The old focus ends before Shift is released. The next focus starts
+    // with a plain Tab and advances from the last row back to the first.
+    send_key(&mut settings, &mut keyboard, 2, 3, INPUT_KEY_TAB);
+    assert_eq!(settings.presentation().focus(), 0);
+
+    assert_eq!(
+        send_key(&mut settings, &mut keyboard, 2, 4, 54),
+        ProductSettingsAction::Ignored
+    );
+    send_key(&mut settings, &mut keyboard, 2, 5, INPUT_KEY_TAB);
+    assert_eq!(settings.presentation().focus(), 6);
+}
