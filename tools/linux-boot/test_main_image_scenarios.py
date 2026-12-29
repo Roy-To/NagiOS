@@ -158,8 +158,9 @@ class FilesSearchConsentTests(unittest.TestCase):
         ):
             self.assertFalse(scenarios.files_search_prompt(other))
 
-    def scenario(self, *, matched=None, reopened=None, trashed=None):
+    def scenario(self, *, matched=None, reopened=None, trashed=None, after_allow=None):
         fixture = Mock()
+        fixture.info = {}
         deny = search_prompt_frame()
         allow = search_prompt_frame(156)
         result = search_reply_frame((134, "Top search results"), (146, "m23-seed"))
@@ -167,7 +168,9 @@ class FilesSearchConsentTests(unittest.TestCase):
         empty = search_reply_frame((146, "No matching files or folders"))
         updated = search_reply_frame((134, "Top search results"), (146, "m23-renamed"))
         fixture.boot.return_value.ppm_frame.side_effect = [
-            deny, rejected, deny, allow, result if matched is None else matched,
+            deny, rejected, rejected, deny, allow,
+            rejected if after_allow is None else after_allow,
+            result if matched is None else matched,
             empty, result, empty, updated, empty if trashed is None else trashed,
             updated, deny if reopened is None else reopened,
         ]
@@ -198,6 +201,15 @@ class FilesSearchConsentTests(unittest.TestCase):
         self.assertFalse(result["M19.03 search excludes the trashed folder"])
         self.assertTrue(result["M19.03 search finds the restored folder"])
 
+    def test_unclosed_allow_prompt_blocks_the_next_query(self):
+        fixture = self.scenario(after_allow=search_prompt_frame(156))
+        with self.assertRaisesRegex(scenarios.FlowError, "did not close at after-allow-once"):
+            scenarios.files_search_consent(fixture)
+        guest = fixture.boot.return_value
+        self.assertEqual(guest.keys.call_args_list[-1].args, ("ret",))
+        guest.stop.assert_called_once_with()
+        self.assertEqual(fixture.info, dict(zip(scenarios.FILES_SEARCH_OBSERVATIONS, [True, False])))
+
     def test_missing_reopened_prompt_fails_and_still_stops_the_guest(self):
         fixture = self.scenario(reopened=b"invalid")
         with self.assertRaisesRegex(scenarios.FlowError, "search-new-launch"):
@@ -223,6 +235,18 @@ class FilesPublicResultTests(unittest.TestCase):
                 rejected = scenarios.files_public_result(scenario, SOURCE, raw)
                 self.assertFalse(rejected["passed"])
                 self.assertEqual(rejected["checks"], dict.fromkeys(names, False))
+
+    def test_search_completion_only_publishes_fixed_transition_flags(self):
+        raw = {"source": SOURCE, "recorded": {
+            scenarios.FILES_SEARCH_OBSERVATIONS[0]: True,
+            scenarios.FILES_SEARCH_OBSERVATIONS[1]: "private fixture path",
+            "unexpected": True,
+        }}
+        public = scenarios.files_public_result("files-search-consent", SOURCE, raw)
+        self.assertEqual(public["observations"], dict(zip(scenarios.FILES_SEARCH_OBSERVATIONS,
+                                                        [True, False])))
+        self.assertNotIn("private fixture path", json.dumps(public))
+        self.assertNotIn("unexpected", json.dumps(public))
 
     def test_failure_diagnostics_and_unverified_source_are_not_public(self):
         scenario = "files-delete-confirmation"

@@ -473,6 +473,12 @@ def files_search_reply(
     return files_search_caption(pixel, glyphs, "No matching files or folders", 146, full_row=True)
 
 
+FILES_SEARCH_OBSERVATIONS = (
+    "The deny prompt closed before any retry",
+    "The Allow Once prompt closed before any retry",
+)
+
+
 def files_search_consent(s: Scenario) -> dict[str, bool]:
     target = "m23-seed"
     renamed = "m23-renamed"
@@ -490,6 +496,18 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         s.shot(guest, stage, "Trusted Files search confirmation")
         if not files_search_prompt(guest.ppm_frame(), allow_focused=allow_focused):
             raise FlowError(f"did not observe the expected search confirmation at {stage}")
+
+    def observe_prompt_closed(stage: str, observation: str) -> None:
+        s.shot(guest, stage, "Checked whether the trusted confirmation closed")
+        frame = guest.ppm_frame()
+        closed = (
+            flow.l9_surface_pixels(frame) is not None
+            and not files_search_prompt(frame)
+            and not files_search_prompt(frame, allow_focused=True)
+        )
+        s.info[observation] = closed
+        if not closed:
+            raise FlowError(f"trusted search confirmation did not close at {stage}")
 
     def reopen(stage: str) -> None:
         guest.keys("esc")
@@ -526,7 +544,7 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         submit(target)
         observe_prompt("search-deny")
         guest.keys("esc")
-        s.shot(guest, "search-dismissed", "Trusted confirmation dismissed")
+        observe_prompt_closed("after-deny", FILES_SEARCH_OBSERVATIONS[0])
         submit(target)
         denied = result("search-denied")
 
@@ -536,7 +554,7 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         guest.keys("tab")
         observe_prompt("search-allow-focused", allow_focused=True)
         guest.keys("ret")
-        s.shot(guest, "search-accepted", "Trusted confirmation closed after Allow Once")
+        observe_prompt_closed("after-allow-once", FILES_SEARCH_OBSERVATIONS[1])
         submit(target)
         matched = result("search-match")
         submit("m23-no-match")
@@ -1618,7 +1636,7 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         and result.get("passed") is True and result.get("release_accepted") is False
         and not result.get("error") and not result.get("cleanup failures") and all(checks.values())
     )
-    return {
+    public = {
         "scope": "development_guest",
         "scenario": scenario,
         "source": expected_source if source_matches else None,
@@ -1626,6 +1644,13 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         "passed": passed,
         "checks": checks,
     }
+    if scenario == "files-search-consent":
+        recorded = result.get("recorded", {})
+        public["observations"] = {
+            name: source_matches and isinstance(recorded, dict) and recorded.get(name) is True
+            for name in FILES_SEARCH_OBSERVATIONS
+        }
+    return public
 
 
 def main() -> None:
