@@ -825,9 +825,30 @@ mod tests {
         );
         let request = svc_request(44, b"roundtrip request");
         let service_client = ServiceClient::new(Arc::new(transport));
-        service_client
-            .resolve(request.service_id(), request.contract_version())
-            .unwrap();
+        let missing = ServiceId::new("candidate.missing").unwrap();
+        assert_eq!(
+            service_client.resolve(&missing, request.contract_version()),
+            Err(IpcError::new(IpcErrorCode::ServiceNotFound))
+        );
+        let unsupported = ContractVersion::new(2, 0).unwrap();
+        assert_eq!(
+            service_client.resolve(request.service_id(), unsupported),
+            Err(IpcError::unsupported_version(
+                unsupported,
+                [request.contract_version()]
+            ))
+        );
+        assert_eq!(
+            service_client.descriptors(),
+            vec![provider.descriptor.clone()]
+        );
+        assert_eq!(
+            service_client
+                .resolve(request.service_id(), request.contract_version())
+                .unwrap(),
+            provider.descriptor
+        );
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 0);
         let response = poll_ready(service_client.call_with_deadline(
             request.clone(),
             CancellationToken::new(),
@@ -1095,32 +1116,35 @@ mod tests {
 
     #[test]
     fn mismatched_response_route_never_returns_success() {
-        let (client_stream, peer_stream) = UnixStream::pair().unwrap();
-        let peer = respond_once(
-            peer_stream,
-            b"wrong route",
-            "candidate.echo.reply@1",
-            AppId::from_identifier(b"candidate.other"),
-            NIPC_SOURCE,
-        );
-        let (transport, _) = transport(
-            client_stream,
-            Duration::from_secs(2),
-            ExplicitTestMapping { reject: false },
-        );
-        let client = ServiceClient::new(Arc::new(transport));
-        let request = svc_request(47, b"wrong route");
-        let response = poll_ready(client.call_with_deadline(
-            request.clone(),
-            CancellationToken::new(),
-            Instant::now() + Duration::from_secs(2),
-        ));
-        assert_eq!(response.metadata().request_id(), request.request_id());
-        assert_eq!(
-            response.result().unwrap_err().code(),
-            IpcErrorCode::TransportFailure
-        );
-        peer.join().unwrap();
+        let other = AppId::from_identifier(b"candidate.other");
+        for (source, destination) in [(other, NIPC_SOURCE), (NIPC_DESTINATION, other)] {
+            let (client_stream, peer_stream) = UnixStream::pair().unwrap();
+            let peer = respond_once(
+                peer_stream,
+                b"wrong route",
+                "candidate.echo.reply@1",
+                source,
+                destination,
+            );
+            let (transport, _) = transport(
+                client_stream,
+                Duration::from_secs(2),
+                ExplicitTestMapping { reject: false },
+            );
+            let client = ServiceClient::new(Arc::new(transport));
+            let request = svc_request(47, b"wrong route");
+            let response = poll_ready(client.call_with_deadline(
+                request.clone(),
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(2),
+            ));
+            assert_eq!(response.metadata().request_id(), request.request_id());
+            assert_eq!(
+                response.result().unwrap_err().code(),
+                IpcErrorCode::TransportFailure
+            );
+            peer.join().unwrap();
+        }
     }
 
     #[test]

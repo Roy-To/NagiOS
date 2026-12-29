@@ -99,6 +99,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt --component clippy --component rust-src
+      - name: Require the Linux Terminal rights restriction
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          checks=(
+            the_filter_refuses_starting_programs_and_memory_files
+            the_product_stops_without_drawing_when_the_filter_cannot_be_added
+            the_product_runs_with_its_own_filter
+          )
+          log="$RUNNER_TEMP/terminal-rights.log"
+          cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-terminal/Cargo.toml \
+            --features linux-product-entry --test self_restrict -- --exact "${checks[@]}" | tee "$log"
+          for check in "${checks[@]}"; do
+            grep -Fx "test $check ... ok" "$log"
+          done
       - name: Bootstrap pinned host fonts and source metadata
         run: cargo run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml -p nagi-bootstrap -- fetch
       - name: Format
@@ -619,6 +635,11 @@ jobs:
         run: |
           cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
             --test package_trust release_index_bootstrap_recovers_staging_without_resetting_used_store -- --exact
+          selector=linux_package_persistence::tests::boot_reclaim_can_retry_after_rejecting_an_untrusted_orphan
+          output=$(cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
+            --lib -- --exact "$selector")
+          printf '%s\n' "$output"
+          grep -Fx "test $selector ... ok" <<< "$output"
       - name: Regression tests for Task24 release gate validation
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_task24_release_gate.py' -v
       - name: Test owner-side signing with disposable keys

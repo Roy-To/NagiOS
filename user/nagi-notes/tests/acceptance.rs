@@ -2316,13 +2316,16 @@ fn markdown_import_does_not_promote_unsafe_targets_to_clickable_references() {
 
 #[test]
 fn agent_cannot_reference_a_page_without_source_read_authority() {
-    let store = Arc::new(InMemoryNoteStore::new());
+    let sandbox = TempDirectory::new();
+    let store = Arc::new(HostPreviewStore::open(sandbox.path()).unwrap());
+    let activity = Arc::new(RecordingActivity::default());
     let app = Arc::new(make_app(
         store.clone(),
-        Arc::new(RecordingActivity::default()),
+        activity.clone(),
         Duration::from_secs(30),
     ));
     let note = app.create_note("citation target").unwrap().flush().unwrap();
+    let events_before = activity.0.lock().unwrap().len();
     let page_id = ObjectId(0x456);
     let executor = NotesActionExecutor::new(
         app,
@@ -2351,7 +2354,20 @@ fn agent_cannot_reference_a_page_without_source_read_authority() {
         result,
         Err(nagi_notes::ActionError::Policy(ActionPolicyError::Denied))
     ));
-    assert!(executor
+    let ActionResult::Document(current) = executor
         .execute(ActionPrincipal::User, NotesAction::Get { note_id: note.id })
-        .is_ok());
+        .unwrap()
+    else {
+        panic!("the original note should still be readable");
+    };
+    assert_eq!(current, note);
+    assert_eq!(activity.0.lock().unwrap().len(), events_before);
+    drop(executor);
+
+    let reopened = HostPreviewStore::open(sandbox.path()).unwrap();
+    assert_eq!(reopened.load(note.id).unwrap().as_ref(), Some(&note));
+    assert_eq!(
+        reopened.load_revision(note.id, note.revision + 1).unwrap(),
+        None
+    );
 }

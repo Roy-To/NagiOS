@@ -15,6 +15,55 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_terminal_completion_requires_all_four_same_data_observations(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "terminal_input": True, **pins}
+            begin(path, source, "2" * 40, 123, 1)
+            observations = {
+                locale: {route: {"boot_media": BOOT_MEDIA[route], "input_and_reopen": True}
+                         for route in BOOT_MEDIA}
+                for locale in ("en", "ja")
+            }
+            flow = {"scope": "development_terminal_input", "source": source,
+                    "artifacts": pins, "passed": True, "release_accepted": False,
+                    "observations": observations}
+            for mutate in (
+                lambda data: data["observations"].pop("ja"),
+                lambda data: data["observations"]["ja"].pop("pointer"),
+                lambda data: data["observations"]["en"]["keyboard"].update(input_and_reopen=1),
+                lambda data: data["observations"]["en"]["pointer"].update(boot_media={}),
+                lambda data: data["observations"]["en"]["pointer"].update(private_output="omit"),
+                lambda data: data.update(release_accepted=True),
+            ):
+                bad = json.loads(json.dumps(flow))
+                mutate(bad)
+                with self.assertRaises(ValueError):
+                    complete(path, 123, 1, "success", build, {"terminal": bad}, pins,
+                             terminal_input=True)
+            with self.assertRaises(ValueError):
+                complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                         terminal_input=True, include_home=True)
+            with self.assertRaisesRegex(ValueError, "Terminal input requires its dedicated"):
+                complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                         terminal_input=True, sdk_sample=True)
+
+
+            failed_path = path / "failed"
+            failed_path.mkdir()
+            begin(failed_path, source, "2" * 40, 123, 1)
+            failed = complete(failed_path, 123, 1, "failed", {}, {}, {}, terminal_input=True)
+            self.assertEqual(failed["guest_flows"], {"terminal": False})
+            receipt = complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                               terminal_input=True)
+            self.assertEqual(receipt["scope"], "development_terminal_input")
+            self.assertEqual(receipt["terminal_input"], observations)
+            self.assertEqual(receipt["guest_flows"], {"terminal": True})
+
     def test_sdk_sample_matches_the_exact_stopped_data_and_built_elf(self):
         from main_image_evidence import BUNDLE_FILES
 

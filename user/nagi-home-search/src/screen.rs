@@ -535,6 +535,14 @@ impl SearchScreen {
         true
     }
 
+    /// A click on a drawn tab uses the same category and focus as the keyboard.
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_drawn_category(&mut self, category: Option<SearchCategory>) {
+        self.set_category(category);
+        self.categories_focused = true;
+        self.settle_focus();
+    }
+
     pub fn selected_result(&self) -> Option<&SearchResult> {
         self.selected.and_then(|index| self.visible().nth(index))
     }

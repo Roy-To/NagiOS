@@ -61,7 +61,8 @@ Delete, Up/Down, Enter and Escape. Left/Right, Home and End move the caret in
 the text, which typing changes there; moving it keeps the results and the
 selected row. When the results have more than one category, Tab
 moves the focus to a strip that counts them, and Left/Right, Home and End choose
-one; the status then names it. The host tells the screen the size it draws at
+one. A primary click on a visible tab also chooses and focuses it. The status
+then names the category. The host tells the screen the size it draws at
 with `set_surface`; without room for the strip, no key, hint or accessibility
 node refers to it. The choice filters the received results only: it
 does not ask a provider for more, and a coordinator's result limit applies
