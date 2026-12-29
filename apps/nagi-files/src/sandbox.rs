@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ const INDEX_FILE: &str = "trash-index-v1";
 const TEMP_INDEX_FILE: &str = "trash-index-v1.tmp";
 const TAG_INDEX_FILE: &str = "tags-v1";
 const TEMP_TAG_INDEX_FILE: &str = "tags-v1.tmp";
+const MAX_METADATA_INDEX_BYTES: usize = 1024 * 1024;
 
 struct CopyActivity<'a> {
     cancellation: &'a CancellationToken,
@@ -832,6 +833,7 @@ impl SandboxProvider {
             )
             .map_err(map_io_error)?;
         }
+        check_metadata_index_write_size(&file)?;
         file.sync_all().map_err(map_io_error)?;
         internal_dir
             .rename(TEMP_INDEX_FILE, internal_dir, INDEX_FILE)
@@ -868,6 +870,7 @@ impl SandboxProvider {
             file.write_all(b"\n").map_err(map_io_error)?;
         }
         file.flush().map_err(map_io_error)?;
+        check_metadata_index_write_size(file.get_ref())?;
         file.get_ref().sync_all().map_err(map_io_error)?;
         drop(file);
         internal_dir
@@ -1043,13 +1046,14 @@ impl FilesystemProvider for SandboxProvider {
     }
 
     fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
+        let tags = crate::model::validated_provider_tags(tags)?;
         let entry = self.metadata(location)?;
         self.ensure_internal_dir()?;
         let previous = self.tags.get(&entry.id).cloned();
         if tags.is_empty() {
             self.tags.remove(&entry.id);
         } else {
-            self.tags.insert(entry.id, tags.to_vec());
+            self.tags.insert(entry.id, tags);
         }
         if let Err(error) = self.persist_tags() {
             // A failed directory sync follows the rename. Keep the visible index state.
@@ -1800,6 +1804,49 @@ mod save_crash_tests {
     }
 
     #[test]
+    fn metadata_index_read_limit_preserves_the_exact_boundary() {
+        let temp = TempSandbox::new();
+        let internal = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        for name in [INDEX_FILE, TAG_INDEX_FILE] {
+            let mut contents = vec![b'x'; MAX_METADATA_INDEX_BYTES];
+            internal.write(name, &contents).unwrap();
+            assert_eq!(
+                read_metadata_index(&internal, name).unwrap().unwrap().len(),
+                contents.len()
+            );
+            contents.push(b'x');
+            internal.write(name, &contents).unwrap();
+            assert_eq!(
+                read_metadata_index(&internal, name).unwrap_err().kind,
+                FilesErrorKind::CorruptMetadata
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_tag_validation_preserves_previously_saved_tags() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"fixture").unwrap();
+        let location = Location::parse("item").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let tags = (0..crate::model::MAX_TAGS_PER_RESOURCE)
+            .map(|index| format!("tag-{index}"))
+            .collect::<Vec<_>>();
+        provider.set_tags(&location, &tags).unwrap();
+        let mut too_many = tags.clone();
+        too_many.push("extra".into());
+        let duplicates = ["tag-0".into(), " tag-0 ".into()];
+        for invalid in [too_many.as_slice(), duplicates.as_slice()] {
+            assert_eq!(
+                provider.set_tags(&location, invalid).unwrap_err().kind,
+                FilesErrorKind::InvalidName
+            );
+        }
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
+    }
+
+    #[test]
     fn tag_index_reopens_a_crlf_row_and_a_final_row_without_a_newline() {
         let temp = TempSandbox::new();
         let internal = temp.path().join(INTERNAL_DIR);
@@ -2301,25 +2348,47 @@ fn report_trash_recovery(recovered: usize, dangling: usize) {
     let _ = (recovered, dangling);
 }
 
+fn check_metadata_index_write_size(file: &CapFile) -> Result<(), FilesError> {
+    if file.metadata().map_err(map_io_error)?.len() > MAX_METADATA_INDEX_BYTES as u64 {
+        return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+    }
+    Ok(())
+}
+
+fn read_metadata_index(internal: &Dir, name: &str) -> Result<Option<String>, FilesError> {
+    let metadata = match internal.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(map_io_error(error)),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_METADATA_INDEX_BYTES as u64 {
+        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+    }
+    let mut contents = Vec::new();
+    open_read_file(internal, name)?
+        .take(MAX_METADATA_INDEX_BYTES as u64 + 1)
+        .read_to_end(&mut contents)
+        .map_err(map_io_error)?;
+    if contents.len() > MAX_METADATA_INDEX_BYTES {
+        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+    }
+    String::from_utf8(contents)
+        .map(Some)
+        .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))
+}
+
 fn read_trash_index(
     internal: &Dir,
     trash: Option<&Dir>,
     dangling: &mut usize,
 ) -> Result<Vec<StoredTrash>, FilesError> {
-    let index_metadata = match internal.symlink_metadata(INDEX_FILE) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(map_io_error(error)),
+    let Some(contents) = read_metadata_index(internal, INDEX_FILE)? else {
+        return Ok(Vec::new());
     };
-    if index_metadata.file_type().is_symlink() || !index_metadata.is_file() {
-        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
-    }
-    let index_file = BufReader::new(open_read_file(internal, INDEX_FILE)?);
     let mut items = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
-    for line in index_file.lines() {
-        let line = line.map_err(map_io_error)?;
+    for line in contents.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() != 6 {
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
@@ -2393,18 +2462,11 @@ fn read_trash_index(
 }
 
 fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, FilesError> {
-    let metadata = match internal.symlink_metadata(TAG_INDEX_FILE) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(map_io_error(error)),
+    let Some(contents) = read_metadata_index(internal, TAG_INDEX_FILE)? else {
+        return Ok(BTreeMap::new());
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
-    }
-    let tag_file = BufReader::new(open_read_file(internal, TAG_INDEX_FILE)?);
     let mut tags_by_id = BTreeMap::new();
-    for line in tag_file.lines() {
-        let line = line.map_err(map_io_error)?;
+    for line in contents.lines() {
         let (id, encoded_tags) = line
             .split_once('\t')
             .ok_or_else(|| FilesError::new(FilesErrorKind::CorruptMetadata))?;
@@ -2413,6 +2475,9 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
         let mut tags = Vec::new();
         if !encoded_tags.is_empty() {
             for encoded_tag in encoded_tags.split(',') {
+                if tags.len() == crate::model::MAX_TAGS_PER_RESOURCE {
+                    return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+                }
                 let value = String::from_utf8(hex_decode(encoded_tag)?)
                     .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
                 let tag = crate::Tag::parse(&value)

@@ -24,11 +24,9 @@ use crate::{
 use super::{
     decode_kind, encode_kind, hex_decode, hex_encode, is_internal_component, map_destination_error,
     map_io_error, next_trash_id, report_trash_recovery, system_time_seconds, valid_trash_name,
-    StoredTrash, INDEX_FILE, INTERNAL_DIR, TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE,
-    TRASH_DIR,
+    StoredTrash, INDEX_FILE, INTERNAL_DIR, MAX_METADATA_INDEX_BYTES, TAG_INDEX_FILE,
+    TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
 };
-
-const MAX_METADATA_INDEX_BYTES: usize = 1024 * 1024;
 
 /// Owner scope that carries the actual C1 lease handle bound to that root.
 ///
@@ -1032,6 +1030,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     }
 
     fn set_tags(&mut self, location: &Location, tags: &[String]) -> Result<FileEntry, FilesError> {
+        let tags = crate::model::validated_provider_tags(tags)?;
         let entry = self.metadata(location)?;
         {
             let mut state = self.ensure_state()?;
@@ -1040,7 +1039,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             if tags.is_empty() {
                 state.tags.remove(&entry.id);
             } else {
-                state.tags.insert(entry.id, tags.to_vec());
+                state.tags.insert(entry.id, tags);
             }
             if let Err(error) = self.persist_tags(&state) {
                 match previous {
@@ -1409,6 +1408,9 @@ fn load_tags_index(
         let mut tags = Vec::new();
         if !encoded_tags.is_empty() {
             for encoded_tag in encoded_tags.split(',') {
+                if tags.len() == crate::model::MAX_TAGS_PER_RESOURCE {
+                    return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+                }
                 let value = String::from_utf8(hex_decode(encoded_tag)?)
                     .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
                 let tag = crate::Tag::parse(&value)

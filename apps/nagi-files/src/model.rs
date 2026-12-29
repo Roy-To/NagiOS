@@ -124,6 +124,7 @@ pub struct FileName(String);
 impl FileName {
     pub fn parse(name: &str) -> Result<Self, FilesError> {
         if name.is_empty()
+            || name.len() > 255
             || name == "."
             || name == ".."
             || name.contains('/')
@@ -212,6 +213,26 @@ impl Tag {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+pub(crate) const MAX_TAGS_PER_RESOURCE: usize = 32;
+
+pub(crate) fn validated_provider_tags(tags: &[String]) -> Result<Vec<String>, FilesError> {
+    if tags.len() > MAX_TAGS_PER_RESOURCE {
+        return Err(FilesError::new(FilesErrorKind::InvalidName));
+    }
+    let mut validated = Vec::with_capacity(tags.len());
+    for value in tags {
+        let tag = Tag::parse(value)?;
+        if validated
+            .iter()
+            .any(|existing: &String| existing == tag.as_str())
+        {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
+        validated.push(tag.as_str().to_owned());
+    }
+    Ok(validated)
 }
 
 impl FileEntry {

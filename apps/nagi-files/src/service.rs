@@ -715,7 +715,7 @@ where
         actor: Actor,
     ) -> Result<(FileEntry, OperationResult), FilesError> {
         self.ensure_available()?;
-        if tags.len() > 32 {
+        if tags.len() > crate::model::MAX_TAGS_PER_RESOURCE {
             return Err(FilesError::new(FilesErrorKind::InvalidName));
         }
         let location = source.child_location();

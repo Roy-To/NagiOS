@@ -793,6 +793,30 @@ fn location_rejects_absolute_drive_and_parent_traversal_but_accepts_unicode() {
 }
 
 #[test]
+fn files_text_bounds_use_utf8_bytes() {
+    let limit = "界".repeat(85);
+    assert!(FileName::parse(&limit).is_ok());
+    assert_eq!(
+        FileName::parse(&format!("{limit}a")).unwrap_err().kind,
+        FilesErrorKind::InvalidName,
+    );
+
+    let mut service = FilesService::new(InMemoryProvider::new(), CapabilitySet::default());
+    let search = FilesSearchProvider::default();
+    let limit = format!("{limit}a");
+    assert!(search
+        .search(&mut service, &Location::root(), &limit, 1)
+        .is_ok());
+    assert_eq!(
+        search
+            .search(&mut service, &Location::root(), &format!("{limit}a"), 1)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidName,
+    );
+}
+
+#[test]
 fn filename_validation_keeps_unicode_and_rejects_separators() {
     assert_eq!(
         FileName::parse("報告書 2026.txt").unwrap().as_str(),

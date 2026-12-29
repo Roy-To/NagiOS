@@ -70,6 +70,9 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        if query.len() > crate::owner_channel::MAX_SEARCH_QUERY_BYTES {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
         let query = normalize_search_text(query);
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
