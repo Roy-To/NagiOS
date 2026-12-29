@@ -129,12 +129,15 @@ impl History {
         self.entries.iter().map(String::as_str)
     }
 
-    /// Moves to an older entry. `current` is kept as the draft on first use.
+    /// Moves to an older entry. On first use, keeps a valid `current` as the draft.
     pub fn older(&mut self, current: &str) -> Option<String> {
         let next = match self.position {
             None if self.entries.is_empty() => return None,
             None => {
-                self.draft = current.to_owned();
+                self.draft.clear();
+                if is_accepted_line(current) {
+                    self.draft.push_str(current);
+                }
                 self.entries.len() - 1
             }
             Some(0) => return None,

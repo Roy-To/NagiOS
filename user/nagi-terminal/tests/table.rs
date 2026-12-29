@@ -155,8 +155,11 @@ fn scrollback_keeps_at_most_one_mebibyte() {
     let kept = &scrollback.lines().next().unwrap().text;
     assert!(kept.len() <= MAX_BYTES && kept.len() > MAX_BYTES - 3);
     assert!(kept.chars().all(|ch| ch == 'あ'));
-    scrollback.push(LineKind::Output, &"\u{1b}".repeat(MAX_BYTES));
-    assert!(scrollback.byte_len() <= MAX_BYTES);
+    let control_count = MAX_BYTES / 3 + 1;
+    scrollback.push(LineKind::Output, &"\r".repeat(control_count));
+    let kept = &scrollback.lines().last().unwrap().text;
+    assert_eq!(kept.len(), (MAX_BYTES / 3) * 3);
+    assert!(kept.chars().all(|ch| ch == '\u{240d}'));
 }
 
 #[test]

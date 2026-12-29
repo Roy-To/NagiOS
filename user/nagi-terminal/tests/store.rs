@@ -48,6 +48,18 @@ fn resolve_keeps_paths_inside_the_logical_root() {
 }
 
 #[test]
+fn path_limits_apply_to_the_result_after_normalization() {
+    let name = "x".repeat(nagi_terminal::workspace::MAX_PATH_BYTES - 1);
+    assert_eq!(resolve("/", &name).unwrap().len(), name.len() + 1);
+    assert_eq!(
+        resolve("/", &format!("{name}x")),
+        Err(WorkspaceError::PathTooLong)
+    );
+    let canceled = format!("{}{}note.txt", "draft/".repeat(40), "../".repeat(40));
+    assert_eq!(resolve("/docs", &canceled), Ok("/docs/note.txt".into()));
+}
+
+#[test]
 fn logical_root_maps_to_the_area_and_not_its_parent() {
     let root = TempRoot::new();
     std::fs::write(root.0.join("outside.txt"), "secret").unwrap();
