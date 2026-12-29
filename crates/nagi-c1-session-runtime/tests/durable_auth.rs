@@ -384,6 +384,10 @@ fn restart_ends_the_saved_session_and_reauthentication_persists_user_profile_wit
     let stale_context = first.interactive_session(&caller).unwrap();
     let stale_handle = stale_context.revalidation_handle().unwrap();
     assert!(stale_context.check().is_ok());
+    assert_eq!(
+        stale_handle.with_live_session_effect(|| "first session"),
+        Ok("first session")
+    );
     let first_lease = first.try_live_snapshot(&stale_context).unwrap();
     assert_eq!(first_lease.status(), LiveStatus::Live);
 
@@ -425,6 +429,21 @@ fn restart_ends_the_saved_session_and_reauthentication_persists_user_profile_wit
     let new_lease = restarted.try_live_snapshot(&new_context).unwrap();
     assert_eq!(new_lease.status(), LiveStatus::Live);
     assert_ne!(first_lease.generation(), new_lease.generation());
+    let mut old_effect_called = false;
+    assert!(stale_handle
+        .with_live_session_effect(|| old_effect_called = true)
+        .is_err());
+    assert!(
+        !old_effect_called,
+        "old lease admitted an effect after reauthentication"
+    );
+    let current_handle = new_context.revalidation_handle().unwrap();
+    assert_eq!(current_handle.profile_id(), &profile_id);
+    assert_eq!(current_handle.session_id(), &second_session);
+    assert_eq!(
+        current_handle.with_live_session_effect(|| "second session"),
+        Ok("second session")
+    );
 }
 
 #[test]

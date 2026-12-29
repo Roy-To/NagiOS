@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/nagi-identity-session.yml"
       - "crates/nagi-capability/**"
+      - "crates/nagi-c1-session-runtime/**"
       - "crates/nagi-identity-session/**"
       - "crates/nagi-model/**"
       - "rust-toolchain.toml"
@@ -15,6 +16,7 @@ on:
     paths:
       - ".github/workflows/nagi-identity-session.yml"
       - "crates/nagi-capability/**"
+      - "crates/nagi-c1-session-runtime/**"
       - "crates/nagi-identity-session/**"
       - "crates/nagi-model/**"
       - "rust-toolchain.toml"
@@ -41,16 +43,16 @@ jobs:
         shell: bash
         run: |
           c1_tests=(
-            prior_boot_clear_ends_initial_session_and_recovers_after_power_loss
-            previous_launch_terminal_receipt_recovers_pre_session_login_rejection
-            runtime_revocation_stays_revoked_after_logout_retry_and_reopen
-            unknown_previous_boot_terminal_result_preserves_c1_quarantine
-            previous_launch_terminal_receipt_ends_unattached_initial_session_on_boot
-            issuer_shutdown_drains_multiple_live_effects_before_durable_recovery
+            service::durable_store_failure_tests::prior_boot_clear_ends_initial_session_and_recovers_after_power_loss
+            service::durable_store_failure_tests::previous_launch_terminal_receipt_recovers_pre_session_login_rejection
+            service::durable_store_failure_tests::runtime_revocation_stays_revoked_after_logout_retry_and_reopen
+            service::durable_store_failure_tests::unknown_previous_boot_terminal_result_preserves_c1_quarantine
+            service::durable_store_failure_tests::previous_launch_terminal_receipt_ends_unattached_initial_session_on_boot
+            service::durable_store_failure_tests::issuer_shutdown_drains_multiple_live_effects_before_durable_recovery
+            runtime_durable_auth_tests::restart_ends_the_saved_session_and_reauthentication_persists_user_profile_without_id_reuse
           )
           log="$RUNNER_TEMP/c1-linux-exact.log"
-          for test_name in "${c1_tests[@]}"; do
-            selector="service::durable_store_failure_tests::$test_name"
+          for selector in "${c1_tests[@]}"; do
             cargo +nightly-2025-08-01 test \
               --manifest-path crates/nagi-identity-session/Cargo.toml \
               --features system-service-recovery-contract,linux-interactive-account \
