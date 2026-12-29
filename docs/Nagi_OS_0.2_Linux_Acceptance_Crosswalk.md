@@ -225,7 +225,7 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 - `M12.01` valid fixture parses and validates;
 - `M12.02` malformed IDs/versions/capabilities fail;
 - `M12.03` duplicate/conflicting declarations fail deterministically;
-- `M12.04` the public SDK manifest contract is the source for fields represented by signed XAPP v1 across SDK, installer, Home/App Registry, and Supervisor; SDK fields that XAPP v1 cannot represent are explicitly unsupported in the 0.2 product path;
+- `M12.04` Host evidence verifies the mapping between the public SDK manifest and signed XAPP v1 only for application ID, version, entry point, and grant IDs. Product consumers use the signed XAPP v1 projection; display name and surface declarations remain XAPP-side fields and are not checked against the SDK manifest in that mapping. Other SDK fields outside the projection are unsupported in the 0.2 product path;
 - `M12.05` existing 0.1 package format is migrated rather than silently forked.
 
 **Current evidence.** App SDK contract foundation PASS; system slot manifest and app/package validation serve distinct layers. [crates/nagi-slot-manifest](../crates/nagi-slot-manifest) · [tools/nagi-pkg](../tools/nagi-pkg) · [user/nagi-package](../user/nagi-package) · [app-sdk-contract/state.json](../.dev/workstreams/app-sdk-contract/state.json)
