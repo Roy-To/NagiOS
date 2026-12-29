@@ -738,7 +738,9 @@ pub(super) fn event_editor_view(
     let first = (editor.focused() + 1).saturating_sub(visible);
 
     let box_width = i32::from(width).saturating_sub(16);
-    let value_width = 8 + box_width - 4 - EDITOR_VALUE_X;
+    let field_right = 8 + box_width - 4;
+    let label_width = field_right.min(EDITOR_VALUE_X) - 12;
+    let value_width = field_right - EDITOR_VALUE_X;
     let mut pointer_fields = Vec::new();
     for (row, (field, value)) in form
         .fields
@@ -767,16 +769,17 @@ pub(super) fn event_editor_view(
             );
         }
         let label = text(locale, field.control.name.as_str());
+        let shown_label = fitting_start(label, label_width);
         if error != Some(EditorError::DiscardAsked)
             && box_y + EDITOR_BOX_HEIGHT <= fields_bottom
-            && text_width(label) + 4 <= box_width
+            && shown_label == label
         {
             pointer_fields.push((
                 first + row,
                 AgendaCanvasRect::new(8, box_y, box_width, EDITOR_BOX_HEIGHT),
             ));
         }
-        canvas.text(12, box_y + 6, label, rgba(ColorRole::TextSecondary));
+        canvas.text(12, box_y + 6, shown_label, rgba(ColorRole::TextSecondary));
         // Keep the place where typing goes in view while focused, with some of
         // the text after it.
         let shown = if focused {
