@@ -321,7 +321,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M20.01 | ある（Host のみ） | `crates/nagi-app-context-contract` の共通 `ContextSession` が明示的な publish・checkpoint・論理 session の再開を持ち、`context.rs` 2/2 が固定する。`apps/nagi-files/tests/context_handoff.rs` は Files の選択状態を `ContextPublisher` 経由で publish する（1/1、実行: H） | なし（Host のみ） |
 | M20.02 | 一部（推測） | `services/nagi-ai/src/browser_context.rs` の `summarize_uses_public_api_and_keeps_logical_context_and_page_untrusted`（Albert の公開 API だけを通してページを受け取る） | 中核がほかのアプリのメモリも読まないことの確認 |
-| M20.03 | 一部 | #1275 の `restart_restores_the_logical_session_without_restoring_live_context` は別 Host プロセスで論理 Session ID を復元し、再開直後に旧 Context が戻らず、旧実行からの publish が拒否されることを確認（[固定 Ubuntu Host、1/1](https://github.com/Roy-To/NagiOS/actions/runs/51969392405)） | Linux 製品の永続化経路で、対象アプリのプロセス再起動後に同じ論理 Session を再開できるか確認する |
+| M20.03 | 一部 | #1275 の `restart_restores_the_logical_session_without_restoring_live_context` は別 Host プロセスで論理 Session ID を復元し、再開直後に旧 Context が戻らず、旧実行からの publish が拒否されることを確認（[固定 Ubuntu Host、1/1](https://github.com/Roy-To/NagiOS/actions/runs/51969392405)）。[開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52440280916/artifacts/18111254195)（`a20b6e39`、attempt 1）は、同じ Data の再起動後に保存済み Notes を開き、論理 Session ID と owner が同じことを確認 | 製品 Linux で新しい実行 ID に切り替わることと、旧実行からの Context publish を拒否することを確認する。開発票は `release_accepted=false` |
 | M20.04 | ある（Host のみ） | `crates/nagi-app-context-contract/tests/context.rs` の `acquisition_rechecks_permissions_and_discloses_only_requested_fields` が取得ごとの権限再確認、要求 field だけの開示、拒否、detach 後の拒否を確かめ（2/2）、Files handoff が owner mapping と新しい Read grant を要求する（1/1）。実行: H | なし（Host のみ） |
 | M20.05 | 一部 | `crates/nagi-desktop-surface-contract`（24 件、CI で通過） | 将来の機器の種類を契約に埋め込まないことの確認 |
 
