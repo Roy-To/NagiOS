@@ -93,10 +93,7 @@ fn read_committed_candidates(
     visibility: impl VisibilityFilter,
 ) -> io::Result<Option<CommittedFilesCandidates>> {
     match root.with_search_index_directory(|index| {
-        let backend =
-            GuestSnapshotBackend::reopen_fenced(FilesIndexSnapshot(index)).map_err(|error| {
-                io::Error::other(format!("could not settle Files search index: {error:?}"))
-            })?;
+        let backend = reopen_index(index)?;
         let (search, generation) = SearchService::open_with_committed_generation(
             backend,
             FilesIndexVisibility(visibility),
@@ -160,21 +157,55 @@ fn inventory_records(inventory: Vec<DurableSearchRecord>) -> io::Result<Vec<Meta
     Ok(records)
 }
 
-/// Stage the complete metadata before locking the index. One storage write
-/// publishes the new generation, including when the complete set is empty.
+struct IndexBaseline(Option<(u64, Vec<u8>)>);
+
+/// Observe the committed contents before collecting an inventory. Exact bytes
+/// distinguish two different snapshots even if recovery reused a generation.
+fn read_index_baseline(root: &FilesRootView<'_>) -> io::Result<IndexBaseline> {
+    match root.with_search_index_directory(|index| {
+        reopen_index(index)?
+            .load_committed_snapshot()
+            .map(IndexBaseline)
+            .map_err(index_storage_error)
+    }) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(IndexBaseline(None)),
+        result => result,
+    }
+}
+
+/// Stage the complete metadata before locking the index. Reject inventory
+/// collected against a different snapshot before touching either slot.
 fn commit_index_records(
     root: &FilesRootView<'_>,
+    baseline: &IndexBaseline,
     records: impl IntoIterator<Item = MetadataRecord>,
 ) -> io::Result<()> {
     let bytes = encode_metadata_records(records)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
     root.with_search_index_update(|index| {
-        GuestSnapshotBackend::reopen_fenced(FilesIndexSnapshot(index))
-            .and_then(|mut backend| backend.write_snapshot(&bytes))
-            .map_err(|error| {
-                io::Error::other(format!("could not commit Files search index: {error:?}"))
-            })
+        let mut backend = reopen_index(index)?;
+        if backend
+            .load_committed_snapshot()
+            .map_err(index_storage_error)?
+            != baseline.0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Files search index changed during inventory collection",
+            ));
+        }
+        backend.write_snapshot(&bytes).map_err(index_storage_error)
     })
+}
+
+fn reopen_index(
+    index: FilesSearchIndexView<'_>,
+) -> io::Result<GuestSnapshotBackend<FilesIndexSnapshot<'_>>> {
+    GuestSnapshotBackend::reopen_fenced(FilesIndexSnapshot(index)).map_err(index_storage_error)
+}
+
+fn index_storage_error(error: BackendError) -> io::Error {
+    io::Error::other(format!("Files search index: {error:?}"))
 }
 
 struct FilesIndexSnapshot<'index>(FilesSearchIndexView<'index>);
@@ -365,7 +396,10 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 kind: EntryKind::File,
                 modified_at: None,
             };
-            commit_index_records(&root, inventory_records(vec![entry.clone()])?)?;
+            let empty = read_index_baseline(&root)?;
+            commit_index_records(&root, &empty, inventory_records(vec![entry.clone()])?)?;
+            let initial = read_index_baseline(&root)?;
+            assert_eq!(initial.0.as_ref().unwrap().0, 1);
 
             root.rename_without_replacement(Path::new("first name"), Path::new("second name"))?;
             entry.title = "second name".into();
@@ -376,11 +410,22 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
             let mut records = inventory_records(vec![entry])?;
             records.push(unrelated);
-            commit_index_records(&root, records)?;
+            commit_index_records(&root, &initial, records)?;
+            let current = read_index_baseline(&root)?;
+            assert_eq!(current.0.as_ref().unwrap().0, 2);
+            assert_eq!(
+                commit_index_records(&root, &initial, [])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(read_index_baseline(&root)?.0, current.0);
 
             let invalid = MetadataRecord::new(ObjectId(3), ObjectKind::File, "");
             assert_eq!(
-                commit_index_records(&root, [invalid]).unwrap_err().kind(),
+                commit_index_records(&root, &current, [invalid])
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::InvalidData
             );
             Ok::<_, io::Error>(
@@ -465,7 +510,8 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     assert_eq!(error.kind, nagi_files::FilesErrorKind::PermissionDenied);
 
     root.with_active_root(|root| {
-        commit_index_records(&root, [])?;
+        let baseline = read_index_baseline(&root)?;
+        commit_index_records(&root, &baseline, [])?;
         let empty = read_committed_candidates(&root, allowed, &query, FixtureVisibility)?.unwrap();
         assert_eq!(empty.generation, 3);
         assert!(empty.references.is_empty());
