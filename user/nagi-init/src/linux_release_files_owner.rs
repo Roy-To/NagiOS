@@ -64,6 +64,14 @@ impl SearchIndexRefresh {
         self.last_attempt = Some(now);
         true
     }
+    fn finish(&mut self, result: &io::Result<()>) {
+        self.dirty |= result.as_ref().err().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+            )
+        });
+    }
 }
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
@@ -390,7 +398,9 @@ fn serve(
                     replace()
                 })
             };
-            if refresh_search_index(root, check_active, publish).is_ok() {
+            let result = refresh_search_index(root, check_active, publish);
+            index_refresh.finish(&result);
+            if result.is_ok() {
                 index_hints = None;
             }
         }
@@ -654,6 +664,27 @@ mod tests {
         assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL / 2));
         assert!(refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
         assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL * 2));
+    }
+
+    #[test]
+    fn files_index_refresh_retries_busy_storage_without_repeating_denied_work() {
+        let mut refresh = SearchIndexRefresh {
+            dirty: true,
+            last_attempt: None,
+        };
+        let now = Instant::now();
+        let search = Reply::SearchResults {
+            entries: Vec::new(),
+        };
+        assert!(refresh.start_after_search(&search, true, now));
+
+        refresh.finish(&Err(io::ErrorKind::WouldBlock.into()));
+        assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL / 2));
+        assert!(!refresh.start_after_search(&Reply::Rejected, true, now + INDEX_REFRESH_INTERVAL));
+        assert!(refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL));
+
+        refresh.finish(&Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 2));
     }
 
     #[test]
