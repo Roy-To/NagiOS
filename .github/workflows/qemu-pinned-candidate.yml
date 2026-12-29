@@ -111,7 +111,7 @@ jobs:
             [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
             [[ "$HOME_NOTIFICATION_DISPLAY" != true ]] || exit 1
           fi
-          [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]]
+          [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then
             [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
           fi
