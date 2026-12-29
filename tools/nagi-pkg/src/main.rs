@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read};
@@ -96,10 +96,7 @@ fn display_path(path: &Path) -> String {
 }
 
 fn manifest_command(args: &mut impl Iterator<Item = OsString>) {
-    if !args
-        .next()
-        .is_some_and(|subcommand| subcommand == "validate")
-    {
+    if args.next().as_deref() != Some(OsStr::new("validate")) {
         usage("manifest requires the `validate` subcommand");
     }
     let path = PathBuf::from(
