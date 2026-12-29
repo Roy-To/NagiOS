@@ -28,7 +28,8 @@ use crate::search::{
     SearchIdentity, SearchProvider, SearchQuery, SearchText,
 };
 use crate::surface::{
-    draw_home_with_targets, draw_with_targets, CategoryTarget, FooterTarget, RowTarget, SearchImage,
+    draw_home_with_targets, draw_with_targets, CategoryTarget, FooterTarget, RowTarget,
+    SearchFieldTarget, SearchImage,
 };
 use crate::{
     ActionAvailability, AppRegistry, CapabilityContext, CapabilityId, HomeController,
@@ -405,6 +406,7 @@ struct Session {
     search: Option<SearchScreen>,
     search_targets: Vec<RowTarget<u64>>,
     category_targets: Vec<CategoryTarget>,
+    search_field_target: Option<SearchFieldTarget>,
     reload_due: bool,
     search_due: bool,
     draw_due: bool,
@@ -451,6 +453,7 @@ impl Session {
             search: None,
             search_targets: Vec::new(),
             category_targets: Vec::new(),
+            search_field_target: None,
             reload_due: true,
             search_due: false,
             draw_due: true,
@@ -494,6 +497,7 @@ impl Session {
                 let (image, targets) = draw_with_targets(&frame, width, height, Some(&close_label));
                 self.search_targets = targets.rows;
                 self.category_targets = targets.categories;
+                self.search_field_target = targets.field;
                 self.footer_target = targets.footer;
                 (image, selected)
             }
@@ -503,6 +507,7 @@ impl Session {
                 let (image, targets, footer) = draw_home_with_targets(&frame, width, height);
                 self.search_targets.clear();
                 self.category_targets.clear();
+                self.search_field_target = None;
                 self.home_targets = targets;
                 self.footer_target = footer;
                 (image, selected)
@@ -663,6 +668,14 @@ impl Session {
                 };
             }
             if let Some(search) = self.search.as_mut() {
+                if self
+                    .search_field_target
+                    .as_ref()
+                    .is_some_and(|field| field.contains(x, y))
+                {
+                    self.draw_due |= search.focus_search_field();
+                    return None;
+                }
                 if let Some(tab) = self.category_targets.iter().find(|tab| tab.contains(x, y)) {
                     search.select_drawn_category(tab.category);
                     self.draw_due = true;
@@ -1269,6 +1282,35 @@ mod tests {
             let filtered = session.search.as_ref().unwrap().frame();
             assert_eq!(filtered.rows.len(), 1);
             assert_eq!(filtered.rows[0].category, SearchCategory::Notes);
+            assert!(session.settle().is_some());
+
+            assert_eq!(
+                session.apply(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence: 2,
+                    kind: SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed: true,
+                        x: 32,
+                        y: 28,
+                    },
+                }),
+                None
+            );
+            assert!(session.settle().is_some());
+            let focused = session.search.as_ref().unwrap().frame();
+            assert!(!focused.categories_focused);
+            assert_eq!(focused.rows[0].category, SearchCategory::Notes);
+            let last_caret = focused.caret;
+            assert_eq!(
+                session.apply_to_search(Press::Navigation(KeyCode::ArrowLeft)),
+                None
+            );
+            let after_left = session.search.as_ref().unwrap().frame();
+            assert_eq!(after_left.caret, last_caret - 1);
+            assert_eq!(after_left.rows[0].category, SearchCategory::Notes);
         }
     }
 

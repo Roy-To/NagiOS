@@ -543,6 +543,11 @@ impl SearchScreen {
         self.settle_focus();
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn focus_search_field(&mut self) -> bool {
+        std::mem::take(&mut self.categories_focused)
+    }
+
     pub fn selected_result(&self) -> Option<&SearchResult> {
         self.selected.and_then(|index| self.visible().nth(index))
     }

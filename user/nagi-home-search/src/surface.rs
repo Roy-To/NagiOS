@@ -124,6 +124,7 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
 pub(crate) struct SearchTargets {
     pub(crate) rows: Vec<RowTarget<u64>>,
     pub(crate) categories: Vec<CategoryTarget>,
+    pub(crate) field: Option<SearchFieldTarget>,
     pub(crate) footer: Option<FooterTarget>,
 }
 
@@ -163,7 +164,14 @@ pub(crate) fn draw_with_targets(
     draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
 
     let mut bottom = surface_height;
-    let mut targets = SearchTargets::default();
+    let mut targets = SearchTargets {
+        field: (text_width > 0 && field_y < surface_height).then_some(SearchFieldTarget {
+            top: field_y,
+            bottom: (field_y + FIELD_HEIGHT).min(surface_height),
+            width: text_width,
+        }),
+        ..SearchTargets::default()
+    };
     if show_keys {
         bottom -= keys_height;
         targets.footer = close_label
@@ -313,6 +321,22 @@ impl CategoryTarget {
     pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
         (self.left..self.left + self.width).contains(&i32::from(x))
             && (self.top..self.top + STRIP_HEIGHT - 2).contains(&i32::from(y))
+    }
+}
+
+/// The visible bounds of the search field, excluding its surrounding margins.
+#[cfg_attr(not(all(unix, feature = "linux-product-entry")), allow(dead_code))]
+pub(crate) struct SearchFieldTarget {
+    top: i32,
+    bottom: i32,
+    width: i32,
+}
+
+#[cfg(all(unix, feature = "linux-product-entry"))]
+impl SearchFieldTarget {
+    pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
+        (MARGIN..MARGIN + self.width).contains(&i32::from(x))
+            && (self.top..self.bottom).contains(&i32::from(y))
     }
 }
 
