@@ -35,6 +35,25 @@ class TerminalInputTests(unittest.TestCase):
         ))
         self.assertFalse(subject.terminal_row(b"invalid ppm", font, witness))
 
+    def test_terminal_disappearance_does_not_prove_desktop_return(self):
+        font = subject.files_ascii_glyphs()
+        desktop = frame([(6, subject.INK, "Nagi OS")])
+        identity = subject.desktop_header(desktop)
+        self.assertIsNotNone(identity)
+        self.assertTrue(subject.desktop_returned(desktop, identity, font))
+        self.assertFalse(subject.desktop_returned(frame([]), identity, font))
+        self.assertFalse(subject.desktop_returned(b"invalid image", identity, font))
+        both = frame([(6, subject.INK, "Nagi OS"), (16, subject.INK, "nsh>")])
+        self.assertFalse(subject.desktop_returned(both, identity, font))
+
+    def test_listing_after_a_workspace_error_cannot_be_credited(self):
+        font = subject.files_ascii_glyphs()
+        output = "  terminal-witness/"
+        self.assertTrue(subject.durable_item_visible(frame([(16, subject.INK, output)]), font))
+        self.assertFalse(subject.durable_item_visible(
+            frame([(4, bytes((255, 138, 128)), "! error"), (16, subject.INK, output)]), font,
+        ))
+
     def test_missing_package_is_rejected_before_any_boot(self):
         with tempfile.TemporaryDirectory() as work:
             bundle = Path(work)

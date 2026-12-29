@@ -135,7 +135,9 @@ jobs:
           fi
           if [[ "$TERMINAL_INPUT" == true ]]; then
             [[ "$FIVE_APP_INPUT" != true && "$PACKAGE_INVENTORY" != true &&
-               "$PACKAGE_BOOTSTRAP_INTERRUPT" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+               "$PACKAGE_BOOTSTRAP_INTERRUPT" != true && "$NOTIFICATION_REBOOT" != true &&
+               "$PROFILE_SETTINGS" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true &&
+               "$HOME_NOTIFICATION_DISPLAY" != true && "$HOME_REGISTRY_OPEN" != true ]] || exit 1
           fi
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
