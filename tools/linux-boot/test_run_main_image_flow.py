@@ -387,6 +387,27 @@ class HomeInputTests(unittest.TestCase):
         self.assertTrue(runner.home_search_observed)
         self.assertEqual(runner.home_close_input, "escape")
 
+    def test_notification_mode_waits_for_home_only_before_capturing_its_open_frame(self):
+        guest = Mock()
+        runner = flow.Flow(Path("bundle"), Path("report"), "ja", include_home=True,
+                           profile_settings=True, home_notification_display=True)
+        order = Mock()
+        order.attach_mock(guest.wait_for_home_notification, "wait_for_notice")
+        order.shot.return_value = b"frame"
+        with patch.object(runner, "open_app", order.open_app), patch.object(runner, "shot", order.shot):
+            runner.opened_app(guest, "notes", "notes", "Notes opened")
+            self.assertEqual(
+                runner.opened_app(guest, "home", "home", "Home opened", advance=True),
+                b"frame",
+            )
+        self.assertEqual(order.mock_calls, [
+            call.open_app(guest, "notes", advance=False),
+            call.shot(guest, "notes", "Notes opened", require_stable=True),
+            call.open_app(guest, "home", advance=True),
+            call.wait_for_notice("ja"),
+            call.shot(guest, "home", "Home opened", require_stable=True),
+        ])
+
     def test_home_mode_preflights_before_starting_a_guest(self):
         with tempfile.TemporaryDirectory() as output:
             runner = flow.Flow(Path("bundle"), Path(output), "ja", include_home=True)
