@@ -338,13 +338,22 @@ fn existing_profile_choices_can_change_without_replacing_legacy_display_fields()
         2,
         br#"{"schema":1,"theme":"old-value","future":false,"notifications_enabled":true}"#,
     );
+    let replacement_with_two_choices = fixture(
+        2,
+        br#"{"schema":1,"theme":"old-value","future":true,"notification_focus":true,"notifications_enabled":true}"#,
+    );
     for update in [
         ProfileChoiceUpdate::Notifications(true),
         ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        ProfileChoiceUpdate::NotificationFocus(true),
     ] {
         let mut scope = Scope::new(Some(snapshot(1, old.clone())));
         assert_eq!(
             replace_snapshot(&mut scope, Some(1), &replacement_with_other_change),
+            SettingsOwnerWriteOutcome::Rejected
+        );
+        assert_eq!(
+            replace_snapshot(&mut scope, Some(1), &replacement_with_two_choices),
             SettingsOwnerWriteOutcome::Rejected
         );
         assert_eq!(scope.writes(), 0);
