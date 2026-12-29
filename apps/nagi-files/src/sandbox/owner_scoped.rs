@@ -748,13 +748,19 @@ fn copy_owner_scoped_tree(
     destination_created: &mut bool,
 ) -> Result<(), OwnerCopyError> {
     if source_kind == FilesRootEntryKind::RegularFile {
-        return copy_owner_scoped_file(root, source, destination, cancellation, check_active);
+        copy_owner_scoped_file(root, source, destination, cancellation, check_active)?;
+        *destination_created = true;
+        return root
+            .assign_durable_id(destination)
+            .map_err(OwnerCopyError::Io);
     }
 
     poll_copy_activity(cancellation, check_active)?;
     root.create_directory(destination)
         .map_err(OwnerCopyError::Io)?;
     *destination_created = true;
+    root.assign_durable_id(destination)
+        .map_err(OwnerCopyError::Io)?;
     let mut directories = vec![(source.to_path_buf(), destination.to_path_buf())];
     while let Some((source_directory, destination_directory)) = directories.pop() {
         poll_copy_activity(cancellation, check_active)?;
@@ -773,14 +779,16 @@ fn copy_owner_scoped_tree(
                     &destination_entry,
                     cancellation,
                     check_active,
-                ),
-                FilesRootEntryKind::Directory => match root.create_directory(&destination_entry) {
-                    Ok(()) => {
-                        directories.push((source_entry, destination_entry));
-                        Ok(())
-                    }
-                    Err(error) => Err(OwnerCopyError::Io(error)),
-                },
+                )
+                .and_then(|()| {
+                    root.assign_durable_id(&destination_entry)
+                        .map_err(OwnerCopyError::Io)
+                }),
+                FilesRootEntryKind::Directory => root
+                    .create_directory(&destination_entry)
+                    .and_then(|()| root.assign_durable_id(&destination_entry))
+                    .map(|()| directories.push((source_entry, destination_entry)))
+                    .map_err(OwnerCopyError::Io),
                 FilesRootEntryKind::Symlink => Err(OwnerCopyError::Io(
                     std::io::ErrorKind::PermissionDenied.into(),
                 )),
@@ -838,6 +846,7 @@ fn copy_owner_scoped_file(
 }
 
 trait OwnerCopyRoot {
+    fn assign_durable_id(&self, path: &Path) -> std::io::Result<()>;
     fn create_directory(&self, path: &Path) -> std::io::Result<()>;
     fn visit_directory(
         &self,
@@ -855,6 +864,10 @@ trait OwnerCopyRoot {
 }
 
 impl OwnerCopyRoot for FilesRootView<'_> {
+    fn assign_durable_id(&self, path: &Path) -> std::io::Result<()> {
+        self.durable_entry_id(path, self.metadata(path)?).map(|_| ())
+    }
+
     fn create_directory(&self, path: &Path) -> std::io::Result<()> {
         FilesRootView::create_directory(self, path)
     }
@@ -1731,6 +1744,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeCopyRoot {
+        reject_durable_id: Cell<bool>,
         entries: RefCell<BTreeMap<PathBuf, FakeCopyKind>>,
     }
 
@@ -1772,6 +1786,17 @@ mod tests {
     }
 
     impl OwnerCopyRoot for FakeCopyRoot {
+        fn assign_durable_id(&self, path: &Path) -> io::Result<()> {
+            let entries = self.entries.borrow();
+            if !entries.contains_key(path) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if self.reject_durable_id.get() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+
         fn create_directory(&self, path: &Path) -> io::Result<()> {
             let mut entries = self.entries.borrow_mut();
             if entries.contains_key(path) {
@@ -1841,6 +1866,27 @@ mod tests {
                 .retain(|entry, _| !entry.starts_with(path));
             Ok(())
         }
+    }
+
+    #[test]
+    fn owner_scoped_copy_cleans_new_destination_when_identity_assignment_fails() {
+        let root = FakeCopyRoot::default();
+        root.insert("source", FakeCopyKind::RegularFile);
+        root.reject_durable_id.set(true);
+        let result = copy_owner_scoped_path(
+            &root,
+            Path::new("source"),
+            Path::new("copy"),
+            FilesRootEntryKind::RegularFile,
+            &CancellationToken::new(),
+            &mut || Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(OwnerCopyError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(root.contains("source"));
+        assert!(!root.contains("copy"));
     }
 
     #[test]
@@ -2148,7 +2194,7 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let (original_id, copy_id, old_copy_path, moved_path) = with_files_service(
+                let (original_id, copy_id, copy_durable_id, old_copy_path, moved_path) = with_files_service(
                     root,
                     owner_grants(&[
                         CapabilityRight::Enumerate,
@@ -2158,6 +2204,7 @@ mod tests {
                     ]),
                     |files| {
                         let source = files.metadata(&original).unwrap();
+                        let original_durable_id = files.durable_resource_id(&source).unwrap();
                         let Reply::Changed { entry: copy } = owner_channel_round_trip(
                             files,
                             Request::Duplicate {
@@ -2171,6 +2218,9 @@ mod tests {
                         };
                         assert_ne!(source.id.to_string(), copy.id);
                         let old_copy_path = Location::parse(&copy.name).unwrap();
+                        let copy_entry = files.metadata(&old_copy_path).unwrap();
+                        let copy_durable_id = files.durable_resource_id(&copy_entry).unwrap();
+                        assert_ne!(copy_durable_id, original_durable_id);
                         assert!(matches!(
                             owner_channel_round_trip(
                                 files,
@@ -2205,6 +2255,7 @@ mod tests {
                         (
                             source.id,
                             copy.id,
+                            copy_durable_id,
                             old_copy_path,
                             archive.join(&FileName::parse(&moved.name).unwrap()),
                         )
@@ -2214,6 +2265,8 @@ mod tests {
                     owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
                 with_files_service(root, read_grants, |reopened| {
                     assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
+                    let moved_entry = reopened.metadata(&moved_path).unwrap();
+                    assert_eq!(reopened.durable_resource_id(&moved_entry).unwrap(), copy_durable_id);
                     let matches = FilesSearchProvider::default()
                         .search(reopened, &archive, moved_path.file_name().unwrap(), 10)
                         .unwrap();
