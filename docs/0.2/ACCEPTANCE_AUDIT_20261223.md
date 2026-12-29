@@ -49,7 +49,6 @@
 | B2 | [起動試験 boot check](https://github.com/Roy-To/NagiOS/actions/runs/51515142474) | 7ba7d76 | 成功（既知の失敗だけ。5章） | `run_main_image_flow.py`（英語・日本語）と `run_main_image_scenarios.py` の edits・power-cut・data-full・data-full-start・fast-typing。5章 |
 | B3 | [長時間の試験](https://github.com/Roy-To/NagiOS/actions/runs/51453325655) | 794190c | 成功 | `run_main_image_longrun.py`。保存と再起動を各言語 30 回と、入力の上限。5章 |
 | B4 | [固定開発ゲスト試験](https://github.com/Roy-To/NagiOS/actions/runs/52162854085)（attempt 1） | 493933c6 | 成功（英語・日本語） | [完了票](https://github.com/Roy-To/NagiOS/actions/runs/52162854085/artifacts/17997861548)。両入力で初回と同一 Data 再起動の媒体・Identity 開始と準備完了を各8件確認。署名済み組込み6件を8回読戻し、初回 index の中断残骸が消えたことを確認。`release_accepted=false` |
-
 | B5 | [固定 Home 通知表示試験](https://github.com/Roy-To/NagiOS/actions/runs/52415548372)（attempt 1） | 3363b5ff | 成功（英日・キー／ポインター） | [完了票](https://github.com/Roy-To/NagiOS/actions/runs/52415548372/artifacts/18101123245)。Home 通知表示4/4、同じ Data での設定読戻し4/4、System/Data のみ8/8、5アプリ入力60/60。 `release_accepted=false` |
 
 - 注1（手元、12/24）: `crates/nagi-capability`（37 件）、`crates/nagi-init-service-call`（41 件）、`crates/nagi-wayback`（30 件）、`tools/provenance-sbom-contract`（15 件）、`crates/nagi-nipc-v1-stream`（6 件）、`crates/nagi-peer-authenticated-connection`（12 件）を `cargo test` で、`tools/linux-boot/test_boot_acceptance.py`（36 件）を `unittest` で実行し、すべて通りました。`tools/legal` の `check --root .` もリポジトリ全体で構造の誤り 0 件でした。このうち6クレートは、12/26 に追加された `.github/workflows/standalone-crates-host.yml` が PR と main への push で実行します。12/26 時点で、その経路に当たる最新の成功実行は [#1190 の 51886021733](https://github.com/Roy-To/NagiOS/actions/runs/51886021733)（`b333b5e2`、6ジョブすべて成功）で、その後の `main` まで6クレートと workflow の内容は変わっていません。`test_boot_acceptance.py` とリポジトリ全体への `tools/legal check` は、まだ CI の実行対象ではありません。
@@ -253,7 +252,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M14.04 | 一部 | `sensitive_content_is_redacted_before_storage_query_ui_export_and_diagnostics`。#1072 の試験と、復元・移行した記録に平文の非公開値があれば拒む #1083 の試験（NT で通過） | target での確認 |
 | M14.05 | 一部 | `action_resolution_revalidates_source_and_permission_without_executing_payload` に加え、#1195 の `m14_05_action_activation_does_not_expose_unreadable_notification_state` ほか4件が、操作時に現在の Read と ResolveAction を確かめ、現在の Read 権限で読めない通知の存在・期限・状態を同じ NotFound に隠し、実行を呼ばないことを確認した（実行: L） | target での確認 |
 | M14.06 | 一部 | `quiet_focus_policy_permit_defer_suppress_and_provider_failure_are_explicit`。#1072 で足した Host の試験（NT で通過） | 実際の集中モード設定との接続 |
-| M14.07 | 一部 | [固定開発ゲスト試験](https://github.com/Roy-To/NagiOS/actions/runs/52407300282)（`0ad27496`、attempt 1）の[完了票](https://github.com/Roy-To/NagiOS/actions/runs/52407300282/artifacts/18094704970)で、同じ合成 Data と同じ通知 owner を使った2 boot を確認。既読は再起動後も保持され、再起動後の却下が保存された | リリース候補の通常起動経路で、同じ状態遷移を確認する |
+| M14.07 | 一部 | [固定開発ゲスト試験](https://github.com/Roy-To/NagiOS/actions/runs/52407300282)（`0ad27496`、attempt 1）の[完了票](https://github.com/Roy-To/NagiOS/actions/runs/52407300282/artifacts/18094704970)で、同じ合成 Data と同じ通知 owner を使った2 boot を確認。既読は再起動後も保持され、再起動後の却下が保存された | リリース候補の通常起動経路で同じ状態遷移を確認し、却下状態が次の起動後も読めることを確かめる |
 | M14.08 | ある（開発イメージ） | PID 1 の通知を既存の Desktop owner から Home 内に表示。Profile Settings で通知を有効にし、英日・キー／ポインターの4経路で通知の2行を字形照合し、Home を閉じると帯が消えることを確かめた（実行: B5） | リリース候補での正式受入 |
 
 ### M15 更新 / インストール
