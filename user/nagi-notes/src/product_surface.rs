@@ -182,10 +182,18 @@ fn run_surface_session(
     let reader = thread::Builder::new()
         .name("nagi-notes-surface-input".to_owned())
         .spawn(move || loop {
-            let message = input
-                .receive_input_event()
-                .map(|event| event.map(ReceivedInput::from))
-                .map_err(surface_error);
+            let message = match input.receive_input_event() {
+                Ok(Some(event)) => {
+                    // Stamp at the read completion before the bounded queue
+                    // can hold this event behind a later frame presentation.
+                    Ok(Some(ReceivedInput {
+                        event,
+                        received_at: Instant::now(),
+                    }))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(surface_error(error)),
+            };
             let terminal = !matches!(message, Ok(Some(_)));
             if sender.send(message).is_err() || terminal {
                 return;
@@ -880,6 +888,10 @@ impl NotesProductView {
                 self.revision_restore = Some(restore);
                 return ProductInputOutcome::Unchanged;
             }
+            if matches!(code, INPUT_KEY_PAGE_UP | INPUT_KEY_PAGE_DOWN) {
+                self.revision_restore = Some(restore);
+                return self.scroll_body(code);
+            }
             return ProductInputOutcome::Refresh;
         }
         self.restore_notice = None;
@@ -1083,6 +1095,9 @@ impl NotesProductView {
                 ProductInputOutcome::Refresh
             }
             Err(error) => {
+                if matches!(&error, crate::StoreError::RevisionConflict { .. }) {
+                    self.reload_notes(Some(id));
+                }
                 self.write_outcome_unknown = matches!(error, crate::StoreError::OutcomeUnknown);
                 self.restore_notice = Some(if self.write_outcome_unknown {
                     "product.save_unconfirmed_reopen"
@@ -2504,7 +2519,7 @@ impl NotesProductCanvas {
 
         let card_width = width - margin * 2;
         let text_width = card_width - CARD_PADDING * 2;
-        let controls: Vec<_> = view
+        let mut controls: Vec<_> = view
             .control_labels()
             .into_iter()
             .map(|(code, key)| {
@@ -2512,10 +2527,19 @@ impl NotesProductCanvas {
                 (code, label, (text_advance(label) + 6).max(15))
             })
             .collect();
-        let controls_width: i32 = controls
+        let mut controls_width: i32 = controls
             .iter()
             .map(|&(_, _, w)| w + POINTER_CONTROL_GAP)
             .sum();
+        if view.revision_restore.is_some() && controls_width > text_width {
+            // The restore action is optional guidance. Keep Cancel visible
+            // even when the localized confirmation label does not fit.
+            controls.retain(|(code, _, _)| *code != Some(INPUT_KEY_ENTER));
+            controls_width = controls
+                .iter()
+                .map(|&(_, _, w)| w + POINTER_CONTROL_GAP)
+                .sum();
+        }
         let Arrangement {
             content,
             parts,
@@ -3426,6 +3450,179 @@ mod tests {
     #[test]
     fn queued_restore_confirmation_requires_input_received_after_presentation() {
         check_previous_revision_restore_input(false, true);
+    }
+
+    #[test]
+    fn previous_revision_preview_keeps_paging_controls_and_question() {
+        use super::{RevisionRestore, INPUT_KEY_PAGE_DOWN, INPUT_KEY_PAGE_UP};
+
+        let store = Arc::new(InMemoryNoteStore::new());
+        let id = ObjectId(0x77);
+        let mut previous = NoteDocument::new(id, "Previous", Timestamp(1));
+        previous.blocks.push(Block::new(
+            ObjectId(0x78),
+            BlockKind::Paragraph(
+                (0..80)
+                    .map(|line| format!("revision line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ));
+        let previous = store.commit(&previous, 0).unwrap();
+        let mut current = previous.clone();
+        current.title = "Current".to_owned();
+        store.commit(&current, previous.revision).unwrap();
+
+        let mut view = NotesProductView::with_store(Locale::EnUs, store);
+        view.revision_restore = Some(RevisionRestore {
+            preview: previous,
+            expected_revision: 2,
+            shown: false,
+            presented_at: None,
+        });
+        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+        view.draw(&mut canvas);
+        assert!(view.body_extent.max_scroll > 0);
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_PAGE_DOWN, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.revision_restore.is_some());
+        assert!(view.body_scroll > 0);
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_PAGE_UP, true)),
+            ProductInputOutcome::Refresh
+        );
+        assert!(view.revision_restore.is_some());
+        assert_eq!(view.body_scroll, 0);
+    }
+
+    #[test]
+    fn revision_restore_conflict_reloads_the_same_note_before_reporting_rejection() {
+        use super::INPUT_KEY_PREVIOUS_REVISION;
+        use crate::owner_channel::{self as wire, OwnerChannelNoteStore, Reply, Request};
+
+        let (app, mut owner) = UnixStream::pair().unwrap();
+        let channel = Arc::new(OwnerChannelNoteStore::new(app).unwrap());
+        let id = ObjectId(0x79);
+        let store = Arc::new(InMemoryNoteStore::new());
+        let previous = store
+            .commit(&NoteDocument::new(id, "Previous", Timestamp(1)), 0)
+            .unwrap();
+        let mut current = previous.clone();
+        current.title = "Current".to_owned();
+        store.commit(&current, previous.revision).unwrap();
+
+        let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
+        view.restore_owner = Some(channel);
+        let owner_store = store.clone();
+        let thread = thread::spawn(move || {
+            let preview_request = wire::read_request(&mut owner).unwrap();
+            assert!(matches!(
+                preview_request,
+                Request::LoadRevision {
+                    id: 0x79,
+                    revision: 1
+                }
+            ));
+            wire::write_reply(&mut owner, &wire::dispatch(&*owner_store, preview_request)).unwrap();
+
+            let restore_request = wire::read_request(&mut owner).unwrap();
+            assert!(matches!(
+                restore_request,
+                Request::RestoreRevision {
+                    id: 0x79,
+                    saved_revision: 1,
+                    expected_revision: 2
+                }
+            ));
+            let mut concurrent = owner_store.load(id).unwrap().unwrap();
+            concurrent.title = "Concurrent edit".to_owned();
+            let concurrent = owner_store.commit(&concurrent, 2).unwrap();
+            wire::write_reply(
+                &mut owner,
+                &Reply::Rejected {
+                    error: wire::WireStoreError::RevisionConflict {
+                        expected: 2,
+                        actual: concurrent.revision,
+                    },
+                },
+            )
+            .unwrap();
+        });
+
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_PREVIOUS_REVISION, true)),
+            ProductInputOutcome::Refresh
+        );
+        let mut canvas = NotesProductCanvas::for_assignment(640, 480).unwrap();
+        view.draw(&mut canvas);
+        assert!(view.revision_restore.as_ref().unwrap().shown);
+        assert_eq!(
+            view.apply_input(key(INPUT_KEY_ENTER, true)),
+            ProductInputOutcome::SaveRejected
+        );
+        thread.join().unwrap();
+
+        let latest = store.load(id).unwrap().unwrap();
+        assert_eq!(latest.revision, 3);
+        assert_eq!(latest.title, "Concurrent edit");
+        assert_eq!(view.selected_document.as_ref(), Some(&latest));
+        assert_eq!(view.notes[view.selected_index].id, id);
+        assert_eq!(view.notes[view.selected_index].revision, 3);
+        assert!(!view.write_outcome_unknown);
+        assert!(view.revision_restore.is_none());
+        assert_eq!(view.restore_notice, Some("product.restore_rejected"));
+    }
+
+    #[test]
+    fn narrow_revision_restore_controls_keep_cancel_when_restore_label_does_not_fit() {
+        use super::{RevisionRestore, CARD_PADDING, POINTER_CONTROL_GAP};
+
+        let (mut view, _) = open_note(Locale::EnUs, "Current", "Current body");
+        let current = view.selected_document.as_ref().unwrap().clone();
+        let mut previous = current.clone();
+        previous.revision = current.revision.saturating_sub(1).max(1);
+        previous.title = "Previous".to_owned();
+        view.revision_restore = Some(RevisionRestore {
+            preview: previous,
+            expected_revision: current.revision.saturating_add(1),
+            shown: false,
+            presented_at: None,
+        });
+
+        let cancel_width = (super::text_advance(view.localizer.text("product.pointer_cancel")) + 6)
+            .max(15)
+            + POINTER_CONTROL_GAP;
+        let restore_width =
+            (super::text_advance(view.localizer.text("product.pointer_restore")) + 6).max(15)
+                + POINTER_CONTROL_GAP;
+        let width = (96..=320)
+            .find(|&width| {
+                let margin = (width.min(480) / 16).clamp(8, 24);
+                let text_width = width - margin * 2 - CARD_PADDING * 2;
+                text_width >= cancel_width && text_width < cancel_width + restore_width
+            })
+            .expect("fixture width lets Cancel fit but not both restore controls");
+        let mut canvas = NotesProductCanvas::for_assignment(width as u16, 480).unwrap();
+        view.draw(&mut canvas);
+
+        assert!(view
+            .pointer_controls
+            .iter()
+            .any(|control| control.code == Some(INPUT_KEY_ESCAPE)));
+        assert!(!view
+            .pointer_controls
+            .iter()
+            .any(|control| control.code == Some(INPUT_KEY_ENTER)));
+        assert!(view.revision_restore.is_some());
+        assert_eq!(
+            view.revision_restore.as_ref().unwrap().preview.title,
+            "Previous"
+        );
+        assert_eq!(view.selected_document.as_ref(), Some(&current));
+        assert_eq!(view.restore_notice, None);
     }
 
     fn check_previous_revision_restore(reply_unknown: bool) {
