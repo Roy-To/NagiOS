@@ -1088,12 +1088,13 @@ mod tests {
             Err(LaunchCommitError::RecordMismatch)
         ));
         assert!(next_consent.pending());
-        assert!(
-            commit_files_search_consent_in_registry(&registry, &next_login, &next_files, || {
-                next_consent.allow_once()
-            })
-            .is_ok()
-        );
+        assert!(commit_files_search_consent_in_registry(
+            &registry,
+            &next_login,
+            &next_files,
+            || { next_consent.allow_once() }
+        )
+        .is_ok());
         assert!(next_consent.allowed());
     }
 
