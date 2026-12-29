@@ -10,7 +10,7 @@ import unittest
 
 from files_trash_readback import _read_fixture, compare_files_deletion, read_files_trash
 from main_image_data import DataError, read_data_tree
-from run_main_image_scenarios import FILES_DELETE_BODIES, seed_files_deletion_bodies
+from run_main_image_scenarios import FILES_DELETE_BODIES, debugfs, seed_files_deletion_bodies
 
 
 class FilesTrashReadbackTests(unittest.TestCase):
@@ -86,7 +86,16 @@ class FilesTrashReadbackTests(unittest.TestCase):
                 ["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(self.tree), str(image), "8M"],
                 check=True, capture_output=True,
             )
+            fixture_root = "/" + root.relative_to(self.tree).as_posix()
+            owners = {"target": (1101, 1201), "keep": (1102, 1202)}
+            for name, (uid, gid) in owners.items():
+                folder = f"{fixture_root}/{name}"
+                debugfs(image, f"sif {folder} uid {uid}", f"sif {folder} gid {gid}", write=True)
             seed_files_deletion_bodies(image)
+            for name, (uid, gid) in owners.items():
+                for child in ("nested", "nested/proof.txt"):
+                    fields = debugfs(image, f"stat {fixture_root}/{name}/{child}")
+                    self.assertRegex(fields, rf"User:\s+{uid}\s+Group:\s+{gid}\b")
             with read_data_tree(image) as (tree, _, fixed):
                 self.assertEqual(fixed, [])
                 extracted_root = tree / root.relative_to(self.tree)

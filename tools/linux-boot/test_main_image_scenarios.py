@@ -65,6 +65,7 @@ class FilesDeleteConfirmationTests(unittest.TestCase):
 
     def scenario(self):
         fixture = Mock()
+        fixture.info = {}
         guests = [Mock() for _ in range(4)]
         fixture.boot.side_effect = guests
         guests[2].ppm_frame.return_value = delete_confirmation_frame("target")
@@ -98,6 +99,7 @@ class FilesDeleteConfirmationTests(unittest.TestCase):
         guests[0].stop.assert_called_once_with()
         guests[2].keys.assert_any_call("esc")
         self.assertEqual(guests[3].keys.call_args.args, ("ret",))
+        self.assertEqual(fixture.info["deletion stage"], "approval_readback_compared")
 
     def test_approval_is_not_sent_to_a_different_name(self):
         fixture, guests, before, deleted = self.scenario()
@@ -109,6 +111,7 @@ class FilesDeleteConfirmationTests(unittest.TestCase):
                 scenarios.files_delete_confirmation(fixture)
         self.assertEqual(guests[3].keys.call_args.args, ("delete",))
         guests[3].stop.assert_called_once_with()
+        self.assertEqual(fixture.info["deletion stage"], "denial_readback_verified")
 
 
 def search_prompt_frame(focused=28, *, capability_caption=True, button_y=105):
@@ -247,6 +250,21 @@ class FilesPublicResultTests(unittest.TestCase):
                                                         [True, False])))
         self.assertNotIn("private fixture path", json.dumps(public))
         self.assertNotIn("unexpected", json.dumps(public))
+
+    def test_delete_result_only_exposes_an_allowlisted_stage_on_failure(self):
+        scenario = "files-delete-confirmation"
+        raw = {"source": SOURCE, "scenario": scenario, "scope": "development_guest",
+               "recorded": {"deletion stage": "fixtures_seeded", "private": "/tmp/private.raw"},
+               "error": "/tmp/private.raw"}
+        public = scenarios.files_public_result(scenario, SOURCE, raw)
+        self.assertFalse(public["passed"])
+        self.assertEqual(public["last_completed_stage"], "fixtures_seeded")
+        self.assertNotIn("private.raw", json.dumps(public))
+        raw["recorded"]["deletion stage"] = "/tmp/private.raw"
+        self.assertIsNone(scenarios.files_public_result(scenario, SOURCE, raw)["last_completed_stage"])
+        raw["recorded"]["deletion stage"] = "fixtures_seeded"
+        raw["source"] = "2" * 40
+        self.assertIsNone(scenarios.files_public_result(scenario, SOURCE, raw)["last_completed_stage"])
 
     def test_failure_diagnostics_and_unverified_source_are_not_public(self):
         scenario = "files-delete-confirmation"
