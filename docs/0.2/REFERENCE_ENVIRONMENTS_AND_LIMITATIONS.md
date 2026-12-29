@@ -21,8 +21,9 @@ support each require their own evidence when claimed.
 
 ## Known limits of the development evidence
 
-| Area | Remaining evidence |
+| Area | Scope and remaining evidence |
 | --- | --- |
+| Audio | Audio features and the M28.03 continuity measurement are outside the 0.2 scope ([DEC-133](../product-decisions/DEC-133-audio-0.2-scope.md)). |
 | External SDK apps | The [Ubuntu SDK run](https://github.com/Roy-To/NagiOS/actions/runs/52427872700) verified the signed sample, refused an invalid signature, and launched the installed executable bytes as a Host child. Host grant checks covered declared grant approval, undeclared grant rejection, and revocation when the child exited. The guest still needs a receipt that ties one external app's signed installed generation to its actual child launch and effective permissions using the product path. |
 | Service lifecycle | The reference gate needs start, readiness, stop, and crash observations for an identified Linux service, plus proof that repeated crashes exhaust the configured restart budget. The [host lifecycle tests](../../tools/linux-boot/test_service_lifecycle_log.py) check the logging and budget contracts. |
 | Notifications and jobs | The [development notification reboot](https://github.com/Roy-To/NagiOS/actions/runs/52407300282) exercised publish, query, mark read, and dismissal. The same owner read back the read state after reboot, then dismissed the notification and saved that state. The [Home notification run](https://github.com/Roy-To/NagiOS/actions/runs/52415548372) checked English and Japanese display with keyboard and pointer input. Release acceptance is still pending. The background runtime still needs a managed app and a registered worker to run through the supervisor under the same live session. |
