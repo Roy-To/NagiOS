@@ -1179,9 +1179,15 @@ fn launch(
     #[cfg(feature = "linux-home-app")]
     let home_record = home_broker_input.as_ref().map(|(record, _)| *record);
     #[cfg(feature = "linux-home-app")]
+    let home_manifest = home_record.and_then(|_| {
+        nagi_package::PackageView::parse(&bytes)
+            .ok()
+            .map(|view| view.manifest())
+    });
+    #[cfg(feature = "linux-home-app")]
     let (home_broker, owner_channel) = match (home_broker_input, owner_channel) {
         (Some((record, child)), Some(channel)) => {
-            let apps = installed_apps(&package_security, &bytes);
+            let apps = home_manifest.and_then(|home| installed_apps(&package_security, home));
             if apps.is_none() {
                 super::log_pid1_stderr(format_args!(
                     "nagi-init: release Home app list unavailable"
@@ -1497,7 +1503,7 @@ fn launch(
                     #[cfg(feature = "linux-notes-app")]
                     Destination::Note(target) => ("org.nagi.notes", Some(*target)),
                 };
-                let app = openable(id, home_record.as_ref()?, &package_security, &bytes)?;
+                let app = openable(id, home_record.as_ref()?, &package_security, home_manifest?)?;
                 Some(ApplicationLaunch { app, note })
             },
             show_frame,
@@ -1850,10 +1856,10 @@ fn launch(
 #[cfg(feature = "linux-home-app")]
 fn installed_apps<Inventory: InstalledPackageInventory>(
     packages: &PackageSecurityProvider<'_, Inventory>,
-    home: &[u8],
+    home: nagi_package::PackageManifest,
 ) -> Option<Vec<nagi_home_owner_channel::HomeApp>> {
     let placeholder = nagi_package::InstalledPackage {
-        manifest: nagi_package::PackageView::parse(home).ok()?.manifest(),
+        manifest: home,
         generation: 0,
     };
     let mut installed = [placeholder; nagi_package::MAX_SLOTS];
@@ -1879,7 +1885,7 @@ fn openable<Inventory: InstalledPackageInventory>(
     id: &str,
     home: &LaunchRecord,
     packages: &PackageSecurityProvider<'_, Inventory>,
-    home_package: &[u8],
+    home_package: nagi_package::PackageManifest,
 ) -> Option<AppId> {
     use home_owner::grants;
 
@@ -2911,6 +2917,74 @@ mod tests {
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
+
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    #[test]
+    fn a_new_home_launch_reads_the_current_startable_package_inventory() {
+        use super::installed_apps;
+        use nagi_init_package_provider::package_trust::{
+            InstalledPackageInventory, InventoryReadError, PackageSecurityProvider,
+        };
+        use nagi_package::{InstalledPackage, PackageManifest};
+
+        fn manifest(id: &str, name: &str) -> PackageManifest {
+            PackageManifest::parse(
+                format!("id={id}\nname={name}\nversion=1.0.0\nentry=app\nsurfaces=compact\n")
+                    .as_bytes(),
+            )
+            .unwrap()
+        }
+
+        struct Inventory(Vec<InstalledPackage>);
+
+        impl InstalledPackageInventory for Inventory {
+            fn list_inventory(
+                &self,
+                entries: &mut [Option<InstalledPackage>],
+            ) -> Result<usize, InventoryReadError> {
+                for (slot, record) in entries.iter_mut().zip(&self.0) {
+                    *slot = Some(*record);
+                }
+                Ok(self.0.len())
+            }
+        }
+
+        let home = manifest("org.nagi.home", "Home");
+        let files = manifest("org.nagi.files", "Files");
+        let notes = manifest("org.nagi.notes", "Notes");
+        let other = manifest("com.example.other", "Other");
+        let inventory = |entries: &[(PackageManifest, u64)]| {
+            Inventory(
+                entries
+                    .iter()
+                    .map(|&(manifest, generation)| InstalledPackage {
+                        manifest,
+                        generation,
+                    })
+                    .collect(),
+            )
+        };
+        let first = inventory(&[(home, 1), (files, 2), (notes, 3), (other, 4)]);
+        let first_apps = installed_apps(&PackageSecurityProvider::new(None, &first), home).unwrap();
+        assert_eq!(
+            first_apps
+                .iter()
+                .map(|app| (app.id.as_str(), app.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("org.nagi.files", "Files"), ("org.nagi.notes", "Notes")]
+        );
+
+        let updated_notes = manifest("org.nagi.notes", "Notes updated");
+        let next = inventory(&[(home, 1), (other, 4), (updated_notes, 5)]);
+        let new_apps = installed_apps(&PackageSecurityProvider::new(None, &next), home).unwrap();
+        assert_eq!(
+            new_apps
+                .iter()
+                .map(|app| (app.id.as_str(), app.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("org.nagi.notes", "Notes updated")]
+        );
+    }
 
     #[test]
     fn app_pointer_reevaluates_a_backpressured_report_after_frame_shrinks() {
