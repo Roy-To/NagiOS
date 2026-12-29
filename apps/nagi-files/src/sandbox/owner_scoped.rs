@@ -16,9 +16,9 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::backend::ListingPageBuilder;
 use crate::{
-    CancellationToken, EntryAvailability, EntryKind, FileEntry, FileName, FilesError,
-    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection,
-    ListingPage, Location, ProviderAvailability, ResourceId, TrashEntry,
+    CancellationToken, DurableResourceId, EntryAvailability, EntryKind, FileEntry, FileName,
+    FilesError, FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor,
+    ListingDirection, ListingPage, Location, ProviderAvailability, ResourceId, TrashEntry,
 };
 
 use super::{
@@ -991,6 +991,25 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         let state = self.ensure_state()?;
         let metadata = self.public_metadata(location)?;
         self.entry_from_metadata(&state, location, metadata)
+    }
+
+    fn durable_resource_id(
+        &self,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<DurableResourceId, FilesError> {
+        let path = self.public_path(location)?;
+        let metadata = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if resource_id(metadata) != expected {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
+        }
+        self.root
+            .durable_entry_id(&path, metadata)
+            .map(DurableResourceId)
+            .map_err(|error| map_io_error(error).at(location.clone()))
     }
 
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError> {
@@ -1978,10 +1997,15 @@ mod tests {
         files: &mut crate::FilesService<P, A>,
         request: crate::owner_channel::Request,
     ) -> crate::owner_channel::Reply {
-        use crate::owner_channel::{dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST};
+        use crate::owner_channel::{
+            dispatch, encode_message, read_message, MAX_REPLY, MAX_REQUEST,
+        };
 
         let request = encode_message(&request, MAX_REQUEST).unwrap();
-        let reply = dispatch(files, read_message(request.as_slice(), MAX_REQUEST).unwrap());
+        let reply = dispatch(
+            files,
+            read_message(request.as_slice(), MAX_REQUEST).unwrap(),
+        );
         let reply = encode_message(&reply, MAX_REPLY).unwrap();
         read_message(reply.as_slice(), MAX_REPLY).unwrap()
     }
@@ -2120,7 +2144,10 @@ mod tests {
                             Reply::Rejected
                         ));
                         assert_eq!(files.read_file(&occupied).unwrap(), b"keep destination");
-                        assert_eq!(files.metadata(&old_copy_path).unwrap().id.to_string(), copy.id);
+                        assert_eq!(
+                            files.metadata(&old_copy_path).unwrap().id.to_string(),
+                            copy.id
+                        );
                         let Reply::Changed { entry: moved } = owner_channel_round_trip(
                             files,
                             Request::Move {
@@ -2516,7 +2543,9 @@ mod tests {
                             name: Some("recovered.txt".into()),
                         },
                     );
-                    assert!(matches!(reply, Reply::Changed { entry } if entry.id == id.to_string()));
+                    assert!(
+                        matches!(reply, Reply::Changed { entry } if entry.id == id.to_string())
+                    );
                     assert_eq!(reopened.read_file(&original).unwrap(), b"replacement");
                     assert_eq!(reopened.read_file(&recovered).unwrap(), b"original");
                     assert_eq!(reopened.metadata(&recovered).unwrap().id, id);
@@ -2587,7 +2616,9 @@ mod tests {
                         .iter()
                         .find(|entry| resource_id(entry.metadata) == folder_id)
                         .unwrap();
-                    let child = trash_dir.join(&trashed_folder.name).join("nested/remove.txt");
+                    let child = trash_dir
+                        .join(&trashed_folder.name)
+                        .join("nested/remove.txt");
                     assert_eq!(read_file(&view, &child).unwrap(), b"remove");
                 })
                 .unwrap();
