@@ -29,6 +29,39 @@ const TEMP_INDEX_FILE: &str = "trash-index-v1.tmp";
 const TAG_INDEX_FILE: &str = "tags-v1";
 const TEMP_TAG_INDEX_FILE: &str = "tags-v1.tmp";
 const MAX_METADATA_INDEX_BYTES: usize = 1024 * 1024;
+// Older Sandbox writers had no index limit. Keep a bounded read-only path
+// for those indexes without letting them replace any committed metadata.
+const MAX_LEGACY_INDEX_BYTES: usize = 8 * MAX_METADATA_INDEX_BYTES;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IndexMode {
+    Writable,
+    LegacyReadOnly,
+    OverRecoveryLimit,
+}
+
+impl IndexMode {
+    fn require_writable(self) -> Result<(), FilesError> {
+        if self != Self::Writable {
+            return Err(FilesError::new(FilesErrorKind::ReadOnly));
+        }
+        Ok(())
+    }
+}
+
+enum IndexText {
+    Missing,
+    Present(String),
+    OverRecoveryLimit,
+}
+
+fn index_mode(contents: &str) -> IndexMode {
+    if contents.len() > MAX_METADATA_INDEX_BYTES {
+        IndexMode::LegacyReadOnly
+    } else {
+        IndexMode::Writable
+    }
+}
 
 struct CopyActivity<'a> {
     cancellation: &'a CancellationToken,
@@ -73,8 +106,10 @@ pub struct SandboxProvider {
     root_device: Option<u64>,
     root_mount_id: Option<u64>,
     trash: Vec<StoredTrash>,
+    trash_mode: IndexMode,
     next_trash_id: u64,
     tags: BTreeMap<ResourceId, Vec<String>>,
+    tags_mode: IndexMode,
 }
 
 impl SandboxProvider {
@@ -542,12 +577,15 @@ impl SandboxProvider {
             })
             .transpose()?
             .flatten();
-        let (trash, tags) = match internal_dir.as_ref() {
+        let ((trash, trash_mode), (tags, tags_mode)) = match internal_dir.as_ref() {
             Some(internal) => (
                 load_trash_index(internal, trash_dir.as_ref(), root_device, root_mount_id)?,
                 load_tags_index(internal)?,
             ),
-            None => (Vec::new(), BTreeMap::new()),
+            None => (
+                (Vec::new(), IndexMode::Writable),
+                (BTreeMap::new(), IndexMode::Writable),
+            ),
         };
         let next_trash_id = next_trash_id(&trash);
         Ok(Self {
@@ -558,8 +596,10 @@ impl SandboxProvider {
             root_device,
             root_mount_id,
             trash,
+            trash_mode,
             next_trash_id,
             tags,
+            tags_mode,
         })
     }
 
@@ -755,8 +795,8 @@ impl SandboxProvider {
                 self.root_device,
                 self.root_mount_id,
             )?;
-            let tags = load_tags_index(&internal_dir)?;
-            let trash = load_trash_index(
+            let (tags, tags_mode) = load_tags_index(&internal_dir)?;
+            let (trash, trash_mode) = load_trash_index(
                 &internal_dir,
                 trash_dir.as_ref(),
                 self.root_device,
@@ -764,7 +804,9 @@ impl SandboxProvider {
             )?;
             self.next_trash_id = next_trash_id(&trash);
             self.tags = tags;
+            self.tags_mode = tags_mode;
             self.trash = trash;
+            self.trash_mode = trash_mode;
             self.trash_dir = trash_dir;
             self.internal_dir = Some(internal_dir);
         }
@@ -786,7 +828,7 @@ impl SandboxProvider {
                 self.root_mount_id,
             )?
             .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
-            let trash = load_trash_index(
+            let (trash, trash_mode) = load_trash_index(
                 internal_dir,
                 Some(&trash_dir),
                 self.root_device,
@@ -794,12 +836,14 @@ impl SandboxProvider {
             )?;
             self.next_trash_id = next_trash_id(&trash);
             self.trash = trash;
+            self.trash_mode = trash_mode;
             self.trash_dir = Some(trash_dir);
         }
         self.verify_internal_storage()
     }
 
     fn persist_index(&self, items: &[StoredTrash]) -> Result<(), FilesError> {
+        self.trash_mode.require_writable()?;
         self.verify_internal_storage()?;
         let internal_dir = self
             .internal_dir
@@ -842,6 +886,7 @@ impl SandboxProvider {
     }
 
     fn persist_tags(&self) -> Result<(), FilesError> {
+        self.tags_mode.require_writable()?;
         self.verify_internal_directory()?;
         let internal_dir = self
             .internal_dir
@@ -1049,6 +1094,7 @@ impl FilesystemProvider for SandboxProvider {
         let tags = crate::model::validated_provider_tags(tags)?;
         let entry = self.metadata(location)?;
         self.ensure_internal_dir()?;
+        self.tags_mode.require_writable()?;
         let previous = self.tags.get(&entry.id).cloned();
         if tags.is_empty() {
             self.tags.remove(&entry.id);
@@ -1218,6 +1264,7 @@ impl FilesystemProvider for SandboxProvider {
         let entry = self.metadata(source)?;
         let deleted_at = system_time_seconds(SystemTime::now());
         self.ensure_trash_dir()?;
+        self.trash_mode.require_writable()?;
         if self.trash.iter().any(|item| item.entry.id == entry.id) {
             return Err(FilesError::new(FilesErrorKind::Conflict).at(source.clone()));
         }
@@ -1256,6 +1303,9 @@ impl FilesystemProvider for SandboxProvider {
     }
 
     fn list_trash(&self) -> Result<Vec<TrashEntry>, FilesError> {
+        if self.trash_mode == IndexMode::OverRecoveryLimit {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge));
+        }
         self.verify_trash_storage_if_present()?;
         Ok(self.trash.iter().map(|item| item.entry.clone()).collect())
     }
@@ -1292,6 +1342,7 @@ impl FilesystemProvider for SandboxProvider {
         id: ResourceId,
         destination: &Location,
     ) -> Result<FileEntry, FilesError> {
+        self.trash_mode.require_writable()?;
         self.verify_trash_storage_if_present()?;
         let index = self
             .trash
@@ -1329,6 +1380,8 @@ impl FilesystemProvider for SandboxProvider {
     }
 
     fn permanently_delete(&mut self, id: ResourceId) -> Result<(), FilesError> {
+        self.trash_mode.require_writable()?;
+        self.tags_mode.require_writable()?;
         self.verify_trash_storage_if_present()?;
         let index = self
             .trash
@@ -1804,23 +1857,124 @@ mod save_crash_tests {
     }
 
     #[test]
-    fn metadata_index_read_limit_preserves_the_exact_boundary() {
+    fn legacy_metadata_index_read_limit_keeps_ordinary_files_available() {
         let temp = TempSandbox::new();
-        let internal = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        fs::write(temp.path().join("item"), b"fixture").unwrap();
+        let internal_path = temp.path().join(INTERNAL_DIR);
+        fs::create_dir(&internal_path).unwrap();
+        let internal = Dir::open_ambient_dir(&internal_path, cap_std::ambient_authority()).unwrap();
         for name in [INDEX_FILE, TAG_INDEX_FILE] {
-            let mut contents = vec![b'x'; MAX_METADATA_INDEX_BYTES];
-            internal.write(name, &contents).unwrap();
-            assert_eq!(
-                read_metadata_index(&internal, name).unwrap().unwrap().len(),
-                contents.len()
-            );
-            contents.push(b'x');
-            internal.write(name, &contents).unwrap();
-            assert_eq!(
-                read_metadata_index(&internal, name).unwrap_err().kind,
-                FilesErrorKind::CorruptMetadata
-            );
+            internal
+                .write(name, vec![b'x'; MAX_LEGACY_INDEX_BYTES])
+                .unwrap();
+            let IndexText::Present(contents) = read_metadata_index(&internal, name).unwrap() else {
+                panic!("exact legacy limit must be readable");
+            };
+            assert_eq!(contents.len(), MAX_LEGACY_INDEX_BYTES);
+            assert!(index_mode(&contents) == IndexMode::LegacyReadOnly);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(internal_path.join(name))
+                .unwrap()
+                .set_len(MAX_LEGACY_INDEX_BYTES as u64 + 1)
+                .unwrap();
+            assert!(matches!(
+                read_metadata_index(&internal, name).unwrap(),
+                IndexText::OverRecoveryLimit
+            ));
         }
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(provider.list(&Location::root()).unwrap().len(), 1);
+        assert_eq!(
+            provider
+                .read_file(&Location::parse("item").unwrap(), 32)
+                .unwrap(),
+            b"fixture"
+        );
+        assert_eq!(
+            provider.list_trash().unwrap_err().kind,
+            FilesErrorKind::FileTooLarge
+        );
+    }
+
+    #[test]
+    fn oversized_legacy_metadata_keeps_the_workspace_and_indexes_readable() {
+        use std::fmt::Write as _;
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"fixture").unwrap();
+        fs::write(temp.path().join("old"), b"trash fixture").unwrap();
+        let location = Location::parse("item").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let item = provider.metadata(&location).unwrap();
+        let trash = provider.trash(&Location::parse("old").unwrap()).unwrap();
+        drop(provider);
+
+        let internal = temp.path().join(INTERNAL_DIR);
+        let tags_path = internal.join(TAG_INDEX_FILE);
+        let trash_path = internal.join(INDEX_FILE);
+        let tags = (0..33)
+            .map(|index| format!("old-tag-{index}"))
+            .collect::<Vec<_>>();
+        let encoded = tags
+            .iter()
+            .map(|tag| hex_encode(tag.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut tags_index = format!("{}\t{encoded}\n", item.id);
+        let mut trash_index = fs::read_to_string(&trash_path).unwrap();
+        let mut id = 1u128 << 120;
+        while tags_index.len() <= MAX_METADATA_INDEX_BYTES
+            || trash_index.len() <= MAX_METADATA_INDEX_BYTES
+        {
+            writeln!(tags_index, "{id:032x}\t6f6c64").unwrap();
+            let name = hex_encode(format!("{id}-0").as_bytes());
+            writeln!(trash_index, "{id:032x}\t0\tf\t1\t6974656d\t{name}").unwrap();
+            id += 1;
+        }
+        fs::write(&tags_path, &tags_index).unwrap();
+        fs::write(&trash_path, &trash_index).unwrap();
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert_eq!(reopened.list(&Location::root()).unwrap().len(), 1);
+        assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
+        assert_eq!(reopened.list_trash().unwrap(), vec![trash.clone()]);
+        for rejected in [
+            reopened.set_tags(&location, &["new".into()]).unwrap_err(),
+            reopened.trash(&location).unwrap_err(),
+            reopened.restore(trash.id).unwrap_err(),
+            reopened.permanently_delete(trash.id).unwrap_err(),
+        ] {
+            assert_eq!(rejected.kind, FilesErrorKind::ReadOnly);
+        }
+        assert_eq!(reopened.read_file(&location, 32).unwrap(), b"fixture");
+        assert_eq!(fs::read_to_string(tags_path).unwrap(), tags_index);
+        assert_eq!(fs::read_to_string(trash_path).unwrap(), trash_index);
+    }
+
+    #[test]
+    fn new_tag_update_above_the_write_limit_keeps_the_committed_index() {
+        use std::fmt::Write as _;
+
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"fixture").unwrap();
+        let internal = temp.path().join(INTERNAL_DIR);
+        fs::create_dir(&internal).unwrap();
+        let index_path = internal.join(TAG_INDEX_FILE);
+        let mut original = String::new();
+        let mut id = 1u128 << 120;
+        while original.len() < MAX_METADATA_INDEX_BYTES - 64 {
+            writeln!(original, "{id:032x}\t6f6c64").unwrap();
+            id += 1;
+        }
+        fs::write(&index_path, &original).unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let location = Location::parse("item").unwrap();
+
+        let failure = provider.set_tags(&location, &["x".repeat(64)]).unwrap_err();
+        assert_eq!(failure.kind, FilesErrorKind::ProviderFailure);
+        assert!(provider.metadata(&location).unwrap().tags.is_empty());
+        assert_eq!(fs::read_to_string(index_path).unwrap(), original);
     }
 
     #[test]
@@ -1853,7 +2007,7 @@ mod save_crash_tests {
         fs::create_dir(&internal).unwrap();
         fs::write(internal.join(TAG_INDEX_FILE), b"1\t616263\r\n2\t646566").unwrap();
         let internal = Dir::open_ambient_dir(&internal, cap_std::ambient_authority()).unwrap();
-        let index = load_tags_index(&internal).unwrap();
+        let (index, _) = load_tags_index(&internal).unwrap();
         assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
         assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
     }
@@ -2278,13 +2432,16 @@ fn load_trash_index(
     trash: Option<&Dir>,
     root_device: Option<u64>,
     root_mount_id: Option<u64>,
-) -> Result<Vec<StoredTrash>, FilesError> {
+) -> Result<(Vec<StoredTrash>, IndexMode), FilesError> {
     let mut dangling = 0;
-    let mut items = read_trash_index(internal, trash, &mut dangling)?;
+    let (mut items, mode) = read_trash_index(internal, trash, &mut dangling)?;
+    if mode == IndexMode::OverRecoveryLimit {
+        return Ok((items, mode));
+    }
     let live_count = items.len();
     let Some(trash) = trash else {
         report_trash_recovery(0, dangling);
-        return Ok(items);
+        return Ok((items, mode));
     };
     let names: BTreeSet<_> = items.iter().map(|item| item.trash_name.clone()).collect();
     let mut ids: BTreeSet<_> = items.iter().map(|item| item.entry.id).collect();
@@ -2325,7 +2482,7 @@ fn load_trash_index(
         });
     }
     report_trash_recovery(items.len() - live_count, dangling);
-    Ok(items)
+    Ok((items, mode))
 }
 
 fn report_trash_recovery(recovered: usize, dangling: usize) {
@@ -2355,25 +2512,30 @@ fn check_metadata_index_write_size(file: &CapFile) -> Result<(), FilesError> {
     Ok(())
 }
 
-fn read_metadata_index(internal: &Dir, name: &str) -> Result<Option<String>, FilesError> {
+fn read_metadata_index(internal: &Dir, name: &str) -> Result<IndexText, FilesError> {
     let metadata = match internal.symlink_metadata(name) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(IndexText::Missing)
+        }
         Err(error) => return Err(map_io_error(error)),
     };
-    if !metadata.is_file() || metadata.len() > MAX_METADATA_INDEX_BYTES as u64 {
+    if !metadata.is_file() {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+    }
+    if metadata.len() > MAX_LEGACY_INDEX_BYTES as u64 {
+        return Ok(IndexText::OverRecoveryLimit);
     }
     let mut contents = Vec::new();
     open_read_file(internal, name)?
-        .take(MAX_METADATA_INDEX_BYTES as u64 + 1)
+        .take(MAX_LEGACY_INDEX_BYTES as u64 + 1)
         .read_to_end(&mut contents)
         .map_err(map_io_error)?;
-    if contents.len() > MAX_METADATA_INDEX_BYTES {
-        return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
+    if contents.len() > MAX_LEGACY_INDEX_BYTES {
+        return Ok(IndexText::OverRecoveryLimit);
     }
     String::from_utf8(contents)
-        .map(Some)
+        .map(IndexText::Present)
         .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))
 }
 
@@ -2381,9 +2543,11 @@ fn read_trash_index(
     internal: &Dir,
     trash: Option<&Dir>,
     dangling: &mut usize,
-) -> Result<Vec<StoredTrash>, FilesError> {
-    let Some(contents) = read_metadata_index(internal, INDEX_FILE)? else {
-        return Ok(Vec::new());
+) -> Result<(Vec<StoredTrash>, IndexMode), FilesError> {
+    let contents = match read_metadata_index(internal, INDEX_FILE)? {
+        IndexText::Missing => return Ok((Vec::new(), IndexMode::Writable)),
+        IndexText::Present(contents) => contents,
+        IndexText::OverRecoveryLimit => return Ok((Vec::new(), IndexMode::OverRecoveryLimit)),
     };
     let mut items = Vec::new();
     let mut seen_ids = BTreeSet::new();
@@ -2458,12 +2622,16 @@ fn read_trash_index(
             trash_name,
         });
     }
-    Ok(items)
+    Ok((items, index_mode(&contents)))
 }
 
-fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, FilesError> {
-    let Some(contents) = read_metadata_index(internal, TAG_INDEX_FILE)? else {
-        return Ok(BTreeMap::new());
+type TagsIndex = BTreeMap<ResourceId, Vec<String>>;
+
+fn load_tags_index(internal: &Dir) -> Result<(TagsIndex, IndexMode), FilesError> {
+    let contents = match read_metadata_index(internal, TAG_INDEX_FILE)? {
+        IndexText::Missing => return Ok((BTreeMap::new(), IndexMode::Writable)),
+        IndexText::Present(contents) => contents,
+        IndexText::OverRecoveryLimit => return Ok((BTreeMap::new(), IndexMode::OverRecoveryLimit)),
     };
     let mut tags_by_id = BTreeMap::new();
     for line in contents.lines() {
@@ -2475,9 +2643,6 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
         let mut tags = Vec::new();
         if !encoded_tags.is_empty() {
             for encoded_tag in encoded_tags.split(',') {
-                if tags.len() == crate::model::MAX_TAGS_PER_RESOURCE {
-                    return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
-                }
                 let value = String::from_utf8(hex_decode(encoded_tag)?)
                     .map_err(|_| FilesError::new(FilesErrorKind::CorruptMetadata))?;
                 let tag = crate::Tag::parse(&value)
@@ -2495,7 +2660,7 @@ fn load_tags_index(internal: &Dir) -> Result<BTreeMap<ResourceId, Vec<String>>, 
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
         }
     }
-    Ok(tags_by_id)
+    Ok((tags_by_id, index_mode(&contents)))
 }
 
 /// A path-based resource ID is insufficient to prove that two Windows file
