@@ -2415,8 +2415,10 @@ mod tests {
         let visible = Location::parse("visible-report.txt").unwrap();
         let denied = Location::parse("private-report.txt").unwrap();
         let closed_folder = Location::parse("closed-folder").unwrap();
+        let backing = RefCell::new(None);
         with_owner_scoped_root(
-            |_, root| {
+            |data, root| {
+                *backing.borrow_mut() = Some(files_root_fixture_path(data));
                 root.create_file_new(Path::new(visible.as_str()), b"unindexed body text")?;
                 root.create_file_new(Path::new(denied.as_str()), b"denied read")?;
                 root.create_directory(Path::new(closed_folder.as_str()))?;
@@ -2429,7 +2431,38 @@ mod tests {
             |root| {
                 let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
                 with_files_service(root, grants.clone(), |files| {
-                    let captured = FilesSearchProvider::default()
+                    let search = FilesSearchProvider::default();
+                    let backing = backing.borrow();
+                    let backing = backing.as_ref().unwrap();
+                    let unobserved_entries = [
+                        visible.as_str(),
+                        denied.as_str(),
+                        closed_folder.as_str(),
+                        "closed-folder/nested-report.txt",
+                    ];
+                    let assert_no_durable_ids = || {
+                        let mut bytes = [0u8; 32];
+                        for relative in unobserved_entries {
+                            let file = File::open(backing.join(relative)).unwrap();
+                            assert_eq!(
+                                rustix::fs::fgetxattr(
+                                    &file,
+                                    "trusted.nagi.files.identity",
+                                    &mut bytes[..],
+                                ),
+                                Err(rustix::io::Errno::NODATA),
+                                "unexpected durable ID for {relative}"
+                            );
+                        }
+                    };
+                    assert_no_durable_ids();
+                    assert_eq!(
+                        search.capture_durable_index(files, 1, &mut || Ok(())).unwrap_err().kind,
+                        FilesErrorKind::FileTooLarge
+                    );
+                    assert_no_durable_ids();
+
+                    let captured = search
                         .capture_durable_index(files, 4, &mut || Ok(()))
                         .unwrap();
                     assert_eq!(captured.len(), 4);
