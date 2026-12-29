@@ -4,32 +4,38 @@
 use std::collections::BTreeSet;
 use std::io;
 
+#[cfg(test)]
 use nagi_files::{
-    CapabilityAuthorizer, DurableResourceId, DurableSearchRecord, EntryKind, FilesError,
-    FilesSearchProvider, FilesService, FilesystemProvider, Location,
+    CapabilityAuthorizer, DurableResourceId, FilesError, FilesSearchProvider, FilesService,
+    FilesystemProvider, Location,
 };
+use nagi_files::{DurableSearchRecord, EntryKind};
 use nagi_model::{AppId, ObjectId};
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
-    encode_metadata_records, AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord,
-    ObjectKind, SearchQuery, SearchService, SnapshotBackend, SnapshotFile, SnapshotFileStore,
-    SnapshotSlot, VisibilityFilter, Workspace, GUEST_FILE_BYTES,
+    encode_metadata_records, BackendError, GuestSnapshotBackend, MetadataRecord, ObjectKind,
+    SnapshotBackend, SnapshotFile, SnapshotFileStore, SnapshotSlot, GUEST_FILE_BYTES,
 };
+#[cfg(test)]
+use nagi_search::{AccessContext, SearchQuery, SearchService, VisibilityFilter, Workspace};
 
 const FILES_DURABLE_ID: &str = "files.durable_id";
 
+#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 struct IndexedFilesReference {
     location: Location,
     owner_id: DurableResourceId,
 }
 
+#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 struct CommittedFilesCandidates {
     generation: u64,
     references: Vec<IndexedFilesReference>,
 }
 
+#[cfg(test)]
 impl CommittedFilesCandidates {
     /// Consume the handle-free index result after releasing the index lock.
     /// The Files service applies its current session-bound owner policy.
@@ -58,6 +64,7 @@ impl CommittedFilesCandidates {
     }
 }
 
+#[cfg(test)]
 fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesReference> {
     if record.kind != ObjectKind::File
         || record.source_app != Some(AppId::from_identifier(b"org.nagi.files"))
@@ -72,8 +79,10 @@ fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesRefere
     Some(IndexedFilesReference { location, owner_id })
 }
 
+#[cfg(test)]
 struct FilesIndexVisibility<V>(V);
 
+#[cfg(test)]
 impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
     fn can_read_object(&self, access: AccessContext, record: &MetadataRecord) -> bool {
         self.0.can_read_object(access, record) && indexed_files_reference(record).is_some()
@@ -86,6 +95,7 @@ impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
 
 /// Return handle-free candidates from the same verified generation. The
 /// caller rechecks the Files owner policy after this lock has been released.
+#[cfg(test)]
 fn read_committed_candidates(
     root: &FilesRootView<'_>,
     access: AccessContext,
@@ -123,7 +133,9 @@ fn read_committed_candidates(
 }
 
 /// Project the owner inventory into a private, metadata-only snapshot.
-fn inventory_records(inventory: Vec<DurableSearchRecord>) -> io::Result<Vec<MetadataRecord>> {
+pub(super) fn inventory_records(
+    inventory: Vec<DurableSearchRecord>,
+) -> io::Result<Vec<MetadataRecord>> {
     let mut identities = BTreeSet::new();
     let mut locations = BTreeSet::new();
     let mut records = Vec::with_capacity(inventory.len());
@@ -157,11 +169,11 @@ fn inventory_records(inventory: Vec<DurableSearchRecord>) -> io::Result<Vec<Meta
     Ok(records)
 }
 
-struct IndexBaseline(Option<(u64, Vec<u8>)>);
+pub(super) struct IndexBaseline(Option<(u64, Vec<u8>)>);
 
 /// Observe the committed contents before collecting an inventory. Exact bytes
 /// distinguish two different snapshots even if recovery reused a generation.
-fn read_index_baseline(root: &FilesRootView<'_>) -> io::Result<IndexBaseline> {
+pub(super) fn read_index_baseline(root: &FilesRootView<'_>) -> io::Result<IndexBaseline> {
     match root.with_search_index_directory(|index| {
         reopen_index(index)?
             .load_committed_snapshot()
@@ -175,10 +187,11 @@ fn read_index_baseline(root: &FilesRootView<'_>) -> io::Result<IndexBaseline> {
 
 /// Stage the complete metadata before locking the index. Reject inventory
 /// collected against a different snapshot before touching either slot.
-fn commit_index_records(
+pub(super) fn commit_index_records(
     root: &FilesRootView<'_>,
     baseline: &IndexBaseline,
     records: impl IntoIterator<Item = MetadataRecord>,
+    check_active: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let bytes = encode_metadata_records(records)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
@@ -194,6 +207,7 @@ fn commit_index_records(
                 "Files search index changed during inventory collection",
             ));
         }
+        check_active()?;
         backend.write_snapshot(&bytes).map_err(index_storage_error)
     })
 }
@@ -397,7 +411,12 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
                 modified_at: None,
             };
             let empty = read_index_baseline(&root)?;
-            commit_index_records(&root, &empty, inventory_records(vec![entry.clone()])?)?;
+            commit_index_records(
+                &root,
+                &empty,
+                inventory_records(vec![entry.clone()])?,
+                || Ok(()),
+            )?;
             let initial = read_index_baseline(&root)?;
             assert_eq!(initial.0.as_ref().unwrap().0, 1);
 
@@ -410,11 +429,20 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
             unrelated.source_app = Some(AppId::from_identifier(b"org.nagi.notes"));
             let mut records = inventory_records(vec![entry])?;
             records.push(unrelated);
-            commit_index_records(&root, &initial, records)?;
+            assert_eq!(
+                commit_index_records(&root, &initial, records.clone(), || {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                })
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(read_index_baseline(&root)?.0, initial.0);
+            commit_index_records(&root, &initial, records, || Ok(()))?;
             let current = read_index_baseline(&root)?;
             assert_eq!(current.0.as_ref().unwrap().0, 2);
             assert_eq!(
-                commit_index_records(&root, &initial, [])
+                commit_index_records(&root, &initial, [], || Ok(()))
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::WouldBlock
@@ -423,7 +451,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
 
             let invalid = MetadataRecord::new(ObjectId(3), ObjectKind::File, "");
             assert_eq!(
-                commit_index_records(&root, &current, [invalid])
+                commit_index_records(&root, &current, [invalid], || Ok(()))
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -511,7 +539,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
 
     root.with_active_root(|root| {
         let baseline = read_index_baseline(&root)?;
-        commit_index_records(&root, &baseline, [])?;
+        commit_index_records(&root, &baseline, [], || Ok(()))?;
         let empty = read_committed_candidates(&root, allowed, &query, FixtureVisibility)?.unwrap();
         assert_eq!(empty.generation, 3);
         assert!(empty.references.is_empty());

@@ -15,21 +15,22 @@ use libnagi::launch::LaunchRecord;
 use nagi_files::{
     owner_channel::{self as wire, Reply, Request},
     Actor, CapabilityAuthorizer, CapabilityRequest, CapabilityRight, FilesError, FilesErrorKind,
-    FilesService, FilesystemProvider, Location, OwnerScopedSandboxProvider, PermissionDecision,
-    ResourceId,
+    FilesSearchProvider, FilesService, FilesystemProvider, Location, OwnerScopedSandboxProvider,
+    PermissionDecision, ResourceId,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
+use nagi_profile_volume_notes_owner::FilesRootScope;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
-#[cfg(test)]
 #[path = "linux_release_files_index.rs"]
 mod index;
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
+const INDEX_REFRESH_ENTRIES: usize = 32;
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
@@ -152,6 +153,7 @@ fn serve(
         OwnerScopedSandboxProvider::new(root.owner_only_scope()),
         authorizer.clone(),
     );
+    let mut index_refresh_attempted = false;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -249,8 +251,11 @@ fn serve(
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
         })?;
         let search_results = matches!(&reply, Reply::SearchResults { .. });
-        let frame = wire::encode_message(&reply, wire::MAX_REPLY)
-            .or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
+        let encoded = wire::encode_message(&reply, wire::MAX_REPLY);
+        let refresh_index = !index_refresh_attempted
+            && encoded.is_ok()
+            && matches!(&reply, Reply::SearchResults { entries } if !entries.is_empty());
+        let frame = encoded.or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
         let deadline = Instant::now() + TRANSFER_BUDGET;
         let mut sent = 0;
         while sent < frame.len() {
@@ -284,7 +289,62 @@ fn serve(
                 Err(error) => return Err(error),
             }
         }
+        if refresh_index {
+            // Keep the normal search reply independent of index maintenance.
+            // Bound each launch to one attempt, even on a large profile or
+            // when a concurrent refresh wins.
+            index_refresh_attempted = true;
+            let deadline = Instant::now() + TRANSFER_BUDGET;
+            let check_active = || {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                check_child()?;
+                channel_is_live(channel)?;
+                consent.with_declarations(|| consent.allowed())
+            };
+            let _ = refresh_search_index(root, check_active);
+        }
     }
+}
+
+fn refresh_search_index(
+    root: &AuthorizedFilesRoot,
+    check_active: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let owner = root.owner_only_scope();
+    let session = root.broker_session_guard();
+    let session = session.as_app_session();
+    let baseline = session
+        .with_live_session_effect(|| {
+            check_active()?;
+            owner
+                .with_files_root(|view| index::read_index_baseline(&view))
+                .map_err(|_| revoked())?
+        })
+        .map_err(|_| revoked())??;
+
+    // The provider takes the C1 gate itself for every capture operation.
+    let mut service = FilesService::new(
+        OwnerScopedSandboxProvider::new(root.owner_only_scope()),
+        LinuxUserFilesAuthorizer,
+    );
+    let inventory = FilesSearchProvider::default()
+        .capture_durable_index(&mut service, INDEX_REFRESH_ENTRIES, &mut || {
+            check_active().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable))
+        })
+        .map_err(io::Error::other)?;
+    let records = index::inventory_records(inventory)?;
+    session
+        .with_live_session_effect(|| {
+            check_active()?;
+            owner
+                .with_files_root(|view| {
+                    index::commit_index_records(&view, &baseline, records, check_active)
+                })
+                .map_err(|_| revoked())?
+        })
+        .map_err(|_| revoked())?
 }
 
 fn confirm_delete<P: FilesystemProvider>(
