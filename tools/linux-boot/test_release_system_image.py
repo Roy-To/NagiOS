@@ -93,6 +93,32 @@ class ReleaseSystemImageTests(unittest.TestCase):
                 )
                 self.assertEqual(result.stdout, (staging / "example").read_bytes())
 
+    @unittest.skipUnless(shutil.which("mke2fs"), "mke2fs is required")
+    def test_recreates_unsigned_image_and_metadata_from_fixed_ext4_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            staging.mkdir()
+            (staging / "example").write_bytes(b"fixed System replay fixture\n")
+
+            original = root / "original"
+            create_image(staging, original, MIN_DATA_BLOCKS, "mke2fs")
+            metadata = (original / METADATA_NAME).read_bytes()
+            verity = json.loads(metadata)["verity"]
+            blocks = verity["num_data_blocks"]
+            with (original / IMAGE_NAME).open("rb") as source:
+                ext4 = source.read(blocks * DATA_BLOCK_SIZE)
+
+            replay = root / "replayed-system.raw"
+            with replay.open("x+b") as stream:
+                stream.write(ext4)
+                stream.flush()
+                record = describe_image(stream, blocks, bytes.fromhex(verity["salt"]), generate=True)
+
+            self.assertEqual(encode_metadata(record), metadata)
+            self.assertEqual(replay.read_bytes(), (original / IMAGE_NAME).read_bytes())
+            verify_image(replay, metadata)
+
     def test_cleans_up_after_formatter_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
