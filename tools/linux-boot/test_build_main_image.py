@@ -18,6 +18,23 @@ from boot_acceptance import _parse_newc_records
 
 
 class SdkSampleImageTests(unittest.TestCase):
+    def test_build_receipt_distinguishes_signed_package_and_executable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staged = root / "staged"
+            staged.mkdir()
+            executable = root / "example.elf"
+            executable.write_bytes(b"compiled example")
+            package = staged / "example.xapp"
+            package.write_bytes(b"signed example")
+            (staged / "identity.elf").write_bytes(b"an unpackaged ELF")
+            self.assertEqual(subject.staged_package_digests(staged, {package.name: executable}), {
+                package.name: {
+                    "signed_package_sha256": subject.sha256(package.read_bytes()),
+                    "executable_sha256": subject.sha256(executable.read_bytes()),
+                },
+            })
+
     def test_sdk_sample_is_opt_in_and_requires_matching_pid1(self):
         repo = Path(__file__).resolve().parents[2]
         for enabled, marker_present in ((False, False), (True, True), (False, True), (True, False)):
