@@ -108,6 +108,27 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(result["release_accepted"])
 
+            display_path = path / "home-notification-display"
+            display_path.mkdir()
+            begin(display_path, source, "2" * 40, 101, 1)
+            display_build = dict(build, home_notification_display=True)
+            opts = dict(include_home=True, profile_settings=True, home_notification_display=True)
+            with self.assertRaisesRegex(ValueError, "each locale and input route"):
+                complete(display_path, 101, 1, "success", display_build, flows, pins, **opts)
+            for flow in flows.values():
+                flow["home_notification_display"] = {"keyboard": True, "pointer": True}
+            missing = deepcopy(flows)
+            del missing["ja"]["home_notification_display"]["pointer"]
+            with self.assertRaisesRegex(ValueError, "each locale and input route"):
+                complete(display_path, 101, 1, "success", display_build, missing, pins, **opts)
+            with self.assertRaisesRegex(ValueError, "missing its mode"):
+                complete(display_path, 101, 1, "success", build, flows, pins, **opts)
+            result = complete(display_path, 101, 1, "success", display_build, flows, pins, **opts)
+            self.assertEqual(result["home_notification_display"], {
+                locale: flows[locale]["home_notification_display"] for locale in flows
+            })
+            self.assertFalse(result["release_accepted"])
+
             path = path / "inventory"
             path.mkdir()
             begin(path, source, "2" * 40, 101, 1)
@@ -258,6 +279,8 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["scope"], "incomplete")
 
     def test_unreadable_guest_result_still_allows_an_incomplete_receipt(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
         from unittest.mock import patch
         from pinned_candidate_receipt import main
 
@@ -272,8 +295,10 @@ class PinnedReceiptTests(unittest.TestCase):
             argv = ["receipt", "complete", str(receipts), "106", "1",
                     "--outcome", "failed", "--bundle", str(path / "bundle"),
                     "--flows", str(flows)]
-            with patch("sys.argv", argv):
+            stdout = StringIO()
+            with patch("sys.argv", argv), redirect_stdout(stdout):
                 main()
+            self.assertEqual(stdout.getvalue(), "Wrote pinned candidate completion receipt.\n")
             result = json.loads((receipts / "completed.json").read_text())
             self.assertEqual(result["outcome"], "failed")
             self.assertEqual(result["guest_flows"], {"ja": False})
