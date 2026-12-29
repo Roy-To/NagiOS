@@ -377,6 +377,33 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertTrue(result["package_bootstrap_recovered"])
             self.assertFalse(result["release_accepted"])
 
+            current = path / "current"
+            current.mkdir()
+            begin(current, source, "2" * 40, 112, 1)
+            packages = {
+                f"{app}.xapp": {"signed_package_sha256": "a" * 64, "executable_sha256": "b" * 64}
+                for app in BASE_APPS
+            }
+            for records in (
+                None,
+                {app: digests for app, digests in packages.items() if app != "notes.xapp"},
+                {**packages, "other.xapp": packages["notes.xapp"]},
+                {**packages, "notes.xapp": {**packages["notes.xapp"], "signed_package_sha256": "c" * 64}},
+                {**packages, "notes.xapp": {**packages["notes.xapp"], "executable_sha256": "c" * 64}},
+            ):
+                with self.subTest(records=records), self.assertRaisesRegex(
+                    ValueError, "package inventory differs from its System build record"
+                ):
+                    complete(current, 112, 1, "success", {**build, "system_packages": records},
+                             flows, pins, package_inventory=True, bootstrap_recovery=True)
+                self.assertFalse((current / "completed.json").exists())
+
+            current_receipt = complete(
+                current, 112, 1, "success", {**build, "system_packages": packages},
+                flows, pins, package_inventory=True, bootstrap_recovery=True,
+            )
+            self.assertEqual(current_receipt["package_inventory"], result["package_inventory"])
+
     def test_incomplete_or_other_attempt_does_not_finish(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

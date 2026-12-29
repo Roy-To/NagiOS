@@ -39,6 +39,10 @@ def begin(directory, candidate, workflow, run, attempt):
     return receipt
 
 
+def package_digests(observation):
+    return {field: observation[field] for field in ("signed_package_sha256", "executable_sha256")}
+
+
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
@@ -140,7 +144,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 raise ValueError("SDK sample evidence does not match the installed and retired executable")
             if "system_packages" in build:
                 packages = build["system_packages"]
-                sample_digests = {key: sample[key] for key in ("signed_package_sha256", "executable_sha256")}
+                sample_digests = package_digests(sample)
                 if not isinstance(packages, dict) or packages.get(f"{SDK_SAMPLE_PACKAGE}.xapp") != sample_digests:
                     raise ValueError("SDK sample evidence differs from its System build record")
             receipt.update(scope=result["scope"], boot_media=result["boot_media"],
@@ -246,6 +250,13 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 elif initial != reference_inventory:
                     raise ValueError("package inventory differs across input routes or locales")
             observations[locale] = report
+        if "system_packages" in build:
+            observed_packages = {
+                f"{identifier.removeprefix('org.nagi.')}.xapp": package_digests(entry)
+                for identifier, entry in reference_inventory.items()
+            }
+            if build["system_packages"] != observed_packages:
+                raise ValueError("package inventory differs from its System build record")
         receipt["package_inventory"] = observations
         if bootstrap_recovery:
             if any(result.get("package_bootstrap_recovered") is not True for result in flows.values()):
