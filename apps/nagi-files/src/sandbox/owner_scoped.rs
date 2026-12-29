@@ -865,7 +865,7 @@ trait OwnerCopyRoot {
 
 impl OwnerCopyRoot for FilesRootView<'_> {
     fn assign_durable_id(&self, path: &Path) -> std::io::Result<()> {
-        self.durable_entry_id(path, self.metadata(path)?).map(|_| ())
+        self.observe_durable_entry(path).map(|_| ())
     }
 
     fn create_directory(&self, path: &Path) -> std::io::Result<()> {
@@ -1091,10 +1091,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
             .create_directory(&path)
             .map_err(|error| map_destination_error(error).at(target.clone()))?;
         let readback = || {
-            let metadata = self.public_metadata(&target)?;
-            self.root
-                .durable_entry_id(&path, metadata)
-                .map_err(map_io_error)?;
+            self.root.observe_durable_entry(&path).map_err(map_io_error)?;
             self.metadata(&target)
         };
         readback().map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target))
@@ -2018,7 +2015,7 @@ mod tests {
                             .create_folder(&Location::root(), &name, crate::Actor::User)
                             .unwrap();
                         assert_eq!(
-                            files.durable_resource_id(&entry).unwrap_err().kind,
+                            files.observe_durable_resource(&location).unwrap_err().kind,
                             FilesErrorKind::PermissionDenied
                         );
                         entry
@@ -2033,7 +2030,9 @@ mod tests {
                 assert_eq!(record[0], 1);
                 let expected = DurableResourceId(u128::from_be_bytes(record[1..].try_into().unwrap()));
                 with_files_service(root, owner_grants(&[crate::CapabilityRight::Read]), |files| {
-                    assert_eq!(files.durable_resource_id(&entry).unwrap(), expected);
+                    let (observed, durable_id) = files.observe_durable_resource(&location).unwrap();
+                    assert_eq!(observed.id, entry.id);
+                    assert_eq!(durable_id, expected);
                 });
             },
         );
@@ -2196,8 +2195,8 @@ mod tests {
                         CapabilityRight::Move,
                     ]),
                     |files| {
-                        let source = files.metadata(&original).unwrap();
-                        let original_durable_id = files.durable_resource_id(&source).unwrap();
+                        let (source, original_durable_id) =
+                            files.observe_durable_resource(&original).unwrap();
                         let Reply::Changed { entry: copy } = owner_channel_round_trip(
                             files,
                             Request::Duplicate {
@@ -2211,8 +2210,9 @@ mod tests {
                         };
                         assert_ne!(source.id.to_string(), copy.id);
                         let old_copy_path = Location::parse(&copy.name).unwrap();
-                        let copy_entry = files.metadata(&old_copy_path).unwrap();
-                        let copy_durable_id = files.durable_resource_id(&copy_entry).unwrap();
+                        let (copy_entry, copy_durable_id) =
+                            files.observe_durable_resource(&old_copy_path).unwrap();
+                        assert_eq!(copy_entry.id.to_string(), copy.id);
                         assert_ne!(copy_durable_id, original_durable_id);
                         assert!(matches!(
                             owner_channel_round_trip(
@@ -2258,8 +2258,10 @@ mod tests {
                     owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
                 with_files_service(root, read_grants, |reopened| {
                     assert_eq!(reopened.metadata(&original).unwrap().id, original_id);
-                    let moved_entry = reopened.metadata(&moved_path).unwrap();
-                    assert_eq!(reopened.durable_resource_id(&moved_entry).unwrap(), copy_durable_id);
+                    let (moved_entry, moved_durable_id) =
+                        reopened.observe_durable_resource(&moved_path).unwrap();
+                    assert_eq!(moved_entry.id.to_string(), copy_id);
+                    assert_eq!(moved_durable_id, copy_durable_id);
                     let matches = FilesSearchProvider::default()
                         .search(reopened, &archive, moved_path.file_name().unwrap(), 10)
                         .unwrap();
