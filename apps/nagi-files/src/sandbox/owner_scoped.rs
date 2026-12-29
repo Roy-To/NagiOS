@@ -2430,6 +2430,40 @@ mod tests {
                         files.verify_durable_resource(&visible, durable[0].resource_id).unwrap().id,
                         entry.id
                     );
+                    assert_eq!(
+                        search
+                            .recheck_indexed_candidate(
+                                files,
+                                &visible,
+                                durable[0].resource_id,
+                                "report",
+                                &mut || Ok(()),
+                            )
+                            .unwrap(),
+                        durable.first().cloned()
+                    );
+                    let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
+                    let nested_id = files.observe_durable_resource(&nested).unwrap().1;
+                    assert!(search
+                        .recheck_indexed_candidate(
+                            files,
+                            &nested,
+                            nested_id,
+                            "report",
+                            &mut || Ok(()),
+                        )
+                        .unwrap()
+                        .is_none());
+                    assert!(search
+                        .recheck_indexed_candidate(
+                            files,
+                            &visible,
+                            nested_id,
+                            "report",
+                            &mut || Ok(()),
+                        )
+                        .unwrap()
+                        .is_none());
                     let hit = &found[0];
                     assert!(matches!(
                         owner_channel_round_trip(

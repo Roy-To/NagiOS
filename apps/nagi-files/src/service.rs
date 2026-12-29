@@ -294,6 +294,24 @@ where
         })
     }
 
+    pub(crate) fn verify_indexed_search_resource(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            // An indexed path cannot skip the ancestor checks in a live walk.
+            let mut ancestor = location.parent();
+            while let Some(directory) = ancestor {
+                service.authorize(CapabilityRight::Enumerate, &directory)?;
+                ancestor = directory.parent();
+            }
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
     /// Recheck Read authority and compare an existing durable identity. An
     /// unrelated entry at the supplied location cannot receive an ID here.
     pub fn verify_durable_resource(

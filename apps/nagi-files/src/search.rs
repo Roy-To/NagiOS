@@ -119,6 +119,57 @@ impl FilesSearchProvider {
         Ok(records)
     }
 
+    /// Recheck one persisted candidate using current Files enumeration and
+    /// read permissions. A cached reference cannot assign a new identity.
+    pub fn recheck_indexed_candidate<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        location: &Location,
+        resource_id: DurableResourceId,
+        query: &str,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Option<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
+        let query = normalize_search_text(query);
+        if query.is_empty() || location.is_root() {
+            return Ok(None);
+        }
+
+        let found = match service.verify_indexed_search_resource(location, resource_id) {
+            Ok(entry)
+                if matches!(entry.kind, EntryKind::File | EntryKind::Folder)
+                    && entry.child_location() == *location
+                    && matches_query(&entry, location, &query) =>
+            {
+                Some(DurableSearchRecord {
+                    resource_id,
+                    title: entry.name.to_string(),
+                    location: location.clone(),
+                    kind: entry.kind,
+                    modified_at: entry.modified_at,
+                })
+            }
+            Ok(_) => None,
+            Err(error)
+                if inaccessible(error.kind)
+                    || vanished(error.kind)
+                    || error.kind == FilesErrorKind::Conflict =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        check_active()?;
+        Ok(found)
+    }
+
     fn search_inner<P, A>(
         &self,
         service: &mut FilesService<P, A>,
