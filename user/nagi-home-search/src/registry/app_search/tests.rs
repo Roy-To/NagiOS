@@ -140,13 +140,19 @@ fn an_installed_package_is_shown_but_never_opened() {
 #[test]
 fn a_first_party_app_is_found_by_its_name_in_either_language() {
     let host = Host::new();
-    for (locale, text, title) in [
-        (Locale::JaJp, "notes", "ノート"),
-        (Locale::JaJp, "ノート", "ノート"),
+    let desktop_name = include_str!("../../../../nagi-localization/locales/ja-JP.lang")
+        .lines()
+        .find_map(|line| line.strip_prefix("desktop.notes.title="))
+        .expect("the Desktop defines the Japanese Notes name");
+    for (locale, query, title) in [
+        (Locale::JaJp, "notes", desktop_name),
+        (Locale::JaJp, desktop_name, desktop_name),
+        (Locale::JaJp, "ノート", desktop_name),
+        (Locale::EnUs, desktop_name, "Notes"),
         (Locale::EnUs, "ノート", "Notes"),
         (Locale::EnUs, "notes", "Notes"),
     ] {
-        assert_eq!(host.titles(text, locale)[0], title, "{locale:?} {text}");
+        assert_eq!(host.titles(query, locale), [title], "{locale:?} {query}");
     }
 }
 
