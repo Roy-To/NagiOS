@@ -823,12 +823,17 @@ mod tests {
         assert!(session.settle().is_none());
         assert!(session.home.frame().rows.is_empty());
 
+        let other_id = "org.nagi.registry-first-fixture";
+        let other_name = "Registry Archive";
         let app_id = "org.nagi.registry-fixture";
         let app_name = "Registry Example";
         end.reply(
             &mut pid_one,
             &HomeResult::Apps {
-                apps: vec![HomeApp::from_manifest(app_id, app_name.as_bytes())],
+                apps: vec![
+                    HomeApp::from_manifest(other_id, other_name.as_bytes()),
+                    HomeApp::from_manifest(app_id, app_name.as_bytes()),
+                ],
             },
         )
         .unwrap();
@@ -836,12 +841,18 @@ mod tests {
         assert!(session.settle().is_some());
 
         let home = session.home.frame();
-        assert_eq!(home.rows.len(), 1);
+        let registered: Vec<_> = home
+            .rows
+            .iter()
+            .map(|row| (row.app_id, row.name.as_str()))
+            .collect();
         assert_eq!(
-            home.rows[0].app_id,
-            AppId::from_identifier(app_id.as_bytes())
+            registered,
+            [
+                (AppId::from_identifier(other_id.as_bytes()), other_name),
+                (AppId::from_identifier(app_id.as_bytes()), app_name),
+            ]
         );
-        assert_eq!(home.rows[0].name, app_name);
 
         assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
         for letter in "registry".chars() {
@@ -849,9 +860,20 @@ mod tests {
         }
         assert!(session.settle().is_some());
         let search = session.search.as_ref().unwrap().frame();
-        assert_eq!(search.rows.len(), 1);
-        assert_eq!(search.rows[0].title, app_name);
-        assert!(search.rows[0].can_open);
+        assert_eq!(search.rows.len(), 2);
+        assert!(search.rows.iter().any(|row| row.title == other_name));
+        assert!(search.rows.iter().any(|row| row.title == app_name));
+        assert!(search.rows.iter().all(|row| row.can_open));
+
+        // Narrow the same query to the second registered app. Opening this
+        // row must use its owner-issued ID, not the first matching app's ID.
+        for letter in " example".chars() {
+            assert_eq!(session.apply_to_search(Press::Text(letter)), None);
+        }
+        assert!(session.settle().is_some());
+        let filtered = session.search.as_ref().unwrap().frame();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0].title, app_name);
 
         assert_eq!(
             session.apply_to_search(Press::Navigation(KeyCode::ArrowDown)),
@@ -873,7 +895,8 @@ mod tests {
         assert!(session.settle().is_some());
         assert!(session.search.is_none());
         let home = session.home.frame();
-        assert!(home.rows[0].selected);
+        assert!(!home.rows[0].selected);
+        assert!(home.rows[1].selected);
         assert_eq!(
             home.status,
             LocalizationCatalog.resolve("home.open_refused", Locale::EnUs)

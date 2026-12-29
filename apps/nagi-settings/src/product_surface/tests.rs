@@ -405,10 +405,10 @@ fn pointer_press(row: i32) -> nagi_desktop_surface_contract::SurfaceInputKind {
 
 #[test]
 fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
-    use crate::settings_store::codec::ProfileChoiceUpdate;
-    use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+    use crate::settings_store::{codec::ProfileChoiceUpdate, panel::ProfileChoices};
+    use nagi_settings_watch_contract::ModelPreference;
 
-    struct ProfileStore(Settings);
+    struct ProfileStore(ProfileChoices);
     impl PreferencesPersistence for ProfileStore {
         fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
             Ok(ReadPreferences::Missing)
@@ -421,7 +421,7 @@ fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
             unreachable!("these rows only write Profile choices")
         }
 
-        fn profile_choices(&self, _: Locale) -> Option<Settings> {
+        fn profile_choices(&self, _: Locale) -> Option<ProfileChoices> {
             Some(self.0)
         }
 
@@ -432,20 +432,18 @@ fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
         ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
             match update {
                 ProfileChoiceUpdate::Notifications(value) => self.0.notifications = value,
+                ProfileChoiceUpdate::NotificationFocus(value) => self.0.notification_focus = value,
                 ProfileChoiceUpdate::Model(value) => self.0.model = value,
             }
             Ok(nagi_persistence_contract::Revision::new(1).unwrap())
         }
     }
 
-    for (locale, language) in [
-        (Locale::EnUs, Language::EnUs),
-        (Locale::JaJp, Language::JaJp),
-    ] {
+    for locale in [Locale::EnUs, Locale::JaJp] {
         for pointer in [false, true] {
             let mut open = || {
-                Ok(ProfileStore(Settings {
-                    language,
+                Ok(ProfileStore(ProfileChoices {
+                    notification_focus: false,
                     notifications: false,
                     model: ModelPreference::Automatic,
                 }))
@@ -483,12 +481,18 @@ fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
             activate_row(&mut settings, 7, Some(ProductSettingsInput::FocusPrevious));
             assert_label(&settings, "settings.profile.notifications-off");
             assert_label(&settings, "settings.profile.model-automatic");
+            assert_label(&settings, "settings.profile.notification-focus-off");
             assert_eq!(settings.presentation().focus(), 0);
             activate_row(&mut settings, 0, None);
             assert_label(&settings, "settings.profile.notifications-on");
             activate_row(&mut settings, 1, Some(ProductSettingsInput::FocusNext));
             assert_label(&settings, "settings.profile.model-standard");
             activate_row(&mut settings, 2, Some(ProductSettingsInput::FocusNext));
+            assert_label(&settings, "settings.profile.notification-focus-on");
+            assert_label(&settings, "settings.profile.notifications-on");
+            activate_row(&mut settings, 2, None);
+            assert_label(&settings, "settings.profile.notification-focus-off");
+            activate_row(&mut settings, 3, Some(ProductSettingsInput::FocusNext));
             assert_label(&settings, "settings.profile.title");
             assert_eq!(settings.presentation().focus(), 7);
         }

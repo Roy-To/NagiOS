@@ -44,6 +44,13 @@ impl SessionSettings {
         }
     }
 
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notification-owner"))]
+    pub(super) fn home_focus_allows_notifications(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(|watch| watch.observed_notification_focus() == Ok(false))
+    }
+
     pub(super) fn publisher(&self) -> SyncSender<ConfirmedSettingsCommit> {
         self.publisher.clone()
     }

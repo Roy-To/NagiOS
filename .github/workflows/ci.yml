@@ -662,11 +662,13 @@ jobs:
             printf '%s\n' "$output"
             grep -Fx "test $selector ... ok" <<< "$output"
           done
-      - name: Test Settings surface correlation and owner exchange deadline
+      - name: Test Settings product surface and owner channel
         run: |
           for selector in \
             initial_frame_uses_desktop_assigned_correlation_id \
-            settings_owner_deadline_applies_across_a_split_reply
+            settings_owner_deadline_applies_across_a_split_reply \
+            profile_choices_survive_reopening_the_settings_owner_channel \
+            product_profile_choices_are_visible_and_operable_with_both_inputs
           do
             output=$(cargo +nightly-2025-08-01 test \
               --manifest-path apps/nagi-settings/Cargo.toml --locked \

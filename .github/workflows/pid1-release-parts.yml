@@ -64,6 +64,7 @@ jobs:
             linux_init::linux_release_desktop:: \
             linux_init::linux_startup_stop:: \
             profile_volume_notes_owner:: \
+            settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference \
             desktop_shell_model:: | tee "$log"
           # A renamed or compiled-out test must fail here, not vanish.
           desktop=linux_init::linux_release_desktop
@@ -100,6 +101,8 @@ jobs:
             "$desktop::settings_owner::tests::nothing_is_mirrored_without_a_valid_stored_locale"
             "$desktop::settings_owner::tests::a_closing_desktop_does_not_leave_a_mirror_waiting"
             "$desktop::settings_owner::tests::malformed_requests_close_the_channel"
+            "$desktop::settings_owner::tests::existing_profile_choices_can_change_without_replacing_legacy_display_fields"
+            settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference
             "$desktop::files_owner::index::files_index_slot_names_are_disjoint_and_bounded"
           )
           missing=0
