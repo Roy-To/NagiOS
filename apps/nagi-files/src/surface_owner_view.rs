@@ -6,7 +6,7 @@ use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind, Vertica
 use nagi_ui::{ColorRole, TypeRole};
 
 use crate::key_input::{
-    BrokeredFilesKeyAction, FilesKeyAction, FilesKeys, DOWN, ENTER, KEYPAD_ENTER, UP,
+    BrokeredFilesKeyAction, FilesKeyAction, FilesKeys, DOWN, ENTER, ESC, KEYPAD_ENTER, UP,
 };
 use crate::localization::Locale;
 use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
@@ -179,6 +179,7 @@ impl OwnerView {
             || width < POINTER_FULL_WIDTH
             || self.keys.name_input().is_some()
             || self.keys.in_trash()
+            || self.search_results.is_some()
         {
             1
         } else {
@@ -215,6 +216,34 @@ impl OwnerView {
                 locale,
                 &[(crate::key_input::ESC, "files.pointer.close", true)],
             );
+            return;
+        }
+        if self.search_results.is_some() {
+            let focused = self.search_focus.is_some()
+                && self
+                    .search_rows
+                    .iter()
+                    .any(|(row, _)| Some(*row) == self.search_focus);
+            let controls = [
+                (ESC, "files.pointer.back", true),
+                (
+                    UP,
+                    "files.pointer.previous_item",
+                    !self.search_rows.is_empty(),
+                ),
+                (
+                    DOWN,
+                    "files.pointer.next_item",
+                    !self.search_rows.is_empty(),
+                ),
+                (ENTER, "files.pointer.open", focused),
+            ];
+            let count = if width < POINTER_FULL_WIDTH {
+                1
+            } else {
+                controls.len()
+            };
+            self.draw_pointer_row(canvas, width, y, locale, &controls[..count]);
             return;
         }
         if width < POINTER_FULL_WIDTH {
@@ -490,7 +519,9 @@ impl OwnerView {
             pressed: true,
         } = &kind
         {
-            if self.search_results.is_some() && matches!(*code, UP | DOWN | ENTER | KEYPAD_ENTER) {
+            if self.search_results.is_some()
+                && matches!(*code, ESC | UP | DOWN | ENTER | KEYPAD_ENTER)
+            {
                 return self.search_result_key(*code);
             }
             if self.keys.name_input().is_none() && !self.keys.in_trash() {
@@ -533,7 +564,7 @@ impl OwnerView {
         self.resource_scroll = None;
         self.wheel = VerticalWheel::default();
         self.preview.clear();
-        self.search_results = None;
+        self.clear_search_results();
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -577,7 +608,7 @@ impl OwnerView {
             (None, Some(cursor))
         };
         self.preview.clear();
-        self.search_results = None;
+        self.clear_search_results();
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -621,12 +652,16 @@ impl OwnerView {
     }
 
     fn search_result_key(&mut self, code: u16) -> io::Result<InputDisposition> {
+        if code == ESC {
+            self.clear_search_results();
+            return Ok(InputDisposition::StateChanged);
+        }
         if matches!(code, UP | DOWN) {
             let next = if code == UP {
                 self.search_rows
                     .iter()
                     .rev()
-                    .find(|(index, _)| Some(*index) < self.search_focus)
+                    .find(|(index, _)| self.search_focus.is_none_or(|focus| *index < focus))
             } else {
                 self.search_rows
                     .iter()
@@ -653,9 +688,7 @@ impl OwnerView {
             location: entry.child_location().as_str().to_owned(),
             id: entry.id.to_string(),
         };
-        self.search_results = None;
-        self.search_focus = None;
-        self.search_rows.clear();
+        self.clear_search_results();
         self.preview.clear();
         match self.open_preview(reference) {
             Ok(()) => {}
@@ -663,6 +696,12 @@ impl OwnerView {
             Err(error) => return Err(error),
         }
         Ok(InputDisposition::StateChanged)
+    }
+
+    fn clear_search_results(&mut self) {
+        self.search_results = None;
+        self.search_focus = None;
+        self.search_rows.clear();
     }
 
     fn open_preview(&mut self, resource: Reference) -> io::Result<()> {
@@ -713,7 +752,7 @@ impl OwnerView {
         };
         app.state.select(id, false).map_err(|_| unexpected())?;
         self.preview.clear();
-        self.search_results = None;
+        self.clear_search_results();
         self.rejected = false;
         self.copy_conflict = false;
         self.restore_conflict = false;
@@ -1027,6 +1066,7 @@ impl OwnerView {
         if !active_overlay
             && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
         {
+            self.search_focus = None;
             return height;
         }
         let top = (height - overlay_height).max(0);
@@ -1040,14 +1080,9 @@ impl OwnerView {
             TypeRole::Caption,
             ColorRole::TextSecondary,
         );
-        if width > 12 {
-            self.search_focus = self
-                .search_focus
-                .filter(|&index| drawn_search.get(index) == Some(&true))
-                .or_else(|| drawn_search.iter().position(|&file| file));
-        } else {
-            self.search_focus = None;
-        }
+        self.search_focus = self
+            .search_focus
+            .filter(|&index| width > 12 && drawn_search.get(index) == Some(&true));
         for (index, line) in lines.iter().enumerate() {
             let row = FilesCanvasRect::new(
                 6,
@@ -2299,6 +2334,13 @@ mod tests {
             view.on_input(&mut app, key_input(code)).unwrap();
         }
         view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
+        assert_eq!(
+            view.on_input(&mut app, key_input(ENTER)).unwrap(),
+            InputDisposition::Unchanged,
+            "submitting the search must not also start a read"
+        );
+        view.on_input(&mut app, key_input(DOWN)).unwrap();
+        assert_eq!(view.search_focus, Some(0));
         view.on_input(&mut app, key_input(DOWN)).unwrap();
         assert_eq!(view.search_focus, Some(1));
         view.draw_overlay(&mut canvas, 320, 70, Locale::EnUs);
@@ -2307,7 +2349,7 @@ mod tests {
             InputDisposition::Unchanged
         );
         view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
-        view.on_input(&mut app, key_input(DOWN)).unwrap();
+        view.on_input(&mut app, key_input(UP)).unwrap();
         assert_eq!(view.search_focus, Some(1));
         view.on_input(&mut app, key_input(UP)).unwrap();
         assert_eq!(view.search_focus, Some(0));
@@ -2321,12 +2363,42 @@ mod tests {
             view.on_input(&mut app, key_input(code)).unwrap();
         }
         view.draw_overlay(&mut canvas, 320, 200, Locale::JaJp);
+        view.on_input(&mut app, key_input(DOWN)).unwrap();
         view.on_input(&mut app, key_input(ENTER)).unwrap();
         assert!(view.rejected);
         assert!(view.preview.is_empty());
         assert!(view.search_results.is_none());
         assert!(app.state.selected.is_empty());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dismissing_empty_search_results_returns_to_the_file_list() {
+        let (client, _owner) = UnixStream::pair().unwrap();
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        let mut canvas = OverlayCanvas::default();
+        view.search_results = Some(Vec::new());
+        assert_eq!(
+            view.on_input(&mut app, key_input(ESC)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.search_results.is_none());
+
+        view.search_results = Some(Vec::new());
+        view.draw_pointer_controls(&mut canvas, &app, 220, 200, Locale::JaJp);
+        let [(ESC, back)] = view.pointer_controls.as_slice() else {
+            panic!("compact search overlay must show Back");
+        };
+        assert_eq!(
+            view.on_input(&mut app, pointer_input(*back)).unwrap(),
+            InputDisposition::StateChanged
+        );
+        assert!(view.search_results.is_none());
+        assert_eq!(
+            view.on_input(&mut app, key_input(ESC)).unwrap(),
+            InputDisposition::Close
+        );
     }
 
     #[test]
