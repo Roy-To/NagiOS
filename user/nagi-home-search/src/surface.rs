@@ -5,7 +5,7 @@
 //! key presses to [`SearchScreen::handle_key`](crate::SearchScreen::handle_key).
 
 use nagi_ui::interaction::ComponentKind;
-use nagi_ui::text::MessageKey;
+use nagi_ui::text::{fit_prefix_by_advance, fit_suffix_by_advance, MessageKey};
 use nagi_ui::{
     color, role_for_component, AccessibleNode, AccessibleState, ColorRole, KeyboardOperation,
     ThemeMode,
@@ -521,14 +521,7 @@ fn width_of(value: &str) -> i32 {
 
 /// The longest start of `value` that fits in `width`.
 fn fitting_start(value: &str, width: i32) -> &str {
-    let mut used = 0;
-    for (offset, character) in value.char_indices() {
-        used += glyph(character).advance;
-        if used > width {
-            return &value[..offset];
-        }
-    }
-    value
+    fit_prefix_by_advance(value, width, |character| glyph(character).advance)
 }
 
 /// The parts of a one-line field to show before and after the caret: as much as
@@ -542,14 +535,7 @@ fn around_caret(text: &str, caret: usize, room: i32) -> (&str, &str) {
 
 /// The longest end of `value` that fits in `width`.
 fn fitting_end(value: &str, width: i32) -> &str {
-    let mut used = 0;
-    for (offset, character) in value.char_indices().rev() {
-        used += glyph(character).advance;
-        if used > width {
-            return &value[offset + character.len_utf8()..];
-        }
-    }
-    value
+    fit_suffix_by_advance(value, width, |character| glyph(character).advance)
 }
 
 struct Canvas {
