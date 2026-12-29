@@ -260,6 +260,7 @@ class FilesSearchConsentTests(unittest.TestCase):
         matched = search_reply_frame((heading, "Top search results"), (heading + 12, "m23-reboot"))
         for guest in (started, reopened):
             guest.boot_media.return_value = ["system", "data"]
+            guest.process.returncode = 0
             guest.ppm_frame.side_effect = AssertionError("must judge the saved frame")
         frames = {
             f"{phase}-{stage}": frame
@@ -311,6 +312,25 @@ class FilesSearchConsentTests(unittest.TestCase):
             with self.assertRaisesRegex(scenarios.FlowError, "same_data_reboot-confirm"):
                 scenarios.files_search_consent_reboot(fixture)
         reopened.stop.assert_called_once_with()
+
+    def test_reboot_rejects_guest_exit_failure_before_reading_stopped_data(self):
+        view = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)
+        for phase, successful_boots, status in (
+            ("initial_boot", 0, -9),
+            ("same_data_reboot", 1, 1),
+        ):
+            with self.subTest(phase=phase):
+                fixture, started, reopened, _, _ = self.reboot_fixture()
+                failed_guest = (started, reopened)[successful_boots]
+                failed_guest.process.returncode = status
+                with patch.object(scenarios, "read_files_inodes", return_value=view) as readback:
+                    with self.assertRaisesRegex(scenarios.FlowError, phase + " did not stop cleanly"):
+                        scenarios.files_search_consent_reboot(fixture)
+                failed_guest.stop.assert_called_once_with()
+                self.assertEqual(fixture.verify_data_identity.call_count, successful_boots)
+                self.assertEqual(readback.call_count, successful_boots)
+                self.assertEqual(fixture.boot.call_count, successful_boots + 1)
+                self.assertEqual(fixture.info, {})
 
     def test_reboot_rejects_a_different_saved_files_identity(self):
         initial = FilesInodeView(("profile_demo", 10, 20), {"m23-reboot": 30}, FILESYSTEM_UUID)

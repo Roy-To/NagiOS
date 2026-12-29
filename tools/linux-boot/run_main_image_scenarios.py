@@ -751,6 +751,8 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
             allow_and_observe_match(guest, phase)
         finally:
             guest.stop()
+        if guest.process.returncode != 0:
+            raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
         s.verify_data_identity()
         stopped_data = read_files_inodes(s.data, ())
         fixture_inode = stopped_data.entries.get(target)
