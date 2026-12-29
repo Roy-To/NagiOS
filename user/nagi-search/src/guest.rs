@@ -165,10 +165,11 @@ impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
     ) -> Result<(), BackendError> {
         self.files.remove_file(slot, file)
     }
-}
 
-impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
-    fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+    /// Load the validated committed snapshot together with its manifest generation.
+    /// The generation identifies these exact bytes. A corrupt newer slot cannot
+    /// supply the generation for an older recovered snapshot.
+    pub fn load_committed_snapshot(&mut self) -> Result<Option<(u64, Vec<u8>)>, BackendError> {
         if self.recovery_required {
             // Settle a previously uncertain commit before trusting cached reads.
             // A failed fence or load keeps this instance write-blocked.
@@ -187,7 +188,13 @@ impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
             (None, None) => None,
         };
         self.recovery_required = false;
-        Ok(selected.map(|snapshot| snapshot.bytes))
+        Ok(selected.map(|snapshot| (snapshot.generation, snapshot.bytes)))
+    }
+}
+
+impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
+    fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+        Ok(self.load_committed_snapshot()?.map(|(_, bytes)| bytes))
     }
 
     fn write_snapshot(&mut self, snapshot: &[u8]) -> Result<(), BackendError> {
@@ -403,16 +410,23 @@ mod tests {
         let mut backend = GuestSnapshotBackend::new(files.clone());
         let first = b"first persisted search index";
         let second = vec![0x5a; 2500];
-        assert_eq!(backend.load_snapshot().unwrap(), None);
+        assert_eq!(backend.load_committed_snapshot().unwrap(), None);
         backend.write_snapshot(first).unwrap();
         backend.write_snapshot(&second).unwrap();
 
         let mut remounted = GuestSnapshotBackend::new(files.clone());
         assert_eq!(remounted.load_snapshot().unwrap(), Some(second.clone()));
+        assert_eq!(
+            remounted.load_committed_snapshot().unwrap(),
+            Some((2, second))
+        );
         files.corrupt(SnapshotSlot::B, 20);
 
         let mut recovered = GuestSnapshotBackend::new(files);
-        assert_eq!(recovered.load_snapshot().unwrap(), Some(first.to_vec()));
+        assert_eq!(
+            recovered.load_committed_snapshot().unwrap(),
+            Some((1, first.to_vec()))
+        );
     }
 
     #[test]
