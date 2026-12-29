@@ -56,8 +56,9 @@ jobs:
           log="$RUNNER_TEMP/release-desktop.log"
           cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
             --locked --release --target x86_64-unknown-linux-gnu --no-default-features \
-            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app \
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app,linux-notification-owner \
             --bin nagi-init -- --color never \
+            linux_init::linux_notification_runtime::tests::desktop_policy_keeps_operations_inside_its_bound_profile \
             linux_init::linux_release_desktop:: \
             linux_init::linux_startup_stop:: \
             profile_volume_notes_owner:: \
@@ -66,6 +67,7 @@ jobs:
           desktop=linux_init::linux_release_desktop
           stop=linux_init::linux_startup_stop::tests
           expected=(
+            linux_init::linux_notification_runtime::tests::desktop_policy_keeps_operations_inside_its_bound_profile
             desktop_shell_model::tests::terminal_has_the_same_name_in_both_languages
             desktop_shell_model::tests::keyboard_can_focus_and_launch_terminal_without_a_pointer
             profile_volume_notes_owner::app_process_root_tests::a_process_root_goes_only_to_the_app_it_was_issued_for
