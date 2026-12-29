@@ -467,7 +467,10 @@ impl Session {
 
     /// Does what the last keys asked for and returns the new picture, if any.
     fn settle(&mut self) -> Option<SearchImage> {
-        if std::mem::take(&mut self.reload_due)
+        // The owner channel handles one request at a time. Keep a retry
+        // queued while an earlier operation still has an answer outstanding.
+        if !self.owner.as_ref().is_some_and(OwnerLink::is_waiting)
+            && std::mem::take(&mut self.reload_due)
             && !self.owner.as_mut().is_some_and(OwnerLink::ask_for_apps)
         {
             self.read_apps();
@@ -949,6 +952,82 @@ mod tests {
         end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
         assert_eq!(receive(&mut session), Some(SessionEnd::Opened));
         assert!(!session.owner.take().unwrap().finish());
+    }
+
+    #[test]
+    fn retrying_the_app_list_waits_for_an_outstanding_activity_reply() {
+        use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+
+        let (home, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (sender, answers) = mpsc::sync_channel(4);
+        let owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut end = OwnerEnd::new();
+        let receive = |session: &mut Session| {
+            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected an owner answer");
+            };
+            assert_eq!(session.receive_answer(answer), None);
+        };
+
+        assert!(session.settle().is_none());
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
+            .unwrap();
+        receive(&mut session);
+        assert!(session.settle().is_some());
+
+        assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+        for letter in "activity".chars() {
+            assert_eq!(session.apply_to_search(Press::Text(letter)), None);
+        }
+        assert!(session.settle().is_some());
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::LatestActivity
+        );
+
+        assert_eq!(
+            session.apply_to_search(Press::Navigation(KeyCode::Escape)),
+            None
+        );
+        assert_eq!(
+            session.apply_to_home(Press::Navigation(KeyCode::Enter)),
+            None
+        );
+        assert!(session.settle().is_some());
+        assert_eq!(
+            session.home.frame().phase,
+            crate::home_screen::HomePhase::Loading
+        );
+        end.reply(&mut pid_one, &HomeResult::NoActivity).unwrap();
+        receive(&mut session);
+
+        assert!(session.settle().is_none());
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![HomeApp::from_manifest(
+                    "org.nagi.registry-fixture",
+                    b"Recovered",
+                )],
+            },
+        )
+        .unwrap();
+        receive(&mut session);
+        assert!(session.settle().is_some());
+        assert_eq!(session.home.frame().rows[0].name, "Recovered");
     }
 
     #[test]
