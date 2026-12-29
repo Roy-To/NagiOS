@@ -355,6 +355,43 @@ fn semantic_store_and_direct_backend_block_uncertain_commits() {
 }
 
 #[test]
+fn reopening_fences_the_previous_manifest_before_loading_or_selecting_a_slot() {
+    let files = Files::new();
+    let mut previous = GuestSnapshotBackend::new(files.clone());
+    previous.write_snapshot(b"confirmed").unwrap();
+    files.arm(Fault::ManifestAfter);
+    assert_eq!(
+        previous.write_snapshot(b"pending"),
+        Err(BackendError::RecoveryRequired)
+    );
+    drop(previous);
+
+    let image = files.image();
+    assert_ne!(image.0, image.1);
+    let (writes, removes, flushes) = files.effects();
+    files.0.lock().unwrap().deny_flush = true;
+    assert!(matches!(
+        GuestSnapshotBackend::reopen_fenced(files.clone()),
+        Err(BackendError::RecoveryRequired)
+    ));
+    assert_eq!(files.image(), image);
+    assert_eq!(files.effects(), (writes, removes, flushes + 1));
+
+    files.0.lock().unwrap().deny_flush = false;
+    let mut recovered = GuestSnapshotBackend::reopen_fenced(files.clone()).unwrap();
+    assert_eq!(files.image(), (image.0, image.0));
+    assert_eq!(
+        recovered.load_committed_snapshot().unwrap(),
+        Some((2, b"pending".to_vec()))
+    );
+    recovered.write_snapshot(b"confirmed next").unwrap();
+    assert_eq!(
+        recovered.load_committed_snapshot().unwrap(),
+        Some((3, b"confirmed next".to_vec()))
+    );
+}
+
+#[test]
 fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation() {
     fn restart(files: &Files) -> GuestSnapshotBackend<Files> {
         // Discard volatile writes without giving the old backend a recovery flush.
@@ -365,10 +402,10 @@ fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation()
 
     let second = vec![2; GUEST_FILE_BYTES + 1];
     let third = vec![3; 2 * GUEST_FILE_BYTES + 1];
-    for (fault, expected) in [
-        (Fault::ManifestAfter, &second),
-        (Fault::FlushBefore(2), &second),
-        (Fault::FlushAfter(2), &third),
+    for (fault, expected_generation, expected_bytes) in [
+        (Fault::ManifestAfter, 2, &second),
+        (Fault::FlushBefore(2), 2, &second),
+        (Fault::FlushAfter(2), 3, &third),
     ] {
         let files = Files::new();
         let mut backend = GuestSnapshotBackend::new(files.clone());
@@ -384,17 +421,15 @@ fn power_loss_after_uncertain_commit_recovers_only_the_last_durable_generation()
 
         let mut recovered = restart(&files);
         let effects = files.effects();
-        assert_eq!(
-            recovered.load_snapshot().unwrap().as_ref(),
-            Some(expected),
-            "{fault:?}"
-        );
+        let (generation, bytes) = recovered.load_committed_snapshot().unwrap().unwrap();
+        assert_eq!(generation, expected_generation, "{fault:?}");
+        assert_eq!(&bytes, expected_bytes, "{fault:?}");
         assert_eq!(files.effects(), effects);
         recovered.write_snapshot(b"after restart").unwrap();
         drop(recovered);
         assert_eq!(
-            restart(&files).load_snapshot().unwrap(),
-            Some(b"after restart".to_vec()),
+            restart(&files).load_committed_snapshot().unwrap(),
+            Some((expected_generation + 1, b"after restart".to_vec())),
             "{fault:?}"
         );
     }
@@ -772,6 +807,11 @@ fn failed_decode_does_not_unlock_either_store() {
     let mut fixture = GuestSnapshotBackend::new(files.clone());
     let original = fixture.load_snapshot().unwrap().unwrap();
     fixture.write_snapshot(b"invalid payload").unwrap();
+    let invalid_open = SearchService::open_with_committed_generation(fixture, DenyAllVisibility);
+    assert!(matches!(
+        invalid_open,
+        Err(MetadataStoreError::CorruptSnapshot)
+    ));
     assert_eq!(service.reload(), Err(MetadataStoreError::CorruptSnapshot));
     assert!(service.requires_reload());
     assert_eq!(service.next_object_id(), Some(ObjectId(2)));
@@ -780,7 +820,12 @@ fn failed_decode_does_not_unlock_either_store() {
     assert!(service.upsert_record(record(2)).is_err());
     assert_eq!(files.image(), saved);
     assert_eq!(files.effects(), effects);
+    let mut fixture = GuestSnapshotBackend::new(files.clone());
     fixture.write_snapshot(&original).unwrap();
+    let (reopened, generation) =
+        SearchService::open_with_committed_generation(fixture, DenyAllVisibility).unwrap();
+    assert_eq!(generation, Some(3));
+    assert_eq!(reopened.next_object_id(), Some(ObjectId(2)));
     service.reload().unwrap();
     service.upsert_record(record(2)).unwrap();
 

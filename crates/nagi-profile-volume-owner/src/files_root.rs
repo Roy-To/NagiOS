@@ -5,7 +5,7 @@
 //! metadata are plain owned values.
 
 use super::linux_data;
-use rustix::fs::{fsync, Mode, OFlags};
+use rustix::fs::{flock, fsync, FlockOperation, Mode, OFlags};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -54,6 +54,50 @@ impl FilesRootView<'_> {
     /// Sync the owner-selected root directory without exposing its descriptor.
     pub fn sync_root(&self) -> io::Result<()> {
         fsync(self.directory).map_err(io::Error::from)
+    }
+
+    /// Use the existing private Files search-index directory under one
+    /// exclusive, nonblocking lock. The callback uses the locked directory
+    /// view, so it does not reopen the path for its reads or commit.
+    /// Missing directories are left untouched.
+    pub fn with_search_index_directory<R>(
+        &self,
+        effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.with_search_index(false, effect)
+    }
+
+    /// Provision the fixed private directories for an owner index update.
+    /// Existing directories must meet the same constraints as readers.
+    pub fn with_search_index_update<R>(
+        &self,
+        effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.with_search_index(true, effect)
+    }
+
+    fn with_search_index<R>(
+        &self,
+        provision: bool,
+        effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let internal =
+            open_private_index_directory(self.directory, Path::new(".nagi-files"), provision)?;
+        let index =
+            open_private_index_directory(&internal, Path::new("search-index-v1"), provision)?;
+        // Each call opens an independent description. Dropping it releases
+        // the lock, including when the callback returns an error.
+        flock(&index, FlockOperation::NonBlockingLockExclusive)?;
+        if provision {
+            // An earlier attempt may have created either name before its
+            // parent sync failed. Settle both names before writing slots.
+            fsync(&internal)?;
+            fsync(self.directory)?;
+        }
+        let index: OwnedFd = index.into();
+        effect(FilesSearchIndexView {
+            root: FilesRootView::new(&index),
+        })
     }
 
     /// Sync a directory beneath this root, or the root itself for empty or dot.
@@ -236,6 +280,16 @@ impl FilesRootView<'_> {
         destination: &Path,
         contents: &[u8],
     ) -> io::Result<()> {
+        self.write_temp_and_replace_with(temporary, destination, contents, |replace| replace())
+    }
+
+    fn write_temp_and_replace_with(
+        &self,
+        temporary: &Path,
+        destination: &Path,
+        contents: &[u8],
+        publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if temporary == destination {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -253,7 +307,7 @@ impl FilesRootView<'_> {
             Err(error) => return Err(error),
         }
         self.create_file_new(temporary, contents)?;
-        linux_data::replace_files_temp(self.directory, temporary, destination)
+        linux_data::replace_files_temp(self.directory, temporary, destination, publish)
     }
 
     /// Open a file under the root and expose only a scoped file-operation view.
@@ -307,6 +361,78 @@ impl FilesRootView<'_> {
             directory: directory.as_fd(),
         })
     }
+}
+
+/// Index-only file operations on a directory held under its owner lock.
+pub struct FilesSearchIndexView<'index> {
+    root: FilesRootView<'index>,
+}
+
+impl FilesSearchIndexView<'_> {
+    pub fn read_file(&self, name: &str, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        let relative = search_index_file_name(name)?;
+        match self.root.with_open_file(
+            relative,
+            OFlags::RDONLY | OFlags::NONBLOCK,
+            Mode::empty(),
+            |file| {
+                let metadata = file.metadata()?;
+                let length =
+                    usize::try_from(metadata.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+                if !metadata.is_file() || length > buffer.len() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                file.read_exact(&mut buffer[..length])?;
+                if file.read(&mut [0])? != 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(length)
+            },
+        ) {
+            Ok(length) => Ok(Some(length)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Atomically replace this index file, then sync its parent directory.
+    pub fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_file_with_publish(name, bytes, |replace| replace())
+    }
+
+    /// Stage the file before admission, then synchronize after publication.
+    /// The callback wraps only the atomic replacement of the prepared file.
+    pub fn write_file_with_publish(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let relative = search_index_file_name(name)?;
+        let temporary_name = format!(".{name}.tmp");
+        self.root
+            .write_temp_and_replace_with(Path::new(&temporary_name), relative, bytes, publish)
+    }
+
+    pub fn remove_file(&self, name: &str) -> io::Result<()> {
+        match self.root.unlink(search_index_file_name(name)?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        self.root.sync_root()
+    }
+}
+
+fn search_index_file_name(name: &str) -> io::Result<&Path> {
+    // The snapshot slot names are alphanumeric. Temporary names occupy a
+    // separate namespace in the same private directory.
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(Path::new(name))
 }
 
 /// A directory view borrowed only for one open-directory callback.
@@ -421,6 +547,44 @@ fn with_open_file<R>(
     effect(&mut FilesRootFileView { file: &mut file })
 }
 
+fn open_private_index_directory(
+    parent: &impl AsFd,
+    name: &Path,
+    provision: bool,
+) -> io::Result<File> {
+    let open = || {
+        linux_data::open_files_path(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+    };
+    let directory = match open() {
+        Err(error) if provision && error.kind() == io::ErrorKind::NotFound => {
+            match linux_data::create_files_directory(parent, name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            open()?
+        }
+        result => result?,
+    };
+    require_private_index_directory(&directory)?;
+    Ok(directory)
+}
+
+fn require_private_index_directory(directory: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = directory.metadata()?;
+    if metadata.uid() != 0 || metadata.mode() & 0o7777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 fn is_root_path(relative: &Path) -> bool {
     relative.as_os_str().is_empty() || relative == Path::new(".")
 }
@@ -455,6 +619,69 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a root-owned Linux Files index fixture"]
+    fn files_search_index_lock_is_shared_across_independent_owner_views() {
+        let directory = TestDir::new();
+        let first: OwnedFd = File::open(&directory.0).unwrap().into();
+        let second: OwnedFd = File::open(&directory.0).unwrap().into();
+        let first = FilesRootView::new(&first);
+        let second = FilesRootView::new(&second);
+        let internal = Path::new(".nagi-files");
+        let index = internal.join("search-index-v1");
+
+        assert_eq!(
+            first
+                .with_search_index_directory(|_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!directory.0.join(internal).exists());
+        first
+            .with_search_index_update(|index_view| {
+                assert_eq!(index_view.read_file("am", &mut [0; 16])?, None);
+                index_view.write_file("am", b"generation-one")?;
+                assert_eq!(
+                    second
+                        .with_search_index_directory(|_| Ok(()))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                Ok(())
+            })
+            .unwrap();
+        second
+            .with_search_index_update(|index_view| {
+                let mut buffer = [0; 32];
+                let length = index_view.read_file("am", &mut buffer)?.unwrap();
+                assert_eq!(&buffer[..length], b"generation-one");
+                assert_eq!(
+                    index_view.read_file("am", &mut [0; 1]).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                index_view.write_file("am", b"generation-two")?;
+                let length = index_view.read_file("am", &mut buffer)?.unwrap();
+                assert_eq!(&buffer[..length], b"generation-two");
+                index_view.remove_file("am")?;
+                index_view.sync()?;
+                assert_eq!(index_view.read_file("am", &mut buffer)?, None);
+                Ok(())
+            })
+            .unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory.0.join(&index), fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            first
+                .with_search_index_update::<()>(|_| panic!("unvalidated index directory"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

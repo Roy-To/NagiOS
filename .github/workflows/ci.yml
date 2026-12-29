@@ -493,6 +493,7 @@ jobs:
             linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
             files_root::tests::durable_entry_id_survives_rename_and_reopen_without_aliasing_a_copy
             files_root::tests::concurrent_legacy_entry_reads_publish_one_durable_id
+            files_root::tests::files_search_index_lock_is_shared_across_independent_owner_views
             files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
             files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
             linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length

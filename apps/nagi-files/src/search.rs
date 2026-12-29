@@ -50,7 +50,7 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, None)
+        self.search_inner(service, start, query, limit, None, &|_| None)
     }
 
     /// Uses the owner's streaming list path and returns no partial results if
@@ -67,7 +67,23 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, Some(check_active))
+        self.search_with_index_hints(service, start, query, limit, &|_| None, check_active)
+    }
+
+    pub(crate) fn search_with_index_hints<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<SearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        self.search_inner(service, start, query, limit, Some(check_active), index_hint)
     }
 
     /// Search through the existing bounded traversal, then observe each
@@ -126,6 +142,169 @@ impl FilesSearchProvider {
         Ok(records)
     }
 
+    /// Capture a complete, bounded inventory for the owner index. A denial,
+    /// stale entry, cancellation or bound failure discards the inventory.
+    /// The caller checks its existing search consent and lease in check_active.
+    pub fn capture_durable_index<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        entry_limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        let limit = entry_limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
+        let mut pending = vec![(Location::root(), 0)];
+        let mut listed = Vec::new();
+        let mut visited = 0;
+        while let Some((directory, depth)) = pending.pop() {
+            check_active()?;
+            service.visit_search_entries(&directory, |entry, metadata| {
+                check_active()?;
+                if visited == limit {
+                    return Err(FilesError::new(FilesErrorKind::FileTooLarge));
+                }
+                visited += 1;
+                if matches!(entry.kind, EntryKind::File | EntryKind::Folder) {
+                    let child = entry.child_location();
+                    let current = metadata(&child, None)?;
+                    if current.id != entry.id
+                        || current.kind != entry.kind
+                        || current.child_location() != child
+                    {
+                        return Err(FilesError::new(FilesErrorKind::Conflict).at(child));
+                    }
+                    if current.kind == EntryKind::Folder {
+                        if depth == self.max_depth {
+                            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(child));
+                        }
+                        pending.push((child.clone(), depth + 1));
+                    }
+                    listed.push((child, current.id, current.kind));
+                }
+                Ok(())
+            })?;
+        }
+
+        let mut records = Vec::with_capacity(listed.len());
+        for (location, listed_id, listed_kind) in listed {
+            check_active()?;
+            let (entry, resource_id) = service.observe_current_durable_resource(
+                &Location::root(),
+                &location,
+                listed_id,
+            )?;
+            if entry.id != listed_id
+                || entry.kind != listed_kind
+                || entry.child_location() != location
+            {
+                return Err(FilesError::new(FilesErrorKind::Conflict).at(location));
+            }
+            records.push(DurableSearchRecord {
+                resource_id,
+                title: entry.name.to_string(),
+                location,
+                kind: entry.kind,
+                modified_at: entry.modified_at,
+            });
+        }
+        check_active()?;
+        Ok(records)
+    }
+
+    /// Recheck one persisted candidate using current Files enumeration and
+    /// read permissions. A cached reference cannot assign a new identity.
+    pub fn recheck_indexed_candidate<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        location: &Location,
+        resource_id: DurableResourceId,
+        query: &str,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Option<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
+        let query = normalize_search_text(query);
+        if query.is_empty() || location.is_root() {
+            return Ok(None);
+        }
+
+        let found = match service.resolve_durable_search_hit(location, resource_id) {
+            Ok(entry)
+                if matches!(entry.kind, EntryKind::File | EntryKind::Folder)
+                    && entry.child_location() == *location
+                    && matches_query(&entry, location, &query) =>
+            {
+                Some(DurableSearchRecord {
+                    resource_id,
+                    title: entry.name.to_string(),
+                    location: location.clone(),
+                    kind: entry.kind,
+                    modified_at: entry.modified_at,
+                })
+            }
+            Ok(_) => None,
+            Err(error)
+                if inaccessible(error.kind)
+                    || vanished(error.kind)
+                    || error.kind == FilesErrorKind::Conflict =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        check_active()?;
+        Ok(found)
+    }
+
+    /// Check every candidate in the bounded owner snapshot before ranking or
+    /// applying the result cap. Cached metadata cannot suppress a live match.
+    pub fn recheck_indexed_candidates<'a, P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        candidates: impl IntoIterator<Item = (&'a Location, DurableResourceId)>,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        check_active()?;
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
+        let mut results = Vec::new();
+        for (location, owner_id) in candidates {
+            if let Some(hit) =
+                self.recheck_indexed_candidate(service, location, owner_id, query, check_active)?
+            {
+                results.push(hit);
+            }
+        }
+        let query = normalize_search_text(query);
+        results.sort_by(|left, right| {
+            compare_search_entries(
+                (&left.title, &left.location),
+                (&right.title, &right.location),
+                &query,
+            )
+        });
+        results.truncate(limit.min(crate::backend::DIRECTORY_PAGE_SIZE));
+        check_active()?;
+        Ok(results)
+    }
+
     fn search_inner<P, A>(
         &self,
         service: &mut FilesService<P, A>,
@@ -133,6 +312,7 @@ impl FilesSearchProvider {
         query: &str,
         limit: usize,
         mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
+        index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
     ) -> Result<Vec<SearchRecord>, FilesError>
     where
         P: FilesystemProvider,
@@ -165,7 +345,7 @@ impl FilesSearchProvider {
 
                 let child = entry.child_location();
                 if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
-                    match metadata(&child) {
+                    match metadata(&child, index_hint(&child)) {
                         Ok(authorized_entry)
                             if authorized_entry.id == entry.id
                                 && authorized_entry.child_location() == child
@@ -241,12 +421,24 @@ fn retain_highest_ranked(records: &mut Vec<SearchRecord>, query: &str, limit: us
 }
 
 fn compare_rank(left: &SearchRecord, right: &SearchRecord, query: &str) -> Ordering {
-    let left_title = normalize_search_text(&left.title);
-    let right_title = normalize_search_text(&right.title);
+    compare_search_entries(
+        (&left.title, &left.location),
+        (&right.title, &right.location),
+        query,
+    )
+}
+
+fn compare_search_entries(
+    left: (&str, &Location),
+    right: (&str, &Location),
+    query: &str,
+) -> Ordering {
+    let left_title = normalize_search_text(left.0);
+    let right_title = normalize_search_text(right.0);
     (right_title == query)
         .cmp(&(left_title == query))
         .then_with(|| left_title.cmp(&right_title))
-        .then_with(|| left.location.cmp(&right.location))
+        .then_with(|| left.1.cmp(right.1))
 }
 
 fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
@@ -315,6 +507,27 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn index_inventory_aborts_at_a_bound_before_assigning_any_ids() {
+        use crate::{CapabilityGrant, CapabilityRight, CapabilitySet, InMemoryProvider};
+
+        let mut provider = InMemoryProvider::new();
+        for name in ["one", "two"] {
+            provider
+                .insert_file(&Location::parse(name).unwrap(), b"")
+                .unwrap();
+        }
+        let rights = CapabilitySet::from_grants([
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Enumerate),
+            CapabilityGrant::allow(Location::root(), CapabilityRight::Read),
+        ]);
+        let mut service = FilesService::new(provider, rights);
+        let error = FilesSearchProvider::default()
+            .capture_durable_index(&mut service, 1, &mut || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind, FilesErrorKind::FileTooLarge);
     }
 
     #[test]

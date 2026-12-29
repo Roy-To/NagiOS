@@ -1,7 +1,8 @@
 use super::{parse_id, Entry, PageCursor, Reference, Reply, Request};
 use crate::{
-    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesError, FilesErrorKind,
-    FilesSearchProvider, FilesService, FilesystemProvider, ListingDirection, Location, OperationKind,
+    Actor, CapabilityAuthorizer, DurableResourceId, FileEntry, FileName, FilesError,
+    FilesErrorKind, FilesSearchProvider, FilesService, FilesystemProvider, ListingDirection,
+    Location, OperationKind,
 };
 use std::io;
 
@@ -33,16 +34,28 @@ pub fn dispatch_search<P: FilesystemProvider, A: CapabilityAuthorizer>(
     query: &str,
     check_grants: &mut dyn FnMut() -> io::Result<()>,
 ) -> Reply {
+    dispatch_search_with_index_hints(service, query, &|_| None, check_grants)
+}
+
+/// Use verified owner IDs only as metadata lookup hints. The live traversal
+/// still determines the complete result, including new or moved entries.
+pub fn dispatch_search_with_index_hints<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    query: &str,
+    index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
+    check_grants: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
     let mut check =
         || check_grants().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable));
     if query.len() > super::MAX_SEARCH_QUERY_BYTES || query.trim().is_empty() || check().is_err() {
         return Reply::Rejected;
     }
-    let Ok(records) = FilesSearchProvider::default().search_cancellable(
+    let Ok(records) = FilesSearchProvider::default().search_with_index_hints(
         service,
         &Location::root(),
         query,
         crate::backend::DIRECTORY_PAGE_SIZE,
+        index_hint,
         &mut check,
     ) else {
         return Reply::Rejected;
@@ -359,6 +372,19 @@ mod tests {
         let Reply::SearchResults { entries } = dispatch_search(&mut files, query, &mut || Ok(()))
         else {
             panic!("authorized search");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, entry.id.to_string());
+        assert_eq!(entries[0].name, "visible-report");
+
+        let hint = DurableResourceId::from_owner_id("00000000000000000000000000000051").unwrap();
+        let Reply::SearchResults { entries } = dispatch_search_with_index_hints(
+            &mut files,
+            query,
+            &|_| Some(hint),
+            &mut || Ok(()),
+        ) else {
+            panic!("the live search must recover from an unsupported index hint");
         };
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, entry.id.to_string());

@@ -1468,11 +1468,32 @@ fn read_index_text(root: &FilesRootView<'_>, path: &Path) -> Result<Option<Strin
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
     let mut bytes = Vec::new();
-    root.with_open_file(path, OFlags::RDONLY, Mode::empty(), |file| {
-        let mut bounded = (&mut *file).take((MAX_METADATA_INDEX_BYTES as u64).saturating_add(1));
-        bounded.read_to_end(&mut bytes)
-    })
-    .map_err(map_io_error)?;
+    root.with_open_file(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK,
+        Mode::empty(),
+        |file| {
+            use std::os::unix::fs::MetadataExt;
+
+            let opened = file.metadata()?;
+            if !opened.is_file()
+                || opened.dev() != metadata.device
+                || opened.ino() != metadata.inode
+                || opened.len() > MAX_METADATA_INDEX_BYTES as u64
+            {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut bounded = file.take(MAX_METADATA_INDEX_BYTES as u64 + 1);
+            bounded.read_to_end(&mut bytes)
+        },
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            FilesError::new(FilesErrorKind::CorruptMetadata)
+        } else {
+            map_io_error(error)
+        }
+    })?;
     if bytes.len() > MAX_METADATA_INDEX_BYTES {
         return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
     }
@@ -2474,8 +2495,10 @@ mod tests {
         let visible = Location::parse("visible-report.txt").unwrap();
         let denied = Location::parse("private-report.txt").unwrap();
         let closed_folder = Location::parse("closed-folder").unwrap();
+        let backing = RefCell::new(None);
         with_owner_scoped_root(
-            |_, root| {
+            |data, root| {
+                *backing.borrow_mut() = Some(files_root_fixture_path(data));
                 root.create_file_new(Path::new(visible.as_str()), b"unindexed body text")?;
                 root.create_file_new(Path::new(denied.as_str()), b"denied read")?;
                 root.create_directory(Path::new(closed_folder.as_str()))?;
@@ -2486,8 +2509,70 @@ mod tests {
                 Ok(())
             },
             |root| {
-                let mut grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                let mut grants = owner_grants(&[
+                    CapabilityRight::Enumerate,
+                    CapabilityRight::Read,
+                    CapabilityRight::SetMetadata,
+                ]);
+                with_files_service(root, grants.clone(), |files| {
+                    let search = FilesSearchProvider::default();
+                    let backing = backing.borrow();
+                    let backing = backing.as_ref().unwrap();
+                    let unobserved_entries = [
+                        visible.as_str(),
+                        denied.as_str(),
+                        closed_folder.as_str(),
+                        "closed-folder/nested-report.txt",
+                    ];
+                    let assert_no_durable_ids = || {
+                        let mut bytes = [0u8; 32];
+                        for relative in unobserved_entries {
+                            let file = File::open(backing.join(relative)).unwrap();
+                            assert_eq!(
+                                rustix::fs::fgetxattr(
+                                    &file,
+                                    "trusted.nagi.files.identity",
+                                    &mut bytes[..],
+                                ),
+                                Err(rustix::io::Errno::NODATA),
+                                "unexpected durable ID for {relative}"
+                            );
+                        }
+                    };
+                    assert_no_durable_ids();
+                    assert_eq!(
+                        search.capture_durable_index(files, 1, &mut || Ok(())).unwrap_err().kind,
+                        FilesErrorKind::FileTooLarge
+                    );
+                    assert_no_durable_ids();
+
+                    let captured = search
+                        .capture_durable_index(files, 4, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(captured.len(), 4);
+                    let expected = files.observe_durable_resource(&visible).unwrap().1;
+                    assert!(captured
+                        .iter()
+                        .any(|entry| entry.location == visible && entry.resource_id == expected));
+                });
                 grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
+                let nested = Location::parse("closed-folder/nested-report.txt").unwrap();
+                let nested_id = with_files_service(root, grants.clone(), |files| {
+                    let nested_id = files.observe_durable_resource(&nested).unwrap().1;
+                    let allowed = FilesSearchProvider::default()
+                        .recheck_indexed_candidate(
+                            files,
+                            &nested,
+                            nested_id,
+                            "report",
+                            &mut || Ok(()),
+                        )
+                        .unwrap()
+                        .expect("the current permission exposes the indexed file");
+                    assert_eq!(allowed.resource_id, nested_id);
+                    assert_eq!(allowed.location, nested);
+                    nested_id
+                });
                 grants.grant(CapabilityGrant::deny(
                     closed_folder.clone(),
                     CapabilityRight::Enumerate,
@@ -2495,6 +2580,10 @@ mod tests {
                 with_files_service(root, grants, |files| {
                     let entry = files.metadata(&visible).unwrap();
                     let search = FilesSearchProvider::default();
+                    assert_eq!(
+                        search.capture_durable_index(files, 4, &mut || Ok(())).unwrap_err().kind,
+                        FilesErrorKind::PermissionDenied
+                    );
                     let found = search
                         .search(files, &Location::root(), "report", 1)
                         .unwrap();
@@ -2510,6 +2599,67 @@ mod tests {
                         files.verify_durable_resource(&visible, durable[0].resource_id).unwrap().id,
                         entry.id
                     );
+                    assert_eq!(
+                        search
+                            .recheck_indexed_candidate(
+                                files,
+                                &visible,
+                                durable[0].resource_id,
+                                "report",
+                                &mut || Ok(()),
+                            )
+                            .unwrap(),
+                        durable.first().cloned()
+                    );
+                    let indexed = search
+                        .recheck_indexed_candidates(
+                            files,
+                            [(&nested, nested_id), (&visible, durable[0].resource_id)],
+                            "report",
+                            1,
+                            &mut || Ok(()),
+                        )
+                        .unwrap();
+                    assert_eq!(indexed, durable);
+                    let cached = [(&visible, durable[0].resource_id)];
+                    assert!(search
+                        .recheck_indexed_candidates(files, cached, "新しいタグ", 1, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
+                    files
+                        .set_tags(
+                            &entry,
+                            &[crate::Tag::parse("新しいタグ").unwrap()],
+                            crate::Actor::User,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        search
+                            .recheck_indexed_candidates(files, cached, "新しいタグ", 1, &mut || Ok(()))
+                            .unwrap(),
+                        durable,
+                    );
+                    assert_eq!(files.observe_durable_resource(&nested).unwrap().1, nested_id);
+                    assert!(search
+                        .recheck_indexed_candidate(
+                            files,
+                            &nested,
+                            nested_id,
+                            "report",
+                            &mut || Ok(()),
+                        )
+                        .unwrap()
+                        .is_none());
+                    assert!(search
+                        .recheck_indexed_candidate(
+                            files,
+                            &visible,
+                            nested_id,
+                            "report",
+                            &mut || Ok(()),
+                        )
+                        .unwrap()
+                        .is_none());
                     let hit = &found[0];
                     assert!(matches!(
                         owner_channel_round_trip(
@@ -2570,6 +2720,52 @@ mod tests {
                             .kind,
                         FilesErrorKind::PermissionDenied,
                     );
+                });
+
+                let moved = Location::parse("moved-report.txt").unwrap();
+                let original_id = root
+                    .with_active_root(|view| {
+                        let (_, id) = view.observe_durable_entry(Path::new(visible.as_str()))?;
+                        view.rename_without_replacement(
+                            Path::new(visible.as_str()),
+                            Path::new(moved.as_str()),
+                        )?;
+                        view.create_file_new(Path::new(visible.as_str()), b"new report")?;
+                        Ok::<_, io::Error>(DurableResourceId(id))
+                    })
+                    .unwrap()
+                    .unwrap();
+                let mut grants = owner_grants(&[CapabilityRight::Read, CapabilityRight::Enumerate]);
+                grants.grant(CapabilityGrant::deny(denied.clone(), CapabilityRight::Read));
+                grants.grant(CapabilityGrant::deny(
+                    closed_folder.clone(),
+                    CapabilityRight::Enumerate,
+                ));
+                with_files_service(root, grants, |reopened| {
+                    let baseline = crate::owner_channel::dispatch_search(
+                        reopened,
+                        "report",
+                        &mut || Ok(()),
+                    );
+                    let with_hints = crate::owner_channel::dispatch_search_with_index_hints(
+                        reopened,
+                        "report",
+                        &|location| (location == &visible).then_some(original_id),
+                        &mut || Ok(()),
+                    );
+                    let encode = |reply| {
+                        crate::owner_channel::encode_message(reply, crate::owner_channel::MAX_REPLY)
+                            .unwrap()
+                    };
+                    assert_eq!(encode(&with_hints), encode(&baseline));
+                    let Reply::SearchResults { entries } = with_hints else {
+                        panic!("live search should return the moved and newly created entries");
+                    };
+                    assert_eq!(
+                        entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+                        [moved.as_str(), visible.as_str()]
+                    );
+                    assert_ne!(entries[0].id, entries[1].id);
                 });
             },
         );

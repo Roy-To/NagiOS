@@ -8,24 +8,28 @@ on:
     paths:
       - .github/workflows/pid1-release-parts.yml
       - rust-toolchain.toml
+      - apps/nagi-files/**
       - crates/nagi-desktop-surface-contract/**
       - crates/nagi-identity-session/**
       - crates/nagi-profile-volume-owner/**
       - crates/nagi-settings-owner-channel/**
       - user/nagi-init/**
       - user/nagi-localization/**
+      - user/nagi-search/**
       - user/nagi-ui/**
   push:
     branches: [main]
     paths:
       - .github/workflows/pid1-release-parts.yml
       - rust-toolchain.toml
+      - apps/nagi-files/**
       - crates/nagi-desktop-surface-contract/**
       - crates/nagi-identity-session/**
       - crates/nagi-profile-volume-owner/**
       - crates/nagi-settings-owner-channel/**
       - user/nagi-init/**
       - user/nagi-localization/**
+      - user/nagi-search/**
       - user/nagi-ui/**
 
 permissions:
@@ -54,10 +58,13 @@ jobs:
           RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
         run: |
           log="$RUNNER_TEMP/release-desktop.log"
-          cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
-            --locked --release --target x86_64-unknown-linux-gnu --no-default-features \
-            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app,linux-notification-owner \
-            --bin nagi-init -- --color never \
+          desktop_test=(
+            cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml
+            --locked --release --target x86_64-unknown-linux-gnu --no-default-features
+            --features linux-service-action-bridge,m10-desktop,desktop-login,system-service-readiness,production-session,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface,linux-terminal-app,linux-notification-owner
+            --bin nagi-init
+          )
+          "${desktop_test[@]}" -- --color never \
             linux_init::linux_notification_runtime::tests::desktop_policy_keeps_operations_inside_its_bound_profile \
             linux_init::linux_notification_runtime::tests::desktop_policy_rejects_unapproved_localization_before_home_projection \
             linux_init::linux_notification_runtime::tests::desktop_policy_can_show_a_notice_but_cannot_activate_its_action \
@@ -114,6 +121,12 @@ jobs:
             "$desktop::settings_owner::tests::existing_profile_choices_can_change_without_replacing_legacy_display_fields"
             settings_store::preferences::tests::notification_focus_limits_presentation_without_changing_the_saved_preference
             settings_store::panel::tests::settings_focus_wraps_within_currently_visible_rows
+            "$desktop::files_owner::index::files_index_slot_names_are_disjoint_and_bounded"
+            "$desktop::files_owner::index::files_index_candidate_requires_the_explicit_files_owner_reference"
+            "$desktop::files_owner::index::files_index_projects_private_owner_metadata_and_rejects_duplicate_entries"
+            "$desktop::files_owner::tests::files_index_refresh_coalesces_mutations_and_ignores_failed_changes"
+            "$desktop::files_owner::tests::files_index_refresh_retries_busy_storage_without_repeating_denied_work"
+            "$desktop::files_owner::tests::files_index_capture_yields_to_a_queued_list_request"
           )
           missing=0
           for name in "${expected[@]}"; do
@@ -122,7 +135,35 @@ jobs:
               missing=1
             fi
           done
-          exit "$missing"
+          test "$missing" -eq 0
+
+          build_receipt="$RUNNER_TEMP/files-index-desktop-build.jsonl"
+          "${desktop_test[@]}" --no-run --message-format=json > "$build_receipt"
+          binary="$(python3 - "$build_receipt" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as receipt:
+              test_binaries = [
+                  record["executable"]
+                  for record in map(json.loads, receipt)
+                  if record.get("reason") == "compiler-artifact"
+                  and record.get("executable")
+                  and record["target"]["name"] == "nagi-init"
+                  and record["profile"]["test"]
+              ]
+          if len(test_binaries) != 1:
+              raise SystemExit("expected exactly one nagi-init test executable")
+          print(test_binaries[0])
+          PY
+          )"
+          test -x "$binary"
+          selector="$desktop::files_owner::index::files_index_reopens_the_committed_search_generation_under_a_new_lock"
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/nagi-files-index-owner.XXXXXX")"
+          trap 'rmdir -- "$fixture_dir" 2>/dev/null || true' EXIT
+          owner_log="$RUNNER_TEMP/files-index-owner.log"
+          sudo env TMPDIR="$fixture_dir" "$binary" --color never --ignored --exact "$selector" | tee "$owner_log"
+          test "$(grep -Fxc "test $selector ... ok" "$owner_log")" -eq 1
 
   storage-and-identity:
     runs-on: ubuntu-24.04
