@@ -439,6 +439,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN and a filesystem supporting trusted attributes"]
+    fn concurrent_legacy_entry_reads_publish_one_durable_id() {
+        let directory = TestDir::new();
+        let relative = Path::new("legacy");
+        fs::create_dir(directory.0.join(relative)).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let read = || {
+            let root: OwnedFd = File::open(&directory.0).unwrap().into();
+            let view = FilesRootView::new(&root);
+            start.wait();
+            view.durable_entry_id(relative).unwrap()
+        };
+        let pair = std::thread::scope(|threads| {
+            let first = threads.spawn(&read);
+            let second = read();
+            (first.join().unwrap(), second)
+        });
+        assert_eq!(pair.0, pair.1);
+        assert_ne!(pair.0, 0);
+    }
+
+    #[test]
+    fn durable_entry_id_rejects_non_file_and_non_directory_entries() {
+        let directory = TestDir::new();
+        let original = directory.0.join("original");
+        fs::write(&original, b"legacy").unwrap();
+        std::os::unix::fs::symlink("original", directory.0.join("symlink")).unwrap();
+        fs::hard_link(&original, directory.0.join("hardlink")).unwrap();
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        assert_eq!(
+            view.durable_entry_id(Path::new("symlink"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            view.durable_entry_id(Path::new("hardlink"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn visit_directory_streams_entries_and_stops_when_the_callback_cancels() {
         let directory = TestDir::new();
         for index in 0..150 {
