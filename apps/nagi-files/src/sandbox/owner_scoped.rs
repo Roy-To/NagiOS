@@ -2404,6 +2404,19 @@ mod tests {
                         .pop()
                         .unwrap();
 
+                    let delivered = search
+                        .search_durable(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    assert_eq!(
+                        files
+                            .resolve_durable_search_hit(&delivered.location, delivered.resource_id)
+                            .unwrap()
+                            .id,
+                        original.resource_id,
+                    );
+
                     let mut checks = 0;
                     let found = search
                         .search_durable(files, &directory, "report", 1, &mut || {
@@ -2423,6 +2436,13 @@ mod tests {
                     assert!(found.is_empty());
                     let replacement = files.metadata(&original.location).unwrap();
                     assert_ne!(replacement.id, original.resource_id);
+                    assert_eq!(
+                        files
+                            .resolve_durable_search_hit(&delivered.location, delivered.resource_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict,
+                    );
                     let replacement_file = File::open(fixture_directory.join(name)).unwrap();
                     assert_eq!(
                         rustix::fs::fgetxattr(
