@@ -228,6 +228,28 @@ fn page_up_reaches_the_start_of_a_line_taller_than_the_screen() {
 }
 
 #[test]
+fn a_taller_narrower_view_keeps_a_scroll_offset_that_still_fits() {
+    let mut terminal = Terminal::new(Locale::EnUs);
+    let initial = Screen::new((CELL_WIDTH * 40 + 8) as u16, (CELL_HEIGHT * 4 + 8) as u16);
+    initial.fit(&mut terminal);
+    terminal.submit(&format!("echo {}z", "x".repeat(159)));
+    terminal.handle_key(Key::PageUp);
+    assert_eq!(terminal.scrollback().offset(), 3);
+
+    let resized = Screen::new((CELL_WIDTH * 12 + 8) as u16, (CELL_HEIGHT * 14 + 8) as u16);
+    resized.fit(&mut terminal);
+
+    assert_eq!(terminal.scrollback().offset(), 3);
+    let scrolled = resized.layout(&terminal);
+    terminal.handle_key(Key::PageDown);
+    assert_ne!(scrolled, resized.layout(&terminal));
+
+    terminal.handle_key(Key::PageUp);
+    Screen::new(400, 400).fit(&mut terminal);
+    assert_eq!(terminal.scrollback().offset(), 0);
+}
+
+#[test]
 fn wrapped_input_rows_do_not_look_like_output() {
     let mut terminal = Terminal::new(Locale::EnUs);
     let screen = Screen::new((CELL_WIDTH * 20 + 8) as u16, (CELL_HEIGHT * 10 + 8) as u16);

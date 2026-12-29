@@ -99,8 +99,8 @@ pub struct History {
     entries: VecDeque<String>,
     /// Index into `entries` while browsing with Up/Down.
     position: Option<usize>,
-    /// The unfinished line that was being typed before browsing started.
-    draft: String,
+    /// The unfinished line and cursor from before browsing started.
+    draft: InputLine,
 }
 
 impl History {
@@ -131,37 +131,60 @@ impl History {
 
     /// Moves to an older entry. On first use, keeps a valid `current` as the draft.
     pub fn older(&mut self, current: &str) -> Option<String> {
+        self.older_at(current, current.len()).map(|line| line.text)
+    }
+
+    pub(crate) fn older_line(&mut self, current: &InputLine) -> Option<InputLine> {
+        self.older_at(current.text(), current.cursor())
+    }
+
+    fn older_at(&mut self, current: &str, cursor: usize) -> Option<InputLine> {
         let next = match self.position {
             None if self.entries.is_empty() => return None,
             None => {
-                self.draft.clear();
-                if is_accepted_line(current) {
-                    self.draft.push_str(current);
-                }
+                self.draft = if is_accepted_line(current) {
+                    InputLine {
+                        text: current.to_owned(),
+                        cursor,
+                    }
+                } else {
+                    InputLine::default()
+                };
                 self.entries.len() - 1
             }
             Some(0) => return None,
             Some(n) => n - 1,
         };
-        self.position = Some(next);
-        Some(self.entries[next].clone())
+        Some(self.recall(next))
     }
 
     /// Ends Up/Down browsing, dropping the saved draft.
     pub fn stop_browsing(&mut self) {
         self.position = None;
-        self.draft.clear();
+        self.draft = InputLine::default();
     }
 
     /// Moves to a newer entry, ending with the draft.
     pub fn newer(&mut self) -> Option<String> {
+        self.newer_line().map(|line| line.text)
+    }
+
+    pub(crate) fn newer_line(&mut self) -> Option<InputLine> {
         let position = self.position?;
         if position + 1 < self.entries.len() {
-            self.position = Some(position + 1);
-            Some(self.entries[position + 1].clone())
+            Some(self.recall(position + 1))
         } else {
             self.position = None;
             Some(std::mem::take(&mut self.draft))
+        }
+    }
+
+    fn recall(&mut self, position: usize) -> InputLine {
+        self.position = Some(position);
+        let text = self.entries[position].clone();
+        InputLine {
+            cursor: text.len(),
+            text,
         }
     }
 }
