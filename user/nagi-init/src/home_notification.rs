@@ -169,7 +169,7 @@ mod tests {
         assert!(slot.refresh(false, Timestamp(9), || panic!(
             "ended session must not read"
         )));
-        assert!(HomeNotification::default().view.is_none());
+        assert!(slot.view.is_none());
     }
 
     #[test]
@@ -218,35 +218,69 @@ mod tests {
         assert!(cleared.iter().all(|pixel| *pixel == 1));
     }
 
+    struct PollSource {
+        time: std::cell::Cell<Timestamp>,
+        reads: std::cell::Cell<u8>,
+        last_locale: std::cell::RefCell<Option<LocaleContext>>,
+        readable: std::cell::Cell<bool>,
+    }
+
+    impl PollSource {
+        fn new() -> Self {
+            Self {
+                time: std::cell::Cell::new(Timestamp(9)),
+                reads: std::cell::Cell::new(0),
+                last_locale: std::cell::RefCell::new(None),
+                readable: std::cell::Cell::new(true),
+            }
+        }
+    }
+
+    impl HomeNotificationSource for PollSource {
+        fn read_home_notification(
+            &self,
+            locale: &LocaleContext,
+        ) -> Result<Option<NotificationUiView>, NotificationError> {
+            self.reads.set(self.reads.get() + 1);
+            self.last_locale.replace(Some(locale.clone()));
+            if self.readable.get() {
+                Ok(Some(projected_notice()))
+            } else {
+                Err(NotificationError::SourceRejected)
+            }
+        }
+
+        fn monotonic_now(&self) -> Timestamp {
+            self.time.get()
+        }
+    }
+
+    #[test]
+    fn revoked_notice_requests_one_repaint_at_the_next_owner_poll() {
+        let source = PollSource::new();
+        let mut notice = HomeNotification::default();
+        let start = Instant::now();
+        let locale = presentation_locale(Locale::EnUs);
+
+        assert!(notice.poll(&source, &locale, start));
+        assert!(notice.view.is_some());
+        source.readable.set(false);
+
+        let refresh = start + REFRESH_INTERVAL;
+        assert!(!notice.poll(&source, &locale, refresh - Duration::from_millis(1)));
+        assert_eq!(source.reads.get(), 1);
+        assert!(notice.poll(&source, &locale, refresh));
+        assert_eq!(source.reads.get(), 2);
+        assert!(notice.view.is_none());
+
+        assert!(!notice.poll(&source, &locale, refresh + REFRESH_INTERVAL));
+        assert_eq!(source.reads.get(), 3);
+        assert!(notice.view.is_none());
+    }
+
     #[test]
     fn expiry_requests_repaint_without_waiting_for_another_owner_read() {
-        use std::cell::{Cell, RefCell};
-
-        struct Source {
-            time: Cell<Timestamp>,
-            reads: Cell<u8>,
-            last_locale: RefCell<Option<LocaleContext>>,
-        }
-        impl HomeNotificationSource for Source {
-            fn read_home_notification(
-                &self,
-                locale: &LocaleContext,
-            ) -> Result<Option<NotificationUiView>, NotificationError> {
-                self.reads.set(self.reads.get() + 1);
-                self.last_locale.replace(Some(locale.clone()));
-                Ok(Some(projected_notice()))
-            }
-
-            fn monotonic_now(&self) -> Timestamp {
-                self.time.get()
-            }
-        }
-
-        let source = Source {
-            time: Cell::new(Timestamp(9)),
-            reads: Cell::new(0),
-            last_locale: RefCell::new(None),
-        };
+        let source = PollSource::new();
         let mut notice = HomeNotification::default();
         let start = Instant::now();
         let english = presentation_locale(Locale::EnUs);

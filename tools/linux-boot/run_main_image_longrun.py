@@ -50,6 +50,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from main_image_data import DataError, calendar_titles, read_data
@@ -102,14 +103,44 @@ def rss_kib(guest: Guest) -> int:
     raise ValueError("missing or invalid host QEMU resident memory")
 
 
-def qemu_resources(guest: Guest) -> tuple[int, int]:
+def descriptor_kind(target: str) -> str:
+    if target.startswith("socket:["):
+        return "socket"
+    if target.startswith("pipe:["):
+        return "pipe"
+    if target.startswith(("memfd:", "/memfd:")):
+        return "memfd"
+    if target.startswith("anon_inode:kvm"):
+        return "kvm"
+    if target.startswith("anon_inode:"):
+        name = target.removeprefix("anon_inode:").strip("[]")
+        if name in ("eventfd", "eventpoll", "timerfd", "signalfd", "io_uring", "inotify"):
+            return name
+        return "anon_inode_other"
+    return "path" if target.startswith("/") else "other"
+
+
+def descriptor_counts(directory: Path) -> dict[str, int]:
+    # Sample the directory once. A raced readlink still contributes to the
+    # original total, with an unknown kind. Never record descriptor targets.
+    counts: Counter[str] = Counter()
+    for entry in list(directory.iterdir()):
+        try:
+            kind = descriptor_kind(str(entry.readlink()))
+        except OSError:
+            kind = "unavailable"
+        counts[kind] += 1
+    return dict(sorted(counts.items()))
+
+
+def qemu_resources(guest: Guest) -> tuple[int, dict[str, int]]:
     if guest.process.poll() is not None:
         raise FlowError("QEMU stopped before a resource sample")
     rss = rss_kib(guest)
-    descriptors = sum(1 for _ in Path(f"/proc/{guest.process.pid}/fd").iterdir())
-    if guest.process.poll() is not None or not descriptors:
+    counts = descriptor_counts(Path(f"/proc/{guest.process.pid}/fd"))
+    if guest.process.poll() is not None or not counts:
         raise FlowError("QEMU did not have a live descriptor sample")
-    return rss, descriptors
+    return rss, counts
 
 
 def first_change(guest: Guest, key: str, scratch: Path, timeout: float = 30.0) -> float:
@@ -138,7 +169,7 @@ class LongRun:
         self.sizes: dict[str, object] = {}
         self.repairs: dict[str, list[str]] = {}  # e2fsck repairs, by when
         self.unlock_screen = b""
-        self.same_boot_samples: list[dict[str, int]] = []
+        self.same_boot_samples: list[dict[str, int | dict[str, int]]] = []
 
     def start(self, cycle: int) -> tuple[Guest, dict]:
         s = self.s
@@ -350,9 +381,10 @@ class LongRun:
                     guest.keys("esc")
                     if guest.settle(scratch, require_stable=True) != desktop:
                         raise FlowError("the round trip did not return to the opening Desktop")
-                rss, descriptors = qemu_resources(guest)
+                rss, counts = qemu_resources(guest)
                 self.same_boot_samples.append({
-                    "cycle": cycle, "rss_kib": rss, "open_fds": descriptors,
+                    "cycle": cycle, "rss_kib": rss,
+                    "open_fds": sum(counts.values()), "fd_kinds": counts,
                 })
         finally:
             guest.stop()
@@ -372,6 +404,22 @@ class LongRun:
             sum(count > descriptor_baseline for count in late_descriptors) <= 1
             and late_descriptors[-1] <= descriptor_baseline
         )
+
+    def same_boot_descriptor_trends(self) -> dict | None:
+        if [sample["cycle"] for sample in self.same_boot_samples] != list(range(13)):
+            return None
+        early = [sample["fd_kinds"] for sample in self.same_boot_samples[4:8]]
+        late = [sample["fd_kinds"] for sample in self.same_boot_samples[9:13]]
+        kinds = sorted({kind for counts in early + late for kind in counts})
+        # Category changes can be hidden by the total. Keep this diagnostic
+        # separate from the existing pass/fail check on total descriptors.
+        return {
+            kind: {
+                "early_median": statistics.median(counts.get(kind, 0) for counts in early),
+                "late_counts": [counts.get(kind, 0) for counts in late],
+            }
+            for kind in kinds
+        }
 
     def run(self, expected_source: str, *, measure_same_boot: bool = False) -> dict:
         s = self.s
@@ -408,6 +456,9 @@ class LongRun:
             if measure_same_boot:
                 result["same_boot_host_qemu_samples"] = self.same_boot_samples
                 result["same_boot_workload"] = "desktop_activation_and_return"
+                trends = self.same_boot_descriptor_trends()
+                if trends is not None:
+                    result["same_boot_host_qemu_fd_kind_trends"] = trends
             for leftover in ("data.raw", "pending.png", "serial.log", "qmp.sock"):
                 (s.run / leftover).unlink(missing_ok=True)
             for log in s.run.glob("serial-boot*.log"):

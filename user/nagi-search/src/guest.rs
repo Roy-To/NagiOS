@@ -88,6 +88,14 @@ impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
         }
     }
 
+    /// Reopen a store after a prior instance may have left a visible but
+    /// unsynced manifest. The caller must hold exclusive ownership from this
+    /// fence through slot selection and any subsequent commit.
+    pub fn reopen_fenced(mut files: F) -> Result<Self, BackendError> {
+        files.flush().map_err(|_| BackendError::RecoveryRequired)?;
+        Ok(Self::new(files))
+    }
+
     /// Consume the backend, including its local recovery latch. The owner must
     /// preserve any unresolved recovery requirement when reusing the store.
     pub fn into_file_store(self) -> F {
@@ -165,10 +173,11 @@ impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
     ) -> Result<(), BackendError> {
         self.files.remove_file(slot, file)
     }
-}
 
-impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
-    fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+    /// Load the validated committed snapshot together with its manifest generation.
+    /// The generation identifies these exact bytes. A corrupt newer slot cannot
+    /// supply the generation for an older recovered snapshot.
+    pub fn load_committed_snapshot(&mut self) -> Result<Option<(u64, Vec<u8>)>, BackendError> {
         if self.recovery_required {
             // Settle a previously uncertain commit before trusting cached reads.
             // A failed fence or load keeps this instance write-blocked.
@@ -187,10 +196,19 @@ impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
             (None, None) => None,
         };
         self.recovery_required = false;
-        Ok(selected.map(|snapshot| snapshot.bytes))
+        Ok(selected.map(|snapshot| (snapshot.generation, snapshot.bytes)))
     }
+}
 
-    fn write_snapshot(&mut self, snapshot: &[u8]) -> Result<(), BackendError> {
+impl<F: SnapshotFileStore> GuestSnapshotBackend<F> {
+    /// Stage and sync the inactive slot, then publish its manifest via the
+    /// caller's storage policy. The callback must commit the supplied manifest
+    /// once and report errors if publication failed or is uncertain.
+    pub fn write_snapshot_with_manifest(
+        &mut self,
+        snapshot: &[u8],
+        publish: impl FnOnce(&mut F, SnapshotSlot, &[u8]) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
         if self.recovery_required {
             return Err(BackendError::RecoveryRequired);
         }
@@ -227,13 +245,25 @@ impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
         // An error from the manifest write itself may follow a visible write.
         // Retain the latch on either error; only a fenced load can clear it.
         self.recovery_required = true;
-        self.write_file(target_slot, SnapshotFile::Manifest, &manifest)
+        publish(&mut self.files, target_slot, &manifest)
             .map_err(|_| BackendError::RecoveryRequired)?;
         self.files
             .flush()
             .map_err(|_| BackendError::RecoveryRequired)?;
         self.recovery_required = false;
         Ok(())
+    }
+}
+
+impl<F: SnapshotFileStore> SnapshotBackend for GuestSnapshotBackend<F> {
+    fn load_snapshot(&mut self) -> Result<Option<Vec<u8>>, BackendError> {
+        Ok(self.load_committed_snapshot()?.map(|(_, bytes)| bytes))
+    }
+
+    fn write_snapshot(&mut self, snapshot: &[u8]) -> Result<(), BackendError> {
+        self.write_snapshot_with_manifest(snapshot, |store, slot, manifest| {
+            store.write_file(slot, SnapshotFile::Manifest, manifest)
+        })
     }
 }
 
@@ -398,21 +428,134 @@ mod tests {
     }
 
     #[test]
+    fn declining_manifest_publication_keeps_the_previous_committed_generation() {
+        let files = MemoryFiles::default();
+        let mut backend = GuestSnapshotBackend::new(files.clone());
+        backend.write_snapshot(b"committed").unwrap();
+
+        let candidate = b"candidate";
+        let error = backend
+            .write_snapshot_with_manifest(candidate, |store, slot, _| {
+                let mut chunk: [u8; GUEST_FILE_BYTES] = [0; GUEST_FILE_BYTES];
+                assert_eq!(
+                    store.read_file(slot, SnapshotFile::Chunk(0), &mut chunk)?,
+                    Some(candidate.len()),
+                );
+                assert_eq!(&chunk[..candidate.len()], candidate);
+                assert_eq!(
+                    store.read_file(slot, SnapshotFile::Manifest, &mut chunk)?,
+                    None
+                );
+                Err(BackendError::Io)
+            })
+            .unwrap_err();
+        assert_eq!(error, BackendError::RecoveryRequired);
+
+        let mut reopened = GuestSnapshotBackend::reopen_fenced(files).unwrap();
+        assert_eq!(
+            reopened.load_committed_snapshot().unwrap(),
+            Some((1, b"committed".to_vec())),
+        );
+        reopened.write_snapshot(candidate).unwrap();
+        assert_eq!(
+            reopened.load_committed_snapshot().unwrap(),
+            Some((2, candidate.to_vec())),
+        );
+    }
+
+    #[test]
     fn two_slot_snapshot_recovers_previous_generation_after_corruption() {
         let files = MemoryFiles::default();
         let mut backend = GuestSnapshotBackend::new(files.clone());
         let first = b"first persisted search index";
         let second = vec![0x5a; 2500];
-        assert_eq!(backend.load_snapshot().unwrap(), None);
+        assert_eq!(backend.load_committed_snapshot().unwrap(), None);
         backend.write_snapshot(first).unwrap();
         backend.write_snapshot(&second).unwrap();
 
         let mut remounted = GuestSnapshotBackend::new(files.clone());
         assert_eq!(remounted.load_snapshot().unwrap(), Some(second.clone()));
+        assert_eq!(
+            remounted.load_committed_snapshot().unwrap(),
+            Some((2, second))
+        );
         files.corrupt(SnapshotSlot::B, 20);
 
         let mut recovered = GuestSnapshotBackend::new(files);
-        assert_eq!(recovered.load_snapshot().unwrap(), Some(first.to_vec()));
+        assert_eq!(
+            recovered.load_committed_snapshot().unwrap(),
+            Some((1, first.to_vec()))
+        );
+    }
+
+    #[test]
+    fn reopened_search_reports_the_generation_used_for_authorized_results() {
+        use crate::{
+            AccessContext, MetadataRecord, ObjectKind, SearchQuery, SearchService,
+            VisibilityFilter, Workspace,
+        };
+        use nagi_model::{AppId, AppSessionId, ObjectId};
+
+        struct CurrentCaller;
+        impl VisibilityFilter for CurrentCaller {
+            fn can_read_object(&self, access: AccessContext, _: &MetadataRecord) -> bool {
+                access.app_id == Some(AppId(1))
+            }
+            fn can_read_workspace(&self, _: AccessContext, _: &Workspace) -> bool {
+                false
+            }
+        }
+
+        let files = MemoryFiles::default();
+        let (mut service, generation) = SearchService::open_with_committed_generation(
+            GuestSnapshotBackend::new(files.clone()),
+            CurrentCaller,
+        )
+        .unwrap();
+        assert_eq!(generation, None);
+
+        let id = ObjectId(42);
+        service
+            .upsert_record(MetadataRecord::new(
+                id,
+                ObjectKind::File,
+                "Report before rename",
+            ))
+            .unwrap();
+        service
+            .upsert_record(MetadataRecord::new(
+                id,
+                ObjectKind::File,
+                "Report after rename",
+            ))
+            .unwrap();
+        drop(service);
+
+        let allowed = AccessContext::for_application(AppId(1), AppSessionId(2));
+        let denied = AccessContext::for_application(AppId(2), AppSessionId(3));
+        let query = SearchQuery {
+            text: Some("Report".into()),
+            ..SearchQuery::default()
+        };
+        for (expected_generation, title) in
+            [(2, "Report after rename"), (1, "Report before rename")]
+        {
+            let (reopened, generation) = SearchService::open_with_committed_generation(
+                GuestSnapshotBackend::new(files.clone()),
+                CurrentCaller,
+            )
+            .unwrap();
+            assert_eq!(generation, Some(expected_generation));
+            let results = reopened.search(allowed, &query).unwrap();
+            assert_eq!(results.objects.len(), 1);
+            let record = &results.objects[0].record;
+            assert_eq!(record.object_id, id);
+            assert_eq!(record.title, title);
+            assert!(reopened.search(denied, &query).unwrap().objects.is_empty());
+            if expected_generation == 2 {
+                files.corrupt(SnapshotSlot::B, 20);
+            }
+        }
     }
 
     #[test]

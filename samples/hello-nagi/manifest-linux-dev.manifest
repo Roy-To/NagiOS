@@ -1,0 +1,5 @@
+id=com.example.hello-nagi
+name=Hello Nagi
+version=0.1.0
+entry=hello-nagi-guest
+surfaces=compact

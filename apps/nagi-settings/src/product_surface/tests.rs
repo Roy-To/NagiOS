@@ -405,10 +405,10 @@ fn pointer_press(row: i32) -> nagi_desktop_surface_contract::SurfaceInputKind {
 
 #[test]
 fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
-    use crate::settings_store::codec::ProfileChoiceUpdate;
-    use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+    use crate::settings_store::{codec::ProfileChoiceUpdate, panel::ProfileChoices};
+    use nagi_settings_watch_contract::ModelPreference;
 
-    struct ProfileStore(Settings);
+    struct ProfileStore(ProfileChoices);
     impl PreferencesPersistence for ProfileStore {
         fn reload(&mut self) -> Result<ReadPreferences, PreferencesError> {
             Ok(ReadPreferences::Missing)
@@ -421,7 +421,7 @@ fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
             unreachable!("these rows only write Profile choices")
         }
 
-        fn profile_choices(&self, _: Locale) -> Option<Settings> {
+        fn profile_choices(&self, _: Locale) -> Option<ProfileChoices> {
             Some(self.0)
         }
 
@@ -432,20 +432,18 @@ fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
         ) -> Result<nagi_persistence_contract::Revision, PreferencesError> {
             match update {
                 ProfileChoiceUpdate::Notifications(value) => self.0.notifications = value,
+                ProfileChoiceUpdate::NotificationFocus(value) => self.0.notification_focus = value,
                 ProfileChoiceUpdate::Model(value) => self.0.model = value,
             }
             Ok(nagi_persistence_contract::Revision::new(1).unwrap())
         }
     }
 
-    for (locale, language) in [
-        (Locale::EnUs, Language::EnUs),
-        (Locale::JaJp, Language::JaJp),
-    ] {
+    for locale in [Locale::EnUs, Locale::JaJp] {
         for pointer in [false, true] {
             let mut open = || {
-                Ok(ProfileStore(Settings {
-                    language,
+                Ok(ProfileStore(ProfileChoices {
+                    notification_focus: false,
                     notifications: false,
                     model: ModelPreference::Automatic,
                 }))
@@ -483,12 +481,18 @@ fn product_profile_choices_are_visible_and_operable_with_both_inputs() {
             activate_row(&mut settings, 7, Some(ProductSettingsInput::FocusPrevious));
             assert_label(&settings, "settings.profile.notifications-off");
             assert_label(&settings, "settings.profile.model-automatic");
+            assert_label(&settings, "settings.profile.notification-focus-off");
             assert_eq!(settings.presentation().focus(), 0);
             activate_row(&mut settings, 0, None);
             assert_label(&settings, "settings.profile.notifications-on");
             activate_row(&mut settings, 1, Some(ProductSettingsInput::FocusNext));
             assert_label(&settings, "settings.profile.model-standard");
             activate_row(&mut settings, 2, Some(ProductSettingsInput::FocusNext));
+            assert_label(&settings, "settings.profile.notification-focus-on");
+            assert_label(&settings, "settings.profile.notifications-on");
+            activate_row(&mut settings, 2, None);
+            assert_label(&settings, "settings.profile.notification-focus-off");
+            activate_row(&mut settings, 3, Some(ProductSettingsInput::FocusNext));
             assert_label(&settings, "settings.profile.title");
             assert_eq!(settings.presentation().focus(), 7);
         }
@@ -1193,4 +1197,58 @@ fn shift_tab_moves_focus_backward_and_tracks_both_shift_keys() {
         DrawCommand::Frame(bounds, ColorRole::Focus)
             if bounds.y == ROWS_TOP + 6 * ROW_STEP
     )));
+}
+
+#[test]
+fn settings_forgets_held_shift_when_surface_focus_changes() {
+    use nagi_desktop_surface_contract::{SurfaceInputEvent, SurfaceInputKind};
+
+    let mut open = || Ok(UnavailableStore);
+    let mut mirror = |_locale| Ok(());
+    let mut change_password = |_current: &[u8], _next: &[u8]| PasswordResult::Unavailable;
+    let mut settings = ProductSettings::open(SettingsRuntime {
+        pre_login_locale: Locale::EnUs,
+        open: &mut open,
+        mirror_locale: &mut mirror,
+        change_password: &mut change_password,
+    });
+    let mut keyboard = ProductSettingsKeyboard::default();
+    let send_key = |settings: &mut ProductSettings<'_, UnavailableStore>,
+                    keyboard: &mut ProductSettingsKeyboard,
+                    focus_generation,
+                    sequence,
+                    code| {
+        settings.handle_surface_event(
+            keyboard,
+            SurfaceInputEvent {
+                surface_id: 1,
+                surface_generation: 1,
+                focus_generation,
+                sequence,
+                kind: SurfaceInputKind::Key {
+                    code,
+                    pressed: true,
+                },
+            },
+        )
+    };
+
+    assert_eq!(
+        send_key(&mut settings, &mut keyboard, 1, 1, 42),
+        ProductSettingsAction::Ignored
+    );
+    send_key(&mut settings, &mut keyboard, 1, 2, INPUT_KEY_TAB);
+    assert_eq!(settings.presentation().focus(), 6);
+
+    // The old focus ends before Shift is released. The next focus starts
+    // with a plain Tab and advances from the last row back to the first.
+    send_key(&mut settings, &mut keyboard, 2, 3, INPUT_KEY_TAB);
+    assert_eq!(settings.presentation().focus(), 0);
+
+    assert_eq!(
+        send_key(&mut settings, &mut keyboard, 2, 4, 54),
+        ProductSettingsAction::Ignored
+    );
+    send_key(&mut settings, &mut keyboard, 2, 5, INPUT_KEY_TAB);
+    assert_eq!(settings.presentation().focus(), 6);
 }

@@ -204,6 +204,16 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.manifest"),
     ),
+    #[cfg(nagi_dev_sdk_sample)]
+    (
+        "hello-nagi-dev.xapp",
+        include_bytes!("../../../samples/hello-nagi/manifest-linux-dev.manifest"),
+    ),
+    #[cfg(all(nagi_dev_terminal_input_acceptance, feature = "linux-terminal-app"))]
+    (
+        "terminal.xapp",
+        include_bytes!("../manifests/org.nagi.terminal.manifest"),
+    ),
 ];
 
 #[cfg(nagi_release_build)]
@@ -252,6 +262,10 @@ pub(super) fn restore_release_system_packages<'key>(
     )))]
     persistence
         .initialize_empty_index()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    // This is the first open of the release Data inventory for this boot.
+    persistence
+        .reclaim_unreferenced_at_boot()
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
         Some(product_key),

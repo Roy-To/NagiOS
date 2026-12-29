@@ -38,8 +38,8 @@ use nagi_calendar_core::time::{
 use nagi_calendar_input_adapter::{CalendarEditor, CalendarKey, EditorAction};
 #[cfg(unix)]
 use nagi_desktop_surface_contract::{
-    SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputKind,
-    SurfaceInputReceiver, SurfaceReady, VerticalWheel,
+    SurfaceClient, SurfaceClientError, SurfaceFrameWriter, SurfaceInputCancel, SurfaceInputEvent,
+    SurfaceInputKind, SurfaceInputReceiver, SurfaceReady, VerticalWheel,
 };
 #[cfg(unix)]
 use nagi_localization::Locale;
@@ -798,7 +798,7 @@ impl CalendarProductRuntime {
                         }
                     };
 
-                    shift.follow(input.kind);
+                    shift.follow(&input);
 
                     // The last periodic check can be almost 100 ms old when
                     // input arrives. Revalidate immediately before acting on
@@ -838,7 +838,8 @@ impl CalendarProductRuntime {
 
                     // Typing changes nothing but the open editor. What is waiting
                     // already is therefore taken with the check above and drawn
-                    // once. Any other input waits for that frame and its own check.
+                    // once. Another focus or nontext input waits for that
+                    // frame and its own check.
                     if let Some(current_editor) = editor
                         .as_mut()
                         .filter(|_| only_types_text(input.kind, &shift))
@@ -846,8 +847,8 @@ impl CalendarProductRuntime {
                         let mut typed = current_editor.type_text(input.kind, &shift);
                         for _ in 0..MAX_WAITING_INPUTS_PER_FRAME {
                             match input_events.try_recv() {
-                                Ok(Ok(Some(next))) if only_types_text(next.kind, &shift) => {
-                                    shift.follow(next.kind);
+                                Ok(Ok(Some(next))) if shift.can_batch_text(&next) => {
+                                    shift.follow(&next);
                                     typed |= current_editor.type_text(next.kind, &shift);
                                 }
                                 Ok(other) => {
@@ -1360,12 +1361,22 @@ fn agenda_day(event: &Event, shown: Date, policy: &DisplayPolicy) -> Date {
 struct HeldShift {
     left: bool,
     right: bool,
+    focus_generation: Option<u64>,
 }
 
 #[cfg(unix)]
 impl HeldShift {
-    fn follow(&mut self, input: SurfaceInputKind) {
-        match input {
+    fn can_batch_text(&self, input: &SurfaceInputEvent) -> bool {
+        self.focus_generation == Some(input.focus_generation) && only_types_text(input.kind, self)
+    }
+
+    fn follow(&mut self, input: &SurfaceInputEvent) {
+        let previous = self.focus_generation.replace(input.focus_generation);
+        if previous != Some(input.focus_generation) {
+            // A release may have happened while Calendar did not have focus.
+            (self.left, self.right) = (false, false);
+        }
+        match input.kind {
             SurfaceInputKind::Key { code: 42, pressed } => self.left = pressed,
             SurfaceInputKind::Key { code: 54, pressed } => self.right = pressed,
             _ => {}
@@ -1619,6 +1630,39 @@ mod editor_flow_tests {
 
     fn store() -> InMemoryStore<FixedClock, SequentialIds> {
         InMemoryStore::new(FixedClock(1_000_000), SequentialIds::new(), 8).unwrap()
+    }
+
+    #[test]
+    fn product_editor_restarts_shift_on_new_surface_focus() {
+        use super::{HeldShift, SurfaceInputEvent, SurfaceInputKind};
+
+        let mut store = store();
+        let calendar = store.create_calendar("Calendar editor test", None).unwrap();
+        let mut editor = ProductEditor::new(
+            CalendarEditor::new(calendar.id, Date::new(2026, 12, 8).unwrap()).unwrap(),
+            None,
+        );
+        let mut shift = HeldShift::default();
+        for (sequence, (focus_generation, code)) in
+            (1..).zip([(1, 42), (1, 30), (2, 18), (2, 54), (2, 49)])
+        {
+            let event = SurfaceInputEvent {
+                surface_id: 1,
+                surface_generation: 1,
+                focus_generation,
+                sequence,
+                kind: SurfaceInputKind::Key {
+                    code,
+                    pressed: true,
+                },
+            };
+            // The first key of a new focus must get its own Session check.
+            assert_eq!(shift.can_batch_text(&event), !matches!(sequence, 1 | 3));
+            shift.follow(&event);
+            editor.type_text(event.kind, &shift);
+        }
+        let draft = editor.editor().draft().unwrap();
+        assert_eq!(draft.title, "AeN");
     }
 
     #[test]

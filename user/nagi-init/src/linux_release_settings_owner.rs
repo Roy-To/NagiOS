@@ -243,11 +243,17 @@ fn only_profile_choice_changed(current: &[u8], replacement: &codec::DecodedSetti
     else {
         return false;
     };
-    let notifications_changed =
-        saved.remove(codec::NOTIFICATIONS_ENABLED) != next.remove(codec::NOTIFICATIONS_ENABLED);
-    let model_changed =
-        saved.remove(codec::MODEL_PREFERENCE) != next.remove(codec::MODEL_PREFERENCE);
-    notifications_changed != model_changed && saved == next
+    let mut changed = 0;
+    for key in [
+        codec::NOTIFICATIONS_ENABLED,
+        codec::NOTIFICATION_FOCUS,
+        codec::MODEL_PREFERENCE,
+    ] {
+        if saved.remove(key) != next.remove(key) {
+            changed += 1;
+        }
+    }
+    changed == 1 && saved == next
 }
 
 /// The locale in the stored snapshot, never one that the app claims.

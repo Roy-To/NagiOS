@@ -841,6 +841,36 @@ fn editor_pointer_targets_use_the_fields_drawn_at_each_surface_size() {
 }
 
 #[test]
+fn narrow_editor_does_not_draw_field_labels_outside_their_content_box() {
+    use crate::initial_screen::event_editor_view;
+
+    for locale in LOCALES {
+        let editor = editor("Plan1", 3);
+        let width = 34;
+        let tiny = event_editor_view(ready(width, 20), locale, &editor, true, None);
+        assert!(tiny.pointer_fields.is_empty());
+        let label_color = rgba(ColorRole::TextSecondary);
+        for y in 6..15 {
+            for x in (i32::from(width) - 12)..i32::from(width) {
+                assert_ne!(
+                    pixel(&tiny.frame, x, y),
+                    Some(label_color),
+                    "{locale:?}, label at ({x}, {y})"
+                );
+            }
+        }
+
+        let wide = event_editor_view(ready(320, 20), locale, &editor, true, None);
+        let label = text(locale, LABELS[3]);
+        let (x, y) = find(&wide.frame, label, ColorRole::TextSecondary).unwrap();
+        assert!(wide
+            .pointer_fields
+            .iter()
+            .any(|&(index, rect)| { index == 3 && pointer_contains(rect, x as u16, y as u16) }));
+    }
+}
+
+#[test]
 fn primary_pointer_press_focuses_the_drawn_calendar_editor_field() {
     let (snapshot, _) = stored(0, "");
     let escape = SurfaceInputKind::Key {

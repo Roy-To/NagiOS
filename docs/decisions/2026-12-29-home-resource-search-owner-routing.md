@@ -1,0 +1,46 @@
+# Home resource search owner routing
+
+Status: proposed for boundary review · 2026-12-29
+
+## Decision
+
+Home uses the existing version 1 Search request on its authenticated Desktop
+owner channel. Files and Notes answer through their existing authorized
+providers. The owner derives the destination application from the Search
+target. Files owns file and folder results. Notes owns note results. Both
+channel endpoints reject an answer whose application differs from that
+mapping. An opaque object ID is interpreted by its owner and remains separate
+from the application ID and the displayed title.
+
+The owner applies existing authorization to each provider before reading
+metadata. An unavailable target carries the same status whether the provider
+is absent, cannot read, or lacks permission. Omitted resources contribute
+neither rows nor counts. Local app-name and Activity searches retain their
+existing paths. The version 3 `open_search_object` request carries only the
+Search target and opaque ID. The owner must resolve it against the last visible results
+actually sent on that channel and recheck the current Session and
+authorization before opening. A new search or closing Home discards the
+previous results. Until a provider supplies those results, the operation
+returns the ordinary `open_refused` reply.
+
+The channel records only target and opaque ID for items actually written in
+the last completed Search reply. The frame size can exclude items from the
+provider's candidate list. New Search requests clear those prior IDs before
+any result arrives, including when a later command overtakes the Search.
+Owners check the outstanding request against the returned IDs before resolving
+the resource. An unlisted ID receives the usual refusal regardless of its
+existence.
+
+## Scope and verification
+
+This change gives the existing Search response a fixed destination mapping.
+The Search request and response keep their version 1 fields. An older producer
+that claims a different application for a result is rejected. The current product sends
+only empty or unavailable resource replies. No grant, provider dispatch,
+package manifest, persistent format, or release image changes in this step.
+The channel tests cover matching owners, cross-owner and unrelated app IDs,
+unchanged empty or unavailable replies, and versioned resource selection. The
+provider integration and opening real resources require Linux acceptance.
+
+See the [Home owner channel design](../architecture/home-owner-channel-0.2-design.md)
+and [provider identity decision](ADR-0014-search-provider-identity-and-m19-ownership.md).

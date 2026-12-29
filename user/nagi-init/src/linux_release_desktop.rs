@@ -221,6 +221,21 @@ pub(super) fn run(
     console.finish_desktop_display_observation(initial_frame.is_ok());
     initial_frame?;
     eprintln!("nagi-init: release Desktop initial frame committed");
+    #[cfg(nagi_dev_sdk_sample)]
+    {
+        let sample_session = authority
+            .desktop_session_revalidation(login_lease)
+            .map_err(|_| BackendError::Revoked)?;
+        if let Err(error) =
+            run_development_sdk_sample(&mut children, packages, blobs, sample_session, locale)
+        {
+            if children.active_len() != 0 {
+                fence_app_cleanup(console, false, children);
+            }
+            return Err(error);
+        }
+        placement_id += 1;
+    }
     loop {
         check_desktop_liveness(boot, &mut login_live, "before_input")?;
         desktop
@@ -292,7 +307,11 @@ pub(super) fn run(
                             feature = "linux-settings-surface"
                         ))]
                         let allowed_notifications = notifications
-                            .filter(|_| app == AppId::Home && settings.home_notifications_enabled())
+                            .filter(|_| {
+                                app == AppId::Home
+                                    && settings.home_notifications_enabled()
+                                    && settings.home_focus_allows_notifications()
+                            })
                             .map(|source| source as &dyn HomeNotificationSource);
                         #[cfg(all(
                             feature = "linux-home-app",
@@ -456,6 +475,153 @@ pub(super) fn release_login_revoked(stage: &'static str, cause: &'static str) ->
         "nagi-init: release Login revoked stage={stage} cause={cause}"
     ));
     BackendError::Revoked
+}
+
+#[cfg(nagi_dev_sdk_sample)]
+fn run_development_sdk_sample(
+    children: &mut AppLifecycle,
+    packages: &PackageServiceSessionOwner<'_>,
+    blobs: &dyn InstalledPackageBlobStore,
+    session: Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    locale: nagi_localization::Locale,
+) -> Result<(), BackendError> {
+    use libnagi::launch::GrantCheck;
+    use std::io::{Read, Write};
+
+    const ID: &str = "com.example.hello-nagi";
+    const CAPABILITY: &[u8] = b"apps.discover";
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    let placement = LaunchPlacement {
+        app_session_id: nagi_model::AppSessionId(1),
+        node_id: nagi_model::NodeId(1),
+        workspace_id: None,
+    };
+    let app_id = nagi_sdk::HELLO_APP_ID;
+    let bytes = packages
+        .read_installed_system_service_package(ID.as_bytes(), blobs)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let snapshot = packages
+        .capture_for_system_service(&bytes, ID.as_bytes())
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let generation = packages
+        .lease_for_system_service_dispatch(&snapshot)
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let key = super::linux_boot_package_inputs::boot_catalog_public_key()
+        .map_err(|_| BackendError::IdentityRejected)?;
+    let security = PackageSecurityProvider::new(Some(key), generation.inventory());
+    let filesystem_policy = super::ProcessFilesystemPolicy::DevelopmentSdkSample(
+        crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard::without_storage(
+            Arc::clone(&session),
+        ),
+    );
+    let handoff = match spawn_with_supervisor(
+        children,
+        &security,
+        &bytes,
+        ServiceId::new(ID).map_err(|_| BackendError::ProtocolViolation)?,
+        app_id,
+        false,
+        placement,
+        &[],
+        filesystem_policy,
+        locale,
+        None,
+        TIMEOUT,
+        Duration::from_millis(10),
+        || session.check_live().is_err(),
+    ) {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            super::task24_login_cancellation::wait_for_release_child_cleanup(|| {
+                if children.shutdown(revoke_login_record).is_ok() && children.active_len() == 0 {
+                    super::task24_login_cancellation::LoginCleanupPoll::Complete
+                } else {
+                    super::task24_login_cancellation::LoginCleanupPoll::Pending
+                }
+            });
+            return Err(error);
+        }
+    };
+    let (owner, pidfd, mut stream, owner_channel) = handoff.into_parts_with_owner_channel();
+    let outcome = (|| {
+        if owner_channel.is_some() {
+            return Err(BackendError::ProtocolViolation);
+        }
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .map_err(|_| BackendError::TransportFailure)?;
+        let mut actual = [0; 8];
+        stream
+            .read_exact(&mut actual)
+            .map_err(|_| BackendError::TransportFailure)?;
+        if u64::from_le_bytes(actual) != app_id.0 {
+            return Err(BackendError::IdentityRejected);
+        }
+        // Acknowledge under the same lease that checks the launch and grant.
+        // A blocked test stream must not keep the Session lease active.
+        stream
+            .set_nonblocking(true)
+            .map_err(|_| BackendError::TransportFailure)?;
+        session
+            .with_live_session_effect(|| {
+                if crate::supervisor::resolve(owner.process_id()) != Some(*owner.launch_record())
+                    || crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
+                        != GrantCheck::NotDeclared
+                {
+                    return Err(BackendError::IdentityRejected);
+                }
+                stream
+                    .write_all(&[0])
+                    .map_err(|_| BackendError::TransportFailure)
+            })
+            .map_err(|_| BackendError::Revoked)??;
+        stream
+            .set_nonblocking(false)
+            .map_err(|_| BackendError::TransportFailure)?;
+        if stream
+            .read(&mut [0])
+            .map_err(|_| BackendError::TransportFailure)?
+            != 0
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+        Ok(())
+    })();
+    drop(stream);
+    drop(owner_channel);
+    drop(pidfd);
+    if outcome.is_ok() {
+        let deadline = Instant::now() + TIMEOUT;
+        while owner.exact_reap_receipt().is_none() && Instant::now() < deadline {
+            if children.poll(revoke_login_record).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let exit = children.reap_application_surface_for_release(&owner, revoke_login_record)?;
+    outcome?;
+    if exit.exit_status()
+        != (ServiceExitStatus {
+            exit_code: Some(0),
+            signal: None,
+        })
+        || crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
+            != GrantCheck::NotLive
+    {
+        return Err(BackendError::IdentityRejected);
+    }
+
+    let executable: String = snapshot
+        .executable_sha256()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    super::log_pid1_stderr(format_args!(
+        "nagi-init: development SDK sample exact reap generation={} executable_sha256={} no_undeclared_grant=true retired=true",
+        snapshot.generation(), executable
+    ));
+    Ok(())
 }
 
 fn check_desktop_liveness(
@@ -1013,9 +1179,15 @@ fn launch(
     #[cfg(feature = "linux-home-app")]
     let home_record = home_broker_input.as_ref().map(|(record, _)| *record);
     #[cfg(feature = "linux-home-app")]
+    let home_manifest = home_record.and_then(|_| {
+        nagi_package::PackageView::parse(&bytes)
+            .ok()
+            .map(|view| view.manifest())
+    });
+    #[cfg(feature = "linux-home-app")]
     let (home_broker, owner_channel) = match (home_broker_input, owner_channel) {
         (Some((record, child)), Some(channel)) => {
-            let apps = installed_apps(&package_security, &bytes);
+            let apps = home_manifest.and_then(|home| installed_apps(&package_security, home));
             if apps.is_none() {
                 super::log_pid1_stderr(format_args!(
                     "nagi-init: release Home app list unavailable"
@@ -1331,7 +1503,7 @@ fn launch(
                     #[cfg(feature = "linux-notes-app")]
                     Destination::Note(target) => ("org.nagi.notes", Some(*target)),
                 };
-                let app = openable(id, home_record.as_ref()?, &package_security, &bytes)?;
+                let app = openable(id, home_record.as_ref()?, &package_security, home_manifest?)?;
                 Some(ApplicationLaunch { app, note })
             },
             show_frame,
@@ -1684,10 +1856,10 @@ fn launch(
 #[cfg(feature = "linux-home-app")]
 fn installed_apps<Inventory: InstalledPackageInventory>(
     packages: &PackageSecurityProvider<'_, Inventory>,
-    home: &[u8],
+    home: nagi_package::PackageManifest,
 ) -> Option<Vec<nagi_home_owner_channel::HomeApp>> {
     let placeholder = nagi_package::InstalledPackage {
-        manifest: nagi_package::PackageView::parse(home).ok()?.manifest(),
+        manifest: home,
         generation: 0,
     };
     let mut installed = [placeholder; nagi_package::MAX_SLOTS];
@@ -1713,7 +1885,7 @@ fn openable<Inventory: InstalledPackageInventory>(
     id: &str,
     home: &LaunchRecord,
     packages: &PackageSecurityProvider<'_, Inventory>,
-    home_package: &[u8],
+    home_package: nagi_package::PackageManifest,
 ) -> Option<AppId> {
     use home_owner::grants;
 
@@ -2373,38 +2545,54 @@ fn present_frame(
         &dyn HomeNotificationSource,
     )>,
 ) -> Result<(), BackendError> {
-    let width = usize::from(frame.width);
     console.prepare_session_frame(|painter| {
-        painter.fill(
-            crate::ui::Rect::new(
-                0,
-                0,
-                libnagi::SURFACE_WIDTH as i32,
-                libnagi::SURFACE_HEIGHT as i32,
-            ),
-            0,
+        paint_application_frame(
+            painter,
+            frame,
+            #[cfg(feature = "linux-home-app")]
+            notice,
         );
-        for (index, pixel) in frame.pixels.chunks_exact(4).enumerate() {
-            let color = painter_pixel_from_rgba([pixel[0], pixel[1], pixel[2], pixel[3]]);
-            painter.fill(
-                crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
-                color,
-            );
-        }
-        #[cfg(feature = "linux-home-app")]
-        if let Some((notice, source)) = notice {
-            notice.paint(
-                painter,
-                libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
-                libnagi::SURFACE_WIDTH as u16,
-                source.monotonic_now(),
-            );
-        }
     });
     // Both the login owner and app surface must remain live before staging
     // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
     commit_session_frame(console, desktop, &mut owners_live)
+}
+
+fn paint_application_frame(
+    painter: &mut crate::ui::Painter<'_>,
+    frame: &SurfaceFrame,
+    #[cfg(feature = "linux-home-app")] notice: Option<(
+        &HomeNotification,
+        &dyn HomeNotificationSource,
+    )>,
+) {
+    let width = usize::from(frame.width);
+    painter.fill(
+        crate::ui::Rect::new(
+            0,
+            0,
+            libnagi::SURFACE_WIDTH as i32,
+            libnagi::SURFACE_HEIGHT as i32,
+        ),
+        0,
+    );
+    for (index, pixel) in frame.pixels.chunks_exact(4).enumerate() {
+        let color = painter_pixel_from_rgba([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        painter.fill(
+            crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
+            color,
+        );
+    }
+    #[cfg(feature = "linux-home-app")]
+    if let Some((notice, source)) = notice {
+        notice.paint(
+            painter,
+            libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
+            libnagi::SURFACE_WIDTH as u16,
+            source.monotonic_now(),
+        );
+    }
 }
 
 #[cfg(feature = "linux-files-app")]
@@ -2746,6 +2934,74 @@ mod tests {
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
 
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    #[test]
+    fn installed_apps_lists_only_current_startable_packages() {
+        use super::installed_apps;
+        use nagi_init_package_provider::package_trust::{
+            InstalledPackageInventory, InventoryReadError, PackageSecurityProvider,
+        };
+        use nagi_package::{InstalledPackage, PackageManifest};
+
+        fn manifest(id: &str, name: &str) -> PackageManifest {
+            PackageManifest::parse(
+                format!("id={id}\nname={name}\nversion=1.0.0\nentry=app\nsurfaces=compact\n")
+                    .as_bytes(),
+            )
+            .unwrap()
+        }
+
+        struct Inventory(Vec<InstalledPackage>);
+
+        impl InstalledPackageInventory for Inventory {
+            fn list_inventory(
+                &self,
+                entries: &mut [Option<InstalledPackage>],
+            ) -> Result<usize, InventoryReadError> {
+                for (slot, record) in entries.iter_mut().zip(&self.0) {
+                    *slot = Some(*record);
+                }
+                Ok(self.0.len())
+            }
+        }
+
+        let home = manifest("org.nagi.home", "Home");
+        let files = manifest("org.nagi.files", "Files");
+        let notes = manifest("org.nagi.notes", "Notes");
+        let other = manifest("com.example.other", "Other");
+        let inventory = |entries: &[(PackageManifest, u64)]| {
+            Inventory(
+                entries
+                    .iter()
+                    .map(|&(manifest, generation)| InstalledPackage {
+                        manifest,
+                        generation,
+                    })
+                    .collect(),
+            )
+        };
+        let first = inventory(&[(home, 1), (files, 2), (notes, 3), (other, 4)]);
+        let first_apps = installed_apps(&PackageSecurityProvider::new(None, &first), home).unwrap();
+        assert_eq!(
+            first_apps
+                .iter()
+                .map(|app| (app.id.as_str(), app.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("org.nagi.files", "Files"), ("org.nagi.notes", "Notes")]
+        );
+
+        let updated_notes = manifest("org.nagi.notes", "Notes updated");
+        let next = inventory(&[(home, 1), (other, 4), (updated_notes, 5)]);
+        let new_apps = installed_apps(&PackageSecurityProvider::new(None, &next), home).unwrap();
+        assert_eq!(
+            new_apps
+                .iter()
+                .map(|app| (app.id.as_str(), app.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("org.nagi.notes", "Notes updated")]
+        );
+    }
+
     #[test]
     fn app_pointer_reevaluates_a_backpressured_report_after_frame_shrinks() {
         use super::{flush_pointer, AppPointerRoute, SurfaceInputKind::*};
@@ -2938,6 +3194,91 @@ mod tests {
             painter_pixel_from_rgba([0x11, 0x27, 0xa3, 0xf4]),
             0xf4a32711
         );
+    }
+
+    #[cfg(feature = "linux-home-app")]
+    #[test]
+    fn cached_home_frame_repaint_erases_revoked_notice_without_changing_child_pixels() {
+        use super::{
+            paint_application_frame, presentation_locale, HomeNotification, HomeNotificationSource,
+            SurfaceFrame, STRIP_HEIGHT,
+        };
+        use crate::ui::Painter;
+        use nagi_i18n::LocaleContext;
+        use nagi_localization::Locale;
+        use nagi_notification_core::{
+            LifecycleState, NotificationError, NotificationId, NotificationUiView, Priority,
+            ReadState, Severity, SourceKind, Timestamp,
+        };
+        use std::time::{Duration, Instant};
+
+        struct Owner(Cell<bool>);
+        impl HomeNotificationSource for Owner {
+            fn read_home_notification(
+                &self,
+                _: &LocaleContext,
+            ) -> Result<Option<NotificationUiView>, NotificationError> {
+                if !self.0.get() {
+                    return Err(NotificationError::SourceRejected);
+                }
+                Ok(Some(NotificationUiView {
+                    id: NotificationId::new([1; 16]).unwrap(),
+                    source_kind: SourceKind::Application,
+                    source_attribution: "Notes".into(),
+                    title: "Saved".into(),
+                    body: "A notice".into(),
+                    priority: Priority::Normal,
+                    severity: Severity::Success,
+                    created_at: Timestamp(1),
+                    expires_at: None,
+                    read_state: ReadState::Unread,
+                    lifecycle: LifecycleState::Active,
+                    grouping_key: None,
+                    actions: vec![],
+                }))
+            }
+
+            fn monotonic_now(&self) -> Timestamp {
+                Timestamp(2)
+            }
+        }
+
+        let width = libnagi::SURFACE_WIDTH as usize;
+        let height = libnagi::SURFACE_HEIGHT as usize;
+        let child_height = height - usize::from(STRIP_HEIGHT);
+        let mut pixels = vec![0; width * height];
+        let child_pixel = [0x11, 0x27, 0xa3, 0xf4];
+        let frame = SurfaceFrame {
+            frame_id: 1,
+            width: width as u16,
+            height: child_height as u16,
+            pixels: child_pixel.repeat(width * child_height),
+        };
+        let owner = Owner(Cell::new(true));
+        let mut notice = HomeNotification::default();
+        let locale = presentation_locale(Locale::EnUs);
+        let start = Instant::now();
+        assert!(notice.poll(&owner, &locale, start));
+        paint_application_frame(
+            &mut Painter::new(&mut pixels),
+            &frame,
+            Some((&notice, &owner)),
+        );
+        let strip_start = width * child_height;
+        assert!(pixels[strip_start..].iter().any(|pixel| *pixel != 0));
+
+        owner.0.set(false);
+        assert!(notice.poll(&owner, &locale, start + Duration::from_secs(1)));
+        // Reuse both the cached child frame and the previously painted buffer.
+        paint_application_frame(
+            &mut Painter::new(&mut pixels),
+            &frame,
+            Some((&notice, &owner)),
+        );
+        assert!(pixels[..strip_start]
+            .iter()
+            .all(|pixel| *pixel == u32::from_le_bytes(child_pixel)));
+        assert!(pixels[strip_start..].iter().all(|pixel| *pixel == 0));
     }
 
     #[cfg(feature = "linux-home-app")]

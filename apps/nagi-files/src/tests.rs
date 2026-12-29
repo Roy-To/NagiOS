@@ -1684,8 +1684,11 @@ fn tags_are_resource_metadata_with_permission_checks_and_copy_identity_rules() {
 fn workspace_action_adds_a_reference_without_moving_the_file() {
     let workspace = WorkspaceRecorder::default();
     let references = workspace.0.clone();
+    let checkpoint = CheckpointRecorder::default();
+    let checkpoint_requests = checkpoint.0.clone();
     let mut service = FilesService::new(InMemoryProvider::new(), full_capabilities())
-        .with_workspace_sink(workspace);
+        .with_workspace_sink(workspace)
+        .with_checkpoint_hook(checkpoint);
     let source = service
         .provider_mut()
         .insert_file(&Location::parse("project.txt").unwrap(), b"content")
@@ -1695,6 +1698,7 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
         .unwrap();
     assert_eq!(result.operation.action_id, "files.add_to_workspace");
     assert_eq!(result.reference, HookStatus::Recorded);
+    assert_eq!(result.operation.checkpoint, HookStatus::Unavailable);
     assert_eq!(
         service
             .metadata(&Location::parse("project.txt").unwrap())
@@ -1720,6 +1724,9 @@ fn workspace_action_adds_a_reference_without_moving_the_file() {
         .remove_from_workspace(&source, "workspace-42", Actor::User)
         .unwrap();
     assert_eq!(removed.operation.action_id, "files.remove_from_workspace");
+    assert_eq!(removed.reference, HookStatus::Recorded);
+    assert_eq!(removed.operation.checkpoint, HookStatus::Unavailable);
+    assert!(checkpoint_requests.lock().unwrap().is_empty());
     assert!(references.lock().unwrap().is_empty());
     assert!(service
         .metadata(&Location::parse("project.txt").unwrap())

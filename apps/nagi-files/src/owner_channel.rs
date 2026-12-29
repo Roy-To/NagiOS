@@ -5,7 +5,9 @@ use std::io::{self, Read, Write};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 mod dispatch;
-pub use dispatch::{dispatch, dispatch_search, dispatch_with_check};
+pub use dispatch::{
+    dispatch, dispatch_search, dispatch_search_with_index_hints, dispatch_with_check,
+};
 
 use crate::{
     EntryAvailability, EntryKind, FileEntry, FileName, ListingCursor, Location, ResourceId,

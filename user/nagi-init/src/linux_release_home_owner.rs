@@ -175,6 +175,8 @@ fn serve<App: Copy, Session: LiveSession>(
                     HomeResult::OpenRefused
                 }
             }
+            // No resource provider has issued a visible selection on this channel yet.
+            HomeOperation::OpenSearchObject { .. } => HomeResult::OpenRefused,
             HomeOperation::Search { targets, .. } => HomeResult::Found {
                 items: Vec::new(),
                 unavailable: targets,

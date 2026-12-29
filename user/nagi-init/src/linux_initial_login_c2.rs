@@ -245,6 +245,29 @@ where
         owner.request_profile_snapshot(lease, owners, kind, &admission)
     }
 
+    #[cfg(all(linux_task24_owner_co_location, feature = "desktop-login"))]
+    #[allow(
+        dead_code,
+        reason = "used when the trusted Settings and enforcement callers are wired"
+    )]
+    pub(super) fn request_permission_policy(
+        &self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedPermissionPolicy,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        use crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError::Unavailable;
+
+        let mut owner = self.owner.try_lock().map_err(|_| Unavailable)?;
+        let admission = owner
+            .identity_mut()
+            .enter_system_service_runtime_admission(&self.handoff, self.boot_admission.scope())
+            .map_err(|_| Unavailable)?;
+        owner.request_permission_policy(lease, owners, &admission)
+    }
+
     #[cfg(feature = "linux-notification-owner")]
     #[allow(dead_code)]
     pub(super) fn request_notification_snapshot(

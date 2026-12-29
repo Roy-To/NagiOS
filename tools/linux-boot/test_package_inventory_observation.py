@@ -1,5 +1,6 @@
 from copy import deepcopy
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -65,9 +66,11 @@ class PackageInventoryObservationTests(unittest.TestCase):
                     app = argv[2].removeprefix("cat /").removesuffix(".xapp")
                     return CompletedProcess(argv, 0, stdout=packages[app])
                 self.assertEqual(argv[:4], [str(tool), str(store), str(store.stat().st_uid), str(public)])
-                app = argv[-1].removeprefix("org.nagi.")
+                identifier, expected_count = argv[-2:]
+                self.assertEqual(expected_count, str(len(packages)))
+                app = identifier.removeprefix("org.nagi.")
                 return CompletedProcess(
-                    argv, 0, stdout=receipt(argv[-1], packages[app], hashlib.sha256(bytes(32)).hexdigest())
+                    argv, 0, stdout=receipt(identifier, packages[app], hashlib.sha256(bytes(32)).hexdigest())
                 )
 
             with patch("package_inventory_observation.read_data_tree", extracted), patch(
@@ -80,6 +83,29 @@ class PackageInventoryObservationTests(unittest.TestCase):
             for app, package in packages.items():
                 self.assertEqual(entries[f"org.nagi.{app}"]["signed_package_sha256"],
                                  hashlib.sha256(package).hexdigest())
+
+            build_manifest = system.with_name("build.json")
+            pinned = {
+                f"{app}.xapp": {
+                    "signed_package_sha256": hashlib.sha256(package).hexdigest(),
+                    "executable_sha256": "a" * 64,
+                }
+                for app, package in packages.items()
+            }
+            with patch("package_inventory_observation.read_data_tree", extracted), patch(
+                "package_inventory_observation.subprocess.run", side_effect=run
+            ):
+                build_manifest.write_text(json.dumps({"system_packages": pinned}))
+                self.assertEqual(read_installed_inventory(
+                    data, system, public, tool, include_home=True), entries)
+                pinned["home.xapp"]["executable_sha256"] = "c" * 64
+                build_manifest.write_text(json.dumps({"system_packages": pinned}))
+                with self.assertRaisesRegex(DataError, "installed package evidence: org.nagi.home"):
+                    read_installed_inventory(data, system, public, tool, include_home=True)
+                del pinned["home.xapp"]
+                build_manifest.write_text(json.dumps({"system_packages": pinned}))
+                with self.assertRaisesRegex(DataError, "fixed System package set"):
+                    read_installed_inventory(data, system, public, tool, include_home=True)
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("mke2fs", "debugfs", "e2fsck")),
                          "ext4 tools are required")
@@ -115,9 +141,11 @@ class PackageInventoryObservationTests(unittest.TestCase):
                 if argv[0] != str(tool):
                     return run_real(argv, **kwargs)
                 self.assertEqual((Path(argv[1]) / "package-digest-index.v1").read_bytes(), b"owner snapshot")
-                app = argv[-1].removeprefix("org.nagi.")
+                identifier, expected_count = argv[-2:]
+                self.assertEqual(expected_count, str(len(packages)))
+                app = identifier.removeprefix("org.nagi.")
                 return CompletedProcess(
-                    argv, 0, stdout=receipt(argv[-1], packages[app], hashlib.sha256(bytes(32)).hexdigest())
+                    argv, 0, stdout=receipt(identifier, packages[app], hashlib.sha256(bytes(32)).hexdigest())
                 )
 
             with patch("package_inventory_observation.subprocess.run", side_effect=run):

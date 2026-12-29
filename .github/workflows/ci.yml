@@ -99,6 +99,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal --component rustfmt --component clippy --component rust-src
+      - name: Require the Linux Terminal rights restriction
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          checks=(
+            the_filter_refuses_starting_programs_and_memory_files
+            the_product_stops_without_drawing_when_the_filter_cannot_be_added
+            the_product_runs_with_its_own_filter
+          )
+          log="$RUNNER_TEMP/terminal-rights.log"
+          cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-terminal/Cargo.toml \
+            --features linux-product-entry --test self_restrict -- --exact "${checks[@]}" | tee "$log"
+          for check in "${checks[@]}"; do
+            grep -Fx "test $check ... ok" "$log"
+          done
       - name: Bootstrap pinned host fonts and source metadata
         run: cargo run --locked --manifest-path tools/nagi-bootstrap/Cargo.toml -p nagi-bootstrap -- fetch
       - name: Format
@@ -277,7 +293,9 @@ jobs:
             owner_scoped_list_trash_recovers_orphans_and_skips_dangling_index_without_persisted_changes
             owner_scoped_copy_and_duplicate_require_reconciliation_after_readback_failure
             owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity
+            owner_scoped_folder_creation_assigns_durable_id_before_read_permission
             owner_scoped_search_filters_denied_matches_without_indexing_payload
+            owner_scoped_durable_search_does_not_substitute_a_same_name_replacement
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
             owner_scoped_restore_to_root_rechecks_the_fallback_destination
             owner_scoped_restore_conflict_preserves_the_replacement_and_trash_until_restore_as
@@ -473,6 +491,12 @@ jobs:
             linux_data::tests::files_reservation_pins_the_original_root_identity
             linux_data::tests::files_reservation_migrates_legacy_device_binding_to_stable_data_identity
             linux_data::tests::files_root_does_not_reassign_nonempty_legacy_storage
+            files_root::tests::durable_entry_id_survives_rename_and_reopen_without_aliasing_a_copy
+            files_root::tests::concurrent_legacy_entry_reads_publish_one_durable_id
+            files_root::tests::files_search_index_lock_is_shared_across_independent_owner_views
+            files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
+            files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
+            linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length
           )
           owner_root_log="$owner_test_dir/root-test.log"
           owner_root_failed=0
@@ -487,7 +511,7 @@ jobs:
               --manifest-path crates/nagi-profile-volume-owner/Cargo.toml \
               --lockfile-path "$owner_lock" --locked --offline \
               --target x86_64-unknown-linux-gnu --lib -- \
-              --exact "${owner_root_tests[@]}" | tee "$owner_root_log" || owner_root_failed=1
+              --include-ignored --exact "${owner_root_tests[@]}" | tee "$owner_root_log" || owner_root_failed=1
           printf '### Root-owned profile storage regressions\n\n' >> "$GITHUB_STEP_SUMMARY"
           for selector in "${owner_root_tests[@]}"; do
             if [[ $(grep -Fxc "test $selector ... ok" "$owner_root_log") == 1 ]]; then
@@ -611,6 +635,11 @@ jobs:
         run: |
           cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
             --test package_trust release_index_bootstrap_recovers_staging_without_resetting_used_store -- --exact
+          selector=linux_package_persistence::tests::boot_reclaim_can_retry_after_rejecting_an_untrusted_orphan
+          output=$(cargo +nightly-2025-08-01 test --locked --manifest-path user/nagi-init-package-provider/Cargo.toml \
+            --lib -- --exact "$selector")
+          printf '%s\n' "$output"
+          grep -Fx "test $selector ... ok" <<< "$output"
       - name: Regression tests for Task24 release gate validation
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/linux-boot -p 'test_task24_release_gate.py' -v
       - name: Test owner-side signing with disposable keys
@@ -634,7 +663,7 @@ jobs:
           printf '%s\n' "$output"
           grep -F 'test desktop_shell_model::tests::focus_cycles_and_only_key_press_activates ... ok' <<< "$output"
           grep -F 'test desktop_shell_model::tests::focus_border_follows_the_selected_tile ... ok' <<< "$output"
-      - name: Test release app owner handoff, channel shutdown, and Escape routing
+      - name: Test release app owner handoff, Escape routing, and Home notices
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/task24-identity-listener-release-target
           RUSTFLAGS: --cfg linux_boot_identity_runtime --cfg linux_boot_owner_registration --cfg linux_task24_owner_co_location --cfg linux_task24_initial_login_runtime
@@ -643,9 +672,18 @@ jobs:
             linux_init::linux_release_desktop::notes_owner::tests::half_closed_notes_peer_cannot_dispatch_buffered_requests \
             linux_init::linux_release_desktop::notes_owner::tests::notes_commit_distinguishes_dispatch_and_reply_outcomes \
             linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests \
+            linux_init::linux_release_desktop::tests::installed_apps_lists_only_current_startable_packages \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::home_startup_keys_are_discarded_before_the_worker_can_receive_them \
-            linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close
+            linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close \
+            linux_init::linux_release_desktop::saved_settings::tests::home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision \
+            settings_store::preferences::tests::the_profile_watch_publishes_only_authorized_committed_values \
+            home_notification::tests::refresh_clears_held_notice_on_expiry_refusal_and_session_end \
+            home_notification::tests::refresh_clears_a_dismissed_projection_before_expiry \
+            home_notification::tests::paints_only_the_desktop_strip_and_clips_to_complete_glyphs \
+            home_notification::tests::revoked_notice_requests_one_repaint_at_the_next_owner_poll \
+            linux_init::linux_release_desktop::tests::cached_home_frame_repaint_erases_revoked_notice_without_changing_child_pixels \
+            home_notification::tests::expiry_requests_repaint_without_waiting_for_another_owner_read
           do
             output=$(cargo +nightly-2025-08-01 test --manifest-path user/nagi-init/Cargo.toml \
               --locked --offline --release --target x86_64-unknown-linux-gnu --no-default-features \
@@ -654,11 +692,14 @@ jobs:
             printf '%s\n' "$output"
             grep -Fx "test $selector ... ok" <<< "$output"
           done
-      - name: Test Settings surface correlation and owner exchange deadline
+      - name: Test Settings product surface and owner channel
         run: |
           for selector in \
+            settings_forgets_held_shift_when_surface_focus_changes \
             initial_frame_uses_desktop_assigned_correlation_id \
-            settings_owner_deadline_applies_across_a_split_reply
+            settings_owner_deadline_applies_across_a_split_reply \
+            profile_choices_survive_reopening_the_settings_owner_channel \
+            product_profile_choices_are_visible_and_operable_with_both_inputs
           do
             output=$(cargo +nightly-2025-08-01 test \
               --manifest-path apps/nagi-settings/Cargo.toml --locked \

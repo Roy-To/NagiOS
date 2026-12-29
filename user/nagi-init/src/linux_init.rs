@@ -90,6 +90,9 @@ mod linux_mount_prerequisites;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_service_lifecycle_log.rs"]
 mod linux_service_lifecycle_log;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux_service_restart_budget.rs"]
+mod linux_service_restart_budget;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use linux_mount_prerequisites::VerifiedDataRoot;
 #[cfg(all(target_arch = "x86_64", feature = "m10-desktop"))]
@@ -172,6 +175,20 @@ compile_error!("PID 1 safety smoke and dev preview smoke must be built separatel
     ))
 ))]
 compile_error!("linux_dev_terminal_session_end is only for the release Desktop");
+
+#[cfg(all(
+    nagi_dev_sdk_sample,
+    not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_release_build,
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))
+))]
+compile_error!(
+    "nagi_dev_sdk_sample is only for the Linux development image with the release Desktop"
+);
 
 const EX_USAGE: u8 = 64;
 const EX_SOFTWARE: u8 = 70;
@@ -2078,6 +2095,8 @@ enum ProcessFilesystemPolicy {
         linux_task24_initial_login_runtime
     ))]
     BrokeredHomeWithOwnerChannel(C3ApplicationHomeChannelPolicy),
+    #[cfg(nagi_dev_sdk_sample)]
+    DevelopmentSdkSample(crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard),
 }
 
 impl ProcessFilesystemPolicy {
@@ -2115,6 +2134,8 @@ impl ProcessFilesystemPolicy {
                 linux_task24_initial_login_runtime
             ))]
             Self::BrokeredHomeWithOwnerChannel(_) => true,
+            #[cfg(nagi_dev_sdk_sample)]
+            Self::DevelopmentSdkSample(_) => true,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2549,7 +2570,17 @@ impl LinuxExecutionIdentity {
         gid: APP_HOME_GID,
     };
 
+    #[cfg(nagi_dev_sdk_sample)]
+    const DEV_SDK_SAMPLE: Self = Self {
+        uid: 65_526,
+        gid: 65_526,
+    };
+
     fn for_application(app_id: nagi_model::AppId) -> Option<Self> {
+        #[cfg(nagi_dev_sdk_sample)]
+        if app_id == nagi_sdk::HELLO_APP_ID {
+            return Some(Self::DEV_SDK_SAMPLE);
+        }
         #[cfg(feature = "linux-home-app")]
         if app_id == nagi_model::AppId::from_identifier(b"org.nagi.home") {
             return Some(Self::APP_HOME);
@@ -4410,8 +4441,11 @@ mod linux_x86_64_process {
         /// The exit code, or the signal that ended the child. A child that
         /// PID 1 had to kill reports the signal.
         #[cfg_attr(
-            not(any(test, feature = "linux-home-app")),
-            expect(dead_code, reason = "only Home's launch reads it")
+            not(any(test, feature = "linux-home-app", nagi_dev_sdk_sample)),
+            expect(
+                dead_code,
+                reason = "only selected release Desktop launch paths read it"
+            )
         )]
         pub(super) fn exit_status(&self) -> ServiceExitStatus {
             self.exit_status
@@ -8854,6 +8888,16 @@ mod linux_x86_64_process {
                     }
                     policy.channel.child_endpoint.as_raw_fd()
                 }
+                #[cfg(nagi_dev_sdk_sample)]
+                ProcessFilesystemPolicy::DevelopmentSdkSample(session) => {
+                    if execution_identity != LinuxExecutionIdentity::DEV_SDK_SAMPLE
+                        || endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
+                        || session.with_live_session_effect(|| ()).is_err()
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    -1
+                }
                 _ => -1,
             };
             let private_filesystem =
@@ -9765,6 +9809,10 @@ where
         ))]
         ProcessFilesystemPolicy::BrokeredHomeWithOwnerChannel(policy) => {
             (policy.app_id(), policy.session_guard())
+        }
+        #[cfg(nagi_dev_sdk_sample)]
+        ProcessFilesystemPolicy::DevelopmentSdkSample(session) => {
+            (nagi_sdk::HELLO_APP_ID, session.clone())
         }
         _ => return Err(BackendError::IdentityRejected),
     };
@@ -15573,7 +15621,7 @@ mod linux_process_resource_tests {
     #[test]
     fn shared_reaper_races_lifecycle_and_idle_wait_with_mixed_out_of_order_children() {
         let _idle_reaper = IdleReaperGuard::start();
-        let first_image = endpoint_writer_elf_with_exit_code(17);
+        let first_image = endpoint_writer_elf_with_exit_code(0);
         let second_image = endpoint_writer_elf_with_exit_code(29);
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
         let first_pid = table
@@ -15588,61 +15636,73 @@ mod linux_process_resource_tests {
                 no_revoke,
             )
             .unwrap();
-        let second_pid = table
-            .spawn(
-                launch_for_service(
-                    "tracked-second",
-                    &second_image,
-                    ProcessEndpointPolicy::InheritedPeerChannel,
-                ),
-                || false,
-                |_| Ok(TEST_RECORD + 1),
-                no_revoke,
-            )
-            .unwrap();
-
         let first_resources = table.take_live_endpoint(first_pid, TEST_RECORD).unwrap();
-        let second_resources = table
-            .take_live_endpoint(second_pid, TEST_RECORD + 1)
-            .unwrap();
         let mut first_endpoint = std::fs::File::from(first_resources.endpoint);
-        let mut second_endpoint = std::fs::File::from(second_resources.endpoint);
         let mut marker = [0u8; 5];
         first_endpoint.read_exact(&mut marker).unwrap();
-        assert_eq!(&marker, b"HELLO");
-        second_endpoint.read_exact(&mut marker).unwrap();
         assert_eq!(&marker, b"HELLO");
 
         let untracked_child = spawn_untracked_child_fixture();
         wait_for_untracked_child_reaped(untracked_child.process_id);
         std::fs::remove_file(untracked_child.executable_path).unwrap();
-        assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
-        assert_eq!(
-            table.live_record(second_pid).copied(),
-            Some(TEST_RECORD + 1)
-        );
 
-        // The second launch exits first while PID-1 idle reaping runs beside
-        // ProcessLifecycle::poll. The ticket must receive its own exact status.
-        second_endpoint.write_all(b"R").unwrap();
-        second_endpoint.read_exact(&mut marker).unwrap();
-        assert_eq!(&marker, b"READY");
-        second_endpoint.write_all(b"Q").unwrap();
-        match wait_for_next_event(&mut table) {
-            LifecycleEvent::ServiceExited {
-                service: "tracked-second",
-                status:
-                    ServiceExitStatus {
-                        exit_code: Some(29),
-                        signal: None,
-                    },
-                required: true,
-            } => {}
-            _ => panic!("out-of-order tracked child status was misrouted"),
+        use super::linux_service_restart_budget::restart_budget::{
+            Decision, RestartBudget, StopReason,
+        };
+        use std::time::Duration;
+
+        let mut budget = RestartBudget::new(Duration::ZERO, 2, Duration::from_secs(5));
+        for (attempt, expected) in [
+            Decision::Restart,
+            Decision::Restart,
+            Decision::Stop(StopReason::Count),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let record = TEST_RECORD + 1 + attempt as u32;
+            let mut optional = launch_for_service(
+                "tracked-second",
+                &second_image,
+                ProcessEndpointPolicy::InheritedPeerChannel,
+            );
+            optional.required = false;
+            let pid = table
+                .spawn(optional, || false, |_| Ok(record), no_revoke)
+                .unwrap();
+            let resources = table.take_live_endpoint(pid, record).unwrap();
+            let mut endpoint = std::fs::File::from(resources.endpoint);
+            endpoint.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"HELLO");
+            endpoint.write_all(b"R").unwrap();
+            endpoint.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"READY");
+            endpoint.write_all(b"Q").unwrap();
+
+            match wait_for_next_event(&mut table) {
+                LifecycleEvent::ServiceExited {
+                    service: "tracked-second",
+                    status:
+                        ServiceExitStatus {
+                            exit_code: Some(29),
+                            signal: None,
+                        },
+                    required: false,
+                } => {}
+                _ => panic!("out-of-order tracked child status was misrouted"),
+            }
+            assert_eq!(table.live_record(pid), None);
+            assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
+            assert_eq!(table.active_len(), 1);
+            let decision = budget.after_crash(Duration::from_secs(attempt as u64 + 1));
+            assert_eq!(decision, expected);
+            if matches!(decision, Decision::Stop(_)) {
+                break;
+            }
         }
-        assert_eq!(table.live_record(first_pid).copied(), Some(TEST_RECORD));
-        assert_eq!(table.active_len(), 1);
-
+        assert!(table.poll(no_revoke).unwrap().is_none());
+        // Prove the required peer still exchanges messages and exits
+        // normally after the optional child's exact nonzero exit.
         first_endpoint.write_all(b"R").unwrap();
         first_endpoint.read_exact(&mut marker).unwrap();
         assert_eq!(&marker, b"READY");
@@ -15652,7 +15712,7 @@ mod linux_process_resource_tests {
                 service: "tracked-first",
                 status:
                     ServiceExitStatus {
-                        exit_code: Some(17),
+                        exit_code: Some(0),
                         signal: None,
                     },
                 required: true,

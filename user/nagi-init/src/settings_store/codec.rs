@@ -12,11 +12,13 @@ const HEADER_BYTES: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 4096;
 const SCHEMA: u64 = 1;
 pub(crate) const NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
+pub(crate) const NOTIFICATION_FOCUS: &str = "notification_focus";
 pub(crate) const MODEL_PREFERENCE: &str = "model_preference";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileChoiceUpdate {
     Notifications(bool),
+    NotificationFocus(bool),
     Model(ModelPreference),
 }
 
@@ -25,6 +27,7 @@ pub(crate) struct SettingsPreferences {
     pub(crate) locale: Locale,
     pub(crate) theme: ThemeMode,
     pub(crate) notifications_enabled: Option<bool>,
+    pub(crate) notification_focus: bool,
     pub(crate) model_preference: Option<ModelPreference>,
     unknown: Map<String, Value>,
 }
@@ -34,6 +37,7 @@ pub(crate) enum DecodeError {
     Corrupt,
     UnsupportedSchema(u64),
     InvalidNotificationsEnabled,
+    InvalidNotificationFocus,
     InvalidModelPreference,
     PayloadTooLarge,
     RevisionExhausted,
@@ -94,6 +98,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DecodedSettings<'_>, DecodeError> {
                 .ok_or(DecodeError::InvalidNotificationsEnabled)
         })
         .transpose()?;
+    let notification_focus = unknown
+        .get(NOTIFICATION_FOCUS)
+        .map(|value| value.as_bool().ok_or(DecodeError::InvalidNotificationFocus))
+        .transpose()?
+        .unwrap_or(false);
     let model_preference = unknown
         .get(MODEL_PREFERENCE)
         .map(|value| match value.as_str() {
@@ -109,6 +118,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<DecodedSettings<'_>, DecodeError> {
             locale: locale.unwrap_or(Locale::EnUs),
             theme: theme.unwrap_or(ThemeMode::Light),
             notifications_enabled,
+            notification_focus,
             model_preference,
             unknown,
         },
@@ -165,6 +175,9 @@ pub(crate) fn encode_update(
         Some(ProfileChoiceUpdate::Notifications(enabled)) => {
             fields.insert(NOTIFICATIONS_ENABLED.into(), Value::from(enabled));
         }
+        Some(ProfileChoiceUpdate::NotificationFocus(enabled)) => {
+            fields.insert(NOTIFICATION_FOCUS.into(), Value::from(enabled));
+        }
         Some(ProfileChoiceUpdate::Model(preference)) => {
             let token = match preference {
                 ModelPreference::Automatic => "automatic",
@@ -179,7 +192,10 @@ pub(crate) fn encode_update(
     Ok((revision, encode_container(revision, &payload)?))
 }
 
-fn encode_container(revision: NonZeroU64, payload: &[u8]) -> Result<Vec<u8>, DecodeError> {
+pub(super) fn encode_container(
+    revision: NonZeroU64,
+    payload: &[u8],
+) -> Result<Vec<u8>, DecodeError> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(DecodeError::PayloadTooLarge);
     }

@@ -1,15 +1,18 @@
 use crate::{
     Actor, CancellationToken, CapabilityAuthorizer, CapabilityRequest, CapabilityRight,
-    ConfirmationChallenge, EntryKind, FileEntry, FileName, FilesError, FilesErrorKind,
-    FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection, ListingPage,
-    Location, OperationIntent, OperationKind, PermissionDecision, ProviderAvailability, ResourceId,
-    Reversibility, TransactionId, TrashEntry,
+    ConfirmationChallenge, DurableResourceId, EntryKind, FileEntry, FileName, FilesError,
+    FilesErrorKind, FilesOperationScopeToken, FilesystemProvider, ListingCursor, ListingDirection,
+    ListingPage, Location, OperationIntent, OperationKind, PermissionDecision,
+    ProviderAvailability, ResourceId, Reversibility, TransactionId, TrashEntry,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_CONFIRMATIONS: usize = 1024;
+
+type SearchEntryRead<'a> =
+    dyn Fn(&Location, Option<DurableResourceId>) -> Result<FileEntry, FilesError> + 'a;
 
 struct CopyControl<'a> {
     cancellation: &'a CancellationToken,
@@ -236,16 +239,15 @@ where
     pub(crate) fn visit_search_entries(
         &mut self,
         location: &Location,
-        mut visit: impl FnMut(
-            FileEntry,
-            &dyn Fn(&Location) -> Result<FileEntry, FilesError>,
-        ) -> Result<(), FilesError>,
+        mut visit: impl FnMut(FileEntry, &SearchEntryRead<'_>) -> Result<(), FilesError>,
     ) -> Result<(), FilesError> {
         self.with_operation(|service| {
             service.ensure_available()?;
             service.authorize(CapabilityRight::Enumerate, location)?;
             service.provider.visit_entries(location, &mut |entry| {
-                visit(entry, &|child| service.metadata(child))
+                visit(entry, &|child, hint| {
+                    service.metadata_with_index_hint(child, hint)
+                })
             })
         })
     }
@@ -280,8 +282,85 @@ where
         self.with_operation(|service| service.metadata(location))
     }
 
+    /// Get the current entry and its durable reference under one Read
+    /// authorization. This is a fresh observation, never a conversion of an
+    /// earlier FileEntry or its transient resource key.
+    pub fn observe_durable_resource(
+        &mut self,
+        location: &Location,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.observe_durable_resource(location)
+        })
+    }
+
+    /// Assign or read the identity only if the selected entry still matches
+    /// the authorized listing. The owner performs that check at the open.
+    pub(crate) fn observe_current_durable_resource(
+        &mut self,
+        start: &Location,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize_search_path(start, location)?;
+            service.provider.observe_current_durable_resource(location, expected)
+        })
+    }
+
+    /// Recheck Read authority and compare an existing durable identity. An
+    /// unrelated entry at the supplied location cannot receive an ID here.
+    pub fn verify_durable_resource(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
+    /// Resolve a previously shown search result under the current Files
+    /// owner scope. The caller supplies the location from its own delivered
+    /// results and must hold the existing live caller authorization.
+    pub fn resolve_durable_search_hit(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize_search_path(&Location::root(), location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
     pub fn read_file(&mut self, location: &Location) -> Result<Vec<u8>, FilesError> {
         self.with_operation(|service| service.read_file(location))
+    }
+
+    /// Read a bounded preview after reauthorizing the location and matching
+    /// the durable identity on the descriptor that supplies the bytes.
+    pub fn read_durable_file(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<Vec<u8>, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            let contents = service.provider.read_file_for_durable_resource(
+                location,
+                id,
+                crate::MAX_PREVIEW_BYTES,
+            )?;
+            bounded_preview(contents, location)
+        })
     }
 
     pub fn write_file(
@@ -534,8 +613,21 @@ where
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
+        self.metadata_with_index_hint(location, None)
+    }
+
+    fn metadata_with_index_hint(
+        &self,
+        location: &Location,
+        hint: Option<DurableResourceId>,
+    ) -> Result<FileEntry, FilesError> {
         self.ensure_available()?;
         self.authorize(CapabilityRight::Read, location)?;
+        if let Some(id) = hint {
+            if let Ok(entry) = self.provider.verify_durable_resource(location, id) {
+                return Ok(entry);
+            }
+        }
         self.provider.metadata(location)
     }
 
@@ -1189,6 +1281,25 @@ where
         }
     }
 
+    fn authorize_search_path(
+        &self,
+        start: &Location,
+        location: &Location,
+    ) -> Result<(), FilesError> {
+        if location == start || !location.is_within(start) {
+            return Err(FilesError::new(FilesErrorKind::InvalidLocation).at(location.clone()));
+        }
+        let mut ancestor = location.parent();
+        while let Some(directory) = ancestor {
+            self.authorize(CapabilityRight::Enumerate, &directory)?;
+            if directory == *start {
+                break;
+            }
+            ancestor = directory.parent();
+        }
+        self.authorize(CapabilityRight::Read, location)
+    }
+
     fn ensure_available(&self) -> Result<(), FilesError> {
         match self.provider.availability() {
             ProviderAvailability::Available => Ok(()),
@@ -1220,6 +1331,14 @@ where
     fn checkpoint_before(&mut self, intent: &OperationIntent) -> HookStatus {
         if intent.reversibility != Reversibility::Reversible {
             return HookStatus::NotApplicable;
+        }
+        // Workspace membership is restored by the Workspace owner. A Files
+        // snapshot contains file bytes and cannot recover the prior membership.
+        if matches!(
+            intent.kind,
+            OperationKind::AddToWorkspace | OperationKind::RemoveFromWorkspace
+        ) {
+            return HookStatus::Unavailable;
         }
         if self.checkpoint.is_none() {
             return HookStatus::Unavailable;
@@ -1400,6 +1519,78 @@ fn available_copy_name(original: &FileName, entries: &[FileEntry]) -> Result<Fil
 mod tests {
     use super::*;
     use crate::{CapabilityGrant, CapabilitySet, InMemoryProvider};
+
+    #[test]
+    fn durable_observation_checks_read_authority_before_provider_lookup() {
+        let mut provider = InMemoryProvider::new();
+        let location = Location::parse("report.txt").unwrap();
+        let observed = provider.insert_file(&location, b"report").unwrap();
+        let mut service = FilesService::new(provider, CapabilitySet::from_grants([]));
+        assert_eq!(
+            service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .verify_durable_resource(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .read_durable_file(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        service
+            .authorizer
+            .grant(CapabilityGrant::allow(location.clone(), CapabilityRight::Read));
+        assert_eq!(
+            service.observe_durable_resource(&location).unwrap_err().kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        service.authorizer.grant(CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        ));
+        assert_eq!(
+            service
+                .observe_current_durable_resource(&Location::root(), &location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+    }
 
     fn trash_confirmation_fixture() -> (FilesService<InMemoryProvider, CapabilitySet>, TrashEntry) {
         let mut service = FilesService::new(

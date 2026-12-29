@@ -535,6 +535,22 @@ impl SearchScreen {
         true
     }
 
+    /// A click on a drawn tab uses the same category and focus as the keyboard.
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn select_drawn_category(&mut self, category: Option<SearchCategory>) {
+        self.set_category(category);
+        self.categories_focused = true;
+        self.settle_focus();
+    }
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn focus_search_field(&mut self, caret: usize) -> bool {
+        debug_assert!(self.query.is_char_boundary(caret));
+        let focus_changed = std::mem::take(&mut self.categories_focused);
+        let caret_changed = std::mem::replace(&mut self.caret, caret) != caret;
+        focus_changed || caret_changed
+    }
+
     pub fn selected_result(&self) -> Option<&SearchResult> {
         self.selected.and_then(|index| self.visible().nth(index))
     }

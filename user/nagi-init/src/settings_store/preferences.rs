@@ -208,6 +208,12 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         Ok(self.changes.snapshot())
     }
 
+    /// Use only after a successful authorized refresh, so the focus value
+    /// and notification preference describe the same observed Profile.
+    pub(crate) fn observed_notification_focus(&self) -> Result<bool, PreferencesError> {
+        self.store.observed_notification_focus()
+    }
+
     pub(crate) fn changes_since(&mut self, cursor: Cursor) -> Result<Changes, PreferencesError> {
         self.refresh_preferences()?;
         Ok(self.changes.changes_since(cursor))
@@ -228,10 +234,18 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         let read = self.store.reload()?;
         let effective = self.store.observed_profile_settings(self.fallback_locale)?;
         let revision = self.store.observed_storage_revision();
+        // A fallback language cannot confirm a queued write. Replay only
+        // when the owner's newest snapshot supplies the same stored language.
+        let confirmed = match read {
+            ReadPreferences::Restored {
+                preferences,
+                invalid_locale: false,
+                ..
+            } => self.confirmed_sequence(commits, revision, preferences.locale)?,
+            _ => None,
+        };
         let mut fallback_locale = self.fallback_locale;
-        let changes = if let Some((sequence, last_locale)) =
-            self.confirmed_sequence(commits, revision)?
-        {
+        let changes = if let Some((sequence, last_locale)) = confirmed {
             fallback_locale = last_locale;
             sequence
                 .into_iter()
@@ -267,8 +281,12 @@ impl<S: SettingsSnapshotScope> ProfileSettingsWatch<S> {
         &self,
         commits: &[ConfirmedSettingsCommit],
         final_revision: u64,
+        saved_locale: Locale,
     ) -> Result<Option<(Vec<Settings>, Locale)>, PreferencesError> {
-        if commits.is_empty() {
+        if !commits
+            .last()
+            .is_some_and(|commit| commit.locale == Some(saved_locale))
+        {
             return Ok(None);
         }
         let mut revision = self.storage_revision;
@@ -373,16 +391,7 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
         &self,
         fallback_locale: Locale,
     ) -> Result<Settings, PreferencesError> {
-        let (_, snapshot) = self
-            .observed
-            .current
-            .as_ref()
-            .ok_or(PreferencesError::ReloadRequired)?;
-        let saved = snapshot
-            .as_ref()
-            .map(|value| decode(&value.bytes))
-            .transpose()
-            .map_err(PreferencesError::Invalid)?;
+        let saved = self.observed_payload()?;
         let locale = saved
             .as_ref()
             .filter(|value| !value.invalid_locale)
@@ -397,6 +406,27 @@ impl<S: SettingsSnapshotScope> SettingsStore<S> {
                 .and_then(|value| value.preferences.model_preference)
                 .unwrap_or(ModelPreference::Automatic),
         })
+    }
+
+    pub(crate) fn observed_notification_focus(&self) -> Result<bool, PreferencesError> {
+        Ok(self
+            .observed_payload()?
+            .is_some_and(|value| value.preferences.notification_focus))
+    }
+
+    fn observed_payload(
+        &self,
+    ) -> Result<Option<super::codec::DecodedSettings<'_>>, PreferencesError> {
+        let (_, snapshot) = self
+            .observed
+            .current
+            .as_ref()
+            .ok_or(PreferencesError::ReloadRequired)?;
+        snapshot
+            .as_ref()
+            .map(|value| decode(&value.bytes))
+            .transpose()
+            .map_err(PreferencesError::Invalid)
     }
 
     // A missing object precedes the first persisted revision (1). Callers use

@@ -364,6 +364,46 @@ fn long_titles_are_marked_and_narrow_surfaces_wrap() {
 }
 
 #[test]
+fn compact_home_and_search_draw_headings_only_when_the_full_title_fits() {
+    for locale in LOCALES {
+        let home = crate::HomeScreen::new(locale).frame();
+        let search = SearchScreen::new(locale).frame();
+        let home_width = (2 * MARGIN + width_of(&home.title)) as u16;
+        let search_width = (2 * MARGIN + width_of(&search.title)) as u16;
+        for (title, full, compact) in [
+            (
+                &home.title,
+                draw_home(&home, home_width, 200),
+                draw_home(&home, home_width - MARGIN as u16, 200),
+            ),
+            (
+                &search.title,
+                draw(&search, search_width, 200),
+                draw(&search, search_width - MARGIN as u16, 200),
+            ),
+        ] {
+            assert!(readable_at(
+                &full,
+                title,
+                rgba(ColorRole::TextPrimary),
+                MARGIN,
+                7,
+            ));
+            let right = i32::from(compact.width);
+            for y in 7..7 + GLYPH_HEIGHT {
+                for x in right - MARGIN..right {
+                    assert_eq!(
+                        pixel(&compact, x, y),
+                        Some(rgba(ColorRole::Canvas)),
+                        "{locale:?} {title:?} title ink outside its column at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn small_surfaces_never_draw_half_a_line() {
     for locale in LOCALES {
         let mut screen = answered(
@@ -450,6 +490,33 @@ fn truncation_keeps_the_text_inside_the_assigned_width() {
             );
         }
         assert_eq!(shortened(value, width_of(value)), value);
+    }
+}
+
+#[test]
+fn search_status_keeps_only_complete_glyph_cells() {
+    for status in ["A", "検"] {
+        let mut frame = SearchScreen::new(Locale::EnUs).frame();
+        frame.title = "Search".into();
+        frame.status = status.into();
+        frame.keys.clear();
+        let glyph_width = width_of(status);
+
+        let clipped = draw(&frame, (2 * MARGIN + glyph_width - 1) as u16, 80);
+        let status_start = ((FIELD_HEIGHT + 4) * i32::from(clipped.width) * 4) as usize;
+        let status_end = status_start + GLYPH_HEIGHT as usize * usize::from(clipped.width) * 4;
+        assert!(
+            clipped.rgba8[status_start..status_end]
+                .chunks_exact(4)
+                .all(|pixel| pixel == rgba(ColorRole::Canvas)),
+            "status drew without room for its glyph cell: {status}"
+        );
+
+        let exact = draw(&frame, (2 * MARGIN + glyph_width) as u16, 80);
+        assert!(
+            find(&exact, status, ColorRole::TextSecondary).is_some(),
+            "{status}"
+        );
     }
 }
 

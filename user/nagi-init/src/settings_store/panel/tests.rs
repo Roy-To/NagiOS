@@ -101,11 +101,9 @@ fn keyboard_cycles_and_only_requests_a_change() {
 
 #[test]
 fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
-    use nagi_settings_watch_contract::Language;
-
     let mut panel = SettingsPanel::new(INITIAL);
-    panel.show_profile_choices(Some(Settings {
-        language: Language::EnUs,
+    panel.show_profile_choices(Some(ProfileChoices {
+        notification_focus: false,
         notifications: false,
         model: ModelPreference::Automatic,
     }));
@@ -123,6 +121,7 @@ fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
         [
             "settings.profile.notifications-off",
             "settings.profile.model-automatic",
+            "settings.profile.notification-focus-off",
             "settings.profile.back",
         ],
     );
@@ -134,13 +133,30 @@ fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
         panel.on_primary_pointer_button(20, 45),
         SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::Model(ModelPreference::Standard))
     );
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 65),
+        SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::NotificationFocus(true))
+    );
+    panel.show_profile_choices(Some(ProfileChoices {
+        notification_focus: true,
+        notifications: true,
+        model: ModelPreference::Standard,
+    }));
+    assert_eq!(
+        panel.visible_rows().nth(2).unwrap().0,
+        "settings.profile.notification-focus-on"
+    );
+    assert_eq!(
+        panel.on_key(press(INPUT_KEY_ENTER)),
+        SettingsAction::SaveProfileChoice(ProfileChoiceUpdate::NotificationFocus(false))
+    );
     panel.show_save_error(SettingsStatus::ReloadRequired);
     assert_eq!(
         panel.on_key(press(INPUT_KEY_ENTER)),
         SettingsAction::Ignored
     );
     assert_eq!(
-        panel.on_primary_pointer_button(20, 65),
+        panel.on_primary_pointer_button(20, 85),
         SettingsAction::Redraw
     );
     assert_eq!(
@@ -148,6 +164,38 @@ fn profile_page_uses_typed_choices_and_keeps_existing_rows_in_place() {
         SettingsAction::Close
     );
     assert_eq!(panel.on_key(press(INPUT_KEY_ESCAPE)), SettingsAction::Close);
+}
+
+#[test]
+fn settings_focus_wraps_within_currently_visible_rows() {
+    let mut panel = SettingsPanel::new(INITIAL);
+    let choices = ProfileChoices {
+        notification_focus: false,
+        notifications: false,
+        model: ModelPreference::Automatic,
+    };
+    assert_eq!(panel.on_key(press(INPUT_KEY_UP)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 6);
+    assert_eq!(panel.on_key(press(INPUT_KEY_TAB)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 0);
+
+    panel.show_profile_choices(Some(choices));
+    assert_eq!(panel.on_key(press(INPUT_KEY_UP)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 7);
+    assert_eq!(panel.on_key(press(INPUT_KEY_ENTER)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 0);
+    assert_eq!(panel.on_key(press(INPUT_KEY_UP)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), panel.rows().len() - 1);
+    assert_eq!(panel.on_key(press(INPUT_KEY_ENTER)), SettingsAction::Redraw);
+    assert_eq!(panel.focus(), 7);
+
+    panel.show_profile_choices(None);
+    assert_eq!(panel.focus(), 6);
+    assert_eq!(
+        panel.on_primary_pointer_button(20, 165),
+        SettingsAction::Ignored
+    );
+    assert_eq!(panel.on_key(press(INPUT_KEY_ENTER)), SettingsAction::Close);
 }
 
 #[test]

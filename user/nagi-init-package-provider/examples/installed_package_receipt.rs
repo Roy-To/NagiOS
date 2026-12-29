@@ -6,7 +6,7 @@ mod host {
         linux_package_persistence::LinuxInstalledPackagePersistence,
         package_trust::{OwnedPackageInventorySnapshot, PackageServiceSessionOwner},
     };
-    use nagi_package::{InstallPolicy, PackageView};
+    use nagi_package::{InstallPolicy, PackageView, MAX_SLOTS};
     use sha2::{Digest, Sha256};
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -49,6 +49,7 @@ mod host {
         owner_uid: u32,
         trusted_public_key: &[u8; 32],
         expected_identifier: &str,
+        expected_count: Option<usize>,
     ) -> Result<Receipt, String> {
         let directory = File::open(store_path).map_err(|error| format!("open store: {error}"))?;
         let storage =
@@ -71,6 +72,20 @@ mod host {
         let inventory = owner
             .capture_for_system_service(&package, expected_identifier.as_bytes())
             .map_err(|error| format!("verify installed generation: {error:?}"))?;
+        if let Some(expected_count) = expected_count {
+            let lease = owner
+                .lease_for_system_service_dispatch(&inventory)
+                .map_err(|error| format!("open verified inventory: {error:?}"))?;
+            let count = lease
+                .inventory()
+                .list_inventory(&mut [None; MAX_SLOTS])
+                .map_err(|error| format!("read verified inventory: {error:?}"))?;
+            if count != expected_count {
+                return Err(
+                    "installed inventory count differs from the requested package set".into(),
+                );
+            }
+        }
         let manifest = PackageView::parse(&package)
             .map_err(|error| format!("parse verified package: {error:?}"))?
             .manifest();
@@ -273,7 +288,11 @@ mod host {
 
             for ((id, version, payload, generation), package) in fixtures.into_iter().zip(&packages)
             {
-                let result = report(&root.0, uid, &public, id).unwrap();
+                let result = report(&root.0, uid, &public, id, Some(fixtures.len())).unwrap();
+                assert_eq!(
+                    report(&root.0, uid, &public, id, Some(1)).err().as_deref(),
+                    Some("installed inventory count differs from the requested package set")
+                );
                 assert_eq!(result.version, version);
                 assert_eq!(result.inventory.manifest_id(), id.as_bytes());
                 assert_eq!(result.inventory.generation(), generation);
@@ -360,7 +379,7 @@ mod host {
                 .unwrap();
             drop(owner);
 
-            let archived = report(&archive, uid, &public, id).unwrap();
+            let archived = report(&archive, uid, &public, id, None).unwrap();
             assert_eq!(archived.inventory.generation(), 1);
             assert_eq!(archived.version, "1.0.0");
             assert_eq!(
@@ -370,18 +389,20 @@ mod host {
             let archived_index = archive.join("package-digest-index.v1");
             let held_index = archive.join("index-not-yet-copied");
             fs::rename(&archived_index, &held_index).unwrap();
-            assert!(report(&archive, uid, &public, id)
+            assert!(report(&archive, uid, &public, id, None)
                 .err()
                 .unwrap()
                 .starts_with("restore verified inventory:"));
             assert!(!archived_index.try_exists().unwrap());
             fs::rename(&held_index, &archived_index).unwrap();
             assert_eq!(
-                report(&archive, uid, &public, id).unwrap().to_string(),
+                report(&archive, uid, &public, id, None)
+                    .unwrap()
+                    .to_string(),
                 archived.to_string()
             );
 
-            let receipt = report(&root.0, uid, &public, id).unwrap();
+            let receipt = report(&root.0, uid, &public, id, None).unwrap();
             assert_eq!(receipt.inventory.generation(), 2);
             assert_eq!(receipt.version, "2.0.0");
             assert_eq!(
@@ -486,7 +507,7 @@ mod host {
             let updated_index = root.0.join("package-digest-index.v1");
             fs::copy(&updated_index, &archived_index).unwrap();
             let copied_index = fs::read(&archived_index).unwrap();
-            assert!(report(&archive, uid, &public, id)
+            assert!(report(&archive, uid, &public, id, None)
                 .err()
                 .unwrap()
                 .starts_with("restore verified inventory:"));
@@ -498,29 +519,44 @@ mod host {
             )
             .unwrap();
             assert_eq!(
-                report(&archive, uid, &public, id).unwrap().to_string(),
+                report(&archive, uid, &public, id, None)
+                    .unwrap()
+                    .to_string(),
                 expected
             );
             fs::rename(&held_index, &archived_index).unwrap();
             assert_eq!(
-                report(&archive, uid, &public, id).unwrap().to_string(),
+                report(&archive, uid, &public, id, None)
+                    .unwrap()
+                    .to_string(),
                 archived.to_string()
             );
 
             let held_blob = root.0.join("pending-copy");
             fs::rename(&current_blob, &held_blob).unwrap();
-            assert!(report(&root.0, uid, &public, id).is_err());
+            assert!(report(&root.0, uid, &public, id, None).is_err());
             fs::rename(held_blob, current_blob).unwrap();
             assert_eq!(
-                report(&root.0, uid, &public, id).unwrap().to_string(),
+                report(&root.0, uid, &public, id, None).unwrap().to_string(),
                 expected
             );
         }
     }
 
     fn receipt_from_arguments(arguments: &[std::ffi::OsString]) -> Result<Receipt, String> {
-        let [store, owner, key, identifier] = arguments else {
-            return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id>".into());
+        let [store, owner, key, identifier, remainder @ ..] = arguments else {
+            return Err("usage: installed_package_receipt <isolated-store> <owner-uid> <public-key-file> <app-id> [expected-count]".into());
+        };
+        let expected_count = match remainder {
+            [] => None,
+            [value] => Some(
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|count| (1..=MAX_SLOTS).contains(count))
+                    .ok_or("invalid expected package count")?,
+            ),
+            _ => return Err("expected at most one inventory count".into()),
         };
         let owner_uid = owner
             .to_str()
@@ -531,7 +567,13 @@ mod host {
             .ok_or("package identifier must be UTF-8")?;
         let key_file = File::open(key).map_err(|error| format!("open public key: {error}"))?;
         let public_key = read_public_key(key_file)?;
-        report(Path::new(store), owner_uid, &public_key, identifier)
+        report(
+            Path::new(store),
+            owner_uid,
+            &public_key,
+            identifier,
+            expected_count,
+        )
     }
 
     fn write_receipt(

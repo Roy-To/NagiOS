@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from build_main_image import newc
 from run_main_image_flow import FlowError
-from run_main_image_longrun import LongRun
+from run_main_image_longrun import LongRun, descriptor_counts
 
 
 class TrendEvidenceTests(unittest.TestCase):
@@ -42,6 +42,29 @@ class TrendEvidenceTests(unittest.TestCase):
 
 
 class SameBootEvidenceTests(unittest.TestCase):
+    def test_descriptor_counts_report_only_categories_and_keep_raced_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for number, target in enumerate((
+                "socket:[123]", "pipe:[456]", "anon_inode:[eventfd]",
+                "anon_inode:[eventpoll]", "anon_inode:kvm-vcpu",
+                "anon_inode:[unknown]", "/private/example", "memfd:fixture",
+            )):
+                (directory / str(number)).symlink_to(target)
+            readlink = Path.readlink
+
+            def read_with_disappeared_entry(path):
+                if path.name == "3":
+                    raise FileNotFoundError()
+                return readlink(path)
+
+            with patch.object(Path, "readlink", read_with_disappeared_entry):
+                self.assertEqual(descriptor_counts(directory), {
+                    "socket": 1, "pipe": 1, "eventfd": 1, "kvm": 1,
+                    "anon_inode_other": 1, "path": 1, "memfd": 1,
+                    "unavailable": 1,
+                })
+
     def test_same_boot_samples_require_a_return_to_the_same_desktop(self):
         for returned in (b"desktop", b"wrong"):
             with self.subTest(returned=returned):
@@ -49,7 +72,7 @@ class SameBootEvidenceTests(unittest.TestCase):
                 guest = Mock(last=b"desktop")
                 guest.settle.side_effect = [b"notes", returned] * 12
                 run.start = Mock(return_value=(guest, {}))
-                with patch("run_main_image_longrun.qemu_resources", return_value=(123_456, 21)):
+                with patch("run_main_image_longrun.qemu_resources", return_value=(123_456, {"socket": 21})):
                     if returned == b"desktop":
                         run.same_boot_part()
                         self.assertTrue(run.checks["host QEMU RSS is bounded within one boot"])
@@ -76,23 +99,46 @@ class SameBootEvidenceTests(unittest.TestCase):
                 run.start = Mock(return_value=(guest, {}))
                 counts = [31] * 9 + late
                 with patch("run_main_image_longrun.qemu_resources",
-                           side_effect=[(100, count) for count in counts]):
+                           side_effect=[(100, {"socket": count}) for count in counts]):
                     run.same_boot_part()
                 self.assertIs(run.checks["host QEMU descriptors return to their baseline"],
                               expected)
                 self.assertEqual([sample["open_fds"] for sample in run.same_boot_samples],
                                  counts)
+                self.assertEqual(run.same_boot_samples[-1]["fd_kinds"], {"socket": late[-1]})
 
     def test_growth_in_one_process_is_reported_separately(self):
         run = LongRun(Path("unused"), Path("unused"), "en", 11)
         guest = Mock(last=b"desktop")
         guest.settle.side_effect = [b"notes", b"desktop"] * 12
         run.start = Mock(return_value=(guest, {}))
-        samples = [(100, 20)] * 8 + [(135, 20)] * 4 + [(135, 21)]
+        samples = [(100, {"pipe": 20})] * 8 + [(135, {"pipe": 20})] * 4
+        samples.append((135, {"pipe": 20, "socket": 1}))
         with patch("run_main_image_longrun.qemu_resources", side_effect=samples):
             run.same_boot_part()
         self.assertFalse(run.checks["host QEMU RSS is bounded within one boot"])
         self.assertFalse(run.checks["host QEMU descriptors return to their baseline"])
+
+    def test_descriptor_kind_changes_can_be_visible_with_a_stable_total(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 1)
+        guest = Mock(last=b"desktop")
+        guest.settle.side_effect = [b"app", b"desktop"] * 12
+        run.start = Mock(return_value=(guest, {}))
+        samples = ([(100, {"pipe": 2, "socket": 1})] * 9
+                   + [(100, {"pipe": 1, "socket": 2})] * 4)
+        with patch("run_main_image_longrun.qemu_resources", side_effect=samples):
+            run.same_boot_part()
+        self.assertTrue(run.checks["host QEMU descriptors return to their baseline"])
+        self.assertEqual(run.same_boot_descriptor_trends(), {
+            "pipe": {"early_median": 2, "late_counts": [1, 1, 1, 1]},
+            "socket": {"early_median": 1, "late_counts": [2, 2, 2, 2]},
+        })
+
+    def test_descriptor_kind_trends_require_both_complete_windows(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 1)
+        run.same_boot_samples = [{"cycle": cycle, "rss_kib": 100, "open_fds": 1,
+                                  "fd_kinds": {"socket": 1}} for cycle in range(12)]
+        self.assertIsNone(run.same_boot_descriptor_trends())
 
 
 class LongRunBootTests(unittest.TestCase):

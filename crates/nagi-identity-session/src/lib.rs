@@ -16,6 +16,7 @@ extern crate self as nagi_identity_session;
 
 mod capability;
 mod ids;
+mod local_ai;
 mod migration;
 mod model;
 mod service;
@@ -98,6 +99,7 @@ pub use linux_runtime::{
     provision_c1_linux_first_owner_binding,
     provision_c1_linux_first_owner_binding_with_runtime_admission, C1LinuxFirstOwnerProvisionError,
 };
+pub use local_ai::LocalAiRequestSession;
 pub use migration::{
     decode_snapshot_with_migration, IdentitySnapshotMigrator, MigrationFailure,
     NoIdentitySnapshotMigrator,

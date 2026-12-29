@@ -101,14 +101,16 @@ pub(crate) fn draw_home_with_targets(
         .cloned()
         .collect();
     let all_keys = wrap_keys(&all_keys, text_width);
+    let title_fits = width_of(&frame.title) <= text_width;
+    let title_height = if title_fits { 18 } else { 0 };
     let show_search_entry = !frame.search_key.is_empty()
         && width_of(&frame.search_key) <= text_width
-        && 18 + needed + height_of(&all_keys) <= surface_height;
+        && title_height + needed + height_of(&all_keys) <= surface_height;
     if show_search_entry {
         keys = all_keys;
     }
     let keys_height = height_of(&keys);
-    let show_title = 18 + needed + keys_height <= surface_height;
+    let show_title = title_fits && title_height + needed + keys_height <= surface_height;
     let show_keys = needed + keys_height <= surface_height;
 
     let mut y = 2;

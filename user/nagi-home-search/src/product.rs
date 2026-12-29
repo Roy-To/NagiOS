@@ -24,11 +24,12 @@ use crate::registry::{
     AppAvailability, AppDescriptor, AppSearchProvider, IconMetadata, RegistrySnapshot,
 };
 use crate::search::{
-    ProviderDescriptor, ProviderError, ProviderId, SearchAction, SearchCandidate, SearchCategory,
-    SearchIdentity, SearchProvider, SearchQuery, SearchText,
+    normalize_search_text, ProviderDescriptor, ProviderError, ProviderId, SearchAction,
+    SearchCandidate, SearchCategory, SearchIdentity, SearchProvider, SearchQuery, SearchText,
 };
 use crate::surface::{
-    draw_home_with_targets, draw_with_targets, FooterTarget, RowTarget, SearchImage,
+    draw_home_with_targets, draw_with_targets, CategoryTarget, FooterTarget, RowTarget,
+    SearchFieldTarget, SearchImage,
 };
 use crate::{
     ActionAvailability, AppRegistry, CapabilityContext, CapabilityId, HomeController,
@@ -335,9 +336,12 @@ fn drive(
 }
 
 fn is_activity_query(query: &str, locale: Locale) -> bool {
-    let query = query.trim();
-    query.eq_ignore_ascii_case("activity")
-        || query == LocalizationCatalog.resolve("search.category.activity", locale)
+    let query = normalize_search_text(query);
+    query == "activity"
+        || query
+            == normalize_search_text(
+                &LocalizationCatalog.resolve("search.category.activity", locale),
+            )
 }
 
 struct LatestActivity {
@@ -404,6 +408,8 @@ struct Session {
     /// Search while it covers Home.
     search: Option<SearchScreen>,
     search_targets: Vec<RowTarget<u64>>,
+    category_targets: Vec<CategoryTarget>,
+    search_field_target: Option<SearchFieldTarget>,
     reload_due: bool,
     search_due: bool,
     draw_due: bool,
@@ -449,6 +455,8 @@ impl Session {
             wheel: VerticalWheel::default(),
             search: None,
             search_targets: Vec::new(),
+            category_targets: Vec::new(),
+            search_field_target: None,
             reload_due: true,
             search_due: false,
             draw_due: true,
@@ -459,7 +467,10 @@ impl Session {
 
     /// Does what the last keys asked for and returns the new picture, if any.
     fn settle(&mut self) -> Option<SearchImage> {
-        if std::mem::take(&mut self.reload_due)
+        // The owner channel handles one request at a time. Keep a retry
+        // queued while an earlier operation still has an answer outstanding.
+        if !self.owner.as_ref().is_some_and(OwnerLink::is_waiting)
+            && std::mem::take(&mut self.reload_due)
             && !self.owner.as_mut().is_some_and(OwnerLink::ask_for_apps)
         {
             self.read_apps();
@@ -489,10 +500,11 @@ impl Session {
                 let selected = frame.rows.iter().any(|row| row.selected);
                 self.home_targets.clear();
                 let close_label = LocalizationCatalog.resolve("search.key_close", self.locale);
-                let (image, targets, footer) =
-                    draw_with_targets(&frame, width, height, Some(&close_label));
-                self.search_targets = targets;
-                self.footer_target = footer;
+                let (image, targets) = draw_with_targets(&frame, width, height, Some(&close_label));
+                self.search_targets = targets.rows;
+                self.category_targets = targets.categories;
+                self.search_field_target = targets.field;
+                self.footer_target = targets.footer;
                 (image, selected)
             }
             None => {
@@ -500,6 +512,8 @@ impl Session {
                 let selected = frame.rows.iter().any(|row| row.selected);
                 let (image, targets, footer) = draw_home_with_targets(&frame, width, height);
                 self.search_targets.clear();
+                self.category_targets.clear();
+                self.search_field_target = None;
                 self.home_targets = targets;
                 self.footer_target = footer;
                 (image, selected)
@@ -658,6 +672,21 @@ impl Session {
                 } else {
                     self.apply_to_home(Press::Navigation(KeyCode::Tab))
                 };
+            }
+            if let Some(search) = self.search.as_mut() {
+                if let Some(caret) = self
+                    .search_field_target
+                    .as_ref()
+                    .and_then(|field| field.caret_at(search.query(), x, y))
+                {
+                    self.draw_due |= search.focus_search_field(caret);
+                    return None;
+                }
+                if let Some(tab) = self.category_targets.iter().find(|tab| tab.contains(x, y)) {
+                    search.select_drawn_category(tab.category);
+                    self.draw_due = true;
+                    return None;
+                }
             }
             return self.open_clicked_row(x, y);
         }
@@ -823,12 +852,17 @@ mod tests {
         assert!(session.settle().is_none());
         assert!(session.home.frame().rows.is_empty());
 
+        let other_id = "org.nagi.registry-first-fixture";
+        let other_name = "Registry Archive";
         let app_id = "org.nagi.registry-fixture";
         let app_name = "Registry Example";
         end.reply(
             &mut pid_one,
             &HomeResult::Apps {
-                apps: vec![HomeApp::from_manifest(app_id, app_name.as_bytes())],
+                apps: vec![
+                    HomeApp::from_manifest(other_id, other_name.as_bytes()),
+                    HomeApp::from_manifest(app_id, app_name.as_bytes()),
+                ],
             },
         )
         .unwrap();
@@ -836,12 +870,18 @@ mod tests {
         assert!(session.settle().is_some());
 
         let home = session.home.frame();
-        assert_eq!(home.rows.len(), 1);
+        let registered: Vec<_> = home
+            .rows
+            .iter()
+            .map(|row| (row.app_id, row.name.as_str()))
+            .collect();
         assert_eq!(
-            home.rows[0].app_id,
-            AppId::from_identifier(app_id.as_bytes())
+            registered,
+            [
+                (AppId::from_identifier(other_id.as_bytes()), other_name),
+                (AppId::from_identifier(app_id.as_bytes()), app_name),
+            ]
         );
-        assert_eq!(home.rows[0].name, app_name);
 
         assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
         for letter in "registry".chars() {
@@ -849,9 +889,20 @@ mod tests {
         }
         assert!(session.settle().is_some());
         let search = session.search.as_ref().unwrap().frame();
-        assert_eq!(search.rows.len(), 1);
-        assert_eq!(search.rows[0].title, app_name);
-        assert!(search.rows[0].can_open);
+        assert_eq!(search.rows.len(), 2);
+        assert!(search.rows.iter().any(|row| row.title == other_name));
+        assert!(search.rows.iter().any(|row| row.title == app_name));
+        assert!(search.rows.iter().all(|row| row.can_open));
+
+        // Narrow the same query to the second registered app. Opening this
+        // row must use its owner-issued ID, not the first matching app's ID.
+        for letter in " example".chars() {
+            assert_eq!(session.apply_to_search(Press::Text(letter)), None);
+        }
+        assert!(session.settle().is_some());
+        let filtered = session.search.as_ref().unwrap().frame();
+        assert_eq!(filtered.rows.len(), 1);
+        assert_eq!(filtered.rows[0].title, app_name);
 
         assert_eq!(
             session.apply_to_search(Press::Navigation(KeyCode::ArrowDown)),
@@ -873,7 +924,8 @@ mod tests {
         assert!(session.settle().is_some());
         assert!(session.search.is_none());
         let home = session.home.frame();
-        assert!(home.rows[0].selected);
+        assert!(!home.rows[0].selected);
+        assert!(home.rows[1].selected);
         assert_eq!(
             home.status,
             LocalizationCatalog.resolve("home.open_refused", Locale::EnUs)
@@ -900,6 +952,82 @@ mod tests {
         end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
         assert_eq!(receive(&mut session), Some(SessionEnd::Opened));
         assert!(!session.owner.take().unwrap().finish());
+    }
+
+    #[test]
+    fn retrying_the_app_list_waits_for_an_outstanding_activity_reply() {
+        use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+
+        let (home, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (sender, answers) = mpsc::sync_channel(4);
+        let owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut session = Session::new(
+            (640, 480),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut end = OwnerEnd::new();
+        let receive = |session: &mut Session| {
+            let Incoming::Owner(answer) = answers.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected an owner answer");
+            };
+            assert_eq!(session.receive_answer(answer), None);
+        };
+
+        assert!(session.settle().is_none());
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(&mut pid_one, &HomeResult::AppsUnavailable)
+            .unwrap();
+        receive(&mut session);
+        assert!(session.settle().is_some());
+
+        assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+        for letter in "activity".chars() {
+            assert_eq!(session.apply_to_search(Press::Text(letter)), None);
+        }
+        assert!(session.settle().is_some());
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::LatestActivity
+        );
+
+        assert_eq!(
+            session.apply_to_search(Press::Navigation(KeyCode::Escape)),
+            None
+        );
+        assert_eq!(
+            session.apply_to_home(Press::Navigation(KeyCode::Enter)),
+            None
+        );
+        assert!(session.settle().is_some());
+        assert_eq!(
+            session.home.frame().phase,
+            crate::home_screen::HomePhase::Loading
+        );
+        end.reply(&mut pid_one, &HomeResult::NoActivity).unwrap();
+        receive(&mut session);
+
+        assert!(session.settle().is_none());
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![HomeApp::from_manifest(
+                    "org.nagi.registry-fixture",
+                    b"Recovered",
+                )],
+            },
+        )
+        .unwrap();
+        receive(&mut session);
+        assert!(session.settle().is_some());
+        assert_eq!(session.home.frame().rows[0].name, "Recovered");
     }
 
     #[test]
@@ -936,16 +1064,22 @@ mod tests {
         assert!(session.settle().is_some());
 
         assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
-        session.search.as_mut().unwrap().set_query("Activity");
+        session
+            .search
+            .as_mut()
+            .unwrap()
+            .set_query("Ａｃｔｉｖｉｔｙ");
         session.search_due = true;
         assert!(session.settle().is_some());
         assert_eq!(
             end.receive(&mut pid_one).unwrap(),
             HomeOperation::LatestActivity
         );
-        // Leave the Activity query while its answer is still outstanding.
+        // Leave and re-enter the same query before the first answer arrives.
         assert_eq!(session.apply_to_search(Press::Backspace), None);
-        session.search.as_mut().unwrap().set_query("Notes");
+        assert!(!session.is_searching_activity());
+        assert_eq!(session.apply_to_search(Press::Text('ｙ')), None);
+        assert!(session.is_searching_activity());
         assert!(session.settle().is_some());
         end.reply(&mut pid_one, &HomeResult::LatestNotesEdit { event_id: 41 })
             .unwrap();
@@ -959,10 +1093,8 @@ mod tests {
         );
         assert!(session.search.as_ref().unwrap().frame().rows.is_empty());
 
-        session.search.as_mut().unwrap().set_query("Activity");
-        session.search_due = true;
-        session.draw_due = true;
-        assert!(session.settle().is_some());
+        // The old answer did not fill the row. Settling requests a fresh one.
+        assert!(session.settle().is_none());
         assert_eq!(
             end.receive(&mut pid_one).unwrap(),
             HomeOperation::LatestActivity
@@ -1011,8 +1143,12 @@ mod tests {
                 Locale::EnUs,
             )
         };
-        assert_eq!(provider.search(&query("activity")).unwrap().len(), 1);
-        assert!(provider.search(&query("notes")).unwrap().is_empty());
+        for explicit in ["activity", " Ａｃｔｉｖｉｔｙ　"] {
+            assert_eq!(provider.search(&query(explicit)).unwrap().len(), 1);
+        }
+        for ordinary in ["notes", "activity notes", "Ａｃｔｉｖｉｔｙ　ノート"] {
+            assert!(provider.search(&query(ordinary)).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -1138,6 +1274,135 @@ mod tests {
             .rows
             .iter()
             .any(|row| row.selected && row.app_id == refused));
+    }
+
+    #[test]
+    fn clicking_a_drawn_category_filters_results_without_opening_a_row() {
+        use crate::search::{MatchReason, SearchRequestId, SearchResponse, SearchResult};
+        use nagi_model::ObjectId;
+
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            let mut session = Session::new(
+                (320, 200),
+                locale,
+                Arc::new(NoAppList),
+                None,
+                CapabilityContext::default(),
+            );
+            assert!(session.settle().is_some());
+            assert_eq!(session.apply_to_home(Press::Navigation(KeyCode::Tab)), None);
+            let search = session.search.as_mut().unwrap();
+            let request_id = SearchRequestId(1);
+            search.set_query("Plan");
+            search
+                .begin(
+                    request_id,
+                    SearchContext::default(),
+                    CapabilityContext::default(),
+                )
+                .unwrap();
+            let result = |id, category| SearchResult {
+                result_id: id,
+                provider_id: ProviderId::new("example").unwrap(),
+                identity: SearchIdentity::Object(ObjectId(id)),
+                category,
+                title: format!("Plan {id}"),
+                subtitle: None,
+                score: 1,
+                match_reason: MatchReason::TitlePrefix,
+                action: Some(TypedAction::OpenObject {
+                    object_id: ObjectId(id),
+                    app_id: AppId(7),
+                }),
+                action_availability: Some(ActionAvailability::Ready),
+                preview: None,
+                is_fixture: false,
+            };
+            search.receive(
+                request_id,
+                Ok(SearchResponse {
+                    request_id,
+                    results: vec![
+                        result(1, SearchCategory::Files),
+                        result(2, SearchCategory::Notes),
+                    ],
+                    provider_issues: Vec::new(),
+                }),
+            );
+            assert!(session.settle().is_some());
+            assert_eq!(session.search.as_ref().unwrap().frame().rows.len(), 2);
+            let tab = session
+                .category_targets
+                .iter()
+                .find(|tab| tab.category == Some(SearchCategory::Files))
+                .unwrap();
+            let (x, y) = (0..200)
+                .flat_map(|y| (0..320).map(move |x| (x, y)))
+                .find(|&(x, y)| tab.contains(x, y))
+                .expect("drawn Files tab");
+
+            assert_eq!(
+                session.apply(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence: 1,
+                    kind: SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed: true,
+                        x,
+                        y,
+                    },
+                }),
+                None
+            );
+            assert!(session.settle().is_some());
+            let filtered = session.search.as_ref().unwrap().frame();
+            assert!(filtered.categories_focused);
+            assert_eq!(filtered.rows.len(), 1);
+            assert_eq!(filtered.rows[0].category, SearchCategory::Files);
+            assert!(!filtered.rows[0].selected);
+            assert_eq!(filtered.query, "Plan");
+
+            // A pointer selection joins the existing keyboard category navigation.
+            assert_eq!(
+                session.apply_to_search(Press::Navigation(KeyCode::ArrowRight)),
+                None
+            );
+            let filtered = session.search.as_ref().unwrap().frame();
+            assert_eq!(filtered.rows.len(), 1);
+            assert_eq!(filtered.rows[0].category, SearchCategory::Notes);
+            assert!(session.settle().is_some());
+
+            assert_eq!(
+                session.apply(SurfaceInputEvent {
+                    surface_id: 1,
+                    surface_generation: 1,
+                    focus_generation: 1,
+                    sequence: 2,
+                    kind: SurfaceInputKind::PointerButton {
+                        button: 1,
+                        pressed: true,
+                        x: 22,
+                        y: 28,
+                    },
+                }),
+                None
+            );
+            assert!(session.settle().is_some());
+            let focused = session.search.as_ref().unwrap().frame();
+            assert!(!focused.categories_focused);
+            assert_eq!(focused.rows[0].category, SearchCategory::Notes);
+            let last_caret = focused.caret;
+            assert!((1..focused.query.len()).contains(&last_caret));
+            assert_eq!(
+                session.apply_to_search(Press::Navigation(KeyCode::ArrowLeft)),
+                None
+            );
+            let after_left = session.search.as_ref().unwrap().frame();
+            assert_eq!(after_left.caret, last_caret - 1);
+            assert_eq!(after_left.rows[0].category, SearchCategory::Notes);
+        }
     }
 
     #[test]

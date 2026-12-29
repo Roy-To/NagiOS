@@ -1523,6 +1523,52 @@ fn progress_retries_a_cas_conflict_and_rate_limits_after_success() {
 }
 
 #[test]
+fn progress_rate_limit_uses_elapsed_time_near_the_maximum_timestamp() {
+    for (first, expected) in [
+        (u64::MAX - 1, Err(ProgressError::RateLimited)),
+        (u64::MAX - 250, Ok(())),
+    ] {
+        let (scheduler, events, _, _, started, clock) = callback_harness_with_config(
+            Arc::new(InMemoryJobStore::new()),
+            RecoveryPolicy::Idempotent,
+            None,
+            retryable_request(),
+        );
+        let worker = {
+            let scheduler = scheduler.clone();
+            thread::spawn(move || scheduler.dispatch_one())
+        };
+        let handle = started.recv().unwrap();
+        let report = || {
+            handle.command.send(CallbackCommand::Progress).unwrap();
+            handle.result.recv().unwrap()
+        };
+        clock.set(TimestampMillis(first)).unwrap();
+        let initial = report();
+        clock.set(TimestampMillis(u64::MAX)).unwrap();
+        let at_maximum = report();
+        let repeated = report();
+        handle.command.send(CallbackCommand::Finish).unwrap();
+        assert!(worker.join().unwrap().is_ok());
+
+        assert_eq!(initial, Ok(()));
+        assert_eq!(at_maximum, expected);
+        assert_eq!(repeated, Err(ProgressError::RateLimited));
+        let mut expected_times = vec![TimestampMillis(first)];
+        if expected.is_ok() {
+            expected_times.push(TimestampMillis(u64::MAX));
+        }
+        let recorded_times = events
+            .snapshot()
+            .iter()
+            .filter(|event| event.code() == JobEventCode::Progress)
+            .map(JobDiagnosticEvent::timestamp)
+            .collect::<Vec<_>>();
+        assert_eq!(recorded_times, expected_times);
+    }
+}
+
+#[test]
 fn exhausted_progress_cas_retries_do_not_consume_the_attempt_rate_budget() {
     let (store, _, _) = ControlledStore::new();
     let (scheduler, _, _, _, started, _) = callback_harness_with_config(

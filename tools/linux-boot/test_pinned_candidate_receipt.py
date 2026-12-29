@@ -5,6 +5,7 @@ import unittest
 
 from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from pinned_candidate_receipt import begin, complete
+from run_sdk_sample import MARKER, checked_sample
 
 
 BOOT_MEDIA = {
@@ -14,6 +15,116 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_terminal_completion_requires_all_four_same_data_observations(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "terminal_input": True, **pins}
+            begin(path, source, "2" * 40, 123, 1)
+            observations = {
+                locale: {route: {"boot_media": BOOT_MEDIA[route], "input_and_reopen": True}
+                         for route in BOOT_MEDIA}
+                for locale in ("en", "ja")
+            }
+            flow = {"scope": "development_terminal_input", "source": source,
+                    "artifacts": pins, "passed": True, "release_accepted": False,
+                    "observations": observations}
+            for mutate in (
+                lambda data: data["observations"].pop("ja"),
+                lambda data: data["observations"]["ja"].pop("pointer"),
+                lambda data: data["observations"]["en"]["keyboard"].update(input_and_reopen=1),
+                lambda data: data["observations"]["en"]["pointer"].update(boot_media={}),
+                lambda data: data["observations"]["en"]["pointer"].update(private_output="omit"),
+                lambda data: data.update(release_accepted=True),
+            ):
+                bad = json.loads(json.dumps(flow))
+                mutate(bad)
+                with self.assertRaises(ValueError):
+                    complete(path, 123, 1, "success", build, {"terminal": bad}, pins,
+                             terminal_input=True)
+            with self.assertRaises(ValueError):
+                complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                         terminal_input=True, include_home=True)
+            with self.assertRaisesRegex(ValueError, "Terminal input requires its dedicated"):
+                complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                         terminal_input=True, sdk_sample=True)
+
+
+            failed_path = path / "failed"
+            failed_path.mkdir()
+            begin(failed_path, source, "2" * 40, 123, 1)
+            failed = complete(failed_path, 123, 1, "failed", {}, {}, {}, terminal_input=True)
+            self.assertEqual(failed["guest_flows"], {"terminal": False})
+            receipt = complete(path, 123, 1, "success", build, {"terminal": flow}, pins,
+                               terminal_input=True)
+            self.assertEqual(receipt["scope"], "development_terminal_input")
+            self.assertEqual(receipt["terminal_input"], observations)
+            self.assertEqual(receipt["guest_flows"], {"terminal": True})
+
+    def test_sdk_sample_matches_the_exact_stopped_data_and_built_elf(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            installed = {"generation": 8, "version": "0.1.0",
+                         "signed_package_sha256": "b" * 64, "executable_sha256": "c" * 64}
+            line = (f"{MARKER} generation=8 executable_sha256=" + "c" * 64
+                    + " no_undeclared_grant=true retired=true")
+            for lines in ([], [line, line], [line.replace("generation=8", "generation=9")],
+                          [line.replace("c" * 64, "d" * 64)]):
+                with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, "stopped Data generation"):
+                    checked_sample(lines, installed)
+            sample = checked_sample([line], installed)
+            build = {"source": source, "sdk_sample": True,
+                     "sdk_sample_executable_sha256": installed["executable_sha256"], **pins}
+            begin(directory, source, "2" * 40, 130, 1)
+            flow = {"scope": "development_sdk_sample", "source": source, "artifacts": pins,
+                    "boot_media": ["system", "data"], "passed": True, "release_accepted": False,
+                    "sample": sample}
+            for invalid in (dict(flow, sample={**sample, "executable_sha256": "d" * 64}),
+                            dict(flow, sample={**sample, "retired": False}),
+                            dict(flow, sample={**sample, "no_undeclared_grant": False}),
+                            dict(flow, boot_media=["data", "system"]), dict(flow, release_accepted=True)):
+                with self.assertRaises(ValueError):
+                    complete(directory, 130, 1, "success", build, {"sdk-sample": invalid}, pins,
+                             sdk_sample=True)
+            receipt = complete(directory, 130, 1, "success", build, {"sdk-sample": flow}, pins,
+                               sdk_sample=True)
+            self.assertEqual(receipt["guest_flows"], {"sdk-sample": True})
+            self.assertEqual(receipt["sdk_sample"], sample)
+            self.assertFalse(receipt["release_accepted"])
+
+            current = directory / "current"
+            current.mkdir()
+            begin(current, source, "2" * 40, 131, 1)
+            package = {
+                "signed_package_sha256": installed["signed_package_sha256"],
+                "executable_sha256": installed["executable_sha256"],
+            }
+            for records in (
+                None,
+                {},
+                {"hello-nagi-dev.xapp": {**package, "signed_package_sha256": "d" * 64}},
+                {"hello-nagi-dev.xapp": {**package, "executable_sha256": "d" * 64}},
+            ):
+                with self.subTest(records=records), self.assertRaisesRegex(
+                    ValueError, "SDK sample evidence differs from its System build record"
+                ):
+                    complete(current, 131, 1, "success", {**build, "system_packages": records},
+                             {"sdk-sample": flow}, pins, sdk_sample=True)
+                self.assertFalse((current / "completed.json").exists())
+            records = {"hello-nagi-dev.xapp": package}
+            current_receipt = complete(
+                current, 131, 1, "success", {**build, "system_packages": records},
+                {"sdk-sample": flow}, pins, sdk_sample=True,
+            )
+            self.assertEqual(current_receipt["sdk_sample"], receipt["sdk_sample"])
+
     def test_notification_completion_requires_only_the_fixed_public_evidence(self):
         from main_image_evidence import BUNDLE_FILES
 
@@ -265,6 +376,33 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["package_inventory"]["ja"]["same_data_reboot"], inventory)
             self.assertTrue(result["package_bootstrap_recovered"])
             self.assertFalse(result["release_accepted"])
+
+            current = path / "current"
+            current.mkdir()
+            begin(current, source, "2" * 40, 112, 1)
+            packages = {
+                f"{app}.xapp": {"signed_package_sha256": "a" * 64, "executable_sha256": "b" * 64}
+                for app in BASE_APPS
+            }
+            for records in (
+                None,
+                {app: digests for app, digests in packages.items() if app != "notes.xapp"},
+                {**packages, "other.xapp": packages["notes.xapp"]},
+                {**packages, "notes.xapp": {**packages["notes.xapp"], "signed_package_sha256": "c" * 64}},
+                {**packages, "notes.xapp": {**packages["notes.xapp"], "executable_sha256": "c" * 64}},
+            ):
+                with self.subTest(records=records), self.assertRaisesRegex(
+                    ValueError, "package inventory differs from its System build record"
+                ):
+                    complete(current, 112, 1, "success", {**build, "system_packages": records},
+                             flows, pins, package_inventory=True, bootstrap_recovery=True)
+                self.assertFalse((current / "completed.json").exists())
+
+            current_receipt = complete(
+                current, 112, 1, "success", {**build, "system_packages": packages},
+                flows, pins, package_inventory=True, bootstrap_recovery=True,
+            )
+            self.assertEqual(current_receipt["package_inventory"], result["package_inventory"])
 
     def test_incomplete_or_other_attempt_does_not_finish(self):
         with tempfile.TemporaryDirectory() as tmp:

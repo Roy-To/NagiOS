@@ -5,12 +5,12 @@ use nagi_abi::{InputEvent, INPUT_EVENT_KEY};
 
 pub(super) const ESC: u16 = 1;
 const BACKSPACE: u16 = 14;
-const ENTER: u16 = 28;
-const KEYPAD_ENTER: u16 = 96;
+pub(super) const ENTER: u16 = 28;
+pub(super) const KEYPAD_ENTER: u16 = 96;
 const HOME: u16 = 102;
-const UP: u16 = 103;
+pub(super) const UP: u16 = 103;
 const END: u16 = 107;
-const DOWN: u16 = 108;
+pub(super) const DOWN: u16 = 108;
 const DELETE: u16 = 111;
 const C: u16 = 46;
 const D: u16 = 32;
@@ -116,6 +116,11 @@ impl FilesKeys {
         self.name
             .as_ref()
             .map(|edit| (edit.text.as_str(), edit.invalid))
+    }
+
+    pub(crate) fn clear_shift(&mut self) {
+        self.left_shift = false;
+        self.right_shift = false;
     }
 
     /// Whether an open name editor takes this key without submitting it.

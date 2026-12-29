@@ -4,6 +4,8 @@
 //! input device and calls no provider; a host presents the image and passes
 //! key presses to [`SearchScreen::handle_key`](crate::SearchScreen::handle_key).
 
+use std::ops::Range;
+
 use nagi_ui::interaction::ComponentKind;
 use nagi_ui::text::MessageKey;
 use nagi_ui::{
@@ -29,6 +31,7 @@ const GLYPH_HEIGHT: i32 = 9;
 const LINE_PITCH: i32 = GLYPH_HEIGHT + 2;
 const MARGIN: i32 = 8;
 const FIELD_HEIGHT: i32 = 18;
+const FIELD_TEXT_LEFT: i32 = MARGIN + 5;
 /// Two lines of text inside the selection frame.
 const ROW_HEIGHT: i32 = 26;
 /// One line of text inside the frame of the selected category.
@@ -120,12 +123,20 @@ pub fn draw(frame: &SearchFrame, width: u16, height: u16) -> SearchImage {
     draw_with_targets(frame, width, height, None).0
 }
 
+#[derive(Default)]
+pub(crate) struct SearchTargets {
+    pub(crate) rows: Vec<RowTarget<u64>>,
+    pub(crate) categories: Vec<CategoryTarget>,
+    pub(crate) field: Option<SearchFieldTarget>,
+    pub(crate) footer: Option<FooterTarget>,
+}
+
 pub(crate) fn draw_with_targets(
     frame: &SearchFrame,
     width: u16,
     height: u16,
     close_label: Option<&str>,
-) -> (SearchImage, Vec<RowTarget<u64>>, Option<FooterTarget>) {
+) -> (SearchImage, SearchTargets) {
     let mut canvas = Canvas::new(width, height);
     let (surface_width, surface_height) = (i32::from(width), i32::from(height));
     canvas.fill(0, 0, surface_width, surface_height, ColorRole::Canvas);
@@ -139,7 +150,8 @@ pub(crate) fn draw_with_targets(
     let needed = FIELD_HEIGHT + 4 + status_height + list_height;
     let show_strip = strip_fits(&frame.categories, &frame.status, width, height);
     let needed = needed + if show_strip { STRIP_HEIGHT } else { 0 };
-    let (show_title, show_keys) = if 20 + needed + keys_height <= surface_height {
+    let title_fits = width_of(&frame.title) <= text_width;
+    let (show_title, show_keys) = if title_fits && 20 + needed + keys_height <= surface_height {
         (true, true)
     } else {
         (false, needed + keys_height <= surface_height)
@@ -152,13 +164,21 @@ pub(crate) fn draw_with_targets(
     // Typing goes to the field from anywhere, so without a strip on the image
     // the field keeps the focus frame.
     let strip_focused = show_strip && frame.categories_focused;
-    draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
+    let visible_query = draw_field(&mut canvas, frame, field_y, text_width, !strip_focused);
 
     let mut bottom = surface_height;
-    let mut close_target = None;
+    let mut targets = SearchTargets {
+        field: (text_width > 0 && field_y < surface_height).then_some(SearchFieldTarget {
+            top: field_y,
+            bottom: (field_y + FIELD_HEIGHT).min(surface_height),
+            width: text_width,
+            visible_query,
+        }),
+        ..SearchTargets::default()
+    };
     if show_keys {
         bottom -= keys_height;
-        close_target = close_label
+        targets.footer = close_label
             .and_then(|label| draw_footer_button(&mut canvas, &keys, bottom, text_width, label));
         draw_keys(&mut canvas, &keys, bottom);
     }
@@ -166,12 +186,17 @@ pub(crate) fn draw_with_targets(
     let mut y = field_y + FIELD_HEIGHT + 4;
     for line in &status {
         if y + GLYPH_HEIGHT <= bottom {
-            canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
+            canvas.text(
+                MARGIN,
+                y,
+                fitting_start(line, text_width),
+                ColorRole::TextSecondary,
+            );
             y += LINE_PITCH;
         }
     }
     if show_strip {
-        draw_strip(&mut canvas, frame, y, text_width);
+        draw_strip(&mut canvas, frame, y, text_width, &mut targets.categories);
         y += STRIP_HEIGHT;
     }
     // Problems go above the results but leave room for one of them.
@@ -190,9 +215,8 @@ pub(crate) fn draw_with_targets(
         ColorRole::Danger,
     );
     let rows: Vec<_> = frame.rows.iter().map(list_row).collect();
-    let mut targets = Vec::new();
     let shows_selection = draw_rows(&mut canvas, &rows, y, bottom, text_width, |index, top| {
-        targets.push(RowTarget {
+        targets.rows.push(RowTarget {
             id: frame.rows[index].result_id,
             top,
             width: text_width,
@@ -206,11 +230,16 @@ pub(crate) fn draw_with_targets(
             shows_selection,
         },
         targets,
-        close_target,
     )
 }
 
-fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focused: bool) {
+fn draw_field(
+    canvas: &mut Canvas,
+    frame: &SearchFrame,
+    y: i32,
+    width: i32,
+    focused: bool,
+) -> Range<usize> {
     canvas.fill(MARGIN, y, width, FIELD_HEIGHT, ColorRole::Surface);
     let border = if focused {
         ColorRole::Focus
@@ -218,9 +247,9 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focu
         ColorRole::Border
     };
     canvas.frame(MARGIN, y, width, FIELD_HEIGHT, border);
-    let (x, room) = (MARGIN + 5, width - 12);
+    let (x, room) = (FIELD_TEXT_LEFT, width - 12);
     let text_y = y + 5;
-    let (before, after) = around_caret(&frame.query, frame.caret, room);
+    let (caret_offset, before, after) = around_caret(&frame.query, frame.caret, room);
     let caret = x + width_of(before);
     canvas.text(x, text_y, before, ColorRole::TextPrimary);
     canvas.text(caret, text_y, after, ColorRole::TextPrimary);
@@ -231,11 +260,18 @@ fn draw_field(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32, focu
     if focused && room > 0 {
         canvas.fill(caret, y + 4, 1, FIELD_HEIGHT - 8, ColorRole::TextPrimary);
     }
+    (caret_offset - before.len())..(caret_offset + after.len())
 }
 
 /// Draws the categories on one line. Where they do not all fit, the line starts
 /// late enough to show the selected one, and marks tell where the others are.
-fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
+fn draw_strip(
+    canvas: &mut Canvas,
+    frame: &SearchFrame,
+    y: i32,
+    width: i32,
+    targets: &mut Vec<CategoryTarget>,
+) {
     let tabs = &frame.categories;
     let tab_width = |tab: &CategoryTab| width_of(&tab.label) + 2 * TAB_PADDING;
     let selected = tabs.iter().position(|tab| tab.selected).unwrap_or(0);
@@ -277,7 +313,60 @@ fn draw_strip(canvas: &mut Canvas, frame: &SearchFrame, y: i32, width: i32) {
             canvas.frame(x, y, label_width, STRIP_HEIGHT - 2, border);
         }
         canvas.text(x + TAB_PADDING, text_y, &label, color);
+        targets.push(CategoryTarget {
+            category: tab.category,
+            left: x,
+            top: y,
+            width: label_width,
+        });
         x += label_width;
+    }
+}
+
+/// One tab actually drawn in the last Search frame.
+#[cfg_attr(not(all(unix, feature = "linux-product-entry")), allow(dead_code))]
+pub(crate) struct CategoryTarget {
+    pub(crate) category: Option<SearchCategory>,
+    left: i32,
+    top: i32,
+    width: i32,
+}
+
+#[cfg(all(unix, feature = "linux-product-entry"))]
+impl CategoryTarget {
+    pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
+        (self.left..self.left + self.width).contains(&i32::from(x))
+            && (self.top..self.top + STRIP_HEIGHT - 2).contains(&i32::from(y))
+    }
+}
+
+/// The visible bounds of the search field, excluding its surrounding margins.
+#[cfg_attr(not(all(unix, feature = "linux-product-entry")), allow(dead_code))]
+pub(crate) struct SearchFieldTarget {
+    top: i32,
+    bottom: i32,
+    width: i32,
+    visible_query: Range<usize>,
+}
+
+#[cfg(all(unix, feature = "linux-product-entry"))]
+impl SearchFieldTarget {
+    pub(crate) fn caret_at(&self, query: &str, x: u16, y: u16) -> Option<usize> {
+        let (x, y) = (i32::from(x), i32::from(y));
+        if !(MARGIN..MARGIN + self.width).contains(&x) || !(self.top..self.bottom).contains(&y) {
+            return None;
+        }
+
+        let visible = query.get(self.visible_query.clone())?;
+        let mut left = FIELD_TEXT_LEFT;
+        for (offset, character) in visible.char_indices() {
+            let advance = glyph(character).advance;
+            if x < left + advance / 2 {
+                return Some(self.visible_query.start + offset);
+            }
+            left += advance;
+        }
+        Some(self.visible_query.end)
     }
 }
 
@@ -435,8 +524,10 @@ fn row_text_width(width: i32) -> i32 {
 
 fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     let (x, room) = (MARGIN + 5, row_text_width(width));
-    let title = visible_title(row.title, room);
-    if row.selected && title.is_some() {
+    let Some(title) = visible_title(row.title, room) else {
+        return false;
+    };
+    if row.selected {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
     }
@@ -445,12 +536,10 @@ fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     } else {
         ColorRole::TextSecondary
     };
-    if let Some(title) = &title {
-        canvas.text(x, y + 3, title, title_role);
-    }
+    canvas.text(x, y + 3, &title, title_role);
     let detail = shortened(&row.detail, room);
     canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
-    title.is_some()
+    true
 }
 
 /// Break text at spaces, or anywhere in text without them.
@@ -533,15 +622,21 @@ fn fitting_start(value: &str, width: i32) -> &str {
 
 /// The parts of a one-line field to show before and after the caret: as much as
 /// fits, with some of the text after the caret where there is any.
-fn around_caret(text: &str, caret: usize, room: i32) -> (&str, &str) {
+fn around_caret(text: &str, caret: usize, room: i32) -> (usize, &str, &str) {
     let mut caret = caret.min(text.len());
     while !text.is_char_boundary(caret) {
         caret -= 1;
     }
     let (before, after) = text.split_at(caret);
-    let ahead = width_of(after).min(room / 3);
+    let next_advance = after.chars().next().map_or(0, |next| glyph(next).advance);
+    // A wide character may need more than the usual share after the caret.
+    let ahead = if next_advance <= room {
+        width_of(after).min(room / 3).max(next_advance)
+    } else {
+        0
+    };
     let before = fitting_end(before, room - ahead);
-    (before, fitting_start(after, room - width_of(before)))
+    (caret, before, fitting_start(after, room - width_of(before)))
 }
 
 /// The longest end of `value` that fits in `width`.

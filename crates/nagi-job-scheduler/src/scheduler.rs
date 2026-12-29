@@ -1905,7 +1905,7 @@ impl Scheduler {
             let now = progress_scheduler
                 .sample_time()
                 .map_err(|_| ProgressError::ClockUnavailable)?;
-            if last_progress.is_some_and(|last| now.0 < last.0.saturating_add(progress_interval.0))
+            if last_progress.is_some_and(|last| now.0.saturating_sub(last.0) < progress_interval.0)
             {
                 return Err(ProgressError::RateLimited);
             }

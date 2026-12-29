@@ -238,11 +238,41 @@ impl<S: PolicyStore> PermissionEvaluator<S> {
         grant_id: GrantId,
         revoked_at: UnixTimestamp,
     ) -> Result<bool, PolicyStoreError> {
+        self.revoke_matching(grant_id, revoked_at, |_| true)
+    }
+
+    /// Revokes an existing allow only when its principal, capability, and
+    /// scope match the trusted request. The caller must establish the request's
+    /// authority before calling this method.
+    pub fn revoke_exact_allow(
+        &mut self,
+        request: &AccessRequest,
+        grant_id: GrantId,
+        revoked_at: UnixTimestamp,
+    ) -> Result<bool, PolicyStoreError> {
+        if !self.registry.contains(&request.capability) {
+            return Ok(false);
+        }
+        self.revoke_matching(grant_id, revoked_at, |grant| {
+            grant.effect == GrantEffect::Allow
+                && grant.principal == request.principal
+                && grant.capability == request.capability
+                && grant.scope == request.scope
+        })
+    }
+
+    fn revoke_matching(
+        &mut self,
+        grant_id: GrantId,
+        revoked_at: UnixTimestamp,
+        matches_grant: impl FnOnce(&Grant) -> bool,
+    ) -> Result<bool, PolicyStoreError> {
         self.store.transact(|document| {
             let Some(grant) = document.grant_mut(grant_id) else {
                 return Ok(false);
             };
-            if grant.revoked_at.is_some() || revoked_at < grant.granted_at {
+            if !matches_grant(grant) || grant.revoked_at.is_some() || revoked_at < grant.granted_at
+            {
                 return Ok(false);
             }
             grant.revoked_at = Some(revoked_at);
@@ -652,6 +682,70 @@ mod tests {
         assert_eq!(
             evaluator.check(&access, &context(4)).reason(),
             DecisionReason::Revoked
+        );
+    }
+
+    #[test]
+    fn scoped_revocation_only_removes_the_exact_allow() {
+        let mut registered_capabilities = registry();
+        registered_capabilities
+            .register(crate::CapabilityDefinition {
+                id: cap("filesystem.write"),
+                description: "Write selected filesystem resources".into(),
+            })
+            .unwrap();
+        let mut evaluator =
+            PermissionEvaluator::new(registered_capabilities, InMemoryPolicyStore::new());
+        let access = request("app:example.notes", "/data/docs");
+        let now = UnixTimestamp::from_unix_seconds(1);
+        let allow = evaluator
+            .grant(
+                &access,
+                GrantLifetime::Persistent,
+                GrantSource::User,
+                None,
+                now,
+                None,
+            )
+            .unwrap();
+        let deny = evaluator
+            .deny(
+                &access,
+                GrantLifetime::Persistent,
+                GrantSource::User,
+                None,
+                now,
+                None,
+            )
+            .unwrap();
+        let before = evaluator.store().snapshot().unwrap();
+        for mismatch in [
+            request("app:other.notes", "/data/docs"),
+            request("app:example.notes", "/data/docs/child"),
+            AccessRequest::new(
+                access.principal.clone(),
+                cap("filesystem.write"),
+                access.scope.clone(),
+            ),
+        ] {
+            assert!(!evaluator.revoke_exact_allow(&mismatch, allow, now).unwrap());
+        }
+        assert!(!evaluator.revoke_exact_allow(&access, deny, now).unwrap());
+        assert_eq!(evaluator.store().snapshot().unwrap(), before);
+
+        assert!(evaluator.revoke_exact_allow(&access, allow, now).unwrap());
+        assert!(!evaluator.revoke_exact_allow(&access, allow, now).unwrap());
+        let saved = evaluator.into_store().to_json().unwrap();
+        let reopened = PermissionEvaluator::new(
+            registry(),
+            InMemoryPolicyStore::from_json(saved.as_bytes()).unwrap(),
+        );
+        let policy = reopened.store().snapshot().unwrap();
+        assert_eq!(policy.grants()[0].revoked_at, Some(now));
+        assert_eq!(policy.grants()[1].revoked_at, None);
+        assert_eq!(
+            reopened.explain(&access, &context(2)).reason(),
+            DecisionReason::ExplicitlyDenied
         );
     }
 

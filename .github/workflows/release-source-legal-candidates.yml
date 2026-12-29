@@ -1,0 +1,70 @@
+name: Release source legal candidates
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '!v0.1.0'
+      - '!v0.1.1'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-source-legal-candidates.yml'
+      - 'tools/legal/**'
+
+permissions:
+  contents: read
+
+jobs:
+  source-legal-candidates:
+    if: >-
+      github.repository == 'Roy-To/NagiOS' &&
+      (github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && github.event.created && !github.event.deleted))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - name: Check out the candidate revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Generate source SBOM and NOTICE candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain --untracked-files=all)"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/release-source-legal-target"
+          output="$RUNNER_TEMP/release-source-legal-candidates"
+          repeat="$RUNNER_TEMP/release-source-legal-repeat"
+          candidate_files=(source-revision.txt source-candidate.spdx.json NOTICE.candidate.txt)
+
+          cargo build --locked --manifest-path tools/legal/Cargo.toml
+          legal="$CARGO_TARGET_DIR/debug/nagi-legal"
+          "$legal" check --root "$PWD"
+          for directory in "$output" "$repeat"; do
+            mkdir "$directory"
+            "$legal" sbom --root "$PWD" --output "$directory/source-candidate.spdx.json"
+            "$legal" notice --root "$PWD" --output "$directory/NOTICE.candidate.txt"
+            git rev-parse HEAD > "$directory/source-revision.txt"
+            (
+              cd "$directory"
+              sha256sum "${candidate_files[@]}" > SHA256SUMS
+              sha256sum --check --strict SHA256SUMS
+            )
+          done
+          for file in "${candidate_files[@]}" SHA256SUMS; do
+            cmp "$output/$file" "$repeat/$file"
+          done
+
+      - name: Upload source candidates for review
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-source-legal-candidates-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-source-legal-candidates/
+          if-no-files-found: error
+          retention-days: 14

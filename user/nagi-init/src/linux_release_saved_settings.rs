@@ -7,6 +7,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use nagi_localization::Locale;
 
+#[cfg(any(test, feature = "linux-home-app"))]
+use nagi_settings_watch_contract::Snapshot;
+
 use crate::profile_volume_notes_owner::AuthorizedProfileSnapshot;
 use crate::settings_store::preferences::{
     ConfirmedSettingsCommit, Preferences, PreferencesError, ProfileSettingsWatch, ReadPreferences,
@@ -21,6 +24,8 @@ pub(super) struct SessionSettings {
     watch: Option<ProfileSettingsWatch<AuthorizedProfileSnapshot>>,
     committed: Receiver<ConfirmedSettingsCommit>,
     publisher: SyncSender<ConfirmedSettingsCommit>,
+    #[cfg(feature = "linux-home-app")]
+    home_settings: Option<Snapshot>,
 }
 
 impl SessionSettings {
@@ -34,7 +39,16 @@ impl SessionSettings {
             watch: None,
             committed,
             publisher,
+            #[cfg(feature = "linux-home-app")]
+            home_settings: None,
         }
+    }
+
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notification-owner"))]
+    pub(super) fn home_focus_allows_notifications(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(|watch| watch.observed_notification_focus() == Ok(false))
     }
 
     pub(super) fn publisher(&self) -> SyncSender<ConfirmedSettingsCommit> {
@@ -57,6 +71,10 @@ impl SessionSettings {
         } else {
             issue_scope().map(|scope| self.open_watch(scope))
         };
+        #[cfg(feature = "linux-home-app")]
+        if self.watch.is_none() {
+            self.home_settings = None;
+        }
         self.current = apply(self.current, saved, login_locale, mirror);
         self.current
     }
@@ -66,10 +84,14 @@ impl SessionSettings {
         let Some(watch) = self.watch.as_mut() else {
             return false;
         };
-        match watch.snapshot() {
-            Ok(snapshot) => snapshot.settings.notifications,
+        match refresh_subscriber(watch, self.home_settings) {
+            Ok(snapshot) => {
+                self.home_settings = Some(snapshot);
+                snapshot.settings.notifications
+            }
             Err(_) => {
                 self.watch = None;
+                self.home_settings = None;
                 false
             }
         }
@@ -90,6 +112,20 @@ impl SessionSettings {
         self.watch = Some(watch);
         Ok(saved)
     }
+}
+
+#[cfg(any(test, feature = "linux-home-app"))]
+fn refresh_subscriber<S: crate::settings_store::preferences::SettingsSnapshotScope>(
+    watch: &mut ProfileSettingsWatch<S>,
+    previous: Option<Snapshot>,
+) -> Result<Snapshot, PreferencesError> {
+    if let Some(mut view) = previous {
+        let changes = watch.changes_since(view.cursor)?;
+        if view.apply_changes(changes) {
+            return Ok(view);
+        }
+    }
+    watch.snapshot()
 }
 
 /// Read the saved Settings after sign-in or after Settings closed. Anything
@@ -222,6 +258,97 @@ mod tests {
         bytes[28..32].copy_from_slice(&checksum.to_le_bytes());
         bytes.extend_from_slice(payload.as_bytes());
         bytes
+    }
+
+    #[test]
+    fn fresh_home_settings_owner_replaces_the_previous_subscriber_view() {
+        let (mut old_watch, _) = ProfileSettingsWatch::open(
+            Stored(Ok(Some(saved()))),
+            NonZeroU64::new(1).unwrap(),
+            CURRENT.locale,
+        )
+        .unwrap();
+        let old_view = refresh_subscriber(&mut old_watch, None).unwrap();
+        assert_eq!(
+            old_view.settings.language,
+            nagi_settings_watch_contract::Language::JaJp
+        );
+
+        let (mut restarted, _) = ProfileSettingsWatch::open(
+            Stored(Ok(None)),
+            NonZeroU64::new(2).unwrap(),
+            CURRENT.locale,
+        )
+        .unwrap();
+        let current_view = refresh_subscriber(&mut restarted, Some(old_view)).unwrap();
+        assert_ne!(current_view.cursor, old_view.cursor);
+        assert_eq!(current_view, restarted.snapshot().unwrap());
+        assert_eq!(
+            current_view.settings.language,
+            nagi_settings_watch_contract::Language::EnUs
+        );
+        assert!(!current_view.settings.notifications);
+    }
+
+    #[test]
+    fn home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision() {
+        use crate::settings_store::codec::{encode_update, ProfileChoiceUpdate};
+        use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+
+        let (old_revision, old_bytes) = encode_update(
+            None,
+            Locale::JaJp,
+            ThemeMode::Dark,
+            Some(ProfileChoiceUpdate::Notifications(true)),
+        )
+        .unwrap();
+        let (mut old_owner, _) = ProfileSettingsWatch::open(
+            Stored(Ok(Some(old_bytes))),
+            NonZeroU64::new(1).unwrap(),
+            Locale::EnUs,
+        )
+        .unwrap();
+        let old = refresh_subscriber(&mut old_owner, None).unwrap();
+        assert_eq!(
+            old.settings,
+            Settings {
+                language: Language::JaJp,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            }
+        );
+
+        for model in [ModelPreference::Standard, ModelPreference::Lite] {
+            let (new_revision, new_bytes) = encode_update(
+                None,
+                Locale::EnUs,
+                ThemeMode::Light,
+                Some(ProfileChoiceUpdate::Model(model)),
+            )
+            .unwrap();
+            assert_eq!(old_revision, new_revision);
+            let (mut restarted_owner, _) = ProfileSettingsWatch::open(
+                Stored(Ok(Some(new_bytes))),
+                NonZeroU64::new(2).unwrap(),
+                Locale::JaJp,
+            )
+            .unwrap();
+
+            let fresh = refresh_subscriber(&mut restarted_owner, Some(old)).unwrap();
+            assert_ne!(fresh.cursor, old.cursor);
+            assert_eq!(
+                fresh.settings,
+                Settings {
+                    language: Language::EnUs,
+                    notifications: false,
+                    model,
+                }
+            );
+            assert_eq!(
+                refresh_subscriber(&mut restarted_owner, Some(fresh)).unwrap(),
+                fresh
+            );
+        }
     }
 
     #[test]

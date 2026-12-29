@@ -59,6 +59,11 @@ APPS = (
 )
 HOME_APP = ("home.xapp", "user/nagi-init/manifests/org.nagi.home.manifest",
             "user/nagi-home-search/Cargo.toml", "nagi-home-product", "linux-product-entry")
+SDK_SAMPLE_PACKAGE = "hello-nagi-dev.xapp"
+SDK_SAMPLE_MANIFEST = "samples/hello-nagi/manifest-linux-dev.manifest"
+SDK_SAMPLE_BINARY = "hello-nagi-guest"
+TERMINAL_APP = ("terminal.xapp", "user/nagi-init/manifests/org.nagi.terminal.manifest",
+                "user/nagi-terminal/Cargo.toml", "nagi-terminal-product", "linux-product-entry")
 CATALOG_DOMAIN = b"Nagi Linux boot system service catalog v1\0"
 SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
 SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
@@ -121,20 +126,35 @@ def cargo_build(repo: Path, manifest: str, binary: str, features, env: dict, ext
     return Path(paths[0])
 
 
-def app_packages(include_home: bool):
-    return (*APPS, HOME_APP) if include_home else APPS
+def app_packages(include_home: bool, include_terminal: bool = False):
+    packages = (*APPS, HOME_APP) if include_home else APPS
+    return (*packages, TERMINAL_APP) if include_terminal else packages
+
+
+def build_sdk_sample(repo: Path, work: Path, env: dict) -> Path:
+    project = work / "sdk-sample"
+    run(["cargo", f"+{TOOLCHAIN}", "init", "--name", SDK_SAMPLE_BINARY,
+         "--edition", "2021", "--vcs", "none", project], cwd=work, env=env)
+    shutil.copyfile(repo / "tests/m21-sdk-host/fixtures/linux_guest.rs", project / "src/main.rs")
+    manifest = project / "Cargo.toml"
+    run(["cargo", f"+{TOOLCHAIN}", "add", "--offline", "--manifest-path", manifest,
+         "--path", repo / "sdk/rust"], cwd=work, env=env)
+    return cargo_build(project, "Cargo.toml", SDK_SAMPLE_BINARY, None, env)
 
 
 def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
     notification_reboot: bool = False, home_notification_display: bool = False,
-    package_bootstrap_interrupt: bool = False,
+    package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
 ) -> dict[str, Path]:
+    if sdk_sample and (include_terminal or package_bootstrap_interrupt
+                       or notification_reboot or home_notification_display):
+        raise ValueError("the SDK sample requires a separate development run")
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
-    if package_bootstrap_interrupt and include_home:
+    if package_bootstrap_interrupt and (include_home or include_terminal):
         raise ValueError("the package bootstrap interruption fixture requires the base image")
     sysroot = run(["rustc", f"+{TOOLCHAIN}", "--print", "sysroot"], capture_output=True,
                   text=True).stdout.strip()
@@ -159,8 +179,10 @@ def build_executables(
     # is the development fixture and identifies as org.nagi.dev.task24-identity.
     built = {"task24-identity-ready.elf": cargo_build(
         repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
-    for index, (name, _, manifest, binary, features) in enumerate(app_packages(include_home)):
+    for index, (name, _, manifest, binary, features) in enumerate(app_packages(include_home, include_terminal)):
         built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
+    if sdk_sample:
+        built[SDK_SAMPLE_PACKAGE] = build_sdk_sample(repo, work, apps)
     # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
     # requires a clean tree and therefore cannot run with the swapped key.
     pid1 = dict(base, NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY=str(public_key))
@@ -171,10 +193,15 @@ def build_executables(
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+    if include_terminal:
+        features += ",linux-terminal-app"
+        cfgs.extend(("--cfg", "nagi_dev_terminal_input_acceptance"))
     if notification_reboot or home_notification_display:
         features += ",linux-notification-owner"
     if notification_reboot:
         cfgs.extend(("--cfg", "nagi_dev_notification_reboot"))
+    if sdk_sample:
+        cfgs.extend(("--cfg", "nagi_dev_sdk_sample"))
     if package_bootstrap_interrupt:
         features += ",linux-dev-package-bootstrap-interruption"
         cfgs.extend(("--cfg", "nagi_dev_package_bootstrap_interrupt"))
@@ -189,6 +216,8 @@ def build_executables(
     has_package_pause = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" in elf
     if has_package_pause != package_bootstrap_interrupt:
         raise RuntimeError("PID 1 package bootstrap pause does not match the pinned development mode")
+    if (SDK_SAMPLE_PACKAGE.encode("ascii") in elf) != sdk_sample:
+        raise RuntimeError("PID 1 SDK sample installer does not match the pinned development mode")
     validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
     validate_login_markers(elf, "release")
     return built
@@ -213,15 +242,31 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
     return bytes(output)
 
 
+def staged_package_digests(staging, built):
+    return {
+        package.name: {
+            "signed_package_sha256": sha256(package.read_bytes()),
+            "executable_sha256": sha256(built[package.name].read_bytes()),
+        }
+        for package in sorted(staging.glob("*.xapp"))
+    }
+
+
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
-          package_bootstrap_interrupt: bool = False) -> None:
+          package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
+          sdk_sample: bool = False) -> None:
+    if sdk_sample and (include_terminal or package_bootstrap_interrupt
+                       or notification_reboot or home_notification_display):
+        raise ValueError("the SDK sample requires a separate development run")
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     if include_home and not (repo / HOME_APP[1]).is_file():
         raise ValueError("the pinned source does not contain the Home development manifest")
+    if include_terminal and not (repo / TERMINAL_APP[1]).is_file():
+        raise ValueError("the pinned source does not contain the Terminal development manifest")
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
     signer = Signer()  # cleans up after itself if key generation fails
@@ -232,7 +277,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         built = build_executables(repo, work, public, include_home=include_home,
                                   notification_reboot=notification_reboot,
                                   home_notification_display=home_notification_display,
-                                  package_bootstrap_interrupt=package_bootstrap_interrupt)
+                                  package_bootstrap_interrupt=package_bootstrap_interrupt,
+                                  include_terminal=include_terminal, sdk_sample=sdk_sample)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -240,13 +286,16 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
 
         staging = work / "system"
         staging.mkdir(mode=0o755)
-        for name, manifest, *_ in app_packages(include_home):
+        for name, manifest, *_ in app_packages(include_home, include_terminal):
             if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
                 manifest = work / "org.nagi.files.manifest"
                 manifest.write_bytes((repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest")
                                      .read_bytes() + b"entry=files.elf\n")
             package(tool, signer, public, work, "app-region", repo / manifest if isinstance(manifest, str)
                     else manifest, built[name], staging / name)
+        if sdk_sample:
+            package(tool, signer, public, work, "app-region", repo / SDK_SAMPLE_MANIFEST,
+                    built[SDK_SAMPLE_PACKAGE], staging / SDK_SAMPLE_PACKAGE)
         identity = staging / "task24-identity-ready.elf"
         shutil.copyfile(built["task24-identity-ready.elf"], identity)
         identity.chmod(0o755)
@@ -303,9 +352,15 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
               for name in ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")}
     init_bytes = built["init"].read_bytes()
     record["init"] = sha256(init_bytes)
+    record["system_packages"] = staged_package_digests(staging, built)
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
+    if sdk_sample:
+        record["sdk_sample"] = True
+        record["sdk_sample_executable_sha256"] = sha256(built[SDK_SAMPLE_PACKAGE].read_bytes())
+    if include_terminal:
+        record["terminal_input"] = True
     if notification_reboot:
         record["notification_reboot"] = True
     if home_notification_display:
@@ -326,14 +381,18 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="new bundle directory")
     parser.add_argument("--include-home", action="store_true",
                         help="include Home for the pinned five-app development input check")
+    parser.add_argument("--include-terminal", action="store_true",
+                        help="include Terminal in this disposable-key development image")
     parser.add_argument("--notification-reboot", action="store_true",
                         help="enable the notification receipt probe in the Home development image")
     parser.add_argument("--home-notification-display", action="store_true",
                         help="enable the existing notification owner without the reboot probe")
     parser.add_argument("--package-bootstrap-interrupt", action="store_true",
                         help="pause the fresh package store after syncing its first staging index")
+    parser.add_argument("--sdk-sample", action="store_true",
+                        help="include the development-only native SDK package")
     args = parser.parse_args()
-    if args.package_bootstrap_interrupt and args.include_home:
+    if args.package_bootstrap_interrupt and (args.include_home or args.include_terminal):
         parser.error("--package-bootstrap-interrupt requires the base image")
     if args.notification_reboot and not args.include_home:
         parser.error("--notification-reboot requires --include-home")
@@ -343,7 +402,8 @@ def main() -> None:
     build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve(),
           include_home=args.include_home, notification_reboot=args.notification_reboot,
           home_notification_display=args.home_notification_display,
-          package_bootstrap_interrupt=args.package_bootstrap_interrupt)
+          package_bootstrap_interrupt=args.package_bootstrap_interrupt,
+          include_terminal=args.include_terminal, sdk_sample=args.sdk_sample)
 
 
 if __name__ == "__main__":

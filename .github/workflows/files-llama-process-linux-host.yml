@@ -155,3 +155,30 @@ jobs:
             echo "The two worker profiles produced identical executables" >&2
             exit 1
           fi
+      - name: Record the exact Linux workers that passed the descriptor checks
+        if: env.NAGI_FIXTURE_EXPECTED_CPU_PROFILE == 'avx2'
+        env:
+          WORKER_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/e4-verified-workers"
+          mkdir "$output"
+          install -m 0755 "$RUNNER_TEMP/files-fd-worker-baseline/nagi-local-ai-fd-worker" \
+            "$output/engine-x86_64"
+          install -m 0755 "$RUNNER_TEMP/files-fd-worker-avx2/nagi-local-ai-fd-worker" \
+            "$output/engine-x86_64-avx2"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$WORKER_PR_HEAD" =~ ^[a-f0-9]{40}$ ]]
+          cd "$output"
+          sha256sum engine-x86_64 engine-x86_64-avx2 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > source-commit.txt
+          printf '%s\n' "$WORKER_PR_HEAD" > pull-request-head.txt
+      - name: Retain the tested worker pair for development media assembly
+        if: env.NAGI_FIXTURE_EXPECTED_CPU_PROFILE == 'avx2'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: e4-verified-workers-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e4-verified-workers
+          if-no-files-found: error
+          retention-days: 7
