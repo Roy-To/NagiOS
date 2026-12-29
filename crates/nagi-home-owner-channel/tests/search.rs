@@ -457,6 +457,88 @@ fn an_answer_that_does_not_fit_loses_its_last_items() {
 }
 
 #[test]
+fn an_open_requires_a_matching_row_in_the_last_completed_search_reply() {
+    let mut candidates = items(File, MAX_ITEMS_PER_TARGET);
+    for row in &mut candidates {
+        row.title = "\u{1}".repeat(MAX_FOUND_TEXT_BYTES);
+        row.location = row.title.clone();
+    }
+
+    let mut owner = OwnerEnd::new();
+    let mut request_id = 0;
+    let mut receive = |owner: &mut OwnerEnd, body: Value| {
+        request_id += 1;
+        let mut body = body;
+        body["request_id"] = json!(request_id);
+        owner.receive(&mut Cursor::new(frame(&body))).unwrap();
+    };
+    let search_both =
+        json!({"version":1, "operation":"search", "text":"plan", "targets":["files","notes"]});
+    let open = |target, id: &str| json!({"version":3, "operation":"open_search_object", "target":target, "object_id":id});
+    let mut sent = Vec::new();
+    receive(&mut owner, open("files", &candidates[0].object_id));
+    assert_eq!(
+        owner
+            .reply(&mut sent, &HomeResult::OpenAccepted)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(sent.is_empty());
+    owner.reply(&mut sent, &HomeResult::OpenRefused).unwrap();
+
+    receive(&mut owner, search_both.clone());
+    sent.clear();
+    owner
+        .reply(&mut sent, &found(candidates.clone(), &[]))
+        .unwrap();
+    let kept = messages(&sent)[0]["items"].as_array().unwrap().len();
+    assert!(kept > 0 && kept < candidates.len());
+    assert_eq!(owner.returned_resource_selection(), None);
+    for (target, id) in [
+        ("files", candidates[kept].object_id.as_str()),
+        ("notes", candidates[0].object_id.as_str()),
+    ] {
+        receive(&mut owner, open(target, id));
+        assert_eq!(owner.returned_resource_selection(), None);
+        assert_eq!(
+            owner
+                .reply(&mut Vec::new(), &HomeResult::OpenAccepted)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        owner
+            .reply(&mut Vec::new(), &HomeResult::OpenRefused)
+            .unwrap();
+    }
+    let visible = candidates[0].object_id.as_str();
+    receive(&mut owner, open("files", visible));
+    assert_eq!(owner.returned_resource_selection(), Some((Files, visible)));
+    owner
+        .reply(&mut Vec::new(), &HomeResult::OpenRefused)
+        .unwrap();
+
+    receive(&mut owner, search_both.clone());
+    receive(&mut owner, open("files", visible));
+    owner.supersede(&mut Vec::new()).unwrap();
+    assert_eq!(owner.returned_resource_selection(), None);
+    owner
+        .reply(&mut Vec::new(), &HomeResult::OpenRefused)
+        .unwrap();
+    receive(&mut owner, search_both);
+    owner
+        .reply(&mut Vec::new(), &found(vec![candidates[0].clone()], &[]))
+        .unwrap();
+    receive(&mut owner, open("files", visible));
+    assert_eq!(owner.returned_resource_selection(), Some((Files, visible)));
+    owner
+        .reply(&mut Vec::new(), &HomeResult::OpenAccepted)
+        .unwrap();
+    assert_eq!(owner.returned_resource_selection(), None);
+}
+
+#[test]
 fn an_answer_may_fill_the_frame_exactly() {
     let mut all = items(File, MAX_ITEMS_PER_TARGET);
     for item in &mut all {

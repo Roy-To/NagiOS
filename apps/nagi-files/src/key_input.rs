@@ -118,6 +118,11 @@ impl FilesKeys {
             .map(|edit| (edit.text.as_str(), edit.invalid))
     }
 
+    pub(crate) fn clear_shift(&mut self) {
+        self.left_shift = false;
+        self.right_shift = false;
+    }
+
     /// Whether an open name editor takes this key without submitting it.
     pub(crate) fn only_edits_name(&self, code: u16) -> bool {
         self.name.is_some()
