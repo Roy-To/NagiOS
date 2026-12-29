@@ -1470,7 +1470,10 @@ mod tests {
 
         service.authorizer = allowed;
         assert_eq!(
-            service.confirm_permanent_delete(challenge, Actor::User).unwrap_err().kind,
+            service
+                .confirm_permanent_delete(challenge, Actor::User)
+                .unwrap_err()
+                .kind,
             FilesErrorKind::InvalidConfirmation
         );
         let fresh = service.request_permanent_delete(trashed.id).unwrap();
@@ -1491,10 +1494,7 @@ mod tests {
             FilesErrorKind::InvalidConfirmation
         );
         assert_eq!(
-            service
-                .confirm_permanent_delete(challenge, Actor::User)
-                .unwrap_err()
-                .kind,
+            service.confirm_permanent_delete(challenge, Actor::User).unwrap_err().kind,
             FilesErrorKind::InvalidConfirmation
         );
         assert_eq!(service.provider().list_trash().unwrap(), vec![trashed]);
