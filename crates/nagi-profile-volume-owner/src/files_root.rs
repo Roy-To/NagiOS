@@ -64,23 +64,36 @@ impl FilesRootView<'_> {
         &self,
         effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
     ) -> io::Result<R> {
-        let internal = linux_data::open_files_path(
-            self.directory,
-            Path::new(".nagi-files"),
-            OFlags::RDONLY | OFlags::DIRECTORY,
-            Mode::empty(),
-        )?;
-        require_private_index_directory(&internal)?;
-        let index = linux_data::open_files_path(
-            &internal,
-            Path::new("search-index-v1"),
-            OFlags::RDONLY | OFlags::DIRECTORY,
-            Mode::empty(),
-        )?;
-        require_private_index_directory(&index)?;
+        self.with_search_index(false, effect)
+    }
+
+    /// Provision the fixed private directories for an owner index update.
+    /// Existing directories must meet the same constraints as readers.
+    pub fn with_search_index_update<R>(
+        &self,
+        effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.with_search_index(true, effect)
+    }
+
+    fn with_search_index<R>(
+        &self,
+        provision: bool,
+        effect: impl for<'index> FnOnce(FilesSearchIndexView<'index>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let internal =
+            open_private_index_directory(self.directory, Path::new(".nagi-files"), provision)?;
+        let index =
+            open_private_index_directory(&internal, Path::new("search-index-v1"), provision)?;
         // Each call opens an independent description. Dropping it releases
         // the lock, including when the callback returns an error.
         flock(&index, FlockOperation::NonBlockingLockExclusive)?;
+        if provision {
+            // An earlier attempt may have created either name before its
+            // parent sync failed. Settle both names before writing slots.
+            fsync(&internal)?;
+            fsync(self.directory)?;
+        }
         let index: OwnedFd = index.into();
         effect(FilesSearchIndexView {
             root: FilesRootView::new(&index),
@@ -502,6 +515,34 @@ fn with_open_file<R>(
     effect(&mut FilesRootFileView { file: &mut file })
 }
 
+fn open_private_index_directory(
+    parent: &impl AsFd,
+    name: &Path,
+    provision: bool,
+) -> io::Result<File> {
+    let open = || {
+        linux_data::open_files_path(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+    };
+    let directory = match open() {
+        Err(error) if provision && error.kind() == io::ErrorKind::NotFound => {
+            match linux_data::create_files_directory(parent, name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            open()?
+        }
+        result => result?,
+    };
+    require_private_index_directory(&directory)?;
+    Ok(directory)
+}
+
 fn require_private_index_directory(directory: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
@@ -567,11 +608,8 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(!directory.0.join(internal).exists());
-        first.create_directory(internal).unwrap();
-        first.create_directory(&index).unwrap();
-
         first
-            .with_search_index_directory(|index_view| {
+            .with_search_index_update(|index_view| {
                 assert_eq!(index_view.read_file("am", &mut [0; 16])?, None);
                 index_view.write_file("am", b"generation-one")?;
                 assert_eq!(
@@ -585,7 +623,7 @@ mod tests {
             })
             .unwrap();
         second
-            .with_search_index_directory(|index_view| {
+            .with_search_index_update(|index_view| {
                 let mut buffer = [0; 32];
                 let length = index_view.read_file("am", &mut buffer)?.unwrap();
                 assert_eq!(&buffer[..length], b"generation-one");
@@ -602,6 +640,16 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory.0.join(&index), fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            first
+                .with_search_index_update::<()>(|_| panic!("unvalidated index directory"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

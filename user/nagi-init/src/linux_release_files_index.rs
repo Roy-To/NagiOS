@@ -168,7 +168,7 @@ fn commit_index_records(
 ) -> io::Result<()> {
     let bytes = encode_metadata_records(records)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))?;
-    root.with_search_index_directory(|index| {
+    root.with_search_index_update(|index| {
         GuestSnapshotBackend::reopen_fenced(FilesIndexSnapshot(index))
             .and_then(|mut backend| backend.write_snapshot(&bytes))
             .map_err(|error| {
@@ -356,8 +356,6 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     let root = owner.issue_files_root().unwrap();
     let owner_id = root
         .with_active_root(|root| {
-            root.create_directory(Path::new(".nagi-files"))?;
-            root.create_directory(Path::new(".nagi-files/search-index-v1"))?;
             root.create_file_new(Path::new("first name"), b"indexed file")?;
             let (_, owner_id) = root.observe_durable_entry(Path::new("first name"))?;
             let mut entry = DurableSearchRecord {
