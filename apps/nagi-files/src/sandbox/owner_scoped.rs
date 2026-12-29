@@ -246,6 +246,28 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
         }
     }
 
+    fn observe_durable_resource_with_expected_id(
+        &self,
+        location: &Location,
+        expected_id: Option<ResourceId>,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        let path = self.public_path(location)?;
+        let observed = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if expected_id.is_some_and(|id| id != resource_id(observed)) {
+            return Err(FilesError::new(FilesErrorKind::Conflict).at(location.clone()));
+        }
+        let (metadata, id) = self
+            .root
+            .observe_durable_entry_with_metadata(&path, observed)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        let state = self.ensure_state()?;
+        let entry = self.entry_from_metadata(&state, location, metadata)?;
+        Ok((entry, DurableResourceId(id)))
+    }
+
     /// Load metadata only after FilesService has entered this operation's
     /// capability-authorized provider path. The state is retained only for
     /// this callback-scoped owner view.
@@ -1010,12 +1032,15 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         &self,
         location: &Location,
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
-        let path = self.public_path(location)?;
-        let (metadata, id) = self.root.observe_durable_entry(&path)
-            .map_err(|error| map_io_error(error).at(location.clone()))?;
-        let state = self.ensure_state()?;
-        let entry = self.entry_from_metadata(&state, location, metadata)?;
-        Ok((entry, DurableResourceId(id)))
+        self.observe_durable_resource_with_expected_id(location, None)
+    }
+
+    fn observe_current_durable_resource(
+        &self,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        self.observe_durable_resource_with_expected_id(location, Some(expected))
     }
 
     fn verify_durable_resource(
@@ -2377,6 +2402,15 @@ mod tests {
                     assert!(found.is_empty());
                     let replacement = files.metadata(&original.location).unwrap();
                     assert_ne!(replacement.id, original.resource_id);
+                    let replacement_file = File::open(fixture_directory.join(name)).unwrap();
+                    assert_eq!(
+                        rustix::fs::fgetxattr(
+                            &replacement_file,
+                            "trusted.nagi.files.identity",
+                            &mut [0u8; 32][..],
+                        ),
+                        Err(rustix::io::Errno::NODATA),
+                    );
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
                         .unwrap();
