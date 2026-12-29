@@ -1122,6 +1122,8 @@ pub(super) fn run_release_login(
                         #[cfg(feature = "linux-notification-owner")]
                         notifications.as_ref(),
                         locale,
+                        #[cfg(feature = "linux-files-app")]
+                        &attached.child,
                         || {
                             login_live.observe(|| {
                                 attached.child.is_current()
@@ -1813,14 +1815,19 @@ pub(super) fn run_owner_login(
 }
 
 #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
-struct RetainedLoginChild {
+pub(super) struct RetainedLoginChild {
     pidfd: nagi_init_spawn_contract::SpawnedProcessPidfd,
     record: LaunchRecord,
 }
 
 #[cfg(all(nagi_release_build, linux_task24_initial_login_runtime))]
 impl RetainedLoginChild {
-    fn pidfd_is_live(&self) -> bool {
+    #[cfg(feature = "linux-files-app")]
+    pub(super) fn record(&self) -> &LaunchRecord {
+        &self.record
+    }
+
+    pub(super) fn pidfd_is_live(&self) -> bool {
         if self.pidfd.process_id() != self.record.process_id {
             return false;
         }

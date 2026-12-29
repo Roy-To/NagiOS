@@ -408,6 +408,44 @@ pub(crate) fn with_files_search_declarations<T, E>(
         .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
 }
 
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        linux_task24_owner_co_location,
+        feature = "linux-files-app"
+    )
+))]
+fn commit_files_search_consent_in_registry(
+    registry: &LaunchRegistry,
+    login: &LaunchRecord,
+    files: &LaunchRecord,
+    commit: impl FnOnce() -> bool,
+) -> Result<(), LaunchCommitError<()>> {
+    if registry.resolve(login.process_id) != Some(*login) {
+        return Err(LaunchCommitError::RecordMismatch);
+    }
+    with_files_search_declarations_in_registry(registry, files, || commit().then_some(()).ok_or(()))
+}
+
+/// Validate both exact launches in one registry acquisition. The callback may
+/// poll retained child handles and update consent, and must not re-enter Supervisor.
+#[cfg(all(
+    target_os = "linux",
+    linux_task24_owner_co_location,
+    feature = "linux-files-app"
+))]
+pub(crate) fn commit_files_search_consent(
+    login: &LaunchRecord,
+    files: &LaunchRecord,
+    commit: impl FnOnce() -> bool,
+) -> Result<(), LaunchCommitError<()>> {
+    with_registry(|registry| {
+        commit_files_search_consent_in_registry(registry, login, files, commit)
+    })
+    .unwrap_or(Err(LaunchCommitError::RegistryUnavailable))
+}
+
 /// Check the exact live launch and its required grants, then run one short,
 /// nonblocking gate-commit callback while consent/revoke updates are excluded.
 /// The callback must not wait, re-enter Supervisor, or call another registry.
@@ -971,6 +1009,58 @@ mod tests {
         assert_eq!(registry.record_exit(record.process_id), Some(record));
         assert!(matches!(
             check(&registry, &record),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+    }
+
+    #[test]
+    fn files_search_consent_commit_requires_the_exact_live_login() {
+        let mut registry = LaunchRegistry::new();
+        let login_app = registry
+            .register_or_match(AppManifest::from_declaration(b"org.nagi.login", []).unwrap())
+            .unwrap();
+        let login = registry.record_launch(56, login_app, PLACEMENT).unwrap();
+        let files_app = registry
+            .register_or_match(
+                AppManifest::from_declaration(
+                    b"org.nagi.files",
+                    FILES_SEARCH_GRANTS.iter().copied(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let files = registry.record_launch(57, files_app, PLACEMENT).unwrap();
+        let consent = FilesSearchConsentState::default();
+        consent.request();
+
+        let stale_login = LaunchRecord {
+            node_id: NodeId(0x99),
+            ..login
+        };
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &stale_login, &files, || {
+                panic!("stale Login reached the commit")
+            }),
+            Err(LaunchCommitError::RecordMismatch)
+        ));
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &login, &files, || false),
+            Err(LaunchCommitError::Commit(()))
+        ));
+        assert!(consent.pending());
+        assert!(
+            commit_files_search_consent_in_registry(&registry, &login, &files, || {
+                consent.allow_once()
+            })
+            .is_ok()
+        );
+        assert!(consent.allowed());
+
+        assert_eq!(registry.record_exit(login.process_id), Some(login));
+        assert!(matches!(
+            commit_files_search_consent_in_registry(&registry, &login, &files, || {
+                panic!("retired Login reached the commit")
+            }),
             Err(LaunchCommitError::RecordMismatch)
         ));
     }
