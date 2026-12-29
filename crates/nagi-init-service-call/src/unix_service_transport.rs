@@ -932,6 +932,26 @@ mod tests {
         assert!(!second_cancellation.is_cancelled());
         second_peer.join().unwrap();
         assert_eq!(provider.checked_out.load(Ordering::SeqCst), 2);
+
+        // A cancelled stream is retired, and a later request can still
+        // discover a fresh stream on the same ServiceClient.
+        let (next_stream, next_peer) = UnixStream::pair().unwrap();
+        provider.streams.lock().unwrap().push_back(next_stream);
+        let next_peer = respond_once(
+            next_peer,
+            b"next reply",
+            "candidate.echo.reply@1",
+            NIPC_DESTINATION,
+            NIPC_SOURCE,
+        );
+        let next_request = svc_request(75, b"next call");
+        let next = poll_ready(client.call(next_request.clone(), CancellationToken::new()));
+        assert_eq!(
+            ready_response(&next_request, next).result().unwrap(),
+            b"next reply"
+        );
+        next_peer.join().unwrap();
+        assert_eq!(provider.checked_out.load(Ordering::SeqCst), 3);
     }
 
     #[test]
