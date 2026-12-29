@@ -661,12 +661,23 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
         let lease = owner
             .lease_for_system_service_dispatch(&generation)
             .expect("read the live package inventory");
-        let mut installed = [InstalledPackage {
+        let placeholder = InstalledPackage {
             manifest,
             generation: 0,
-        }; MAX_SLOTS];
+        };
         let provider = PackageSecurityProvider::new(Some(&trusted_key), lease.inventory());
+        let mut installed = [placeholder; MAX_SLOTS];
         let count = provider.list_installed(&mut installed).unwrap();
+        assert!(installed[count..].iter().all(|entry| *entry == placeholder));
+        if count > 1 {
+            let mut short = [placeholder];
+            assert_eq!(
+                provider.list_installed(&mut short),
+                Err(PackageProviderError::InventoryOutputTooSmall)
+            );
+            assert_eq!(short, [placeholder]);
+            assert_eq!(provider.list_installed(&mut installed), Ok(count));
+        }
         let mut items = installed[..count]
             .iter()
             .map(|item| {
