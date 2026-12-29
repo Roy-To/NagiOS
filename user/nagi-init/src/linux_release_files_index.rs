@@ -9,13 +9,17 @@ use nagi_files::{
     CapabilityAuthorizer, FilesError, FilesSearchProvider, FilesService, FilesystemProvider,
 };
 use nagi_files::{DurableResourceId, DurableSearchRecord, EntryKind, Location};
-use nagi_model::{AppId, AppSessionId, ObjectId};
+#[cfg(test)]
+use nagi_model::AppSessionId;
+use nagi_model::{AppId, ObjectId};
 use nagi_profile_volume_notes_owner::{FilesRootView, FilesSearchIndexView};
 use nagi_search::{
-    encode_metadata_records, AccessContext, BackendError, GuestSnapshotBackend, MetadataRecord,
-    ObjectKind, SearchQuery, SearchService, SnapshotFile, SnapshotFileStore, SnapshotSlot,
-    VisibilityFilter, VisibilityScope, Workspace, GUEST_FILE_BYTES,
+    encode_metadata_records, BackendError, GuestSnapshotBackend, MetadataRecord, ObjectKind,
+    SnapshotFile, SnapshotFileStore, SnapshotSlot, VisibilityScope, GUEST_FILE_BYTES,
 };
+
+#[cfg(test)]
+use nagi_search::{AccessContext, SearchQuery, SearchService, VisibilityFilter, Workspace};
 
 const FILES_DURABLE_ID: &str = "files.durable_id";
 pub(super) const MAX_INDEX_ENTRIES: usize = 32;
@@ -26,6 +30,7 @@ struct IndexedFilesReference {
     owner_id: DurableResourceId,
 }
 
+#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
 struct CommittedFilesCandidates {
     generation: u64,
@@ -71,8 +76,10 @@ fn indexed_files_reference(record: &MetadataRecord) -> Option<IndexedFilesRefere
     Some(IndexedFilesReference { location, owner_id })
 }
 
+#[cfg(test)]
 struct FilesIndexVisibility<V>(V);
 
+#[cfg(test)]
 impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
     fn can_read_object(&self, access: AccessContext, record: &MetadataRecord) -> bool {
         self.0.can_read_object(access, record) && indexed_files_reference(record).is_some()
@@ -83,8 +90,10 @@ impl<V: VisibilityFilter> VisibilityFilter for FilesIndexVisibility<V> {
     }
 }
 
+#[cfg(test)]
 struct FilesLaunchVisibility(AppSessionId);
 
+#[cfg(test)]
 impl VisibilityFilter for FilesLaunchVisibility {
     fn can_read_object(&self, access: AccessContext, _: &MetadataRecord) -> bool {
         access.app_id == Some(AppId::from_identifier(b"org.nagi.files"))
@@ -96,7 +105,8 @@ impl VisibilityFilter for FilesLaunchVisibility {
     }
 }
 
-pub(super) fn read_search_hints(
+#[cfg(test)]
+fn read_search_hints(
     root: &FilesRootView<'_>,
     app: AppId,
     session: AppSessionId,
@@ -113,6 +123,7 @@ pub(super) fn read_search_hints(
 
 /// Return handle-free candidates from the same verified generation. The
 /// caller rechecks the Files owner policy after this lock has been released.
+#[cfg(test)]
 fn read_committed_candidates(
     root: &FilesRootView<'_>,
     access: AccessContext,
@@ -612,6 +623,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     drop(root);
     drop(initial_owner);
     let (_resumed_owner, root) = attach(&fixture.0);
+    let expected_hints = search_hints_from_inventory(&repeated_inventory);
     root.with_active_root(|root| {
         let baseline = read_index_baseline(&root)?;
         commit_index_records(&root, &baseline, repeated_inventory, |_| {
@@ -625,6 +637,7 @@ fn files_index_reopens_the_committed_search_generation_under_a_new_lock() {
     root.with_active_root(|root| {
         let files_app = AppId::from_identifier(b"org.nagi.files");
         let hints = read_search_hints(&root, files_app, resumed_session)?;
+        assert_eq!(hints, expected_hints);
         assert_eq!(
             hints,
             BTreeMap::from([(Location::parse("second name").unwrap(), owner_id)])

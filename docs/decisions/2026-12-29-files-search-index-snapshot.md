@@ -21,7 +21,10 @@ coalesces changes, stages the new generation, and publishes the manifest through
 the existing launch and Session checks. Temporary contention or deadline expiry
 leaves another authorized search able to retry. A fresh owner can reopen the
 last complete snapshot on the same Data. An identical capture keeps the existing
-generation.
+generation. A new connection starts with the live search. It reuses the
+in-memory hints from maintenance only after confirming the existing generation
+or publishing a new one. Maintenance still performs synchronous storage I/O,
+with checks for pending requests between operations.
 
 ## Compatibility and verification
 
