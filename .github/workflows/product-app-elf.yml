@@ -66,7 +66,11 @@ jobs:
           NAGI_SETTINGS_ELF: ${{ runner.temp }}/target/x86_64-unknown-linux-musl/release/nagi-settings
           NAGI_CALENDAR_ELF: ${{ runner.temp }}/target/x86_64-unknown-linux-musl/release/nagi-calendar-product
           CARGO_TARGET_DIR: ${{ runner.temp }}/target
-        run: >-
-          cargo +nightly-2025-08-01 test --locked --manifest-path tools/nagi-pkg/Cargo.toml
-          --bin nagi-pkg contract_tests::current_settings_and_calendar_elfs_fit_xapp_v1_under_the_shared_limit
-          -- --ignored --exact
+        shell: bash
+        run: |
+          set -o pipefail
+          selector=contract_tests::current_settings_and_calendar_elfs_fit_xapp_v1_under_the_shared_limit
+          log="$RUNNER_TEMP/xapp-product-size-test.log"
+          cargo +nightly-2025-08-01 test --locked --manifest-path tools/nagi-pkg/Cargo.toml \
+            --bin nagi-pkg "$selector" -- --ignored --exact --color never | tee "$log"
+          grep -Fx "test $selector ... ok" "$log"
