@@ -64,13 +64,14 @@ impl TestPackagePersistence {
 
 fn durable_index_snapshot(
     persistence: &TestPackagePersistence,
+    expected_count: usize,
 ) -> (Vec<u8>, [Option<InstalledPackageDigestRecord>; MAX_SLOTS]) {
     let index = persistence.open_adapter();
     let mut records = [None; MAX_SLOTS];
     index
         .read_snapshot(&mut records)
         .expect("read durable digest index through the production Linux adapter");
-    assert_eq!(records.iter().flatten().count(), 1);
+    assert_eq!(records.iter().flatten().count(), expected_count);
     let bytes = fs::read(persistence.path.join("package-digest-index.v1"))
         .expect("read exact durable digest-index bytes");
     (bytes, records)
@@ -90,7 +91,7 @@ fn assert_rejected_install_preserves_baseline(
         Ok(baseline)
     );
     assert!(owner.lease_for_system_service_dispatch(&baseline).is_ok());
-    let (after_index_bytes, after_records) = durable_index_snapshot(persistence);
+    let (after_index_bytes, after_records) = durable_index_snapshot(persistence, 1);
     assert_eq!(after_index_bytes, before_index_bytes);
     assert_eq!(&after_records, before_records);
 }
@@ -507,7 +508,7 @@ fn release_index_bootstrap_recovers_staging_without_resetting_used_store() {
     owner
         .install_with_persistent_storage(&bytes, policy, &mut blobs, &mut index)
         .unwrap();
-    let (expected_bytes, _) = durable_index_snapshot(&persistence);
+    let (expected_bytes, _) = durable_index_snapshot(&persistence, 1);
     drop((owner, blobs, index));
 
     let reopened = persistence.open_adapter();
@@ -811,6 +812,9 @@ fn assert_persistent_update_retry(
     let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
     let trusted_key = key.verifying_key().to_bytes();
     let previous = signed_package(MANIFEST, &key);
+    let peer = signed_package(OTHER_MANIFEST, &key);
+    let peer_id = PackageView::parse(&peer).unwrap().manifest().app_id();
+    let peer_digest: [u8; 32] = Sha256::digest(&peer).into();
     let update_manifest =
         b"id=org.nagi.fixture\nname=Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\n";
     let update = signed_package_with_executable(update_manifest, b"updated fixture ELF", &key);
@@ -821,6 +825,7 @@ fn assert_persistent_update_retry(
     };
     let persistence = TestPackagePersistence::new();
     let before;
+    let expected_peer;
     {
         let mut blobs = persistence.open_adapter();
         let mut index = persistence.open_adapter();
@@ -828,7 +833,19 @@ fn assert_persistent_update_retry(
         owner
             .install_with_persistent_storage(&previous, policy, &mut blobs, &mut index)
             .unwrap();
-        before = durable_index_snapshot(&persistence);
+        owner
+            .install_with_persistent_storage(&peer, policy, &mut blobs, &mut index)
+            .unwrap();
+        before = durable_index_snapshot(&persistence, 2);
+        expected_peer = before
+            .1
+            .iter()
+            .flatten()
+            .find(|record| record.app_id() == peer_id)
+            .copied()
+            .unwrap();
+        assert_eq!(expected_peer.generation(), 2);
+        assert_eq!(expected_peer.signed_package_sha256(), &peer_digest);
 
         // The real installer publishes the immutable blob before replacing
         // the installed-generation index. Stop at that durable boundary.
@@ -836,7 +853,7 @@ fn assert_persistent_update_retry(
         let mut staged = vec![0; update.len()];
         blobs.read_immutable(&update_digest, &mut staged).unwrap();
         assert_eq!(staged, update);
-        assert_eq!(durable_index_snapshot(&persistence), before);
+        assert_eq!(durable_index_snapshot(&persistence, 2), before);
     }
 
     let mut blobs = persistence.open_adapter();
@@ -853,14 +870,19 @@ fn assert_persistent_update_retry(
         owner.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
         Ok(previous.clone())
     );
-    assert_eq!(durable_index_snapshot(&persistence), before);
+    assert_eq!(durable_index_snapshot(&persistence, 2), before);
 
     owner
         .install_with_persistent_storage(&update, policy, &mut blobs, &mut index)
         .expect("retry the same signed update");
-    let (_, records) = durable_index_snapshot(&persistence);
-    let committed = records.into_iter().flatten().next().unwrap();
-    assert_eq!(committed.generation(), 2);
+    let (_, records) = durable_index_snapshot(&persistence, 2);
+    let committed = records
+        .into_iter()
+        .flatten()
+        .find(|record| record.app_id() != peer_id)
+        .unwrap();
+    assert_eq!(committed.generation(), 3);
+    assert!(records.contains(&Some(expected_peer)));
     assert_eq!(committed.signed_package_sha256(), &update_digest);
     drop((owner, blobs, index));
 
@@ -880,7 +902,14 @@ fn assert_persistent_update_retry(
     let captured = reopened
         .capture_for_system_service(&installed, b"org.nagi.fixture")
         .unwrap();
-    assert_eq!(captured.generation(), 2);
+    assert_eq!(captured.generation(), 3);
+    assert_eq!(
+        reopened.read_installed_system_service_package(b"org.nagi.other", &blobs),
+        Ok(peer)
+    );
+    assert!(durable_index_snapshot(&persistence, 2)
+        .1
+        .contains(&Some(expected_peer)));
     assert_eq!(captured.signed_package_sha256(), &update_digest);
     assert!(reopened
         .lease_for_system_service_dispatch(&captured)
@@ -972,7 +1001,7 @@ fn rejected_package_trust_cases_preserve_durable_baseline_and_dispatch() {
     let baseline = owner
         .capture_for_system_service(&baseline_package, b"org.nagi.fixture")
         .expect("capture durable baseline for system-service dispatch");
-    let (baseline_index_bytes, baseline_records) = durable_index_snapshot(&persistence);
+    let (baseline_index_bytes, baseline_records) = durable_index_snapshot(&persistence, 1);
 
     let mut tampered_executable = baseline_package.clone();
     let manifest_length =
@@ -1361,7 +1390,7 @@ fn sdk_manifest_must_match_signed_install_fields_before_the_store_changes() {
         <[u8; 32]>::from(Sha256::digest(&package))
     );
     let baseline_files = fs::read_dir(&persistence.path).unwrap().count();
-    let (baseline_index, baseline_records) = durable_index_snapshot(&persistence);
+    let (baseline_index, baseline_records) = durable_index_snapshot(&persistence, 1);
     let upgrade = signed_package(
         b"id=org.nagi.fixture\nname=Updated Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\ngrant=files.search\ngrant=storage.read\n",
         &key,
