@@ -750,7 +750,10 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
     restored
         .remove_with_digest_index(AppId::from_identifier(b"org.nagi.fixture"), &mut index)
         .expect("remove the active fixture from the persistent index");
-    assert_eq!(visible_inventory(&restored, &other), [peer.clone()]);
+    assert_eq!(
+        visible_inventory(&restored, &other).as_slice(),
+        std::slice::from_ref(&peer)
+    );
     drop(restored);
     drop(index);
     drop(blobs);
