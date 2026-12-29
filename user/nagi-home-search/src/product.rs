@@ -252,6 +252,7 @@ type Received = Result<Option<SurfaceInputEvent>, SurfaceClientError>;
 enum Incoming {
     Input(Received),
     Owner(Waiting, Answer),
+    ResourceSearchExpired(SearchRequestId, Vec<SearchTarget>),
 }
 
 impl Incoming {
@@ -300,6 +301,10 @@ fn drive(
                 Some(end) => return Ok(end),
                 None => continue,
             },
+            Incoming::ResourceSearchExpired(request, targets) => {
+                session.receive_resources(request, Vec::new(), targets);
+                continue;
+            }
             Incoming::Input(event) => match event? {
                 Some(event) => event,
                 None => return Ok(SessionEnd::SurfaceClosed),
@@ -593,26 +598,38 @@ impl Session {
                 items,
                 unavailable,
             } => {
-                if self.resource_request == Some(request)
-                    && !(items.is_empty() && unavailable.is_empty())
-                {
-                    if let Some(search) = &mut self.search {
-                        search.append_owner_results(
-                            items.iter().enumerate().map(resource_row),
-                            unavailable.into_iter().map(|target| ProviderIssue {
-                                provider_id: resource_provider(target).1,
-                                kind: ProviderIssueKind::Failed(ProviderError::Unavailable),
-                            }),
-                        );
-                        self.resource_items = items;
-                        self.draw_due = true;
-                    }
-                }
+                self.receive_resources(request, items, unavailable);
             }
             owner::Event::Opened => return Some(SessionEnd::Opened),
             owner::Event::NotOpened(app_id) => self.show_not_opened(app_id),
         }
         None
+    }
+
+    fn receive_resources(
+        &mut self,
+        request: SearchRequestId,
+        items: Vec<FoundItem>,
+        unavailable: Vec<SearchTarget>,
+    ) {
+        if self.resource_request != Some(request) {
+            return;
+        }
+        self.resource_request = None;
+        if items.is_empty() && unavailable.is_empty() {
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.append_owner_results(
+                items.iter().enumerate().map(resource_row),
+                unavailable.into_iter().map(|target| ProviderIssue {
+                    provider_id: resource_provider(target).1,
+                    kind: ProviderIssueKind::Failed(ProviderError::Unavailable),
+                }),
+            );
+            self.resource_items = items;
+            self.draw_due = true;
+        }
     }
 
     fn show_not_opened(&mut self, app_id: AppId) {

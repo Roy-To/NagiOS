@@ -114,7 +114,8 @@ impl OwnerLink {
             .spawn(move || {
                 let mut end = HomeEnd::new();
                 while let Ok(request) = asked.recv() {
-                    let (waiting, answer) = complete_request(&mut end, &channel, request, &asked);
+                    let (waiting, answer) =
+                        complete_request(&mut end, &channel, request, &asked, &answers);
                     let ended = matches!(answer, Err(_) | Ok(HomeResult::OpenAccepted));
                     if ended {
                         let _ = channel.shutdown(Shutdown::Both);
@@ -300,14 +301,28 @@ fn complete_request(
     channel: &UnixStream,
     request: Request,
     requests: &mpsc::Receiver<Request>,
+    answers: &SyncSender<Incoming>,
 ) -> (Waiting, Answer) {
     let mut waiting = request.waiting;
     let mut limited = Limited {
         stream: channel,
         deadline: request.deadline,
     };
-    let answer = if matches!(waiting, Waiting::Search(_)) {
-        read_search_or_open(end, &mut limited, request.operation, requests, &mut waiting)
+    let answer = if let (Waiting::Search(id), HomeOperation::Search { targets, .. }) =
+        (waiting, &request.operation)
+    {
+        read_search_or_open(
+            end,
+            &mut limited,
+            &request.operation,
+            requests,
+            &mut waiting,
+            || {
+                answers
+                    .send(Incoming::ResourceSearchExpired(id, targets.clone()))
+                    .map_err(|_| ErrorKind::BrokenPipe.into())
+            },
+        )
     } else {
         call_until(end, &mut limited, &request.operation, request.deadline)
     };
@@ -320,11 +335,13 @@ fn complete_request(
 fn read_search_or_open(
     end: &mut HomeEnd,
     stream: &mut Limited<'_>,
-    operation: HomeOperation,
+    operation: &HomeOperation,
     requests: &mpsc::Receiver<Request>,
     waiting: &mut Waiting,
+    report_expiry: impl FnOnce() -> io::Result<()>,
 ) -> Answer {
-    end.send(stream, &operation)?;
+    end.send(stream, operation)?;
+    let mut report_expiry = Some(report_expiry);
     let mut first = [0];
     loop {
         match requests.try_recv() {
@@ -336,9 +353,22 @@ fn read_search_or_open(
             Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
+        let now = Instant::now();
+        if now >= stream.deadline {
+            if let Some(report) = report_expiry.take() {
+                // The outstanding request stays in HomeEnd so an Open can
+                // overtake it. Expiring a lookup does not close the channel.
+                report()?;
+            }
+        }
+        let slice_end = now + SEARCH_READ_SLICE;
         let mut slice = Limited {
             stream: stream.stream,
-            deadline: stream.deadline.min(Instant::now() + SEARCH_READ_SLICE),
+            deadline: if report_expiry.is_some() {
+                stream.deadline.min(slice_end)
+            } else {
+                slice_end
+            },
         };
         match slice.read(&mut first) {
             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
@@ -347,16 +377,27 @@ fn read_search_or_open(
                 if matches!(
                     error.kind(),
                     ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                ) =>
-            {
-                remaining(stream.deadline)?;
-            }
+                ) => {}
             Err(error) => return Err(error),
         }
+    }
+    let expired = report_expiry.is_none() || Instant::now() >= stream.deadline;
+    if expired {
+        if let Some(report) = report_expiry {
+            report()?;
+        }
+        // Drain the late frame with a separate bound. Its rows are expired.
+        stream.deadline = Instant::now() + LIST_LIMIT;
     }
     let deadline = stream.deadline;
     let answer = end.receive(&mut first.as_slice().chain(stream))?;
     remaining(deadline)?;
+    if expired {
+        return Ok(HomeResult::Found {
+            items: Vec::new(),
+            unavailable: Vec::new(),
+        });
+    }
     answer.ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
@@ -482,6 +523,73 @@ mod tests {
         let answer = call_until(&mut HomeEnd::new(), &mut stream, &operation, deadline);
         answering.join().unwrap();
         answer
+    }
+
+    #[test]
+    fn an_expired_search_still_lets_the_user_open_a_listed_app() {
+        use nagi_home_owner_channel::HomeApp;
+
+        let (home, mut peer) = UnixStream::pair().unwrap();
+        let time_limit = Duration::from_secs(2);
+        peer.set_read_timeout(Some(time_limit)).unwrap();
+        let (sender, inbox) = mpsc::sync_channel(4);
+        let mut owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut end = OwnerEnd::new();
+
+        assert!(owner.ask_for_apps());
+        assert_eq!(end.receive(&mut peer).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut peer,
+            &HomeResult::Apps {
+                apps: vec![HomeApp::from_manifest("org.nagi.files", b"Files")],
+            },
+        )
+        .unwrap();
+        let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
+            panic!("expected the app list");
+        };
+        assert!(matches!(
+            owner.receive(waiting, answer),
+            Some(Event::AppsSettled)
+        ));
+
+        let request = SearchRequestId(1);
+        let targets = vec![SearchTarget::Files];
+        let search = HomeOperation::Search {
+            text: "report".into(),
+            targets: targets.clone(),
+        };
+        assert!(owner.ask(
+            search.clone(),
+            Instant::now() + Duration::from_millis(100),
+            Waiting::Search(request),
+        ));
+        assert_eq!(end.receive(&mut peer).unwrap(), search);
+        let Incoming::ResourceSearchExpired(id, unavailable) =
+            inbox.recv_timeout(time_limit).unwrap()
+        else {
+            panic!("the search must expire without closing the owner channel");
+        };
+        assert_eq!(id, request);
+        assert_eq!(unavailable, targets);
+
+        assert!(owner.ask_to_open(AppId::from_identifier(b"org.nagi.files")));
+        assert_eq!(
+            end.receive(&mut peer).unwrap(),
+            HomeOperation::OpenApp {
+                id: "org.nagi.files".into()
+            },
+        );
+        end.supersede(&mut peer).unwrap();
+        end.reply(&mut peer, &HomeResult::OpenAccepted).unwrap();
+        let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
+            panic!("expected the launch answer");
+        };
+        assert!(matches!(
+            owner.receive(waiting, answer),
+            Some(Event::Opened)
+        ));
+        assert!(!owner.finish());
     }
 
     #[test]

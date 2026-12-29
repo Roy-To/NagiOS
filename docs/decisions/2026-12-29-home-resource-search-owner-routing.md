@@ -46,6 +46,9 @@ An explicit open may overtake a search that has not started replying. The
 client observes queued opens during bounded reads and finishes reading any
 reply frame already in progress before sending another request. The channel
 still correlates replies and discards the answer to an overtaken search.
+If the search expires before its reply begins, Home marks the targets
+unavailable and retains the channel so an explicit open can overtake the
+expired lookup. A later search reply is drained without displaying its rows.
 The Desktop and resource owners authorize the operation and perform the open.
 
 ## Scope and verification
