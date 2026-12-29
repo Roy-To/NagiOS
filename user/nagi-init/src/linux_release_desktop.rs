@@ -2545,38 +2545,54 @@ fn present_frame(
         &dyn HomeNotificationSource,
     )>,
 ) -> Result<(), BackendError> {
-    let width = usize::from(frame.width);
     console.prepare_session_frame(|painter| {
-        painter.fill(
-            crate::ui::Rect::new(
-                0,
-                0,
-                libnagi::SURFACE_WIDTH as i32,
-                libnagi::SURFACE_HEIGHT as i32,
-            ),
-            0,
+        paint_application_frame(
+            painter,
+            frame,
+            #[cfg(feature = "linux-home-app")]
+            notice,
         );
-        for (index, pixel) in frame.pixels.chunks_exact(4).enumerate() {
-            let color = painter_pixel_from_rgba([pixel[0], pixel[1], pixel[2], pixel[3]]);
-            painter.fill(
-                crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
-                color,
-            );
-        }
-        #[cfg(feature = "linux-home-app")]
-        if let Some((notice, source)) = notice {
-            notice.paint(
-                painter,
-                libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
-                libnagi::SURFACE_WIDTH as u16,
-                source.monotonic_now(),
-            );
-        }
     });
     // Both the login owner and app surface must remain live before staging
     // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
     commit_session_frame(console, desktop, &mut owners_live)
+}
+
+fn paint_application_frame(
+    painter: &mut crate::ui::Painter<'_>,
+    frame: &SurfaceFrame,
+    #[cfg(feature = "linux-home-app")] notice: Option<(
+        &HomeNotification,
+        &dyn HomeNotificationSource,
+    )>,
+) {
+    let width = usize::from(frame.width);
+    painter.fill(
+        crate::ui::Rect::new(
+            0,
+            0,
+            libnagi::SURFACE_WIDTH as i32,
+            libnagi::SURFACE_HEIGHT as i32,
+        ),
+        0,
+    );
+    for (index, pixel) in frame.pixels.chunks_exact(4).enumerate() {
+        let color = painter_pixel_from_rgba([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        painter.fill(
+            crate::ui::Rect::new((index % width) as i32, (index / width) as i32, 1, 1),
+            color,
+        );
+    }
+    #[cfg(feature = "linux-home-app")]
+    if let Some((notice, source)) = notice {
+        notice.paint(
+            painter,
+            libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
+            libnagi::SURFACE_WIDTH as u16,
+            source.monotonic_now(),
+        );
+    }
 }
 
 #[cfg(feature = "linux-files-app")]
@@ -3178,6 +3194,91 @@ mod tests {
             painter_pixel_from_rgba([0x11, 0x27, 0xa3, 0xf4]),
             0xf4a32711
         );
+    }
+
+    #[cfg(feature = "linux-home-app")]
+    #[test]
+    fn cached_home_frame_repaint_erases_revoked_notice_without_changing_child_pixels() {
+        use super::{
+            paint_application_frame, presentation_locale, HomeNotification, HomeNotificationSource,
+            SurfaceFrame, STRIP_HEIGHT,
+        };
+        use crate::ui::Painter;
+        use nagi_i18n::LocaleContext;
+        use nagi_localization::Locale;
+        use nagi_notification_core::{
+            LifecycleState, NotificationError, NotificationId, NotificationUiView, Priority,
+            ReadState, Severity, SourceKind, Timestamp,
+        };
+        use std::time::{Duration, Instant};
+
+        struct Owner(Cell<bool>);
+        impl HomeNotificationSource for Owner {
+            fn read_home_notification(
+                &self,
+                _: &LocaleContext,
+            ) -> Result<Option<NotificationUiView>, NotificationError> {
+                if !self.0.get() {
+                    return Err(NotificationError::SourceRejected);
+                }
+                Ok(Some(NotificationUiView {
+                    id: NotificationId::new([1; 16]).unwrap(),
+                    source_kind: SourceKind::Application,
+                    source_attribution: "Notes".into(),
+                    title: "Saved".into(),
+                    body: "A notice".into(),
+                    priority: Priority::Normal,
+                    severity: Severity::Success,
+                    created_at: Timestamp(1),
+                    expires_at: None,
+                    read_state: ReadState::Unread,
+                    lifecycle: LifecycleState::Active,
+                    grouping_key: None,
+                    actions: vec![],
+                }))
+            }
+
+            fn monotonic_now(&self) -> Timestamp {
+                Timestamp(2)
+            }
+        }
+
+        let width = libnagi::SURFACE_WIDTH as usize;
+        let height = libnagi::SURFACE_HEIGHT as usize;
+        let child_height = height - usize::from(STRIP_HEIGHT);
+        let mut pixels = vec![0; width * height];
+        let child_pixel = [0x11, 0x27, 0xa3, 0xf4];
+        let frame = SurfaceFrame {
+            frame_id: 1,
+            width: width as u16,
+            height: child_height as u16,
+            pixels: child_pixel.repeat(width * child_height),
+        };
+        let owner = Owner(Cell::new(true));
+        let mut notice = HomeNotification::default();
+        let locale = presentation_locale(Locale::EnUs);
+        let start = Instant::now();
+        assert!(notice.poll(&owner, &locale, start));
+        paint_application_frame(
+            &mut Painter::new(&mut pixels),
+            &frame,
+            Some((&notice, &owner)),
+        );
+        let strip_start = width * child_height;
+        assert!(pixels[strip_start..].iter().any(|pixel| *pixel != 0));
+
+        owner.0.set(false);
+        assert!(notice.poll(&owner, &locale, start + Duration::from_secs(1)));
+        // Reuse both the cached child frame and the previously painted buffer.
+        paint_application_frame(
+            &mut Painter::new(&mut pixels),
+            &frame,
+            Some((&notice, &owner)),
+        );
+        assert!(pixels[..strip_start]
+            .iter()
+            .all(|pixel| *pixel == u32::from_le_bytes(child_pixel)));
+        assert!(pixels[strip_start..].iter().all(|pixel| *pixel == 0));
     }
 
     #[cfg(feature = "linux-home-app")]

@@ -944,6 +944,102 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_lite_request_never_uses_the_available_standard_model() {
+        let registry = model_registry_with_defaults();
+        let capability = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let lite = RoleId::new("lite").unwrap();
+        let mut providers = ProviderAvailabilityRegistry::new();
+        providers.set(ProviderId::new("ibm").unwrap(), ProviderHealth::Available);
+        let route = |role: Option<&RoleId>, providers: &ProviderAvailabilityRegistry| {
+            registry
+                .route(&ModelRouteRequest {
+                    route: RouteKind::Generative,
+                    selection: selection(&capability, role),
+                    provider_availability: providers,
+                    manual_override: None,
+                    generative_fallback: None,
+                })
+                .unwrap()
+        };
+
+        for role in [None, Some(&standard)] {
+            let ModelRouteResolution::Selected(plan) = route(role, &providers) else {
+                panic!("the available Standard provider should handle {role:?}");
+            };
+            assert_eq!(plan.selected.model_id.as_str(), "ibm.granite-4.2-3b");
+        }
+        assert_eq!(
+            route(Some(&lite), &providers),
+            ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+
+        providers.set(
+            ProviderId::new("google").unwrap(),
+            ProviderHealth::Available,
+        );
+        let ModelRouteResolution::Selected(plan) = route(Some(&lite), &providers) else {
+            panic!("the available provider with the requested role should be selected");
+        };
+        assert_eq!(plan.selected.model_id.as_str(), "google.gemma-3-1b");
+        assert!(plan.fallbacks.is_empty());
+    }
+
+    #[test]
+    fn a_standard_request_does_not_substitute_lite_when_provider_health_changes() {
+        let registry = model_registry_with_defaults();
+        let generate = CapabilityId::new("text.generate").unwrap();
+        let standard = RoleId::new("standard").unwrap();
+        let lite = RoleId::new("lite").unwrap();
+        let ibm = ProviderId::new("ibm").unwrap();
+        let google = ProviderId::new("google").unwrap();
+        let granite = model_id("ibm.granite-4.2-3b");
+        let gemma = model_id("google.gemma-3-1b");
+        let mut providers = ProviderAvailabilityRegistry::new();
+        providers.set(google, ProviderHealth::Available);
+        let route = |role: Option<&RoleId>, providers: &ProviderAvailabilityRegistry| {
+            registry
+                .route(&ModelRouteRequest {
+                    route: RouteKind::Generative,
+                    selection: selection(&generate, role),
+                    provider_availability: providers,
+                    manual_override: None,
+                    generative_fallback: None,
+                })
+                .unwrap()
+        };
+
+        for health in [
+            ProviderHealth::Available,
+            ProviderHealth::Disabled,
+            ProviderHealth::Available,
+        ] {
+            providers.set(ibm.clone(), health);
+            let selected = route(Some(&standard), &providers);
+            if health == ProviderHealth::Disabled {
+                assert_eq!(
+                    selected,
+                    ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+                );
+                let ModelRouteResolution::Selected(default) = route(None, &providers) else {
+                    panic!("Automatic should keep using the available provider");
+                };
+                assert_eq!(default.selected.model_id, gemma);
+            } else {
+                let ModelRouteResolution::Selected(plan) = selected else {
+                    panic!("Standard should use its available provider");
+                };
+                assert_eq!(plan.selected.model_id, granite);
+                assert!(plan.fallbacks.is_empty());
+            }
+            let ModelRouteResolution::Selected(plan) = route(Some(&lite), &providers) else {
+                panic!("Lite remains available throughout the provider transitions");
+            };
+            assert_eq!(plan.selected.model_id, gemma);
+        }
+    }
+
+    #[test]
     fn an_unreported_provider_is_not_treated_as_available() {
         let registry = model_registry_with_defaults();
         let standard = RoleId::new("standard").unwrap();
