@@ -322,6 +322,26 @@ where
         })
     }
 
+    /// Resolve a previously shown search result under the current Files
+    /// owner scope. The caller supplies the location from its own delivered
+    /// results and must hold the existing live caller authorization.
+    pub fn resolve_durable_search_hit(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            let mut ancestor = location.parent();
+            while let Some(directory) = ancestor {
+                service.authorize(CapabilityRight::Enumerate, &directory)?;
+                ancestor = directory.parent();
+            }
+            service.authorize(CapabilityRight::Read, location)?;
+            service.provider.verify_durable_resource(location, id)
+        })
+    }
+
     pub fn read_file(&mut self, location: &Location) -> Result<Vec<u8>, FilesError> {
         self.with_operation(|service| service.read_file(location))
     }
@@ -1503,6 +1523,24 @@ mod tests {
         assert_eq!(
             service
                 .observe_current_durable_resource(&location, observed.id)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::ProviderUnavailable
+        );
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        service.authorizer.grant(CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        ));
+        assert_eq!(
+            service
+                .resolve_durable_search_hit(&location, DurableResourceId(1))
                 .unwrap_err()
                 .kind,
             FilesErrorKind::ProviderUnavailable
