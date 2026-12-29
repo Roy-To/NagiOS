@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use nagi_ui::interaction::ComponentKind;
-use nagi_ui::text::MessageKey;
+use nagi_ui::text::{caret_window_by_advance, fit_prefix_by_advance, MessageKey};
 use nagi_ui::{
     color, role_for_component, AccessibleNode, AccessibleState, ColorRole, KeyboardOperation,
     ThemeMode,
@@ -605,45 +605,18 @@ fn width_of(value: &str) -> i32 {
 
 /// The longest start of `value` that fits in `width`.
 fn fitting_start(value: &str, width: i32) -> &str {
-    let mut used = 0;
-    for (offset, character) in value.char_indices() {
-        used += glyph(character).advance;
-        if used > width {
-            return &value[..offset];
-        }
-    }
-    value
+    fit_prefix_by_advance(value, width, |character| glyph(character).advance)
 }
 
 /// The parts of a one-line field to show before and after the caret: as much as
 /// fits, with some of the text after the caret where there is any.
 fn around_caret(text: &str, caret: usize, room: i32) -> (usize, &str, &str) {
-    let mut caret = caret.min(text.len());
-    while !text.is_char_boundary(caret) {
-        caret -= 1;
-    }
-    let (before, after) = text.split_at(caret);
-    let next_advance = after.chars().next().map_or(0, |next| glyph(next).advance);
-    // A wide character may need more than the usual share after the caret.
-    let ahead = if next_advance <= room {
-        width_of(after).min(room / 3).max(next_advance)
-    } else {
-        0
-    };
-    let before = fitting_end(before, room - ahead);
-    (caret, before, fitting_start(after, room - width_of(before)))
-}
-
-/// The longest end of `value` that fits in `width`.
-fn fitting_end(value: &str, width: i32) -> &str {
-    let mut used = 0;
-    for (offset, character) in value.char_indices().rev() {
-        used += glyph(character).advance;
-        if used > width {
-            return &value[offset + character.len_utf8()..];
-        }
-    }
-    value
+    let (caret, visible) = caret_window_by_advance(text, caret, room, |c| glyph(c).advance);
+    (
+        caret,
+        &text[visible.start..caret],
+        &text[caret..visible.end],
+    )
 }
 
 struct Canvas {
