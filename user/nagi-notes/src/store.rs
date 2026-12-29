@@ -13,7 +13,7 @@ use crate::domain::{NoteDocument, NoteSummary};
 use crate::identity::{HostObjectIdSource, ObjectIdSource};
 use crate::markdown::{decode_stored_v1, encode_stored_checked, encode_stored_v1, MarkdownError};
 
-const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STORED_NOTE_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[path = "store/profile_object.rs"]

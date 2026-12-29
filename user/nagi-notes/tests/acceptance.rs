@@ -1425,6 +1425,25 @@ fn host_backend_handles_missing_and_corrupt_notes_without_falling_back_silently(
 }
 
 #[test]
+fn oversized_markdown_import_is_rejected_before_opening_a_save() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store,
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let markdown = "a".repeat(16 * 1024 * 1024 + 1);
+    assert!(matches!(
+        app.import_markdown(&markdown),
+        Err(AppError::Store(StoreError::InvalidDocument(
+            "note exceeds 16 MiB"
+        )))
+    ));
+    assert!(app.list_notes().unwrap().is_empty());
+    assert_eq!(app.import_markdown("# Valid\n\nBody").unwrap().revision, 1);
+}
+
+#[test]
 fn rejected_oversized_host_save_creates_no_note_directory() {
     let sandbox = TempDirectory::new();
     let store = HostPreviewStore::open(sandbox.path()).unwrap();
