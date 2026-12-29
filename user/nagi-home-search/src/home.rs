@@ -121,14 +121,20 @@ impl HomeController {
         let data = self.data_source.snapshot(&capabilities);
         let workspace_unavailable = data.is_err();
         let data = data.unwrap_or_default();
-        let current_workspace = data
-            .current_workspace
-            .filter(|workspace| capabilities.allows(workspace.visibility_capability.as_ref()));
+        let (current_workspace, hidden_workspace_id) = match data.current_workspace {
+            Some(workspace) if !capabilities.allows(workspace.visibility_capability.as_ref()) => {
+                (None, Some(workspace.workspace_id))
+            }
+            visible => (visible, None),
+        };
         let continuations = data
             .continuations
             .into_iter()
             .filter(|item| capabilities.allows(item.visibility_capability.as_ref()))
             .map(|mut item| {
+                if hidden_workspace_id.is_some_and(|id| item.workspace_id == Some(id)) {
+                    item.workspace_id = None;
+                }
                 if !capabilities.allows(item.open_capability.as_ref()) {
                     item.availability = ActionAvailability::PermissionRequired {
                         capability: item
@@ -494,6 +500,60 @@ mod tests {
             .unwrap();
         assert!(snapshot.current_workspace.is_none());
         assert!(snapshot.continuations.is_empty());
+    }
+
+    #[test]
+    fn visible_continuation_omits_the_id_of_a_workspace_that_is_hidden() {
+        let private = CapabilityId::new("workspaces.private.read").unwrap();
+        let hidden_workspace = WorkspaceId(99);
+        let other_workspace = WorkspaceId(42);
+        let visible_item = super::ContinuationReference {
+            object_id: nagi_model::ObjectId(17),
+            app_id: AppId::from_identifier(b"org.nagi.notes"),
+            title: "Visible note".to_owned(),
+            subtitle: None,
+            workspace_id: Some(hidden_workspace),
+            last_opened_unix_seconds: None,
+            availability: crate::ActionAvailability::Ready,
+            visibility_capability: None,
+            open_capability: None,
+        };
+        let other_item = super::ContinuationReference {
+            object_id: nagi_model::ObjectId(18),
+            workspace_id: Some(other_workspace),
+            ..visible_item.clone()
+        };
+        let data = super::HomeData {
+            current_workspace: Some(super::WorkspaceReference {
+                workspace_id: hidden_workspace,
+                title: "Private workspace".to_owned(),
+                related_object_count: 1,
+                last_active_unix_seconds: None,
+                visibility_capability: Some(private.clone()),
+                open_capability: None,
+            }),
+            continuations: vec![visible_item.clone(), other_item.clone()],
+        };
+        let home = home_with(FixtureHomeSource::new(data), Arc::new(demo_app_registry()));
+        let hidden = home
+            .snapshot(crate::Locale::EnUs, CapabilityContext::default())
+            .unwrap();
+        assert!(hidden.current_workspace.is_none());
+        let mut unlinked = visible_item.clone();
+        unlinked.workspace_id = None;
+        assert_eq!(hidden.continuations, vec![unlinked, other_item.clone()]);
+
+        let visible = home
+            .snapshot(
+                crate::Locale::EnUs,
+                CapabilityContext::from_visible_grants([private]),
+            )
+            .unwrap();
+        assert_eq!(
+            visible.current_workspace.unwrap().workspace_id,
+            hidden_workspace
+        );
+        assert_eq!(visible.continuations, vec![visible_item, other_item]);
     }
 
     #[test]
