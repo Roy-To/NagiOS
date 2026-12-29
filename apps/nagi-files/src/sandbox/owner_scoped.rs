@@ -1037,6 +1037,27 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.read_file_with_expected_resource(location, None, max_bytes)
     }
 
+    fn read_file_for_durable_resource(
+        &self,
+        location: &Location,
+        id: DurableResourceId,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        let path = self.public_path(location)?;
+        let mut contents = Vec::new();
+        self.root
+            .with_verified_durable_file(&path, id.0, |file| {
+                file.take((max_bytes as u64).saturating_add(1))
+                    .read_to_end(&mut contents)
+            })
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+            .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(location.clone()))?;
+        if contents.len() > max_bytes {
+            return Err(FilesError::new(FilesErrorKind::FileTooLarge).at(location.clone()));
+        }
+        Ok(contents)
+    }
+
     fn read_file_for_resource(
         &self,
         location: &Location,
@@ -2678,6 +2699,17 @@ mod tests {
                     assert_eq!(
                         reopened
                             .verify_durable_resource(&original, original_durable_id)
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict
+                    );
+                    assert_eq!(
+                        reopened.read_durable_file(&recovered, original_durable_id).unwrap(),
+                        b"original"
+                    );
+                    assert_eq!(
+                        reopened
+                            .read_durable_file(&original, original_durable_id)
                             .unwrap_err()
                             .kind,
                         FilesErrorKind::Conflict

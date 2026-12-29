@@ -113,7 +113,28 @@ impl FilesRootView<'_> {
         id: u128,
     ) -> io::Result<Option<FilesRootMetadata>> {
         let expected = self.symlink_metadata(relative)?;
-        linux_data::verify_files_entry_id(self.directory, relative, expected, id)
+        linux_data::open_verified_files_entry(self.directory, relative, expected, id)
+            .map(|entry| entry.map(|(_, metadata)| metadata))
+    }
+
+    /// Read a regular file from the same descriptor used to verify its
+    /// existing durable identity. Mismatches never reach the read callback.
+    pub fn with_verified_durable_file<R>(
+        &self,
+        relative: &Path,
+        id: u128,
+        effect: impl for<'file> FnOnce(&mut FilesRootFileView<'file>) -> io::Result<R>,
+    ) -> io::Result<Option<R>> {
+        let expected = self.symlink_metadata(relative)?;
+        if expected.kind != FilesRootEntryKind::RegularFile {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let entry = linux_data::open_verified_files_entry(self.directory, relative, expected, id)?;
+        if let Some((fd, _)) = entry {
+            let mut file = File::from(fd);
+            return effect(&mut FilesRootFileView { file: &mut file }).map(Some);
+        }
+        Ok(None)
     }
 
     /// Create a new private file exclusively, write all bytes, sync it and its

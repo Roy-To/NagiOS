@@ -312,6 +312,25 @@ where
         self.with_operation(|service| service.read_file(location))
     }
 
+    /// Read a bounded preview after reauthorizing the location and matching
+    /// the durable identity on the descriptor that supplies the bytes.
+    pub fn read_durable_file(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+    ) -> Result<Vec<u8>, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize(CapabilityRight::Read, location)?;
+            let contents = service.provider.read_file_for_durable_resource(
+                location,
+                id,
+                crate::MAX_PREVIEW_BYTES,
+            )?;
+            bounded_preview(contents, location)
+        })
+    }
+
     pub fn write_file(
         &mut self,
         source: &FileEntry,
@@ -1442,6 +1461,13 @@ mod tests {
         assert_eq!(
             service
                 .verify_durable_resource(&location, DurableResourceId(1))
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .read_durable_file(&location, DurableResourceId(1))
                 .unwrap_err()
                 .kind,
             FilesErrorKind::PermissionDenied
