@@ -9141,7 +9141,7 @@ mod durable_store_failure_tests {
             dropped: Arc::clone(&drops),
         });
         let mut authorizer = NoopProfileRootAuthorizer;
-        storage
+        let root = storage
             .resolve_root(&access, identity.profile_id(), &mut authorizer)
             .unwrap();
         let context = issuer.interactive_session(&caller).unwrap();
@@ -9154,7 +9154,26 @@ mod durable_store_failure_tests {
             Ok("permitted")
         );
 
-        clock.set(200);
+        let mut expiry_during_authorization = CallbackProfileRootAuthorizer(|| {
+            clock.set(200);
+            Ok(())
+        });
+        let mut root_effect_called = false;
+        assert_eq!(
+            storage.with_live_root_effect(
+                &access,
+                &root,
+                identity.profile_id(),
+                &mut expiry_during_authorization,
+                |_| {
+                    root_effect_called = true;
+                    Ok(())
+                },
+            ),
+            Err(StorageRootFailure::StaleSession)
+        );
+        assert!(!root_effect_called);
+
         let mut expired_effect_called = false;
         assert_eq!(
             handle.with_live_session_effect(|| expired_effect_called = true),
