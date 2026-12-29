@@ -666,15 +666,22 @@ impl AuthorizedPermissionPolicy {
         &self,
         registry: nagi_profile_volume_notes_owner::permission_contract::CapabilityRegistry,
         request: &nagi_profile_volume_notes_owner::permission_contract::AccessRequest,
-        context: &nagi_profile_volume_notes_owner::permission_contract::EvaluationContext,
+        now: nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp,
         effect: impl FnOnce() -> R,
     ) -> Result<Option<R>, ProfileVolumeNotesOwnerError> {
         self.0
             .revalidation
             .with_live_session_effect(|| {
+                use nagi_profile_volume_notes_owner::permission_contract::{
+                    EvaluationContext, SessionId as PolicySessionId,
+                };
+
+                let session = PolicySessionId::new(self.0.revalidation.session_id().as_str())
+                    .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?;
+                let context = EvaluationContext::new(now, Some(session));
                 self.0
                     .storage
-                    .with_permission_decision(registry, request, context, |decision| {
+                    .with_permission_decision(registry, request, &context, |decision| {
                         decision.is_allowed().then(effect)
                     })
             })
