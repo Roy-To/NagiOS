@@ -23,6 +23,10 @@ on:
         description: Verify Files search confirmation and renewal on the five-app development bundle
         default: false
         type: boolean
+      notes_logical_reboot:
+        description: Verify the Notes logical session across two development boots
+        default: false
+        type: boolean
       package_inventory:
         description: Read back the fixed built-in package store after both boots
         default: false
@@ -71,6 +75,7 @@ jobs:
       CANDIDATE: ${{ inputs.candidate }}
       FIVE_APP_INPUT: ${{ inputs.five_app_input }}
       NOTES_ACTIVITY: ${{ inputs.notes_activity }}
+      NOTES_LOGICAL_REBOOT: ${{ inputs.notes_logical_reboot }}
       FILES_MOVE: ${{ inputs.files_move }}
       FILES_SEARCH_CONSENT: ${{ inputs.files_search_consent }}
       PACKAGE_INVENTORY: ${{ inputs.package_inventory }}
@@ -106,6 +111,7 @@ jobs:
             [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
             [[ "$HOME_NOTIFICATION_DISPLAY" != true ]] || exit 1
           fi
+          [[ "$NOTES_LOGICAL_REBOOT" != true || "$FIVE_APP_INPUT" == true ]]
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then
             [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" != true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
           fi
@@ -130,6 +136,10 @@ jobs:
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
           if [[ "$FILES_MOVE" == true || "$FILES_SEARCH_CONSENT" == true || "$NOTES_ACTIVITY" == true ]]; then
             python3 -B -m unittest discover -s tools/linux-boot -p test_main_image_scenarios.py
+          fi
+          if [[ "$NOTES_LOGICAL_REBOOT" == true ]]; then
+            python3 -B -m unittest discover -s tools/linux-boot -p test_run_notes_logical_reboot.py
+            python3 -B -m unittest discover -s tools/linux-boot -p test_logical_notes_readback.py
           fi
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
@@ -270,6 +280,21 @@ jobs:
           path: ${{ runner.temp }}/files-search-consent/result.json
           if-no-files-found: error
           retention-days: 14
+      - name: Verify the Notes logical session after a development reboot
+        id: notes_logical_reboot
+        if: inputs.notes_logical_reboot && steps.en.outcome == 'success' && steps.ja.outcome == 'success'
+        run: |
+          mkdir -p "$RUNNER_TEMP/notes-logical"
+          python3 -B tools/linux-boot/run_notes_logical_reboot.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/notes-logical/result.json" --source "$CANDIDATE"
+      - name: Retain Notes logical-session verification
+        if: '!cancelled() && inputs.notes_logical_reboot && steps.notes_logical_reboot.outcome == ''success'''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: notes-logical-reboot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/notes-logical/result.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Record the completed outcome
         if: '!cancelled()'
         run: |
@@ -287,6 +312,9 @@ jobs:
             fi
           fi
           if [[ "$NOTES_ACTIVITY" == true && "${{ steps.notes_activity.outcome }}" != success ]]; then
+            outcome=failed
+          fi
+          if [[ "$NOTES_LOGICAL_REBOOT" == true && "${{ steps.notes_logical_reboot.outcome }}" != success ]]; then
             outcome=failed
           fi
           args=()
