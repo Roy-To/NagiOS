@@ -160,7 +160,7 @@ impl LocalizedMessage {
         let total = arguments
             .iter()
             .try_fold(message_id.as_str().len(), |size, arg| {
-                if !names.insert(arg.name.clone()) {
+                if !names.insert(arg.name.as_str()) {
                     return Err(ValidationError::DuplicateArgument);
                 }
                 size.checked_add(arg.name.len())
@@ -212,14 +212,24 @@ impl NotificationContent {
         text: impl Into<String>,
         sensitivity: Sensitivity,
     ) -> Result<Self, ValidationError> {
-        let text = text.into();
-        if text.trim().is_empty() {
-            return Err(ValidationError::EmptyContent);
+        let content = Self::UserText {
+            text: text.into(),
+            sensitivity,
+        };
+        content.validate_user_text()?;
+        Ok(content)
+    }
+
+    pub(crate) fn validate_user_text(&self) -> Result<(), ValidationError> {
+        if let Self::UserText { text, .. } = self {
+            if text.trim().is_empty() {
+                return Err(ValidationError::EmptyContent);
+            }
+            if text.len() > MAX_CONTENT_BYTES {
+                return Err(ValidationError::ContentTooLarge);
+            }
         }
-        if text.len() > MAX_CONTENT_BYTES {
-            return Err(ValidationError::ContentTooLarge);
-        }
-        Ok(Self::UserText { text, sensitivity })
+        Ok(())
     }
 
     pub fn localized(message: LocalizedMessage) -> Self {
@@ -361,7 +371,7 @@ impl ActionDescriptor {
         let mut names = std::collections::BTreeSet::new();
         if parameters
             .iter()
-            .any(|parameter| !names.insert(parameter.name.clone()))
+            .any(|parameter| !names.insert(parameter.name.as_str()))
         {
             return Err(ValidationError::DuplicateArgument);
         }
@@ -710,6 +720,7 @@ impl std::error::Error for ValidationError {}
 
 fn valid_argument_name(value: &str) -> bool {
     !value.is_empty()
+        && value.len() <= MAX_CONTENT_BYTES
         && value.as_bytes()[0].is_ascii_alphabetic()
         && value
             .bytes()

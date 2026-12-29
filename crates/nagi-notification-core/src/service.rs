@@ -34,6 +34,15 @@ impl<S> PublishRequest<S> {
         if actions.len() > MAX_ACTIONS {
             return Err(ValidationError::TooManyActions);
         }
+        title.validate_user_text()?;
+        body.validate_user_text()?;
+        let mut action_ids = BTreeSet::new();
+        if actions
+            .iter()
+            .any(|action| !action_ids.insert(action.id().as_str()))
+        {
+            return Err(ValidationError::InvalidActionId);
+        }
         let bytes = title.encoded_size()
             + body.encoded_size()
             + grouping_key.as_ref().map_or(0, |key| key.as_str().len())
@@ -1390,6 +1399,9 @@ where
     }
 
     fn validate_content(&mut self, content: &NotificationContent) -> Result<(), NotificationError> {
+        content
+            .validate_user_text()
+            .map_err(NotificationError::Validation)?;
         if let NotificationContent::Localized(message) = content {
             self.adapters
                 .validate_localized(message)

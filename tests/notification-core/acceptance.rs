@@ -38,6 +38,76 @@ fn notification_and_localized_ids_reject_malformed_values() {
 }
 
 #[test]
+fn request_rejects_direct_user_text_that_the_constructor_would_reject() {
+    for (text, error) in [
+        (" \t\n".to_owned(), ValidationError::EmptyContent),
+        (
+            "é".repeat(MAX_CONTENT_BYTES / 2 + 1),
+            ValidationError::ContentTooLarge,
+        ),
+    ] {
+        assert_eq!(
+            PublishRequest::new(
+                (),
+                NotificationContent::Redacted,
+                NotificationContent::UserText {
+                    text,
+                    sensitivity: Sensitivity::Public
+                },
+                Priority::Normal,
+                Severity::Informational,
+                None,
+                None,
+                Vec::new(),
+            ),
+            Err(error),
+        );
+    }
+    assert!(
+        NotificationContent::user_text("é".repeat(MAX_CONTENT_BYTES / 2), Sensitivity::Public,)
+            .is_ok()
+    );
+}
+
+#[test]
+fn notification_bounds_argument_names_before_collecting_descriptors() {
+    let long_name = "a".repeat(MAX_CONTENT_BYTES + 1);
+    assert!(matches!(
+        LocalizedArgument::new(&long_name, ArgumentValue::Unsigned(1), Sensitivity::Public),
+        Err(ValidationError::InvalidArgumentName),
+    ));
+    assert!(matches!(
+        ActionParameter::new(&long_name, ActionValue::Unsigned(1), Sensitivity::Public),
+        Err(ValidationError::InvalidArgumentName),
+    ));
+}
+
+#[test]
+fn request_rejects_duplicate_action_ids() {
+    let open =
+        ActionDescriptor::new(ActionId::new("notes.open").unwrap(), None, Vec::new()).unwrap();
+    let close =
+        ActionDescriptor::new(ActionId::new("notes.close").unwrap(), None, Vec::new()).unwrap();
+    let request = |actions| {
+        PublishRequest::new(
+            (),
+            NotificationContent::Redacted,
+            NotificationContent::Redacted,
+            Priority::Normal,
+            Severity::Informational,
+            None,
+            None,
+            actions,
+        )
+    };
+    assert!(request(vec![open.clone(), close.clone()]).is_ok());
+    assert_eq!(
+        request(vec![open.clone(), close, open]),
+        Err(ValidationError::InvalidActionId),
+    );
+}
+
+#[test]
 fn malformed_action_descriptors_are_rejected_before_publish() {
     for invalid_id in ["", ".notes.open", "notes.", "Notes.open", "../notes"] {
         assert!(
