@@ -469,6 +469,49 @@ class SystemABBundleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Data image was replaced after healthy-b-retry"):
                 run_pair(replace(pair, data=pristine), self.root / "replaced-run")
 
+        for phase, completed, confirmed in (("healthy-b-retry", 3, "A"),
+                                            ("confirmed-b", 4, "B")):
+            with self.subTest(phase=phase):
+                data = self.root / f"{phase}.raw"
+                output = self.root / f"{phase}-run"
+                shutil.copyfile(pair.a / "data-template.raw", data)
+                original_inode = data.stat().st_ino
+                current_phase = None
+
+                def track_phase(plan, directory, *, commit_ready):
+                    nonlocal current_phase
+                    current_phase = directory.name
+                    return observe(plan, directory, commit_ready=commit_ready)
+
+                def replace_after_read(argv, *args, **kwargs):
+                    result = run_command(argv, *args, **kwargs)
+                    if current_phase == phase and argv[:3] == [
+                        "debugfs", "-R", f"cat {WITNESS_PATH}",
+                    ]:
+                        replacement = data.with_suffix(".replacement")
+                        shutil.copyfile(data, replacement)
+                        replacement.replace(data)
+                    return result
+
+                with patch("run_system_ab_flow.observe_guest", side_effect=track_phase), \
+                        patch("run_system_ab_flow.subprocess.run", side_effect=replace_after_read):
+                    with self.assertRaisesRegex(
+                        ValueError, f"Data image was replaced after {phase} witness read",
+                    ):
+                        run_pair(replace(pair, data=data), output)
+                self.assertNotEqual(data.stat().st_ino, original_inode)
+                failed = json.loads((output / "failure.json").read_text())
+                self.assertEqual(failed["boots"], receipt["boots"][:completed])
+                self.assertEqual(failed["failure"], {
+                    "phase": phase,
+                    "reason": "boot-observation-failed",
+                    "last_pid1_checkpoint": "none-observed",
+                })
+                update = SystemUpdate(output / "system-store", data, pair.public_key,
+                                      pair.data_selection)
+                with update.state.locked() as state:
+                    self.assertEqual(state.read().confirmed.slot, confirmed)
+
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
     def test_same_data_requires_the_exact_same_builtin_package_bytes(self):
         staging = self.root / "package-fixtures"

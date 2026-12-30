@@ -157,6 +157,7 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             if pair.trial_identity is not None and plan.journal_attempt is not None:
                 record["c3_journal_attempt"] = str(plan.journal_attempt)
             digest = witness_digest()
+            check_data(plan.data, f"after {phase} witness read")
             if phase != "initial-a":
                 record["synthetic_witness_sha256"] = digest
             return health
