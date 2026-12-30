@@ -1772,6 +1772,11 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         guest.keys("ret")
         return search, stable("activity-result", "Opened the selected Activity target")
 
+    def require_stopped_data(guest: Guest, phase: str) -> None:
+        if guest.process.returncode != 0:
+            raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
+        s.verify_data_identity()
+
     try:
         s.register(guest)
         s.unlock(guest, "unlock-activity")
@@ -1796,8 +1801,12 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         guest.keys("esc")
         guest.pause()
         search, opened = open_from_activity()
+        if reboot and guest.process.poll() is not None:
+            raise FlowError("Activity initial boot exited before stop")
     finally:
         guest.stop()
+    if reboot:
+        require_stopped_data(guest, "Activity initial boot")
 
     checks = notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
@@ -1818,8 +1827,11 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         if not s.try_start(guest, "unlock-activity-reboot", "after the Activity edit"):
             raise FlowError("the second boot did not reach the Desktop")
         search, reopened = open_from_activity()
+        if guest.process.poll() is not None:
+            raise FlowError("Activity second boot exited before stop")
     finally:
         guest.stop()
+    require_stopped_data(guest, "Activity second boot")
 
     after = read_stopped_activity_reference(s.data)
     checks.update({
