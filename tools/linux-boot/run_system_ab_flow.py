@@ -279,7 +279,7 @@ def main() -> None:
             verify_checkout(args.repo_a, args.source_a)
             verify_checkout(args.repo_b, args.source_b)
     except SourceCheckoutError as error:
-        parser.error(str(error))
+        parser.error("\n".join((str(error), *error.__notes__)))
     args.output.mkdir(mode=0o700)
     output = args.output.resolve(strict=True)
     with record_failure(

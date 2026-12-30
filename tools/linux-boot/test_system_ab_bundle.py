@@ -1,6 +1,7 @@
 from dataclasses import replace
 import errno
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,7 @@ class SystemABCommandTest(unittest.TestCase):
         ]
         with (
             patch("sys.argv", ["run_system_ab_flow.py", *arguments]),
-            patch("sys.stderr"),
+            patch("sys.stderr", new_callable=StringIO) as stderr,
             patch("run_system_ab_flow.subprocess.check_output",
                   side_effect=replies) as git,
             patch("run_system_ab_flow.build_pair") as build,
@@ -47,7 +48,7 @@ class SystemABCommandTest(unittest.TestCase):
                 main()
             build.assert_not_called()
             boot.assert_not_called()
-        return raised.exception, git.call_count
+        return raised.exception, git.call_count, stderr.getvalue()
 
     def test_invalid_checkout_writes_bounded_failure_before_build(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -60,7 +61,7 @@ class SystemABCommandTest(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 output = root / name
-                error, actual_calls = self.run_checkout_preflight(output, replies)
+                error, actual_calls, _ = self.run_checkout_preflight(output, replies)
                 self.assertEqual(actual_calls, calls)
                 if name == "git-error":
                     self.assertIs(error, git_error)
@@ -89,15 +90,18 @@ class SystemABCommandTest(unittest.TestCase):
         receipt = output / "run" / "failure.json"
         receipt.parent.mkdir(parents=True)
         receipt.write_bytes(b"earlier receipt")
-        error, calls = self.run_checkout_preflight(output, ["c" * 40])
+        error, calls, diagnostic = self.run_checkout_preflight(output, ["c" * 40])
         self.assertEqual(error.code, 2)
         self.assertEqual(calls, 1)
         self.assertEqual(receipt.read_bytes(), b"earlier receipt")
+        self.assertIn("development checkout does not match the fixed source ID", diagnostic)
+        self.assertIn("Could not save the System A/B failure receipt", diagnostic)
+        self.assertNotIn(str(output), diagnostic)
 
     def test_preflight_rejects_non_source_input_before_recording(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         output = root / "output"
-        error, calls = self.run_checkout_preflight(
+        error, calls, _ = self.run_checkout_preflight(
             output, [""], source_a="private fixture text",
         )
         self.assertEqual(error.code, 2)
