@@ -680,6 +680,7 @@ jobs:
             linux_init::linux_release_desktop::tests::installed_apps_lists_only_current_startable_packages \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::home_startup_keys_are_discarded_before_the_worker_can_receive_them \
+            linux_init::linux_release_desktop::home_owner::tests::a_slow_provider_leaves_the_completed_provider_available \
             linux_init::linux_release_desktop::home_owner::tests::home_app_open_stays_available_during_or_after_a_resource_lookup \
             linux_init::linux_release_desktop::home_owner::tests::a_rejected_provider_result_does_not_break_app_open \
             linux_init::linux_release_desktop::home_owner::tests::home_search_choices_are_independent_and_start_denied_each_session \

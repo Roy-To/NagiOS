@@ -572,8 +572,68 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
     });
 }
 
+static MOCK_RESOURCE_SEARCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn a_slow_provider_leaves_the_completed_provider_available() {
+    use nagi_home_owner_channel::FoundKind;
+    let _serial = MOCK_RESOURCE_SEARCH.lock().unwrap();
+    for (slow, fast, kind) in [
+        (SearchTarget::Files, SearchTarget::Notes, FoundKind::Note),
+        (SearchTarget::Notes, SearchTarget::Files, FoundKind::File),
+    ] {
+        let (release, release_rx) = channel();
+        let (cancelled, cancelled_rx) = channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let row = FoundItem {
+            object_id: "completed".into(),
+            title: "Completed resource".into(),
+            title_cut: false,
+            kind,
+            location: String::new(),
+            location_cut: false,
+            modified_unix_seconds: None,
+            app_id: fast.owner_app_id().into(),
+        };
+        let completed = row.clone();
+        let lookup: Arc<ResourceLookup> = Arc::new(move |_, target, cancel| {
+            if target == slow {
+                let _ = release_rx.lock().unwrap().recv();
+                let _ = cancelled.send(cancel.load(Ordering::Acquire));
+                return ResourceResult::unavailable(&[slow]);
+            }
+            ResourceResult {
+                items: vec![completed.clone()],
+                ..ResourceResult::unavailable(&[])
+            }
+        });
+        let mut fixture = Fixture::with_lookup(
+            Some(apps()),
+            |_| GrantCheck::ConsentRequired,
+            |_| {},
+            Some(lookup),
+        );
+        fixture.send(HomeOperation::Search {
+            text: "completed".into(),
+            targets: vec![SearchTarget::Files, SearchTarget::Notes],
+        });
+        let reply = fixture.receive().unwrap();
+        release.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(5 * SECOND).unwrap());
+        assert_eq!(
+            reply,
+            Some(HomeResult::Found {
+                items: vec![row],
+                unavailable: vec![slow]
+            })
+        );
+        wait_for_resource_slot(slow);
+    }
+}
+
 #[test]
 fn home_app_open_stays_available_during_or_after_a_resource_lookup() {
+    let _serial = MOCK_RESOURCE_SEARCH.lock().unwrap();
     check_open_with_blocked_resource_lookup(true);
     check_open_with_blocked_resource_lookup(false);
 }
@@ -583,11 +643,11 @@ fn check_open_with_blocked_resource_lookup(overtake: bool) {
     let (release, release_rx) = channel();
     let (cancelled, cancelled_rx) = channel();
     let release_rx = std::sync::Mutex::new(release_rx);
-    let lookup: Arc<ResourceLookup> = Arc::new(move |_, targets, cancel| {
+    let lookup: Arc<ResourceLookup> = Arc::new(move |_, target, cancel| {
         started.send(()).unwrap();
         let _ = release_rx.lock().unwrap().recv();
         let _ = cancelled.send(cancel.load(Ordering::Acquire));
-        ResourceResult::unavailable(targets)
+        ResourceResult::unavailable(&[target])
     });
     let mut fixture = Fixture::with_lookup(
         Some(apps()),
@@ -623,8 +683,12 @@ fn check_open_with_blocked_resource_lookup(overtake: bool) {
     assert_eq!(fixture.choice.take(Some(0)), Some(Shell::Files));
     release.send(()).unwrap();
     assert!(cancelled_rx.recv_timeout(5 * SECOND).unwrap());
+    wait_for_resource_slot(SearchTarget::Files);
+}
+
+fn wait_for_resource_slot(target: SearchTarget) {
     let started = Instant::now();
-    while RESOURCE_SEARCH_BUSY.load(Ordering::Acquire) {
+    while search_slot(target).load(Ordering::Acquire) {
         assert!(started.elapsed() < SECOND);
         thread::yield_now();
     }

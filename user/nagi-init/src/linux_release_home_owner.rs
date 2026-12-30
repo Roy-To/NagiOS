@@ -54,13 +54,19 @@ const CHECK_LIMIT: Duration = Duration::from_secs(1);
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 const RESOURCE_SEARCH_LIMIT: Duration = Duration::from_secs(2);
 
-// At most one lookup may occupy a worker even if a provider stops making
-// progress. A later launch never waits for the occupied search slot.
-static RESOURCE_SEARCH_BUSY: AtomicBool = AtomicBool::new(false);
+// A provider stuck on I/O occupies only its own slot. Another launch can
+// continue to use the other provider without creating more stuck workers.
+fn search_slot(target: SearchTarget) -> &'static AtomicBool {
+    static FILES: AtomicBool = AtomicBool::new(false);
+    static NOTES: AtomicBool = AtomicBool::new(false);
+    match target {
+        SearchTarget::Files => &FILES,
+        SearchTarget::Notes => &NOTES,
+    }
+}
 
-/// An owner-provided lookup using its current Session authorization. The
-/// worker takes only search inputs, and providers must observe cancellation.
-type ResourceLookup = dyn Fn(&str, &[SearchTarget], &AtomicBool) -> ResourceResult + Send + Sync;
+/// An owner-provided lookup using its current Session authorization.
+type ResourceLookup = dyn Fn(&str, SearchTarget, &AtomicBool) -> ResourceResult + Send + Sync;
 
 struct ResourceResult {
     items: Vec<FoundItem>,
@@ -79,6 +85,16 @@ impl ResourceResult {
         }
     }
 
+    fn add_provider(&mut self, target: SearchTarget, mut provider: Self) {
+        if provider.unavailable.contains(&target) {
+            return;
+        }
+        self.unavailable.retain(|requested| *requested != target);
+        self.items.append(&mut provider.items);
+        #[cfg(feature = "linux-files-app")]
+        self.files.append(&mut provider.files);
+    }
+
     #[cfg(not(feature = "linux-files-app"))]
     fn reply(self) -> HomeResult {
         HomeResult::Found {
@@ -89,32 +105,25 @@ impl ResourceResult {
 }
 
 struct SearchJob {
+    target: SearchTarget,
     result: mpsc::Receiver<ResourceResult>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl SearchJob {
-    fn start(
-        lookup: Arc<ResourceLookup>,
-        text: String,
-        targets: Vec<SearchTarget>,
-    ) -> Option<Self> {
-        if RESOURCE_SEARCH_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return None;
-        }
+    fn start(lookup: Arc<ResourceLookup>, text: String, target: SearchTarget) -> Option<Self> {
+        let busy = search_slot(target);
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
 
-        struct SearchSlot;
-
+        struct SearchSlot(&'static AtomicBool);
         impl Drop for SearchSlot {
             fn drop(&mut self) {
-                RESOURCE_SEARCH_BUSY.store(false, Ordering::Release);
+                self.0.store(false, Ordering::Release);
             }
         }
 
-        let slot = SearchSlot;
+        let slot = SearchSlot(busy);
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&cancelled);
@@ -122,13 +131,17 @@ impl SearchJob {
             .name("nagi-home-resource-search".into())
             .spawn(move || {
                 let _slot = slot;
-                let response = lookup(&text, &targets, &cancel);
+                let response = lookup(&text, target, &cancel);
                 if !cancel.load(Ordering::Acquire) {
                     let _ = sender.send(response);
                 }
             })
             .ok()?;
-        Some(Self { result, cancelled })
+        Some(Self {
+            target,
+            result,
+            cancelled,
+        })
     }
 }
 
@@ -206,21 +219,23 @@ pub(super) fn start<App: Clone + Send + 'static>(
         let notes = notes_search.clone();
         #[cfg(feature = "linux-files-app")]
         let files = files_search.clone();
-        Some(Arc::new(move |text, targets, cancelled| {
-            let mut result = ResourceResult::unavailable(targets);
-            #[cfg(feature = "linux-notes-app")]
-            if let Some(notes) = notes
-                .as_ref()
-                .filter(|_| targets.contains(&SearchTarget::Notes))
-            {
-                notes.lookup(text, cancelled, &mut result);
-            }
-            #[cfg(feature = "linux-files-app")]
-            if let Some(files) = files
-                .as_ref()
-                .filter(|_| targets.contains(&SearchTarget::Files))
-            {
-                files.lookup(text, cancelled, &mut result);
+        Some(Arc::new(move |text, target, cancelled| {
+            let mut result = ResourceResult::unavailable(&[target]);
+            match target {
+                #[cfg(feature = "linux-notes-app")]
+                SearchTarget::Notes => {
+                    if let Some(notes) = &notes {
+                        notes.lookup(text, cancelled, &mut result);
+                    }
+                }
+                #[cfg(feature = "linux-files-app")]
+                SearchTarget::Files => {
+                    if let Some(files) = &files {
+                        files.lookup(text, cancelled, &mut result);
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
             }
             result
         }))
@@ -429,23 +444,23 @@ fn lookup_resources<Session: LiveSession>(
     io: &mut OwnerIo<'_, Session>,
     end: &mut OwnerEnd,
 ) -> io::Result<ResourceOutcome> {
-    let unavailable = ResourceResult::unavailable(targets);
-    let Some(job) = lookup
-        .cloned()
-        .and_then(|lookup| SearchJob::start(lookup, text, targets.to_vec()))
-    else {
-        return Ok(ResourceOutcome::Results(unavailable));
+    let mut result = ResourceResult::unavailable(targets);
+    let Some(lookup) = lookup else {
+        return Ok(ResourceOutcome::Results(result));
     };
+    let mut jobs: Vec<_> = targets
+        .iter()
+        .filter_map(|&target| SearchJob::start(Arc::clone(lookup), text.clone(), target))
+        .collect();
     let until = Instant::now() + RESOURCE_SEARCH_LIMIT;
-    loop {
+    while !jobs.is_empty() {
         io.check_owner()?;
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            io.deadline = Instant::now() + ANSWER_LIMIT;
-            return Ok(ResourceOutcome::Results(unavailable));
+            break;
         }
         if io.poll_socket(libc::POLLIN, POLL_SLICE.min(remaining))? {
-            drop(job);
+            drop(jobs);
             io.deadline = Instant::now() + REQUEST_LIMIT;
             let next = end.receive(io)?;
             io.deadline = Instant::now() + ANSWER_LIMIT;
@@ -453,16 +468,19 @@ fn lookup_resources<Session: LiveSession>(
             return Ok(ResourceOutcome::Overtaken(next));
         }
         if Instant::now() >= until {
-            continue;
+            break;
         }
-        let result = match job.result.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Disconnected) => unavailable,
-            Err(mpsc::TryRecvError::Empty) => continue,
-        };
-        io.deadline = Instant::now() + ANSWER_LIMIT;
-        return Ok(ResourceOutcome::Results(result));
+        jobs.retain(|job| match job.result.try_recv() {
+            Ok(provider) => {
+                result.add_provider(job.target, provider);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => false,
+            Err(mpsc::TryRecvError::Empty) => true,
+        });
     }
+    io.deadline = Instant::now() + ANSWER_LIMIT;
+    Ok(ResourceOutcome::Results(result))
 }
 
 impl<App: Clone, Session: LiveSession> HomeOwner<App, Session> {
