@@ -1,5 +1,6 @@
 """Project the verified development selection into a private boot archive."""
 
+import hashlib
 import json
 
 from boot_acceptance import _parse_newc_records
@@ -14,6 +15,8 @@ TRIAL_ENTRY = "nagi-development-ab-selection"
 def build_trial_initramfs(plan: BootPlan, public_key: bytes) -> bytes:
     """Read only the archive selected by a locked, verified development boot plan."""
     original = (plan.system / "initramfs.cpio").read_bytes()
+    if hashlib.sha256(original).hexdigest() != plan.initramfs_sha256:
+        raise ValueError("the staged initramfs differs from the selected System receipt")
     _, entries = _parse_newc_records(original, retain_payloads={SYSTEM_ENTRY})
     if any(name == TRIAL_ENTRY for name, _, _ in entries):
         raise ValueError("the staged initramfs already contains a trial descriptor")

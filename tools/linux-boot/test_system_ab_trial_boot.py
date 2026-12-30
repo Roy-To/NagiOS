@@ -1,4 +1,5 @@
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,11 +21,11 @@ class TrialInitramfsTests(unittest.TestCase):
         self.addCleanup(self.signer.close)
         self.id = UUID("d938c13a-620d-4bf3-9871-56c4c1fa377d")
         self.plan = BootPlan(self.root, self.root / "data.raw", Bundle("B", "5" * 64),
-                             self.id, journal_attempt=self.id)
+                             self.id, "", journal_attempt=self.id)
         self.image_sha256 = "a" * 64
         self.metadata = json.dumps({"system": {"sha256": self.image_sha256}}).encode()
 
-    def archive(self, extra=(), *, metadata=None):
+    def archive(self, extra=(), *, metadata=None, pin=True):
         if metadata is None:
             metadata = self.metadata
         signed = metadata + self.signer.sign(SYSTEM_DOMAIN + metadata)
@@ -35,6 +36,8 @@ class TrialInitramfsTests(unittest.TestCase):
             *extra,
         ], {})
         (self.root / "initramfs.cpio").write_bytes(archive)
+        if pin:
+            self.plan = replace(self.plan, initramfs_sha256=hashlib.sha256(archive).hexdigest())
         return archive
 
     def test_trial_boot_carries_signed_system_digest_and_attempt_without_repacking(self):
@@ -61,6 +64,12 @@ class TrialInitramfsTests(unittest.TestCase):
         original = self.archive()
         legacy = replace(self.plan, attempt=None, journal_attempt=None)
         self.assertEqual(build_trial_initramfs(legacy, self.signer.public), original)
+
+    def test_rejects_a_bounded_archive_replacement_even_with_the_same_signed_metadata(self):
+        self.archive()
+        self.archive((("other", 0o100400, b"replacement"),), pin=False)
+        with self.assertRaisesRegex(ValueError, "selected System receipt"):
+            build_trial_initramfs(self.plan, self.signer.public)
 
     def test_rejects_stale_attempt_duplicate_and_bad_signed_metadata(self):
         self.archive()

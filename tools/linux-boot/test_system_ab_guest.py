@@ -16,7 +16,7 @@ class SystemABGuestTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.plan = BootPlan(
-            self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4()
+            self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4(), "5" * 64
         )
 
     def test_uses_selected_read_only_system_and_same_writable_data(self):

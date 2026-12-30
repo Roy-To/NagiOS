@@ -31,6 +31,7 @@ class BootPlan:
     data: Path
     bundle: Bundle
     attempt: UUID | None
+    initramfs_sha256: str
     rejected_trial: bool = False
     journal_attempt: UUID | None = None
 
@@ -60,7 +61,7 @@ class SystemUpdate:
             raise ValueError("invalid fixed System digest")
         return self.directory / f"system-{digest}"
 
-    def _verify_staged(self, digest: str) -> Path:
+    def _verify_staged(self, digest: str) -> tuple[Path, str]:
         path = self._path(digest)
         try:
             identity = json.loads((path / "identity.json").read_text(encoding="utf-8"))
@@ -70,7 +71,7 @@ class SystemUpdate:
             raise ValueError("cannot read staged System identity") from exc
         if self._verify(path, identity) != digest:
             raise ValueError("staged System bundle differs from the stored selection")
-        return path
+        return path, identity["artifacts"]["initramfs.cpio"]
 
     def _stage(self, source: Path, identity: dict) -> str:
         digest = self._verify(source, identity)
@@ -114,19 +115,20 @@ class SystemUpdate:
         next_selection, bundle = selected.select_boot()
         rejected_trial = False
         try:
-            path = self._verify_staged(bundle.receipt_digest)
+            path, initramfs_sha256 = self._verify_staged(bundle.receipt_digest)
         except (FileNotFoundError, ValueError):
             if bundle == selected.confirmed:
                 raise
             bundle = selected.confirmed
-            path = self._verify_staged(bundle.receipt_digest)
+            path, initramfs_sha256 = self._verify_staged(bundle.receipt_digest)
             next_selection = replace(selected, trial=None)
             rejected_trial = True
         if next_selection != selected:
             state.write(next_selection)
         attempt = next_selection.trial.attempt if next_selection.trial else None
         journal_attempt = attempt if next_selection.trial else next_selection.confirmed_attempt
-        return BootPlan(path, self.data, bundle, attempt, rejected_trial, journal_attempt)
+        return BootPlan(path, self.data, bundle, attempt, initramfs_sha256,
+                        rejected_trial=rejected_trial, journal_attempt=journal_attempt)
 
     @contextmanager
     def boot(self):
