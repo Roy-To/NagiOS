@@ -1,11 +1,13 @@
 """Observe readiness of one selected System bundle over a fresh serial log."""
 
+import os
 from pathlib import Path
 import re
 import subprocess
 import time
 
 from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_READY, qemu_argv
+from system_ab_trial_boot import READBACK_PREFIX, ProjectedTrialBoot
 from system_ab_update import BootHealth, BootPlan
 
 
@@ -22,6 +24,7 @@ PID1_STAGE_FAILURES = (
     ("nagi-init: package-store directory descriptor rejected (", "package-store-fd-rejected"),
     ("nagi-init: package-store restore/admission unavailable (", "package-store-restore"),
     ("nagi-init: release System package admission failed (", "system-package-admission"),
+    ("nagi-init: release Identity recovery rejected (", "identity-recovery"),
     ("nagi-init: release Identity retirement unavailable (", "identity-retirement"),
 )
 PID1_CHECKPOINTS = (
@@ -135,15 +138,26 @@ def reap_guest(process: subprocess.Popen) -> int | None:
         return None
 
 
+def private_file(name: str, flags: int) -> int:
+    return os.open(name, flags, 0o600)
+
+
 def observe_guest(
-    plan: BootPlan, directory: Path, *, commit_ready: bool = True, timeout: float = 120
+    plan: BootPlan, directory: Path, *, commit_ready: bool = True, timeout: float = 120,
+    projected_trial: ProjectedTrialBoot | None = None,
 ) -> BootHealth | None:
     """Run one isolated development boot and return readiness for this attempt."""
     directory.mkdir(mode=0o700)
     serial = directory / "serial.log"
+    argv = guest_argv(plan)
+    if projected_trial is not None:
+        archive = directory / "trial-initramfs.cpio"
+        with open(archive, "xb", opener=private_file) as stream:
+            stream.write(projected_trial.archive)
+        argv[argv.index("-initrd") + 1] = str(archive.resolve())
     with (directory / "qemu.log").open("xb") as log:
         process = subprocess.Popen(
-            guest_argv(plan), cwd=directory, stdin=subprocess.DEVNULL,
+            argv, cwd=directory, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
         )
         try:
@@ -161,6 +175,16 @@ def observe_guest(
         failure = GuestExitAfterReady("System trial QEMU did not exit successfully after readiness")
         add_checkpoint(failure, content)
         raise failure
+    if projected_trial is not None:
+        complete, _, incomplete = content.rpartition("\n")
+        seen = [line.rstrip("\r") for line in complete.split("\n") if line.startswith(READBACK_PREFIX)]
+        expected = projected_trial.expected_readback
+        if seen != ([] if expected is None else [expected]) or incomplete.startswith(READBACK_PREFIX):
+            failure = GuestStartupFailure(
+                "System trial did not report an exact C3 journal readback", "c3-journal-readback",
+            )
+            add_checkpoint(failure, content)
+            raise failure
     if commit_ready and plan.attempt is not None:
         return BootHealth(plan.bundle, plan.attempt)
     return None

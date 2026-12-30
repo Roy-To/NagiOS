@@ -739,7 +739,18 @@ pub(crate) fn run() -> ExitCode {
     if backend.boot_catalog.as_ref().is_some_and(|inputs| {
         inputs.catalog.descriptor().package_id() == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
     }) {
-        match ReleaseIdentityData::mount() {
+        #[cfg(nagi_dev_ab_identity)]
+        let development_ab = match _system_mount.read_development_ab_selection() {
+            Ok(selection) => selection,
+            Err(reason) => {
+                linux_mount_prerequisites::report_system_failure(reason);
+                wait_in_pid1(wait_for_pid1_os_event);
+            }
+        };
+        match ReleaseIdentityData::mount(
+            #[cfg(nagi_dev_ab_identity)]
+            development_ab,
+        ) {
             Ok(data) => backend.release_identity_data = Some(data),
             Err(reason) => {
                 linux_mount_prerequisites::report_data_failure(reason);
@@ -11645,6 +11656,8 @@ struct ReleaseIdentityData {
     // The AppStorageOwners' root FD must close before the mount owner drops.
     storage: crate::profile_volume_notes_owner::AppStorageOwners,
     _mount: linux_mount_prerequisites::ReleaseDataMountOwner,
+    #[cfg(nagi_dev_ab_identity)]
+    development_ab: linux_mount_prerequisites::development_ab_selection::JournalSelection,
 }
 
 #[cfg(all(
@@ -11656,7 +11669,9 @@ struct ReleaseIdentityData {
     nagi_release_build
 ))]
 impl ReleaseIdentityData {
-    fn mount() -> Result<Self, &'static str> {
+    fn mount(
+        #[cfg(nagi_dev_ab_identity)] development_ab: linux_mount_prerequisites::development_ab_selection::JournalSelection,
+    ) -> Result<Self, &'static str> {
         use nagi_data_boot_selection::{DataBootSelection, MAX_CONFIG_BYTES};
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -11679,6 +11694,8 @@ impl ReleaseIdentityData {
         Ok(Self {
             storage: crate::profile_volume_notes_owner::pending_with_verified_data_root(root),
             _mount: mount,
+            #[cfg(nagi_dev_ab_identity)]
+            development_ab,
         })
     }
 
@@ -12189,10 +12206,11 @@ impl InitBackend for UnconnectedBackend {
                         feature = "system-service-readiness"
                     ))]
                     if descriptor.package_id() == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID {
-                        let data = self
+                        let release_data = self
                             .release_identity_data
                             .as_ref()
-                            .ok_or(BackendError::Unavailable)?
+                            .ok_or(BackendError::Unavailable)?;
+                        let data = release_data
                             .storage
                             .verified_boot_volume()
                             .map_err(|_| BackendError::Unavailable)?;
@@ -12204,6 +12222,8 @@ impl InitBackend for UnconnectedBackend {
                                 &report,
                                 package,
                                 data,
+                                #[cfg(nagi_dev_ab_identity)]
+                                &release_data.development_ab,
                                 listener,
                             )
                             .map_err(|error| {
@@ -12230,6 +12250,10 @@ impl InitBackend for UnconnectedBackend {
                             let mut runtime = authenticated
                                 .recover_verified_identity_data(&inputs.recovery_catalog)?;
                             runtime.verify_continuing_admission()?;
+                            #[cfg(nagi_dev_ab_identity)]
+                            authenticated
+                                .report_development_ab_readback()
+                                .map_err(linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError::LiveEffect)?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
                         #[cfg(all(

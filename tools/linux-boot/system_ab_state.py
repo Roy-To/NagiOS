@@ -1,7 +1,7 @@
 """Durable selection state in a private host directory, separate from guest Data."""
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import fcntl
 import json
 import os
@@ -37,9 +37,23 @@ class SelectionState:
     def read(self) -> Selection:
         with self.path.open(encoding="utf-8") as source:
             record = json.load(source)
-        if set(record) != {"confirmed", "trial"}:
+        fields = set(record)
+        if fields not in ({"confirmed", "trial"}, {"confirmed", "trial", "confirmed_attempt"}):
             raise ValueError("invalid System selection record")
-        confirmed = Selection(confirmed=read_bundle(record["confirmed"]))
+        confirmed_attempt = None
+        if "confirmed_attempt" in record:
+            encoded = record["confirmed_attempt"]
+            if not isinstance(encoded, str):
+                raise ValueError("invalid confirmed System attempt")
+            try:
+                confirmed_attempt = UUID(encoded)
+            except ValueError as error:
+                raise ValueError("invalid confirmed System attempt") from error
+            if str(confirmed_attempt) != encoded:
+                raise ValueError("invalid confirmed System attempt")
+        confirmed = Selection(
+            confirmed=read_bundle(record["confirmed"]), confirmed_attempt=confirmed_attempt,
+        )
         trial = record["trial"]
         if trial is None:
             return confirmed
@@ -49,10 +63,14 @@ class SelectionState:
         # Validate that the record points at the inactive slot before using it.
         confirmed.stage(bundle)
         attempt = UUID(trial["attempt"]) if trial["attempt"] is not None else None
-        return Selection(confirmed.confirmed, Trial(bundle, attempt))
+        return replace(confirmed, trial=Trial(bundle, attempt))
 
     def write(self, selection: Selection) -> None:
         record = asdict(selection)
+        if selection.confirmed_attempt is None:
+            del record["confirmed_attempt"]
+        else:
+            record["confirmed_attempt"] = str(selection.confirmed_attempt)
         if selection.trial is not None and selection.trial.attempt is not None:
             record["trial"]["attempt"] = str(selection.trial.attempt)
         directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)

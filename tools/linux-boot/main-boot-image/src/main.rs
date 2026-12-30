@@ -25,6 +25,7 @@ const IDENTITY_MANIFEST: &[u8] =
     b"id=org.nagi.identity\nname=Nagi Identity\nversion=0.1.0\nentry=task24-identity-ready.elf\n";
 const FIRST_PARTY_LICENSE: &[u8] = b"Nagi OS first-party component\n";
 const IDENTITY_FILE: &str = "task24-identity-ready.elf";
+const DEFAULT_IDENTITY_GENERATION: u64 = 2;
 const POLICY: InstallPolicy = InstallPolicy {
     developer_mode: false,
     require_signature: true,
@@ -74,7 +75,7 @@ fn attach(region: &str, signature: &str, public: &str, output: &str) -> Result<(
 }
 
 /// Write the Identity catalog preimage in the shape the release PID 1 accepts.
-fn catalog_preimage(identity_elf: &str, public: &str, output: &str) -> Result<()> {
+fn catalog_preimage(identity_elf: &str, public: &str, output: &str, generation: u64) -> Result<()> {
     let identity = fs::read(identity_elf)?;
     let descriptor = json!({
         "schema_version": 1,
@@ -87,7 +88,7 @@ fn catalog_preimage(identity_elf: &str, public: &str, output: &str) -> Result<()
             "target": SYSTEM_SERVICE_TARGET,
         },
         "credentials": {"uid": 1001, "gid": 1002},
-        "generation": 2,
+        "generation": generation,
         "lifecycle": {"mode": "initial"},
         "endpoint": {
             "transport": "unix_stream",
@@ -146,8 +147,17 @@ fn main() -> Result<()> {
         ["app-region", manifest, elf, out] => region(&fs::read(manifest)?, &fs::read(elf)?, FIRST_PARTY_LICENSE, out),
         ["identity-region", elf, out] => region(IDENTITY_MANIFEST, &fs::read(elf)?, &[], out),
         ["attach", region, signature, public, out] => attach(region, signature, public, out),
-        ["catalog-preimage", elf, public, out] => catalog_preimage(elf, public, out),
+        ["catalog-preimage", elf, public, out] => {
+            catalog_preimage(elf, public, out, DEFAULT_IDENTITY_GENERATION)
+        }
+        ["trial-catalog-preimage", elf, public, generation, out] => {
+            let generation: u64 = generation.parse()?;
+            if generation <= DEFAULT_IDENTITY_GENERATION {
+                return Err("trial Identity catalog must be newer than the development baseline".into());
+            }
+            catalog_preimage(elf, public, out, generation)
+        }
         ["store", catalog, xapp, public, out] => store(catalog, xapp, public, out),
-        _ => Err("usage: app-region MANIFEST ELF OUT | identity-region ELF OUT | attach REGION SIG PUBLIC OUT | catalog-preimage ELF PUBLIC OUT | store CATALOG XAPP PUBLIC OUTDIR".into()),
+        _ => Err("usage: app-region MANIFEST ELF OUT | identity-region ELF OUT | attach REGION SIG PUBLIC OUT | catalog-preimage ELF PUBLIC OUT | trial-catalog-preimage ELF PUBLIC GENERATION OUT | store CATALOG XAPP PUBLIC OUTDIR".into()),
     }
 }

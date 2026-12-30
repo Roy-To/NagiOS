@@ -192,13 +192,28 @@ pub(in crate::linux_init) struct SystemMount {
     root: File,
     _mount: MountGuard,
     _mapping: Mapping,
-    #[cfg(any(nagi_dev_local_ai, test))]
+    #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, test))]
     metadata: VerifiedSystemBootMetadata,
 }
 
 impl SystemMount {
     pub(in crate::linux_init) fn try_clone_root(&self) -> io::Result<File> {
         self.root.try_clone()
+    }
+
+    #[cfg(nagi_dev_ab_identity)]
+    pub(in crate::linux_init) fn read_development_ab_selection(
+        &self,
+    ) -> Result<super::development_ab_selection::JournalSelection, &'static str> {
+        let file = open_read("/nagi-development-ab-selection")
+            .map_err(|_| "development_ab_selection_unavailable")?;
+        if !file.metadata().is_ok_and(|info| {
+            info.is_file() && info.uid() == 0 && info.mode() & 0o7777 == 0o400 && info.nlink() == 1
+        }) {
+            return Err("development_ab_selection_unavailable");
+        }
+        super::development_ab_selection::read_for_system(file, self.metadata.image_sha256())
+            .map_err(|_| "development_ab_selection_invalid")
     }
 }
 
@@ -341,7 +356,7 @@ pub(in crate::linux_init) fn verify_and_mount(
         root: mounted,
         _mount: guard,
         _mapping: mapping,
-        #[cfg(any(nagi_dev_local_ai, test))]
+        #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, test))]
         metadata,
     })
 }
