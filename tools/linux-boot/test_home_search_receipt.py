@@ -18,6 +18,24 @@ from test_home_search_destinations import synthetic_frame
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_PACKAGES
 
 
+def write_search_state_captures(captures, locale):
+    cases = {
+        "initial": ((), ("Files", "Notes")),
+        "notes_enabled": ((search_frames.NOTE,), ("Files",)),
+        "both_enabled": ((search_frames.FILE, search_frames.FOLDER, search_frames.NOTE), ()),
+        "files_revoked": ((search_frames.NOTE,), ("Files",)),
+        "notes_revoked": ((search_frames.FILE, search_frames.FOLDER), ("Notes",)),
+        "after_relogin": ((), ("Files", "Notes")),
+        "other_profile_initial": ((), ("Files", "Notes")),
+    }
+    digests = {}
+    for phase, (rows, unavailable) in cases.items():
+        frame = search_frames.HomeSearchFramesTest.frame(rows, locale=locale, unavailable=unavailable)
+        (captures / f"{phase}.ppm").write_bytes(frame)
+        digests[phase] = hashlib.sha256(frame).hexdigest()
+    return digests
+
+
 class HomeSearchReceiptTest(unittest.TestCase):
     def inputs(self):
         source = "1" * 40
@@ -127,29 +145,16 @@ class HomeSearchReceiptTest(unittest.TestCase):
             captures = Path(temp)
             for locale in ("en", "ja"):
                 with self.subTest(locale=locale):
-                    cases = {
-                        "initial": ((), ("Files", "Notes")),
-                        "notes_enabled": ((search_frames.NOTE,), ("Files",)),
-                        "both_enabled": ((search_frames.FILE, search_frames.FOLDER, search_frames.NOTE), ()),
-                        "files_revoked": ((search_frames.NOTE,), ("Files",)),
-                        "notes_revoked": ((search_frames.FILE, search_frames.FOLDER), ("Notes",)),
-                        "after_relogin": ((), ("Files", "Notes")),
-                        "other_profile_initial": ((), ("Files", "Notes")),
-                    }
-                    digests = {}
-                    for phase, (rows, unavailable) in cases.items():
-                        frame = search_frames.HomeSearchFramesTest.frame(rows, locale=locale, unavailable=unavailable)
-                        (captures / f"{phase}.ppm").write_bytes(frame)
-                        digests[phase] = hashlib.sha256(frame).hexdigest()
-                    self.assertEqual(verify_search_state_captures(captures, locale, set()), digests)
+                    digests = write_search_state_captures(captures, locale)
+                    self.assertEqual(verify_search_state_captures(captures, digests, locale, set()), digests)
 
                     relogin = captures / "after_relogin.ppm"
                     relogin.write_bytes(search_frames.HomeSearchFramesTest.frame(locale=locale))
                     with self.assertRaisesRegex(ValueError, "after_relogin"):
-                        verify_search_state_captures(captures, locale, set())
+                        verify_search_state_captures(captures, digests, locale, set())
                     relogin.write_bytes((captures / "notes_enabled.ppm").read_bytes())
                     with self.assertRaisesRegex(ValueError, "after_relogin"):
-                        verify_search_state_captures(captures, locale, set())
+                        verify_search_state_captures(captures, digests, locale, set())
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_cli_checks_actual_bundle_digests_before_writing(self):
@@ -250,12 +255,47 @@ class HomeSearchReceiptTest(unittest.TestCase):
                 "files_preview": hashlib.sha256(preview_frame).hexdigest(),
                 "files_first_page": hashlib.sha256(page_frame).hexdigest(),
             })
+            search_state_dir = root / "search-states"
+            search_state_dir.mkdir()
+            search_state_digests = write_search_state_captures(search_state_dir, "ja")
+            state_output = root / "search-states.json"
+            state_command = command.copy()
+            state_command[state_command.index("--output") + 1] = str(state_output)
+            state_command.extend(("--search-state-captures", str(search_state_dir)))
+            report_path = root / "search.json"
+
+            no_record = subprocess.run(state_command, capture_output=True, text=True)
+            self.assertNotEqual(no_record.returncode, 0)
+            self.assertIn("state digests for all seven phases", no_record.stderr)
+            self.assertFalse(state_output.exists())
+
+            reports["search"]["search_state_sha256"] = search_state_digests
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            accepted = subprocess.run(state_command, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(json.loads(state_output.read_text())["search_state_sha256"],
+                             search_state_digests)
+            state_output.unlink()
+
+            relogin = search_state_dir / "after_relogin.ppm"
+            relogin_frame = relogin.read_bytes()
+            relogin.write_bytes(relogin_frame[:-1] + bytes([relogin_frame[-1] ^ 1]))
+            different = subprocess.run(state_command, capture_output=True, text=True)
+            self.assertNotEqual(different.returncode, 0)
+            self.assertIn("after_relogin search state capture digest", different.stderr)
+            self.assertFalse(state_output.exists())
+
+            no_captures = subprocess.run(state_command[:-2], capture_output=True, text=True)
+            self.assertNotEqual(no_captures.returncode, 0)
+            self.assertIn("expected a directory", no_captures.stderr)
+            self.assertFalse(state_output.exists())
+            del reports["search"]["search_state_sha256"]
+
             pointer_command = command.copy()
             pointer_output = root / "pointer.json"
             pointer_command[pointer_command.index("--output") + 1] = str(pointer_output)
             for role, path in pre_click.items():
                 pointer_command.extend((f"--before-{role.replace('_', '-')}", str(path)))
-            report_path = root / "search.json"
             reports["search"]["pre_click_sha256"] = click_digests
             reports["search"]["destination_sha256"] = {
                 role: hashlib.sha256(data).hexdigest() for role, data in (

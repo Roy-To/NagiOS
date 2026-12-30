@@ -154,15 +154,20 @@ def verify_captures(args, locale, opened):
     return digests
 
 
-def verify_search_state_captures(directory, locale, opened):
+def verify_search_state_captures(directory, reported, locale, opened):
     """Check result screens after the run has independently observed owner responses."""
+    if not isinstance(reported, dict) or set(reported) != set(SEARCH_STATES):
+        raise ValueError("expected Home Search state digests for all seven phases")
     digests = {}
     for phase, counts in SEARCH_STATES.items():
         frame = read_separate_capture(directory / f"{phase}.ppm", f"{phase} search state", opened)
         unavailable = tuple(source for source, count in counts.items() if count == 0)
         if not fixture_rows_visible(frame, locale, **counts, unavailable=unavailable):
             raise ValueError(f"{phase} capture does not show the expected Home Search result state")
-        digests[phase] = hashlib.sha256(frame).hexdigest()
+        digest = hashlib.sha256(frame).hexdigest()
+        if digest != reported[phase]:
+            raise ValueError(f"{phase} search state capture digest differs from the run report")
+        digests[phase] = digest
     return digests
 
 
@@ -243,6 +248,9 @@ def main():
         raise ValueError("expected a Home Search pre-click capture for each of the three targets")
     reported_pre_click = reports["search"].pop("pre_click_sha256", None)
     reported_destinations = reports["search"].pop("destination_sha256", None)
+    if "search_state_sha256" in reports["search"] and args.search_state_captures is None:
+        raise ValueError("expected a directory of Home Search state captures")
+    reported_search_states = reports["search"].pop("search_state_sha256", None)
     receipt = complete(reports, identities, manifests)
     opened = set()
     receipt["capture_sha256"] = verify_captures(args, receipt["locale"], opened)
@@ -255,7 +263,7 @@ def main():
         )
     if args.search_state_captures is not None:
         receipt["search_state_sha256"] = verify_search_state_captures(
-            args.search_state_captures, receipt["locale"], opened,
+            args.search_state_captures, reported_search_states, receipt["locale"], opened,
         )
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}
