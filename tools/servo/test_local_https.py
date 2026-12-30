@@ -40,6 +40,7 @@ class LocalServerTests(unittest.TestCase):
                         build_opener(ProxyHandler({})).open(url + PAGE_PATH, timeout=5)
                     self.assertIsInstance(untrusted.exception.reason, ssl.SSLCertVerificationError)
                     trust = ssl.create_default_context(cafile=str(certificate))
+                    trust.minimum_version = ssl.TLSVersion.TLSv1_2
                     request = build_opener(ProxyHandler({}), HTTPSHandler(context=trust))
                     with request.open(url + PAGE_PATH, timeout=5) as response:
                         self.assertEqual(response.read(), page.read_bytes())
