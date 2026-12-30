@@ -7,7 +7,11 @@ import re
 import shutil
 import subprocess
 
-from build_main_image import APPS, SELECTION_DOMAIN, BuiltinAppFixture, Signer, build, sha256
+from boot_acceptance import _parse_newc_records
+from build_main_image import (
+    APPS, CATALOG_DOMAIN, IDENTITY_EXECUTABLE, SELECTION_DOMAIN,
+    BootIdentityFixture, BuiltinAppFixture, Signer, build, sha256,
+)
 from main_image_evidence import DIGEST, evidence, system_app_packages
 from system_ab_bundle import verified_payload, verify_bundle
 
@@ -21,6 +25,7 @@ class SystemPair:
     public_key: bytes
     data_selection: bytes
     data: Path
+    identity_sha256: dict[str, str]
 
 
 def read_system_packages(bundle: Path) -> dict[str, bytes]:
@@ -54,6 +59,33 @@ def shared_app_inputs(bundle: Path) -> dict[str, BuiltinAppFixture]:
             raise ValueError(f"A/B build receipt differs from the signed package: {name}")
         inputs[name] = BuiltinAppFixture(package, executable_digest)
     return inputs
+
+
+def read_identity_inputs(bundle: Path, work: Path, public_key: bytes) -> BootIdentityFixture:
+    """Read Identity from a preverified System and its pinned initramfs."""
+    package = (work / "identity.xapp").read_bytes()
+    package_path = f"package-store/package-{sha256(package)}.xapp"
+    catalog_path = "catalog.bin"
+    _, records = _parse_newc_records(
+        (bundle / "initramfs.cpio").read_bytes(), retain_payloads={catalog_path, package_path},
+    )
+    catalog = [data for name, _, data in records if name == catalog_path]
+    packaged = [data for name, _, data in records if name == package_path]
+    if len(catalog) != 1 or not package or packaged != [package]:
+        raise ValueError("verified A/B bundle lacks the exact Identity package or catalog")
+    payload = verified_payload(catalog[0], CATALOG_DOMAIN, public_key)
+    try:
+        descriptor = json.loads(json.loads(payload)["descriptor_json"])
+        expected = descriptor["executable"]["expected_sha256"]
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("invalid A/B Identity catalog descriptor") from error
+    executable = subprocess.run(
+        ["debugfs", "-R", f"cat /{IDENTITY_EXECUTABLE}", bundle / "system.raw"],
+        check=True, capture_output=True, timeout=20,
+    ).stdout
+    if not executable or sha256(executable) != expected:
+        raise ValueError("A/B Identity executable differs from the signed catalog")
+    return BootIdentityFixture(executable, package, catalog[0])
 
 
 def check_shared_system_packages(a: Path, b: Path) -> None:
@@ -92,8 +124,9 @@ def build_pair(
         selection = verified_payload(data_fixture.signed_selection, SELECTION_DOMAIN, signer.public)
         a_digest = verify_bundle(a, a_identity, signer.public, selection)
         apps = shared_app_inputs(a)
+        identity = read_identity_inputs(a, work_a, signer.public)
         build(repo_b, assets, work_b, b, shared_signer=signer, data_fixture=data_fixture,
-              shared_apps=apps)
+              shared_apps=apps, shared_identity=identity)
         b_identity = evidence(b, source_b)
     finally:
         signer.close()
@@ -102,6 +135,13 @@ def build_pair(
     if a_digest == b_digest or a_identity["artifacts"]["system.raw"] == b_identity["artifacts"]["system.raw"]:
         raise ValueError("the two A/B builds must have different System images")
     check_shared_system_packages(a, b)
+    if read_identity_inputs(b, work_b, signer.public) != identity:
+        raise ValueError("the two A/B builds must share the verified A Identity")
+    identity_sha256 = {
+        "executable": sha256(identity.executable),
+        "signed_package": sha256(identity.signed_package),
+        "signed_catalog": sha256(identity.signed_catalog),
+    }
     data = output / "data.raw"
     shutil.copyfile(data_fixture.template, data)
-    return SystemPair(a, b, a_identity, b_identity, signer.public, selection, data)
+    return SystemPair(a, b, a_identity, b_identity, signer.public, selection, data, identity_sha256)

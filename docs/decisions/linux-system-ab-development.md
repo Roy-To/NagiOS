@@ -25,11 +25,14 @@ trial. The guest still uses the existing signed System and Data inputs
 for its normal mount checks. The existing Linux bootstrap reopens the
 installed package inventory from Data and requires byte-identical
 copies of the built-in XAPPs on System. Build and verify slot A first.
-For B, retain the signed XAPPs read from A's verified System and build B's
-own PID 1 and Identity service from its fixed checkout. The two sources
-must declare the same built-in application manifests. The preflight
-compares the XAPPs directly after verifying both System images. A changed
-built-in manifest requires a separate package update contract.
+For the first development stage, retain A's signed built-in XAPPs and
+boot Identity tuple (ELF, signed package, signed catalog). Build B's PID 1
+and System bundle from its fixed checkout with those inputs. The two
+sources must declare the same built-in application manifests. After
+verifying each bundle, compare the XAPPs and Identity tuple read from
+System and initramfs. The build tool verifies the signed Identity package
+against the catalog in both checkouts. A changed built-in manifest
+requires a separate package update contract.
 
 The confirmed bundle stays read-only. The runner stages a candidate under
 a new private directory, flushes its files and directory, and then uses
@@ -57,8 +60,32 @@ status and outcome per boot, the common Data filesystem UUID, and the
 digest of a host-created synthetic witness read after each subsequent
 boot. A whole-disk hash would also capture expected filesystem writes.
 
+The first stage assesses System switching, rollback and Data retention.
+Pass and failure receipts record that scope and all three shared Identity
+digests. Even a successful run does not complete M15.04 or M15.06.
 Profile root, persisted object ID, revision and contents across rollback
 still require a separate guest application operation and readback.
+
+## Second-stage design to verify on Host
+
+A real Identity update needs B's signed package and a strictly newer
+catalog generation. The Update Service should stage the verified B
+inputs under the exact trial selection. C3 should admit B using its
+normal new-generation transition and keep the pending recovery scope
+separate from A's confirmed scope, within the existing owner. The
+confirmed scope remains readable until the boot attempt has published
+matching readiness and boot control has durably confirmed B. A fallback
+selects the preserved A scope by its confirmed bundle identity. It does
+not ask the B scope to accept a lower catalog generation. A retry binds
+the pending B inputs to the new attempt, and stale or mismatched readiness
+cannot confirm them.
+
+Verify before choosing a persistence design that interruption before
+confirmation can reopen A, that a matching B confirmation can reopen B,
+and that stale attempts, lower generations on the same scope and changed
+Identity bytes at the same generation still fail closed. Deciding the
+durable coordinator boundary between C3 and boot control, and exercising
+it with actual Linux Data, are follow-up work.
 
 The development run uses test keys and synthetic Data. Product boot
 control, signed distribution, hardware recovery and compatibility
