@@ -302,8 +302,23 @@ class LocalAiRunTests(unittest.TestCase):
             local_ai.wait_home_answer(guest, 1)
         sleep.assert_called_once()
 
+    def test_home_entry_stops_before_the_next_input_when_the_guest_reports_oom(self):
+        for during_open in (False, True):
+            with self.subTest(during_open=during_open):
+                guest, flow = Mock(), Mock()
+                guest.process.poll.return_value = None
+                oom = ["Out of memory: Killed process"]
+                guest.lines.side_effect = [[], oom] if during_open else [oom, oom]
+                with patch.object(local_ai, "home_footer_point", return_value=(156, 190)):
+                    with self.assertRaisesRegex(ValueError, "guest failure before"):
+                        local_ai.record_home(guest, flow, self.bundle)
+                self.assertEqual(flow.opened_app.call_count, int(during_open))
+                guest.keys.assert_not_called()
+                guest.type.assert_not_called()
+
     def test_rejected_model_media_prevents_opening_home(self):
         guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
         guest.lines.return_value = ["NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason=synthetic-private-detail"]
         flow.opened_app.side_effect = AssertionError("Home opened after model media rejection")
         with self.assertRaisesRegex(ValueError, "^guest rejected the development model media$"):
@@ -316,7 +331,7 @@ class LocalAiRunTests(unittest.TestCase):
     def test_guest_failure_during_question_capture_prevents_submission(self):
         guest, flow = Mock(), Mock()
         guest.process.poll.return_value = None
-        guest.lines.side_effect = [[], [], ["Out of memory: Killed process"]]
+        guest.lines.side_effect = [[], [], [], ["Out of memory: Killed process"]]
         guest.ppm_frame.side_effect = [
             b"ordinary Home", home_capture(prompt_x=None), home_capture(),
             home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),

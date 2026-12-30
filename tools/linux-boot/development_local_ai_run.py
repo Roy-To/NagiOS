@@ -239,13 +239,19 @@ def guest_failed(serial):
     return any(marker in serial for marker in FAILURE_MARKERS) or OOM.search(serial) is not None
 
 
+def require_healthy_home_guest(guest, context):
+    if guest.process.poll() is not None:
+        raise ValueError(f"guest exited {context}")
+    lines = guest.lines()
+    if guest_failed("\n".join(lines)):
+        raise ValueError(f"guest failure {context}")
+    return lines
+
+
 def wait_home_capture(guest, accept, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if guest.process.poll() is not None:
-            raise ValueError("guest exited during Home capture")
-        if guest_failed("\n".join(guest.lines())):
-            raise ValueError("guest failure during Home capture")
+        require_healthy_home_guest(guest, "during Home capture")
         frame = guest.ppm_frame()
         if accept(frame):
             return frame
@@ -292,11 +298,13 @@ def question_controls(frame, height):
 def record_home(guest, flow, output, *, answer_timeout=180):
     """Use the normal sign-in, Home tile and Home keys for exactly one synthetic question."""
     flow.register_and_unlock(guest)
-    if any(line.startswith(MEDIA_UNAVAILABLE) for line in guest.lines()):
+    lines = require_healthy_home_guest(guest, "before opening Home")
+    if any(line.startswith(MEDIA_UNAVAILABLE) for line in lines):
         raise ValueError("guest rejected the development model media")
     flow.opened_app(guest, "home", "home-opened", "Home opened", require_stable=True)
     _, footer_y = home_footer_point(guest.ppm_frame())
     height = footer_y + 10
+    require_healthy_home_guest(guest, "before opening the Home question form")
     guest.keys("q")
     wait_home_capture(guest, lambda frame: question_form_matches(
         frame, lambda _, body: body == EMPTY_BODY, question_required=False,
