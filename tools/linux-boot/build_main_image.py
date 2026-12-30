@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -252,10 +253,36 @@ def staged_package_digests(staging, built):
     }
 
 
+@dataclass(frozen=True)
+class DataFixture:
+    template: Path
+    signed_selection: bytes
+
+
+def prepare_data_fixture(template: Path, signer: Signer, reuse: DataFixture | None) -> DataFixture:
+    if reuse is not None:
+        shutil.copyfile(reuse.template, template)
+        return DataFixture(template, reuse.signed_selection)
+    data_uuid = str(uuid.uuid4())
+    with template.open("xb") as stream:
+        stream.truncate(DATA_TEMPLATE_BYTES)
+    run(["mke2fs", "-q", "-t", "ext4", "-U", data_uuid, template])
+    for directory in ("accounts", "snapshots"):
+        run(["debugfs", "-w", "-R", f"mkdir {directory}", template], stderr=subprocess.DEVNULL)
+        run(["debugfs", "-w", "-R", f"set_inode_field {directory} mode 040700", template],
+            stderr=subprocess.DEVNULL)
+    selection = (b"nagi-data-selection 1\nmode=identity\nfilesystem-uuid=" + data_uuid.encode()
+                 + b"\naccounts=accounts\nsnapshots=snapshots\n")
+    return DataFixture(template, selection + signer.sign(SELECTION_DOMAIN + selection))
+
+
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
           package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
-          sdk_sample: bool = False) -> None:
+          sdk_sample: bool = False, shared_signer: Signer | None = None,
+          data_fixture: DataFixture | None = None) -> DataFixture:
+    if data_fixture is not None and shared_signer is None:
+        raise ValueError("paired Data requires the same development signer")
     if sdk_sample and (include_terminal or package_bootstrap_interrupt
                        or notification_reboot or home_notification_display):
         raise ValueError("the SDK sample requires a separate development run")
@@ -269,7 +296,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         raise ValueError("the pinned source does not contain the Terminal development manifest")
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
-    signer = Signer()  # cleans up after itself if key generation fails
+    signer = shared_signer if shared_signer is not None else Signer()
     try:
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
@@ -315,21 +342,13 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         metadata = (work / "system-out/system-boot-metadata.unsigned.json").read_bytes()
         metadata += signer.sign(SYSTEM_DOMAIN + metadata)
 
-        data_uuid = str(uuid.uuid4())
-        data = output / "data-template.raw"
-        with data.open("xb") as stream:
-            stream.truncate(DATA_TEMPLATE_BYTES)
-        run(["mke2fs", "-q", "-t", "ext4", "-U", data_uuid, data])
-        for directory in ("accounts", "snapshots"):
-            run(["debugfs", "-w", "-R", f"mkdir {directory}", data], stderr=subprocess.DEVNULL)
-            run(["debugfs", "-w", "-R", f"set_inode_field {directory} mode 040700", data],
-                stderr=subprocess.DEVNULL)
-        selection = (b"nagi-data-selection 1\nmode=identity\nfilesystem-uuid=" + data_uuid.encode()
-                     + b"\naccounts=accounts\nsnapshots=snapshots\n")
-        selection += signer.sign(SELECTION_DOMAIN + selection)
+        data = prepare_data_fixture(output / "data-template.raw", signer, data_fixture)
     finally:
-        key_path.write_bytes(original_key)
-        signer.close()
+        try:
+            key_path.write_bytes(original_key)
+        finally:
+            if shared_signer is None:
+                signer.close()
 
     _, records = _parse_newc_records((assets / "initramfs.cpio").read_bytes(),
                                      retain_payloads=None)
@@ -343,7 +362,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
              ("init", 0o100755, built["init"].read_bytes())]
     files += [(f"package-store/{path.name}", 0o100600, path.read_bytes())
               for path in sorted((work / "package-store").iterdir())]
-    files += [("nagi-data-selection.signed", 0o100644, selection),
+    files += [("nagi-data-selection.signed", 0o100644, data.signed_selection),
               ("nagi-system-boot-metadata.signed", 0o100644, metadata), *modules]
     devices = {"dev/console": (5, 1), "dev/null": (1, 3), "dev/ttyS0": (4, 64)}
     (output / "initramfs.cpio").write_bytes(newc(files, devices))
@@ -371,6 +390,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         if PACKAGE_LOGIN_WITNESS.encode("ascii") in init_bytes:
             record["package_login_witness"] = True
     (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
+    return data
 
 
 def main() -> None:

@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc
+from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc, prepare_data_fixture
+from build_system_ab_pair import build_pair
 from main_image_evidence import BUNDLE_FILES, evidence
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
@@ -27,11 +28,11 @@ class SystemABBundleTest(unittest.TestCase):
             b"accounts=accounts\nsnapshots=snapshots\n"
         )
 
-    def bundle(self, name, *, wrong_image=False):
+    def bundle(self, name, *, wrong_image=False, data_fixture=None):
         path = self.root / name
-        path.mkdir()
+        path.mkdir(exist_ok=data_fixture is not None)
         with (path / "system.raw").open("w+b") as image:
-            image.write(name.encode())
+            image.write(path.name.encode())
             image.truncate(MIN_DATA_BLOCKS * DATA_BLOCK_SIZE)
             metadata = describe_image(image, MIN_DATA_BLOCKS, bytes(32), generate=True)
             if wrong_image:
@@ -39,7 +40,11 @@ class SystemABBundleTest(unittest.TestCase):
                 image.write(b"x")
         metadata_bytes = encode_metadata(metadata)
         signed_system = metadata_bytes + self.signer.sign(SYSTEM_DOMAIN + metadata_bytes)
-        signed_selection = self.selection + self.signer.sign(SELECTION_DOMAIN + self.selection)
+        if data_fixture is None:
+            signed_selection = self.selection + self.signer.sign(SELECTION_DOMAIN + self.selection)
+            (path / "data-template.raw").write_bytes(b"synthetic template")
+        else:
+            signed_selection = data_fixture.signed_selection
         initial = b"synthetic init"
         archive = newc([
             ("init", 0o100755, initial),
@@ -48,8 +53,10 @@ class SystemABBundleTest(unittest.TestCase):
         ], {})
         (path / "initramfs.cpio").write_bytes(archive)
         (path / "kernel.bzImage").write_bytes(b"synthetic kernel")
-        (path / "data-template.raw").write_bytes(b"synthetic template")
-        record = {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in BUNDLE_FILES}
+        record = {}
+        for name in BUNDLE_FILES:
+            with (path / name).open("rb") as artifact:
+                record[name] = hashlib.file_digest(artifact, "sha256").hexdigest()
         record["init"] = hashlib.sha256(initial).hexdigest()
         record["source"] = self.source
         (path / "build.json").write_text(json.dumps(record), encoding="utf-8")
@@ -75,6 +82,35 @@ class SystemABBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(VerityError, "tree mismatch"):
             verify_bundle(wrong, pin_wrong, self.signer.public, self.selection)
 
+
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
+    def test_pair_shares_the_signer_and_real_ext4_data_template(self):
+        generated = []
+
+        def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None):
+            self.assertIs(shared_signer, self.signer)
+            self.assertEqual(data_fixture, generated[0] if generated else None)
+            output.mkdir()
+            fixture = prepare_data_fixture(output / "data-template.raw", shared_signer, data_fixture)
+            generated.append(fixture)
+            self.bundle(output, data_fixture=fixture)
+            return fixture
+
+        with patch("build_system_ab_pair.Signer", return_value=self.signer), \
+                patch("build_system_ab_pair.build", side_effect=build_fixture):
+            pair = build_pair(
+                self.root, self.source, self.root, self.source, self.root, self.root / "pair"
+            )
+        self.assertFalse(self.signer.directory.exists())
+        self.assertEqual(generated[0].signed_selection, generated[1].signed_selection)
+        self.assertEqual(pair.a_identity["artifacts"]["data-template.raw"],
+                         pair.b_identity["artifacts"]["data-template.raw"])
+        self.assertNotEqual(pair.a_identity["artifacts"]["system.raw"],
+                            pair.b_identity["artifacts"]["system.raw"])
+        self.assertIn(b"filesystem-uuid=", pair.data_selection)
+        with pair.data.open("rb") as data:
+            self.assertEqual(hashlib.file_digest(data, "sha256").hexdigest(),
+                             pair.a_identity["artifacts"]["data-template.raw"])
 
     def update_store(self):
         store = self.root / "store"
