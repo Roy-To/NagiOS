@@ -38,7 +38,8 @@ class GuestWitnessTests(unittest.TestCase):
         guest.process.poll.return_value = None
         guest.serial.read_bytes.side_effect = [FileNotFoundError, answer, answer + b"\r", answer + b"\r\n"]
         with patch("run_notification_reboot.time.sleep") as sleep:
-            wait_for_witness(guest, "marked-read", 1)
+            observed = wait_for_witness(guest, "marked-read", 1)
+        self.assertEqual(observed, (digest, answer + b"\r\n"))
         self.assertEqual(sleep.call_count, 3)
 
     def test_live_wait_respects_the_deadline_after_reading_the_witness(self):
@@ -109,7 +110,7 @@ class GuestWitnessTests(unittest.TestCase):
                     patch("run_notification_reboot.input_acceptance_preflight",
                           return_value={"artifacts": artifacts}),
                     patch("run_notification_reboot.Guest") as guest_class,
-                    patch("run_notification_reboot.wait_for_witness", return_value=digest) as wait,
+                    patch("run_notification_reboot.wait_for_witness", return_value=(digest, b"")) as wait,
                     patch("run_notification_reboot.Flow") as flow_class,
                     patch("run_notification_reboot.observe_development_boot") as observe,
                     patch("run_notification_reboot.verify_development_reboot"),
@@ -201,7 +202,7 @@ class GuestWitnessTests(unittest.TestCase):
                         "artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()},
                     }),
                     patch("run_notification_reboot.Guest", side_effect=guests) as guest_class,
-                    patch("run_notification_reboot.wait_for_witness", return_value=digest) as wait,
+                    patch("run_notification_reboot.wait_for_witness", return_value=(digest, b"")) as wait,
                     patch("run_notification_reboot.Flow") as flow_class,
                     patch("run_notification_reboot.pin_notification_data"),
                     patch("run_notification_reboot.observe_development_boot") as observe,
@@ -238,7 +239,7 @@ class GuestWitnessTests(unittest.TestCase):
                     "artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()},
                 }),
                 patch("run_notification_reboot.Guest") as guest_class,
-                patch("run_notification_reboot.wait_for_witness", return_value=digest),
+                patch("run_notification_reboot.wait_for_witness", return_value=(digest, b"")),
                 patch("run_notification_reboot.Flow"),
                 patch("run_notification_reboot.pin_notification_data"),
                 patch("run_notification_reboot.observe_development_boot", side_effect=[1, 2, 3]),
@@ -277,7 +278,7 @@ class GuestWitnessTests(unittest.TestCase):
                         "artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()},
                     }),
                     patch("run_notification_reboot.Guest") as guest_class,
-                    patch("run_notification_reboot.wait_for_witness", return_value=digest),
+                    patch("run_notification_reboot.wait_for_witness", return_value=(digest, b"")),
                     patch("run_notification_reboot.Flow"),
                     patch("run_notification_reboot.pin_notification_data"),
                     patch("run_notification_reboot.observe_development_boot") as observe,
@@ -319,7 +320,7 @@ class GuestWitnessTests(unittest.TestCase):
                         "artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()},
                     }),
                     patch("run_notification_reboot.Guest") as guest_class,
-                    patch("run_notification_reboot.wait_for_witness") as live_wait,
+                    patch("run_notification_reboot.wait_for_witness", return_value=("a" * 64, b"")) as live_wait,
                     patch("run_notification_reboot.Flow"),
                     patch("run_notification_reboot.pin_notification_data"),
                     patch("run_notification_reboot.observe_development_boot") as observe,
@@ -343,12 +344,13 @@ class GuestWitnessTests(unittest.TestCase):
                     guest.stop.assert_called_once()
                     observe.assert_not_called()
 
-    def test_stopped_notification_witness_must_match_the_live_witness(self):
+    def test_stopped_notification_serial_preserves_the_live_witness_and_history(self):
         digest = "a" * 64
         phases = ("marked-read", "reopened-dismissed", "verified-dismissed")
         template = b"synthetic Data template"
-        for change_in_boot in (None, 1, 2, 3):
-            with self.subTest(boot=change_in_boot), tempfile.TemporaryDirectory() as directory:
+        cases = [(None, None), *product((1, 2, 3), ("digest", "replace", "truncate"))]
+        for change_in_boot, change in cases:
+            with self.subTest(boot=change_in_boot, change=change), tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory)
                 bundle = scratch / "bundle"
                 bundle.mkdir()
@@ -360,11 +362,17 @@ class GuestWitnessTests(unittest.TestCase):
                     guest.lines.return_value = []
                     guest.process.returncode = 0
                     guest.process.poll.return_value = None
-                    live_digest = "b" * 64 if boot == change_in_boot else digest
-                    guest.serial.read_bytes.side_effect = [
-                        f"{MARKER} phase={phase} id_sha256={live_digest}\r\n".encode(),
-                        f"{MARKER} phase={phase} id_sha256={digest}\r\nclean shutdown\n".encode(),
-                    ]
+                    marker = f"{MARKER} phase={phase} id_sha256={digest}\r\n".encode()
+                    initial = b"initial serial\xff\n" + marker + b"progress"
+                    stopped = initial + b" finished\nclean shutdown\n"
+                    if boot == change_in_boot:
+                        if change == "digest":
+                            stopped = stopped.replace(digest.encode(), b"b" * 64)
+                        elif change == "replace":
+                            stopped = stopped.replace(b"serial\xff", b"serial\xfe")
+                        elif change == "truncate":
+                            stopped = initial[:-len(b"progress")]
+                    guest.serial.read_bytes.side_effect = [initial, stopped]
                 with (
                     patch("run_notification_reboot.input_acceptance_preflight",
                           return_value={"artifacts": artifacts}),
@@ -380,7 +388,9 @@ class GuestWitnessTests(unittest.TestCase):
                         self.assertEqual(observe.call_count, 3)
                         verify.assert_called_once_with(1, 2, 3)
                     else:
-                        with self.assertRaisesRegex(DataError, "notification phase witness changed after shutdown"):
+                        error = ("notification phase witness changed after shutdown" if change == "digest"
+                                 else "notification serial changed after shutdown")
+                        with self.assertRaisesRegex(DataError, error):
                             run(bundle, scratch, "fixture", verify_dismissal=True)
                         self.assertEqual(guest_class.call_count, change_in_boot)
                         self.assertEqual(observe.call_count, change_in_boot - 1)
@@ -402,7 +412,7 @@ class GuestWitnessTests(unittest.TestCase):
                 patch("run_notification_reboot.input_acceptance_preflight",
                       return_value={"artifacts": artifacts}),
                 patch("run_notification_reboot.Guest") as guest_class,
-                patch("run_notification_reboot.wait_for_witness"),
+                patch("run_notification_reboot.wait_for_witness", return_value=(digest, b"")),
                 patch("run_notification_reboot.Flow"),
                 patch("run_notification_reboot.pin_notification_data"),
                 patch("run_notification_reboot.observe_development_boot") as observe,
@@ -443,7 +453,7 @@ class GuestWitnessTests(unittest.TestCase):
                     patch("run_notification_reboot.input_acceptance_preflight",
                           return_value={"artifacts": artifacts}),
                     patch("run_notification_reboot.Guest") as guest_class,
-                    patch("run_notification_reboot.wait_for_witness"),
+                    patch("run_notification_reboot.wait_for_witness", return_value=(digest, b"")),
                     patch("run_notification_reboot.Flow"),
                     patch("run_notification_reboot.pin_notification_data"),
                     patch("run_notification_reboot.observe_development_boot") as observe,
@@ -475,7 +485,7 @@ class GuestWitnessTests(unittest.TestCase):
                     patch("run_notification_reboot.input_acceptance_preflight",
                           return_value={"artifacts": artifacts}),
                     patch("run_notification_reboot.Guest") as guest_class,
-                    patch("run_notification_reboot.wait_for_witness", return_value=digest) as live_wait,
+                    patch("run_notification_reboot.wait_for_witness") as live_wait,
                     patch("run_notification_reboot.Flow") as flow_class,
                     patch("run_notification_reboot.pin_notification_data") as pin,
                     patch("run_notification_reboot.observe_development_boot") as observe,
@@ -486,9 +496,11 @@ class GuestWitnessTests(unittest.TestCase):
                     guest = guest_class.return_value
                     guest.lines.return_value = []
                     guest.process.returncode = 0
-                    guest.serial.read_bytes.side_effect = [
+                    live_frames = [
                         f"{MARKER} phase={phase} id_sha256={digest}\n".encode() for phase in phases[:count]
                     ]
+                    live_wait.side_effect = [(digest, frame) for frame in live_frames]
+                    guest.serial.read_bytes.side_effect = [frame + b"stopped\n" for frame in live_frames]
                     data = pin.return_value.__enter__.return_value
 
                     def read_after_stop(*_, boot):

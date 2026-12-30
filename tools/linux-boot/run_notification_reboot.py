@@ -43,16 +43,17 @@ def require_healthy_serial(serial: str, context: str) -> None:
         raise DataError(f"guest reported an OOM {context}")
 
 
-def wait_for_witness(guest: Guest, phase: str, timeout: float) -> str:
+def wait_for_witness(guest: Guest, phase: str, timeout: float) -> tuple[str, bytes]:
     context = f"while waiting for notification phase {phase}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if guest.process.poll() is not None:
             raise DataError(f"guest exited {context}")
         try:
-            serial = guest.serial.read_bytes().decode(errors="replace")
+            raw_serial = guest.serial.read_bytes()
         except FileNotFoundError:
-            serial = ""
+            raw_serial = b""
+        serial = raw_serial.decode(errors="replace")
         require_healthy_serial(serial, context)
         complete = serial.split("\n")[:-1]
         if any(MARKER in line for line in complete):
@@ -61,7 +62,7 @@ def wait_for_witness(guest: Guest, phase: str, timeout: float) -> str:
                 raise DataError(f"guest exited {context}")
             if time.monotonic() >= deadline:
                 break
-            return digest
+            return digest, raw_serial
         time.sleep(0.2)
     raise DataError(f"timed out {context}")
 
@@ -97,7 +98,7 @@ def run(bundle: Path, scratch: Path, source: str, *, verify_dismissal: bool = Fa
                     flow.register_and_unlock(guest)
                 else:
                     flow.unlock(guest, "after notification fixture reboot")
-                live_digest = wait_for_witness(guest, phase, 30)
+                live_digest, live_serial = wait_for_witness(guest, phase, 30)
             except BaseException as operation_error:
                 try:
                     guest.stop()
@@ -108,7 +109,8 @@ def run(bundle: Path, scratch: Path, source: str, *, verify_dismissal: bool = Fa
                 guest.stop()
             if guest.process.returncode != 0:
                 raise DataError(f"{label} did not stop cleanly (exit {guest.process.returncode})")
-            serial = guest.serial.read_bytes().decode(errors="replace")
+            final_serial = guest.serial.read_bytes()
+            serial = final_serial.decode(errors="replace")
             require_healthy_serial(serial, f"in final serial for {label}")
             lines = serial.split("\n")
             if MARKER in lines[-1]:
@@ -116,6 +118,8 @@ def run(bundle: Path, scratch: Path, source: str, *, verify_dismissal: bool = Fa
             digest = witness(lines[:-1], phase)
             if digest != live_digest:
                 raise DataError(f"{label} notification phase witness changed after shutdown")
+            if not final_serial.startswith(live_serial):
+                raise DataError(f"{label} notification serial changed after shutdown")
             observations.append(observe_development_boot(data, digest, boot=boot))
             if boot == 2:
                 observed = verify_development_reboot(*observations)
