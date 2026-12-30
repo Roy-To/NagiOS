@@ -10,12 +10,19 @@ import struct
 import subprocess
 
 from home_search_destinations import files_first_page_visible, files_preview_visible, notes_document_visible
+from home_search_fixture import DIRECTORY, NOTE_TITLE, QUERY
+from home_search_frames import fixture_row_targets
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
 MODES = ("search", "control")
 XAPP_V1_HEADER = struct.Struct("<4sHHHIHHHHH")
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+PRE_CLICK_TITLES = {
+    "file_preview": f"{QUERY}.txt",
+    "folder_first_page": DIRECTORY,
+    "note": NOTE_TITLE,
+}
 EXPECTED = {
     "search": {
         "initial": {"files": 0, "notes": 0},
@@ -124,23 +131,43 @@ def read_capture(path: Path, label: str) -> tuple[bytes, tuple[int, int]]:
     return frame, (file.st_dev, file.st_ino)
 
 
-def verify_captures(args, locale):
+def read_separate_capture(path, label, opened):
+    frame, identity = read_capture(path, label)
+    if identity in opened:
+        raise ValueError(f"expected a separate file for the {label} capture")
+    opened.add(identity)
+    return frame
+
+
+def verify_captures(args, locale, opened):
     captures = (
         ("notes_reference", args.notes_reference, "Notes", notes_document_visible, "document"),
         ("notes_from_home", args.notes_from_home, "Notes", notes_document_visible, "document"),
         ("files_preview", args.files_preview, "Files preview", files_preview_visible, "destination"),
         ("files_first_page", args.files_first_page, "Files first page", files_first_page_visible, "destination"),
     )
-    opened = set()
     digests = {}
     for name, path, label, matches, expected in captures:
-        frame, identity = read_capture(path, label)
-        if identity in opened:
-            raise ValueError(f"expected a separate file for the {label} capture")
-        opened.add(identity)
+        frame = read_separate_capture(path, label, opened)
         if not matches(frame, locale):
             raise ValueError(f"{label} capture does not show the fixed {expected}")
         digests[name] = hashlib.sha256(frame).hexdigest()
+    return digests
+
+
+def verify_pre_click_captures(paths, reported, locale, opened):
+    if not isinstance(reported, dict) or set(reported) != set(PRE_CLICK_TITLES):
+        raise ValueError("expected Home Search pre-click digests for all three targets")
+    digests = {}
+    for role, title in PRE_CLICK_TITLES.items():
+        frame = read_separate_capture(paths[role], f"{role} pre-click", opened)
+        digest = hashlib.sha256(frame).hexdigest()
+        if digest != reported[role]:
+            raise ValueError(f"{role} pre-click capture digest differs from the run report")
+        targets = fixture_row_targets(frame, locale, 2, 1)
+        if targets is None or title not in targets:
+            raise ValueError(f"{role} pre-click capture does not show all fixed Home Search results")
+        digests[role] = digest
     return digests
 
 
@@ -158,6 +185,9 @@ def main():
                         help="private Files capture after selecting the file result")
     parser.add_argument("--files-first-page", type=Path, required=True,
                         help="private Files capture after selecting the folder result")
+    for role in PRE_CLICK_TITLES:
+        parser.add_argument(f"--before-{role.replace('_', '-')}", type=Path,
+                            help="private Home Search capture immediately before selecting this result")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -176,8 +206,18 @@ def main():
             raise ValueError(f"{mode} build does not identify its Home manifest")
         require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
+    pre_click_paths = {role: getattr(args, f"before_{role}") for role in PRE_CLICK_TITLES}
+    with_pre_click = "pre_click_sha256" in reports["search"] or any(pre_click_paths.values())
+    if with_pre_click and not all(pre_click_paths.values()):
+        raise ValueError("expected a Home Search pre-click capture for each of the three targets")
+    reported_pre_click = reports["search"].pop("pre_click_sha256", None)
     receipt = complete(reports, identities, manifests)
-    receipt["capture_sha256"] = verify_captures(args, receipt["locale"])
+    opened = set()
+    receipt["capture_sha256"] = verify_captures(args, receipt["locale"], opened)
+    if with_pre_click:
+        receipt["pre_click_sha256"] = verify_pre_click_captures(
+            pre_click_paths, reported_pre_click, receipt["locale"], opened,
+        )
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}
     with args.output.open("x", encoding="utf-8") as stream:

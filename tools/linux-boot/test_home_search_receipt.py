@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 
+import test_home_search_frames as search_frames
 from build_main_image import newc
 from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE
 from home_search_receipt import complete
@@ -159,6 +160,17 @@ class HomeSearchReceiptTest(unittest.TestCase):
             )
             preview.write_bytes(preview_frame)
             page.write_bytes(page_frame)
+            home_frame = search_frames.HomeSearchFramesTest.frame(
+                (search_frames.FOLDER, search_frames.NOTE, search_frames.FILE), locale="ja",
+            )
+            pre_click = {role: root / f"{role}-before.ppm"
+                         for role in ("file_preview", "folder_first_page", "note")}
+            pre_click_frames = {}
+            for index, (role, path) in enumerate(pre_click.items()):
+                pre_click_frames[role] = home_frame[:-1] + bytes((index,))
+                path.write_bytes(pre_click_frames[role])
+            click_digests = {role: hashlib.sha256(data).hexdigest()
+                             for role, data in pre_click_frames.items()}
             command = [sys.executable, "-B", str(script), "--source", source, "--output", str(output),
                        "--notes-reference", str(reference), "--notes-from-home", str(opened),
                        "--files-preview", str(preview), "--files-first-page", str(page)]
@@ -200,6 +212,7 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertEqual(receipt["source"], source)
             self.assertEqual(receipt["init_sha256"]["search"], reports["search"]["artifacts"]["init"])
 
+            self.assertNotIn("pre_click_sha256", receipt)
             self.assertTrue(receipt["notes_display_match"])
             self.assertEqual(receipt["files_display_match"], {"preview": True, "first_page": True})
             self.assertEqual(receipt["capture_sha256"], {
@@ -208,6 +221,47 @@ class HomeSearchReceiptTest(unittest.TestCase):
                 "files_preview": hashlib.sha256(preview_frame).hexdigest(),
                 "files_first_page": hashlib.sha256(page_frame).hexdigest(),
             })
+            pointer_command = command.copy()
+            pointer_output = root / "pointer.json"
+            pointer_command[pointer_command.index("--output") + 1] = str(pointer_output)
+            for role, path in pre_click.items():
+                pointer_command.extend((f"--before-{role.replace('_', '-')}", str(path)))
+            report_path = root / "search.json"
+            reports["search"]["pre_click_sha256"] = click_digests
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            accepted = subprocess.run(pointer_command, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(json.loads(pointer_output.read_text())["pre_click_sha256"], click_digests)
+            pointer_output.unlink()
+
+            partial = subprocess.run(pointer_command[:-2], capture_output=True, text=True)
+            self.assertNotEqual(partial.returncode, 0)
+            self.assertIn("capture for each of the three targets", partial.stderr)
+            self.assertFalse(pointer_output.exists())
+            pre_click["note"].unlink()
+            pre_click["note"].hardlink_to(pre_click["folder_first_page"])
+            duplicate = subprocess.run(pointer_command, capture_output=True, text=True)
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertIn("separate file for the note pre-click capture", duplicate.stderr)
+            self.assertFalse(pointer_output.exists())
+            pre_click["note"].unlink()
+            pre_click["note"].write_bytes(pre_click_frames["folder_first_page"])
+            rejected = subprocess.run(pointer_command, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("note pre-click capture digest", rejected.stderr)
+            self.assertFalse(pointer_output.exists())
+
+            note_only = search_frames.HomeSearchFramesTest.frame((search_frames.NOTE,), locale="ja")
+            pre_click["file_preview"].write_bytes(note_only)
+            click_digests["file_preview"] = hashlib.sha256(note_only).hexdigest()
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            rejected = subprocess.run(pointer_command, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("file_preview pre-click capture", rejected.stderr)
+            self.assertFalse(pointer_output.exists())
+            del reports["search"]["pre_click_sha256"]
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+
             command[command.index("--output") + 1] = str(root / "bad-files.json")
             for path, wrong, right, kind in (
                 (preview, page_frame, preview_frame, "preview"),

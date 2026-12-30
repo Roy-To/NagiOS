@@ -21,11 +21,8 @@ NOTE = ("crosscheck-note", "Notes")
 
 
 class HomeSearchFramesTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.glyphs = load_glyphs()
-
-    def frame(self, rows=(), *, status=None, query="crosscheck", locale="en", width=800,
+    @staticmethod
+    def frame(rows=(), *, status=None, query="crosscheck", locale="en", width=800,
               scroll=0, caret=True, unavailable=()):
         origin_x, origin_y = (width - 320) // 2, 200
         pixels = bytearray(bytes((0, 0, 0)) * (width * 600))
@@ -36,7 +33,7 @@ class HomeSearchFramesTest(unittest.TestCase):
                 pixels[offset:offset + w * 3] = color * w
 
         def label(x, y, value, color):
-            _, ink = text_pixels(self.glyphs, value)
+            _, ink = text_pixels(load_glyphs(), value)
             for dx, dy in ink:
                 fill(x + dx, y + dy, 1, 1, color)
 
