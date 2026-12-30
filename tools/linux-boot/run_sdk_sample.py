@@ -130,9 +130,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nagi-sdk-sample-") as directory:
         result = run(args.bundle.resolve(), Path(directory), args.source,
                      args.public_key.resolve(), args.receipt_tool.resolve())
-    with args.result.open("x", encoding="utf-8") as stream:
-        json.dump(result, stream, indent=2)
-        stream.write("\n")
+    # Expose only a complete receipt and preserve exclusive result creation.
+    with tempfile.TemporaryDirectory(dir=args.result.parent, prefix=".sdk-result-") as directory:
+        staged = Path(directory) / args.result.name
+        with staged.open("x", encoding="utf-8") as stream:
+            json.dump(result, stream, indent=2)
+            stream.write("\n")
+        os.link(staged, args.result)
 
 
 if __name__ == "__main__":
