@@ -4,11 +4,13 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc
 from main_image_evidence import BUNDLE_FILES, evidence
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
+from system_ab_update import SystemUpdate
 from system_verity import VerityError
 
 
@@ -72,6 +74,76 @@ class SystemABBundleTest(unittest.TestCase):
         wrong, pin_wrong = self.bundle("C", wrong_image=True)
         with self.assertRaisesRegex(VerityError, "tree mismatch"):
             verify_bundle(wrong, pin_wrong, self.signer.public, self.selection)
+
+
+    def update_store(self):
+        store = self.root / "store"
+        store.mkdir(mode=0o700)
+        data = self.root.resolve() / "data.raw"
+        data.write_bytes(b"current Data")
+        return SystemUpdate(store, data, self.signer.public, self.selection), data
+
+    def test_stage_trial_and_reopen_confirmed_system_with_the_same_data_file(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        with update.boot() as first:
+            self.assertEqual(first.bundle.slot, "A")
+            self.assertEqual(first.data, data)
+            self.assertIsNone(first.attempt)
+        update.stage_update(b, pin_b)
+        with update.boot() as trial:
+            self.assertEqual(trial.bundle.slot, "B")
+            self.assertNotEqual(first.system, trial.system)
+            self.assertEqual(trial.data, data)
+            self.assertIsNotNone(trial.attempt)
+            trial.data.write_bytes(b"changed during trial")
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        with reopened.boot() as fallback:
+            self.assertEqual(fallback, first)
+            self.assertEqual(fallback.data.read_bytes(), b"changed during trial")
+
+    def test_failed_staged_readback_preserves_selection(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        with patch.object(update, "_verify", side_effect=["b" * 64, ValueError("copy mismatch")]):
+            with self.assertRaisesRegex(ValueError, "copy mismatch"):
+                update.stage_update(b, pin_b)
+        self.assertIsNone(update.state.read().trial)
+        self.assertFalse((update.directory / ("system-" + "b" * 64)).exists())
+        self.assertEqual(list(update.directory.glob(".stage-*")), [])
+
+    def test_invalid_trial_bundle_is_discarded_before_launch(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        update.stage_update(b, pin_b)
+        trial = update.state.read().trial
+        image = update._path(trial.bundle.receipt_digest) / "system.raw"
+        image.chmod(0o600)
+        with image.open("r+b") as stream:
+            stream.write(b"changed")
+        with update.boot() as recovered:
+            self.assertEqual(recovered.bundle.slot, "A")
+            self.assertTrue(recovered.rejected_trial)
+        self.assertIsNone(update.state.read().trial)
+
+    def test_reopen_rejects_a_modified_staged_system(self):
+        a, pin_a = self.bundle("A")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        with update.boot() as confirmed:
+            image = confirmed.system / "system.raw"
+        image.chmod(0o600)
+        with image.open("r+b") as stream:
+            stream.write(b"changed")
+        with self.assertRaisesRegex(ValueError, "bundle digest mismatch"):
+            with update.boot():
+                self.fail("modified image was selected")
 
 
 if __name__ == "__main__":
