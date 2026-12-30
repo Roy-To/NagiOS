@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
@@ -14,16 +15,23 @@ from system_ab_trial_boot import ProjectedTrialBoot
 from system_ab_update import BootHealth, BootPlan
 
 
+def qmp_socket_from_launch(launch):
+    argv = launch.args[0]
+    endpoint = argv[argv.index("-qmp") + 1]
+    return launch.kwargs["cwd"] / endpoint.removeprefix("unix:").split(",", 1)[0]
+
+
 class SystemABGuestTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.quit_command = self.enterContext(patch("run_system_ab_guest.qmp_command"))
         self.plan = BootPlan(
             self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4(), "5" * 64
         )
 
     def test_uses_selected_read_only_system_and_same_writable_data(self):
         argv = guest_argv(self.plan)
-        self.assertNotIn("-qmp", argv)
+        self.assertEqual(argv[argv.index("-qmp") + 1], "unix:qmp.sock,server=on,wait=off")
         self.assertIn("none", argv)
         self.assertIn(f"if=none,file={self.plan.system / 'system.raw'},format=raw,readonly=on,id=systemdisk",
                       argv)
@@ -40,10 +48,33 @@ class SystemABGuestTest(unittest.TestCase):
         with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
             result = observe_guest(self.plan, self.root / "new-boot")
             self.assertEqual(result, BootHealth(self.plan.bundle, self.plan.attempt))
-            process.terminate.assert_called_once()
+            self.quit_command.assert_called_once_with(qmp_socket_from_launch(starter.call_args), "quit", 5)
+            process.terminate.assert_not_called()
             with self.assertRaises(FileExistsError):
                 observe_guest(self.plan, self.root / "new-boot")
             starter.assert_called_once()
+
+    def test_deep_output_uses_the_same_short_socket_for_bind_and_quit(self):
+        output = self.root / ("deep-" + "x" * 110)
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+
+        def launch(argv, *, cwd, **_options):
+            endpoint = argv[argv.index("-qmp") + 1]
+            socket = cwd / endpoint.removeprefix("unix:").split(",", 1)[0]
+            self.assertLess(len(os.fsencode(socket)), 104)
+            self.assertEqual(socket.parent.stat().st_mode & 0o777, 0o700)
+            self.quit_command.side_effect = lambda target, *_: self.assertEqual(target, socket)
+            (cwd / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+            return process
+
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+            self.assertEqual(
+                observe_guest(self.plan, output), BootHealth(self.plan.bundle, self.plan.attempt),
+            )
+        self.quit_command.assert_called_once()
+        self.assertFalse(self.quit_command.call_args.args[0].parent.exists())
 
     def test_projected_boot_requires_exact_complete_c3_readback_after_exit(self):
         archive = b"private boot archive"
@@ -318,23 +349,59 @@ class SystemABGuestTest(unittest.TestCase):
                     return 0
 
                 process.wait.side_effect = finish
-                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
                     with self.assertRaisesRegex(GuestStartupFailure, "startup failure"):
                         observe_guest(self.plan, directory)
-                process.terminate.assert_called_once_with()
+                self.quit_command.assert_called_with(qmp_socket_from_launch(starter.call_args), "quit", 5)
+                process.terminate.assert_not_called()
                 process.wait.assert_called_once_with(timeout=20)
+
+    def test_natural_exit_zero_before_requested_stop_prevents_health_confirmation(self):
+        directory = self.root / "natural-exit-zero"
+        process = Mock()
+        process.poll.side_effect = [None, None, 0]
+
+        def launch(*_args, **_kwargs):
+            (directory / "serial.log").write_text(
+                "nagi-init: devtmpfs mounted before service startup\n" + DESKTOP_READY + "\n",
+                encoding="utf-8",
+            )
+            return process
+
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+            with self.assertRaisesRegex(RuntimeError, "did not acknowledge the requested stop") as caught:
+                observe_guest(self.plan, directory)
+        self.assertEqual(caught.exception.last_pid1_checkpoint, "devtmpfs-mounted")
+        process.terminate.assert_not_called()
+        process.wait.assert_not_called()
+
+    def test_exit_while_requesting_quit_prevents_health_confirmation(self):
+        directory = self.root / "exit-at-quit"
+        process = Mock()
+        process.poll.side_effect = [None, None, None, 0]
+        process.wait.return_value = 0
+
+        def launch(*_args, **_kwargs):
+            (directory / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+            return process
+
+        self.quit_command.side_effect = ConnectionRefusedError
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
+            with self.assertRaisesRegex(RuntimeError, "did not acknowledge the requested stop"):
+                observe_guest(self.plan, directory)
+        self.quit_command.assert_called_once_with(qmp_socket_from_launch(starter.call_args), "quit", 5)
 
     def test_unsuccessful_exit_after_readiness_prevents_health_confirmation(self):
         for label, returncode, wait_results in (
             ("natural", 7, []),
             ("nonzero", None, [7]),
             ("unknown", None, [None]),
-            ("forced", None, [TimeoutExpired("fixture", 20), 0]),
+            ("forced", None, [TimeoutExpired("fixture", 20), TimeoutExpired("fixture", 20), 0]),
         ):
             with self.subTest(label=label):
                 directory = self.root / label
                 process = Mock()
-                process.poll.side_effect = [None, None, returncode]
+                process.poll.side_effect = [None, None, returncode, None]
                 process.wait.side_effect = wait_results
 
                 def launch(*_args, **_kwargs):

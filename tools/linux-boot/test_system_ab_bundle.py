@@ -2,6 +2,7 @@ from dataclasses import replace
 import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -277,11 +278,11 @@ class SystemABBundleTest(unittest.TestCase):
 
     def check_trial_guest_flow(self, pair):
         seen = []
-        process = Mock()
-        process.poll.return_value = None
-        process.wait.return_value = 0
 
         def simulated_observer(plan, directory, *, commit_ready, projected_trial):
+            process = Mock()
+            process.poll.return_value = None
+            process.wait.return_value = 0
             expected = projected_trial.expected_readback
             seen.append((directory.name, plan.journal_attempt, expected, plan.data))
 
@@ -292,15 +293,27 @@ class SystemABBundleTest(unittest.TestCase):
                 (cwd / "serial.log").write_text(serial, encoding="utf-8")
                 return process
 
-            with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
-                return observe_guest(plan, directory, commit_ready=commit_ready,
-                                     projected_trial=projected_trial)
+            with (
+                patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter,
+                patch("run_system_ab_guest.qmp_command") as quit_command,
+            ):
+                health = observe_guest(plan, directory, commit_ready=commit_ready,
+                                       projected_trial=projected_trial)
+            argv = starter.call_args.args[0]
+            endpoint = argv[argv.index("-qmp") + 1]
+            socket = starter.call_args.kwargs["cwd"] / endpoint.removeprefix("unix:").split(",", 1)[0]
+            self.assertLess(len(os.fsencode(socket)), 104)
+            quit_command.assert_called_once_with(socket, "quit", 5)
+            process.wait.assert_called_once_with(timeout=20)
+            if socket.parent != directory:
+                self.assertFalse(socket.parent.exists())
+            return health
 
         pristine = self.root / "trial-pristine.raw"
         shutil.copyfile(pair.data, pristine)
         omit_retry = False
         with patch("run_system_ab_flow.observe_guest", side_effect=simulated_observer):
-            result = run_identity_trial_pair(pair, self.root / "trial-run")
+            result = run_identity_trial_pair(pair, self.root / ("trial-" + "x" * 110))
         self.assertEqual(result["slots"], ["A", "B", "A", "B", "B"])
         self.assertEqual(result["assessment"], "system_switch_rollback_with_trial_identity_readback")
         self.assertEqual(result["identity_catalog_generations"], [2, 3])
