@@ -29,6 +29,81 @@ from system_verity import VerityError
 
 
 class SystemABCommandTest(unittest.TestCase):
+    def run_checkout_preflight(self, output, replies, *, source_a="a" * 40):
+        root = output.parent
+        arguments = [
+            str(root / "checkout-a"), source_a, str(root / "checkout-b"), "b" * 40,
+            str(root / "assets"), str(output),
+        ]
+        with (
+            patch("sys.argv", ["run_system_ab_flow.py", *arguments]),
+            patch("sys.stderr"),
+            patch("run_system_ab_flow.subprocess.check_output",
+                  side_effect=replies) as git,
+            patch("run_system_ab_flow.build_pair") as build,
+            patch("run_system_ab_flow.run_pair") as boot,
+        ):
+            with self.assertRaises((SystemExit, subprocess.CalledProcessError)) as raised:
+                main()
+            build.assert_not_called()
+            boot.assert_not_called()
+        return raised.exception, git.call_count
+
+    def test_invalid_checkout_writes_bounded_failure_before_build(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        status = b"?? private fixture path"
+        git_error = subprocess.CalledProcessError(128, ["git", "private fixture path"])
+        for name, replies, calls in (
+            ("wrong-a", ["c" * 40], 1),
+            ("dirty-b", ["a" * 40, b"", "b" * 40, status], 4),
+            ("git-error", ["a" * 40, git_error], 2),
+        ):
+            with self.subTest(name=name):
+                output = root / name
+                error, actual_calls = self.run_checkout_preflight(output, replies)
+                self.assertEqual(actual_calls, calls)
+                if name == "git-error":
+                    self.assertIs(error, git_error)
+                else:
+                    self.assertEqual(error.code, 2)
+                self.assertEqual(list(output.iterdir()), [output / "run"])
+                self.assertEqual(
+                    list((output / "run").iterdir()), [output / "run" / "failure.json"],
+                )
+                receipt = (output / "run" / "failure.json").read_text(encoding="utf-8")
+                self.assertEqual(json.loads(receipt), {
+                    "scope": "development_system_ab",
+                    "release_accepted": False,
+                    "sources": ["a" * 40, "b" * 40],
+                    "boots": [],
+                    "failure": {
+                        "phase": "verify-inputs",
+                        "reason": "source-verification-failed",
+                        "last_pid1_checkpoint": "none-observed",
+                    },
+                })
+
+    def test_preflight_does_not_overwrite_an_existing_output(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        output = root / "output"
+        receipt = output / "run" / "failure.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_bytes(b"earlier receipt")
+        error, calls = self.run_checkout_preflight(output, ["c" * 40])
+        self.assertEqual(error.code, 2)
+        self.assertEqual(calls, 1)
+        self.assertEqual(receipt.read_bytes(), b"earlier receipt")
+
+    def test_preflight_rejects_non_source_input_before_recording(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        output = root / "output"
+        error, calls = self.run_checkout_preflight(
+            output, [""], source_a="private fixture text",
+        )
+        self.assertEqual(error.code, 2)
+        self.assertEqual(calls, 0)
+        self.assertFalse(output.exists())
+
     def test_build_failure_retains_bounded_receipt_without_booting(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         source_a, source_b = "a" * 40, "b" * 40

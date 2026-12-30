@@ -25,6 +25,18 @@ WITNESS = b"Minagi System A/B synthetic Data witness\n"
 WITNESS_PATH = "/m15-system-ab-witness"
 
 
+class SourceCheckoutError(ValueError):
+    """A development checkout does not match its fixed input."""
+
+
+def verify_checkout(repo: Path, expected: str) -> None:
+    head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+    if head != expected:
+        raise SourceCheckoutError("development checkout does not match the fixed source ID")
+    if subprocess.check_output(["git", "-C", repo, "status", "--porcelain"]):
+        raise SourceCheckoutError("development checkouts must be clean")
+
+
 def data_uuid(image: Path) -> str:
     with image.open("rb") as stream:
         stream.seek(1024)
@@ -95,12 +107,14 @@ def write_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
 
 @contextmanager
 def record_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
-                   default_reason: str, assessment: dict):
+                   default_reason: str, assessment: dict, *, new_output: Path | None = None):
     try:
         yield
     except Exception as error:
         error.add_note(f"System A/B phase: {phase}")
         try:
+            if new_output is not None:
+                new_output.mkdir(mode=0o700)
             path.parent.mkdir(mode=0o700, exist_ok=True)
             write_failure(path, sources, boots, phase, error, default_reason, assessment)
         except OSError:
@@ -252,16 +266,24 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--trial-identity-generation", type=int)
     args = parser.parse_args()
-    for repo, expected in ((args.repo_a, args.source_a), (args.repo_b, args.source_b)):
-        head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
-        if head != expected:
-            parser.error("development checkout does not match the fixed source ID")
-        if subprocess.check_output(["git", "-C", repo, "status", "--porcelain"]):
-            parser.error("development checkouts must be clean")
+    sources = [args.source_a, args.source_b]
+    if any(not re.fullmatch("[0-9a-f]{40}", source) for source in sources):
+        parser.error("development source IDs must be full lowercase Git hashes")
+    # Check cleanliness before creating any output inside a checkout. On
+    # failure, reserve a new directory before retaining a bounded receipt.
+    try:
+        with record_failure(
+            args.output / "run" / "failure.json", sources, [],
+            "verify-inputs", "source-verification-failed", {}, new_output=args.output,
+        ):
+            verify_checkout(args.repo_a, args.source_a)
+            verify_checkout(args.repo_b, args.source_b)
+    except SourceCheckoutError as error:
+        parser.error(str(error))
     args.output.mkdir(mode=0o700)
     output = args.output.resolve(strict=True)
     with record_failure(
-        output / "run" / "failure.json", [args.source_a, args.source_b], [],
+        output / "run" / "failure.json", sources, [],
         "build-pair", "system-pair-build-failed", {},
     ):
         pair = build_pair(args.repo_a.resolve(), args.source_a, args.repo_b.resolve(), args.source_b,
