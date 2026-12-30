@@ -13,7 +13,7 @@ import unittest
 import test_home_search_frames as search_frames
 from build_main_image import newc
 from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE
-from home_search_receipt import complete
+from home_search_receipt import complete, verify_search_state_captures
 from test_home_search_destinations import synthetic_frame
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_PACKAGES
 
@@ -121,6 +121,35 @@ class HomeSearchReceiptTest(unittest.TestCase):
                 bad[mode]["observations"][key] = value
                 with self.assertRaises(ValueError):
                     complete(bad, identities, manifests)
+
+    def test_search_state_captures_match_the_expected_consent_phase(self):
+        with tempfile.TemporaryDirectory() as temp:
+            captures = Path(temp)
+            for locale in ("en", "ja"):
+                with self.subTest(locale=locale):
+                    cases = {
+                        "initial": ((), ("Files", "Notes")),
+                        "notes_enabled": ((search_frames.NOTE,), ("Files",)),
+                        "both_enabled": ((search_frames.FILE, search_frames.FOLDER, search_frames.NOTE), ()),
+                        "files_revoked": ((search_frames.NOTE,), ("Files",)),
+                        "notes_revoked": ((search_frames.FILE, search_frames.FOLDER), ("Notes",)),
+                        "after_relogin": ((), ("Files", "Notes")),
+                        "other_profile_initial": ((), ("Files", "Notes")),
+                    }
+                    digests = {}
+                    for phase, (rows, unavailable) in cases.items():
+                        frame = search_frames.HomeSearchFramesTest.frame(rows, locale=locale, unavailable=unavailable)
+                        (captures / f"{phase}.ppm").write_bytes(frame)
+                        digests[phase] = hashlib.sha256(frame).hexdigest()
+                    self.assertEqual(verify_search_state_captures(captures, locale, set()), digests)
+
+                    relogin = captures / "after_relogin.ppm"
+                    relogin.write_bytes(search_frames.HomeSearchFramesTest.frame(locale=locale))
+                    with self.assertRaisesRegex(ValueError, "after_relogin"):
+                        verify_search_state_captures(captures, locale, set())
+                    relogin.write_bytes((captures / "notes_enabled.ppm").read_bytes())
+                    with self.assertRaisesRegex(ValueError, "after_relogin"):
+                        verify_search_state_captures(captures, locale, set())
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_cli_checks_actual_bundle_digests_before_writing(self):

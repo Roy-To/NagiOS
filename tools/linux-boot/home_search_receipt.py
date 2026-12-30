@@ -12,22 +12,25 @@ import subprocess
 from home_search_destinations import (
     FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
 )
-from home_search_frames import fixture_row_targets
+from home_search_frames import fixture_row_targets, fixture_rows_visible
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
 MODES = ("search", "control")
 XAPP_V1_HEADER = struct.Struct("<4sHHHIHHHHH")
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+SEARCH_STATES = {
+    "initial": {"files": 0, "notes": 0},
+    "notes_enabled": {"files": 0, "notes": 1},
+    "both_enabled": {"files": 2, "notes": 1},
+    "files_revoked": {"files": 0, "notes": 1},
+    "notes_revoked": {"files": 2, "notes": 0},
+    "after_relogin": {"files": 0, "notes": 0},
+    "other_profile_initial": {"files": 0, "notes": 0},
+}
 EXPECTED = {
     "search": {
-        "initial": {"files": 0, "notes": 0},
-        "notes_enabled": {"files": 0, "notes": 1},
-        "both_enabled": {"files": 2, "notes": 1},
-        "files_revoked": {"files": 0, "notes": 1},
-        "notes_revoked": {"files": 2, "notes": 0},
-        "after_relogin": {"files": 0, "notes": 0},
-        "other_profile_initial": {"files": 0, "notes": 0},
+        **SEARCH_STATES,
         "opened": {"file_preview": True, "folder_first_page": True, "note": True},
         "revoked_home_retired": {"files": True, "notes": True},
         "standalone_files_opened": True,
@@ -151,6 +154,18 @@ def verify_captures(args, locale, opened):
     return digests
 
 
+def verify_search_state_captures(directory, locale, opened):
+    """Check result screens after the run has independently observed owner responses."""
+    digests = {}
+    for phase, counts in SEARCH_STATES.items():
+        frame = read_separate_capture(directory / f"{phase}.ppm", f"{phase} search state", opened)
+        unavailable = tuple(source for source, count in counts.items() if count == 0)
+        if not fixture_rows_visible(frame, locale, **counts, unavailable=unavailable):
+            raise ValueError(f"{phase} capture does not show the expected Home Search result state")
+        digests[phase] = hashlib.sha256(frame).hexdigest()
+    return digests
+
+
 def verify_pre_click_captures(paths, reported, locale, opened):
     if not isinstance(reported, dict) or set(reported) != set(FIXTURE_DESTINATIONS):
         raise ValueError("expected Home Search pre-click digests for all three targets")
@@ -198,6 +213,8 @@ def main():
     for role in FIXTURE_DESTINATIONS:
         parser.add_argument(f"--before-{role.replace('_', '-')}", type=Path,
                             help="private Home Search capture immediately before selecting this result")
+    parser.add_argument("--search-state-captures", type=Path,
+                        help="directory of private phase-named Home Search PPMs")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -235,6 +252,10 @@ def main():
         )
         receipt["destination_sha256"] = verify_destination_digests(
             reported_destinations, receipt["capture_sha256"],
+        )
+    if args.search_state_captures is not None:
+        receipt["search_state_sha256"] = verify_search_state_captures(
+            args.search_state_captures, receipt["locale"], opened,
         )
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}
