@@ -166,6 +166,7 @@ class LocalAiRunTests(unittest.TestCase):
         guest.serial.write_text(
             f"{prefix} worker=started home_launch=1 attempt=1 worker_pid=2 media_generation=1"
             f" worker_file=engine-x86_64 worker_sha256={'0' * 64}\n"
+            f"{prefix} owner=accepted home_launch=1 attempt=1\n"
             f"{prefix} owner=answer_written home_launch=1 attempt=1\n"
         )
         timings = {"worker_started_observed_ms": None, "answer_written_observed_ms": None}
@@ -174,6 +175,38 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(timings, {
             "worker_started_observed_ms": 250, "answer_written_observed_ms": 250,
         })
+
+    def test_failure_timing_requires_a_worker_from_the_accepted_request(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        prefix = "NAGI_DEV_LOCAL_AI"
+        request = "home_launch=1 attempt=1"
+        accepted = f"{prefix} owner=accepted {request}\n"
+        started = (
+            f"{prefix} worker=started {request} worker_pid=2 media_generation=1"
+            f" worker_file=engine-x86_64 worker_sha256={'0' * 64}\n"
+        )
+        failed = (
+            f"{prefix} failure_stage=worker_exchange_deadline {request}\n"
+            f"{prefix} owner=failed {request}\n"
+        )
+        cases = (
+            (accepted + started + failed, 250),
+            (accepted + started.replace("attempt=1", "attempt=2") + failed, None),
+            (accepted + started.replace("home_launch=1", "home_launch=2") + failed, None),
+            (accepted + failed + started, None),
+            (accepted + accepted + started + failed, None),
+        )
+        for serial, expected in cases:
+            with self.subTest(serial=serial):
+                guest.serial.write_text(serial)
+                timings = {"worker_started_observed_ms": None, "answer_written_observed_ms": None}
+                with patch.object(local_ai.time, "monotonic", side_effect=(5, 5, 5.25)):
+                    with self.assertRaises(local_ai.HomeRequestFailed):
+                        local_ai.wait_home_answer(guest, 2, timings=timings, submitted_at=5)
+                self.assertEqual(timings["worker_started_observed_ms"], expected)
+                self.assertIsNone(timings["answer_written_observed_ms"])
 
     def test_runtime_must_observe_exact_three_disks(self):
         run = self.bundle / "run"

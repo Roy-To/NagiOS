@@ -332,6 +332,21 @@ def home_request_failure(serial, terminal):
     return HomeRequestFailed(stage, worker_checkpoint)
 
 
+def observed_worker_start_matches_request(serial, terminals):
+    if len(terminals) > 1:
+        return False
+    end = terminals[0].start() if terminals else len(serial)
+    accepted = list(HOME_ACCEPTED.finditer(serial, 0, end))
+    workers = list(HOME_WORKER_STARTED.finditer(serial, 0, end))
+    # The worker may start before the owner logs acceptance.
+    if len(accepted) != 1 or len(workers) != 1:
+        return False
+    request = accepted[0].groups()
+    return workers[0].groups()[:2] == request and (
+        not terminals or terminals[0].groups()[1:] == request
+    )
+
+
 def wait_home_answer(guest, timeout, *, before_submission=b"", timings=None, submitted_at=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -351,8 +366,10 @@ def wait_home_answer(guest, timeout, *, before_submission=b"", timings=None, sub
         # be followed by a successful response for a second request.
         terminals = list(HOME_TERMINAL.finditer(serial))
         outcomes = {record.group(1) for record in terminals}
-        if timings is not None and timings["worker_started_observed_ms"] is None:
-            if HOME_WORKER_STARTED.search(serial):
+        if timings is not None:
+            if not observed_worker_start_matches_request(serial, terminals):
+                timings["worker_started_observed_ms"] = None
+            elif timings["worker_started_observed_ms"] is None:
                 timings["worker_started_observed_ms"] = round((observed_at - submitted_at) * 1000)
         if "failed" in outcomes:
             if len(terminals) == 1:
