@@ -224,7 +224,9 @@ class ActivityReadbackTests(unittest.TestCase):
                     guest.process.poll.return_value = None
                     guest.process.returncode = 0
                     guest.stop.return_value = True
-                scenario = Mock(steps=[], output=Path("output"), data=Path("same-data"))
+                    guest.boot_media.return_value = ["system", "data"]
+                scenario = Mock(steps=[], info={}, bundle=Path("fixed-bundle"),
+                                output=Path("output"), data=Path("same-data"))
                 scenario.boot.side_effect = (first, second)
                 captures = Mock(side_effect=(reference, after))
 
@@ -242,6 +244,12 @@ class ActivityReadbackTests(unittest.TestCase):
                 ):
                     result = notes_activity_reboot(scenario)
                 self.assertEqual(scenario.boot.call_count, 2)
+                first.boot_media.assert_called_once_with(scenario.bundle)
+                second.boot_media.assert_called_once_with(scenario.bundle)
+                self.assertEqual(scenario.info["Activity reboot boot media"], {
+                    "initial_boot": ["system", "data"],
+                    "same_data_reboot": ["system", "data"],
+                })
                 scenario.register.assert_called_once_with(first)
                 scenario.try_start.assert_called_once_with(
                     second, "unlock-activity-reboot", "after the Activity edit",
@@ -258,7 +266,8 @@ class ActivityReadbackTests(unittest.TestCase):
 
         reference = ActivityReference((b"owner",), "2", b"digest", 1, "12")
         for boot in (1, 2):
-            for failure in ("exited early", "failed stop", "no quit acknowledgement", "replaced Data"):
+            for failure in ("wrong media", "exited early", "failed stop",
+                            "no quit acknowledgement", "replaced Data"):
                 with self.subTest(boot=boot, failure=failure):
                     first = Mock(run=Path("first"))
                     first.settle.side_effect = (
@@ -274,10 +283,15 @@ class ActivityReadbackTests(unittest.TestCase):
                         guest.process.poll.return_value = None
                         guest.process.returncode = 0
                         guest.stop.return_value = True
-                    scenario = Mock(steps=[], output=Path("output"), data=Path("same-data"))
+                        guest.boot_media.return_value = ["system", "data"]
+                    scenario = Mock(steps=[], info={}, bundle=Path("fixed-bundle"),
+                                    output=Path("output"), data=Path("same-data"))
                     scenario.boot.side_effect = guests
                     failed = guests[boot - 1]
-                    if failure == "exited early":
+                    if failure == "wrong media":
+                        error, message = FlowError, "unexpected boot media"
+                        failed.boot_media.side_effect = FlowError(message)
+                    elif failure == "exited early":
                         failed.process.poll.return_value = 0
                         error, message = FlowError, "exited before stop"
                     elif failure == "failed stop":
@@ -304,6 +318,10 @@ class ActivityReadbackTests(unittest.TestCase):
                     self.assertEqual(saved.call_count, boot - 1)
                     self.assertEqual(readback.call_count, boot - 1)
                     failed.stop.assert_called_once_with()
+                    if failure == "wrong media":
+                        failed.boot_media.assert_called_once_with(scenario.bundle)
+                        failed.keys.assert_not_called()
+                        scenario.try_start.assert_not_called()
 
     def test_reboot_receipt_requires_every_fixed_observation(self):
         from run_main_image_scenarios import main, notes_activity_observations

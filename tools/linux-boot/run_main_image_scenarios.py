@@ -1749,6 +1749,7 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     original = "original body"
     edited_body = "edited activity body"
     comparison_title = "Comparison note"
+    media = {}
     guest = s.boot()
 
     def stable(name: str, description: str) -> bytes:
@@ -1778,6 +1779,8 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         s.verify_data_identity()
 
     try:
+        if reboot:
+            media["initial_boot"] = guest.boot_media(s.bundle)
         s.register(guest)
         s.unlock(guest, "unlock-activity")
         guest.keys("ret")
@@ -1824,6 +1827,7 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
 
     guest = s.boot()
     try:
+        media["same_data_reboot"] = guest.boot_media(s.bundle)
         if not s.try_start(guest, "unlock-activity-reboot", "after the Activity edit"):
             raise FlowError("the second boot did not reach the Desktop")
         search, reopened = open_from_activity()
@@ -1833,6 +1837,8 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         clean_stop = guest.stop()
     require_stopped_data("Activity second boot", clean_stop)
 
+    require_boot_media(media)
+    s.info["Activity reboot boot media"] = media
     after = read_stopped_activity_reference(s.data)
     checks.update({
         "same reserved Activity event persists across two boots": before == after,
@@ -2294,6 +2300,7 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
         result["checks"] = checks
         if name == "notes-activity-reboot":
             result["boot_count"] = s.boots
+            result["boot_media"] = s.info.pop("Activity reboot boot media")
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
         result["passed"] = all(checks.values())
@@ -2375,8 +2382,14 @@ def activity_public_result(scenario, expected_source, locale, result, *, pinned_
             and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
                     for value in artifacts.values())
         )
+        media = result.get("boot_media")
         if fields["passed"]:
-            fields.update(boot_count=boots, artifacts=artifacts)
+            try:
+                require_boot_media(media)
+            except ValueError:
+                fields["passed"] = False
+            else:
+                fields.update(boot_count=boots, artifacts=artifacts, boot_media=media)
     return fields
 
 
