@@ -1137,7 +1137,8 @@ impl Installer {
                 "refusing to clean package data for an invalid app ID".into(),
             ));
         }
-        let app_root = self.root.join(PACKAGES_DIR).join(app_id);
+        let packages_root = self.root.join(PACKAGES_DIR);
+        let app_root = packages_root.join(app_id);
         let versions = app_root.join("versions");
         self.ensure_existing_path_has_no_symlinks(&versions)?;
         let mut entries = match fs::read_dir(&versions) {
@@ -1145,7 +1146,7 @@ impl Installer {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| io_error("read installed package version", error))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return remove_empty_app_directory(&app_root);
+                return remove_empty_app_directory(&app_root, &packages_root);
             }
             Err(error) => return Err(io_error("enumerate installed versions", error)),
         };
@@ -1168,7 +1169,7 @@ impl Installer {
         if complete {
             fs::remove_dir(&versions)
                 .map_err(|error| io_error("remove empty package version directory", error))?;
-            return remove_empty_app_directory(&app_root);
+            return remove_empty_app_directory(&app_root, &packages_root);
         }
         Ok(complete)
     }
@@ -1388,13 +1389,17 @@ fn remove_directory_if_present(path: &Path) -> Result<(), InstallerError> {
     }
 }
 
-fn remove_empty_app_directory(path: &Path) -> Result<bool, InstallerError> {
+fn remove_empty_app_directory(path: &Path, packages_root: &Path) -> Result<bool, InstallerError> {
     match fs::remove_dir(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
-        Err(error) => Err(io_error("remove empty app package directory", error)),
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(false),
+        Err(error) => return Err(io_error("remove empty app package directory", error)),
     }
+    // Keep the uninstall journal until the removal is durable. If an earlier
+    // attempt already removed the directory, retry the same sync on recovery.
+    sync_directory(packages_root)?;
+    Ok(true)
 }
 
 fn set_executable(path: &Path, executable: bool) -> Result<(), InstallerError> {
