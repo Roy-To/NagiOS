@@ -17,6 +17,68 @@ import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
 
+class IdentityTrialImageTests(unittest.TestCase):
+    def test_trial_generation_requires_paired_development_inputs(self):
+        unused = Path("unused")
+        signer = mock.Mock()
+        paired = {
+            "shared_signer": signer,
+            "data_fixture": mock.sentinel.data,
+            "shared_apps": {name: mock.sentinel.app for name, *_ in subject.APPS},
+        }
+        for options in ({}, {**paired, "shared_identity": mock.sentinel.identity},
+                        {**paired, "notification_reboot": True}, {**paired, "include_home": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Identity trial"):
+                subject.build(unused, unused, unused, unused, trial_identity_generation=3, **options)
+        signer.sign.assert_not_called()
+
+    def test_trial_rebuilds_identity_and_admits_new_signed_inputs(self):
+        class StoreReached(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            key = root / subject.KEY_FILE
+            key.parent.mkdir(parents=True)
+            key.write_bytes(b"original anchor")
+            elf = root / "candidate.elf"
+            elf.write_bytes(b"candidate Identity")
+            signer = mock.Mock(public=b"test anchor", sign=mock.Mock(return_value=b"signature"))
+            apps = {name: subject.BuiltinAppFixture(b"shared app", "0" * 64)
+                    for name, *_ in subject.APPS}
+
+            def run(argv, **kwargs):
+                if argv[0] == "cargo":
+                    return
+                if argv[1] == "trial-catalog-preimage":
+                    self.assertEqual(argv[4], "3")
+                    self.assertEqual(argv[2].read_bytes(), elf.read_bytes())
+                    argv[-1].write_bytes(b"trial catalog payload")
+                    return
+                self.assertEqual(argv[1], "store")
+                self.assertEqual(argv[2].read_bytes(), b"trial catalog payloadsignature")
+                self.assertEqual(argv[3].read_bytes(), b"trial package")
+                raise StoreReached
+
+            def package(_tool, _signer, _public, _work, mode, executable, output):
+                self.assertEqual(mode, "identity-region")
+                self.assertEqual(executable.read_bytes(), elf.read_bytes())
+                output.write_bytes(b"trial package")
+
+            with (mock.patch.object(subject, "build_executables",
+                                    return_value={subject.IDENTITY_EXECUTABLE: elf}) as build_executables,
+                  mock.patch.object(subject, "package", side_effect=package),
+                  mock.patch.object(subject, "run", side_effect=run),
+                  self.assertRaises(StoreReached)):
+                subject.build(root, root, root, root / "out", shared_signer=signer,
+                              data_fixture=mock.sentinel.data, shared_apps=apps,
+                              trial_identity_generation=3)
+            self.assertTrue(build_executables.call_args.kwargs["reuse_builtin_apps"])
+            self.assertFalse(build_executables.call_args.kwargs["reuse_boot_identity"])
+            signer.sign.assert_called_once_with(subject.CATALOG_DOMAIN + b"trial catalog payload")
+            self.assertEqual(key.read_bytes(), b"original anchor")
+
+
 class SdkSampleImageTests(unittest.TestCase):
     def test_build_receipt_distinguishes_signed_package_and_executable(self):
         with tempfile.TemporaryDirectory() as folder:

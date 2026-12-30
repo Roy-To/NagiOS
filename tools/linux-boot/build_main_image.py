@@ -331,7 +331,15 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           shared_signer: Signer | None = None,
           data_fixture: DataFixture | None = None,
           shared_apps: dict[str, BuiltinAppFixture] | None = None,
-          shared_identity: BootIdentityFixture | None = None) -> DataFixture:
+          shared_identity: BootIdentityFixture | None = None,
+          trial_identity_generation: int | None = None) -> DataFixture:
+    if trial_identity_generation is not None and (
+        shared_signer is None or data_fixture is None or shared_apps is None
+        or shared_identity is not None or notification_reboot or home_notification_display
+        or include_home or include_terminal or sdk_sample or package_bootstrap_interrupt
+        or home_search_acceptance or local_ai_media is not None
+    ):
+        raise ValueError("an Identity trial requires the base A/B development image with paired Data")
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
                                    or package_bootstrap_interrupt or local_ai_media is not None
@@ -424,7 +432,11 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         if shared_identity is None:
             shutil.copyfile(built[IDENTITY_EXECUTABLE], identity)
             package(tool, signer, public, work, "identity-region", identity, identity_xapp)
-            run([tool, "catalog-preimage", identity, public, catalog])
+            if trial_identity_generation is None:
+                run([tool, "catalog-preimage", identity, public, catalog])
+            else:
+                run([tool, "trial-catalog-preimage", identity, public,
+                     str(trial_identity_generation), catalog])
             preimage = catalog.read_bytes()
             catalog.write_bytes(preimage + signer.sign(CATALOG_DOMAIN + preimage))
         else:
