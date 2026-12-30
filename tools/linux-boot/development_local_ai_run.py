@@ -330,6 +330,11 @@ def require_actions_dispatch(source, environ):
         raise ValueError("the development recording requires a first-attempt Linux Actions dispatch on fixed main")
 
 
+def require_original_data(inode, path):
+    if not os.path.samestat(inode, path.lstat()):
+        raise ValueError("the original Data copy was replaced")
+
+
 def run_recording(bundle, output, identity):
     """Capture evidence from a fresh Data copy; the workflow owns launch approval."""
     require_actions_dispatch(identity["source"], os.environ)
@@ -347,18 +352,20 @@ def run_recording(bundle, output, identity):
             inode = os.fstat(initial.fileno())
             if hashlib.file_digest(initial, "sha256").hexdigest() != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
+            require_original_data(inode, data)
             guest = DevelopmentGuest(bundle, output, 1)
             result["guest_started"] = True
             try:
-                result["boot_media"] = require_boot_disks(query_block_devices(guest.socket), bundle, output)
+                boot_media = require_boot_disks(query_block_devices(guest.socket), bundle, output)
+                require_original_data(inode, data)
+                result["boot_media"] = boot_media
                 record_home(guest, flow, output)
             finally:
                 guest.stop()
             result["qemu_returncode"] = guest.process.returncode
             if guest.process.returncode != 0:
                 raise ValueError("QEMU did not exit successfully after the recording")
-            if not os.path.samestat(inode, data.lstat()):
-                raise ValueError("the original Data copy was replaced")
+            require_original_data(inode, data)
         result["recording"] = inspect_recording(output, identity)
         result["generated_tokens"] = result["recording"]["lifecycle"]["generated_tokens"]
         if result["generated_tokens"] is None:

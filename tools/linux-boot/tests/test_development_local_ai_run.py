@@ -277,6 +277,54 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertFalse((output / "data.raw").exists())
         self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
+    def test_recording_rejects_same_bytes_on_a_different_data_inode(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        file_digest = hashlib.file_digest
+        for phase in ("initial-hash", "media-check"):
+            with self.subTest(phase=phase):
+                output = self.bundle / phase
+                data = output / "data.raw"
+
+                def replace_data():
+                    replacement = output / "replacement.raw"
+                    replacement.write_bytes(data.read_bytes())
+                    replacement.replace(data)
+
+                def digest(file, algorithm):
+                    result = file_digest(file, algorithm)
+                    if Path(file.name) == data and phase == "initial-hash":
+                        replace_data()
+                    return result
+
+                def check_media(*_args):
+                    if phase == "media-check":
+                        replace_data()
+                    return ["system", "data", "model"]
+
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    hashlib, "file_digest", side_effect=digest,
+                ), patch.object(local_ai, "DevelopmentGuest") as guest, patch.object(
+                    local_ai, "query_block_devices",
+                ), patch.object(
+                    local_ai, "require_boot_disks", side_effect=check_media,
+                ), patch.object(local_ai, "record_home") as record_home:
+                    guest.return_value.process.returncode = 0
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                if phase == "initial-hash":
+                    guest.assert_not_called()
+                else:
+                    guest.assert_called_once_with(self.bundle, output, 1)
+                    guest.return_value.stop.assert_called_once()
+                record_home.assert_not_called()
+                self.assertNotIn("boot_media", result)
+                self.assertFalse(result["observations_complete"])
+                self.assertIn("Data copy was replaced", result["error"])
 
     def test_recording_requires_observed_token_count_and_clean_final_serial(self):
         identity = self.check()
