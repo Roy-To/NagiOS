@@ -7,18 +7,6 @@ on:
         description: Reviewed 40-character commit at the main tip
         required: true
         type: string
-      media_artifact_id:
-        description: Same-repository Actions artifact ID for the three reviewed media files
-        required: true
-        type: string
-      media_archive_sha256:
-        description: SHA-256 of the exact Actions ZIP
-        required: true
-        type: string
-      media_receipt_sha256:
-        description: SHA-256 of the reviewed media readback.json
-        required: true
-        type: string
       start_guest:
         description: Use the single approved development guest start
         default: false
@@ -43,9 +31,6 @@ jobs:
     timeout-minutes: 90
     env:
       CANDIDATE: ${{ inputs.candidate }}
-      MEDIA_ARTIFACT_ID: ${{ inputs.media_artifact_id }}
-      MEDIA_ARCHIVE_SHA256: ${{ inputs.media_archive_sha256 }}
-      MEDIA_RECEIPT_SHA256: ${{ inputs.media_receipt_sha256 }}
       START_GUEST: ${{ inputs.start_guest }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -54,9 +39,6 @@ jobs:
       - name: Verify reviewed dispatch and main commit
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
-          [[ "$MEDIA_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$MEDIA_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]]
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$CANDIDATE" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
@@ -70,15 +52,6 @@ jobs:
           path: ${{ runner.temp }}/e4-receipt/started.json
           if-no-files-found: error
           retention-days: 14
-      - name: Verify the pinned media artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$MEDIA_ARTIFACT_ID/zip" \
-            > "$RUNNER_TEMP/e4-media.zip"
-          python3 -B tools/linux-boot/extract_development_ai_artifact.py \
-            "$RUNNER_TEMP/e4-media.zip" "$RUNNER_TEMP/e4-media" \
-            --archive-sha256 "$MEDIA_ARCHIVE_SHA256" --receipt-sha256 "$MEDIA_RECEIPT_SHA256"
       - name: Install tools and run focused host checks
         run: |
           sudo apt-get update
@@ -92,6 +65,20 @@ jobs:
             -p nagi-bootstrap -- fetch
           python3 -B tools/linux-boot/tests/test_extract_development_ai_artifact.py
           python3 -B tools/linux-boot/tests/test_development_local_ai_run.py
+          python3 -B tools/linux-boot/tests/test_build_development_ai_media.py
+      - name: Assemble the pinned model media inside this runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact_id=$(PYTHONPATH=tools/linux-boot python3 -B -c \
+            'from build_development_ai_media import WORKER_CI; print(WORKER_CI["artifact"])')
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" \
+            > "$RUNNER_TEMP/e4-workers.zip"
+          receipt_sha=$(python3 -B tools/linux-boot/build_development_ai_media.py \
+            "$RUNNER_TEMP/e4-workers.zip" third_party/models.lock "$RUNNER_TEMP/e4-media")
+          [[ "$receipt_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'MEDIA_RECEIPT_SHA256=%s\n' "$receipt_sha" >> "$GITHUB_ENV"
+          cp "$RUNNER_TEMP/e4-media/readback.json" "$RUNNER_TEMP/e4-receipt/media-readback.json"
       - name: Fetch and verify the published kernel and its modules
         working-directory: ${{ runner.temp }}
         run: |
@@ -131,6 +118,7 @@ jobs:
           name: e4-observations-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/e4-receipt/preflight.json
+            ${{ runner.temp }}/e4-receipt/media-readback.json
             ${{ runner.temp }}/e4-observations/result.json
             ${{ runner.temp }}/e4-observations/question.ppm
             ${{ runner.temp }}/e4-observations/pending.ppm
