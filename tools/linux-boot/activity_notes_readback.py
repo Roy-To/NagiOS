@@ -76,14 +76,6 @@ def read_activity_reference(profile: Path) -> ActivityReference:
     )
 
 
-def read_stopped_activity_reference(image: Path) -> ActivityReference:
-    """Read the reserved Activity reference with the development guest stopped."""
-    with read_data_tree(image) as (tree, _fsck_code, fixed):
-        if fixed:
-            raise DataError("Activity readback requires undamaged Data")
-        return read_activity_reference(activity_profile(tree))
-
-
 def activity_profile(tree: Path) -> Path:
     root = tree / "profile-activity-v1"
     if root.is_symlink() or not root.is_dir():
@@ -115,10 +107,10 @@ def notes_activity_observations(
     }
 
 
-def check_saved_activity(
+def read_stopped_activity(
     image: Path, expected_title: str, expected_body: str, comparison_title: str,
-) -> bool:
-    """Check the stored reference and two distinct live notes on one profile.
+) -> tuple[ActivityReference, bool]:
+    """Read the reference and check two live notes from one stopped disk copy.
 
     The caller must separately witness the Home selection and resulting Notes
     surface. A matching disk snapshot alone proves no UI action.
@@ -126,12 +118,12 @@ def check_saved_activity(
     with read_data_tree(image) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Activity readback requires undamaged Data")
-        return activity_matches_notes(tree, expected_title, expected_body, comparison_title)
+        return read_activity_and_notes(tree, expected_title, expected_body, comparison_title)
 
 
-def activity_matches_notes(
+def read_activity_and_notes(
     tree: Path, expected_title: str, expected_body: str, comparison_title: str,
-) -> bool:
+) -> tuple[ActivityReference, bool]:
     profile = activity_profile(tree)
     reference = read_activity_reference(profile)
     notes_root = tree / "profile-notes-v1"
@@ -160,6 +152,7 @@ def activity_matches_notes(
     note = records.notes.get(reference.notes_target)
     expected_note = records.note(expected_title)
     comparison = records.note(comparison_title)
-    return (note is not None and note is expected_note and not note.deleted
-            and note.revision > 1 and note.body == expected_body
-            and comparison is not None and comparison is not note and not comparison.deleted)
+    matches = (note is not None and note is expected_note and not note.deleted
+               and note.revision > 1 and note.body == expected_body
+               and comparison is not None and comparison is not note and not comparison.deleted)
+    return reference, matches

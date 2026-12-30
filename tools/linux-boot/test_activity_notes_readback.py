@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from activity_notes_readback import (
-    ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference, activity_matches_notes,
-    notes_activity_observations, read_activity_reference,
+    ACTIVITY_MAGIC, ACTIVITY_ROW, ActivityReference, notes_activity_observations,
+    read_activity_and_notes, read_activity_reference,
 )
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from test_run_main_audit_checks import profile_record
@@ -121,7 +121,11 @@ class ActivityReadbackTests(unittest.TestCase):
             unchecked.write_bytes(index(first, edited, other))
 
             def check():
-                return activity_matches_notes(tree, "Edited note", "edited body", "Other note")
+                reference, matches = read_activity_and_notes(
+                    tree, "Edited note", "edited body", "Other note",
+                )
+                self.assertEqual(reference.notes_target, "000000000000000c")
+                return matches
 
             reserved.write_bytes(index(first, edited, other))
             self.assertTrue(check())
@@ -188,9 +192,9 @@ class ActivityReadbackTests(unittest.TestCase):
             )
             guest.stop.assert_called_once_with()
             seen.append(True)
-            return True
+            return ActivityReference((b"owner",), "2", b"digest", 1, "12"), True
 
-        with patch("run_main_image_scenarios.check_saved_activity", side_effect=readback):
+        with patch("run_main_image_scenarios.read_stopped_activity", side_effect=readback):
             self.assertTrue(all(notes_activity(scenario).values()))
         self.assertEqual(seen, [True])
         self.assertEqual(len(scenario.steps), 10)
@@ -205,12 +209,13 @@ class ActivityReadbackTests(unittest.TestCase):
         reference = ActivityReference((b"owner",), "2", b"digest", 1, "12")
         changed = reference._replace(snapshot_digest=b"updated")
 
-        for after, reopened, expected in (
-            (reference, b"target", (True, True)),
-            (changed, b"target", (False, True)),
-            (reference, b"comparison", (True, False)),
+        for after, reopened, notes_match, expected in (
+            (reference, b"target", True, (True, True)),
+            (changed, b"target", True, (False, True)),
+            (reference, b"comparison", True, (True, False)),
+            (reference, b"target", False, (True, False)),
         ):
-            with self.subTest(after=after, reopened=reopened):
+            with self.subTest(after=after, reopened=reopened, notes_match=notes_match):
                 first = Mock(run=Path("first"))
                 first.settle.side_effect = (
                     b"initial", b"original", b"edited", b"comparison", b"target",
@@ -228,20 +233,19 @@ class ActivityReadbackTests(unittest.TestCase):
                 scenario = Mock(steps=[], info={}, bundle=Path("fixed-bundle"),
                                 output=Path("output"), data=Path("same-data"))
                 scenario.boot.side_effect = (first, second)
-                captures = Mock(side_effect=(reference, after))
+                captures = Mock(side_effect=((reference, True), (after, notes_match)))
 
-                def readback(image):
-                    self.assertEqual(image, scenario.data)
+                def readback(image, title, body, comparison):
+                    self.assertEqual(
+                        (image, title, body, comparison),
+                        (scenario.data, "Activity target", "edited activity body", "Comparison note"),
+                    )
                     first.stop.assert_called_once_with()
                     self.assertEqual(second.stop.call_count, captures.call_count)
                     self.assertEqual(scenario.verify_data_identity.call_count, captures.call_count + 1)
                     return captures(image)
 
-                with (
-                    patch("run_main_image_scenarios.check_saved_activity", return_value=True),
-                    patch("run_main_image_scenarios.read_stopped_activity_reference",
-                          side_effect=readback),
-                ):
+                with patch("run_main_image_scenarios.read_stopped_activity", side_effect=readback):
                     result = notes_activity_reboot(scenario)
                 self.assertEqual(scenario.boot.call_count, 2)
                 first.boot_media.assert_called_once_with(scenario.bundle)
@@ -308,14 +312,12 @@ class ActivityReadbackTests(unittest.TestCase):
                         )
 
                     with (
-                        patch("run_main_image_scenarios.check_saved_activity", return_value=True) as saved,
-                        patch("run_main_image_scenarios.read_stopped_activity_reference",
-                              return_value=reference) as readback,
+                        patch("run_main_image_scenarios.read_stopped_activity",
+                              return_value=(reference, True)) as readback,
                         self.assertRaisesRegex(error, message),
                     ):
                         notes_activity_reboot(scenario)
                     self.assertEqual(scenario.boot.call_count, boot)
-                    self.assertEqual(saved.call_count, boot - 1)
                     self.assertEqual(readback.call_count, boot - 1)
                     failed.stop.assert_called_once_with()
                     if failure == "wrong media":

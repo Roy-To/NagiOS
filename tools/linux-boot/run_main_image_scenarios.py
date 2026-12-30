@@ -63,9 +63,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from activity_notes_readback import (
-    check_saved_activity, notes_activity_observations, read_stopped_activity_reference,
-)
+from activity_notes_readback import notes_activity_observations, read_stopped_activity
 from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
 from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
 from main_image_evidence import BUNDLE_FILES, evidence, require_boot_media
@@ -1811,19 +1809,18 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     if reboot:
         require_stopped_data("Activity initial boot", clean_stop)
 
+    before, saved_notes_match = read_stopped_activity(s.data, title, edited_body, comparison_title)
     checks = notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
         opened_from_activity=opened,
-        saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
+        saved_reference_matches=saved_notes_match,
     )
-
 
     if not reboot:
         return checks
 
     if not all(checks.values()):
         raise FlowError("the first boot did not establish the Activity target")
-    before = read_stopped_activity_reference(s.data)
 
     guest = s.boot()
     try:
@@ -1839,11 +1836,11 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
 
     require_boot_media(media)
     s.info["Activity reboot boot media"] = media
-    after = read_stopped_activity_reference(s.data)
+    after, retained_notes_match = read_stopped_activity(s.data, title, edited_body, comparison_title)
     checks.update({
         "same reserved Activity event persists across two boots": before == after,
         "retained Activity opens the edited Notes screen after reboot": (
-            reopened == edited and reopened not in (comparison, search)
+            retained_notes_match and reopened == edited and reopened not in (comparison, search)
         ),
     })
     return checks
