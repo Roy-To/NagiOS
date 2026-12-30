@@ -54,6 +54,33 @@ class SystemABGuestTest(unittest.TestCase):
                 self.assertEqual(str(caught.exception),
                                  f"System trial reported a Linux startup failure ({marker!r})")
 
+    def test_startup_failure_during_reap_prevents_health_confirmation(self):
+        for label, failure in (
+            ("pid1", "nagi-init: startup failed\n"),
+            ("panic", "Kernel panic - not syncing: synthetic trace"),
+        ):
+            with self.subTest(label=label):
+                directory = self.root / label
+                serial = directory / "serial.log"
+                process = Mock()
+                process.poll.return_value = None
+
+                def launch(*_args, **_kwargs):
+                    serial.write_text(DESKTOP_READY + "\n", encoding="utf-8")
+                    return process
+
+                def finish(*, timeout):
+                    with serial.open("a", encoding="utf-8") as log:
+                        log.write(failure)
+                    return 0
+
+                process.wait.side_effect = finish
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    with self.assertRaisesRegex(GuestStartupFailure, "startup failure"):
+                        observe_guest(self.plan, directory)
+                process.terminate.assert_called_once_with()
+                process.wait.assert_called_once_with(timeout=20)
+
     def test_exit_with_only_readiness_is_not_a_confirmed_boot(self):
         serial = self.root / "serial.log"
         serial.write_text(DESKTOP_READY + "\n", encoding="utf-8")

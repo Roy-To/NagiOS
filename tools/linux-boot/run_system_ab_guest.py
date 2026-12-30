@@ -22,6 +22,13 @@ def guest_argv(plan: BootPlan) -> list[str]:
     return argv
 
 
+def reject_startup_failure(lines: list[str]) -> None:
+    for marker in FAILURE_MARKERS:
+        if any(marker in line for line in lines):
+            # Preserve the fixed marker, without forwarding the raw serial line.
+            raise GuestStartupFailure(f"System trial reported a Linux startup failure ({marker!r})")
+
+
 def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -30,10 +37,7 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
         if serial.exists():
             content = serial.read_text(encoding="utf-8", errors="replace")
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
-        for marker in FAILURE_MARKERS:
-            if any(marker in line for line in complete_lines):
-                # Preserve the fixed marker, without forwarding the raw serial line.
-                raise GuestStartupFailure(f"System trial reported a Linux startup failure ({marker!r})")
+        reject_startup_failure(complete_lines)
         if exited:
             raise RuntimeError("System trial QEMU exited before readiness")
         if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
@@ -47,13 +51,14 @@ def observe_guest(
 ) -> BootHealth | None:
     """Run one isolated development boot and return readiness for this attempt."""
     directory.mkdir(mode=0o700)
+    serial = directory / "serial.log"
     with (directory / "qemu.log").open("xb") as log:
         process = subprocess.Popen(
             guest_argv(plan), cwd=directory, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
         )
         try:
-            wait_for_ready(process, directory / "serial.log", timeout)
+            wait_for_ready(process, serial, timeout)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -62,6 +67,7 @@ def observe_guest(
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=20)
+    reject_startup_failure(serial.read_text(encoding="utf-8", errors="replace").split("\n"))
     if commit_ready and plan.attempt is not None:
         return BootHealth(plan.bundle, plan.attempt)
     return None
