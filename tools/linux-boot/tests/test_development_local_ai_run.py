@@ -765,6 +765,7 @@ class LocalAiRunTests(unittest.TestCase):
             ("replacement", 5, ""),
             ("truncation", 5, ""),
             ("missing-count", None, ""),
+            ("unwitnessed-exit", 5, ""),
             ("kernel-panic", 5, "Kernel panic - not syncing: synthetic"),
             ("pid1-failure", 5, "nagi-init: startup failed"),
             ("guest-oom", 5, "Out of memory: Killed process"),
@@ -804,6 +805,7 @@ class LocalAiRunTests(unittest.TestCase):
                     if final_line:
                         final += (final_line + "\n").encode()
                     (output / "serial.log").write_bytes(final)
+                    return name != "unwitnessed-exit"
 
                 with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
                     local_ai, "DevelopmentGuest",
@@ -819,6 +821,14 @@ class LocalAiRunTests(unittest.TestCase):
                 guest.return_value.stop.assert_called_once()
                 receipt = json.loads((output / "result.json").read_text())
                 self.assertEqual(receipt, result)
+                self.assertIs(receipt["qemu_clean_stop"], name != "unwitnessed-exit")
+                if name == "unwitnessed-exit":
+                    self.assertEqual(receipt["qemu_returncode"], 0)
+                    self.assertFalse(receipt["observations_complete"])
+                    self.assertIsNone(receipt["generated_tokens"])
+                    self.assertNotIn("recording", receipt)
+                    self.assertIn("witnessed QMP quit", receipt["error"])
+                    continue
                 if name in {"replacement", "truncation"}:
                     self.assertFalse(receipt["observations_complete"])
                     self.assertIsNone(receipt["generated_tokens"])

@@ -474,7 +474,7 @@ def run_recording(bundle, output, identity):
                 capture_completed = True
             finally:
                 try:
-                    guest.stop()
+                    result["qemu_clean_stop"] = guest.stop() is True
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as cleanup_error:
                     result["guest_cleanup_error_type"] = type(cleanup_error).__name__
                     if capture_completed:
@@ -485,6 +485,8 @@ def run_recording(bundle, output, identity):
                         result["qemu_returncode"] = returncode
             if result.get("qemu_returncode") != 0:
                 raise ValueError("QEMU did not exit successfully after the recording")
+            if not result["qemu_clean_stop"]:
+                raise ValueError("QEMU exited without a witnessed QMP quit after the recording")
             require_original_data(inode, data)
         result["recording"] = inspect_recording(output, identity, observed_serial=observed_serial)
         result["generated_tokens"] = result["recording"]["lifecycle"]["generated_tokens"]
