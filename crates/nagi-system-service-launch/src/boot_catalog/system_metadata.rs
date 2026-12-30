@@ -19,16 +19,16 @@ struct Record {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Image {
+pub(super) struct Image {
     data_sha256: String,
-    sha256: String,
-    size_bytes: u64,
+    pub(super) sha256: String,
+    pub(super) size_bytes: u64,
 }
 
 // Field order matches the builder's sorted, indented JSON with a final LF.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Verity {
+pub(super) struct Verity {
     algorithm: String,
     data_block_size: u64,
     format_version: u8,
@@ -54,7 +54,10 @@ impl VerifiedSystemBootMetadata {
             serde_json::from_slice(payload).map_err(|_| BootCatalogError::InvalidRecord)?;
         let canonical =
             serde_json::to_string_pretty(&record).map_err(|_| BootCatalogError::InvalidRecord)?;
-        if payload.strip_suffix(b"\n") != Some(canonical.as_bytes()) || !record.is_supported() {
+        if payload.strip_suffix(b"\n") != Some(canonical.as_bytes())
+            || record.schema != SCHEMA
+            || !record.verity.supports_image(&record.system)
+        {
             return Err(BootCatalogError::InvalidRecord);
         }
         Ok(Self(record))
@@ -65,52 +68,57 @@ impl VerifiedSystemBootMetadata {
     }
 
     pub fn sectors(&self) -> u64 {
-        self.0.verity.num_data_blocks * (BLOCK_BYTES / 512)
+        self.0.verity.sectors()
     }
 
     /// Device numbers come from PID 1's opened System block device.
     pub fn verity_parameters(&self, major: u32, minor: u32) -> String {
-        let data = &self.0.verity;
-        format!(
-            "1 {major}:{minor} {major}:{minor} {BLOCK_BYTES} {BLOCK_BYTES} {} {} sha256 {} {}",
-            data.num_data_blocks, data.hash_start_block, data.root_digest, data.salt
-        )
+        self.0.verity.parameters(major, minor)
     }
 }
 
-impl Record {
-    fn is_supported(&self) -> bool {
-        let v = &self.verity;
-        if self.schema != SCHEMA
-            || v.algorithm != "sha256"
-            || v.format_version != 1
-            || v.data_block_size != BLOCK_BYTES
-            || v.hash_block_size != BLOCK_BYTES
-            || !(4096..=u64::from(u32::MAX)).contains(&v.num_data_blocks)
-            || v.hash_start_block != v.num_data_blocks
+impl Verity {
+    pub(super) fn sectors(&self) -> u64 {
+        self.num_data_blocks * (BLOCK_BYTES / 512)
+    }
+
+    pub(super) fn parameters(&self, major: u32, minor: u32) -> String {
+        format!(
+            "1 {major}:{minor} {major}:{minor} {BLOCK_BYTES} {BLOCK_BYTES} {} {} sha256 {} {}",
+            self.num_data_blocks, self.hash_start_block, self.root_digest, self.salt
+        )
+    }
+
+    pub(super) fn supports_image(&self, image: &Image) -> bool {
+        if self.algorithm != "sha256"
+            || self.format_version != 1
+            || self.data_block_size != BLOCK_BYTES
+            || self.hash_block_size != BLOCK_BYTES
+            || !(4096..=u64::from(u32::MAX)).contains(&self.num_data_blocks)
+            || self.hash_start_block != self.num_data_blocks
             || ![
-                &v.salt,
-                &v.root_digest,
-                &self.system.data_sha256,
-                &self.system.sha256,
+                &self.salt,
+                &self.root_digest,
+                &image.data_sha256,
+                &image.sha256,
             ]
             .into_iter()
             .all(|digest| is_sha256(digest))
         {
             return false;
         }
-        let mut blocks = v.num_data_blocks.div_ceil(HASHES_PER_BLOCK);
+        let mut blocks = self.num_data_blocks.div_ceil(HASHES_PER_BLOCK);
         let mut tree_blocks = blocks;
         while blocks > 1 {
             blocks = blocks.div_ceil(HASHES_PER_BLOCK);
             tree_blocks += blocks;
         }
-        v.tree_blocks == tree_blocks
-            && self.system.size_bytes == (v.num_data_blocks + tree_blocks) * BLOCK_BYTES
+        self.tree_blocks == tree_blocks
+            && image.size_bytes == (self.num_data_blocks + tree_blocks) * BLOCK_BYTES
     }
 }
 
-fn is_sha256(value: &str) -> bool {
+pub(super) fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
