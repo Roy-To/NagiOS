@@ -1410,6 +1410,138 @@ mod index_recovery_tests {
         assert_index_recovery("after-commit", true);
     }
 
+    #[test]
+    fn interrupted_removal_before_commit_remains_visible_and_can_be_retried() {
+        assert_removal_recovery("remove-before-commit", false);
+    }
+
+    #[test]
+    fn interrupted_removal_after_commit_stays_absent_from_reopened_inventory() {
+        assert_removal_recovery("remove-after-commit", true);
+    }
+
+    fn assert_removal_recovery(scenario: &str, commit_before_interrupt: bool) {
+        let store = StoreFixture::new(scenario);
+        let key = SigningKey::from_bytes(&[0x31; 32]);
+        let public = key.verifying_key().to_bytes();
+        let target = signed_fixture(&key, APP_ID, "2.0.0");
+        let peer = signed_fixture(&key, PEER_ID, "1.0.0");
+        let app_id = AppId::from_identifier(APP_ID);
+        let mut owner = PackageServiceSessionOwner::new(Some(&public), PackageService::new());
+        for bytes in [&peer, &target] {
+            owner
+                .install_with_persistent_storage(
+                    bytes,
+                    POLICY,
+                    &mut store.open(),
+                    &mut store.open(),
+                )
+                .unwrap();
+        }
+        let old_target = owner.capture_for_system_service(&target, APP_ID).unwrap();
+        let old_peer = owner.capture_for_system_service(&peer, PEER_ID).unwrap();
+
+        let mut interrupted = InterruptedIndex {
+            persistence: store.open(),
+            commit_before_interrupt,
+        };
+        assert_eq!(
+            owner.remove_with_digest_index(app_id, &mut interrupted),
+            Err(PackageServiceSessionOwnerError::DigestIndexOutcomeUnknown)
+        );
+        assert!(owner.is_quarantined());
+        assert_eq!(
+            owner.read_installed_system_service_package(PEER_ID, &store.open()),
+            Err(PackageServiceSessionOwnerError::Quarantined)
+        );
+        drop(owner);
+
+        let persistence = store.open();
+        let digest = sha256(&target);
+        let mut stored_target = vec![0; target.len()];
+        let readback = persistence
+            .read_immutable(&digest, &mut stored_target)
+            .unwrap();
+        assert!(readback.matches(&digest, target.len()));
+        assert_eq!(stored_target, target);
+
+        // Removal changes the selected inventory. Only the next boot may
+        // reclaim bodies that are no longer referenced by the durable index.
+        #[cfg(target_os = "linux")]
+        {
+            persistence.reclaim_unreferenced_at_boot().unwrap();
+            let retained = persistence.read_immutable(&digest, &mut stored_target);
+            if commit_before_interrupt {
+                assert!(matches!(
+                    retained,
+                    Err(InstalledPackageBlobError::Unavailable)
+                ));
+            } else {
+                assert!(retained.unwrap().matches(&digest, target.len()));
+                assert_eq!(stored_target, target);
+            }
+        }
+
+        let reopen = || {
+            PackageServiceSessionOwner::restore_from_persistent_storage(
+                Some(&public),
+                POLICY,
+                &persistence,
+                &persistence,
+            )
+            .unwrap()
+        };
+        let assert_inventory = |restored: &PackageServiceSessionOwner<'_>, expect_target: bool| {
+            assert_eq!(
+                restored.read_installed_system_service_package(PEER_ID, &persistence),
+                Ok(peer.clone())
+            );
+            let snapshot = restored.capture_for_system_service(&peer, PEER_ID).unwrap();
+            assert_eq!(snapshot.generation(), old_peer.generation());
+            let lease = restored
+                .lease_for_system_service_dispatch(&snapshot)
+                .unwrap();
+            let provider = PackageSecurityProvider::new(Some(&public), lease.inventory());
+            let manifest = PackageView::parse(&peer).unwrap().manifest();
+            let mut listed = [InstalledPackage {
+                manifest,
+                generation: 0,
+            }; MAX_SLOTS];
+            let count = provider.list_installed(&mut listed).unwrap();
+            assert_eq!(count, if expect_target { 2 } else { 1 });
+            assert!(listed[..count].iter().any(|row| {
+                row.manifest.id() == PEER_ID && row.generation == old_peer.generation()
+            }));
+            let installed = restored.read_installed_system_service_package(APP_ID, &persistence);
+            if expect_target {
+                assert_eq!(installed, Ok(target.clone()));
+                assert!(listed[..count].iter().any(|row| {
+                    row.manifest.id() == APP_ID
+                        && row.manifest.version() == b"2.0.0"
+                        && row.generation == old_target.generation()
+                }));
+            } else {
+                assert_eq!(
+                    installed,
+                    Err(PackageServiceSessionOwnerError::NotInstalled)
+                );
+            }
+        };
+        let mut restored = reopen();
+        assert_inventory(&restored, !commit_before_interrupt);
+        assert!(matches!(
+            restored.lease_for_system_service_dispatch(&old_peer),
+            Err(PackageServiceSessionOwnerError::OwnerMismatch)
+        ));
+        if !commit_before_interrupt {
+            restored
+                .remove_with_digest_index(app_id, &mut store.open())
+                .unwrap();
+        }
+        drop(restored);
+        assert_inventory(&reopen(), false);
+    }
+
     fn assert_index_recovery(scenario: &str, commit_before_interrupt: bool) {
         let store = StoreFixture::new(scenario);
         let key = SigningKey::from_bytes(&[0x31; 32]);
