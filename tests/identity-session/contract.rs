@@ -1,3 +1,7 @@
+#[cfg(unix)]
+#[path = "registered_worker.rs"]
+mod registered_worker;
+
 use crate::store::MAX_SNAPSHOT_BYTES;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

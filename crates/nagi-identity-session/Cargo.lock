@@ -204,6 +204,7 @@ dependencies = [
  "libnagi",
  "nagi-c2-accepted-connection-proof-contract",
  "nagi-capability",
+ "nagi-job-scheduler",
  "nagi-linux-account-verifier",
  "nagi-model",
  "nagi-peer-authenticated-connection",
@@ -216,6 +217,14 @@ dependencies = [
 [[package]]
 name = "nagi-init-spawn-contract"
 version = "0.1.0"
+
+[[package]]
+name = "nagi-job-scheduler"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nagi-linux-account-verifier"

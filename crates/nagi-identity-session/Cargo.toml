@@ -27,6 +27,7 @@ linux-interactive-account = ["c2-accepted-peer", "dep:nagi-linux-account-verifie
 
 [dev-dependencies]
 libnagi = { path = "../../user/libnagi" }
+nagi-job-scheduler = { path = "../nagi-job-scheduler" }
 
 [workspace]
 members = ["."]
