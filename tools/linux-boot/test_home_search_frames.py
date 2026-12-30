@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from home_search_frames import click_fixture_row, fixture_row_targets, fixture_rows_visible, load_glyphs, text_pixels
+from home_search_frames import (
+    capture_search_state, click_fixture_row, fixture_row_targets, fixture_rows_visible, load_glyphs, text_pixels,
+)
 from run_main_image_flow import FlowError
 from task24_rfb_automatic import l9_surface_pixels
 
@@ -87,6 +89,34 @@ class HomeSearchFramesTest(unittest.TestCase):
                 with self.subTest(locale=locale, rows=rows):
                     self.assertTrue(fixture_rows_visible(self.frame(rows, locale=locale),
                                                         locale, *counts))
+
+    def test_capture_records_only_a_matching_stable_state(self):
+        for locale in ("en", "ja"):
+            with self.subTest(locale=locale):
+                guest = Mock()
+                directory = Path("private-search-states")
+                expected = self.frame(locale=locale, unavailable=("Files", "Notes"))
+                pending = self.frame(locale=locale)
+                stale = self.frame((NOTE,), locale=locale, unavailable=("Files",))
+
+                def settle(path, *, accept_unchanged, expected_frame):
+                    self.assertEqual(path, directory / "after_relogin.ppm")
+                    self.assertTrue(accept_unchanged)
+                    self.assertFalse(expected_frame(pending))
+                    self.assertFalse(expected_frame(stale))
+                    self.assertTrue(expected_frame(expected))
+                    return expected
+
+                guest.settle.side_effect = settle
+                self.assertEqual(capture_search_state(guest, directory, locale, "after_relogin"),
+                                 hashlib.sha256(expected).hexdigest())
+                guest.settle.side_effect = FlowError("screen did not settle")
+                with self.assertRaisesRegex(FlowError, "did not settle"):
+                    capture_search_state(guest, directory, locale, "after_relogin")
+                guest.settle.reset_mock()
+                with self.assertRaisesRegex(FlowError, "unknown Home Search"):
+                    capture_search_state(guest, directory, locale, "other")
+                guest.settle.assert_not_called()
 
     def test_pointer_targets_follow_validated_titles_and_issue_line_height(self):
         for locale in ("en", "ja"):

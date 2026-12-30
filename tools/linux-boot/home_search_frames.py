@@ -27,6 +27,15 @@ ISSUE_LABELS = {
 }
 FIXTURE_COUNTS = ((0, 0), (0, 1), (2, 0), (2, 1))
 
+SEARCH_STATES = {
+    "initial": {"files": 0, "notes": 0},
+    "notes_enabled": {"files": 0, "notes": 1},
+    "both_enabled": {"files": 2, "notes": 1},
+    "files_revoked": {"files": 0, "notes": 1},
+    "notes_revoked": {"files": 2, "notes": 0},
+    "after_relogin": {"files": 0, "notes": 0},
+    "other_profile_initial": {"files": 0, "notes": 0},
+}
 
 @cache
 def load_glyphs():
@@ -163,6 +172,23 @@ def fixture_row_targets(
            for y in range(top + 26 * count, 169) for x in range(8, 312)):
         return None
     return targets
+
+
+def search_state_visible(frame: bytes, locale: str, phase: str) -> bool:
+    counts = SEARCH_STATES[phase]
+    unavailable = tuple(source for source, count in counts.items() if count == 0)
+    return fixture_rows_visible(frame, locale, **counts, unavailable=unavailable)
+
+
+def capture_search_state(guest: Guest, directory: Path, locale: str, phase: str) -> str:
+    """After checking the owner reply for this search, save its stable rendered state."""
+    if phase not in SEARCH_STATES:
+        raise FlowError("unknown Home Search state")
+    frame = guest.settle(
+        directory / f"{phase}.ppm", accept_unchanged=True,
+        expected_frame=lambda frame: search_state_visible(frame, locale, phase),
+    )
+    return hashlib.sha256(frame).hexdigest()
 
 
 def click_fixture_row(

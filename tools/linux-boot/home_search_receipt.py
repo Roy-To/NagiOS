@@ -12,22 +12,13 @@ import subprocess
 from home_search_destinations import (
     FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
 )
-from home_search_frames import fixture_row_targets, fixture_rows_visible
+from home_search_frames import SEARCH_STATES, fixture_row_targets, search_state_visible
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
 MODES = ("search", "control")
 XAPP_V1_HEADER = struct.Struct("<4sHHHIHHHHH")
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
-SEARCH_STATES = {
-    "initial": {"files": 0, "notes": 0},
-    "notes_enabled": {"files": 0, "notes": 1},
-    "both_enabled": {"files": 2, "notes": 1},
-    "files_revoked": {"files": 0, "notes": 1},
-    "notes_revoked": {"files": 2, "notes": 0},
-    "after_relogin": {"files": 0, "notes": 0},
-    "other_profile_initial": {"files": 0, "notes": 0},
-}
 EXPECTED = {
     "search": {
         **SEARCH_STATES,
@@ -159,10 +150,9 @@ def verify_search_state_captures(directory, reported, locale, opened):
     if not isinstance(reported, dict) or set(reported) != set(SEARCH_STATES):
         raise ValueError("expected Home Search state digests for all seven phases")
     digests = {}
-    for phase, counts in SEARCH_STATES.items():
+    for phase in SEARCH_STATES:
         frame = read_separate_capture(directory / f"{phase}.ppm", f"{phase} search state", opened)
-        unavailable = tuple(source for source, count in counts.items() if count == 0)
-        if not fixture_rows_visible(frame, locale, **counts, unavailable=unavailable):
+        if not search_state_visible(frame, locale, phase):
             raise ValueError(f"{phase} capture does not show the expected Home Search result state")
         digest = hashlib.sha256(frame).hexdigest()
         if digest != reported[phase]:
