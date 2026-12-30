@@ -39,11 +39,15 @@ def run_pair(pair: SystemPair, output: Path) -> dict:
     output.mkdir(mode=0o700)
     output = output.resolve(strict=True)
     data = pair.data.resolve(strict=True)
+    with data.open("rb") as original:
+        return run_same_data(pair, output, data, os.fstat(original.fileno()))
+
+
+def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_result) -> dict:
     store = output / "system-store"
     store.mkdir(mode=0o700)
     update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
     uuid = expected_data_uuid(pair)
-    original = data.stat()
     sample = output / "witness"
     sample.write_bytes(WITNESS)
 
