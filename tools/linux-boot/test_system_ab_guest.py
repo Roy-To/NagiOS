@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from run_system_ab_guest import (
-    DESKTOP_READY, GuestStartupFailure, guest_argv, observe_guest, wait_for_ready,
+    DESKTOP_READY, GuestExitedBeforeReady, GuestReadinessTimeout, GuestStartupFailure,
+    guest_argv, observe_guest, wait_for_ready,
 )
 from system_ab_selection import Bundle
 from system_ab_trial_boot import ProjectedTrialBoot
@@ -87,6 +88,42 @@ class SystemABGuestTest(unittest.TestCase):
                             observe_guest(self.plan, self.root / label,
                                           projected_trial=ProjectedTrialBoot(archive, readback))
 
+    def test_reap_must_preserve_observed_serial_before_confirming_health(self):
+        checkpoint = b"nagi-init: devtmpfs mounted before service startup\n"
+        ready = (DESKTOP_READY + "\r\n").encode()
+        observed = checkpoint + ready
+        for label, stopped in (
+            ("append", observed + b"clean shutdown\n"),
+            ("readiness-lost", checkpoint + b"clean shutdown\n"),
+            ("readiness-retained", b"rewritten startup\n" + ready),
+        ):
+            with self.subTest(label=label):
+                directory = self.root / label
+                serial = directory / "serial.log"
+                process = Mock()
+                process.poll.return_value = None
+
+                def launch(*_args, **_kwargs):
+                    serial.write_bytes(observed)
+                    return process
+
+                def finish(*, timeout):
+                    serial.write_bytes(stopped)
+                    return 0
+
+                process.wait.side_effect = finish
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    if label == "append":
+                        self.assertEqual(
+                            observe_guest(self.plan, directory),
+                            BootHealth(self.plan.bundle, self.plan.attempt),
+                        )
+                    else:
+                        with self.assertRaises(GuestStartupFailure) as caught:
+                            observe_guest(self.plan, directory)
+                        self.assertEqual(caught.exception.reason, "serial-continuity")
+                        self.assertEqual(caught.exception.last_pid1_checkpoint, "devtmpfs-mounted")
+
     def test_readiness_waits_for_lf_after_cr(self):
         serial = self.root / "serial.log"
         serial.write_bytes((DESKTOP_READY + "\r").encode())
@@ -100,6 +137,25 @@ class SystemABGuestTest(unittest.TestCase):
         with patch("run_system_ab_guest.time.sleep", side_effect=finish_line) as sleep:
             wait_for_ready(process, serial, timeout=1)
         sleep.assert_called_once()
+
+    def test_ready_log_observed_after_process_exit_does_not_establish_readiness(self):
+        serial = self.root / "serial.log"
+        serial.write_bytes((DESKTOP_READY + "\n").encode())
+        process = Mock()
+        process.poll.side_effect = [None, 0]
+
+        with self.assertRaises(GuestExitedBeforeReady):
+            wait_for_ready(process, serial, timeout=1)
+
+    def test_ready_log_observed_at_deadline_does_not_establish_readiness(self):
+        serial = self.root / "serial.log"
+        serial.write_bytes((DESKTOP_READY + "\n").encode())
+        process = Mock()
+        process.poll.return_value = None
+
+        with patch("run_system_ab_guest.time.monotonic", side_effect=[10, 10, 11]):
+            with self.assertRaises(GuestReadinessTimeout):
+                wait_for_ready(process, serial, timeout=1)
 
     def test_startup_failure_takes_precedence_over_ready_marker(self):
         serial = self.root / "serial.log"
@@ -278,7 +334,7 @@ class SystemABGuestTest(unittest.TestCase):
             with self.subTest(label=label):
                 directory = self.root / label
                 process = Mock()
-                process.poll.side_effect = [None, returncode]
+                process.poll.side_effect = [None, None, returncode]
                 process.wait.side_effect = wait_results
 
                 def launch(*_args, **_kwargs):
