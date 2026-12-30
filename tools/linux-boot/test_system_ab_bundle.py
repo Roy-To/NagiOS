@@ -140,6 +140,67 @@ class SystemABBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "executable differs"):
             read_identity_inputs(bundle, work, self.signer.public)
 
+    @unittest.skipUnless(shutil.which("mke2fs"), "ext4 tools are required")
+    def test_trial_pair_requires_new_signed_generation_and_identity(self):
+        repo = Path(__file__).resolve().parents[2]
+        expected_apps = {
+            name: BuiltinAppFixture(name.encode("ascii"), "0" * 64) for name, *_ in APPS
+        }
+
+        def fixture(executable, package, generation):
+            descriptor = {"generation": generation}
+            payload = json.dumps({"descriptor_json": json.dumps(descriptor)}).encode()
+            return BootIdentityFixture(executable, package, payload + self.signer.sign(CATALOG_DOMAIN + payload))
+
+        for label, generation, elf, package, expected_error in (
+            ("valid", 3, b"ELF B", b"package B", None),
+            ("older", 1, b"ELF B", b"package B", "generation"),
+            ("unexpected", 4, b"ELF B", b"package B", "generation"),
+            ("same-elf", 3, b"ELF A", b"package B", "Identity payload"),
+            ("same-package", 3, b"ELF B", b"package A", "Identity payload"),
+        ):
+            with self.subTest(label=label):
+                self.signer = Signer()
+                self.addCleanup(self.signer.close)
+                confirmed = fixture(b"ELF A", b"package A", 2)
+                trial = fixture(elf, package, generation)
+                fixtures = []
+
+                def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None,
+                                  shared_apps=None, shared_identity=None, trial_identity_generation=None):
+                    self.assertIs(shared_signer, self.signer)
+                    self.assertIsNone(shared_identity)
+                    self.assertEqual(trial_identity_generation, 3 if fixtures else None)
+                    self.assertEqual(data_fixture, fixtures[0] if fixtures else None)
+                    self.assertEqual(shared_apps, expected_apps if fixtures else None)
+                    output.mkdir()
+                    data = prepare_data_fixture(output / "data-template.raw", shared_signer, data_fixture)
+                    fixtures.append(data)
+                    self.bundle(output, data_fixture=data)
+                    return data
+
+                output = self.root / label
+                with (patch("build_system_ab_pair.Signer", return_value=self.signer),
+                      patch("build_system_ab_pair.build", side_effect=build_fixture),
+                      patch("build_system_ab_pair.check_shared_system_packages"),
+                      patch("build_system_ab_pair.shared_app_inputs", return_value=expected_apps),
+                      patch("build_system_ab_pair.read_identity_inputs", side_effect=[confirmed, trial])):
+                    if expected_error is not None:
+                        with self.assertRaisesRegex(ValueError, expected_error):
+                            build_pair(repo, self.source, repo, self.source, self.root, output,
+                                       trial_identity_generation=3)
+                        self.assertFalse((output / "data.raw").exists())
+                        continue
+                    pair = build_pair(repo, self.source, repo, self.source, self.root, output,
+                                      trial_identity_generation=3)
+                self.assertEqual(pair.data.read_bytes(), fixtures[0].template.read_bytes())
+                self.assertEqual(pair.trial_identity.a_generation, 2)
+                self.assertEqual(pair.trial_identity.b_generation, 3)
+                self.assertEqual(pair.trial_identity.b_sha256["executable"], hashlib.sha256(elf).hexdigest())
+                with self.assertRaisesRegex(ValueError, "first-stage"):
+                    run_pair(pair, self.root / "must-not-boot")
+                self.assertFalse((self.root / "must-not-boot").exists())
+
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
     def test_pair_shares_the_signer_and_real_ext4_data_template(self):
         generated = []
@@ -149,7 +210,8 @@ class SystemABBundleTest(unittest.TestCase):
         }
 
         def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None,
-                          shared_apps=None, shared_identity=None):
+                          shared_apps=None, shared_identity=None, trial_identity_generation=None):
+            self.assertIsNone(trial_identity_generation)
             self.assertIs(shared_identity, expected_identity if generated else None)
             self.assertEqual(shared_apps, expected_apps if generated else None)
             self.assertIs(shared_signer, self.signer)

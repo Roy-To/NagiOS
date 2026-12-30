@@ -67,6 +67,8 @@ def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: s
 
 
 def run_pair(pair: SystemPair, output: Path) -> dict:
+    if pair.trial_identity is not None:
+        raise ValueError("the first-stage runner requires the shared A Identity")
     output.mkdir(mode=0o700)
     output = output.resolve(strict=True)
     data = pair.data.resolve(strict=True)
