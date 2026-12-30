@@ -2034,6 +2034,25 @@ def require_home_search_input_health(guest: Guest, stage: str) -> None:
         raise FlowError(f"{stage} guest exited before input")
 
 
+def observe_home_search_serial_before_stop(guest: Guest, stage: str) -> bytes:
+    observed = guest.serial.read_bytes()
+    require_home_search_guest_health(observed.decode(errors="replace").splitlines(), stage)
+    if not observed:
+        raise FlowError(f"{stage} did not record serial before stopping")
+    if guest.process.poll() is not None:
+        raise FlowError(f"{stage} guest exited before stop")
+    return observed
+
+
+def require_home_search_stopped_guest(guest: Guest, observed: bytes, stage: str) -> None:
+    if guest.process.returncode != 0:
+        raise FlowError(f"{stage} guest did not stop cleanly (exit {guest.process.returncode})")
+    stopped = guest.serial.read_bytes()
+    require_home_search_guest_health(stopped.decode(errors="replace").splitlines(), stage)
+    if not stopped.startswith(observed):
+        raise FlowError(f"{stage} did not preserve observed serial after stop")
+
+
 def exercise_home_search_seeded_files(
     s: Scenario, private: Path, targets: tuple[str, str], *, control: bool = False,
 ) -> None:
@@ -2105,17 +2124,15 @@ def exercise_home_search_seeded_files(
         ))
         check_input_health()
         exercise_home_search_prompt_targets(s, guest, control=control)
+        observed = observe_home_search_serial_before_stop(guest, "Home search seeded Files")
     finally:
         guest.stop()
-        final_lines = guest.lines()
         for name in ("serial-boot2.log", "qemu-boot2.log"):
             log = private / name
             if log.is_file():
                 shutil.move(log, s.run / name)
 
-    if guest.process.returncode != 0:
-        raise FlowError(f"Home search seeded Files guest did not stop cleanly (exit {guest.process.returncode})")
-    require_home_search_guest_health(final_lines, "Home search seeded Files")
+    require_home_search_stopped_guest(guest, observed, "Home search seeded Files")
     verify_seeded_data()
     s.info["Home search seeded Files media"] = media
 
@@ -2190,12 +2207,11 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
         type_text(DIRECTORY)
         keys("ret")
         capture("files-created", "Files folder created")
+        observed = observe_home_search_serial_before_stop(guest, "Home search setup")
     finally:
         guest.stop()
 
-    if guest.process.returncode != 0:
-        raise FlowError(f"Home search setup guest did not stop cleanly (exit {guest.process.returncode})")
-    require_home_search_guest_health(guest.lines(), "Home search setup")
+    require_home_search_stopped_guest(guest, observed, "Home search setup")
     s.info["Home search setup media"] = media
     s.verify_data_identity()
     with tempfile.TemporaryDirectory(prefix="home-search-setup-", dir=s.run) as private:
