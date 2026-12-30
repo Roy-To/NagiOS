@@ -87,6 +87,9 @@ mod linux_c3_boot_launch;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_mount_prerequisites/mod.rs"]
 mod linux_mount_prerequisites;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", any(nagi_dev_local_ai, test)))]
+#[path = "linux_local_ai_worker.rs"]
+mod linux_local_ai_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_service_lifecycle_log.rs"]
 mod linux_service_lifecycle_log;

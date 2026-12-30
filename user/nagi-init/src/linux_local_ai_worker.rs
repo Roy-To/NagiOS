@@ -1,0 +1,118 @@
+//! C3 retains the worker and its exact clone3 identity. The existing PID 1
+//! reaper owns waiting and retains the verified media through unknown exits.
+
+use std::net::Shutdown;
+use std::num::NonZeroU64;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nagi_identity_session::{
+    LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
+};
+use nagi_init_spawn_contract::SpawnedProcessPidfd;
+
+use super::linux_mount_prerequisites::development_model::DevelopmentModelPayloads;
+use super::linux_x86_64_process::{LinuxProcessOs, LocalAiWorkerFiles};
+use super::{
+    BackendError, ExecutablePayload, LinuxExecutionIdentity, ProcessEndpointPolicy,
+    ProcessFilesystemPolicy, ProcessLaunch, ProcessLifecycle,
+};
+
+const RELEASE_LIMIT: Duration = Duration::from_secs(3);
+const REVOKE_INTERVAL: Duration = Duration::from_millis(25);
+
+type Lifecycle = ProcessLifecycle<LinuxProcessOs, NonZeroU64, NonZeroU64>;
+
+pub(super) struct LocalAiWorker {
+    children: Lifecycle,
+    record: NonZeroU64,
+    child: SpawnedProcessPidfd,
+    stream: UnixStream,
+}
+
+impl LocalAiWorker {
+    pub(super) fn launch(
+        record: NonZeroU64,
+        binding: &LocalAiRequestSession,
+        current_session: &Arc<SessionLeaseRevalidationHandle>,
+        media: Arc<DevelopmentModelPayloads>,
+        // Read only the request's cancellation flag. The release callback
+        // invokes it with the C1 live effect already held.
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, BackendError> {
+        let stop_requested = || cancelled() || current_session.try_live_snapshot().is_err();
+        let executable = ExecutablePayload::from_package_executable(media.executable())
+            .map_err(|_| BackendError::IdentityRejected)?;
+        let (files, stream) = LocalAiWorkerFiles::from_verified_media(Arc::clone(&media)).map_err(
+            |error| match error.kind() {
+                std::io::ErrorKind::WouldBlock => BackendError::Unavailable,
+                _ => BackendError::TransportFailure,
+            },
+        )?;
+        let mut children = Lifecycle::new(LinuxProcessOs);
+        let process_id = children.spawn_authorized(
+            ProcessLaunch {
+                service: record,
+                executable,
+                arguments: &[],
+                execution_identity: LinuxExecutionIdentity::LOCAL_AI_WORKER,
+                endpoint_policy: ProcessEndpointPolicy::Disabled,
+                filesystem_policy: ProcessFilesystemPolicy::LocalAiWorker(files),
+                required: false,
+                release_wait_budget: RELEASE_LIMIT,
+                cancel_check_interval: REVOKE_INTERVAL,
+            },
+            stop_requested,
+            |_| Ok(record),
+            |_, _, gate| {
+                // A single nonblocking gate write is the only C3 effect here.
+                // Preparing the child and waiting for exec happen outside C1.
+                binding
+                    .admit_spawn(current_session, || {
+                        if cancelled() {
+                            return Err(BackendError::Cancelled);
+                        }
+                        gate.commit()
+                    })
+                    .map_err(|error| match error {
+                        LocalAiAdmissionError::Session(_) => BackendError::Revoked,
+                        LocalAiAdmissionError::Broker(error) => error,
+                    })
+            },
+            |_, _| Ok(()),
+        )?;
+        match children.duplicate_live_pidfd(process_id, record) {
+            Ok(child) => Ok(Self {
+                children,
+                record,
+                child,
+                stream,
+            }),
+            Err(_) => {
+                let _ = stream.shutdown(Shutdown::Both);
+                let _ = children.terminate_exact(process_id, record, |_, _| Ok(()));
+                Err(BackendError::TransportFailure)
+            }
+        }
+    }
+
+    pub(super) fn transport(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    pub(super) fn identity(&self) -> nagi_init_spawn_contract::SpawnedProcessIdentity {
+        self.child.identity()
+    }
+}
+
+impl Drop for LocalAiWorker {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        // A failed bounded termination leaves the existing exact reap ticket
+        // registered with both the media and global worker reservation.
+        let _ = self
+            .children
+            .terminate_exact(self.child.process_id(), self.record, |_, _| Ok(()));
+    }
+}
