@@ -426,7 +426,7 @@ fn a_new_owner_surface_cannot_search_for_an_app_removed_between_launches() {
         desktop.press(DOWN);
         desktop.send(ENTER, true);
         assert_eq!(
-            owner.receive(&mut pid_one).unwrap(),
+            next_app_operation(&mut owner, &mut pid_one),
             HomeOperation::OpenApp {
                 id: expected.to_owned()
             }
