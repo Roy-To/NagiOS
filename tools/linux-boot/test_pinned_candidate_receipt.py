@@ -318,6 +318,7 @@ class PinnedReceiptTests(unittest.TestCase):
         data = b"synthetic SDK Data template"
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)
+            (bundle / "system.raw").write_bytes(b"synthetic SDK System image")
             (bundle / "data-template.raw").write_bytes(data)
             (bundle / "build.json").write_text(json.dumps({
                 "sdk_sample": True, "sdk_sample_executable_sha256": sample_elf,
@@ -407,6 +408,7 @@ class PinnedReceiptTests(unittest.TestCase):
             ) as mocked:
                 bundle = Path(tmp)
                 data = b"synthetic SDK Data template"
+                (bundle / "system.raw").write_bytes(b"synthetic SDK System image")
                 (bundle / "data-template.raw").write_bytes(data)
                 (bundle / "build.json").write_text(json.dumps({
                     "sdk_sample": True, "sdk_sample_executable_sha256": "c" * 64,
@@ -458,6 +460,7 @@ class PinnedReceiptTests(unittest.TestCase):
         ) as mocked:
             bundle = Path(tmp)
             data = b"synthetic SDK Data template"
+            (bundle / "system.raw").write_bytes(b"synthetic SDK System image")
             (bundle / "data-template.raw").write_bytes(data)
             (bundle / "build.json").write_text(json.dumps({"sdk_sample": True}))
             mocked["evidence"].return_value = {"artifacts": {
@@ -481,6 +484,7 @@ class PinnedReceiptTests(unittest.TestCase):
         for stage in ("digest", "media"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
                 bundle = Path(tmp)
+                (bundle / "system.raw").write_bytes(b"synthetic SDK System image")
                 (bundle / "data-template.raw").write_bytes(data)
                 (bundle / "build.json").write_text(json.dumps({"sdk_sample": True}))
                 data_path = bundle / "data.raw"
@@ -518,6 +522,82 @@ class PinnedReceiptTests(unittest.TestCase):
                         mocked["Guest"].assert_not_called()
                     else:
                         guest.stop.assert_called_once_with()
+
+    def test_sdk_sample_binds_system_image_to_boot_and_inventory(self):
+        data = b"synthetic SDK Data template"
+        system = b"synthetic SDK System image"
+        executable = "c" * 64
+        marker = (f"{MARKER} generation=8 executable_sha256={executable}"
+                  " no_undeclared_grant=true retired=true\n")
+        for stage in ("unchanged", "verify", "media", "stop", "inventory", "in-place"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
+                read_installed_inventory=DEFAULT,
+            ) as mocked:
+                bundle = Path(tmp)
+                system_path = bundle / "system.raw"
+                system_path.write_bytes(system)
+                (bundle / "data-template.raw").write_bytes(data)
+                (bundle / "build.json").write_text(json.dumps({
+                    "sdk_sample": True, "sdk_sample_executable_sha256": executable,
+                }))
+                guest = mocked["Guest"].return_value
+                guest.process.poll.return_value = None
+                guest.serial = bundle / "serial.log"
+                guest.serial.write_text(marker)
+                inventory = mocked["read_installed_inventory"]
+                expected_media = ["system", "data"]
+
+                def replace_system():
+                    replacement = bundle / "replacement.raw"
+                    replacement.write_bytes(system)
+                    replacement.replace(system_path)
+
+                def verify(*_args):
+                    if stage == "verify":
+                        replace_system()
+                    return {"artifacts": {
+                        "system.raw": hashlib.sha256(system).hexdigest(),
+                        "data-template.raw": hashlib.sha256(data).hexdigest(),
+                    }}
+
+                def media(*_args):
+                    if stage == "media":
+                        replace_system()
+                    return expected_media
+
+                def stop():
+                    if stage == "stop":
+                        replace_system()
+                    elif stage == "in-place":
+                        system_path.write_bytes(system.upper())
+                    return True
+
+                def read_inventory(*_args, **_kwargs):
+                    if stage == "inventory":
+                        replace_system()
+                    return {SDK_SAMPLE_ID: {"generation": 8, "executable_sha256": executable}}
+
+                mocked["evidence"].side_effect = verify
+                guest.boot_media.side_effect = media
+                guest.stop.side_effect = stop
+                inventory.side_effect = read_inventory
+                args = (bundle, bundle, "1" * 40, bundle / "key", bundle / "tool")
+                if stage == "unchanged":
+                    self.assertTrue(run_sdk_sample(*args)["passed"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "SDK sample System image changed"):
+                        run_sdk_sample(*args)
+                if stage == "verify":
+                    mocked["Guest"].assert_not_called()
+                else:
+                    guest.stop.assert_called_once_with()
+                if stage in ("verify", "media"):
+                    mocked["Flow"].assert_not_called()
+                if stage in ("verify", "media", "stop", "in-place"):
+                    inventory.assert_not_called()
+                else:
+                    inventory.assert_called_once()
 
     def test_sdk_sample_witness_must_be_read_before_the_deadline(self):
         guest = Mock()
