@@ -467,6 +467,32 @@ class HomeInputTests(unittest.TestCase):
                 pixels[header:header + 3] = bytes((28, 39, 52))
                 self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
 
+    def test_focus_witness_uses_a_private_serial_window(self):
+        from notification_snapshot_receipt import FOCUS_PAINT_MARKER, read_focus_paint, redact_focus_paint
+
+        good = b"1" * 64
+        other = b"2" * 64
+        marker = FOCUS_PAINT_MARKER
+        before = marker + other + b"\n"
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "serial.log"
+            for content, expected in (
+                (b"ready\n", None),
+                (marker + good + b"\n", good.decode("ascii")),
+                (marker + good + b"\n" + marker + good + b"\n", good.decode("ascii")),
+            ):
+                serial.write_bytes(before + content)
+                self.assertEqual(read_focus_paint(serial, len(before)), expected)
+            for bad in (
+                marker + good + b"\n" + marker + other + b"\n",
+                marker + good[:8],
+            ):
+                serial.write_bytes(before + bad)
+                with self.assertRaises(DataError):
+                    read_focus_paint(serial, len(before))
+            serial.write_bytes(b"boot\r\n" + before + b"existing status\n" + marker + good[:8])
+            self.assertEqual(redact_focus_paint(serial.read_bytes()), b"boot\r\nexisting status\n")
+
     def test_focus_cycle_requires_the_positive_notification_control(self):
         with self.assertRaisesRegex(ValueError, "requires Home notification display"):
             flow.Flow(Path("bundle"), Path("report"), "en", include_home=True,
@@ -476,10 +502,13 @@ class HomeInputTests(unittest.TestCase):
         for pointer in (False, True):
             with self.subTest(pointer=pointer):
                 guest = Mock(run=Path("fixture"))
+                guest.serial.stat.return_value.st_size = 10
                 runner = flow.Flow(Path("bundle"), Path("report"), "en", pointer_launch=pointer,
                                    include_home=True, profile_settings=True,
                                    home_notification_display=True, home_focus_cycle=True)
-                with patch.object(runner, "open_app") as open_app, \
+                runner.focus_notice = "1" * 64
+                with patch.object(flow, "read_focus_paint", side_effect=[None, runner.focus_notice]) as read, \
+                     patch.object(runner, "open_app") as open_app, \
                      patch.object(runner, "shot") as shot, \
                      patch.object(runner, "open_profile_settings") as open_profile, \
                      patch.object(runner, "click_after_stable_frame") as click:
@@ -488,6 +517,7 @@ class HomeInputTests(unittest.TestCase):
                     call(guest, "settings"), call(guest, "home", advance=True),
                     call(guest, "settings"), call(guest, "home", advance=True),
                 ])
+                self.assertEqual(read.call_args_list, [call(guest.serial, 10)] * 2)
                 self.assertEqual(open_profile.call_count, 2)
                 self.assertEqual([inv.args[1] for inv in shot.call_args_list], [
                     "focus-settings-before-on", "focus-settings-on",
@@ -503,6 +533,23 @@ class HomeInputTests(unittest.TestCase):
                         call("up"), call("down", "down", "ret"), call("down", "ret"),
                         call("esc"), call("esc"),
                     ] * 2)
+
+    def test_focus_cycle_rejects_a_commit_while_suppressed_or_a_different_notice(self):
+        initial = "1" * 64
+        for observed, phase in (([initial], "on"), ([None, "2" * 64], "off"), ([None, None], "off")):
+            with self.subTest(phase=phase, observed=observed):
+                runner = flow.Flow(Path("bundle"), Path("report"), "en", pointer_launch=True,
+                                   include_home=True, profile_settings=True,
+                                   home_notification_display=True, home_focus_cycle=True)
+                runner.focus_notice = initial
+                guest = Mock(run=Path("fixture"))
+                guest.serial.stat.return_value.st_size = 10
+                with patch.object(flow, "read_focus_paint", side_effect=observed), \
+                     patch.object(runner, "open_app"), patch.object(runner, "shot"), \
+                     patch.object(runner, "open_profile_settings"), \
+                     patch.object(runner, "click_after_stable_frame"):
+                    with self.assertRaisesRegex(flow.FlowError, f"differs during {phase}"):
+                        runner.exercise_home_focus_cycle(guest)
 
     def test_notification_witness_must_be_the_recognized_stable_frame(self):
         def notification_frame(locale):

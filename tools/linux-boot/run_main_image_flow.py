@@ -35,6 +35,9 @@ from main_image_evidence import (
     require_profile_settings,
 )
 from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
+from notification_snapshot_receipt import (
+    pin_notification_data, read_focus_paint, redact_focus_paint, require_focus_notice,
+)
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
@@ -565,6 +568,7 @@ class Flow:
         self.profile_settings = profile_settings
         self.home_notification_display = home_notification_display
         self.home_focus_cycle = home_focus_cycle
+        self.focus_notice: str | None = None
         self.home_registry_open = home_registry_open
         self.pointer_launch = pointer_launch
         self.include_home = include_home
@@ -615,8 +619,9 @@ class Flow:
 
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
-        self.open_app(guest, app, advance=advance)
         observe_notification = app == "home" and self.home_notification_display
+        witness_offset = guest.serial.stat().st_size if observe_notification and self.home_focus_cycle else None
+        self.open_app(guest, app, advance=advance)
         if observe_notification:
             guest.wait_for_home_notification(self.locale)
         stable = require_stable or self.pointer_launch or self.include_home
@@ -629,6 +634,10 @@ class Flow:
                     expected = partial(has_home_notification, locale=self.locale)
                 self.shot(guest, "home-notification", "Localized Home notification displayed",
                           expected_ppm=expected)
+                if witness_offset is not None:
+                    self.focus_notice = read_focus_paint(guest.serial, witness_offset)
+                    if self.focus_notice is None:
+                        raise FlowError("missing initial committed Home Focus notice")
             finally:
                 # The ordinary PNG remains the baseline for the Home/Search round trip.
                 guest.last = image
@@ -709,6 +718,8 @@ class Flow:
 
     def exercise_home_focus_cycle(self, guest: Guest) -> None:
         """Reopen Home after each authorized Focus toggle in the same login."""
+        if self.focus_notice is None:
+            raise FlowError("Home Focus cycle requires the initial committed notice")
         for enabled in (True, False):
             phase = "on" if enabled else "off"
             if not self.pointer_launch:
@@ -733,6 +744,7 @@ class Flow:
                       expected_ppm=is_dark_settings_frame)
             guest.keys("esc")
             guest.pause()
+            witness_offset = guest.serial.stat().st_size
             self.open_app(guest, "home", advance=True)
             capture = "suppressed" if enabled else "restored"
             self.shot(guest, f"focus-home-{capture}", f"Home notice {capture}",
@@ -741,6 +753,9 @@ class Flow:
             guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
             guest.keys("esc")
             self.shot(guest, f"focus-home-closed-{phase}", "Closed Home", require_stable=True)
+            expected = None if enabled else self.focus_notice
+            if read_focus_paint(guest.serial, witness_offset) != expected:
+                raise FlowError(f"committed Home Focus notice differs during {phase}")
 
     def exercise_notes(self, guest: Guest) -> None:
         if self.pointer_launch:
@@ -977,6 +992,9 @@ class Flow:
                 build = json.loads((self.bundle / "build.json").read_text())
                 if build.get("home_notification_display") is not True:
                     raise FlowError("the pinned bundle does not enable Home notifications")
+                witness_enabled = build.get("home_focus_witness") is True
+                if self.home_focus_cycle != witness_enabled:
+                    raise FlowError("Home Focus cycle and development witness must be enabled together")
                 if self.home_focus_cycle and build.get("terminal_input") is True:
                     raise FlowError("the Home focus cycle requires the standard five-app tile order")
             data = run / "data.raw"
@@ -1019,6 +1037,12 @@ class Flow:
                         raise DataError("the original Data copy was replaced")
                     if self.profile_settings:
                         settings_readbacks.append(read_profile_settings(data))
+                    if self.home_focus_cycle and boot == 1:
+                        if self.focus_notice is None:
+                            raise FlowError("missing Home Focus notice after first boot")
+                        settings_owner = settings_readbacks[0].owner_binding[1:4]
+                        with pin_notification_data(data) as pinned:
+                            require_focus_notice(pinned, settings_owner, self.focus_notice)
                     if self.inventory_inputs is not None:
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
@@ -1076,8 +1100,13 @@ class Flow:
             (run / "serial.log").unlink(missing_ok=True)
             (run / "qmp.sock").unlink(missing_ok=True)
             for name in ("serial-boot1.log", "serial-boot2.log"):
-                if (run / name).exists():
-                    shutil.move(run / name, self.output / name)
+                serial = run / name
+                if serial.exists():
+                    if self.home_focus_cycle:
+                        (self.output / name).write_bytes(redact_focus_paint(serial.read_bytes()))
+                        serial.unlink()
+                    else:
+                        shutil.move(serial, self.output / name)
             leaked = scrub_secret(self.output, self.password)
             if leaked:
                 result["passed"] = False

@@ -153,6 +153,7 @@ def build_sdk_sample(repo: Path, work: Path, env: dict) -> Path:
 def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
     notification_reboot: bool = False, home_notification_display: bool = False,
+    home_focus_witness: bool = False,
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
     local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
@@ -171,6 +172,8 @@ def build_executables(
         raise ValueError("the SDK sample requires a separate development run")
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
+    if home_focus_witness and (not home_notification_display or include_terminal):
+        raise ValueError("Focus witness requires the Home notification five-app image")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     if package_bootstrap_interrupt and (include_home or include_terminal):
@@ -229,6 +232,8 @@ def build_executables(
         features += ",linux-notification-owner"
     if notification_reboot:
         cfgs.extend(("--cfg", "nagi_dev_notification_reboot"))
+    if home_focus_witness:
+        cfgs.extend(("--cfg", "nagi_dev_home_focus_witness"))
     if sdk_sample:
         cfgs.extend(("--cfg", "nagi_dev_sdk_sample"))
     if package_bootstrap_interrupt:
@@ -242,6 +247,9 @@ def build_executables(
     has_notification_probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" in elf
     if has_notification_probe != notification_reboot:
         raise RuntimeError("PID 1 notification probe does not match the pinned development mode")
+    has_home_focus = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256=" in elf
+    if has_home_focus != home_focus_witness:
+        raise RuntimeError("PID 1 Focus witness does not match the pinned development mode")
     has_package_pause = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" in elf
     if has_package_pause != package_bootstrap_interrupt:
         raise RuntimeError("PID 1 package bootstrap pause does not match the pinned development mode")
@@ -325,6 +333,7 @@ def prepare_data_fixture(template: Path, signer: Signer, reuse: DataFixture | No
 
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
+          home_focus_witness: bool = False,
           package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
           sdk_sample: bool = False, local_ai_media: Path | None = None,
           local_ai_receipt_sha256: str | None = None, home_search_acceptance: bool = False,
@@ -363,6 +372,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         raise ValueError("the SDK sample requires a separate development run")
     if home_notification_display and (not include_home or notification_reboot):
         raise ValueError("Home notification display needs Home without the reboot probe")
+    if home_focus_witness and (not home_notification_display or include_terminal):
+        raise ValueError("Focus witness requires the Home notification five-app image")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
     home_manifest = HOME_SEARCH_MANIFEST if home_search_acceptance else HOME_APP[1]
@@ -381,6 +392,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         built = build_executables(repo, work, public, include_home=include_home,
                                   notification_reboot=notification_reboot,
                                   home_notification_display=home_notification_display,
+                                  home_focus_witness=home_focus_witness,
                                   package_bootstrap_interrupt=package_bootstrap_interrupt,
                                   include_terminal=include_terminal, sdk_sample=sdk_sample,
                                   local_ai_media=local_ai_media is not None,
@@ -496,6 +508,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         record["notification_reboot"] = True
     if home_notification_display:
         record["home_notification_display"] = True
+    if home_focus_witness:
+        record["home_focus_witness"] = True
     if package_bootstrap_interrupt:
         record["package_bootstrap_interrupt"] = True
         # A pinned candidate may predate this additional development witness.
@@ -519,6 +533,8 @@ def main() -> None:
                         help="enable the notification receipt probe in the Home development image")
     parser.add_argument("--home-notification-display", action="store_true",
                         help="enable the existing notification owner without the reboot probe")
+    parser.add_argument("--home-focus-witness", action="store_true",
+                        help="enable the development-only committed Home notification witness")
     parser.add_argument("--package-bootstrap-interrupt", action="store_true",
                         help="pause the fresh package store after syncing its first staging index")
     parser.add_argument("--sdk-sample", action="store_true",
@@ -536,10 +552,13 @@ def main() -> None:
         parser.error("--notification-reboot requires --include-home")
     if args.home_notification_display and (not args.include_home or args.notification_reboot):
         parser.error("--home-notification-display requires --include-home without --notification-reboot")
+    if args.home_focus_witness and (not args.home_notification_display or args.include_terminal):
+        parser.error("--home-focus-witness requires the Home notification five-app image")
     args.work.mkdir(mode=0o700)
     build(args.repo.resolve(), args.release_assets.resolve(), args.work.resolve(), args.output.resolve(),
           include_home=args.include_home, notification_reboot=args.notification_reboot,
           home_notification_display=args.home_notification_display,
+          home_focus_witness=args.home_focus_witness,
           package_bootstrap_interrupt=args.package_bootstrap_interrupt,
           include_terminal=args.include_terminal, sdk_sample=args.sdk_sample,
           local_ai_media=args.local_ai_media, local_ai_receipt_sha256=args.local_ai_receipt_sha256,

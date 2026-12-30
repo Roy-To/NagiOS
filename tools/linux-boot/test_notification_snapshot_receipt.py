@@ -28,7 +28,7 @@ class NotificationReceiptTest(unittest.TestCase):
 
     def write_image(
         self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False,
-        revision=None, identity_probe=False, second_publication=False,
+        revision=None, identity_probe=False, second_publication=False, focus_probe=False,
     ):
         tree = self.work / "tree"
         if tree.exists():
@@ -48,6 +48,9 @@ class NotificationReceiptTest(unittest.TestCase):
         if identity_probe:
             row.update(source_identity="nagi.identity", source_reference="nagi.identity",
                        source_kind="system_service")
+        if focus_probe:
+            row.update(source_identity="nagi.identity", source_reference="nagi.identity",
+                       source_kind="system_service", expires_at=None, read_state="unread")
         records = [row, row] if duplicate else [row]
         if second_publication:
             records.append(dict(row, id=[2] * 16, lifecycle="active", read_state="unread"))
@@ -66,6 +69,34 @@ class NotificationReceiptTest(unittest.TestCase):
             ["mke2fs", "-q", "-t", "ext4", "-F", "-U", self.uuids[image], "-d", str(tree), str(image)],
             check=True, capture_output=True,
         )
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_focus_witness_matches_the_unread_record_in_the_same_owner(self):
+        from notification_snapshot_receipt import require_focus_notice
+
+        image = self.work / "focus.raw"
+        digest = hashlib.sha256(NOTICE_ID).hexdigest()
+        identity = (b"0000000000000001", b"profile_fixture", b"user:fixture")
+        self.write_image(image, SCOPE, 1, "active", focus_probe=True)
+        with pin_notification_data(image) as data:
+            require_focus_notice(data, identity, digest)
+            with self.assertRaises(DataError):
+                require_focus_notice(data, identity, "a" * 64)
+            for wrong in (
+                (b"0000000000000002", *identity[1:]),
+                (identity[0], b"profile_other", identity[2]),
+                (*identity[:2], b"user:other"),
+            ):
+                with self.subTest(wrong=wrong), self.assertRaises(DataError):
+                    require_focus_notice(data, wrong, digest)
+            self.write_image(image, SCOPE, 2, "active", focus_probe=True, second_publication=True)
+            with self.assertRaises(DataError):
+                require_focus_notice(data, identity, digest)
+            self.write_image(image, SCOPE, 3, "dismissed", focus_probe=True)
+            with self.assertRaises(DataError):
+                require_focus_notice(data, identity, digest)
 
     def digest(self, image):
         return hashlib.sha256(image.read_bytes()).digest()

@@ -207,10 +207,7 @@ _RESERVATION = re.compile(
 )
 
 
-def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
-    """Join the private guest witness with the only synthetic Profile reservation."""
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise DataError("invalid notification guest witness")
+def _development_snapshot(data: PinnedNotificationData):
     data.verify()
     with read_data_tree(data.image) as (tree, _, repairs):
         if repairs:
@@ -235,6 +232,68 @@ def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboo
         revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
 
     data.verify()
+    return scope, revision, generation, records
+
+
+FOCUS_PAINT_MARKER = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256="
+MAX_FOCUS_SERIAL_WINDOW = 1024 * 1024
+
+
+def read_focus_paint(serial: Path, offset: int) -> str | None:
+    """Read the sole committed notification identity observed in this capture window."""
+    with serial.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size < offset:
+            raise DataError("Home Focus serial window was truncated")
+        stream.seek(offset)
+        window = stream.read(MAX_FOCUS_SERIAL_WINDOW + 1)
+    if len(window) > MAX_FOCUS_SERIAL_WINDOW:
+        raise DataError("Home Focus serial window exceeds its bound")
+    witnesses = set()
+    for line in window.splitlines(keepends=True):
+        if FOCUS_PAINT_MARKER not in line:
+            continue
+        digest = re.fullmatch(re.escape(FOCUS_PAINT_MARKER) + rb"([a-f0-9]{64})\r?\n", line)
+        if digest is None:
+            raise DataError("malformed committed Home Focus witness")
+        witnesses.add(digest[1])
+    if len(witnesses) > 1:
+        raise DataError("more than one notification was committed in a Home Focus capture")
+    return next(iter(witnesses)).decode("ascii") if witnesses else None
+
+
+def redact_focus_paint(serial: bytes) -> bytes:
+    return b"".join(line for line in serial.splitlines(keepends=True) if FOCUS_PAINT_MARKER not in line)
+
+
+def require_focus_notice(
+    data: PinnedNotificationData, settings_owner: tuple[bytes, ...], digest: str,
+) -> None:
+    """Join the painted readiness notice to the Settings Profile on first stopped Data."""
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise DataError("invalid Home Focus notice witness")
+    scope, _, _, records = _development_snapshot(data)
+    if tuple(scope.reservation().splitlines()[1:4]) != settings_owner:
+        raise DataError("Home Focus Settings and notification owners differ")
+    if len(records) != 1 or not isinstance(records[0], dict) or set(records[0]) != RECORD_FIELDS:
+        raise DataError("expected one Home Focus readiness notification")
+    row = records[0]
+    value = row["id"]
+    if (type(value) is not list or len(value) != 16
+            or not all(type(byte) is int and 0 <= byte <= 255 for byte in value)
+            or not any(value) or hashlib.sha256(bytes(value)).hexdigest() != digest):
+        raise DataError("the saved Home Focus notice differs from the committed notice")
+    if (row["source_identity"] != "nagi.identity" or row["source_reference"] != "nagi.identity"
+            or row["source_kind"] != "system_service" or row["lifecycle"] != "active"
+            or row["read_state"] != "unread" or row["delivery"] != "immediate"
+            or row["expires_at"] is not None):
+        raise DataError("unexpected saved Home Focus readiness state")
+
+
+def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
+    """Join the private guest witness with the only synthetic Profile reservation."""
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise DataError("invalid notification guest witness")
+    scope, revision, generation, records = _development_snapshot(data)
     if len(records) != (2 if reboot else 1):
         raise DataError("unexpected number of Identity readiness notifications")
     matching = []

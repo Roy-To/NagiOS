@@ -250,6 +250,33 @@ class HomeImageTests(unittest.TestCase):
                                                   local_ai_media=enabled)
                     self.assertEqual("nagi_dev_local_ai" in cargo.call_args.args[5], enabled)
 
+    def test_home_focus_witness_requires_its_own_preflight_and_elf_marker(self):
+        repo = Path(__file__).resolve().parents[2]
+        marker = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256="
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            elf = path / "fixture.elf"
+            entry = b"\0" * 24 + b"\1" + b"\0" * 7
+            with self.assertRaisesRegex(ValueError, "Focus witness"):
+                subject.build_executables(repo, path, path, home_focus_witness=True)
+            with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                 mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                 mock.patch.object(subject, "validate_marker_counts"), \
+                 mock.patch.object(subject, "validate_login_markers"), \
+                 mock.patch.object(subject, "check_rustflags"):
+                for enabled, present in ((True, False), (False, True), (True, True), (False, False)):
+                    with self.subTest(enabled=enabled, present=present):
+                        elf.write_bytes(entry + (marker if present else b""))
+                        options = dict(include_home=True, home_notification_display=True,
+                                       home_focus_witness=enabled)
+                        if enabled != present:
+                            with self.assertRaisesRegex(RuntimeError, "Focus witness"):
+                                subject.build_executables(repo, path, path, **options)
+                        else:
+                            subject.build_executables(repo, path, path, **options)
+                            self.assertEqual("nagi_dev_home_focus_witness" in cargo.call_args.args[5],
+                                             enabled)
+
     def test_home_package_and_pid1_switch_are_only_used_for_the_five_app_image(self):
         repo = Path(__file__).resolve().parents[2]
         for include_home, notification_reboot, home_notification_display in (
@@ -739,7 +766,8 @@ class KeySwapTests(unittest.TestCase):
             seen = []
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
-                     home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
+                     home_notification_display, home_focus_witness, package_bootstrap_interrupt,
+                     include_terminal, sdk_sample,
                      local_ai_media, home_search_acceptance, reuse_builtin_apps, reuse_boot_identity):
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(reuse_boot_identity)
@@ -748,6 +776,7 @@ class KeySwapTests(unittest.TestCase):
                 self.assertFalse(include_home)
                 self.assertFalse(notification_reboot)
                 self.assertFalse(home_notification_display)
+                self.assertFalse(home_focus_witness)
                 self.assertFalse(package_bootstrap_interrupt)
                 self.assertFalse(local_ai_media)
                 self.assertFalse(home_search_acceptance)
