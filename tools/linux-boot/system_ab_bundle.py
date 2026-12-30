@@ -1,5 +1,7 @@
 """Verify a pinned System bundle for the Linux development A/B runner."""
 
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +18,16 @@ from release_system_image import verify_image
 SYSTEM_ENTRY = "nagi-system-boot-metadata.signed"
 DATA_ENTRY = "nagi-data-selection.signed"
 SIGNATURE_BYTES = 64
+
+
+@contextmanager
+def classify_media_read_errors():
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+        raise ValueError("cannot verify staged System bundle") from exc
 
 
 def verified_payload(record: bytes, domain: bytes, public_key: bytes) -> bytes:
@@ -47,11 +59,11 @@ def verify_bundle(
     source = identity.get("source") if isinstance(identity, dict) else None
     if not isinstance(source, str):
         raise ValueError("invalid System identity source")
-    if evidence(directory, source) != identity:
-        raise ValueError("bundle differs from the fixed System identity")
-    _, records = _parse_newc_records(
-        (directory / "initramfs.cpio").read_bytes(), retain_payloads={SYSTEM_ENTRY, DATA_ENTRY}
-    )
+    with classify_media_read_errors():
+        if evidence(directory, source) != identity:
+            raise ValueError("bundle differs from the fixed System identity")
+        archive = (directory / "initramfs.cpio").read_bytes()
+    _, records = _parse_newc_records(archive, retain_payloads={SYSTEM_ENTRY, DATA_ENTRY})
     metadata = [data for name, _, data in records if name == SYSTEM_ENTRY]
     selection = [data for name, _, data in records if name == DATA_ENTRY]
     if len(metadata) != 1 or len(selection) != 1:
@@ -60,5 +72,6 @@ def verify_bundle(
     data_selection = verified_payload(selection[0], SELECTION_DOMAIN, public_key)
     if data_selection != expected_data_selection:
         raise ValueError("bundle does not select the same Data")
-    verify_image(directory / "system.raw", system_metadata)
+    with classify_media_read_errors():
+        verify_image(directory / "system.raw", system_metadata)
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

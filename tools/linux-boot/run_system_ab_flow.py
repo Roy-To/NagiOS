@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from uuid import UUID
 
 from build_system_ab_pair import SystemPair, build_pair
@@ -55,6 +56,16 @@ def identity_assessment(pair: SystemPair) -> dict:
     }
 
 
+def publish_receipt(path: Path, receipt: dict) -> None:
+    """Expose a receipt at its final name only after the entire JSON is written."""
+    with TemporaryDirectory(
+        dir=path.parent, prefix=".receipt-", ignore_cleanup_errors=True,
+    ) as directory:
+        staged = Path(directory) / path.name
+        staged.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        staged.replace(path)
+
+
 def write_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
                   error: Exception, default_reason: str, assessment: dict) -> None:
     if isinstance(error, GuestStartupFailure):
@@ -79,7 +90,7 @@ def write_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
             "last_pid1_checkpoint": getattr(error, "last_pid1_checkpoint", "none-observed"),
         },
     }
-    path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    publish_receipt(path, receipt)
 
 
 @contextmanager
@@ -258,7 +269,11 @@ def main() -> None:
                           trial_identity_generation=args.trial_identity_generation)
     runner = run_pair if args.trial_identity_generation is None else run_identity_trial_pair
     result = runner(pair, output / "run")
-    (output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    with record_failure(
+        output / "run" / "failure.json", result["sources"], result["boots"],
+        "write-result", "result-receipt-write-failed", identity_assessment(pair),
+    ):
+        publish_receipt(output / "result.json", result)
 
 
 if __name__ == "__main__":

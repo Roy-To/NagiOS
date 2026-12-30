@@ -18,7 +18,9 @@ from build_system_ab_pair import (
     SystemPair, build_pair, check_shared_system_packages, read_identity_inputs, shared_app_inputs,
 )
 from main_image_evidence import BUNDLE_FILES, evidence
-from run_system_ab_flow import WITNESS, WITNESS_PATH, main, run_identity_trial_pair, run_pair
+from run_system_ab_flow import (
+    WITNESS, WITNESS_PATH, main, publish_receipt, run_identity_trial_pair, run_pair,
+)
 from run_system_ab_guest import DESKTOP_READY, GuestStartupFailure, observe_guest, wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
@@ -56,6 +58,78 @@ class SystemABCommandTest(unittest.TestCase):
             "failure": {
                 "phase": "build-pair",
                 "reason": "system-pair-build-failed",
+                "last_pid1_checkpoint": "none-observed",
+            },
+        })
+
+    def test_receipt_stays_at_its_last_complete_value_until_replacement(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        receipt = root / "failure.json"
+        publish_receipt(receipt, {"phase": "stage-update"})
+        original = receipt.read_bytes()
+        error = OSError(errno.EIO, "synthetic publication failure")
+
+        with patch.object(Path, "replace", autospec=True, side_effect=error):
+            with self.assertRaises(OSError) as raised:
+                publish_receipt(receipt, {"phase": "write-result"})
+        self.assertIs(raised.exception, error)
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertEqual(list(root.iterdir()), [receipt])
+
+        publish_receipt(receipt, {"phase": "write-result"})
+        self.assertEqual(json.loads(receipt.read_bytes()), {"phase": "write-result"})
+        self.assertEqual(list(root.iterdir()), [receipt])
+
+    def test_result_write_failure_keeps_only_the_bounded_failure_receipt(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source_a, source_b = "a" * 40, "b" * 40
+        pair = SystemPair(
+            a=root / "a", b=root / "b",
+            a_identity={"source": source_a}, b_identity={"source": source_b},
+            public_key=b"", data_selection=b"", data=root / "data",
+            identity_sha256={"executable": "c" * 64},
+        )
+        output = root / "output"
+        arguments = [
+            str(pair.a), source_a, str(pair.b), source_b,
+            str(root / "assets"), str(output),
+        ]
+        complete_boot = {"phase": "initial-a", "outcome": "ready", "slot": "A", "trial": False}
+        result = {"sources": [source_a, source_b], "boots": [complete_boot], "slots": ["A"]}
+        failure = OSError(errno.ENOSPC, "synthetic private path")
+        original_write = Path.write_text
+
+        def partial_write(path, text, *args, **kwargs):
+            if path.name == "result.json":
+                original_write(path, text[:10], *args, **kwargs)
+                raise failure
+            return original_write(path, text, *args, **kwargs)
+
+        with (
+            patch("sys.argv", ["run_system_ab_flow.py", *arguments]),
+            patch("run_system_ab_flow.subprocess.check_output",
+                  side_effect=[source_a, "", source_b, ""]),
+            patch("run_system_ab_flow.build_pair", return_value=pair),
+            patch("run_system_ab_flow.run_pair", return_value=result),
+            patch.object(Path, "write_text", autospec=True, side_effect=partial_write),
+        ):
+            with self.assertRaises(OSError) as raised:
+                main()
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual({entry.name for entry in output.iterdir()}, {"run"})
+        receipt = (output / "run" / "failure.json").read_text(encoding="utf-8")
+        self.assertNotIn("synthetic private path", receipt)
+        self.assertEqual(json.loads(receipt), {
+            "scope": "development_system_ab",
+            "assessment": "system_switch_rollback_and_data_only",
+            "shared_a_identity_sha256": pair.identity_sha256,
+            "release_accepted": False,
+            "sources": [source_a, source_b],
+            "boots": [complete_boot],
+            "failure": {
+                "phase": "write-result",
+                "reason": "result-receipt-write-failed",
                 "last_pid1_checkpoint": "none-observed",
             },
         })
@@ -974,6 +1048,76 @@ class SystemABBundleTest(unittest.TestCase):
             with update.boot():
                 self.fail("invalid confirmed identity was selected")
         self.assertEqual(update.state.read(), selected)
+
+    def test_trial_system_read_error_requires_a_verified_confirmed_medium(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        original_data = data.stat()
+        with update.boot() as initial:
+            pass
+        update.stage_update(b, pin_b)
+        selected = update.state.read()
+        trial_image = update._path(selected.trial.bundle.receipt_digest) / "system.raw"
+        confirmed_image = initial.system / "system.raw"
+        errors = {trial_image: errno.EACCES}
+        open_path = Path.open
+
+        def open_with_fault(path, *args, **kwargs):
+            if path in errors:
+                raise OSError(errors[path], "synthetic System medium read failure", path)
+            return open_path(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_with_fault):
+            with self.assertRaises(PermissionError) as access_denied:
+                with update.boot():
+                    self.fail("an inaccessible trial System was selected")
+            self.assertEqual(access_denied.exception.filename, trial_image)
+            self.assertEqual(update.state.read(), selected)
+
+            errors.update({trial_image: errno.EIO, confirmed_image: errno.EIO})
+            with self.assertRaisesRegex(ValueError, "cannot verify staged System bundle") as broken:
+                with update.boot():
+                    self.fail("an unreadable confirmed System was selected")
+            self.assertEqual(broken.exception.__cause__.filename, confirmed_image)
+            self.assertEqual(update.state.read(), selected)
+
+            del errors[confirmed_image]
+            with update.boot() as recovered:
+                self.assertEqual(recovered, replace(initial, rejected_trial=True))
+
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        self.assertIsNone(reopened.state.read().trial)
+        with reopened.boot() as confirmed:
+            self.assertEqual(confirmed, initial)
+            reopened_data = confirmed.data.stat()
+            self.assertEqual(
+                (reopened_data.st_dev, reopened_data.st_ino),
+                (original_data.st_dev, original_data.st_ino),
+            )
+            self.assertEqual(confirmed.data.read_bytes(), b"current Data")
+
+    def test_verifier_workspace_io_error_preserves_the_trial_for_retry(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        update.stage_update(b, pin_b)
+        selected = update.state.read()
+        error = OSError(errno.EIO, "synthetic verifier workspace failure")
+
+        with patch("system_ab_bundle.verified_payload", side_effect=error) as verify:
+            with self.assertRaises(OSError) as caught:
+                with update.boot():
+                    self.fail("a System was selected despite an unavailable verifier")
+        self.assertIs(caught.exception, error)
+        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(update.state.read(), selected)
+
+        with update.boot() as trial:
+            self.assertEqual(trial.bundle, selected.trial.bundle)
+            self.assertIsNotNone(trial.attempt)
 
     def test_reopen_rejects_a_modified_staged_system(self):
         a, pin_a = self.bundle("A")
