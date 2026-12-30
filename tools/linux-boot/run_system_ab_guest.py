@@ -1,6 +1,7 @@
 """Observe readiness of one selected System bundle over a fresh serial log."""
 
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -8,8 +9,11 @@ from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_REA
 from system_ab_update import BootHealth, BootPlan
 
 
+OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.IGNORECASE)
+
+
 class GuestStartupFailure(RuntimeError):
-    """PID 1 failure or kernel panic was reported in this boot's serial log."""
+    """A Linux startup failure was reported in this boot's serial log."""
 
 
 def guest_argv(plan: BootPlan) -> list[str]:
@@ -22,11 +26,13 @@ def guest_argv(plan: BootPlan) -> list[str]:
     return argv
 
 
-def reject_startup_failure(lines: list[str]) -> None:
+def reject_startup_failure(serial_text: str) -> None:
     for marker in FAILURE_MARKERS:
-        if any(marker in line for line in lines):
+        if marker in serial_text:
             # Preserve the fixed marker, without forwarding the raw serial line.
             raise GuestStartupFailure(f"System trial reported a Linux startup failure ({marker!r})")
+    if OOM.search(serial_text):
+        raise GuestStartupFailure("System trial reported a Linux startup failure (out of memory)")
 
 
 def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
@@ -36,8 +42,8 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
         complete_lines = []
         if serial.exists():
             content = serial.read_text(encoding="utf-8", errors="replace")
+            reject_startup_failure(content)
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
-        reject_startup_failure(complete_lines)
         if exited:
             raise RuntimeError("System trial QEMU exited before readiness")
         if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
@@ -79,7 +85,7 @@ def observe_guest(
                 failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
         exit_code = reap_guest(process)
-    reject_startup_failure(serial.read_text(encoding="utf-8", errors="replace").split("\n"))
+    reject_startup_failure(serial.read_text(encoding="utf-8", errors="replace"))
     if exit_code != 0:
         raise RuntimeError("System trial QEMU did not exit successfully after readiness")
     if commit_ready and plan.attempt is not None:

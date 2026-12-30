@@ -56,10 +56,22 @@ class SystemABGuestTest(unittest.TestCase):
                 self.assertEqual(str(caught.exception),
                                  f"System trial reported a Linux startup failure ({marker!r})")
 
+    def test_guest_oom_before_reap_is_not_readiness(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for failure in ("Out of memory: Killed process", "oom-kill:", "OOM_REAPER:"):
+            with self.subTest(failure=failure):
+                serial.write_text(f"{DESKTOP_READY}\n{failure} synthetic detail",
+                                  encoding="utf-8")
+                with self.assertRaisesRegex(GuestStartupFailure, "out of memory"):
+                    wait_for_ready(process, serial, timeout=1)
+
     def test_startup_failure_during_reap_prevents_health_confirmation(self):
         for label, failure in (
             ("pid1", "nagi-init: startup failed\n"),
             ("panic", "Kernel panic - not syncing: synthetic trace"),
+            ("oom", "Out of memory: Killed process"),
         ):
             with self.subTest(label=label):
                 directory = self.root / label
