@@ -4,6 +4,13 @@ use std::sync::Arc;
 
 use crate::{ResolutionError, SessionLeaseRevalidationHandle};
 
+/// Separates loss of the originating Session from a live broker refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalAiAdmissionError<E> {
+    Session(ResolutionError),
+    Broker(E),
+}
+
 /// Retains the exact trusted Desktop lease from request admission through
 /// reply delivery. The broker still owns request correlation, the child
 /// identity, and transport. This binding carries no AI grant.
@@ -13,21 +20,23 @@ pub struct LocalAiRequestSession {
 }
 
 impl LocalAiRequestSession {
-    /// Check the originating Session and run the broker's bounded admission
-    /// effect. Keep model loading, engine waits, and child reap outside it.
-    pub fn accept<R>(
+    /// Issue a binding only after the broker admits the request under the
+    /// originating live Session. Keep model loading, engine waits, and child
+    /// reap outside this bounded admission effect.
+    pub fn accept<R, E>(
         session: &Arc<SessionLeaseRevalidationHandle>,
-        admit: impl FnOnce() -> R,
-    ) -> Result<(Self, R), ResolutionError> {
-        session.with_live_session_effect(|| {
-            let result = admit();
-            (
-                Self {
-                    session: Arc::clone(session),
-                },
-                result,
-            )
-        })
+        admit: impl FnOnce() -> Result<R, E>,
+    ) -> Result<(Self, R), LocalAiAdmissionError<E>> {
+        let result = session
+            .with_live_session_effect(admit)
+            .map_err(LocalAiAdmissionError::Session)?
+            .map_err(LocalAiAdmissionError::Broker)?;
+        Ok((
+            Self {
+                session: Arc::clone(session),
+            },
+            result,
+        ))
     }
 
     /// Recheck the originating Desktop after model verification and before

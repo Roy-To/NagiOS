@@ -2463,7 +2463,7 @@ fn principal_mapping_fails_closed_and_never_grants_by_identifier_alone() {
 
 #[test]
 fn local_ai_reply_requires_the_original_live_desktop_lease() {
-    use nagi_identity_session::LocalAiRequestSession;
+    use nagi_identity_session::{LocalAiAdmissionError, LocalAiRequestSession};
     use std::{cell::Cell, sync::Arc};
 
     let (mut service, clock) = new_service(SharedStore::default(), TestCleaner::default());
@@ -2508,15 +2508,24 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
             .revalidation_handle()
             .unwrap(),
     );
+    // A live Session alone cannot produce a spawn or reply binding.
+    assert!(matches!(
+        LocalAiRequestSession::accept(&lease, || Err::<(), _>("broker occupied")),
+        Err(LocalAiAdmissionError::Broker("broker occupied"))
+    ));
     let calls = Cell::new(0);
-    let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(1)).unwrap();
+    let admit = |value| {
+        calls.set(value);
+        Ok::<_, ()>(())
+    };
+    let (request, ()) = LocalAiRequestSession::accept(&lease, || admit(1)).unwrap();
     assert_eq!(
         request.deliver(&other_lease, || calls.set(99)),
         Err(ResolutionError::Denied)
     );
     assert_eq!(calls.get(), 1);
 
-    let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(2)).unwrap();
+    let (request, ()) = LocalAiRequestSession::accept(&lease, || admit(2)).unwrap();
     assert_eq!(request.revalidate_before_spawn(&Arc::clone(&lease)), Ok(()));
     assert_eq!(
         request.revalidate_before_spawn(&other_lease),
@@ -2527,9 +2536,9 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
         Ok(())
     );
 
-    let (request, ()) = LocalAiRequestSession::accept(&lease, || calls.set(4)).unwrap();
-    let (late_reply, ()) = LocalAiRequestSession::accept(&lease, || {}).unwrap();
-    let (expiring, ()) = LocalAiRequestSession::accept(&other_lease, || calls.set(5)).unwrap();
+    let (request, ()) = LocalAiRequestSession::accept(&lease, || admit(4)).unwrap();
+    let (late_reply, ()) = LocalAiRequestSession::accept(&lease, || Ok::<_, ()>(())).unwrap();
+    let (expiring, ()) = LocalAiRequestSession::accept(&other_lease, || admit(5)).unwrap();
     assert_eq!(
         service.end_session(&caller, &session_id),
         Ok(EndSessionResult::Ended)
@@ -2543,8 +2552,8 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
         Err(ResolutionError::Ended)
     );
     assert!(matches!(
-        LocalAiRequestSession::accept(&lease, || calls.set(99)),
-        Err(ResolutionError::Ended)
+        LocalAiRequestSession::accept(&lease, || admit(99)),
+        Err(LocalAiAdmissionError::Session(ResolutionError::Ended))
     ));
 
     service
@@ -2572,7 +2581,7 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
         Err(ResolutionError::Denied)
     );
     assert_eq!(calls.get(), 5);
-    let (new_request, ()) = LocalAiRequestSession::accept(&new_lease, || {}).unwrap();
+    let (new_request, ()) = LocalAiRequestSession::accept(&new_lease, || Ok::<_, ()>(())).unwrap();
     assert_eq!(new_request.deliver(&new_lease, || calls.set(6)), Ok(()));
 
     clock.set(200);
