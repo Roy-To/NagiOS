@@ -307,6 +307,14 @@ class LocalAiRunTests(unittest.TestCase):
             (phase + failed, "unknown", None),
             (accepted + exited.rstrip("\n") + " worker_checkpoint=generating\n" + failed,
              "worker_exited", "generating"),
+            (accepted + phase.replace("worker_descriptors", "media_revalidation_deadline") + failed,
+             "media_revalidation_deadline", None),
+            (accepted + phase.replace("worker_descriptors", "worker_launch_deadline") + failed,
+             "worker_launch_deadline", None),
+            (accepted + phase.replace("worker_descriptors", "worker_exchange_deadline").rstrip("\n")
+             + " worker_checkpoint=loading_model\n" + failed, "worker_exchange_deadline", "loading_model"),
+            (accepted + phase.replace("worker_descriptors", "request_deadline") + failed,
+             "request_deadline", None),
         )
         for index, (serial, expected, checkpoint) in enumerate(cases):
             with self.subTest(expected=expected, index=index):
@@ -332,7 +340,7 @@ class LocalAiRunTests(unittest.TestCase):
                 self.assertEqual(result["error"], "Home request failed")
                 self.assertNotIn("private text", (output / "result.json").read_text())
 
-    def test_worker_exit_preserves_only_the_correlated_fixed_checkpoint(self):
+    def test_worker_failure_preserves_only_the_correlated_fixed_checkpoint(self):
         guest = Mock()
         guest.process.poll.return_value = None
         guest.serial = self.bundle / "serial.log"
@@ -346,6 +354,10 @@ class LocalAiRunTests(unittest.TestCase):
             ("worker_exited", 1, "untrusted_raw_detail", "worker_exited", None),
             ("worker_exited", 2, "loading_model", "unknown", None),
             ("model_memory", 1, "generating", "model_memory", None),
+            ("worker_exchange_deadline", 1, "checking_model", "worker_exchange_deadline", "checking_model"),
+            ("worker_exchange_deadline", 1, "untrusted_raw_detail", "worker_exchange_deadline", None),
+            ("worker_exchange_deadline", 2, "generating", "unknown", None),
+            ("worker_launch_deadline", 1, "generating", "worker_launch_deadline", None),
         ]
         for reason, attempt, checkpoint, stage, expected in cases:
             with self.subTest(reason=reason, attempt=attempt, checkpoint=checkpoint):
