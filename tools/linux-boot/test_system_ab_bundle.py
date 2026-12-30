@@ -1,4 +1,5 @@
 from dataclasses import replace
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -480,6 +481,91 @@ class SystemABBundleTest(unittest.TestCase):
             self.assertEqual(recovered.bundle.slot, "A")
             self.assertTrue(recovered.rejected_trial)
         self.assertIsNone(update.state.read().trial)
+
+    def test_invalid_trial_identity_recovers_confirmed_system_on_same_data(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        before_data = data.stat()
+        with update.boot() as first:
+            pass
+        update.stage_update(b, pin_b)
+        trial = update.state.read().trial
+        identity = update._path(trial.bundle.receipt_digest) / "identity.json"
+        identity.chmod(0o600)
+        identity.write_text("{}", encoding="utf-8")
+
+        with update.boot() as recovered:
+            self.assertEqual(recovered, replace(first, rejected_trial=True))
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        with reopened.boot() as confirmed:
+            self.assertEqual(confirmed, first)
+            self.assertEqual(confirmed.data.read_bytes(), b"current Data")
+            current_data = confirmed.data.stat()
+            self.assertEqual(
+                (current_data.st_dev, current_data.st_ino),
+                (before_data.st_dev, before_data.st_ino),
+            )
+        self.assertIsNone(reopened.state.read().trial)
+
+    def test_trial_identity_io_error_recovers_only_after_confirmed_verifies(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        before_data = data.stat()
+        with update.boot() as first:
+            pass
+        update.stage_update(b, pin_b)
+        selected = update.state.read()
+        trial_identity = update._path(selected.trial.bundle.receipt_digest) / "identity.json"
+        confirmed_identity = first.system / "identity.json"
+        unreadable = {trial_identity, confirmed_identity}
+        read_text = Path.read_text
+
+        def read_with_fault(path, *args, **kwargs):
+            if path in unreadable:
+                raise OSError(errno.EIO, "synthetic staged identity read failure", path)
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_with_fault):
+            with self.assertRaisesRegex(
+                ValueError, "cannot read staged System identity"
+            ) as failure:
+                with update.boot():
+                    self.fail("an unreadable confirmed System was selected")
+            self.assertEqual(failure.exception.__cause__.filename, confirmed_identity)
+            self.assertEqual(update.state.read(), selected)
+
+            unreadable.remove(confirmed_identity)
+            with update.boot() as recovered:
+                self.assertEqual(recovered, replace(first, rejected_trial=True))
+
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        self.assertIsNone(reopened.state.read().trial)
+        with reopened.boot() as confirmed:
+            self.assertEqual(confirmed, first)
+            self.assertEqual(confirmed.data.read_bytes(), b"current Data")
+            current_data = confirmed.data.stat()
+            self.assertEqual(
+                (current_data.st_dev, current_data.st_ino),
+                (before_data.st_dev, before_data.st_ino),
+            )
+
+    def test_reopen_rejects_an_invalid_confirmed_identity(self):
+        a, pin_a = self.bundle("A")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        selected = update.state.read()
+        identity = update._path(selected.confirmed.receipt_digest) / "identity.json"
+        identity.chmod(0o600)
+        identity.write_text('{"source": 3}', encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "invalid System identity"):
+            with update.boot():
+                self.fail("invalid confirmed identity was selected")
+        self.assertEqual(update.state.read(), selected)
 
     def test_reopen_rejects_a_modified_staged_system(self):
         a, pin_a = self.bundle("A")

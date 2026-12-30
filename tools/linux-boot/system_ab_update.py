@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import json
 import os
 from pathlib import Path
@@ -60,7 +61,12 @@ class SystemUpdate:
 
     def _verify_staged(self, digest: str) -> Path:
         path = self._path(digest)
-        identity = json.loads((path / "identity.json").read_text(encoding="utf-8"))
+        try:
+            identity = json.loads((path / "identity.json").read_text(encoding="utf-8"))
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            raise ValueError("cannot read staged System identity") from exc
         if self._verify(path, identity) != digest:
             raise ValueError("staged System bundle differs from the stored selection")
         return path
