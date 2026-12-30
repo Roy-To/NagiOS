@@ -1,4 +1,5 @@
 from dataclasses import replace
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -9,12 +10,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 from build_main_image import (
-    APPS, SELECTION_DOMAIN, SYSTEM_DOMAIN, BuiltinAppFixture, Signer, newc, prepare_data_fixture,
+    APPS, CATALOG_DOMAIN, IDENTITY_EXECUTABLE, SELECTION_DOMAIN, SYSTEM_DOMAIN,
+    BootIdentityFixture, BuiltinAppFixture, Signer, newc, prepare_data_fixture,
 )
-from build_system_ab_pair import build_pair, check_shared_system_packages, shared_app_inputs
+from build_system_ab_pair import (
+    build_pair, check_shared_system_packages, read_identity_inputs, shared_app_inputs,
+)
 from main_image_evidence import BUNDLE_FILES, evidence
-from run_system_ab_flow import WITNESS, WITNESS_PATH, run_pair
-from run_system_ab_guest import GuestStartupFailure, wait_for_ready
+from run_system_ab_flow import WITNESS, WITNESS_PATH, run_identity_trial_pair, run_pair
+from run_system_ab_guest import DESKTOP_READY, GuestStartupFailure, observe_guest, wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
 from system_ab_update import BootHealth, SystemUpdate
@@ -90,14 +94,177 @@ class SystemABBundleTest(unittest.TestCase):
 
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
+    def test_shared_identity_must_match_the_signed_catalog_and_packaged_bytes(self):
+        bundle = self.root / "system"
+        bundle.mkdir()
+        work = self.root / "work"
+        work.mkdir()
+        executable = b"test Identity"
+        identity = work / IDENTITY_EXECUTABLE
+        identity.write_bytes(executable)
+        image = bundle / "system.raw"
+        with image.open("xb") as stream:
+            stream.truncate(8 * 1024 * 1024)
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", image], check=True, capture_output=True)
+        subprocess.run(
+            ["debugfs", "-w", "-R", f"write {IDENTITY_EXECUTABLE} /{IDENTITY_EXECUTABLE}", image],
+            cwd=work, check=True, capture_output=True,
+        )
+        package = b"test signed package bytes"
+        (work / "identity.xapp").write_bytes(package)
+        package_path = f"package-store/package-{hashlib.sha256(package).hexdigest()}.xapp"
+        descriptor = {"executable": {"expected_sha256": hashlib.sha256(executable).hexdigest()}}
+        preimage = json.dumps({"descriptor_json": json.dumps(descriptor)}).encode()
+        catalog = preimage + self.signer.sign(CATALOG_DOMAIN + preimage)
+
+        def write_archive(signed_catalog, signed_package):
+            (bundle / "initramfs.cpio").write_bytes(newc([
+                ("init", 0o100755, b"synthetic init"),
+                ("catalog.bin", 0o100600, signed_catalog),
+                (package_path, 0o100600, signed_package),
+            ], {}))
+
+        write_archive(catalog, package)
+        self.assertEqual(read_identity_inputs(bundle, work, self.signer.public),
+                         BootIdentityFixture(executable, package, catalog))
+        write_archive(catalog, b"different signed package")
+        with self.assertRaisesRegex(ValueError, "exact Identity package"):
+            read_identity_inputs(bundle, work, self.signer.public)
+        write_archive(catalog + b"x", package)
+        with self.assertRaisesRegex(ValueError, "signature did not verify"):
+            read_identity_inputs(bundle, work, self.signer.public)
+
+        descriptor["executable"]["expected_sha256"] = "0" * 64
+        preimage = json.dumps({"descriptor_json": json.dumps(descriptor)}).encode()
+        write_archive(preimage + self.signer.sign(CATALOG_DOMAIN + preimage), package)
+        with self.assertRaisesRegex(ValueError, "executable differs"):
+            read_identity_inputs(bundle, work, self.signer.public)
+
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
+    def test_trial_pair_requires_new_signed_generation_and_identity(self):
+        repo = Path(__file__).resolve().parents[2]
+        expected_apps = {
+            name: BuiltinAppFixture(name.encode("ascii"), "0" * 64) for name, *_ in APPS
+        }
+
+        def fixture(executable, package, generation):
+            descriptor = {"generation": generation}
+            payload = json.dumps({"descriptor_json": json.dumps(descriptor)}).encode()
+            return BootIdentityFixture(executable, package, payload + self.signer.sign(CATALOG_DOMAIN + payload))
+
+        for label, generation, elf, package, expected_error in (
+            ("valid", 3, b"ELF B", b"package B", None),
+            ("older", 1, b"ELF B", b"package B", "generation"),
+            ("unexpected", 4, b"ELF B", b"package B", "generation"),
+            ("same-elf", 3, b"ELF A", b"package B", "Identity payload"),
+            ("same-package", 3, b"ELF B", b"package A", "Identity payload"),
+        ):
+            with self.subTest(label=label):
+                self.signer = Signer()
+                self.addCleanup(self.signer.close)
+                confirmed = fixture(b"ELF A", b"package A", 2)
+                trial = fixture(elf, package, generation)
+                fixtures = []
+
+                def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None,
+                                  shared_apps=None, shared_identity=None, trial_identity_generation=None):
+                    self.assertIs(shared_signer, self.signer)
+                    self.assertIsNone(shared_identity)
+                    self.assertEqual(trial_identity_generation, 3 if fixtures else None)
+                    self.assertEqual(data_fixture, fixtures[0] if fixtures else None)
+                    self.assertEqual(shared_apps, expected_apps if fixtures else None)
+                    output.mkdir()
+                    data = prepare_data_fixture(output / "data-template.raw", shared_signer, data_fixture)
+                    fixtures.append(data)
+                    self.bundle(output, data_fixture=data)
+                    return data
+
+                output = self.root / label
+                with (patch("build_system_ab_pair.Signer", return_value=self.signer),
+                      patch("build_system_ab_pair.build", side_effect=build_fixture),
+                      patch("build_system_ab_pair.check_shared_system_packages"),
+                      patch("build_system_ab_pair.shared_app_inputs", return_value=expected_apps),
+                      patch("build_system_ab_pair.read_identity_inputs", side_effect=[confirmed, trial])):
+                    if expected_error is not None:
+                        with self.assertRaisesRegex(ValueError, expected_error):
+                            build_pair(repo, self.source, repo, self.source, self.root, output,
+                                       trial_identity_generation=3)
+                        self.assertFalse((output / "data.raw").exists())
+                        continue
+                    pair = build_pair(repo, self.source, repo, self.source, self.root, output,
+                                      trial_identity_generation=3)
+                self.assertEqual(pair.data.read_bytes(), fixtures[0].template.read_bytes())
+                self.assertEqual(pair.trial_identity.a_generation, 2)
+                self.assertEqual(pair.trial_identity.b_generation, 3)
+                self.assertEqual(pair.trial_identity.b_sha256["executable"], hashlib.sha256(elf).hexdigest())
+                with self.assertRaisesRegex(ValueError, "first-stage"):
+                    run_pair(pair, self.root / "must-not-boot")
+                self.assertFalse((self.root / "must-not-boot").exists())
+                self.check_trial_guest_flow(pair)
+
+    def check_trial_guest_flow(self, pair):
+        seen = []
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+
+        def simulated_observer(plan, directory, *, commit_ready, projected_trial):
+            expected = projected_trial.expected_readback
+            seen.append((directory.name, plan.journal_attempt, expected, plan.data))
+
+            def launch(_argv, *, cwd, **_options):
+                serial = DESKTOP_READY + "\n"
+                if expected and not (omit_retry and directory.name == "healthy-b-retry"):
+                    serial += expected + "\n"
+                (cwd / "serial.log").write_text(serial, encoding="utf-8")
+                return process
+
+            with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                return observe_guest(plan, directory, commit_ready=commit_ready,
+                                     projected_trial=projected_trial)
+
+        pristine = self.root / "trial-pristine.raw"
+        shutil.copyfile(pair.data, pristine)
+        omit_retry = False
+        with patch("run_system_ab_flow.observe_guest", side_effect=simulated_observer):
+            result = run_identity_trial_pair(pair, self.root / "trial-run")
+        self.assertEqual(result["slots"], ["A", "B", "A", "B", "B"])
+        self.assertEqual(result["assessment"], "system_switch_rollback_with_trial_identity_readback")
+        self.assertEqual(result["identity_catalog_generations"], [2, 3])
+        self.assertFalse(result["release_accepted"])
+        self.assertEqual(len(set(result["synthetic_witness_sha256"])), 1)
+        first, unconfirmed, fallback, retry, confirmed = seen
+        self.assertEqual(first[1:3], (None, None))
+        self.assertEqual(fallback[1:3], (None, None))
+        self.assertNotEqual(unconfirmed[1], retry[1])
+        self.assertEqual(retry[1], confirmed[1])
+        self.assertEqual(retry[2].replace(" mode=trial ", " mode=confirmed "), confirmed[2])
+        self.assertEqual({item[3] for item in seen}, {pair.data.resolve()})
+        self.assertEqual(result["boots"][-1]["c3_journal_attempt"], str(retry[1]))
+
+        omit_retry = True
+        failed = self.root / "trial-without-readback"
+        with patch("run_system_ab_flow.observe_guest", side_effect=simulated_observer):
+            with self.assertRaisesRegex(GuestStartupFailure, "exact C3 journal readback"):
+                run_identity_trial_pair(replace(pair, data=pristine), failed)
+        state = SystemUpdate(failed / "system-store", pristine, pair.public_key, pair.data_selection)
+        self.assertEqual(state.state.read().confirmed.slot, "A")
+        with state.boot() as fallback:
+            self.assertEqual(fallback.bundle.slot, "A")
+            self.assertIsNone(fallback.journal_attempt)
+
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
     def test_pair_shares_the_signer_and_real_ext4_data_template(self):
         generated = []
+        expected_identity = BootIdentityFixture(b"test ELF", b"test package", b"test catalog")
         expected_apps = {
             name: BuiltinAppFixture(name.encode("ascii"), "0" * 64) for name, *_ in APPS
         }
 
         def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None,
-                          shared_apps=None):
+                          shared_apps=None, shared_identity=None, trial_identity_generation=None):
+            self.assertIsNone(trial_identity_generation)
+            self.assertIs(shared_identity, expected_identity if generated else None)
             self.assertEqual(shared_apps, expected_apps if generated else None)
             self.assertIs(shared_signer, self.signer)
             self.assertEqual(data_fixture, generated[0] if generated else None)
@@ -110,7 +277,9 @@ class SystemABBundleTest(unittest.TestCase):
         with patch("build_system_ab_pair.Signer", return_value=self.signer), \
                 patch("build_system_ab_pair.build", side_effect=build_fixture), \
                 patch("build_system_ab_pair.check_shared_system_packages"), \
-                patch("build_system_ab_pair.shared_app_inputs", return_value=expected_apps):
+                patch("build_system_ab_pair.shared_app_inputs", return_value=expected_apps), \
+                patch("build_system_ab_pair.read_identity_inputs",
+                      return_value=expected_identity):
             repo = Path(__file__).resolve().parents[2]
             pair = build_pair(repo, self.source, repo, self.source, self.root, self.root / "pair")
         self.assertFalse(self.signer.directory.exists())
@@ -157,6 +326,12 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertEqual(len(set(receipt["synthetic_witness_sha256"])), 1)
 
         self.assertFalse(receipt["release_accepted"])
+        self.assertEqual(receipt["assessment"], "system_switch_rollback_and_data_only")
+        self.assertEqual(receipt["shared_a_identity_sha256"], {
+            "executable": hashlib.sha256(expected_identity.executable).hexdigest(),
+            "signed_package": hashlib.sha256(expected_identity.signed_package).hexdigest(),
+            "signed_catalog": hashlib.sha256(expected_identity.signed_catalog).hexdigest(),
+        })
         initial, unconfirmed, recovered, healthy, stable = receipt["boots"]
         self.assertEqual([boot["phase"] for boot in receipt["boots"]], [
             "initial-a", "unconfirmed-b", "fallback-a", "healthy-b-retry", "confirmed-b",
@@ -174,7 +349,12 @@ class SystemABBundleTest(unittest.TestCase):
         failed_trial_data = self.root / "failed-trial-data.raw"
         shutil.copyfile(pair.a / "data-template.raw", failed_trial_data)
         observed_failure = self.root / "startup-failed.log"
-        observed_failure.write_text("nagi-init: startup failed\n", encoding="utf-8")
+        observed_failure.write_text(
+            "nagi-init: devtmpfs mounted before service startup\n"
+            "nagi-init: package-store restore/admission unavailable (fixture detail)\n"
+            "nagi-init: startup failed\n",
+            encoding="utf-8",
+        )
         process = Mock()
         process.poll.return_value = 1
 
@@ -191,6 +371,58 @@ class SystemABBundleTest(unittest.TestCase):
                 run_pair(replace(pair, data=failed_trial_data), self.root / "failed-trial-run")
         self.assertEqual(attempted, [("A", True), ("B", False)])
         self.assertEqual(unconfirmed["outcome"], "readiness-withheld")
+        receipt_text = (self.root / "failed-trial-run" / "failure.json").read_text()
+        self.assertNotIn("fixture detail", receipt_text)
+        self.assertEqual(json.loads(receipt_text), {
+            "scope": "development_system_ab",
+            "assessment": "system_switch_rollback_and_data_only",
+            "shared_a_identity_sha256": pair.identity_sha256,
+            "release_accepted": False,
+            "sources": receipt["sources"],
+            "boots": [receipt["boots"][0]],
+            "failure": {
+                "phase": "unconfirmed-b",
+                "reason": "pid1:package-store-restore",
+                "last_pid1_checkpoint": "devtmpfs-mounted",
+            },
+        })
+
+        post_ready_data = self.root / "post-ready-data.raw"
+        shutil.copyfile(pair.a / "data-template.raw", post_ready_data)
+        attempted.clear()
+        stopped = Mock()
+        stopped.poll.return_value = None
+        stopped.wait.return_value = 7
+
+        def launch_trial(_argv, *, cwd, **_options):
+            (cwd / "serial.log").write_text(
+                "nagi-init: boot service package verified generation=fixture detail\n"
+                f"{DESKTOP_READY}\n", encoding="utf-8",
+            )
+            return stopped
+
+        def fail_after_ready(plan, directory, *, commit_ready):
+            attempted.append((plan.bundle.slot, commit_ready))
+            if plan.attempt is not None:
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch_trial):
+                    return observe_guest(plan, directory, commit_ready=commit_ready)
+            return observe(plan, directory, commit_ready=commit_ready)
+
+        post_ready_run = self.root / "post-ready-run"
+        with patch("run_system_ab_flow.observe_guest", side_effect=fail_after_ready):
+            with self.assertRaisesRegex(RuntimeError, "QEMU did not exit successfully"):
+                run_pair(replace(pair, data=post_ready_data), post_ready_run)
+        stopped.wait.assert_called_once_with(timeout=20)
+        self.assertEqual(attempted, [("A", True), ("B", False)])
+        post_ready_text = (post_ready_run / "failure.json").read_text()
+        self.assertNotIn("fixture detail", post_ready_text)
+        post_ready_receipt = json.loads(post_ready_text)
+        self.assertEqual(post_ready_receipt["boots"], [receipt["boots"][0]])
+        self.assertEqual(post_ready_receipt["failure"], {
+            "phase": "unconfirmed-b",
+            "reason": "exit-after-readiness",
+            "last_pid1_checkpoint": "boot-service-verified",
+        })
 
         for label, failure in (("timeout", TimeoutError("readiness deadline")),
                                ("exit", RuntimeError("QEMU exited before readiness"))):
@@ -335,6 +567,25 @@ class SystemABBundleTest(unittest.TestCase):
         confirmed = reopened.run_boot(lambda plan: None)
         self.assertEqual(confirmed.bundle, healthy.bundle)
         self.assertIsNone(confirmed.attempt)
+        self.assertEqual(healthy.journal_attempt, healthy.attempt)
+        self.assertEqual(confirmed.journal_attempt, healthy.attempt)
+
+    def test_invalid_reverse_trial_preserves_confirmed_journal_attempt(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        update.stage_update(b, pin_b)
+        healthy = update.run_boot(lambda plan: BootHealth(plan.bundle, plan.attempt))
+        update.stage_update(a, pin_a)
+        trial_bundle = update.state.read().trial.bundle
+        identity = update._path(trial_bundle.receipt_digest) / "identity.json"
+        identity.unlink()
+        recovered = update.run_boot(lambda plan: None)
+        self.assertEqual(recovered.bundle, healthy.bundle)
+        self.assertIsNone(recovered.attempt)
+        self.assertEqual(recovered.journal_attempt, healthy.attempt)
+        self.assertTrue(recovered.rejected_trial)
 
     def test_failed_staged_readback_preserves_selection(self):
         a, pin_a = self.bundle("A")
@@ -363,6 +614,91 @@ class SystemABBundleTest(unittest.TestCase):
             self.assertEqual(recovered.bundle.slot, "A")
             self.assertTrue(recovered.rejected_trial)
         self.assertIsNone(update.state.read().trial)
+
+    def test_invalid_trial_identity_recovers_confirmed_system_on_same_data(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        before_data = data.stat()
+        with update.boot() as first:
+            pass
+        update.stage_update(b, pin_b)
+        trial = update.state.read().trial
+        identity = update._path(trial.bundle.receipt_digest) / "identity.json"
+        identity.chmod(0o600)
+        identity.write_text("{}", encoding="utf-8")
+
+        with update.boot() as recovered:
+            self.assertEqual(recovered, replace(first, rejected_trial=True))
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        with reopened.boot() as confirmed:
+            self.assertEqual(confirmed, first)
+            self.assertEqual(confirmed.data.read_bytes(), b"current Data")
+            current_data = confirmed.data.stat()
+            self.assertEqual(
+                (current_data.st_dev, current_data.st_ino),
+                (before_data.st_dev, before_data.st_ino),
+            )
+        self.assertIsNone(reopened.state.read().trial)
+
+    def test_trial_identity_io_error_recovers_only_after_confirmed_verifies(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        before_data = data.stat()
+        with update.boot() as first:
+            pass
+        update.stage_update(b, pin_b)
+        selected = update.state.read()
+        trial_identity = update._path(selected.trial.bundle.receipt_digest) / "identity.json"
+        confirmed_identity = first.system / "identity.json"
+        unreadable = {trial_identity, confirmed_identity}
+        read_text = Path.read_text
+
+        def read_with_fault(path, *args, **kwargs):
+            if path in unreadable:
+                raise OSError(errno.EIO, "synthetic staged identity read failure", path)
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_with_fault):
+            with self.assertRaisesRegex(
+                ValueError, "cannot read staged System identity"
+            ) as failure:
+                with update.boot():
+                    self.fail("an unreadable confirmed System was selected")
+            self.assertEqual(failure.exception.__cause__.filename, confirmed_identity)
+            self.assertEqual(update.state.read(), selected)
+
+            unreadable.remove(confirmed_identity)
+            with update.boot() as recovered:
+                self.assertEqual(recovered, replace(first, rejected_trial=True))
+
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        self.assertIsNone(reopened.state.read().trial)
+        with reopened.boot() as confirmed:
+            self.assertEqual(confirmed, first)
+            self.assertEqual(confirmed.data.read_bytes(), b"current Data")
+            current_data = confirmed.data.stat()
+            self.assertEqual(
+                (current_data.st_dev, current_data.st_ino),
+                (before_data.st_dev, before_data.st_ino),
+            )
+
+    def test_reopen_rejects_an_invalid_confirmed_identity(self):
+        a, pin_a = self.bundle("A")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        selected = update.state.read()
+        identity = update._path(selected.confirmed.receipt_digest) / "identity.json"
+        identity.chmod(0o600)
+        identity.write_text('{"source": 3}', encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "invalid System identity"):
+            with update.boot():
+                self.fail("invalid confirmed identity was selected")
+        self.assertEqual(update.state.read(), selected)
 
     def test_reopen_rejects_a_modified_staged_system(self):
         a, pin_a = self.bundle("A")

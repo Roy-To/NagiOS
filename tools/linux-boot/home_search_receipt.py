@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import struct
 import subprocess
+import sys
 
 from home_search_destinations import (
     FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
@@ -87,9 +88,88 @@ def complete(reports, identities, manifests):
             "observations": {mode: reports[mode]["observations"] for mode in MODES}}
 
 
+def complete_pinned_pair(receipts, source, workflow_source, expected_runs):
+    """Compare the public completion receipts from two separate pinned runs."""
+    from pinned_candidate_receipt import ARTIFACTS, COMMIT_ID, HOME_SEARCH_SCENARIOS
+    from run_main_image_scenarios import HOME_PUBLIC_CHECKS
+
+    if not all(COMMIT_ID.fullmatch(commit) for commit in (source, workflow_source)):
+        raise ValueError("expected full candidate and workflow commits")
+    common = {"source": source, "workflow_source": workflow_source, "state": "completed",
+              "outcome": "success", "scope": SCOPE, "guest_flows": {"home-search": True},
+              "release_accepted": False}
+    receipt_keys = {*common, "run_id", "run_attempt", "artifacts", "home_search"}
+    runs, kernels, manifests, systems, init = {}, {}, {}, {}, {}
+    for mode, scenario in HOME_SEARCH_SCENARIOS.items():
+        receipt = receipts.get(mode)
+        if (not isinstance(receipt, dict) or set(receipt) != receipt_keys
+                or not matches_observations({key: receipt[key] for key in common}, common)
+                or any(type(receipt[key]) is not int or receipt[key] < 1
+                       for key in ("run_id", "run_attempt"))):
+            raise ValueError(f"invalid pinned {mode} completion receipt")
+        if (receipt["run_id"], receipt["run_attempt"]) != expected_runs[mode]:
+            raise ValueError(f"{mode} Home run identity differs from the selected run and attempt")
+        artifacts = receipt["artifacts"]
+        if (not isinstance(artifacts, dict) or set(artifacts) != ARTIFACTS
+                or any(not isinstance(value, str) or not DIGEST.fullmatch(value)
+                       for value in artifacts.values())):
+            raise ValueError(f"invalid pinned {mode} artifact digests")
+        result = receipt["home_search"]
+        expected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
+                    "source": source, "passed": True, "release_accepted": False,
+                    "checks": dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True),
+                    "kernel_sha256": artifacts["kernel.bzImage"]}
+        if (not isinstance(result, dict) or set(result) != {*expected, "home_manifest_sha256"}
+                or not matches_observations({key: result[key] for key in expected}, expected)
+                or not isinstance(result["home_manifest_sha256"], str)
+                or not DIGEST.fullmatch(result["home_manifest_sha256"])):
+            raise ValueError(f"invalid pinned {mode} Home observations")
+        runs[mode] = {key: receipt[key] for key in ("run_id", "run_attempt")}
+        kernels[mode] = artifacts["kernel.bzImage"]
+        manifests[mode] = result["home_manifest_sha256"]
+        systems[mode] = artifacts["system.raw"]
+        init[mode] = artifacts["init"]
+    if runs["search"]["run_id"] == runs["control"]["run_id"]:
+        raise ValueError("expected two separate pinned runs")
+    if kernels["search"] != kernels["control"]:
+        raise ValueError("expected the same kernel in both Home search images")
+    if any(digests["search"] == digests["control"] for digests in (manifests, systems, init)):
+        raise ValueError("expected distinct Home manifests, PID 1 builds and System images")
+    return {"scope": SCOPE, "source": source, "workflow_source": workflow_source, "locale": "en",
+            "release_accepted": False, "runs": runs, "kernel_sha256": kernels["search"],
+            "home_manifest_sha256": manifests, "system_sha256": systems, "init_sha256": init}
+
+
+def pinned_pair_main(argv):
+    parser = argparse.ArgumentParser(description="Compare two pinned public Home completion receipts.")
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--workflow-source", required=True)
+    parser.add_argument("--search-completed", type=Path, required=True)
+    parser.add_argument("--control-completed", type=Path, required=True)
+    parser.add_argument("--search-run", type=int, nargs=2, metavar=("RUN_ID", "ATTEMPT"), required=True)
+    parser.add_argument("--control-run", type=int, nargs=2, metavar=("RUN_ID", "ATTEMPT"), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    receipts = {"search": read_json(args.search_completed), "control": read_json(args.control_completed)}
+    expected_runs = {"search": tuple(args.search_run), "control": tuple(args.control_run)}
+    result = complete_pinned_pair(receipts, args.source, args.workflow_source, expected_runs)
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(result, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
+def unique_json_fields(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("duplicate Home search JSON field")
+        values[key] = value
+    return values
+
+
 def read_json(path):
     with path.open(encoding="utf-8") as stream:
-        return json.load(stream)
+        return json.load(stream, object_pairs_hook=unique_json_fields)
 
 
 def require_system_home_manifest(bundle, expected, mode):
@@ -111,6 +191,20 @@ def require_system_home_manifest(bundle, expected, mode):
                 and package[start:end] == expected):
             return
     raise ValueError(f"{mode} System Home package manifest differs from the expected signed XAPP input")
+
+
+def require_bundle_home_manifest(bundle, mode):
+    """Require the build record and packaged Home to match the fixed manifest."""
+    manifest_dir = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
+    manifest_files = {"search": "org.nagi.home.search-dev.manifest",
+                      "control": "org.nagi.home.manifest"}
+    expected = (manifest_dir / manifest_files[mode]).read_bytes()
+    digest = hashlib.sha256(expected).hexdigest()
+    record = read_json(bundle / "build.json")
+    if not isinstance(record, dict) or record.get("home_manifest_sha256") != digest:
+        raise ValueError(f"{mode} build does not identify its Home manifest")
+    require_system_home_manifest(bundle, expected, mode)
+    return digest
 
 
 def read_capture(path: Path, label: str) -> tuple[bytes, tuple[int, int]]:
@@ -270,20 +364,13 @@ def main():
     if args.stopped_profile_data is not None and args.profile_search_captures is None:
         parser.error("stopped Profile Data requires Profile search captures")
 
-    manifest_dir = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
-    manifest_files = {"search": "org.nagi.home.search-dev.manifest",
-                      "control": "org.nagi.home.manifest"}
     manifests = {}
     identities = {}
     reports = {}
     for mode in MODES:
-        expected = (manifest_dir / manifest_files[mode]).read_bytes()
-        manifests[mode] = hashlib.sha256(expected).hexdigest()
         bundle = getattr(args, f"{mode}_bundle")
         identities[mode] = input_acceptance_preflight(bundle, args.source)
-        if read_json(bundle / "build.json").get("home_manifest_sha256") != manifests[mode]:
-            raise ValueError(f"{mode} build does not identify its Home manifest")
-        require_system_home_manifest(bundle, expected, mode)
+        manifests[mode] = require_bundle_home_manifest(bundle, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
     with_pointer = (
         "pre_click_sha256" in reports["search"]
@@ -333,4 +420,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--pinned-pair"]:
+        pinned_pair_main(sys.argv[2:])
+    else:
+        main()

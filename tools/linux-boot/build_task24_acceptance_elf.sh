@@ -17,8 +17,8 @@ Cargo resolution is locked and offline by default. Set CARGO_TARGET_DIR
 to reuse your build target.
 
 The output directory receives nagi-init and build-receipt.json.
---release enables all the same cfg flags and requires zero development
-marker occurrences in the linked ELF.
+--release requires a static PID 1 accepted by boot preparation and zero
+development marker occurrences in the linked ELF.
 Development builds include the L7 desktop shell, L9 Settings, Calendar and Files by default.
 --desktop-launcher is accepted for existing development invocations.
 --calendar is accepted for existing Calendar development invocations.
@@ -103,6 +103,10 @@ else
     features+=,linux-files-app,linux-calendar-app,linux-notes-app,linux-settings-surface
 fi
 rustc_args=()
+if [[ "$profile" == release ]]; then
+    # Only the final PID 1 executable uses the static, non-PIE relocation model.
+    rustc_args+=(-C relocation-model=static)
+fi
 for cfg in "${cfgs[@]}"; do
     rustc_args+=(--cfg "$cfg")
 done
@@ -165,7 +169,7 @@ opt_level = artifact_profile.get("opt_level")
 debug_assertions = artifact_profile.get("debug_assertions")
 data = Path(binary_artifact["executable"]).resolve(strict=True).read_bytes()
 try:
-    elf_shape = describe_init_elf(data)
+    elf_shape = describe_init_elf(data, require_static=(profile == "release"))
 except GateError as error:
     sys.exit(str(error))
 

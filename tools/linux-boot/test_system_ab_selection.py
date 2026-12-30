@@ -27,7 +27,10 @@ class SystemABSelectionTest(unittest.TestCase):
         self.assertNotEqual(retried.trial.attempt, launched.trial.attempt)
         with self.assertRaisesRegex(ValueError, "active trial boot"):
             retried.promote(self.b, launched.trial.attempt)
-        self.assertEqual(retried.promote(self.b, retried.trial.attempt), Selection(self.b))
+        self.assertEqual(
+            retried.promote(self.b, retried.trial.attempt),
+            Selection(self.b, confirmed_attempt=retried.trial.attempt),
+        )
 
     def test_promotion_requires_matching_bundle_and_started_attempt(self):
         staged = self.initial.stage(self.b)

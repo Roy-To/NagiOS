@@ -7,6 +7,7 @@ key presses, keeps a PNG of every stage and then reads the Data image itself
 on-disk text is what the user typed.
 
 Scenarios:
+  home-search-setup  save Home inputs and observe ordinary Files and Home searches.
   notes-activity  open an edited note from Home and verify its stored target.
   notes-activity-reboot  reopen the saved Activity target after booting the same Data.
   files-move  duplicate a folder, then move the copy and verify its inode on
@@ -54,6 +55,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,12 +70,25 @@ from files_trash_readback import FilesTrashReadback, compare_files_deletion, rea
 from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
 from main_image_evidence import evidence, require_boot_media
 from run_main_image_flow import (
-    DESKTOP_READY, DISPLAY_READY, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
+    DESKTOP_READY, DISPLAY_READY, FAILURE_MARKERS, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
 )
 import run_main_image_flow as flow
 from run_qemu_child import qmp_command
 
 LOGIN_DENIED = "nagi-init: release Login authentication denied"
+
+
+def guard_guest_input(
+    send: Callable[..., None], before_input: Callable[[], None] | None,
+) -> Callable[..., None]:
+    if before_input is None:
+        return send
+
+    def guarded_send(*args: str) -> None:
+        before_input()
+        send(*args)
+
+    return guarded_send
 
 
 class Scenario:
@@ -115,25 +130,27 @@ class Scenario:
             self.steps.append({"step": step, "screen": filename})
         return image
 
-    def register(self, guest: Guest) -> None:
+    def register(self, guest: Guest, *, before_input: Callable[[], None] | None = None) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
         self.shot(guest, "language", "language selection")
+        keys = guard_guest_input(guest.keys, before_input)
+        type_text = guard_guest_input(guest.type, before_input)
         if self.locale == "ja":
-            guest.keys("down")
-        guest.keys("ret")
+            keys("down")
+        keys("ret")
         guest.pause()
-        guest.type("demo")
-        guest.keys("tab")
-        guest.type(self.password)
-        guest.keys("tab")
-        guest.type(self.password)
-        guest.keys("ret")
+        type_text("demo")
+        keys("tab")
+        type_text(self.password)
+        keys("tab")
+        type_text(self.password)
+        keys("ret")
         guest.pause()
 
-    def unlock(self, guest: Guest, name: str) -> None:
+    def unlock(self, guest: Guest, name: str, *, before_input: Callable[[], None] | None = None) -> None:
         self.shot(guest, name, "Unlock")
-        guest.type(self.password)
-        guest.keys("ret")
+        guard_guest_input(guest.type, before_input)(self.password)
+        guard_guest_input(guest.keys, before_input)("ret")
         guest.wait_for(DESKTOP_READY, 120)
         self.shot(guest, f"{name}-desktop", "Desktop")
 
@@ -170,16 +187,19 @@ class Scenario:
         guest.process.wait()
         self.steps.append({"step": f"power cut: {step}", "screen": None})
 
-    def note(self, guest: Guest, title: str, body: str, first: bool = False) -> None:
-        guest.keys("ret" if first else "n")
+    def note(self, guest: Guest, title: str, body: str, first: bool = False, *,
+             before_input: Callable[[], None] | None = None) -> None:
+        keys = guard_guest_input(guest.keys, before_input)
+        type_text = guard_guest_input(guest.type, before_input)
+        keys("ret" if first else "n")
         guest.pause()
-        guest.type(title)
-        guest.keys("ret")
+        type_text(title)
+        keys("ret")
         guest.pause()
-        guest.keys("tab")
+        keys("tab")
         guest.pause()
-        guest.type(body)
-        guest.keys("ret")
+        type_text(body)
+        keys("ret")
 
     def peek(self, what: str, holds: Callable[[DataView], bool], timeout: float = 20.0) -> bool:
         """Read Data while the guest runs, until holds() is true or timeout.
@@ -203,10 +223,11 @@ class Scenario:
                 return False
             time.sleep(1.0)
 
-    def replace(self, guest: Guest, old: str, new: str) -> None:
+    def replace(self, guest: Guest, old: str, new: str, *,
+                before_input: Callable[[], None] | None = None) -> None:
         """Erase a prefilled field and type a new value."""
-        guest.keys(*["backspace"] * len(old))
-        guest.type(new)
+        guard_guest_input(guest.keys, before_input)(*["backspace"] * len(old))
+        guard_guest_input(guest.type, before_input)(new)
 
 
 def files_move(s: Scenario) -> dict[str, bool]:
@@ -315,22 +336,28 @@ def files_delete_prompt(
         return False
     left = 156 if approve else 28
     focus = bytes((0, 116, 108))
-    paper = bytes((255, 255, 255))
-    ink = bytes((25, 37, 43))
     if not (
         all(pixel(x, y) == focus for x in range(left, left + 116) for y in (163, 186))
         and all(pixel(x, y) == focus for x in (left, left + 115) for y in range(163, 187))
     ):
         return False
-    # The trusted Desktop draws the target on the first label row at (18,43).
-    # Require trailing paper as well, to reject a longer name with this prefix.
+    return desktop_caption(pixel, glyphs, target, left=18, right=302, top=43)
+
+
+def desktop_caption(
+    pixel: Callable[[int, int], bytes], glyphs: dict[str, tuple[int, ...]],
+    target: str, *, left: int, right: int, top: int,
+) -> bool:
+    paper = bytes((255, 255, 255))
+    ink = bytes((25, 37, 43))
+    # Require trailing paper as well, to reject a longer label with this prefix.
     for row in range(7):
-        for x in range(18, 302):
-            cell, column = divmod(x - 18, 7)
+        for x in range(left, right):
+            cell, column = divmod(x - left, 7)
             marked = cell < len(target) and column < 6 and glyphs[target[cell]][row] & (
                 1 << (5 - column)
             )
-            if pixel(x, 43 + row) != (ink if marked else paper):
+            if pixel(x, top + row) != (ink if marked else paper):
                 return False
     return True
 
@@ -467,6 +494,18 @@ def files_search_prompt(frame: bytes, *, allow_focused: bool = False) -> bool:
         and all(pixel(x, 105) == paper for x in range(unfocused, unfocused + 116))
         and all(pixel(x, y) == paper for x, y in ((0, 0), (310, 80), (310, 180)))
         and any(pixel(x, y) == ink for x in range(28, 160) for y in range(80, 92))
+    )
+
+
+def home_search_permission_prompt(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], target: str,
+    *, allow_focused: bool = False,
+) -> bool:
+    if not files_search_prompt(frame, allow_focused=allow_focused):
+        return False
+    pixel = flow.l9_surface_pixels(frame)
+    return pixel is not None and desktop_caption(
+        pixel, glyphs, target, left=28, right=302, top=49,
     )
 
 
@@ -1784,6 +1823,381 @@ def notes_activity_reboot(s: Scenario) -> dict[str, bool]:
     return notes_activity(s, reboot=True)
 
 
+def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: bool = False) -> None:
+    from home_search_destinations import notes_document_visible, select_fixture_destination
+    from home_search_fixture import QUERY, SECOND_PROFILE_QUERY
+    from home_search_frames import (
+        PRIMARY, SECONDARY, fixture_row_targets, load_glyphs, matches_text, search_state_visible,
+    )
+    from task24_rfb_automatic import is_unlock_screen
+
+    def check_input_health() -> None:
+        require_home_search_input_health(guest, "Home search")
+
+    keys = guard_guest_input(guest.keys, check_input_health)
+    type_text = guard_guest_input(guest.type, check_input_health)
+
+    def capture(name: str, description: str, *, expected_frame: Callable[[bytes], bool]) -> None:
+        s.shot(guest, name, description, expected_frame=expected_frame)
+        require_home_search_input_health(guest, name)
+
+    def launcher_visible(frame: bytes) -> bool:
+        pixel = flow.l9_surface_pixels(frame)
+        # Sample the Home and Notes title bars and the surrounding Desktop canvas.
+        return pixel is not None and (
+            pixel(91, 112) == pixel(197, 32) == bytes((8, 119, 110))
+            and pixel(0, 195) == pixel(319, 195) == bytes((243, 247, 247))
+        )
+
+    def home_visible(frame: bytes) -> bool:
+        try:
+            flow.home_footer_point(frame)
+        except FlowError:
+            return False
+        return True
+
+    def open_home(launcher: str, home: str) -> None:
+        capture(launcher, "Desktop Home tile ready", expected_frame=launcher_visible)
+        guest.move_pointer(*flow.DESKTOP_TILES["home"])
+        guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=launcher_visible)
+        require_home_search_input_health(guest, launcher)
+        guest.click_pointer()
+        capture(home, "Opened Home from the Desktop", expected_frame=home_visible)
+
+    def search_home(stage: str, phase: str) -> None:
+        keys("tab")
+        guest.pause()
+        type_text(QUERY)
+        observe_search(stage, phase)
+
+    def observe_search(stage: str, phase: str) -> None:
+        capture(f"home-{stage}-results", "Home rendered the expected fixture search rows",
+               expected_frame=lambda frame: search_state_visible(frame, s.locale, phase))
+
+    glyphs = desktop_ascii_glyphs()
+
+    def capture_permission(name: str, caption: str, *, confirm_focused: bool = False) -> None:
+        choice = "Confirm" if confirm_focused else "Cancel"
+        capture(name, f"{caption} ({choice} focused)",
+               expected_frame=lambda frame: home_search_permission_prompt(
+                   frame, glyphs, caption, allow_focused=confirm_focused,
+               ))
+
+    def notes_visible(frame: bytes) -> bool:
+        return search_state_visible(frame, s.locale, "notes_enabled")
+
+    keys("esc")
+    open_home("home-launcher", "home-open")
+    search_home("initial", "initial")
+    if control:
+        for key, provider, old_query, new_query in (
+            ("f7", "notes", QUERY, SECOND_PROFILE_QUERY),
+            ("f8", "files", SECOND_PROFILE_QUERY, QUERY),
+        ):
+            keys(key)
+            # The confirmation would consume these edits. Require the new field
+            # contents so queued input cannot pass on the previous empty frame.
+            s.replace(guest, old_query, new_query, before_input=check_input_health)
+            capture(
+                f"home-control-{provider}-results", "Home processed a fresh resource query",
+                expected_frame=lambda frame, query=new_query: fixture_row_targets(
+                    frame, s.locale, 0, 0, unavailable=("files", "notes"), query=query,
+                ) is not None,
+            )
+
+        def selected_notes_app(frame: bytes) -> bool:
+            try:
+                _, center = flow.selected_search_result_point(frame)
+            except FlowError:
+                return False
+            pixel = flow.l9_surface_pixels(frame)
+            font = load_glyphs()
+            return (
+                pixel is not None
+                and any(matches_text(pixel, font, 13, 25, "notes", PRIMARY, room=294, caret=caret)
+                        for caret in (True, False))
+                and matches_text(pixel, font, 13, center - 9, "Notes", PRIMARY, room=294)
+                and matches_text(pixel, font, 13, center + 2, "Apps  ", SECONDARY)
+            )
+
+        s.replace(guest, QUERY, "notes", before_input=check_input_health)
+        guest.pause()
+        keys("down")
+        capture("home-control-notes-app", "Selected the Notes app result", expected_frame=selected_notes_app)
+        keys("ret")
+        capture("home-control-notes-open", "Notes displayed the saved fixture title and body",
+               expected_frame=lambda frame: notes_document_visible(frame, s.locale))
+        return
+    for key, provider, caption, cancelled, phase in (
+        ("f7", "notes", "Let Home search note titles?", home_visible, "notes_enabled"),
+        ("f8", "files", "Let Home search file names?", notes_visible, "both_enabled"),
+    ):
+        keys(key)
+        capture_permission(f"home-{provider}-consent", caption)
+        keys("tab")
+        capture_permission(f"home-{provider}-allow", caption, confirm_focused=True)
+        keys("esc")
+        capture(f"home-{provider}-cancelled", f"Returned to Home after cancelling {provider} consent",
+               expected_frame=cancelled)
+
+        keys(key)
+        capture_permission(f"home-{provider}-requested", caption)
+        keys("tab")
+        capture_permission(f"home-{provider}-confirm", caption, confirm_focused=True)
+        keys("ret")
+        # A confirmed decision retires the old Home. Wait for the actual
+        # launcher to repaint so the next click cannot go to the old surface.
+        open_home(f"home-{provider}-launcher", f"home-{provider}-reopened")
+        search_home(provider, phase)
+
+    for stage, role, observation in (
+        ("note", "note", "Notes displayed the fixture title and body"),
+        ("file", "file_preview", "Files displayed the fixture name and preview text"),
+        ("folder", "folder_first_page", "Files displayed the fixture folder and its first page"),
+    ):
+        if role != "note":
+            keys("esc")
+            open_home(f"home-{stage}-launcher", f"home-{stage}-reopened")
+            search_home(stage, "both_enabled")
+        number = len(s.steps) + 1
+        before = f"{number:02d}-home-{stage}-selection.ppm"
+        after = f"{number + 1:02d}-home-{stage}-destination.ppm"
+        before_digest, after_digest = select_fixture_destination(
+            guest, s.output / before, s.output / after, s.locale, role,
+        )
+        s.steps.extend((
+            {"step": f"Selected the exact {stage} result from Home", "screen": before, "sha256": before_digest},
+            {"step": observation, "screen": after, "sha256": after_digest},
+        ))
+
+
+    keys("esc")
+    open_home("home-before-revoke-launcher", "home-before-revoke-reopened")
+    search_home("before-revoke", "both_enabled")
+    for key, stage, caption, phase in (
+        ("f8", "files-revoked", "Stop Home from searching file names?", "files_revoked"),
+        ("f8", "files-restored", "Let Home search file names?", "both_enabled"),
+        ("f7", "notes-revoked", "Stop Home from searching note titles?", "notes_revoked"),
+        ("f7", "notes-restored", "Let Home search note titles?", "both_enabled"),
+    ):
+        keys(key)
+        capture_permission(f"home-{stage}-consent", caption)
+        keys("tab")
+        capture_permission(f"home-{stage}-confirm", caption, confirm_focused=True)
+        keys("ret")
+        open_home(f"home-{stage}-launcher", f"home-{stage}-reopened")
+        search_home(stage, phase)
+
+
+    # Close Search, then Home, before signing out with both grants enabled.
+    keys("esc")
+    guest.pause()
+    keys("esc")
+    capture("home-signout-launcher", "Returned to Desktop before signing out",
+           expected_frame=launcher_visible)
+    guest.move_pointer(281, 10)  # Existing Desktop Sign out control.
+    guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=launcher_visible)
+    require_home_search_input_health(guest, "Home search Sign out launcher")
+    guest.click_pointer()
+    capture("home-signed-out", "Sign out returned to Unlock", expected_frame=is_unlock_screen)
+    s.unlock(
+        guest, "home-relogin-unlock",
+        before_input=lambda: require_home_search_input_health(guest, "Home search relogin"),
+    )
+    open_home("home-relogin-launcher", "home-relogin-reopened")
+    search_home("relogin", "after_relogin")
+
+
+def require_home_search_guest_health(lines: list[str], stage: str) -> None:
+    serial = "\n".join(lines)
+    if any(marker in serial for marker in FAILURE_MARKERS):
+        raise FlowError(f"{stage} guest reported a boot failure")
+    if re.search(r"out of memory|oom-kill|oom_reaper", serial, re.IGNORECASE):
+        raise FlowError(f"{stage} guest reported an OOM")
+
+
+def require_home_search_input_health(guest: Guest, stage: str) -> None:
+    require_home_search_guest_health(guest.lines(), stage)
+    if guest.process.poll() is not None:
+        raise FlowError(f"{stage} guest exited before input")
+
+
+def exercise_home_search_seeded_files(
+    s: Scenario, private: Path, targets: tuple[str, str], *, control: bool = False,
+) -> None:
+    data = private / "data.raw"
+    data_identity = data.lstat()
+    if not stat.S_ISREG(data_identity.st_mode):
+        raise DataError("seeded Home search Data must be a regular image file")
+
+    def verify_seeded_data() -> None:
+        if not os.path.samestat(data_identity, data.lstat()):
+            raise DataError("seeded Home search Data was replaced")
+
+    glyphs = files_ascii_glyphs()
+
+    def check_input_health() -> None:
+        require_home_search_input_health(guest, "Home search seeded Files")
+
+    def press(key: str) -> None:
+        check_input_health()
+        guest.keys(key)
+
+    def submit(target: str) -> None:
+        press("f3")
+        guest.pause()
+        check_input_health()
+        guest.type(target)
+        guest.pause()
+        press("ret")
+
+    def observe(name: str, prompt: Callable[[bytes], bool]) -> None:
+        s.shot(guest, "seeded-files-" + name, "Files search on the prepared Data copy",
+               expected_frame=prompt)
+
+    guest = Guest(s.bundle, private, 2)
+    try:
+        media = guest.boot_media(s.bundle)
+        guest.wait_for(DISPLAY_READY, 120)
+        verify_seeded_data()
+        require_home_search_guest_health(guest.lines(), "Home search seeded Files")
+        s.unlock(
+            guest, "seeded-unlock",
+            before_input=check_input_health,
+        )
+        for _ in range(2):
+            require_home_search_input_health(guest, "Home search seeded Files Desktop")
+            guest.keys("tab")
+            guest.pause()
+        require_home_search_input_health(guest, "Home search seeded Files Desktop")
+        guest.keys("ret")
+        s.shot(guest, "seeded-files", "Files opened on the prepared Data copy")
+        submit(targets[0])
+        observe("consent", files_search_prompt)
+        press("tab")
+        observe("allow", lambda frame: files_search_prompt(frame, allow_focused=True))
+        press("ret")
+        observe("consent-closed", lambda frame: (
+            flow.l9_surface_pixels(frame) is not None
+            and not files_search_prompt(frame)
+            and not files_search_prompt(frame, allow_focused=True)
+        ))
+        for number, target in enumerate(targets, 1):
+            submit(target)
+            observe(f"hit-{number}", lambda frame: files_search_reply(frame, glyphs, target=target))
+        # Files consumes the first Escape to dismiss the search results.
+        press("esc")
+        observe("results-dismissed", lambda frame: (
+            flow.l9_surface_pixels(frame) is not None
+            and not files_search_reply(frame, glyphs, target=targets[-1])
+        ))
+        check_input_health()
+        exercise_home_search_prompt_targets(s, guest, control=control)
+    finally:
+        guest.stop()
+        final_lines = guest.lines()
+        for name in ("serial-boot2.log", "qemu-boot2.log"):
+            log = private / name
+            if log.is_file():
+                shutil.move(log, s.run / name)
+
+    if guest.process.returncode != 0:
+        raise FlowError(f"Home search seeded Files guest did not stop cleanly (exit {guest.process.returncode})")
+    require_home_search_guest_health(final_lines, "Home search seeded Files")
+    verify_seeded_data()
+    s.info["Home search seeded Files media"] = media
+
+
+HOME_SETUP_CHECKS = (
+    "Home search fixture prepared from stopped Data",
+    "Files search returned both fixture targets on the seeded Data copy",
+)
+HOME_PUBLIC_CHECKS = {
+    "home-search-setup": HOME_SETUP_CHECKS + (
+        "Home displayed no fixture rows before consent",
+        "Home showed distinct Notes and Files consent prompts and returned after Cancel",
+        "Home rendered the Notes fixture and then all three fixture rows after the two grants",
+        "Home opened the matching Notes title and body",
+        "Home opened the matching Files preview and the folder first page",
+        "Home visibly retained only the other provider's rows after each revocation",
+        "Home no longer displayed either fixture provider after signing out and back in",
+    ),
+    "home-search-control": HOME_SETUP_CHECKS + (
+        "Standard Home displayed no fixture rows or consent dialog after either shortcut",
+        "Standard Home opened Notes from the Apps result",
+    ),
+}
+
+
+def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
+    """Prepare the first Profile through ordinary Notes and Files actions."""
+    from home_search_fixture import DIRECTORY, NOTE_BODY, NOTE_TITLE, QUERY, seed_home_search_files
+    from home_search_receipt import require_bundle_home_manifest
+
+    if s.locale != "en":
+        raise FlowError("Home search setup uses the existing English Files search witnesses")
+
+    try:
+        mode = "control" if control else "search"
+        s.info["Home search manifest sha256"] = require_bundle_home_manifest(s.bundle, mode)
+    except subprocess.SubprocessError as error:
+        raise FlowError("could not read the Home search package from System") from error
+
+    guest = s.boot()
+
+    def check_input_health() -> None:
+        require_home_search_input_health(guest, "Home search setup")
+
+    keys = guard_guest_input(guest.keys, check_input_health)
+    type_text = guard_guest_input(guest.type, check_input_health)
+
+    def capture(name: str, description: str) -> None:
+        s.shot(guest, name, description)
+        check_input_health()
+
+    try:
+        media = guest.boot_media(s.bundle)
+        s.verify_data_identity()
+        require_home_search_guest_health(guest.lines(), "Home search setup")
+        s.register(guest, before_input=check_input_health)
+        s.unlock(guest, "unlock", before_input=check_input_health)
+        keys("ret")
+        capture("notes", "Notes opened")
+        s.note(guest, NOTE_TITLE, NOTE_BODY, first=True, before_input=check_input_health)
+        capture("notes-saved", "Notes saved")
+        keys("esc")
+        guest.pause()
+        next_app(guest, before_input=check_input_health)
+        capture("calendar", "Calendar opened")
+        keys("esc")
+        guest.pause()
+        next_app(guest, before_input=check_input_health)
+        capture("files", "Files opened")
+        keys("n")
+        guest.pause()
+        type_text(DIRECTORY)
+        keys("ret")
+        capture("files-created", "Files folder created")
+    finally:
+        guest.stop()
+
+    if guest.process.returncode != 0:
+        raise FlowError(f"Home search setup guest did not stop cleanly (exit {guest.process.returncode})")
+    require_home_search_guest_health(guest.lines(), "Home search setup")
+    s.info["Home search setup media"] = media
+    s.verify_data_identity()
+    with tempfile.TemporaryDirectory(prefix="home-search-setup-", dir=s.run) as private:
+        copy = Path(private)
+        seed_home_search_files(s.data, copy / "data.raw")
+        exercise_home_search_seeded_files(s, copy, (DIRECTORY, f"{QUERY}.txt"), control=control)
+    scenario = "home-search-control" if control else "home-search-setup"
+    return dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True)
+
+
+def home_search_control(s: Scenario) -> dict[str, bool]:
+    return home_search_setup(s, control=True)
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -1804,6 +2218,8 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
 INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
+    "home-search-setup": home_search_setup,
+    "home-search-control": home_search_control,
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
     "files-search-consent": files_search_consent,
     "files-search-consent-reboot": files_search_consent_reboot,
@@ -1895,12 +2311,11 @@ FILES_PUBLIC_CHECKS = {
 }
 
 
-def files_public_result(scenario: str, expected_source: str, result: dict) -> dict:
+def fixed_public_result(scenario: str, expected_source: str, result: dict, names: tuple[str, ...]) -> dict:
     source_matches = (
         re.fullmatch(r"[0-9a-f]{40}", expected_source) is not None
         and result.get("source") == expected_source
     )
-    names = FILES_PUBLIC_CHECKS[scenario]
     received = result.get("checks")
     valid_checks = isinstance(received, dict) and set(received) == set(names) and all(
         type(received[name]) is bool for name in names
@@ -1912,7 +2327,7 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         and result.get("passed") is True and result.get("release_accepted") is False
         and not result.get("error") and not result.get("cleanup failures") and all(checks.values())
     )
-    public = {
+    return {
         "scope": "development_guest",
         "scenario": scenario,
         "source": expected_source if source_matches else None,
@@ -1920,6 +2335,11 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         "passed": passed,
         "checks": checks,
     }
+
+
+def files_public_result(scenario: str, expected_source: str, result: dict) -> dict:
+    public = fixed_public_result(scenario, expected_source, result, FILES_PUBLIC_CHECKS[scenario])
+    source_matches = public["source"] is not None
     if scenario == "files-search-consent":
         recorded = result.get("recorded", {})
         public["observations"] = {
@@ -1959,6 +2379,21 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
     return public
 
 
+def home_public_result(scenario: str, expected_source: str, result: dict) -> dict:
+    public = fixed_public_result(scenario, expected_source, result, HOME_PUBLIC_CHECKS[scenario])
+    recorded = result.get("recorded")
+    artifacts = result.get("artifacts")
+    manifest = recorded.get("Home search manifest sha256") if isinstance(recorded, dict) else None
+    kernel = artifacts.get("kernel.bzImage") if isinstance(artifacts, dict) else None
+    public["locale"] = "en"
+    public["passed"] = (public["passed"] and result.get("locale") == "en"
+                        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                                for value in (manifest, kernel)))
+    if public["passed"]:
+        public.update(home_manifest_sha256=manifest, kernel_sha256=kernel)
+    return public
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
@@ -1966,13 +2401,18 @@ def main() -> None:
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), required=True)
     parser.add_argument("--locale", choices=("en", "ja"), required=True)
     parser.add_argument("--source", help="expected bundle source commit for a pinned run")
-    parser.add_argument("--files-public-result", action="store_true",
-                        help="retain only the source and fixed Files development checks")
-    parser.add_argument("--public-result", action="store_true",
-                        help="write a fixed-field Notes Activity result for artifact upload")
+    projection = parser.add_mutually_exclusive_group()
+    projection.add_argument("--files-public-result", action="store_true",
+                            help="retain only the source and fixed Files development checks")
+    projection.add_argument("--home-public-result", action="store_true",
+                            help="write a fixed-field Home resource search result for artifact upload")
+    projection.add_argument("--public-result", action="store_true",
+                            help="write a fixed-field Notes Activity result for artifact upload")
     args = parser.parse_args()
     if args.files_public_result and args.scenario not in FILES_PUBLIC_CHECKS:
         parser.error("--files-public-result requires a Files confirmation scenario")
+    if args.home_public_result and (args.scenario not in HOME_PUBLIC_CHECKS or args.locale != "en"):
+        parser.error("--home-public-result requires an English Home search scenario")
     if args.public_result and args.scenario not in ("notes-activity", "notes-activity-reboot"):
         parser.error("--public-result requires a Notes Activity scenario")
     args.output.mkdir(mode=0o700)
@@ -1982,10 +2422,14 @@ def main() -> None:
     result = run_scenario(
         args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
     )
-    if args.files_public_result:
-        public = files_public_result(args.scenario, expected_source, result)
+    if args.files_public_result or args.home_public_result:
+        project = home_public_result if args.home_public_result else files_public_result
+        public = project(args.scenario, expected_source, result)
         (args.output / "public-result.json").write_text(json.dumps(public, indent=2) + "\n")
-        print("Files development checks finished.")
+        if args.files_public_result:
+            print("Files development checks finished.")
+        else:
+            print("Home development checks finished.")
         sys.exit(0 if public["passed"] else 1)
     if args.public_result:
         extra_checks = ()

@@ -17,6 +17,69 @@ import run_main_image_scenarios as scenarios
 from boot_acceptance import _parse_newc_records
 
 
+class IdentityTrialImageTests(unittest.TestCase):
+    def test_trial_generation_requires_paired_development_inputs(self):
+        unused = Path("unused")
+        signer = mock.Mock()
+        paired = {
+            "shared_signer": signer,
+            "data_fixture": mock.sentinel.data,
+            "shared_apps": {name: mock.sentinel.app for name, *_ in subject.APPS},
+        }
+        for options in ({}, {**paired, "shared_identity": mock.sentinel.identity},
+                        {**paired, "notification_reboot": True}, {**paired, "include_home": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Identity trial"):
+                subject.build(unused, unused, unused, unused, trial_identity_generation=3, **options)
+        signer.sign.assert_not_called()
+
+    def test_trial_rebuilds_identity_and_admits_new_signed_inputs(self):
+        class StoreReached(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            key = root / subject.KEY_FILE
+            key.parent.mkdir(parents=True)
+            key.write_bytes(b"original anchor")
+            elf = root / "candidate.elf"
+            elf.write_bytes(b"candidate Identity")
+            signer = mock.Mock(public=b"test anchor", sign=mock.Mock(return_value=b"signature"))
+            apps = {name: subject.BuiltinAppFixture(b"shared app", "0" * 64)
+                    for name, *_ in subject.APPS}
+
+            def run(argv, **kwargs):
+                if argv[0] == "cargo":
+                    return
+                if argv[1] == "trial-catalog-preimage":
+                    self.assertEqual(argv[4], "3")
+                    self.assertEqual(argv[2].read_bytes(), elf.read_bytes())
+                    argv[-1].write_bytes(b"trial catalog payload")
+                    return
+                self.assertEqual(argv[1], "store")
+                self.assertEqual(argv[2].read_bytes(), b"trial catalog payloadsignature")
+                self.assertEqual(argv[3].read_bytes(), b"trial package")
+                raise StoreReached
+
+            def package(_tool, _signer, _public, _work, mode, executable, output):
+                self.assertEqual(mode, "identity-region")
+                self.assertEqual(executable.read_bytes(), elf.read_bytes())
+                output.write_bytes(b"trial package")
+
+            with (mock.patch.object(subject, "build_executables",
+                                    return_value={subject.IDENTITY_EXECUTABLE: elf}) as build_executables,
+                  mock.patch.object(subject, "package", side_effect=package),
+                  mock.patch.object(subject, "run", side_effect=run),
+                  self.assertRaises(StoreReached)):
+                subject.build(root, root, root, root / "out", shared_signer=signer,
+                              data_fixture=mock.sentinel.data, shared_apps=apps,
+                              trial_identity_generation=3)
+            self.assertTrue(build_executables.call_args.kwargs["reuse_builtin_apps"])
+            self.assertFalse(build_executables.call_args.kwargs["reuse_boot_identity"])
+            self.assertTrue(build_executables.call_args.kwargs["development_ab_identity"])
+            signer.sign.assert_called_once_with(subject.CATALOG_DOMAIN + b"trial catalog payload")
+            self.assertEqual(key.read_bytes(), b"original anchor")
+
+
 class SdkSampleImageTests(unittest.TestCase):
     def test_build_receipt_distinguishes_signed_package_and_executable(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -51,6 +114,7 @@ class SdkSampleImageTests(unittest.TestCase):
                 )
             self.assertEqual(set(built), {"init", "task24-identity-ready.elf"})
             self.assertEqual(cargo.call_count, 2)
+            self.assertNotIn("nagi_dev_ab_identity", cargo.call_args.args[-1])
 
             staging = work / "system"
             staging.mkdir()
@@ -139,6 +203,74 @@ class HomeImageTests(unittest.TestCase):
                                               home_search_acceptance=enabled)
                 self.assertEqual("nagi_dev_home_search_acceptance" in cargo.call_args.args[5], enabled)
         self.assertTrue(all(row[0] != "home.xapp" for row in subject.app_packages(False)))
+
+    def test_home_build_receipt_identifies_the_manifest_given_to_packaging(self):
+        source = Path(__file__).resolve().parents[2]
+        for include_home, search in ((False, False), (True, False), (True, True)):
+            with self.subTest(include_home=include_home, search=search), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, work, assets, output = (root / name for name in ("repo", "work", "assets", "bundle"))
+                work.mkdir()
+                assets.mkdir()
+                for path in (subject.KEY_FILE, subject.HOME_APP[1],
+                             subject.HOME_SEARCH_MANIFEST, "user/nagi-isolated-app/manifests/org.nagi.files.manifest"):
+                    target = repo / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes((source / path).read_bytes())
+                (assets / "initramfs.cpio").write_bytes(subject.newc([("init", 0o100755, b"development init")], {}))
+                (assets / "kernel.bzImage").write_bytes(b"kernel fixture")
+                executable = work / "fixture.elf"
+                executable.write_bytes(b"ELF fixture")
+                packaged = {}
+
+                def package(_tool, _signer, _public, _work, mode, *args):
+                    target = args[-1]
+                    payload = args[0].read_bytes()
+                    target.write_bytes(payload)
+                    if mode == "app-region":
+                        packaged[target.name] = payload
+                    return target
+
+                def run(args, **_kwargs):
+                    if args[1] == "catalog-preimage":
+                        args[-1].write_bytes(b"catalog")
+                    if args[1] == "store":
+                        args[-1].mkdir()
+                    if args[0] == subject.sys.executable:
+                        stage = work / "system-out"
+                        stage.mkdir()
+                        (stage / "system.raw").write_bytes(b"system")
+                        (stage / "system-boot-metadata.unsigned.json").write_bytes(b"{}")
+                    return mock.Mock(stdout="a" * 40)
+
+                def data_fixture(output, _signer, _reuse):
+                    output.write_bytes(b"data")
+                    return mock.Mock(signed_selection=b"selection")
+
+                packages = subject.app_packages(include_home, home_search_acceptance=search)
+                for _, path, *_ in packages:
+                    if path is not None and not (repo / path).exists():
+                        target = repo / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes((source / path).read_bytes())
+                built = dict.fromkeys([*(app[0] for app in packages), "init", "task24-identity-ready.elf"],
+                                      executable)
+                signer = mock.Mock(public=b"p" * 32, sign=mock.Mock(return_value=b"s" * 64))
+                with (mock.patch.object(subject, "Signer", return_value=signer),
+                      mock.patch.object(subject, "build_executables", return_value=built),
+                      mock.patch.object(subject, "package", side_effect=package),
+                      mock.patch.object(subject, "prepare_data_fixture", side_effect=data_fixture),
+                      mock.patch.object(subject, "run", side_effect=run)):
+                    subject.build(repo, assets, work, output, include_home=include_home,
+                                  home_search_acceptance=search)
+
+                record = json.loads((output / "build.json").read_text())
+                if include_home:
+                    manifest = subject.HOME_SEARCH_MANIFEST if search else subject.HOME_APP[1]
+                    self.assertEqual(packaged["home.xapp"], (source / manifest).read_bytes())
+                    self.assertEqual(record["home_manifest_sha256"], subject.sha256(packaged["home.xapp"]))
+                else:
+                    self.assertNotIn("home_manifest_sha256", record)
 
     def test_home_search_acceptance_rejects_mixed_modes_before_building(self):
         path = Path("unused")
@@ -672,8 +804,11 @@ class KeySwapTests(unittest.TestCase):
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
-                     local_ai_media, home_search_acceptance, reuse_builtin_apps):
+                     local_ai_media, home_search_acceptance, reuse_builtin_apps, reuse_boot_identity,
+                     development_ab_identity):
                 self.assertFalse(reuse_builtin_apps)
+                self.assertFalse(reuse_boot_identity)
+                self.assertFalse(development_ab_identity)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)

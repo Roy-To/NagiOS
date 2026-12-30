@@ -9,6 +9,7 @@ from run_system_ab_guest import (
     DESKTOP_READY, GuestStartupFailure, guest_argv, observe_guest, wait_for_ready,
 )
 from system_ab_selection import Bundle
+from system_ab_trial_boot import ProjectedTrialBoot
 from system_ab_update import BootHealth, BootPlan
 
 
@@ -16,7 +17,7 @@ class SystemABGuestTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.plan = BootPlan(
-            self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4()
+            self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4(), "5" * 64
         )
 
     def test_uses_selected_read_only_system_and_same_writable_data(self):
@@ -42,6 +43,49 @@ class SystemABGuestTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 observe_guest(self.plan, self.root / "new-boot")
             starter.assert_called_once()
+
+    def test_projected_boot_requires_exact_complete_c3_readback_after_exit(self):
+        archive = b"private boot archive"
+        prefix = "NAGI_DEV_AB_C3_READBACK "
+        attempt = self.plan.attempt
+        readback = (f"{prefix}system_sha256={'a' * 64} journal_attempt={attempt} "
+                    "mode=trial data_uuid=675f8a0e-2d74-4c5a-ad9d-dd5ad8f20c12")
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        for label, receipt, accepted in (
+            ("valid", readback + "\n", True),
+            ("missing", "", False),
+            ("incomplete", readback, False),
+            ("wrong-attempt", readback.replace(str(attempt), str(uuid4())) + "\n", False),
+            ("wrong-data", readback.replace("675f8a0e", "b75f8a0e") + "\n", False),
+            ("wrong-mode", readback.replace("mode=trial", "mode=confirmed") + "\n", False),
+            ("duplicate", (readback + "\n") * 2, False),
+        ):
+            with self.subTest(label=label):
+                def launch(argv, *, cwd, **_options):
+                    projected = Path(argv[argv.index("-initrd") + 1])
+                    self.assertEqual(projected.parent, cwd)
+                    self.assertEqual(projected.read_bytes(), archive)
+                    self.assertEqual(projected.stat().st_mode & 0o777, 0o600)
+                    (cwd / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+                    return process
+
+                def finish(*, timeout):
+                    with (self.root / label / "serial.log").open("a", encoding="utf-8") as serial:
+                        serial.write(receipt)
+                    return 0
+
+                process.wait.side_effect = finish
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    if accepted:
+                        health = observe_guest(self.plan, self.root / label,
+                                               projected_trial=ProjectedTrialBoot(archive, readback))
+                        self.assertEqual(health, BootHealth(self.plan.bundle, attempt))
+                    else:
+                        with self.assertRaisesRegex(GuestStartupFailure, "exact C3 journal readback"):
+                            observe_guest(self.plan, self.root / label,
+                                          projected_trial=ProjectedTrialBoot(archive, readback))
 
     def test_readiness_waits_for_lf_after_cr(self):
         serial = self.root / "serial.log"

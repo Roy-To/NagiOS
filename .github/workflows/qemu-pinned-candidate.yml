@@ -63,6 +63,14 @@ on:
         description: Verify registered Notes opens from Home Search on both input routes
         default: false
         type: boolean
+      home_search:
+        description: Run only Home resource search or its standard-manifest control
+        type: choice
+        default: none
+        options:
+          - none
+          - search
+          - control
       terminal_input:
         description: Verify Terminal in both locales and input routes across a development reboot
         default: false
@@ -108,6 +116,7 @@ jobs:
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
       SDK_SAMPLE: ${{ inputs.sdk_sample }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
+      HOME_SEARCH: ${{ inputs.home_search }}
       HOME_REGISTRY_OPEN: ${{ inputs.home_registry_open }}
       TERMINAL_INPUT: ${{ inputs.terminal_input }}
     steps:
@@ -158,6 +167,19 @@ jobs:
               [[ "$mode" != true ]] || exit 1
             done
           fi
+          case "$HOME_SEARCH" in
+            none) ;;
+            search|control)
+              for mode in "$FIVE_APP_INPUT" "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" "$NOTES_LOGICAL_REBOOT" \
+                          "$FILES_MOVE" "$FILES_SEARCH_CONSENT" "$FILES_SEARCH_CONSENT_REBOOT" \
+                          "$FILES_DELETE_CONFIRMATION" "$PACKAGE_INVENTORY" "$PACKAGE_BOOTSTRAP_RECOVERY" \
+                          "$PACKAGE_BOOTSTRAP_INTERRUPT" "$PROFILE_SETTINGS" "$NOTIFICATION_REBOOT" \
+                          "$HOME_NOTIFICATION_DISPLAY" "$HOME_REGISTRY_OPEN" "$TERMINAL_INPUT" "$SDK_SAMPLE"; do
+                [[ "$mode" != true ]] || exit 1
+              done
+              ;;
+            *) exit 1 ;;
+          esac
           git merge-base --is-ancestor "$CANDIDATE" "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
@@ -231,7 +253,13 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
           if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--include-terminal); fi
-          python3 -B tools/linux-boot/build_main_image.py "$RUNNER_TEMP/candidate" \
+          builder=tools/linux-boot/build_main_image.py
+          if [[ "$HOME_SEARCH" != none ]]; then
+            builder="$RUNNER_TEMP/candidate/$builder"
+            args+=(--include-home)
+            if [[ "$HOME_SEARCH" == search ]]; then args+=(--home-search-acceptance); fi
+          fi
+          python3 -B "$builder" "$RUNNER_TEMP/candidate" \
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
           python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
@@ -274,9 +302,20 @@ jobs:
         run: |
           python3 -B tools/linux-boot/run_terminal_input.py "$RUNNER_TEMP/bundle" \
             "$RUNNER_TEMP/flows/terminal/result.json" --source "$CANDIDATE"
+      - name: Run the pinned Home search development scenario
+        id: home_search
+        if: inputs.home_search == 'search' || inputs.home_search == 'control'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/flows"
+          scenario=home-search-control
+          if [[ "$HOME_SEARCH" == search ]]; then scenario=home-search-setup; fi
+          python3 -B "$RUNNER_TEMP/candidate/tools/linux-boot/run_main_image_scenarios.py" \
+            "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/home-search" --locale en --scenario "$scenario" \
+            --source "$CANDIDATE" --home-public-result
       - name: Run the English development guest flow
         id: en
-        if: '!inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt'
+        if: 'inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -294,7 +333,7 @@ jobs:
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
-        if: '!cancelled() && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'''
+        if: '!cancelled() && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -405,7 +444,9 @@ jobs:
           set -euo pipefail
           test -f "$RUNNER_TEMP/receipt/started.json" || exit 0
           outcome=failed
-          if [[ "$SDK_SAMPLE" == true ]]; then
+          if [[ "$HOME_SEARCH" != none ]]; then
+            if [[ "${{ steps.home_search.outcome }}" == success ]]; then outcome=success; fi
+          elif [[ "$SDK_SAMPLE" == true ]]; then
             if [[ "${{ steps.sdk_sample.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "$TERMINAL_INPUT" == true ]]; then
             if [[ "${{ steps.terminal.outcome }}" == success ]]; then outcome=success; fi
@@ -438,6 +479,7 @@ jobs:
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--terminal-input); fi
+          if [[ "$HOME_SEARCH" != none ]]; then args+=(--home-search "$HOME_SEARCH"); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

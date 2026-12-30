@@ -15,9 +15,17 @@ concurrency:
 jobs:
   development-ab:
     if: >-
-      github.event.label.name == 'm15-development-boot-approved' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'codex/pkgfs-linux-system-ab-')
+      (
+        (
+          github.event.label.name == 'm15-development-boot-approved' &&
+          startsWith(github.event.pull_request.head.ref, 'codex/pkgfs-linux-system-ab-')
+        ) ||
+        (
+          github.event.label.name == 'm15-identity-trial-boot-approved' &&
+          startsWith(github.event.pull_request.head.ref, 'codex/pkgfs-m15-identity-trial-')
+        )
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     env:
@@ -64,19 +72,31 @@ jobs:
           SUMS
 
       - name: Run the five-boot System and synthetic Data flow
+        id: ab_trial
+        env:
+          APPROVAL_LABEL: ${{ github.event.label.name }}
         run: |
           set -euo pipefail
+          set --
+          case "$APPROVAL_LABEL" in
+            m15-development-boot-approved) ;;
+            m15-identity-trial-boot-approved) set -- --trial-identity-generation 3 ;;
+            *) exit 2 ;;
+          esac
           python3 -B tools/linux-boot/run_system_ab_flow.py \
             "$RUNNER_TEMP/system-source-a" "$SOURCE_A" \
             "$GITHUB_WORKSPACE" "$SOURCE_B" \
-            "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/system-ab"
+            "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/system-ab" "$@"
           test -z "$(git status --porcelain)"
           test -z "$(git -C "$RUNNER_TEMP/system-source-a" status --porcelain)"
 
       - name: Retain only the sanitized development result
+        if: ${{ !cancelled() && steps.ab_trial.outcome != 'skipped' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: m15-linux-system-ab-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/system-ab/result.json
+          path: |
+            ${{ runner.temp }}/system-ab/result.json
+            ${{ runner.temp }}/system-ab/run/failure.json
           if-no-files-found: error
           retention-days: 14
