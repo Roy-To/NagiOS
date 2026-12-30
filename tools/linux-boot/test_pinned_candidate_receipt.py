@@ -229,9 +229,17 @@ class PinnedReceiptTests(unittest.TestCase):
             (bundle / "build.json").write_text(json.dumps({
                 "sdk_sample": True, "sdk_sample_executable_sha256": sample_elf,
             }))
-            cases = ((0, False), (-9, False), (1, False), (None, False), (0, True))
-            for expected_code, exits_during_read in cases:
-                with self.subTest(code=expected_code, exits_during_read=exits_during_read), patch.multiple(
+            cases = (
+                (0, True, False),
+                (0, False, False),
+                (-9, False, False),
+                (1, False, False),
+                (None, False, False),
+                (0, False, True),
+            )
+            for expected_code, clean_stop, exits_during_read in cases:
+                with self.subTest(code=expected_code, clean_stop=clean_stop,
+                                  exits_during_read=exits_during_read), patch.multiple(
                     "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
                     read_installed_inventory=DEFAULT,
                 ) as mocked:
@@ -242,6 +250,7 @@ class PinnedReceiptTests(unittest.TestCase):
                     def stop():
                         self.assertTrue(guest.serial.read_bytes().endswith(b"\r\n"))
                         guest.process.returncode = expected_code
+                        return clean_stop
 
                     guest.stop.side_effect = stop
                     guest.boot_media.return_value = ["system", "data"]
@@ -271,7 +280,7 @@ class PinnedReceiptTests(unittest.TestCase):
                             with self.assertRaisesRegex(RuntimeError, "QEMU exited before"):
                                 run_sdk_sample(*args)
                             inventory.assert_not_called()
-                        elif expected_code == 0:
+                        elif clean_stop:
                             self.assertTrue(run_sdk_sample(*args)["passed"])
                             inventory.assert_called_once()
                         else:
@@ -332,6 +341,7 @@ class PinnedReceiptTests(unittest.TestCase):
 
                 def stop():
                     guest.serial.write_bytes(stopped_prefix + serial_text.encode())
+                    return True
 
                 guest.stop.side_effect = stop
                 inventory = mocked["read_installed_inventory"]
