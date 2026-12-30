@@ -41,7 +41,8 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
         exited = process.poll() is not None
         complete_lines = []
         if serial.exists():
-            content = serial.read_text(encoding="utf-8", errors="replace")
+            # A trailing CR can be the first byte of a still-pending CRLF.
+            content = serial.read_bytes().decode("utf-8", errors="replace")
             reject_startup_failure(content)
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
         if exited:

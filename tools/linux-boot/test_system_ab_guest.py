@@ -43,6 +43,20 @@ class SystemABGuestTest(unittest.TestCase):
                 observe_guest(self.plan, self.root / "new-boot")
             starter.assert_called_once()
 
+    def test_readiness_waits_for_lf_after_cr(self):
+        serial = self.root / "serial.log"
+        serial.write_bytes((DESKTOP_READY + "\r").encode())
+        process = Mock()
+        process.poll.return_value = None
+
+        def finish_line(_seconds):
+            with serial.open("ab") as stream:
+                stream.write(b"\n")
+
+        with patch("run_system_ab_guest.time.sleep", side_effect=finish_line) as sleep:
+            wait_for_ready(process, serial, timeout=1)
+        sleep.assert_called_once()
+
     def test_startup_failure_takes_precedence_over_ready_marker(self):
         serial = self.root / "serial.log"
         process = Mock()
