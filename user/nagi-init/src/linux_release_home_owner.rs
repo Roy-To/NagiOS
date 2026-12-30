@@ -3,7 +3,7 @@
 //! Home may ask for the apps it can show and for one of them to be opened. This
 //! worker answers the first from a copy made when Home was started. For the
 //! second, the launch thread checks the app and holds the choice; this worker
-//! only tells Home. Searching is not available yet.
+//! only tells Home. Resource searches use an independently bounded worker.
 //!
 //! The design is `docs/architecture/home-launch-0.2-design.md`.
 
@@ -11,11 +11,13 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use libnagi::launch::{GrantCheck, LaunchRecord};
-use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_owner_channel::{
+    FoundItem, HomeApp, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
+};
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_model::AppId;
@@ -40,6 +42,75 @@ const CHECK_LIMIT: Duration = Duration::from_secs(1);
 /// From the request, or from the end of that check, until the answer is written.
 /// Home waits longer than both together.
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+const RESOURCE_SEARCH_LIMIT: Duration = Duration::from_secs(2);
+
+// At most one lookup may occupy a worker even if a provider stops making
+// progress. A later launch never waits for the occupied search slot.
+static RESOURCE_SEARCH_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// An owner-provided lookup using its current Session authorization. The
+/// worker takes only search inputs, and providers must observe cancellation.
+type ResourceLookup = dyn Fn(&str, &[SearchTarget], &AtomicBool) -> ResourceResult + Send + Sync;
+
+struct ResourceResult {
+    items: Vec<FoundItem>,
+    unavailable: Vec<SearchTarget>,
+}
+
+struct SearchJob {
+    result: mpsc::Receiver<ResourceResult>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SearchJob {
+    fn start(
+        lookup: Arc<ResourceLookup>,
+        text: String,
+        targets: Vec<SearchTarget>,
+    ) -> Option<Self> {
+        if RESOURCE_SEARCH_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+
+        struct SearchSlot;
+
+        impl Drop for SearchSlot {
+            fn drop(&mut self) {
+                RESOURCE_SEARCH_BUSY.store(false, Ordering::Release);
+            }
+        }
+
+        let slot = SearchSlot;
+        let (sender, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        std::thread::Builder::new()
+            .name("nagi-home-resource-search".into())
+            .spawn(move || {
+                let _slot = slot;
+                let response = lookup(&text, &targets, &cancel);
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = sender.send(response);
+                }
+            })
+            .ok()?;
+        Some(Self { result, cancelled })
+    }
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+enum ResourceOutcome {
+    Results(HomeResult),
+    Overtaken(HomeOperation),
+}
 
 /// Never listed: Home itself, and the login screen.
 const NOT_LISTED: [&str; 2] = ["org.nagi.home", "org.nagi.login"];
@@ -55,6 +126,7 @@ pub(super) struct HomeOwner<App, Session> {
     grant: Box<dyn Fn(&[u8]) -> GrantCheck + Send + Sync>,
     choice: Arc<Choice<App>>,
     session: Session,
+    resource_lookup: Option<Arc<ResourceLookup>>,
     #[cfg(feature = "linux-notes-app")]
     activity: Option<super::notes_owner::HomeNotesActivity>,
 }
@@ -77,6 +149,7 @@ pub(super) fn start<App: Copy + Send + 'static>(
             }),
             choice,
             session,
+            resource_lookup: None,
             #[cfg(feature = "linux-notes-app")]
             activity,
         },
@@ -123,14 +196,19 @@ fn serve<App: Copy, Session: LiveSession>(
     let mut end = OwnerEnd::new();
     #[cfg(feature = "linux-notes-app")]
     let mut displayed = None;
+    let mut overtaking = None;
     loop {
         io.check_owner()?;
-        if !io.poll_socket(libc::POLLIN, POLL_SLICE)? {
-            continue;
-        }
-        io.deadline = Instant::now() + REQUEST_LIMIT;
-        io.next_may_come = true;
-        let operation = end.receive(&mut io)?;
+        let operation = if let Some(operation) = overtaking.take() {
+            operation
+        } else {
+            if !io.poll_socket(libc::POLLIN, POLL_SLICE)? {
+                continue;
+            }
+            io.deadline = Instant::now() + REQUEST_LIMIT;
+            io.next_may_come = true;
+            end.receive(&mut io)?
+        };
         io.next_may_come = matches!(operation, HomeOperation::Search { .. });
         io.deadline = Instant::now() + ANSWER_LIMIT;
         let result = match operation {
@@ -177,12 +255,92 @@ fn serve<App: Copy, Session: LiveSession>(
             }
             // No resource provider has issued a visible selection on this channel yet.
             HomeOperation::OpenSearchObject { .. } => HomeResult::OpenRefused,
-            HomeOperation::Search { targets, .. } => HomeResult::Found {
-                items: Vec::new(),
-                unavailable: targets,
-            },
+            HomeOperation::Search { text, targets } => {
+                match lookup_resources(
+                    owner.resource_lookup.as_ref(),
+                    text,
+                    &targets,
+                    &mut io,
+                    &mut end,
+                )? {
+                    ResourceOutcome::Results(result) => {
+                        reply_resource_search(&mut end, &mut io, &result, &targets)?;
+                    }
+                    ResourceOutcome::Overtaken(operation) => overtaking = Some(operation),
+                }
+                continue;
+            }
         };
         end.reply(&mut io, &result)?;
+    }
+}
+
+fn unavailable_resource_search(targets: &[SearchTarget]) -> HomeResult {
+    HomeResult::Found {
+        items: Vec::new(),
+        unavailable: targets.to_vec(),
+    }
+}
+
+fn reply_resource_search(
+    end: &mut OwnerEnd,
+    writer: &mut impl Write,
+    result: &HomeResult,
+    targets: &[SearchTarget],
+) -> io::Result<()> {
+    match end.reply(writer, result) {
+        // OwnerEnd rejected the provider's result without writing. Keep the
+        // channel usable and report only that the requested sources failed.
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            end.reply(writer, &unavailable_resource_search(targets))
+        }
+        outcome => outcome,
+    }
+}
+
+fn lookup_resources<Session: LiveSession>(
+    lookup: Option<&Arc<ResourceLookup>>,
+    text: String,
+    targets: &[SearchTarget],
+    io: &mut OwnerIo<'_, Session>,
+    end: &mut OwnerEnd,
+) -> io::Result<ResourceOutcome> {
+    let unavailable = unavailable_resource_search(targets);
+    let Some(job) = lookup
+        .cloned()
+        .and_then(|lookup| SearchJob::start(lookup, text, targets.to_vec()))
+    else {
+        return Ok(ResourceOutcome::Results(unavailable));
+    };
+    let until = Instant::now() + RESOURCE_SEARCH_LIMIT;
+    loop {
+        io.check_owner()?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            io.deadline = Instant::now() + ANSWER_LIMIT;
+            return Ok(ResourceOutcome::Results(unavailable));
+        }
+        if io.poll_socket(libc::POLLIN, POLL_SLICE.min(remaining))? {
+            drop(job);
+            io.deadline = Instant::now() + REQUEST_LIMIT;
+            let next = end.receive(io)?;
+            io.deadline = Instant::now() + ANSWER_LIMIT;
+            end.supersede(io)?;
+            return Ok(ResourceOutcome::Overtaken(next));
+        }
+        if Instant::now() >= until {
+            continue;
+        }
+        let result = match job.result.try_recv() {
+            Ok(result) => HomeResult::Found {
+                items: result.items,
+                unavailable: result.unavailable,
+            },
+            Err(mpsc::TryRecvError::Disconnected) => unavailable,
+            Err(mpsc::TryRecvError::Empty) => continue,
+        };
+        io.deadline = Instant::now() + ANSWER_LIMIT;
+        return Ok(ResourceOutcome::Results(result));
     }
 }
 
