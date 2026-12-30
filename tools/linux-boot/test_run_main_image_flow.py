@@ -167,6 +167,34 @@ class PointerLaunchTests(unittest.TestCase):
                 ])
 
 
+class GuestStopTests(unittest.TestCase):
+    def test_clean_stop_requires_qmp_quit_and_exit_zero(self):
+        for outcome in ("clean", "already exited", "quit rejected", "nonzero exit"):
+            with self.subTest(outcome=outcome):
+                guest = object.__new__(flow.Guest)
+                guest.run = Path("fixture")
+                guest.serial = guest.run / "serial.log"
+                guest.socket = guest.run / "qmp.sock"
+                guest.boot = 1
+                guest.process = Mock()
+                guest.process.wait.return_value = 1 if outcome == "nonzero exit" else 0
+                if outcome == "already exited":
+                    guest.process.poll.side_effect = (None, 0)
+                    self.assertIsNone(guest.process.poll())
+                else:
+                    guest.process.poll.return_value = None
+                with patch.object(flow, "qmp_command") as command, patch.object(shutil, "copyfile") as copy:
+                    if outcome == "quit rejected":
+                        command.side_effect = OSError("quit was not acknowledged")
+                    self.assertIs(guest.stop(), outcome == "clean")
+                copy.assert_called_once_with(guest.serial, guest.run / "serial-boot1.log")
+                if outcome == "already exited":
+                    command.assert_not_called()
+                else:
+                    command.assert_called_once_with(guest.socket, "quit", 5)
+                self.assertEqual(guest.process.kill.call_count, int(outcome == "quit rejected"))
+
+
 class GuestBootMediaTests(unittest.TestCase):
     def test_query_reads_the_block_reply_after_capabilities_and_events(self):
         connection = Mock()

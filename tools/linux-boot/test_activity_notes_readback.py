@@ -223,6 +223,7 @@ class ActivityReadbackTests(unittest.TestCase):
                 for guest in (first, second):
                     guest.process.poll.return_value = None
                     guest.process.returncode = 0
+                    guest.stop.return_value = True
                 scenario = Mock(steps=[], output=Path("output"), data=Path("same-data"))
                 scenario.boot.side_effect = (first, second)
                 captures = Mock(side_effect=(reference, after))
@@ -257,7 +258,7 @@ class ActivityReadbackTests(unittest.TestCase):
 
         reference = ActivityReference((b"owner",), "2", b"digest", 1, "12")
         for boot in (1, 2):
-            for failure in ("exited early", "failed stop", "replaced Data"):
+            for failure in ("exited early", "failed stop", "no quit acknowledgement", "replaced Data"):
                 with self.subTest(boot=boot, failure=failure):
                     first = Mock(run=Path("first"))
                     first.settle.side_effect = (
@@ -272,6 +273,7 @@ class ActivityReadbackTests(unittest.TestCase):
                     for guest in guests:
                         guest.process.poll.return_value = None
                         guest.process.returncode = 0
+                        guest.stop.return_value = True
                     scenario = Mock(steps=[], output=Path("output"), data=Path("same-data"))
                     scenario.boot.side_effect = guests
                     failed = guests[boot - 1]
@@ -280,6 +282,10 @@ class ActivityReadbackTests(unittest.TestCase):
                         error, message = FlowError, "exited before stop"
                     elif failure == "failed stop":
                         failed.process.returncode = -9
+                        failed.stop.return_value = False
+                        error, message = FlowError, "did not stop cleanly"
+                    elif failure == "no quit acknowledgement":
+                        failed.stop.return_value = False
                         error, message = FlowError, "did not stop cleanly"
                     else:
                         error, message = DataError, "original Data copy was replaced"

@@ -1772,9 +1772,9 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         guest.keys("ret")
         return search, stable("activity-result", "Opened the selected Activity target")
 
-    def require_stopped_data(guest: Guest, phase: str) -> None:
-        if guest.process.returncode != 0:
-            raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
+    def require_stopped_data(phase: str, clean_stop: bool) -> None:
+        if not clean_stop:
+            raise FlowError(f"{phase} did not stop cleanly through QMP")
         s.verify_data_identity()
 
     try:
@@ -1804,9 +1804,9 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         if reboot and guest.process.poll() is not None:
             raise FlowError("Activity initial boot exited before stop")
     finally:
-        guest.stop()
+        clean_stop = guest.stop()
     if reboot:
-        require_stopped_data(guest, "Activity initial boot")
+        require_stopped_data("Activity initial boot", clean_stop)
 
     checks = notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
@@ -1830,8 +1830,8 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         if guest.process.poll() is not None:
             raise FlowError("Activity second boot exited before stop")
     finally:
-        guest.stop()
-    require_stopped_data(guest, "Activity second boot")
+        clean_stop = guest.stop()
+    require_stopped_data("Activity second boot", clean_stop)
 
     after = read_stopped_activity_reference(s.data)
     checks.update({
