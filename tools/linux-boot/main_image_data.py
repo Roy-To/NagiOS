@@ -488,6 +488,7 @@ class ProfileSettings:
     notifications: bool
     model: str
     theme: str
+    notification_focus: bool = False
 
 
 @dataclass(frozen=True)
@@ -550,11 +551,14 @@ def profile_settings_from_tree(tree: Path) -> SettingsReadback:
         raise DataError("invalid Settings payload schema")
     language, theme = values.get("locale"), values.get("theme")
     notifications = values.get("notifications_enabled", False)
+    notification_focus = values.get("notification_focus", False)
     model = values.get("model_preference", "automatic")
     if (language not in ("en-US", "ja-JP") or theme not in ("light", "dark")
-            or type(notifications) is not bool or model not in ("automatic", "standard", "lite")):
+            or type(notifications) is not bool or type(notification_focus) is not bool
+            or model not in ("automatic", "standard", "lite")):
         raise DataError("invalid Settings choice values")
-    return SettingsReadback(ProfileSettings(revision, language, notifications, model, theme), fields)
+    choices = ProfileSettings(revision, language, notifications, model, theme, notification_focus)
+    return SettingsReadback(choices, fields)
 
 
 def repairs(report: str) -> list[str]:
