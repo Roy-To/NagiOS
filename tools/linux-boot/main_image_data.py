@@ -548,6 +548,13 @@ def profile_settings_from_tree(tree: Path) -> SettingsReadback:
     fields = tuple(binding.splitlines())
     if fields[2] != profile.name.encode() or any(int(fields[i], 16) == 0 for i in (1, 7, 8)):
         raise DataError("invalid Settings owner binding")
+    reservation = profile / "reservation.v1"
+    if reservation.is_symlink() or not reservation.is_file():
+        raise DataError("missing Settings object reservation")
+    expected_reservation = b"\n".join((b"NAGI-SETTINGS-PROFILE-1", *fields[1:4], fields[7], b""))
+    with reservation.open("rb") as stream:
+        if stream.read(len(expected_reservation) + 1) != expected_reservation:
+            raise DataError("Settings object reservation does not match its owner binding")
     snapshot = objects / f"snapshot-{fields[7].decode('ascii')}"
     if snapshot.is_symlink() or not snapshot.is_file():
         raise DataError("Settings owner snapshot missing")

@@ -572,6 +572,10 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             "org.nagi.settings\n0000fffa\n0000fffa\n0000000000000007\n"
             "0000000000000001\n" + "0" * 64 + "\n"
         )
+        (profile / "reservation.v1").write_bytes(
+            b"NAGI-SETTINGS-PROFILE-1\n0000000000000001\nprofile_apps\nprincipal_apps\n"
+            b"0000000000000007\n"
+        )
         return objects / "snapshot-0000000000000007"
 
     def test_settings_readback_follows_owner_binding_and_checks_the_persisted_values(self):
@@ -631,11 +635,14 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 })
                 profile = original.parent.parent
                 marker = profile / "app-root.v2"
+                reservation = profile / "reservation.v1"
                 if changed_binding == "object":
                     original.rename(original.with_name("snapshot-0000000000000008"))
-                    marker.write_text(marker.read_text().replace("0000000000000007", "0000000000000008"))
+                    for record in (marker, reservation):
+                        record.write_bytes(record.read_bytes().replace(b"0000000000000007", b"0000000000000008"))
                 else:
-                    marker.write_text(marker.read_text().replace("profile_apps", "profile_later"))
+                    for record in (marker, reservation):
+                        record.write_bytes(record.read_bytes().replace(b"profile_apps", b"profile_later"))
                     profile.rename(profile.with_name("profile_later"))
                 reopened = profile_settings_from_tree(tree)
                 self.assertEqual(saved.choices, reopened.choices)
@@ -671,6 +678,33 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             self.assertIn("original Data copy was replaced", result["error"])
             self.assertNotIn("profile_settings", result)
 
+    def test_settings_readback_requires_the_separate_object_reservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            reservation = snapshot.parent.parent / "reservation.v1"
+            expected = (
+                b"NAGI-SETTINGS-PROFILE-1\n0000000000000001\nprofile_apps\nprincipal_apps\n"
+                b"0000000000000007\n"
+            )
+            reservation.write_bytes(expected)
+            self.assertEqual(profile_settings_from_tree(tree).choices.revision, 3)
+            for original, replacement in (
+                (b"NAGI-SETTINGS-PROFILE-1", b"NAGI-CALENDAR-PROFILE-1"),
+                (b"0000000000000001", b"0000000000000002"),
+                (b"profile_apps", b"profile_later"),
+                (b"principal_apps", b"principal_other"),
+                (b"0000000000000007", b"0000000000000008"),
+            ):
+                with self.subTest(field=original):
+                    reservation.write_bytes(expected.replace(original, replacement))
+                    with self.assertRaisesRegex(DataError, "Settings object reservation"):
+                        profile_settings_from_tree(tree)
+            reservation.unlink()
+            with self.assertRaisesRegex(DataError, "Settings object reservation"):
+                profile_settings_from_tree(tree)
+
     def test_settings_readback_rejects_noncanonical_owner_reservations(self):
         with tempfile.TemporaryDirectory() as directory:
             tree = Path(directory)
@@ -679,6 +713,8 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             marker = snapshot.parent.parent / "app-root.v2"
             original = marker.read_bytes().replace(b"principal_apps", b"principal.apps:dev")
             marker.write_bytes(original)
+            reservation = marker.with_name("reservation.v1")
+            reservation.write_bytes(reservation.read_bytes().replace(b"principal_apps", b"principal.apps:dev"))
             self.assertEqual(profile_settings_from_tree(tree).choices.model, "standard")
             for field, value in (
                 (1, b"0" * 16),
