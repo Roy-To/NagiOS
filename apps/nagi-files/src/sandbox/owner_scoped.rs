@@ -1047,7 +1047,7 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
     ) -> Result<ListingPage, FilesError> {
         self.collect_listing_page(
             location,
-            ListingPageBuilder::new(None, ListingDirection::After, crate::DIRECTORY_PAGE_SIZE),
+            ListingPageBuilder::new(None, ListingDirection::First, crate::DIRECTORY_PAGE_SIZE),
             check_active,
             |path, visitor| {
                 self.root
@@ -2739,6 +2739,7 @@ mod tests {
                     let page = files
                         .list_durable_directory(&chosen, id, || Ok(()))
                         .unwrap();
+                    assert_eq!(page.entries.len(), 1);
                     assert_eq!(page.entries[0].name.as_str(), "original.txt");
                     assert!(!page.has_next);
 
