@@ -337,11 +337,11 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M21.01 | 一部 | Ubuntu Host で checkout 外の Cargo プロジェクトが公開 Rust SDK だけを直接依存にしてネイティブの見本をビルド。[#1458 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52422746263)（`f3ea2481`） では公開手順の外部実行と、独立した作業領域から生成した NAPP・XAPP のバイト一致も確認 | 0.2 で配布する SDK の固定版でも外部ビルドを確認する |
-| M21.02 | ない | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700)（`75597435`） で、試験鍵で署名した公開 SDK サンプルを使用。不正な署名を拒否し、在庫を再オープンして未導入を確認。正規導入後は Package Provider から読み戻した署名済みパッケージと同じ実行バイトを Host Installer から別プロセスで起動 | 署名つきパッケージを Linux 製品の経路で検証・導入し、監督による起動を確認する |
-| M21.03 | ない（推測） | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700)（`75597435`） で、署名済みの起動宣言に対し、宣言と同意がある権限は許可、未宣言は拒否、終了後の旧セッションの許可は失効と Host の `LaunchRegistry` が判断 | 製品の起動と IPC を通じ、見本アプリが受け取る実効権限と拒否時に処理が実行されないことを確認する |
+| M21.02 | 一部 | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700) では不正署名を拒否し、在庫を再オープンして未導入を確認。[固定 main `d33cc2cf` の Linux 開発イメージ](https://github.com/Roy-To/NagiOS/actions/runs/52789269248) では、署名済み見本を導入し、監督から起動して終了を確認した。同じ実行ファイルと導入世代を、停止後の Data から読み戻した | 正式配布候補のパッケージ導入・監督起動を確認する |
+| M21.03 | 一部 | [#1591 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52797226231) で、未宣言権限の拒否、一回許可の終了時失効、次回起動での同意の取り直し、同意要求を閉じた後の再要求を確認。[Linux 開発起動票](https://github.com/Roy-To/NagiOS/actions/runs/52789269248/artifacts/18256069478) は実子起動中の未宣言権限拒否と終了後の起動登録の消滅を記録 | 製品の同意画面と IPC を通じ、宣言済みの権限が同意後にだけ使え、拒否時は操作が実行されないことを確認する |
 | M21.04 | ある | `sdk/rust` の `manifest_contract_rejects_incompatible_sdk_major_version`（実行: CI） | なし |
 | M21.05 | ある（Host のみ） | [#1458 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52422746263)（`f3ea2481`） で `sdk/tests/check_application.py` が生成物3点のバイト一致を検査。外部 C・Rust の共通 `application@1` fixture、Rust の IPC エラーのコードとローカライズキーを含む4件を確認。実行時の workflow は `a7b5ae40` の main に同じ内容で取込済み | なし（Host のみ） |
-| M21.06 | ない | 同じ Ubuntu Host で、見本が intent の未宣言を拒否し、明示した宣言で受理し、異なる版を拒否することを確認 | 製品の IPC で intent を配送し、宣言がある場合とない場合をそれぞれ確認する |
+| M21.06 | 一部（Host のみ） | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52797226231) で、公開 SDK の見本が宣言済み intent を受理し、未宣言なら起動時の引数に渡さないことを確認。0.2 の署名済み XAPP v1 では intent 宣言が未投影で、製品の intent 配送は未対応 | 製品の intent 配送は [0.2 の既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) に記載 |
 
 ### M22 一人称アプリの共通枠組み
 
