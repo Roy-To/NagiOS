@@ -27,6 +27,9 @@ from task24_rfb_automatic import l9_surface_pixels
 MAX_CPIO_BYTES = 128 * 1024 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
+REQUEST_NUMBER = r"([1-9][0-9]{0,19})"
+REQUEST_FIELDS = rf" home_launch={REQUEST_NUMBER} attempt={REQUEST_NUMBER}"
+ANSWER_WRITTEN = "NAGI_DEV_LOCAL_AI owner=answer_written" + REQUEST_FIELDS
 HOME_CANVAS = b"\xf3\xf7\xf7"
 HOME_TEXT = b"\x19\x25\x2b"
 EMPTY_BODY = HOME_CANVAS * (304 * 86)
@@ -141,8 +144,8 @@ def require_boot_disks(devices, bundle, run):
 
 def require_lifecycle(serial, media_generation, worker_pins):
     """Require one admitted request, one reaped worker, and one delivered answer."""
-    number = r"([1-9][0-9]{0,19})"
-    request = rf" home_launch={number} attempt={number}"
+    number = REQUEST_NUMBER
+    request = REQUEST_FIELDS
     worker = request + rf" worker_pid={number}"
     profiles = {"engine-x86_64": "baseline", "engine-x86_64-avx2": "avx2"}
     records = {
@@ -246,6 +249,21 @@ def wait_home_capture(guest, accept, timeout=20):
     raise ValueError("Home capture did not reach the expected screen before the deadline")
 
 
+def wait_home_answer(guest, timeout):
+    deadline = time.monotonic() + timeout
+    answer = re.compile("^" + ANSWER_WRITTEN + r"\r?\n", re.MULTILINE)
+    while time.monotonic() < deadline:
+        if guest.process.poll() is not None:
+            raise ValueError("guest exited while waiting for the Home answer")
+        serial = read_bounded(guest.serial, MAX_CAPTURE_BYTES).decode(errors="replace")
+        if guest_failed(serial):
+            raise ValueError("guest failure while waiting for the Home answer")
+        if answer.search(serial):
+            return
+        time.sleep(0.2)
+    raise ValueError("Home answer was not recorded before the deadline")
+
+
 def question_form_matches(frame, compare, *, question_required=True):
     try:
         title_prompt, body = home_pixels(frame, question_required=question_required)
@@ -278,7 +296,6 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     (output / "question.ppm").write_bytes(question)
     title_prompt, _ = home_pixels(question)
     ready_controls = question_controls(question, height)
-    answer_marker = "NAGI_DEV_LOCAL_AI owner=answer_written "
     guest.keys("ret")
     # The framebuffer and serial output are sampled independently. The owner
     # can write the answer while an already captured frame still shows pending.
@@ -288,7 +305,7 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     ))
     (output / "pending.ppm").write_bytes(pending)
     _, pending_body = home_pixels(pending)
-    guest.wait_for(answer_marker, answer_timeout)
+    wait_home_answer(guest, answer_timeout)
 
     def reply_visible(frame):
         return question_form_matches(frame, lambda identity, body: identity == title_prompt

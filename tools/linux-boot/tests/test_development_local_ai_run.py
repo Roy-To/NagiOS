@@ -221,7 +221,10 @@ class LocalAiRunTests(unittest.TestCase):
         guest.process.poll.return_value = None
         # The owner can finish before the observer reads serial for a frame
         # already captured with the in-flight controls.
-        guest.lines.return_value = ["NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"]
+        answer = "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"
+        guest.lines.return_value = [answer]
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text(answer + "\n")
         question = home_capture()
         pending = home_capture(body_x=15, control_x=10)
         reply = home_capture(body_x=17)
@@ -242,11 +245,47 @@ class LocalAiRunTests(unittest.TestCase):
         flow.opened_app.assert_called_once()
         guest.type.assert_called_once_with(local_ai.SYNTHETIC_QUESTION)
         self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("q",), ("ret",)])
-        guest.wait_for.assert_called_once_with("NAGI_DEV_LOCAL_AI owner=answer_written ", 180)
         self.assertTrue(result["body_stable"])
         for name, frame in (("question", question), ("pending", pending),
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
+
+    def test_guest_failure_during_answer_wait_prevents_reply_capture(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.return_value = []
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text(
+            "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+            "Out of memory: Killed process"
+        )
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home", home_capture(prompt_x=None), home_capture(),
+            home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            with self.assertRaisesRegex(ValueError, "guest failure while waiting for the Home answer"):
+                local_ai.record_home(guest, flow, self.bundle)
+
+        self.assertEqual(guest.ppm_frame.call_count, 4)
+        self.assertFalse((self.bundle / "reply.ppm").exists())
+
+    def test_answer_wait_requires_a_complete_serial_record(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        answer = "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"
+        guest.serial.write_text("prefix " + answer + "\n" + answer)
+
+        def finish_record(_delay):
+            with guest.serial.open("a") as serial:
+                serial.write("\n")
+
+        with patch.object(local_ai.time, "sleep", side_effect=finish_record) as sleep:
+            local_ai.wait_home_answer(guest, 1)
+        sleep.assert_called_once()
 
     def test_guest_failure_during_question_capture_prevents_submission(self):
         guest, flow = Mock(), Mock()
@@ -263,7 +302,6 @@ class LocalAiRunTests(unittest.TestCase):
                 local_ai.record_home(guest, flow, self.bundle)
 
         guest.keys.assert_called_once_with("q")
-        guest.wait_for.assert_not_called()
         self.assertEqual(guest.ppm_frame.call_count, 2)
         self.assertFalse((self.bundle / "question.ppm").exists())
 
