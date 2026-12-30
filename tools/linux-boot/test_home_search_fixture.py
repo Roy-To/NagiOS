@@ -1,3 +1,4 @@
+from functools import partial
 import hashlib
 from pathlib import Path
 import shutil
@@ -17,6 +18,9 @@ from run_main_image_scenarios import FlowError, debugfs
 from test_run_main_audit_checks import profile_record
 
 
+OBSERVED_SERIAL = b"development display ready\n"
+
+
 def paragraph(text):
     return b"<!--nagi:block-id=0000000000000002-->\n" + text.encode("ascii") + b"\n"
 
@@ -32,6 +36,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
             guest.process.returncode = 0
             guest.process.poll.return_value = None
             guest.lines.return_value = []
+            guest.serial.read_bytes.return_value = OBSERVED_SERIAL
             scenario.info = {}
 
             def seed(source, destination):
@@ -66,7 +71,8 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
         scenario.note.assert_called_once_with(guest, NOTE_TITLE, NOTE_BODY, first=True, before_input=ANY)
         self.assertEqual(scenario.info["Home search setup media"], ["system", "data"])
         self.assertEqual(scenario.info["Home search manifest sha256"], "fixture")
-        actions = [event for event in guest.mock_calls if event[0] not in ("lines", "process.poll")]
+        actions = [event for event in guest.mock_calls
+                   if event[0] not in ("lines", "process.poll", "serial.read_bytes")]
         self.assertEqual(actions, [
             call.boot_media(scenario.bundle),
             call.keys("ret"), call.keys("esc"), call.pause(),
@@ -367,6 +373,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
         guest = scenario.boot.return_value
         guest.process.poll.return_value = None
         guest.lines.return_value = []
+        guest.serial.read_bytes.return_value = OBSERVED_SERIAL
 
         def stop():
             guest.process.returncode = 1
@@ -395,9 +402,10 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                     guest.process.returncode = 0
                     guest.process.poll.return_value = None
                     guest.lines.return_value = []
+                    guest.serial.read_bytes.return_value = OBSERVED_SERIAL
 
                     def stop():
-                        guest.lines.return_value = [marker + " synthetic detail"]
+                        guest.serial.read_bytes.return_value += (marker + " synthetic detail\n").encode()
 
                     guest.stop.side_effect = stop
                     with self.assertRaisesRegex(FlowError, "Home search setup guest reported"):
@@ -416,15 +424,68 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                     guest.process.returncode = 0
                     guest.process.poll.return_value = None
                     guest.lines.return_value = []
+                    guest.serial.read_bytes.return_value = OBSERVED_SERIAL
 
                     def stop():
-                        guest.lines.return_value = [marker + " synthetic detail"]
+                        guest.serial.read_bytes.return_value += (marker + " synthetic detail\n").encode()
 
                     guest.stop.side_effect = stop
                     with self.assertRaisesRegex(FlowError, "Home search seeded Files guest reported"):
                         exercise_home_search_seeded_files(scenario, root, (DIRECTORY, "crosscheck.txt"))
                     guest.stop.assert_called_once_with()
                     self.assertNotIn("Home search seeded Files media", scenario.info)
+
+    def test_both_boots_require_the_observed_serial_after_clean_stop(self):
+        from run_main_image_scenarios import SCENARIOS, exercise_home_search_seeded_files
+
+        ready = OBSERVED_SERIAL
+        observed = b"earlier startup output\r\n" + ready
+        for boot in (1, 2):
+            for final, accepted in (
+                (observed + b"clean shutdown\n", True),
+                (b"", False),
+                (ready, False),
+                (b"changed startup output\r\n" + ready, False),
+            ):
+                with self.subTest(boot=boot, final=final), tempfile.TemporaryDirectory() as scratch:
+                    root = Path(scratch)
+                    data = root / "data.raw"
+                    data.touch()
+                    scenario = Mock(run=root, data=data, info={}, locale="en")
+                    guest = scenario.boot.return_value
+                    guest.serial = root / "serial.log"
+                    guest.serial.write_bytes(observed)
+                    guest.process.poll.return_value = None
+                    guest.process.returncode = 0
+                    guest.lines.side_effect = lambda: guest.serial.read_text().splitlines()
+                    guest.stop.side_effect = lambda: guest.serial.write_bytes(final)
+
+                    with (
+                        patch("home_search_receipt.require_bundle_home_manifest"),
+                        patch("home_search_fixture.seed_home_search_files") as prepare,
+                        patch("run_main_image_scenarios.exercise_home_search_seeded_files") as seeded,
+                        patch("run_main_image_scenarios.Guest", return_value=guest),
+                        patch("run_main_image_scenarios.exercise_home_search_prompt_targets"),
+                    ):
+                        if boot == 1:
+                            exercise = partial(SCENARIOS["home-search-setup"], scenario)
+                            media = "Home search setup media"
+                        else:
+                            exercise = partial(exercise_home_search_seeded_files,
+                                               scenario, root, (DIRECTORY, "crosscheck.txt"))
+                            media = "Home search seeded Files media"
+                        if accepted:
+                            exercise()
+                            self.assertIn(media, scenario.info)
+                            self.assertEqual(prepare.call_count, int(boot == 1))
+                            self.assertEqual(seeded.call_count, int(boot == 1))
+                        else:
+                            with self.assertRaisesRegex(FlowError, "did not preserve observed serial"):
+                                exercise()
+                            prepare.assert_not_called()
+                            seeded.assert_not_called()
+                            self.assertNotIn(media, scenario.info)
+                        guest.stop.assert_called_once_with()
 
     def test_seeded_files_rejects_a_different_data_file_at_the_same_path(self):
         from run_main_image_scenarios import exercise_home_search_seeded_files
@@ -572,6 +633,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                 guest.process.returncode = 0
                 guest.process.poll.return_value = None
                 guest.lines.return_value = []
+                guest.serial.read_bytes.return_value = OBSERVED_SERIAL
                 exercise_home_search_seeded_files(scenario, private, (DIRECTORY, "crosscheck.txt"))
 
             make_guest.assert_called_once_with(scenario.bundle, private, 2)
@@ -900,6 +962,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
             scenario.boot.return_value.process.returncode = 0
             scenario.boot.return_value.process.poll.return_value = None
             scenario.boot.return_value.lines.return_value = []
+            scenario.boot.return_value.serial.read_bytes.return_value = OBSERVED_SERIAL
             with (patch("home_search_fixture.seed_home_search_files"),
                   patch("home_search_receipt.require_bundle_home_manifest", return_value="control") as manifest,
                   patch("run_main_image_scenarios.exercise_home_search_seeded_files") as seeded):
