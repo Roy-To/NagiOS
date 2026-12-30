@@ -34,6 +34,16 @@ SNAPSHOT_HEADER = struct.Struct("<8sQQ")
 SETTINGS_HEADER = struct.Struct("<16sQII")
 SETTINGS_MAGIC = b"NAGI-SETTINGS\0\0\x01"
 MAX_SETTINGS_PAYLOAD_BYTES = 4096
+# Canonical Settings reservation written by the Linux Profile volume owner.
+SETTINGS_OWNER_BINDING = re.compile(
+    rb"NAGI-SETTINGS-APP-ROOT-2\n"
+    rb"[0-9a-f]{16}\n"                        # user
+    rb"profile_[a-zA-Z0-9_-]{1,128}\n"
+    rb"[a-zA-Z0-9_.:-]{1,128}\n"              # principal
+    rb"org\.nagi\.settings\n0000fffa\n0000fffa\n"  # app ID, UID, GID
+    rb"[0-9a-f]{16}\n[0-9a-f]{16}\n"         # object, app-root inode
+    rb"[0-9a-f]{64}\n"                        # selected Data identity
+)
 INDEX_RECORD_HEADER = struct.Struct(">QQI")
 NOTES_METADATA_FIELDS = {
     b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
@@ -516,10 +526,10 @@ def profile_settings_from_tree(tree: Path) -> SettingsReadback:
         raise DataError("missing Settings owner binding")
     with marker.open("rb") as stream:
         binding = stream.read(1025)
+    if not SETTINGS_OWNER_BINDING.fullmatch(binding):
+        raise DataError("invalid Settings owner binding")
     fields = tuple(binding.splitlines())
-    if (len(binding) > 1024 or len(fields) != 10 or fields[0] != b"NAGI-SETTINGS-APP-ROOT-2"
-            or fields[2] != profile.name.encode() or fields[4] != b"org.nagi.settings"
-            or not re.fullmatch(rb"[0-9a-f]{16}", fields[7]) or int(fields[7], 16) == 0):
+    if fields[2] != profile.name.encode() or any(int(fields[i], 16) == 0 for i in (1, 7, 8)):
         raise DataError("invalid Settings owner binding")
     snapshot = objects / f"snapshot-{fields[7].decode('ascii')}"
     if snapshot.is_symlink() or not snapshot.is_file():

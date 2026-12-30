@@ -668,6 +668,38 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             self.assertIn("original Data copy was replaced", result["error"])
             self.assertNotIn("profile_settings", result)
 
+    def test_settings_readback_rejects_noncanonical_owner_reservations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            marker = snapshot.parent.parent / "app-root.v2"
+            original = marker.read_bytes().replace(b"principal_apps", b"principal.apps:dev")
+            marker.write_bytes(original)
+            self.assertEqual(profile_settings_from_tree(tree).choices.model, "standard")
+            for field, value in (
+                (1, b"0" * 16),
+                (1, b"000000000000000Z"),
+                (3, b"invalid principal"),
+                (3, b"p" * 129),
+                (5, b"0000fffb"),
+                (6, b"0000fffb"),
+                (8, b"0" * 16),
+                (9, b"Z" * 64),
+            ):
+                with self.subTest(field=field, value=value):
+                    fields = original.split(b"\n")
+                    fields[field] = value
+                    marker.write_bytes(b"\n".join(fields))
+                    with self.assertRaisesRegex(DataError, "invalid Settings owner binding"):
+                        profile_settings_from_tree(tree)
+
+            for record in (original.rstrip(b"\n"), original.replace(b"\n", b"\r\n")):
+                with self.subTest(record=record):
+                    marker.write_bytes(record)
+                    with self.assertRaisesRegex(DataError, "invalid Settings owner binding"):
+                        profile_settings_from_tree(tree)
+
     def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
         with tempfile.TemporaryDirectory() as directory:
             tree = Path(directory)
