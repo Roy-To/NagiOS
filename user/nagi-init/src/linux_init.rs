@@ -95,7 +95,8 @@ mod linux_local_ai_request;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    any(nagi_dev_local_ai, test)
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
 ))]
 #[path = "linux_local_ai_worker.rs"]
 mod linux_local_ai_worker;
@@ -10028,7 +10029,7 @@ fn application_surface_arguments<'a>(
 ) -> Result<([&'a str; 4], usize), BackendError> {
     if development_local_ai {
         if !cfg!(all(nagi_dev_local_ai, feature = "linux-home-app"))
-            || app_id != &AppId::from_identifier(b"org.nagi.home")
+            || app_id != &nagi_model::AppId::from_identifier(b"org.nagi.home")
             || note_selector.is_some()
         {
             return Err(BackendError::ProtocolViolation);
