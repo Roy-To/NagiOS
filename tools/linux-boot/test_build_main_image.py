@@ -75,6 +75,7 @@ class IdentityTrialImageTests(unittest.TestCase):
                               trial_identity_generation=3)
             self.assertTrue(build_executables.call_args.kwargs["reuse_builtin_apps"])
             self.assertFalse(build_executables.call_args.kwargs["reuse_boot_identity"])
+            self.assertTrue(build_executables.call_args.kwargs["development_ab_identity"])
             signer.sign.assert_called_once_with(subject.CATALOG_DOMAIN + b"trial catalog payload")
             self.assertEqual(key.read_bytes(), b"original anchor")
 
@@ -113,6 +114,7 @@ class SdkSampleImageTests(unittest.TestCase):
                 )
             self.assertEqual(set(built), {"init", "task24-identity-ready.elf"})
             self.assertEqual(cargo.call_count, 2)
+            self.assertNotIn("nagi_dev_ab_identity", cargo.call_args.args[-1])
 
             staging = work / "system"
             staging.mkdir()
@@ -802,9 +804,11 @@ class KeySwapTests(unittest.TestCase):
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
-                     local_ai_media, home_search_acceptance, reuse_builtin_apps, reuse_boot_identity):
+                     local_ai_media, home_search_acceptance, reuse_builtin_apps, reuse_boot_identity,
+                     development_ab_identity):
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(reuse_boot_identity)
+                self.assertFalse(development_ab_identity)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)

@@ -5,26 +5,33 @@ use std::io::Read;
 const MAX_DESCRIPTOR_BYTES: u64 = 192;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct JournalSelection {
-    pub(super) attempt: String,
-    pub(super) mode: JournalMode,
+pub(crate) struct JournalSelection {
+    pub(crate) attempt: String,
+    system_sha256: String,
+    pub(crate) mode: JournalMode,
+}
+
+impl JournalSelection {
+    pub(crate) fn directory_name(&self) -> String {
+        format!("c3-identity-trial-{}-{}", self.system_sha256, self.attempt)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum JournalMode {
+pub(crate) enum JournalMode {
     Trial,
     Confirmed,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum SelectionError {
+pub(crate) enum SelectionError {
     Read,
     Invalid,
     WrongSystem,
 }
 
 /// The expected digest comes from the signed metadata of the verified System mount.
-pub(super) fn read_for_system(
+pub(crate) fn read_for_system(
     reader: impl Read,
     verified_system_sha256: &str,
 ) -> Result<JournalSelection, SelectionError> {
@@ -66,6 +73,7 @@ pub(super) fn read_for_system(
     }
     Ok(JournalSelection {
         attempt: attempt.into(),
+        system_sha256: digest.into(),
         mode,
     })
 }
@@ -105,6 +113,10 @@ mod tests {
         ] {
             let parsed = read_for_system(input(mode).as_bytes(), DIGEST).unwrap();
             assert_eq!(parsed.attempt, ATTEMPT);
+            assert_eq!(
+                parsed.directory_name(),
+                format!("c3-identity-trial-{DIGEST}-{ATTEMPT}")
+            );
             assert_eq!(parsed.mode, expected);
         }
     }

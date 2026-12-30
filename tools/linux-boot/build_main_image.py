@@ -156,6 +156,7 @@ def build_executables(
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
     local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
+    development_ab_identity: bool = False,
 ) -> dict[str, Path]:
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
@@ -215,6 +216,8 @@ def build_executables(
     check_rustflags(repo, pid1)  # also refuses rustflags in Cargo config files
     cfgs = [arg for cfg in PID1_CFGS for arg in ("--cfg", cfg)]
     features = PID1_FEATURES
+    if development_ab_identity:
+        cfgs.extend(("--cfg", "nagi_dev_ab_identity"))
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
@@ -394,7 +397,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   local_ai_media=local_ai_media is not None,
                                   home_search_acceptance=home_search_acceptance,
                                   reuse_builtin_apps=shared_apps is not None,
-                                  reuse_boot_identity=shared_identity is not None)
+                                  reuse_boot_identity=shared_identity is not None,
+                                  development_ab_identity=trial_identity_generation is not None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)

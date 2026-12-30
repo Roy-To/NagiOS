@@ -27,8 +27,8 @@ pub(super) mod data_mount_owner;
 #[path = "release_data.rs"]
 mod release_data;
 pub(crate) use release_data::VerifiedDataRoot;
-#[cfg(test)]
-mod development_ab_selection;
+#[cfg(any(nagi_dev_ab_identity, test))]
+pub(super) mod development_ab_selection;
 #[cfg_attr(not(nagi_release_build), allow(dead_code))]
 mod release_system;
 #[cfg(nagi_release_build)]
