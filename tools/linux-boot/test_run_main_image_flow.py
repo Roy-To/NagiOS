@@ -407,7 +407,7 @@ class HomeInputTests(unittest.TestCase):
         ink = bytes((25, 37, 43))
         strip = bytes((28, 36, 46))
 
-        def frame(locale, height, *, title=True, notice=False, clipped=False):
+        def frame(locale, height, *, title=True, notice=False, clipped=False, with_strip=True):
             pixels = bytearray(canvas * (320 * 200))
 
             def set_pixel(x, y, rgb):
@@ -419,19 +419,20 @@ class HomeInputTests(unittest.TestCase):
                 _, title_pixels = text_pixels(load_glyphs(), label)
                 for x, y in title_pixels:
                     set_pixel(8 + x, 7 + y, ink)
-            for y in (height - 16, height - 4):
-                for x in range(104, 134):
-                    set_pixel(x, y, flow.HOME_FOOTER_BORDER)
             if clipped:
                 set_pixel(319, 179, strip)
             if notice:
-                for y in range(176, 200):
-                    set_pixel(319, y, strip)
+                if with_strip:
+                    for y in range(176, 200):
+                        set_pixel(319, y, strip)
                 for (top, rgb), rows in zip(flow.HOME_NOTIFICATION_INK, flow.HOME_NOTIFICATION_ROWS[locale]):
                     for y, row in enumerate(rows, top):
                         for x in range(row.bit_length()):
                             if row & (1 << x):
                                 set_pixel(4 + x, y, rgb)
+            for y in (height - 16, height - 4):
+                for x in range(104, 134):
+                    set_pixel(x, y, flow.HOME_FOOTER_BORDER)
             return b"P6\n320 200\n255\n" + pixels
 
         for locale, other in (("en", "ja"), ("ja", "en")):
@@ -442,7 +443,7 @@ class HomeInputTests(unittest.TestCase):
                 self.assertTrue(flow.home_focus_frame(short, locale, focus_enabled=False))
                 for wrong in (short, frame(locale, 176), frame(locale, 200, title=False),
                               frame(locale, 200, notice=True), frame(locale, 200, clipped=True),
-                              full[:20]):
+                              frame(locale, 200, notice=True, with_strip=False), full[:20]):
                     self.assertFalse(flow.home_focus_frame(wrong, locale, focus_enabled=True))
                 for wrong in (full, frame(locale, 200, notice=True), frame(locale, 176),
                               frame(locale, 176, title=False, notice=True), frame(other, 176, notice=True)):

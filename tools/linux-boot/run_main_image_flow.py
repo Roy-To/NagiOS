@@ -371,11 +371,12 @@ HOME_NOTIFICATION_ROWS = {
         ),
     ),
 }
+HOME_NOTIFICATION_BACKGROUND = bytes((28, 36, 46))
 HOME_NOTIFICATION_INK = ((178, bytes((241, 244, 248))), (189, bytes((211, 221, 232))))
 
 
 def home_notification_strip_visible(pixel) -> bool:
-    return pixel is not None and all(pixel(319, y) == bytes((28, 36, 46)) for y in range(176, 200))
+    return pixel is not None and all(pixel(319, y) == HOME_NOTIFICATION_BACKGROUND for y in range(176, 200))
 
 
 def has_home_notification(frame: bytes, locale: str) -> bool:
@@ -426,9 +427,11 @@ def home_focus_frame(frame: bytes, locale: str, *, focus_enabled: bool) -> bool:
         # A full-height Home frame paints its canvas around and below the
         # footer. A residual or clipped overlay must not count as suppression.
         pixel = l9_surface_pixels(frame)
+        overlay_colors = {HOME_NOTIFICATION_BACKGROUND, *(ink for _, ink in HOME_NOTIFICATION_INK)}
         return footer_y == 190 and (
             all(pixel(x, 199) == HOME_CANVAS for x in range(320))
             and all(pixel(319, y) == HOME_CANVAS for y in range(176, 200))
+            and all(pixel(x, y) not in overlay_colors for y in range(176, 200) for x in range(320))
         )
     return footer_y == 166 and has_home_notification(frame, locale)
 
