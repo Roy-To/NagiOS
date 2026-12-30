@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use nagi_home_owner_channel::{LocalAiOperation, LocalAiResult};
 use nagi_identity_session::{
-    LiveStatus, LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
+    LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
 };
 use nagi_local_ai_channel::Failure;
 
+use super::linux_local_ai_session_check;
 use super::linux_local_ai_worker::{LaunchFailure, LocalAiWorker};
 use super::linux_mount_prerequisites::development_model::{
     DevelopmentModelMount, DevelopmentModelPayloads,
@@ -216,13 +217,8 @@ impl Drop for Requests {
 fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u64, job: Job) {
     let cancelled = || job.cancel.load(Ordering::Acquire);
     let expired = || Instant::now() >= job.deadline;
-    let session_stopped = || {
-        cancelled()
-            || !session
-                .try_live_snapshot()
-                .is_ok_and(|snapshot| snapshot.status() == LiveStatus::Live)
-    };
-    let stopped = || expired() || session_stopped();
+    let session_stopped = || linux_local_ai_session_check::stopped(session, cancelled);
+    let stopped = || expired() || session_stopped() || expired();
     let stop_stage = || {
         if expired() {
             "request_deadline"
