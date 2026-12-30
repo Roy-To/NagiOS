@@ -172,24 +172,39 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
             Err(GrantCheck::NotDeclared)
         );
         assert_eq!(registry.next_consent_request(), None);
-        if session_id == AppSessionId(1) {
-            let request = registry
-                .request_consent(app_id, session_id, DECLARED.as_bytes())
-                .expect("declared capability requests consent");
-            assert_eq!(registry.next_consent_request(), Some(request));
+        let mut request = registry
+            .request_consent(app_id, session_id, DECLARED.as_bytes())
+            .expect("declared capability requests consent");
+        assert_eq!(request.app_session_id, session_id);
+        assert_eq!(registry.next_consent_request(), Some(request));
+        if session_id == AppSessionId(2) {
             registry
-                .resolve_consent(&user, &request, Some(GrantDecision::AllowOnce(session_id)))
-                .expect("fixture consents to this launch");
+                .resolve_consent(&user, &request, None)
+                .expect("dismiss the prompt for the replacement launch");
             assert_eq!(registry.next_consent_request(), None);
             assert_eq!(
                 registry.check_grant(app_id, session_id, DECLARED.as_bytes()),
-                GrantCheck::Granted
+                GrantCheck::ConsentRequired
             );
-            assert_eq!(
-                registry.check_grant(app_id, session_id, UNDECLARED),
-                GrantCheck::NotDeclared
-            );
+            request = registry
+                .request_consent(app_id, session_id, DECLARED.as_bytes())
+                .expect("dismissed consent can be requested again");
+            assert_eq!(request.app_session_id, session_id);
+            assert_eq!(registry.next_consent_request(), Some(request));
         }
+        registry
+            .resolve_consent(&user, &request, Some(GrantDecision::AllowOnce(session_id)))
+            .expect("fixture consents to this launch");
+        assert_eq!(registry.next_consent_request(), None);
+        assert_eq!(
+            registry.check_grant(app_id, session_id, DECLARED.as_bytes()),
+            GrantCheck::Granted,
+            "each launch needs its own completed consent"
+        );
+        assert_eq!(
+            registry.check_grant(app_id, session_id, UNDECLARED),
+            GrantCheck::NotDeclared
+        );
         child
             .child()
             .stdin
