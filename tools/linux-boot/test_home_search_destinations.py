@@ -1,8 +1,13 @@
 import hashlib
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from home_search_destinations import files_first_page_visible, files_preview_visible, notes_document_visible
+from home_search_destinations import (
+    files_first_page_visible, files_preview_visible, notes_document_visible, select_fixture_destination,
+)
 from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE, load_glyphs, text_pixels
+from run_main_image_flow import FlowError
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -22,6 +27,49 @@ def synthetic_frame(*labels, bad_tail=b""):
 
 
 class HomeSearchDestinationsTest(unittest.TestCase):
+    def test_pointer_selection_requires_the_matching_destination_before_returning(self):
+        preview = synthetic_frame(
+            (6, 122, "Preview", SECONDARY, CANVAS, 308),
+            (6, 134, "crosscheck.txt", SECONDARY, CANVAS, 308),
+            (6, 146, "Home file preview fixture", SECONDARY, CANVAS, 308),
+        )
+        page = synthetic_frame(
+            (5, 2, "Home - crosscheck-dir", SECONDARY, CANVAS, 310),
+            (94, 44, "F: page1.txt", PRIMARY, SURFACE, 118),
+        )
+        note = synthetic_frame(
+            (12, 12, "Minagi Notes", PRIMARY, CANVAS, 296),
+            (28, 88, "crosscheck-note", PRIMARY, SURFACE, 264),
+            (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264),
+        )
+        before = Path("before.ppm")
+        after = Path("after.ppm")
+        for role, title, correct, wrong in (
+            ("file_preview", "crosscheck.txt", preview, page),
+            ("folder_first_page", "crosscheck-dir", page, note),
+            ("note", "crosscheck-note", note, preview),
+        ):
+            with self.subTest(role=role):
+                guest = Mock()
+                with patch("home_search_destinations.click_fixture_row", return_value="a" * 64) as click:
+                    def settle(path, *, expected_frame):
+                        self.assertEqual(path, after)
+                        click.assert_called_once_with(guest, before, "en", 2, 1, title)
+                        self.assertFalse(expected_frame(wrong))
+                        self.assertTrue(expected_frame(correct))
+
+                    guest.settle.side_effect = settle
+                    self.assertEqual(select_fixture_destination(guest, before, after, "en", role), "a" * 64)
+
+                    guest.settle.side_effect = FlowError("wrong destination")
+                    with self.assertRaisesRegex(FlowError, "wrong destination"):
+                        select_fixture_destination(guest, before, after, "en", role)
+
+                    click.reset_mock()
+                    with self.assertRaisesRegex(FlowError, "separate"):
+                        select_fixture_destination(guest, before, before, "en", role)
+                    click.assert_not_called()
+
     def test_destination_masks_match_the_real_files_renderer(self):
         # Masks captured from OwnerView's actual Home item render at 320x200,
         # using synthetic owner responses on arm64 macOS.

@@ -9,8 +9,9 @@ import stat
 import struct
 import subprocess
 
-from home_search_destinations import files_first_page_visible, files_preview_visible, notes_document_visible
-from home_search_fixture import DIRECTORY, NOTE_TITLE, QUERY
+from home_search_destinations import (
+    FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
+)
 from home_search_frames import fixture_row_targets
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
@@ -18,11 +19,6 @@ SCOPE = "development_home_search"
 MODES = ("search", "control")
 XAPP_V1_HEADER = struct.Struct("<4sHHHIHHHHH")
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
-PRE_CLICK_TITLES = {
-    "file_preview": f"{QUERY}.txt",
-    "folder_first_page": DIRECTORY,
-    "note": NOTE_TITLE,
-}
 EXPECTED = {
     "search": {
         "initial": {"files": 0, "notes": 0},
@@ -156,10 +152,10 @@ def verify_captures(args, locale, opened):
 
 
 def verify_pre_click_captures(paths, reported, locale, opened):
-    if not isinstance(reported, dict) or set(reported) != set(PRE_CLICK_TITLES):
+    if not isinstance(reported, dict) or set(reported) != set(FIXTURE_DESTINATIONS):
         raise ValueError("expected Home Search pre-click digests for all three targets")
     digests = {}
-    for role, title in PRE_CLICK_TITLES.items():
+    for role, (title, _) in FIXTURE_DESTINATIONS.items():
         frame = read_separate_capture(paths[role], f"{role} pre-click", opened)
         digest = hashlib.sha256(frame).hexdigest()
         if digest != reported[role]:
@@ -185,7 +181,7 @@ def main():
                         help="private Files capture after selecting the file result")
     parser.add_argument("--files-first-page", type=Path, required=True,
                         help="private Files capture after selecting the folder result")
-    for role in PRE_CLICK_TITLES:
+    for role in FIXTURE_DESTINATIONS:
         parser.add_argument(f"--before-{role.replace('_', '-')}", type=Path,
                             help="private Home Search capture immediately before selecting this result")
     parser.add_argument("--output", type=Path, required=True)
@@ -206,7 +202,7 @@ def main():
             raise ValueError(f"{mode} build does not identify its Home manifest")
         require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
-    pre_click_paths = {role: getattr(args, f"before_{role}") for role in PRE_CLICK_TITLES}
+    pre_click_paths = {role: getattr(args, f"before_{role}") for role in FIXTURE_DESTINATIONS}
     with_pre_click = "pre_click_sha256" in reports["search"] or any(pre_click_paths.values())
     if with_pre_click and not all(pre_click_paths.values()):
         raise ValueError("expected a Home Search pre-click capture for each of the three targets")

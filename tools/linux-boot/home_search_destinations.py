@@ -1,7 +1,10 @@
 """Recognize fixed resource destinations in a development PPM capture."""
 
+from pathlib import Path
+
 from home_search_fixture import DIRECTORY, FILE_BODIES, FIRST_PAGE_FILE, NOTE_BODY, NOTE_TITLE, QUERY
-from home_search_frames import PRIMARY, SECONDARY, load_glyphs, matches_text
+from home_search_frames import PRIMARY, SECONDARY, click_fixture_row, load_glyphs, matches_text
+from run_main_image_flow import FlowError, Guest
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -49,3 +52,23 @@ def notes_document_visible(frame: bytes, locale: str) -> bool:
         # Additional body rows use primary ink. The read-only hints use other roles.
         and all(pixel(x, y) != PRIMARY for y in range(134, 170) for x in range(28, 292))
     )
+
+FIXTURE_DESTINATIONS = {
+    "file_preview": (PREVIEW_FILE, files_preview_visible),
+    "folder_first_page": (DIRECTORY, files_first_page_visible),
+    "note": (NOTE_TITLE, notes_document_visible),
+}
+
+
+def select_fixture_destination(
+    guest: Guest, before: Path, destination: Path, locale: str, role: str,
+) -> str:
+    """After owner response confirmation, open one row and verify its destination."""
+    if before.resolve() == destination.resolve() or (
+        before.exists() and destination.exists() and before.samefile(destination)
+    ):
+        raise FlowError("expected separate Home Search and destination captures")
+    title, matches = FIXTURE_DESTINATIONS[role]
+    digest = click_fixture_row(guest, before, locale, 2, 1, title)
+    guest.settle(destination, expected_frame=lambda frame: matches(frame, locale))
+    return digest
