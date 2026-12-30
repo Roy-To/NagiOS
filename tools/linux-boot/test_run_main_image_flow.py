@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -168,6 +169,65 @@ class PointerLaunchTests(unittest.TestCase):
 
 
 class GuestStopTests(unittest.TestCase):
+    def test_deep_run_uses_the_same_short_socket_to_launch_and_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / ("deep-" * 30)
+            run.mkdir()
+            with patch.object(flow.subprocess, "Popen") as launch, patch.object(flow, "qmp_command") as command:
+                launch.return_value.poll.return_value = None
+                launch.return_value.wait.return_value = 0
+                guest = flow.Guest(run, run, 1)
+                (run / "serial.log").write_bytes(b"ready")
+                argv = launch.call_args.args[0]
+                address = argv[argv.index("-qmp") + 1]
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.bind(str(guest.socket))
+
+                def reap(*, timeout):
+                    self.assertTrue(guest.socket.is_socket())
+                    return 0
+
+                launch.return_value.wait.side_effect = reap
+                self.assertTrue(guest.stop())
+                self.assertEqual(launch.call_args.kwargs["cwd"], run)
+                self.assertEqual(address, f"unix:{guest.socket},server=on,wait=off")
+                self.assertLess(len(flow.os.fsencode(guest.socket)), 104)
+                self.assertFalse(guest.socket.parent.exists())
+                command.assert_called_once_with(guest.socket, "quit", 5)
+                self.assertEqual((run / "serial-boot1.log").read_bytes(), b"ready")
+
+    def test_short_run_keeps_the_relative_socket_and_artifacts_in_the_run(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            run = Path(tmp)
+            with patch.object(flow.subprocess, "Popen") as launch, patch.object(flow, "qmp_command"):
+                guest = flow.Guest(run, run, 1)
+                guest.serial.write_bytes(b"ready")
+                argv = launch.call_args.args[0]
+                self.assertEqual(argv[argv.index("-qmp") + 1], "unix:qmp.sock,server=on,wait=off")
+                self.assertEqual(guest.socket, run / "qmp.sock")
+                guest.stop()
+                self.assertEqual((run / "serial-boot1.log").read_bytes(), b"ready")
+
+    def test_deep_run_removes_short_socket_directory_when_start_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / ("deep-" * 30)
+            run.mkdir()
+
+            def reject_launch(argv, **kwargs):
+                address = argv[argv.index("-qmp") + 1]
+                socket_path = Path(address.removeprefix("unix:").split(",")[0])
+                self.assertTrue(socket_path.is_absolute())
+                self.assertTrue(socket_path.parent.is_dir())
+                socket_dir.append(socket_path.parent)
+                raise OSError("synthetic launch failure")
+
+            socket_dir = []
+            with patch.object(flow.subprocess, "Popen", side_effect=reject_launch):
+                with self.assertRaisesRegex(OSError, "synthetic launch failure"):
+                    flow.Guest(run, run, 1)
+            self.assertFalse(socket_dir[0].exists())
+            self.assertTrue(run.is_dir())
+
     def test_clean_stop_requires_qmp_quit_and_exit_zero(self):
         for outcome in ("clean", "already exited", "quit rejected", "nonzero exit"):
             with self.subTest(outcome=outcome):
@@ -175,6 +235,7 @@ class GuestStopTests(unittest.TestCase):
                 guest.run = Path("fixture")
                 guest.serial = guest.run / "serial.log"
                 guest.socket = guest.run / "qmp.sock"
+                guest._qmp_directory = None
                 guest.boot = 1
                 guest.process = Mock()
                 guest.process.wait.return_value = 1 if outcome == "nonzero exit" else 0
