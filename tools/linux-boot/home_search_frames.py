@@ -1,0 +1,122 @@
+"""Recognize fixed synthetic Home Search rows in a development PPM capture."""
+
+from functools import cache
+from pathlib import Path
+import re
+
+from home_search_fixture import DIRECTORY, QUERY
+from task24_rfb_automatic import l9_surface_pixels
+
+
+FONT_SOURCE = Path(__file__).resolve().parents[2] / "user/nagi-init/src/font_japanese_generated.rs"
+CANVAS = bytes((243, 247, 247))
+SURFACE = bytes((255, 255, 255))
+PRIMARY = bytes((25, 37, 43))
+SECONDARY = bytes((77, 94, 101))
+FOCUS = bytes((0, 116, 108))
+LABELS = {
+    "en": ("Search", "No matching results.", "results", "Everything", "Files", "Notes"),
+    "ja": ("検索", "一致する結果はありません。", "件", "全て", "ファイル", "メモ"),
+}
+FIXTURE_COUNTS = ((0, 0), (0, 1), (2, 0), (2, 1))
+
+
+@cache
+def load_glyphs():
+    """Read the fixed source revision's generated app bitmap tables."""
+    source = FONT_SOURCE.read_text(encoding="utf-8")
+    glyphs = {}
+    for name, width, advance, height in (
+        ("JAPANESE_GLYPHS", 9, 10, 9),
+        ("ASCII_FALLBACK_GLYPHS", 6, 7, 7),
+        ("APP_SMALL_ASCII_GLYPHS_7X9", 7, 7, 9),
+    ):
+        table = source.split(f"const {name}:", 1)[1].split("= &[", 1)[1].split("];", 1)[0]
+        entries = re.findall(r"\(\s*(0x[0-9a-f]+),\s*\[([\s,0-9a-fx]+)\],?\s*\)", table)
+        if not entries:
+            raise ValueError(f"empty generated glyph table: {name}")
+        for code, bitmap in entries:
+            rows = tuple(int(value, 16) for value in bitmap.split(",") if value.strip())
+            if len(rows) != height or any(row >= 1 << width for row in rows):
+                raise ValueError(f"invalid generated glyph: {name} {code}")
+            glyphs[chr(int(code, 16))] = (width, advance, rows)
+    return glyphs
+
+
+def text_pixels(glyphs, text):
+    left = 0
+    ink = set()
+    for character in text:
+        width, advance, rows = glyphs[character]
+        for y, bits in enumerate(rows):
+            for x in range(width):
+                if bits & (1 << (width - x - 1)):
+                    ink.add((left + x, y))
+        left += advance
+    return left, ink
+
+
+def matches_text(pixel, glyphs, x, y, label, color, *, room=None, caret=False):
+    width, ink = text_pixels(glyphs, label)
+    if caret:
+        ink.update((width, row) for row in range(9))
+        width += 1
+    room = width if room is None else room
+    if width > room:
+        return False
+    return all(
+        pixel(x + dx, y + dy) in ((color,) if (dx, dy) in ink else (CANVAS, SURFACE))
+        for dy in range(9) for dx in range(room)
+    )
+
+
+def fixture_rows_visible(frame: bytes, locale: str, files: int, notes: int) -> bool:
+    """Check the query, unfiltered result count and all visible fixture rows.
+
+    Only the standard 320×200 field-focused layout is covered. An empty frame
+    can be drawn while the resource request is still in flight. The caller must
+    independently establish settlement before recording absent resource rows.
+    """
+    if locale not in LABELS or (files, notes) not in FIXTURE_COUNTS:
+        return False
+    pixel = l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    glyphs = load_glyphs()
+    title, empty, results, everything, file_label, note_label = LABELS[locale]
+    count = files + notes
+    status = f"{count} {results}" if count else empty
+    if not (
+        pixel(8, 20) == pixel(311, 37) == FOCUS
+        and pixel(0, 199) == pixel(319, 199) == CANVAS
+        and matches_text(pixel, glyphs, 8, 7, title, PRIMARY, room=304)
+        and matches_text(pixel, glyphs, 13, 25, QUERY, PRIMARY, room=294, caret=True)
+        and matches_text(pixel, glyphs, 8, 42, status, SECONDARY, room=304)
+    ):
+        return False
+
+    expected = {}
+    if files:
+        expected.update({f"{QUERY}.txt": file_label, DIRECTORY: file_label})
+    if notes:
+        expected[f"{QUERY}-note"] = note_label
+
+    top = 53
+    if files and notes:
+        if not matches_text(pixel, glyphs, 12, 56, f"{everything} {count}", PRIMARY):
+            return False
+        top += 17
+    for row_top in range(top, top + 26 * count, 26):
+        title = next((title for title in expected if matches_text(
+            pixel, glyphs, 13, row_top + 3, title, PRIMARY, room=294)), None)
+        # A location subtitle may follow the exact category after two spaces.
+        if title is None or not matches_text(
+            pixel, glyphs, 13, row_top + 14, expected[title] + "  ", SECONDARY
+        ):
+            return False
+        del expected[title]
+
+    # In the pinned layout the footer is below this region. Reject stale rows
+    # even when the status and all expected rows have been drawn.
+    return all(pixel(x, y) == CANVAS
+               for y in range(top + 26 * count, 169) for x in range(8, 312))
