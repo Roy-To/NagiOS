@@ -113,33 +113,35 @@ def require_system_home_manifest(bundle, expected, mode):
     raise ValueError(f"{mode} System Home package manifest differs from the expected signed XAPP input")
 
 
-def read_capture(path: Path, label: str) -> bytes:
+def read_capture(path: Path, label: str) -> tuple[bytes, tuple[int, int]]:
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        file = os.fstat(stream.fileno())
+        if not stat.S_ISREG(file.st_mode):
             raise ValueError(f"expected a regular {label} capture")
         frame = stream.read(MAX_CAPTURE_BYTES + 1)
     if len(frame) > MAX_CAPTURE_BYTES:
         raise ValueError(f"{label} capture exceeds the size limit")
-    return frame
+    return frame, (file.st_dev, file.st_ino)
 
 
-def verify_notes_captures(reference: Path, from_home: Path, locale: str) -> None:
-    if reference.samefile(from_home):
-        raise ValueError("expected separate Notes captures")
-    for path in (reference, from_home):
-        if not notes_document_visible(read_capture(path, "Notes"), locale):
-            raise ValueError("Notes capture does not show the fixed document")
-
-
-def verify_files_captures(preview: Path, first_page: Path, locale: str) -> None:
-    if preview.samefile(first_page):
-        raise ValueError("expected separate Files captures")
-    for path, kind, matches in (
-        (preview, "preview", files_preview_visible),
-        (first_page, "first page", files_first_page_visible),
-    ):
-        if not matches(read_capture(path, f"Files {kind}"), locale):
-            raise ValueError(f"Files {kind} capture does not show the fixed destination")
+def verify_captures(args, locale):
+    captures = (
+        ("notes_reference", args.notes_reference, "Notes", notes_document_visible, "document"),
+        ("notes_from_home", args.notes_from_home, "Notes", notes_document_visible, "document"),
+        ("files_preview", args.files_preview, "Files preview", files_preview_visible, "destination"),
+        ("files_first_page", args.files_first_page, "Files first page", files_first_page_visible, "destination"),
+    )
+    opened = set()
+    digests = {}
+    for name, path, label, matches, expected in captures:
+        frame, identity = read_capture(path, label)
+        if identity in opened:
+            raise ValueError(f"expected a separate file for the {label} capture")
+        opened.add(identity)
+        if not matches(frame, locale):
+            raise ValueError(f"{label} capture does not show the fixed {expected}")
+        digests[name] = hashlib.sha256(frame).hexdigest()
+    return digests
 
 
 def main():
@@ -175,8 +177,7 @@ def main():
         require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
     receipt = complete(reports, identities, manifests)
-    verify_notes_captures(args.notes_reference, args.notes_from_home, receipt["locale"])
-    verify_files_captures(args.files_preview, args.files_first_page, receipt["locale"])
+    receipt["capture_sha256"] = verify_captures(args, receipt["locale"])
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}
     with args.output.open("x", encoding="utf-8") as stream:

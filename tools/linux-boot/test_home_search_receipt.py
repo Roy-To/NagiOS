@@ -144,7 +144,8 @@ class HomeSearchReceiptTest(unittest.TestCase):
             body = (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264)
             frame = synthetic_frame(heading, title, body)
             reference.write_bytes(frame)
-            opened.write_bytes(frame)
+            opened_frame = frame[:-1] + bytes([frame[-1] ^ 1])
+            opened.write_bytes(opened_frame)
             preview = root / "files-preview.ppm"
             page = root / "files-first-page.ppm"
             preview_frame = synthetic_frame(
@@ -201,6 +202,12 @@ class HomeSearchReceiptTest(unittest.TestCase):
 
             self.assertTrue(receipt["notes_display_match"])
             self.assertEqual(receipt["files_display_match"], {"preview": True, "first_page": True})
+            self.assertEqual(receipt["capture_sha256"], {
+                "notes_reference": hashlib.sha256(frame).hexdigest(),
+                "notes_from_home": hashlib.sha256(opened_frame).hexdigest(),
+                "files_preview": hashlib.sha256(preview_frame).hexdigest(),
+                "files_first_page": hashlib.sha256(page_frame).hexdigest(),
+            })
             command[command.index("--output") + 1] = str(root / "bad-files.json")
             for path, wrong, right, kind in (
                 (preview, page_frame, preview_frame, "preview"),
@@ -213,6 +220,13 @@ class HomeSearchReceiptTest(unittest.TestCase):
                     self.assertIn(f"Files {kind} capture does not show the fixed destination", invalid.stderr)
                     self.assertFalse((root / "bad-files.json").exists())
                     path.write_bytes(right)
+
+            page.unlink()
+            page.symlink_to(preview)
+            invalid = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("expected a separate file for the Files first page capture", invalid.stderr)
+            self.assertFalse((root / "bad-files.json").exists())
 
             page.unlink()
             os.mkfifo(page)
@@ -237,7 +251,7 @@ class HomeSearchReceiptTest(unittest.TestCase):
             opened.hardlink_to(reference)
             invalid = subprocess.run(command, capture_output=True, text=True)
             self.assertNotEqual(invalid.returncode, 0)
-            self.assertIn("expected separate Notes captures", invalid.stderr)
+            self.assertIn("expected a separate file for the Notes capture", invalid.stderr)
             self.assertFalse((root / "bad-captures.json").exists())
             opened.unlink()
             opened.write_bytes(frame)
