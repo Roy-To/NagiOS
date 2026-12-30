@@ -12,6 +12,7 @@ import subprocess
 from home_search_destinations import (
     FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
 )
+from home_search_fixture import require_profile_note_witnesses
 from home_search_frames import (
     PROFILE_SEARCHES, SEARCH_STATES, fixture_row_targets, isolation_search_visible, search_state_visible,
 )
@@ -178,6 +179,28 @@ def verify_profile_search_captures(directory, reported, locale, opened):
     return digests
 
 
+def verify_stopped_profile_data(image: Path, reported) -> str:
+    if (not isinstance(reported, dict) or set(reported) != {"sha256", "profile_a", "profile_b"}
+            or not all(isinstance(value, str) for value in reported.values())
+            or not DIGEST.fullmatch(reported["sha256"])):
+        raise ValueError("invalid stopped Profile Data evidence")
+
+    with os.fdopen(os.open(image, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+        original = os.fstat(stream.fileno())
+        if not stat.S_ISREG(original.st_mode):
+            raise ValueError("expected a regular stopped Profile Data image")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != reported["sha256"]:
+            raise ValueError("stopped Profile Data digest differs from the run report")
+        require_profile_note_witnesses(image, reported["profile_a"], reported["profile_b"])
+        observed = image.lstat()
+        if (not os.path.samestat(original, observed)
+                or (original.st_size, original.st_mtime_ns, original.st_ctime_ns)
+                != (observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns)):
+            raise ValueError("stopped Profile Data changed during readback")
+    return digest
+
+
 def verify_pre_click_captures(paths, reported, locale, opened):
     if not isinstance(reported, dict) or set(reported) != set(FIXTURE_DESTINATIONS):
         raise ValueError("expected Home Search pre-click digests for all three targets")
@@ -229,6 +252,8 @@ def main():
                         help="directory of private phase-named Home Search PPMs")
     parser.add_argument("--profile-search-captures", type=Path,
                         help="directory of private Home Search Profile isolation PPMs")
+    parser.add_argument("--stopped-profile-data", type=Path,
+                        help="private stopped search Data image for the two Profile Notes readbacks")
     parser.add_argument("--require-full-captures", action="store_true",
                         help="require click, consent-state and Profile isolation evidence")
     parser.add_argument("--output", type=Path, required=True)
@@ -241,6 +266,9 @@ def main():
     ):
         parser.error("full capture evidence requires all three pre-click captures, "
                      "search-state captures and Profile search captures")
+
+    if args.stopped_profile_data is not None and args.profile_search_captures is None:
+        parser.error("stopped Profile Data requires Profile search captures")
 
     manifest_dir = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
     manifest_files = {"search": "org.nagi.home.search-dev.manifest",
@@ -272,6 +300,9 @@ def main():
     if "profile_search_sha256" in reports["search"] and args.profile_search_captures is None:
         raise ValueError("expected a directory of Home Search Profile captures")
     reported_profile_searches = reports["search"].pop("profile_search_sha256", None)
+    if "stopped_profile_data" in reports["search"] and args.stopped_profile_data is None:
+        raise ValueError("expected the stopped Profile Data image from the run report")
+    reported_profile_data = reports["search"].pop("stopped_profile_data", None)
     receipt = complete(reports, identities, manifests)
     opened = set()
     receipt["capture_sha256"] = verify_captures(args, receipt["locale"], opened)
@@ -289,6 +320,10 @@ def main():
     if args.profile_search_captures is not None:
         receipt["profile_search_sha256"] = verify_profile_search_captures(
             args.profile_search_captures, reported_profile_searches, receipt["locale"], opened,
+        )
+    if args.stopped_profile_data is not None:
+        receipt["stopped_profile_data_sha256"] = verify_stopped_profile_data(
+            args.stopped_profile_data, reported_profile_data,
         )
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}

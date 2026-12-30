@@ -11,6 +11,7 @@ from home_search_fixture import (
     DIRECTORY, FILE_BODIES, NOTE_BODY, NOTE_TITLE, SECOND_PROFILE_NOTE_BODY, SECOND_PROFILE_NOTE_TITLE,
     require_profile_note_witnesses, seed_home_search_files,
 )
+from home_search_receipt import verify_stopped_profile_data
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree
 from run_main_image_scenarios import debugfs
 from test_run_main_audit_checks import profile_record
@@ -95,6 +96,14 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.image()
         before = self.digest()
         require_profile_note_witnesses(self.source, "profile_fixture", "profile_second")
+        report = {"sha256": before.hex(), "profile_a": "profile_fixture", "profile_b": "profile_second"}
+        self.assertEqual(verify_stopped_profile_data(self.source, report), before.hex())
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            verify_stopped_profile_data(self.source, {**report, "sha256": "0" * 64})
+        with self.assertRaisesRegex(DataError, "distinct Home Search Profiles"):
+            verify_stopped_profile_data(self.source, {**report, "profile_b": report["profile_a"]})
+        with self.assertRaisesRegex(ValueError, "stopped Profile Data evidence"):
+            verify_stopped_profile_data(self.source, {"sha256": before.hex()})
         self.assertEqual(self.digest(), before)
 
         with self.assertRaisesRegex(DataError, "distinct Home Search Profiles"):
@@ -122,7 +131,7 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.image()
         before = self.digest()
         with self.assertRaisesRegex(DataError, "one live Notes fixture"):
-            require_profile_note_witnesses(self.source, "profile_fixture", "profile_second")
+            verify_stopped_profile_data(self.source, {**report, "sha256": before.hex()})
         self.assertEqual(self.digest(), before)
 
     def test_positive_index_matches_the_rust_notes_store_writer(self):

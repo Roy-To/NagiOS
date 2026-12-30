@@ -315,6 +315,27 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertEqual(json.loads(state_output.read_text())["profile_search_sha256"], profile_digests)
             state_output.unlink()
 
+            stopped_data = root / "stopped.raw"
+            missing_capture = subprocess.run(
+                state_command[:-2] + ["--stopped-profile-data", str(stopped_data)],
+                capture_output=True, text=True,
+            )
+            self.assertIn("stopped Profile Data requires Profile search captures", missing_capture.stderr)
+            missing_report = subprocess.run(
+                profile_command + ["--stopped-profile-data", str(stopped_data)],
+                capture_output=True, text=True,
+            )
+            self.assertIn("invalid stopped Profile Data evidence", missing_report.stderr)
+            reports["search"]["stopped_profile_data"] = {
+                "sha256": "f" * 64, "profile_a": "profile_first", "profile_b": "profile_second",
+            }
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            missing_image = subprocess.run(profile_command, capture_output=True, text=True)
+            self.assertIn("expected the stopped Profile Data image", missing_image.stderr)
+            self.assertFalse(state_output.exists())
+            del reports["search"]["stopped_profile_data"]
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+
             cross = search_state_dir / "a_sees_b.ppm"
             cross.unlink()
             cross.hardlink_to(search_state_dir / "b_own.ppm")
