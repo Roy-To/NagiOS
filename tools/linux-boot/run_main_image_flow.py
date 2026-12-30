@@ -493,14 +493,18 @@ def app_input_observations(steps: list[dict]) -> dict:
     return observations
 
 
-def next_app(guest: Guest) -> None:
+def next_app(guest: Guest, *, before_input: Callable[[], None] | None = None) -> None:
     """Move the Desktop focus to the next app and open it.
 
     The focus change is a screen of its own; wait for it so that the next
     screenshot waits for the app rather than stopping at the moved focus.
     """
+    if before_input is not None:
+        before_input()
     guest.keys("tab")
     guest.pause()
+    if before_input is not None:
+        before_input()
     guest.keys("ret")
 
 
@@ -767,10 +771,11 @@ class Flow:
         else:
             guest.keys("down", "ret")
         self.shot(guest, "settings-model", "Model preference advanced", require_stable=True)
+        # Back follows the Notification Focus row. Leave Focus unchanged.
         if self.pointer_launch:
-            self.click_after_stable_frame(guest, (12, 66))
+            self.click_after_stable_frame(guest, (12, 86))
         else:
-            guest.keys("down", "ret")
+            guest.keys("down", "down", "ret")
         self.shot(guest, "settings-profile-return", "Returned from Profile Settings", require_stable=True)
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:

@@ -51,6 +51,8 @@ class HomeSearchDestinationsTest(unittest.TestCase):
         ):
             with self.subTest(role=role):
                 guest = Mock()
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
                 with patch("home_search_destinations.click_fixture_row", return_value="a" * 64) as click:
                     def settle(path, *, expected_frame):
                         self.assertEqual(path, after)
@@ -73,6 +75,33 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                     with self.assertRaisesRegex(FlowError, "separate"):
                         select_fixture_destination(guest, before, before, "en", role)
                     click.assert_not_called()
+
+    def test_destination_does_not_accept_a_frame_from_an_unhealthy_guest(self):
+        note = synthetic_frame(
+            (12, 12, "Minagi Notes", PRIMARY, CANVAS, 296),
+            (28, 88, "crosscheck-note", PRIMARY, SURFACE, 264),
+            (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264),
+        )
+        for fault, error in (("oom", "guest reported an OOM"), ("exit", "guest exited")):
+            with self.subTest(fault=fault):
+                guest = Mock()
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
+
+                def settle(_path, *, expected_frame):
+                    self.assertTrue(expected_frame(note))
+                    if fault == "oom":
+                        guest.lines.return_value = ["oom-kill: synthetic"]
+                    else:
+                        guest.process.poll.return_value = 0
+                    return note
+
+                guest.settle.side_effect = settle
+                with (
+                    patch("home_search_destinations.click_fixture_row", return_value="a" * 64),
+                    self.assertRaisesRegex(FlowError, error),
+                ):
+                    select_fixture_destination(guest, Path("before.ppm"), Path("after.ppm"), "en", "note")
 
     def test_destination_masks_match_the_real_files_renderer(self):
         # Masks captured from OwnerView's actual Home item render at 320x200,

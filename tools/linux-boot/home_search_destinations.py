@@ -6,6 +6,7 @@ from pathlib import Path
 from home_search_fixture import DIRECTORY, FILE_BODIES, FIRST_PAGE_FILE, NOTE_BODY, NOTE_TITLE, QUERY
 from home_search_frames import PRIMARY, SECONDARY, click_fixture_row, load_glyphs, matches_text
 from run_main_image_flow import FlowError, Guest
+from run_main_image_scenarios import require_home_search_input_health
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -72,4 +73,5 @@ def select_fixture_destination(
     title, matches = FIXTURE_DESTINATIONS[role]
     before_digest = click_fixture_row(guest, before, locale, 2, 1, title)
     settled = guest.settle(destination, expected_frame=lambda frame: matches(frame, locale))
+    require_home_search_input_health(guest, "Home search destination")
     return before_digest, hashlib.sha256(settled).hexdigest()

@@ -592,7 +592,7 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         self.assertTrue(flow.is_dark_settings_frame(header + frame))
         self.assertFalse(flow.is_dark_settings_frame(b"invalid frame"))
 
-    def test_profile_scenario_uses_the_matching_input_route(self):
+    def test_profile_scenario_returns_without_toggling_notification_focus(self):
         for pointer in (False, True):
             with self.subTest(pointer=pointer):
                 guest = Mock(run=Path("fixture"))
@@ -600,15 +600,16 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 runner = flow.Flow(Path("bundle"), Path("report"), "ja",
                                    pointer_launch=pointer, profile_settings=True)
                 runner.exercise_profile_settings(guest)
+                # Back is the fourth row, after Notification Focus.
                 if pointer:
                     self.assertEqual(guest.move_pointer.call_args_list,
-                                     [call(12, 166), call(12, 26), call(12, 46), call(12, 66)])
+                                     [call(12, 166), call(12, 26), call(12, 46), call(12, 86)])
                     self.assertEqual(guest.click_pointer.call_count, 4)
                     guest.keys.assert_not_called()
                 else:
                     self.assertEqual(guest.keys.call_args_list, [
                         call("down", "down", "down", "down", "ret"),
-                        call("ret"), call("down", "ret"), call("down", "ret"),
+                        call("ret"), call("down", "ret"), call("down", "down", "ret"),
                     ])
                     guest.click_pointer.assert_not_called()
                 self.assertEqual([step["screen"] for step in runner.steps], [

@@ -13,7 +13,9 @@ import unittest
 import test_home_search_frames as search_frames
 from build_main_image import newc
 from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE
-from home_search_receipt import complete, verify_search_state_captures
+from home_search_receipt import (
+    XAPP_V1_HEADER, complete, require_bundle_home_manifest, verify_search_state_captures,
+)
 from test_home_search_destinations import synthetic_frame
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_PACKAGES
 
@@ -52,6 +54,32 @@ def write_profile_search_captures(captures, locale):
 
 
 class HomeSearchReceiptTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires ext4 tools")
+    def test_bundle_with_control_package_cannot_pose_as_search_bundle(self):
+        manifests = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
+        control = (manifests / "org.nagi.home.manifest").read_bytes()
+        search = (manifests / "org.nagi.home.search-dev.manifest").read_bytes()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            system_files = root / "files"
+            system_files.mkdir()
+            # Only the ext4 readback and manifest framing are under test here.
+            xapp = XAPP_V1_HEADER.pack(b"XAPP", 1, 1, len(control), 1, 0, 0, 0, 64, 0)
+            (system_files / "home.xapp").write_bytes(xapp + control + b"P" + bytes(64))
+            subprocess.run([
+                "mke2fs", "-q", "-F", "-t", "ext4", "-d", str(system_files),
+                str(root / "system.raw"), "8M",
+            ], check=True, capture_output=True)
+            build = root / "build.json"
+            control_sha = hashlib.sha256(control).hexdigest()
+            build.write_text(json.dumps({"home_manifest_sha256": control_sha}))
+            self.assertEqual(require_bundle_home_manifest(root, "control"), control_sha)
+            with self.assertRaisesRegex(ValueError, "search build does not identify"):
+                require_bundle_home_manifest(root, "search")
+            build.write_text(json.dumps({"home_manifest_sha256": hashlib.sha256(search).hexdigest()}))
+            with self.assertRaisesRegex(ValueError, "search System Home package manifest differs"):
+                require_bundle_home_manifest(root, "search")
+
     def inputs(self):
         source = "1" * 40
         artifact_names = (*BUNDLE_FILES, "init")
@@ -554,3 +582,133 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertNotEqual(invalid.returncode, 0)
             self.assertIn("bundle digest mismatch", invalid.stderr)
             self.assertFalse(invalid_output.exists())
+
+
+class PinnedHomePairTests(unittest.TestCase):
+    EXPECTED_RUNS = {"search": (101, 1), "control": (102, 1)}
+
+    def pinned_receipts(self, root):
+        from pinned_candidate_receipt import ARTIFACTS, HOME_SEARCH_SCENARIOS, begin, complete
+        from run_main_image_scenarios import HOME_PUBLIC_CHECKS
+
+        receipts = {}
+        for index, (mode, scenario) in enumerate(HOME_SEARCH_SCENARIOS.items()):
+            directory = root / mode
+            directory.mkdir()
+            begin(directory, "1" * 40, "2" * 40, 101 + index, 1)
+            digests = dict.fromkeys(ARTIFACTS, "a" * 64)
+            digests.update({"system.raw": "bc"[index] * 64, "init": "de"[index] * 64})
+            manifest = "ef"[index] * 64
+            result = {"scope": "development_guest", "scenario": scenario, "locale": "en",
+                      "source": "1" * 40, "passed": True, "release_accepted": False,
+                      "checks": dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True),
+                      "home_manifest_sha256": manifest, "kernel_sha256": "a" * 64}
+            receipts[mode] = complete(directory, 101 + index, 1, "success",
+                                      {"source": "1" * 40, **digests, "home_manifest_sha256": manifest},
+                                      {"home-search": result}, digests, home_search=mode)
+        return receipts
+
+    def test_pinned_pair_validates_independent_successful_runs(self):
+        from home_search_receipt import complete_pinned_pair
+
+        with tempfile.TemporaryDirectory() as scratch:
+            receipts = self.pinned_receipts(Path(scratch))
+        result = complete_pinned_pair(receipts, "1" * 40, "2" * 40, self.EXPECTED_RUNS)
+        self.assertEqual(result["runs"], {
+            "search": {"run_id": 101, "run_attempt": 1},
+            "control": {"run_id": 102, "run_attempt": 1},
+        })
+        self.assertEqual(result["kernel_sha256"], "a" * 64)
+        self.assertEqual(result["init_sha256"], {"search": "d" * 64, "control": "e" * 64})
+        self.assertIs(result["release_accepted"], False)
+        self.assertNotIn("home_search", result)
+
+    def test_pinned_pair_rejects_mismatched_or_incomplete_evidence(self):
+        from home_search_receipt import complete_pinned_pair
+
+        with tempfile.TemporaryDirectory() as scratch:
+            receipts = self.pinned_receipts(Path(scratch))
+        for group, key, value in (
+            (None, "workflow_source", "3" * 40),
+            (None, "source", "3" * 40),
+            (None, "run_id", 101),
+            (None, "run_attempt", True),
+            (None, "outcome", "failed"),
+            (None, "guest_flows", {"home-search": 1}),
+            (None, "screen", "unexpected"),
+            ("artifacts", "system.raw", "b" * 64),
+            ("artifacts", "init", "d" * 64),
+            ("artifacts", "kernel.bzImage", "b" * 64),
+            ("home_search", "scenario", "home-search-setup"),
+            ("home_search", "home_manifest_sha256", "e" * 64),
+            ("home_search", "checks", {}),
+            ("home_search", "screenshot", "unexpected"),
+        ):
+            with self.subTest(group=group, key=key), self.assertRaises(ValueError):
+                changed = copy.deepcopy(receipts)
+                control = changed["control"]
+                target = control[group] if group else control
+                target[key] = value
+                complete_pinned_pair(changed, "1" * 40, "2" * 40, self.EXPECTED_RUNS)
+        with self.assertRaisesRegex(ValueError, "two separate pinned runs"):
+            same_run = copy.deepcopy(receipts)
+            same_run["control"]["run_id"] = 101
+            same_run["control"]["run_attempt"] = 2
+            complete_pinned_pair(same_run, "1" * 40, "2" * 40, {"search": (101, 1), "control": (101, 2)})
+        different_kernel = copy.deepcopy(receipts)
+        different_kernel["control"]["artifacts"]["kernel.bzImage"] = "b" * 64
+        different_kernel["control"]["home_search"]["kernel_sha256"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "same kernel"):
+            complete_pinned_pair(different_kernel, "1" * 40, "2" * 40, self.EXPECTED_RUNS)
+
+    def test_pinned_pair_cli_writes_only_after_validation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            self.pinned_receipts(root)
+            output = root / "paired.json"
+            command = [
+                sys.executable, "-B", str(Path(__file__).with_name("home_search_receipt.py")),
+                "--pinned-pair", "--source", "1" * 40, "--workflow-source", "2" * 40,
+                "--search-run", "101", "1", "--control-run", "102", "1",
+                "--search-completed", str(root / "search" / "completed.json"),
+                "--control-completed", str(root / "control" / "completed.json"),
+                "--output", str(output),
+            ]
+            wrong_source = command.copy()
+            wrong_source[wrong_source.index("--source") + 1] = "3" * 40
+            failed = subprocess.run(wrong_source, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse(output.exists())
+
+            control = root / "control" / "completed.json"
+            original = json.dumps(json.loads(control.read_text()))
+            for field, conflicting in (("release_accepted", "true"), ("passed", "false")):
+                # Keep the valid value last so a last-value-wins loader would accept the receipt.
+                with self.subTest(duplicate=field):
+                    label = json.dumps(field) + ": "
+                    self.assertIn(label, original)
+                    control.write_text(original.replace(label, f"{label}{conflicting}, {label}", 1))
+                    duplicate = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    produced_output = output.exists()
+                    output.unlink(missing_ok=True)
+                    self.assertNotEqual(duplicate.returncode, 0)
+                    self.assertIn("duplicate Home search JSON field", duplicate.stderr)
+                    self.assertFalse(produced_output)
+            control.write_text(original)
+
+            for field, unexpected in (("run_id", 103), ("run_attempt", 2)):
+                with self.subTest(unexpected_identity=field):
+                    other_run = json.loads(original)
+                    other_run[field] = unexpected
+                    control.write_text(json.dumps(other_run))
+                    rejected = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    produced_output = output.exists()
+                    output.unlink(missing_ok=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("control Home run identity differs", rejected.stderr)
+                    self.assertFalse(produced_output)
+            control.write_text(original)
+
+            passed = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertFalse(json.loads(output.read_text())["release_accepted"])
