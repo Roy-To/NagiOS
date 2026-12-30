@@ -468,6 +468,8 @@ def profile_settings_receipt(
     if reopened.choices != saved.choices:
         raise FlowError("the same Data did not retain its Settings across reboot")
     choices = saved.choices
+    if choices.notification_focus:
+        raise FlowError("Profile Settings expected Notification Focus to remain off")
     report = {
         "language": choices.language, "notifications": choices.notifications,
         "model": choices.model, "theme": choices.theme, "revision": choices.revision,
