@@ -19,6 +19,10 @@ use super::{
     ProcessFilesystemPolicy, ProcessLaunch, ProcessLifecycle,
 };
 
+#[cfg(feature = "linux-home-app")]
+#[path = "linux_local_ai_exchange.rs"]
+mod exchange;
+
 const RELEASE_LIMIT: Duration = Duration::from_secs(3);
 const REVOKE_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -97,8 +101,14 @@ impl LocalAiWorker {
         }
     }
 
-    pub(super) fn transport(&self) -> &UnixStream {
-        &self.stream
+    #[cfg(feature = "linux-home-app")]
+    pub(super) fn generate(
+        self,
+        prompt: String,
+        deadline: std::time::Instant,
+        stop_requested: impl Fn() -> bool,
+    ) -> Result<String, nagi_local_ai_channel::Failure> {
+        exchange::generate(&self.stream, self.record, prompt, deadline, stop_requested)
     }
 
     pub(super) fn identity(&self) -> nagi_init_spawn_contract::SpawnedProcessIdentity {
