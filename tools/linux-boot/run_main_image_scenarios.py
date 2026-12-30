@@ -140,9 +140,13 @@ class Scenario:
         self.steps.append(capture)
         return image
 
-    def register(self, guest: Guest, *, before_input: Callable[[], None] | None = None) -> None:
+    def register(
+        self, guest: Guest, *, before_input: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
-        self.shot(guest, "language", "language selection")
+        capture_checks = {"before_publish": before_publish} if before_publish is not None else {}
+        self.shot(guest, "language", "language selection", **capture_checks)
         keys = guard_guest_input(guest.keys, before_input)
         type_text = guard_guest_input(guest.type, before_input)
         if self.locale == "ja":
@@ -157,31 +161,41 @@ class Scenario:
         keys("ret")
         guest.pause()
 
-    def unlock(self, guest: Guest, name: str, *, before_input: Callable[[], None] | None = None) -> None:
-        self.shot(guest, name, "Unlock")
+    def unlock(
+        self, guest: Guest, name: str, *, before_input: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> None:
+        capture_checks = {"before_publish": before_publish} if before_publish is not None else {}
+        self.shot(guest, name, "Unlock", **capture_checks)
         guard_guest_input(guest.type, before_input)(self.password)
         guard_guest_input(guest.keys, before_input)("ret")
         guest.wait_for(DESKTOP_READY, 120)
-        self.shot(guest, f"{name}-desktop", "Desktop")
+        self.shot(guest, f"{name}-desktop", "Desktop", **capture_checks)
 
-    def try_start(self, guest: Guest, name: str, what: str) -> bool:
+    def try_start(
+        self, guest: Guest, name: str, what: str, *,
+        before_input: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> bool:
         """True when this boot reaches the Desktop after Unlock.
 
         Otherwise the reason and the screen are recorded and False is
         returned, so the scenario can still check what is on Data.
         """
+        capture_checks = {"before_publish": before_publish} if before_publish is not None else {}
+        input_checks = {"before_input": before_input} if before_input is not None else {}
         try:
             guest.wait_for(DISPLAY_READY, 120)
             shown = [line for line in guest.lines() if DISPLAY_READY in line]
             if not shown[-1].rstrip().endswith("result=ok"):
                 raise FlowError(f"the display did not start: {shown[-1].strip()}")
-            self.unlock(guest, name)
+            self.unlock(guest, name, **input_checks, **capture_checks)
             return True
         except FlowError as error:
             self.info[f"start {what}"] = str(error)
             time.sleep(5)
             try:
-                self.shot(guest, f"{name}-not-started", f"start {what}: no Desktop")
+                self.shot(guest, f"{name}-not-started", f"start {what}: no Desktop", **capture_checks)
             except (OSError, RuntimeError, TimeoutError):
                 pass  # QEMU itself has stopped; the serial log tells why
             return False
@@ -1748,6 +1762,9 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     edited_body = "edited activity body"
     comparison_title = "Comparison note"
     media = {}
+    startup_checks = {
+        "before_input": s.verify_data_identity, "before_publish": s.verify_data_identity,
+    } if reboot else {}
     guest = s.boot()
 
     def stable(name: str, description: str) -> bytes:
@@ -1792,8 +1809,8 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     try:
         if reboot:
             media["initial_boot"] = guest.boot_media(s.bundle)
-        s.register(guest)
-        s.unlock(guest, "unlock-activity")
+        s.register(guest, **startup_checks)
+        s.unlock(guest, "unlock-activity", **startup_checks)
         guest.keys("ret")
         stable("notes-initial", "Opened Notes")
         s.note(guest, title, original, first=True)
@@ -1841,7 +1858,9 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     guest = s.boot()
     try:
         media["same_data_reboot"] = guest.boot_media(s.bundle)
-        if not s.try_start(guest, "unlock-activity-reboot", "after the Activity edit"):
+        if not s.try_start(
+            guest, "unlock-activity-reboot", "after the Activity edit", **startup_checks,
+        ):
             raise FlowError("the second boot did not reach the Desktop")
         search, reopened = open_from_activity()
         if guest.process.poll() is not None:

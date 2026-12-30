@@ -277,9 +277,14 @@ class ActivityReadbackTests(unittest.TestCase):
                     "initial_boot": ["system", "data"],
                     "same_data_reboot": ["system", "data"],
                 })
-                scenario.register.assert_called_once_with(first)
+                checks = {
+                    "before_input": scenario.verify_data_identity,
+                    "before_publish": scenario.verify_data_identity,
+                }
+                scenario.register.assert_called_once_with(first, **checks)
+                scenario.unlock.assert_called_once_with(first, "unlock-activity", **checks)
                 scenario.try_start.assert_called_once_with(
-                    second, "unlock-activity-reboot", "after the Activity edit",
+                    second, "unlock-activity-reboot", "after the Activity edit", **checks,
                 )
                 second.stop.assert_called_once_with()
                 self.assertEqual(captures.call_count, 2)
@@ -458,6 +463,66 @@ class ActivityReadbackTests(unittest.TestCase):
                     self.assertEqual(state_at_replacement, [state(changed)])
                     self.assertEqual(readback.call_count, changed_boot - 1)
                     changed.stop.assert_called_once_with()
+
+    def test_reboot_discards_initial_screens_when_data_changes_during_capture(self):
+        from run_main_image_scenarios import DISPLAY_READY, Scenario, notes_activity_reboot
+
+        for changed_boot, screen in (
+            (1, "language"),
+            (1, "unlock-activity"),
+            (1, "unlock-activity-desktop"),
+            (2, "unlock-activity-reboot"),
+            (2, "unlock-activity-reboot-desktop"),
+        ):
+            with self.subTest(boot=changed_boot, screen=screen), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                output = root / "evidence"
+                output.mkdir()
+                scenario = Scenario(root, output, "en", run=root)
+                scenario.data.write_bytes(b"original Data")
+                scenario.data_identity = scenario.data.stat()
+                state_at_replacement = []
+
+                def state(guest):
+                    return (guest.keys.call_count, guest.type.call_count,
+                            len(scenario.steps), set(output.iterdir()))
+
+                def make_guest(boot):
+                    guest = Mock(run=root)
+                    guest.lines.return_value = [f"{DISPLAY_READY} result=ok"]
+                    guest.process.poll.return_value = None
+                    guest.stop.return_value = True
+
+                    def settle(path, **_options):
+                        name = path.stem.split("-", 1)[-1]
+                        if boot == changed_boot and name == screen:
+                            state_at_replacement.append(state(guest))
+                            scenario.data.rename(root / "original.raw")
+                            scenario.data.write_bytes(b"replacement Data")
+                        frame = {
+                            "notes-target": b"edited",
+                            "activity-result": b"edited",
+                        }.get(name, name.encode())
+                        path.write_bytes(frame)
+                        return frame
+
+                    guest.settle.side_effect = settle
+                    return guest
+
+                first, second = make_guest(1), make_guest(2)
+                reference = ActivityReference((b"owner",), "2", b"digest", 1, "12")
+                with (
+                    patch.object(scenario, "boot", side_effect=(first, second)),
+                    patch("run_main_image_scenarios.read_stopped_activity",
+                          return_value=(reference, True)) as readback,
+                    self.assertRaisesRegex(DataError, "the original Data copy was replaced"),
+                ):
+                    notes_activity_reboot(scenario)
+
+                changed = (first, second)[changed_boot - 1]
+                self.assertEqual(state_at_replacement, [state(changed)])
+                self.assertEqual(readback.call_count, changed_boot - 1)
+                changed.stop.assert_called_once_with()
 
     def test_reboot_receipt_requires_every_fixed_observation(self):
         from run_main_image_scenarios import main, notes_activity_observations
