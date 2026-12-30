@@ -17,8 +17,10 @@ from prepare_development_model_media import (
     DOMAIN, MAX_METADATA, MAX_RECEIPT, is_digest, make_preimage, read_bounded,
 )
 from run_main_image_flow import qemu_argv
+from task24_rfb_automatic import l9_surface_pixels
 
 MAX_CPIO_BYTES = 128 * 1024 * 1024
+MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 
 
 def pinned_preimage(bundle, receipt, receipt_sha, models_lock):
@@ -166,6 +168,62 @@ def require_lifecycle(serial, media_generation):
             "media_generation": generation}
 
 
+def require_visible_home_change(question, pending, reply, stable_reply):
+    """Check the fixed light Home display; visual review still identifies the answer."""
+    title_prompt, bodies = [], []
+    border_color = b"\x4d\x5e\x65"
+    text_color = b"\x19\x25\x2b"
+    canvas_color = b"\xf3\xf7\xf7"
+
+    def region(pixel, left, top, right, bottom):
+        return b"".join(pixel(x, y) for y in range(top, bottom) for x in range(left, right))
+
+    for frame in (question, pending, reply, stable_reply):
+        pixel = l9_surface_pixels(frame)
+        if pixel is None:
+            raise ValueError("expected a centered Home screenshot")
+        if (any(pixel(x, y) != border_color for x in range(8, 312) for y in (38, 56))
+                or any(pixel(x, y) != border_color for x in (8, 311) for y in range(39, 56))):
+            raise ValueError("question field is missing or clipped")
+        title = region(pixel, 8, 7, 312, 16)
+        prompt = region(pixel, 12, 43, 308, 52)
+        if not any(pixel(x, y) == text_color for x in range(12, 308) for y in range(43, 52)):
+            raise ValueError("fixed question is not visible")
+        title_prompt.append((title, prompt))
+        # 176 is the smaller supported child height. Its footer starts below
+        # this band, so a notification or footer change cannot count as a reply.
+        body = region(pixel, 8, 66, 312, 152)
+        if any(body[i:i + 3] not in (canvas_color, text_color) for i in range(0, len(body), 3)):
+            raise ValueError("unexpected pixels in the Home body region")
+        bodies.append(body)
+    if any(view != title_prompt[0] for view in title_prompt[1:]):
+        raise ValueError("Home title or question changed between captures")
+    blank_body, pending_body, reply_body, stable_body = bodies
+    canvas = canvas_color * (304 * 86)
+    if blank_body != canvas or pending_body == canvas or reply_body in (canvas, pending_body):
+        raise ValueError("reply body did not replace the pending display")
+    if reply_body != stable_body:
+        raise ValueError("reply body was not stable")
+    return {
+        "question_unchanged": True,
+        "body_changed_after_pending": True,
+        "body_stable": True,
+        "human_visual_review_required": True,
+    }
+
+
+def inspect_recording(path, generation):
+    serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
+    names = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
+    frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in names}
+    return {
+        "lifecycle": require_lifecycle(serial.decode(errors="replace"), generation),
+        "home": require_visible_home_change(*frames.values()),
+        "recording_sha256": {name: hashlib.sha256(data).hexdigest()
+                             for name, data in {"serial.log": serial, **frames}.items()},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
@@ -173,12 +231,16 @@ def main():
     parser.add_argument("--media-receipt", type=Path, required=True)
     parser.add_argument("--media-receipt-sha256", required=True)
     parser.add_argument("--models-lock", type=Path, required=True)
+    parser.add_argument("--inspect-recording", type=Path,
+                        help="read existing serial and four Home screenshots without starting QEMU")
     args = parser.parse_args()
     bundle = args.bundle.resolve()
     try:
         expected = pinned_preimage(bundle, args.media_receipt, args.media_receipt_sha256, args.models_lock)
         result = preflight(bundle, args.source, args.media_receipt_sha256, expected)
         development_argv(bundle)
+        if args.inspect_recording is not None:
+            result["recording"] = inspect_recording(args.inspect_recording, result["generation"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

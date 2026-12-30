@@ -15,6 +15,33 @@ from main_image_evidence import BUNDLE_FILES
 from run_main_image_flow import qemu_argv
 
 
+def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False):
+    canvas = b"\xf3\xf7\xf7"
+    border = b"\x4d\x5e\x65"
+    ink = b"\x19\x25\x2b"
+    pixels = bytearray(canvas * (320 * 200))
+
+    def paint(x, y, color):
+        offset = 3 * (320 * y + x)
+        pixels[offset:offset + 3] = color
+
+    for x in range(8, 312):
+        for y in (38, 56):
+            paint(x, y, border)
+    for y in range(39, 56):
+        for x in (8, 311):
+            paint(x, y, border)
+    if broken_border:
+        paint(8, 38, canvas)
+    paint(8, 7, ink)
+    paint(prompt_x, 43, ink)
+    if body_x is not None:
+        paint(body_x, 66, ink)
+    if footer:
+        paint(32, 160, ink)
+    return b"P6\n320 200\n255\n" + pixels
+
+
 class LocalAiRunTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -153,6 +180,26 @@ class LocalAiRunTests(unittest.TestCase):
     def test_disk_model_cli_rejects_qemu_parameter_separator_in_bundle_path(self):
         with self.assertRaisesRegex(ValueError, "bundle path"):
             local_ai.development_argv(self.bundle / "has,comma")
+
+    def test_visible_home_body_changes_and_persists_with_same_question(self):
+        question = home_capture()
+        pending = home_capture(body_x=15)
+        reply = home_capture(body_x=16)
+        self.assertEqual(local_ai.require_visible_home_change(question, pending, reply, reply), {
+            "question_unchanged": True, "body_changed_after_pending": True,
+            "body_stable": True, "human_visual_review_required": True,
+        })
+        for message, frames in (
+            ("did not replace", (question, pending, home_capture(body_x=15, footer=True), pending)),
+            ("did not replace", (question, pending, question, question)),
+            ("did not replace", (question, question, reply, reply)),
+            ("not stable", (question, pending, reply, pending)),
+            ("question changed", (question, pending, reply, home_capture(prompt_x=13, body_x=16))),
+            ("missing or clipped", (question, pending, reply, home_capture(broken_border=True))),
+            ("centered Home", (question, pending, reply, b"not an image")),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                local_ai.require_visible_home_change(*frames)
 
 
 if __name__ == "__main__":
