@@ -461,8 +461,11 @@ def run_recording(bundle, output, identity):
                     result["guest_cleanup_error_type"] = type(cleanup_error).__name__
                     if capture_completed:
                         raise
-            result["qemu_returncode"] = guest.process.returncode
-            if guest.process.returncode != 0:
+                finally:
+                    returncode = guest.process.returncode
+                    if type(returncode) is int:
+                        result["qemu_returncode"] = returncode
+            if result.get("qemu_returncode") != 0:
                 raise ValueError("QEMU did not exit successfully after the recording")
             require_original_data(inode, data)
         result["recording"] = inspect_recording(output, identity, observed_serial=observed_serial)
