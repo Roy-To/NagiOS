@@ -276,5 +276,62 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
 
+    def test_recording_persists_only_observed_generated_token_count(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        for token_count in (5, None):
+            with self.subTest(token_count=token_count):
+                output = self.bundle / f"recording-{token_count}"
+                count_field = "" if token_count is None else f" generated_tokens={token_count}"
+                lines = [
+                    "owner=accepted home_launch=2 attempt=1",
+                    "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1"
+                    " worker_file=engine-x86_64-avx2 worker_sha256=" + identity["worker_sha256"]["avx2"],
+                    "worker=reaped home_launch=2 attempt=1 worker_pid=13" + count_field,
+                    "owner=answer_written home_launch=2 attempt=1",
+                ]
+
+                def capture_home(_guest, _flow, path):
+                    (path / "serial.log").write_text(
+                        "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)
+                    )
+                    for name, frame in (
+                        ("question", home_capture()),
+                        ("pending", home_capture(body_x=15)),
+                        ("reply", home_capture(body_x=16)),
+                        ("reply-stable", home_capture(body_x=16)),
+                    ):
+                        (path / f"{name}.ppm").write_bytes(frame)
+
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    local_ai, "DevelopmentGuest",
+                ) as guest, patch.object(
+                    local_ai, "query_block_devices",
+                ), patch.object(
+                    local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+                ), patch.object(local_ai, "record_home", side_effect=capture_home):
+                    guest.return_value.process.returncode = 0
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                guest.return_value.stop.assert_called_once()
+                receipt = json.loads((output / "result.json").read_text())
+                self.assertEqual(receipt, result)
+                self.assertEqual(receipt["generated_tokens"], token_count)
+                lifecycle = receipt["recording"]["lifecycle"]
+                self.assertEqual(lifecycle["generated_tokens"], token_count)
+                self.assertEqual((lifecycle["home_launch"], lifecycle["attempt"], lifecycle["worker_pid"]),
+                                 (2, 1, 13))
+                self.assertEqual(receipt["observations_complete"], token_count is not None)
+                self.assertFalse(receipt["formal_e4_accepted"])
+                if token_count is None:
+                    self.assertIn("no generated token count", receipt["error"])
+                else:
+                    self.assertNotIn("error", receipt)
+
+
 if __name__ == "__main__":
     unittest.main()
