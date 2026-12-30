@@ -219,7 +219,9 @@ class LocalAiRunTests(unittest.TestCase):
     def test_operator_submits_one_question_and_waits_for_ready_controls(self):
         guest, flow = Mock(), Mock()
         guest.process.poll.return_value = None
-        guest.lines.return_value = []
+        # The owner can finish before the observer reads serial for a frame
+        # already captured with the in-flight controls.
+        guest.lines.return_value = ["NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"]
         question = home_capture()
         pending = home_capture(body_x=15, control_x=10)
         reply = home_capture(body_x=17)

@@ -271,10 +271,11 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     ready_controls = question_controls(question, height)
     answer_marker = "NAGI_DEV_LOCAL_AI owner=answer_written "
     guest.keys("ret")
+    # The framebuffer and serial output are sampled independently. The owner
+    # can write the answer while an already captured frame still shows pending.
     pending = wait_home_capture(guest, lambda frame: question_form_matches(
         frame, lambda identity, body: identity == title_prompt and body != EMPTY_BODY
-        and question_controls(frame, height) != ready_controls
-        and not any(line.startswith(answer_marker) for line in guest.lines()),
+        and question_controls(frame, height) != ready_controls,
     ))
     (output / "pending.ppm").write_bytes(pending)
     _, pending_body = home_pixels(pending)
