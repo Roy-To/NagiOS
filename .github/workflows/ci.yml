@@ -691,6 +691,7 @@ jobs:
             linux_init::linux_release_desktop::home_owner::tests::a_slow_provider_leaves_the_completed_provider_available \
             linux_init::linux_release_desktop::home_owner::tests::home_app_open_stays_available_during_or_after_a_resource_lookup \
             linux_init::linux_release_desktop::home_owner::tests::a_rejected_provider_result_does_not_break_app_open \
+            linux_init::linux_release_desktop::home_owner::tests::missing_local_ai_leaves_files_available_on_the_same_home_channel \
             linux_init::linux_release_desktop::home_owner::tests::home_search_choices_are_independent_and_start_denied_each_session \
             linux_init::linux_release_desktop::home_owner::consent::tests::an_in_flight_home_reply_finishes_before_the_permission_changes \
             linux_init::linux_release_desktop::home_owner::tests::a_signed_home_search_declaration_does_not_supply_provider_consent \
