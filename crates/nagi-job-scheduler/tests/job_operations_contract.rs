@@ -237,8 +237,10 @@ enum WorkerResult {
     WrongAttempt,
     NotStartedOnce,
     UnconfirmedStart,
+    PanickedAfterStartReservation,
     CancelledAndReaped,
     UnconfirmedReap,
+    PanickedBeforeReap,
 }
 
 struct CancellationProbe {
@@ -279,6 +281,9 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
             WorkerResult::UnconfirmedStart => {
                 return Err(WorkerStartError::OutcomeUnknown(JobFailureCode::Transient));
             }
+            WorkerResult::PanickedAfterStartReservation => {
+                panic!("synthetic supervisor panic after reserving the start");
+            }
             _ => {}
         }
         Ok(TestExecution {
@@ -313,10 +318,15 @@ impl RegisteredWorkerSupervisor for RecordingSupervisor {
             WorkerResult::Exact | WorkerResult::NotStartedOnce => {}
             WorkerResult::CancelledAndReaped => completion.exit = WorkerExit::Cancelled,
             WorkerResult::UnconfirmedReap => return Err(JobFailureCode::HandlerUnavailable),
+            WorkerResult::PanickedBeforeReap => {
+                panic!("synthetic supervisor panic before exact reap");
+            }
             WorkerResult::WrongExecution => completion.execution.slot += 1,
             WorkerResult::WrongJob => completion.job = JobId::new("wrong-job").unwrap(),
             WorkerResult::WrongAttempt => completion.attempt += 1,
-            WorkerResult::UnconfirmedStart => unreachable!("unknown start has no execution"),
+            WorkerResult::UnconfirmedStart | WorkerResult::PanickedAfterStartReservation => {
+                unreachable!("unconfirmed start did not return an execution")
+            }
         }
         Ok(completion)
     }
@@ -424,6 +434,30 @@ fn registered_worker_retries_only_when_the_supervisor_confirms_no_start() {
 }
 
 #[test]
+fn registered_worker_panic_after_start_reservation_requires_recovery() {
+    let mut harness = Harness::new();
+    let (handler, starts) =
+        register_managed_worker(&harness, WorkerResult::PanickedAfterStartReservation, None);
+    let job = harness
+        .enqueue(JobRequest::new(handler).with_retry_policy(registered_worker_retry_policy()));
+
+    harness.scheduler.dispatch_one().unwrap();
+    let expected = JobState::RecoveryRequired(JobFailureCode::HandlerUnavailable);
+    assert_eq!(harness.inspect(&job).state(), &expected);
+
+    harness.reopen_scheduler();
+    harness.clock.advance(DurationMillis(5));
+    assert_eq!(
+        harness.scheduler.dispatch_one().unwrap(),
+        DispatchResult::Idle
+    );
+    let reopened = harness.inspect(&job);
+    assert_eq!(reopened.state(), &expected);
+    assert_eq!(reopened.attempt_count(), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn reopened_registered_worker_retry_rechecks_authorization_before_start() {
     let mut harness = Harness::new();
     let (handler, starts) = register_managed_worker(&harness, WorkerResult::NotStartedOnce, None);
@@ -474,8 +508,12 @@ fn cancelled_registered_worker_is_settled_only_after_exact_reap() {
             WorkerResult::UnconfirmedReap,
             JobState::RecoveryRequired(JobFailureCode::HandlerUnavailable),
         ),
+        (
+            WorkerResult::PanickedBeforeReap,
+            JobState::RecoveryRequired(JobFailureCode::HandlerUnavailable),
+        ),
     ] {
-        let harness = Harness::new();
+        let mut harness = Harness::new();
         let (waiting, entered) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let probe = CancellationProbe {
@@ -496,10 +534,14 @@ fn cancelled_registered_worker_is_settled_only_after_exact_reap() {
             ));
         });
         assert_eq!(harness.inspect(&job).state(), &expected);
+        harness.reopen_scheduler();
         assert_eq!(
             harness.scheduler.dispatch_one().unwrap(),
             DispatchResult::Idle
         );
+        let reopened = harness.inspect(&job);
+        assert_eq!(reopened.state(), &expected);
+        assert_eq!(reopened.attempt_count(), 1);
         assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,5 +1,7 @@
 //! Host adapter for scheduling a worker already registered with a supervisor.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use crate::{
     CancellationToken, HandlerContext, HandlerOutcome, HandlerRef, JobFailureCode, JobHandler,
     JobId, JobRecord,
@@ -74,19 +76,25 @@ impl<S: RegisteredWorkerSupervisor> JobHandler for RegisteredWorker<S> {
             return HandlerOutcome::Cancelled;
         }
         let job = context.record();
-        let execution = match self
-            .supervisor
-            .start(&self.registration, job, &cancellation)
-        {
-            Ok(execution) => execution,
-            Err(WorkerStartError::NotStarted(code)) => return HandlerOutcome::Failed(code),
-            Err(WorkerStartError::OutcomeUnknown(code)) => {
+        // A panic can occur after spawn or before the exact child is reaped.
+        // Without a supervisor result, recovery must resolve the execution.
+        let execution = match catch_unwind(AssertUnwindSafe(|| {
+            self.supervisor
+                .start(&self.registration, job, &cancellation)
+        })) {
+            Ok(Ok(execution)) => execution,
+            Ok(Err(WorkerStartError::NotStarted(code))) => return HandlerOutcome::Failed(code),
+            Ok(Err(WorkerStartError::OutcomeUnknown(code))) => {
                 return HandlerOutcome::OutcomeUnknown(code)
             }
+            Err(_) => return HandlerOutcome::OutcomeUnknown(JobFailureCode::HandlerUnavailable),
         };
-        let completion = match self.supervisor.finish(&execution, &cancellation) {
-            Ok(completion) => completion,
-            Err(code) => return HandlerOutcome::OutcomeUnknown(code),
+        let completion = match catch_unwind(AssertUnwindSafe(|| {
+            self.supervisor.finish(&execution, &cancellation)
+        })) {
+            Ok(Ok(completion)) => completion,
+            Ok(Err(code)) => return HandlerOutcome::OutcomeUnknown(code),
+            Err(_) => return HandlerOutcome::OutcomeUnknown(JobFailureCode::HandlerUnavailable),
         };
         if completion.execution != execution
             || &completion.job != job.id()
