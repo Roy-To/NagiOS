@@ -209,6 +209,16 @@ impl FilesRootView<'_> {
         id: u128,
         visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
     ) -> io::Result<Option<()>> {
+        self.visit_checked_durable_directory(relative, id, || Ok(()), visitor)
+    }
+
+    fn visit_checked_durable_directory(
+        &self,
+        relative: &Path,
+        id: u128,
+        before_visit: impl FnOnce() -> io::Result<()>,
+        visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
+    ) -> io::Result<Option<()>> {
         let expected = self.symlink_metadata(relative)?;
         if expected.kind != FilesRootEntryKind::Directory {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -217,6 +227,7 @@ impl FilesRootView<'_> {
         let Some((directory, _)) = entry else {
             return Ok(None);
         };
+        before_visit()?;
         linux_data::visit_files_directory(&directory, Path::new(""), visitor).map(Some)
     }
 
@@ -815,6 +826,42 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN and a filesystem supporting trusted attributes"]
+    fn verified_durable_directory_visits_the_open_directory_after_rename() {
+        let directory = TestDir::new();
+        let selected = Path::new("projects");
+        fs::create_dir(directory.0.join(selected)).unwrap();
+        fs::write(directory.0.join("projects/original.txt"), b"original").unwrap();
+        fs::create_dir(directory.0.join("standby")).unwrap();
+        fs::write(directory.0.join("standby/replacement.txt"), b"replacement").unwrap();
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        let (_, id) = view.observe_durable_entry(selected).unwrap();
+
+        let mut names = Vec::new();
+        assert_eq!(
+            view.visit_checked_durable_directory(
+                selected,
+                id,
+                || {
+                    fs::rename(directory.0.join(selected), directory.0.join("original"))?;
+                    fs::rename(directory.0.join("standby"), directory.0.join(selected))
+                },
+                |entry| {
+                    names.push(entry.name);
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            Some(()),
+        );
+        assert_eq!(names, ["original.txt"]);
+        let current = view.list(selected).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].name, "replacement.txt");
     }
 
     #[test]

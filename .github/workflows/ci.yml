@@ -502,6 +502,7 @@ jobs:
             files_root::tests::files_search_index_lock_is_shared_across_independent_owner_views
             files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
             files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
+            files_root::tests::verified_durable_directory_visits_the_open_directory_after_rename
             linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length
           )
           owner_root_log="$owner_test_dir/root-test.log"
