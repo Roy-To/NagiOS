@@ -188,7 +188,7 @@ pub(super) fn run(
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
     #[cfg(nagi_dev_local_ai)]
-    _development_model_mount: Option<
+    development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     >,
     #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
@@ -204,6 +204,8 @@ pub(super) fn run(
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
+    #[cfg(all(nagi_dev_local_ai, not(feature = "linux-home-app")))]
+    let _ = development_model_mount;
     let mut model = ShellModel::new(locale);
     #[cfg(feature = "linux-settings-surface")]
     let mut settings = saved_settings::SessionSettings::new(locale);
@@ -342,6 +344,8 @@ pub(super) fn run(
                             settings.publisher(),
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
+                            #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+                            development_model_mount,
                             #[cfg(feature = "linux-files-app")]
                             login_child,
                             || {
@@ -663,6 +667,10 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+    development_model_mount: Option<
+        &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
     #[cfg(feature = "linux-files-app")]
     login_child: &super::linux_task24_endpoint_launch::RetainedLoginChild,
     mut login_live: impl FnMut() -> bool,
@@ -1204,6 +1212,8 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
+                #[cfg(nagi_dev_local_ai)]
+                development_model_mount.cloned(),
                 #[cfg(feature = "linux-notes-app")]
                 home_activity,
             ) {

@@ -1177,7 +1177,14 @@ pub(super) fn run_release_login(
                                     .is_ok();
                             next_display_retry = Instant::now() + Duration::from_millis(250);
                         }
-                        poll_login_cleanup(&mut lifecycle, &owners)
+                        let login = poll_login_cleanup(&mut lifecycle, &owners);
+                        #[cfg(nagi_dev_local_ai)]
+                        if login == LoginCleanupPoll::Complete
+                            && !super::linux_x86_64_process::poll_local_ai_retired()
+                        {
+                            return LoginCleanupPoll::Pending;
+                        }
+                        login
                     }),
                     LoginCleanupWait::Complete
                 );

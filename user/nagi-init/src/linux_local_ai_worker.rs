@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nagi_identity_session::{
-    LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
+    LiveStatus, LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
@@ -45,7 +45,12 @@ impl LocalAiWorker {
         // invokes it with the C1 live effect already held.
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, BackendError> {
-        let stop_requested = || cancelled() || current_session.try_live_snapshot().is_err();
+        let stop_requested = || {
+            cancelled()
+                || !current_session
+                    .try_live_snapshot()
+                    .is_ok_and(|snapshot| snapshot.status() == LiveStatus::Live)
+        };
         let executable = ExecutablePayload::from_package_executable(media.executable())
             .map_err(|_| BackendError::IdentityRejected)?;
         let (files, stream) = LocalAiWorkerFiles::from_verified_media(Arc::clone(&media)).map_err(

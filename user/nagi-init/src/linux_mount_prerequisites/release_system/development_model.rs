@@ -153,8 +153,9 @@ pub(in crate::linux_init) struct DevelopmentModelPayloads {
 }
 
 impl DevelopmentModelPayloads {
-    pub(in crate::linux_init) fn verify(
+    pub(in crate::linux_init) fn verify_while(
         mount: Arc<DevelopmentModelMount>,
+        cancelled: impl Fn() -> bool,
     ) -> Result<Self, &'static str> {
         let profile = worker_profile([
             // Rust's AVX feature detection includes the OS XCR0 state check.
@@ -180,6 +181,7 @@ impl DevelopmentModelPayloads {
             &worker,
             worker_pin.size_bytes(),
             worker_pin.sha256(),
+            &cancelled,
             |chunk| {
                 executable.extend_from_slice(chunk);
             },
@@ -187,7 +189,13 @@ impl DevelopmentModelPayloads {
 
         let model_pin = mount.descriptor.model_file();
         let model = open_payload(&mount.root, VerifiedDevelopmentModelMedia::MODEL_FILENAME)?;
-        verify_payload(&model, model_pin.size_bytes(), model_pin.sha256(), |_| {})?;
+        verify_payload(
+            &model,
+            model_pin.size_bytes(),
+            model_pin.sha256(),
+            cancelled,
+            |_| {},
+        )?;
         let model_length =
             NonZeroU64::new(model_pin.size_bytes()).ok_or("model_payload_invalid")?;
         Ok(Self {
@@ -235,6 +243,7 @@ fn verify_payload(
     file: &File,
     length: u64,
     sha256: &str,
+    cancelled: impl Fn() -> bool,
     mut retain: impl FnMut(&[u8]),
 ) -> Result<(), &'static str> {
     if !file
@@ -248,6 +257,9 @@ fn verify_payload(
     let mut sha = Sha256::new();
     let mut offset = 0;
     while offset < length {
+        if cancelled() {
+            return Err("model_payload_cancelled");
+        }
         let count = (length - offset).min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..count];
         file.read_exact_at(chunk, offset)
@@ -306,17 +318,22 @@ mod tests {
             &file,
             3,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            || false,
             |chunk| retained.extend_from_slice(chunk),
         )
         .unwrap();
         assert_eq!(retained, b"abc");
         assert_eq!(file.stream_position().unwrap(), 3);
         assert_eq!(
-            verify_payload(&file, 2, "", |_| {}),
+            verify_payload(&file, 3, "", || true, |_| panic!("cancelled read")),
+            Err("model_payload_cancelled")
+        );
+        assert_eq!(
+            verify_payload(&file, 2, "", || false, |_| {}),
             Err("model_payload_invalid")
         );
         assert_eq!(
-            verify_payload(&file, 3, "", |_| {}),
+            verify_payload(&file, 3, "", || false, |_| {}),
             Err("model_payload_digest_mismatch")
         );
     }

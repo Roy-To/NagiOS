@@ -90,6 +90,9 @@ mod linux_mount_prerequisites;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", any(nagi_dev_local_ai, test)))]
 #[path = "linux_local_ai_worker.rs"]
 mod linux_local_ai_worker;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_local_ai, feature = "linux-home-app"))]
+#[path = "linux_local_ai_request.rs"]
+mod linux_local_ai_request;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_service_lifecycle_log.rs"]
 mod linux_service_lifecycle_log;
@@ -4217,6 +4220,18 @@ mod linux_x86_64_process {
     const LOCAL_AI_MODEL_FD: i32 = 6;
 
     #[cfg(any(nagi_dev_local_ai, test))]
+    static LOCAL_AI_WORKER_SLOT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(nagi_dev_local_ai)]
+    pub(super) fn poll_local_ai_retired() -> bool {
+        use std::sync::atomic::Ordering;
+        !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire)
+            || (reap_pending_child_exits().is_ok()
+                && !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire))
+    }
+
+    #[cfg(any(nagi_dev_local_ai, test))]
     struct LocalAiWorkerPermit(&'static std::sync::atomic::AtomicBool);
 
     #[cfg(any(nagi_dev_local_ai, test))]
@@ -4265,13 +4280,10 @@ mod linux_x86_64_process {
                 linux_mount_prerequisites::development_model::DevelopmentModelPayloads,
             >,
         ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
-            use std::sync::atomic::AtomicBool;
-            static WORKER_SLOT: AtomicBool = AtomicBool::new(false);
-
             validate_static_x86_64_elf(media.executable()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid local AI worker ELF")
             })?;
-            let permit = LocalAiWorkerPermit::reserve(&WORKER_SLOT)?;
+            let permit = LocalAiWorkerPermit::reserve(&LOCAL_AI_WORKER_SLOT)?;
             let (model, length) = media.model()?;
             let (mut worker, channel) = Self::pair(model, length)?;
             worker.resources = Some(std::sync::Arc::new(LocalAiWorkerResources {
