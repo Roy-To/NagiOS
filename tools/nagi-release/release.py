@@ -783,9 +783,8 @@ def assemble(root: Path, image_path: Path, kernel_path: Path, output: Path) -> N
             if path.is_file():
                 path.chmod(0o644)
                 os.utime(path, (0, 0))
+        verify_release(stage)
         os.replace(stage, output)
-
-    verify_release(output)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
