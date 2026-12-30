@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -187,7 +188,8 @@ def require_lifecycle(serial, media_generation, worker_pins):
     }
     observed = {}
     prefix = "NAGI_DEV_LOCAL_AI "
-    for line in serial.splitlines(keepends=True):
+    # Match the LF framing used by the live serial observer, retaining CRLF.
+    for line in StringIO(serial, newline="\n"):
         if line.startswith(MEDIA_UNAVAILABLE):
             raise ValueError("guest rejected the development model media")
         if not line.startswith(prefix):

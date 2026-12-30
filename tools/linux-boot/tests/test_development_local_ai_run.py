@@ -192,6 +192,24 @@ class LocalAiRunTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             local_ai.require_lifecycle("\n".join(lines), 1, pins)  # truncated last serial record
 
+    def test_lifecycle_records_require_a_serial_line_boundary(self):
+        events = [
+            "owner=accepted home_launch=2 attempt=1",
+            "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1"
+            + " worker_file=engine-x86_64 worker_sha256=" + "5" * 64,
+            "worker=reaped home_launch=2 attempt=1 worker_pid=13",
+            "owner=answer_written home_launch=2 attempt=1",
+        ]
+        lines = ["NAGI_DEV_LOCAL_AI " + event for event in events]
+        pins = {"baseline": "5" * 64}
+        for newline in ("\n", "\r\n"):
+            serial = newline.join(lines) + newline
+            self.assertEqual(local_ai.require_lifecycle(serial, 1, pins)["worker_pid"], 13)
+        for unframed in ("\r", "\v", "\x85", "\u2028"):
+            serial = "\n".join(["unrelated" + unframed + line for line in lines[:-1]] + lines[-1:])
+            with self.subTest(unframed=unframed), self.assertRaisesRegex(ValueError, "lifecycle"):
+                local_ai.require_lifecycle(serial + "\n", 1, pins)
+
     def test_disk_model_cli_rejects_qemu_parameter_separator_in_bundle_path(self):
         with self.assertRaisesRegex(ValueError, "bundle path"):
             local_ai.development_argv(self.bundle / "has,comma")
