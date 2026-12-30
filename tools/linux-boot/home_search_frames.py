@@ -5,7 +5,9 @@ import hashlib
 from pathlib import Path
 import re
 
-from home_search_fixture import DIRECTORY, NOTE_TITLE, QUERY
+from home_search_fixture import (
+    DIRECTORY, NOTE_TITLE, QUERY, SECOND_PROFILE_NOTE_TITLE, SECOND_PROFILE_QUERY,
+)
 from run_main_image_flow import FlowError, Guest
 from task24_rfb_automatic import l9_surface_pixels
 
@@ -26,8 +28,6 @@ ISSUE_LABELS = {
     "ja": ("(未完了)", "結果を読み込めませんでした。"),
 }
 FIXTURE_COUNTS = ((0, 0), (0, 1), (2, 0), (2, 1))
-SECOND_PROFILE_QUERY = "secondproof"
-SECOND_PROFILE_NOTE_TITLE = f"{SECOND_PROFILE_QUERY}-note"
 
 PROFILE_SEARCHES = {
     "a_own": ("a", "a"),

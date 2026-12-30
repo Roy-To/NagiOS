@@ -16,6 +16,9 @@ DIRECTORY = f"{QUERY}-dir"
 FIRST_PAGE_FILE = "page1.txt"
 NOTE_TITLE = f"{QUERY}-note"
 NOTE_BODY = "Home Notes witness body"
+SECOND_PROFILE_QUERY = "secondproof"
+SECOND_PROFILE_NOTE_TITLE = f"{SECOND_PROFILE_QUERY}-note"
+SECOND_PROFILE_NOTE_BODY = "Second Profile Notes witness body"
 NOTES_INDEX_MARKER = ".notes-index-initialized-v1"
 FILE_BODIES = {
     f"{QUERY}.txt": b"Home file preview fixture\n",
@@ -55,25 +58,48 @@ def owner_record(image, directory, name, label):
     return image_file(image, path)
 
 
+def profile_scope_pattern(profile):
+    return (rb"([0-9a-f]{16})\n" + re.escape(profile.encode("ascii"))
+            + rb"\n([A-Za-z0-9_.:-]{1,128})\n")
+
+
 def require_notes_witness(image, file_root, profile):
     # Compare the scope recorded by the two owners, not just the directory name.
-    scope = (rb"([0-9a-f]{16})\n" + re.escape(profile.encode("ascii"))
-             + rb"\n([A-Za-z0-9_.:-]{1,128})\n")
+    scope = profile_scope_pattern(profile)
     files = re.fullmatch(
         rb"NAGI-FILES-PROFILE-2\n" + scope + rb"[0-9a-f]{16}\n[0-9a-f]{64}\n",
         owner_record(image, file_root.rsplit("/", 1)[0], "files-root.v2", "Files"),
     )
     if files is None:
         raise DataError("invalid Files owner reservation")
+    notes_profiles = directory_entries(image, "/profile-notes-v1")
+    if set(notes_profiles) - {".", ".."} != {profile}:
+        raise DataError("expected one same-profile Notes root")
+    require_saved_note(image, notes_profiles, profile, NOTE_TITLE, NOTE_BODY, files.groups())
 
+
+def require_profile_note_witnesses(image: Path, profile_a: str, profile_b: str) -> None:
+    """Read both fixed Notes witnesses from stopped synthetic Data owned by the caller."""
+    profiles = {profile_a, profile_b}
+    if len(profiles) != 2 or any(not re.fullmatch(r"profile_[A-Za-z0-9_-]{1,128}", name)
+                                 for name in profiles):
+        raise DataError("expected two distinct Home Search Profiles")
+    if not stat.S_ISREG(image.lstat().st_mode):
+        raise DataError("Home Search Profile readback requires a regular Data image")
+    observed = directory_entries(image, "/profile-notes-v1")
+    if set(observed) - {".", ".."} != profiles:
+        raise DataError("expected both Home Search Notes roots")
+    require_saved_note(image, observed, profile_a, NOTE_TITLE, NOTE_BODY)
+    require_saved_note(image, observed, profile_b, SECOND_PROFILE_NOTE_TITLE, SECOND_PROFILE_NOTE_BODY)
+
+
+def require_saved_note(image, notes_profiles, profile, title, body, owner_scope=None):
     root = f"/profile-notes-v1/{profile}"
     notes_parent = directory_entries(image, "/").get("profile-notes-v1")
-    notes_profile = directory_entries(image, "/profile-notes-v1")
-    if set(notes_profile) - {".", ".."} != {profile}:
-        raise DataError("expected one same-profile Notes root")
+    scope = profile_scope_pattern(profile)
     objects_entry = directory_entries(image, root).get("objects")
     if any(entry is None or entry[:2] != ("040700", "0")
-           for entry in (notes_parent, notes_profile.get(profile), objects_entry)):
+           for entry in (notes_parent, notes_profiles.get(profile), objects_entry)):
         raise DataError("expected a private Notes directory")
     identity = re.fullmatch(
         rb"NAGI-NOTES-PROFILE-2\n" + scope + rb"([0-9a-f]{16})\n",
@@ -81,7 +107,7 @@ def require_notes_witness(image, file_root, profile):
     )
     if identity is None or int(identity[1], 16) == 0 or int(identity[3], 16) == 0:
         raise DataError("invalid same-profile Notes owner reservation")
-    if files.groups() != identity.groups()[:2]:
+    if owner_scope is not None and owner_scope != identity.groups()[:2]:
         raise DataError("Files and Notes owner scope differs")
 
     objects = f"{root}/objects"
@@ -103,7 +129,7 @@ def require_notes_witness(image, file_root, profile):
     # still open the store through the real Notes app and owner.
     latest = dict(parse_notes(snapshot))
     live = [note for note in latest.values() if not note.deleted]
-    if len(live) != 1 or (live[0].title, live[0].body) != (NOTE_TITLE, NOTE_BODY):
+    if len(live) != 1 or (live[0].title, live[0].body) != (title, body):
         raise DataError("expected one live Notes fixture with the fixed title and body")
 
 

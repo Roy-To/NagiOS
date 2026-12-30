@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from home_search_fixture import DIRECTORY, FILE_BODIES, NOTE_BODY, NOTE_TITLE, seed_home_search_files
+from home_search_fixture import (
+    DIRECTORY, FILE_BODIES, NOTE_BODY, NOTE_TITLE, SECOND_PROFILE_NOTE_BODY, SECOND_PROFILE_NOTE_TITLE,
+    require_profile_note_witnesses, seed_home_search_files,
+)
 from main_image_data import DataError, PROFILE_NOTES_MAGIC, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree
 from run_main_image_scenarios import debugfs
 from test_run_main_audit_checks import profile_record
@@ -54,10 +57,10 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.source = self.scratch / "original.raw"
         self.output = self.scratch / "seeded.raw"
 
-    def save_notes(self, *records):
+    def save_notes(self, *records, directory=None):
         index = PROFILE_NOTES_MAGIC + struct.pack(">I", len(records)) + b"".join(records)
         wrapped = SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, 3, len(index)) + index
-        (self.notes / self.index_name).write_bytes(wrapped)
+        ((self.notes if directory is None else directory) / self.index_name).write_bytes(wrapped)
 
     def image(self):
         subprocess.run(
@@ -73,6 +76,41 @@ class HomeSearchFixtureTest(unittest.TestCase):
 
     def digest(self):
         return hashlib.sha256(self.source.read_bytes()).digest()
+
+    def test_readback_checks_the_current_note_in_each_distinct_profile(self):
+        other = self.notes.parent.parent / "profile_second" / "objects"
+        other.mkdir(parents=True)
+        other.chmod(0o700)
+        other.parent.chmod(0o700)
+        reservation = other.parent / "reservation.v1"
+        reservation.write_text(
+            f"NAGI-NOTES-PROFILE-2\n0000000000000001\nprofile_second\n"
+            f"principal_fixture\n{self.index_name}\n", encoding="ascii",
+        )
+        reservation.chmod(0o600)
+        self.note_directories += (other.parent, other, reservation)
+        (other / self.marker.name).write_text(self.index_name, encoding="ascii")
+        first = profile_record(1, 1, SECOND_PROFILE_NOTE_TITLE, paragraph(SECOND_PROFILE_NOTE_BODY))
+        self.save_notes(first, directory=other)
+        self.image()
+        before = self.digest()
+        require_profile_note_witnesses(self.source, "profile_fixture", "profile_second")
+        self.assertEqual(self.digest(), before)
+
+        with self.assertRaisesRegex(DataError, "distinct Home Search Profiles"):
+            require_profile_note_witnesses(self.source, "profile_fixture", "profile_fixture")
+        with self.assertRaisesRegex(DataError, "one live Notes fixture"):
+            require_profile_note_witnesses(self.source, "profile_second", "profile_fixture")
+
+        self.save_notes(
+            first, profile_record(1, 2, SECOND_PROFILE_NOTE_TITLE, paragraph("changed")),
+            directory=other,
+        )
+        self.image()
+        before = self.digest()
+        with self.assertRaisesRegex(DataError, "one live Notes fixture"):
+            require_profile_note_witnesses(self.source, "profile_fixture", "profile_second")
+        self.assertEqual(self.digest(), before)
 
     def test_positive_index_matches_the_rust_notes_store_writer(self):
         # Real ProfileNotesObjectStore::commit created the two revisions.
