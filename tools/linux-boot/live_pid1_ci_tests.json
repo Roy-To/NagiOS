@@ -17,6 +17,7 @@
   "linux_init::linux_init_c3_system_service_owner::tests::owner_state_poison_reaps_exact_child_and_reacquires_with_fresh_generation",
   "linux_init::linux_init_c3_system_service_owner::tests::owner_state_poison_shutdown_retries_exact_cleanup_without_clearing_poison",
   "linux_init::linux_init_c3_system_service_owner::tests::wrong_endpoint_is_rejected_and_revokes_the_exact_current_child",
+  "linux_init::linux_task24_c3_data_journal::tests::development_ab_uses_only_the_selected_journal_and_confirmation_cannot_bootstrap",
   "linux_init::linux_task24_c3_data_journal::tests::product_data_first_journal_is_genesis_only_and_reopens_without_exit_proof",
   "linux_init::linux_task24_c3_data_journal::tests::product_data_bootstrap_resumes_after_genesis_marker_consumption",
   "linux_init::linux_task24_c3_data_journal::tests::product_data_bootstrap_rewrites_only_its_partial_genesis_stage",
