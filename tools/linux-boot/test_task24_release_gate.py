@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_prepare import synthetic_static_elf
 from task24_release_gate import (
     EXPECTED_MARKERS,
     DEVELOPMENT_LOGIN_MARKERS,
@@ -14,6 +15,7 @@ from task24_release_gate import (
     GateError,
     check_rustflags,
     cleanup_isolated_target,
+    describe_init_elf,
     prepare_build_paths,
     validate_artifacts,
     validate_marker_counts,
@@ -109,6 +111,25 @@ class Task24ReleaseGateTests(unittest.TestCase):
         for profile in ("release-lto", "bench", "", None, 1):
             with self.subTest(profile=profile), self.assertRaises(GateError):
                 validate_profile(profile)
+
+    def test_elf_receipt_separates_executable_type_from_prepare_contract(self) -> None:
+        static = synthetic_static_elf()
+        pie = static[:16] + b"\x03\x00" + static[18:]
+        for data, elf_type, accepted in (
+            (static, 2, True),
+            (pie, 3, False),
+            (synthetic_static_elf(dynamic=True), 2, False),
+        ):
+            with self.subTest(elf_type=elf_type, accepted=accepted):
+                self.assertEqual(describe_init_elf(data), {
+                    "type": elf_type,
+                    "prepare_static_elf_accepted": accepted,
+                })
+
+    def test_elf_receipt_preserves_existing_x86_64_elf_check(self) -> None:
+        for data in (b"not an ELF", synthetic_static_elf("aarch64")):
+            with self.subTest(size=len(data)), self.assertRaisesRegex(GateError, "little-endian x86_64 ELF"):
+                describe_init_elf(data)
 
     def test_release_profile_checks_every_linked_artifact(self) -> None:
         target = self.root / "isolated"

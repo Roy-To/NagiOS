@@ -106,6 +106,41 @@ class SdkSampleImageTests(unittest.TestCase):
 
 
 class HomeImageTests(unittest.TestCase):
+    def test_e4_rejects_unpaired_invalid_and_unrelated_inputs_before_building(self):
+        path = Path("unused")
+        pin = "a" * 64
+        for inputs, reason in (
+            ({"local_ai_media": path}, "supplied together"),
+            ({"local_ai_receipt_sha256": pin}, "supplied together"),
+            ({"local_ai_media": path, "local_ai_receipt_sha256": "z" * 64}, "lowercase hexadecimal"),
+            ({"local_ai_media": path, "local_ai_receipt_sha256": pin}, "separate Home"),
+            ({"local_ai_media": path, "local_ai_receipt_sha256": pin, "include_home": True,
+              "sdk_sample": True}, "separate Home"),
+        ):
+            with self.subTest(inputs=inputs), self.assertRaisesRegex(ValueError, reason):
+                subject.build(path, path, path, path, **inputs)
+
+    def test_e4_receiver_requires_explicit_opt_in_and_matching_linked_marker(self):
+        path = Path("unused")
+        for enabled, marker in ((False, False), (True, True), (False, True), (True, False)):
+            with self.subTest(enabled=enabled, marker=marker), tempfile.TemporaryDirectory() as tmp:
+                executable = Path(tmp) / "init"
+                probe = b"NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE" if marker else b""
+                executable.write_bytes(bytes(24) + b"\1" + bytes(7) + probe)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=executable) as cargo, \
+                     mock.patch.object(subject, "validate_marker_counts"), \
+                     mock.patch.object(subject, "validate_login_markers"), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    if enabled != marker:
+                        with self.assertRaisesRegex(RuntimeError, "E-4 media receiver does not match"):
+                            subject.build_executables(path, path, path, include_home=True,
+                                                      local_ai_media=enabled)
+                    else:
+                        subject.build_executables(path, path, path, include_home=True,
+                                                  local_ai_media=enabled)
+                    self.assertEqual("nagi_dev_local_ai" in cargo.call_args.args[5], enabled)
+
     def test_home_package_and_pid1_switch_are_only_used_for_the_five_app_image(self):
         repo = Path(__file__).resolve().parents[2]
         for include_home, notification_reboot, home_notification_display in (
@@ -596,7 +631,7 @@ class KeySwapTests(unittest.TestCase):
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
-                     reuse_builtin_apps):
+                     local_ai_media, reuse_builtin_apps):
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
@@ -604,6 +639,7 @@ class KeySwapTests(unittest.TestCase):
                 self.assertFalse(notification_reboot)
                 self.assertFalse(home_notification_display)
                 self.assertFalse(package_bootstrap_interrupt)
+                self.assertFalse(local_ai_media)
                 seen.append((key.read_bytes(), public.read_bytes()))
                 raise RuntimeError("stop")
 

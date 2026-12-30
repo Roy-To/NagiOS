@@ -267,13 +267,13 @@ class PrepareTests(unittest.TestCase):
         self.assertFalse(os.path.exists(output))
 
     def test_aarch64_big_endian_kernel_image_is_rejected(self) -> None:
-        paths = self._write_inputs("aarch64-big-endian")
+        paths = self._write_inputs("aarch64")
         Path(paths["kernel"]).write_bytes(synthetic_kernel("aarch64", big_endian=True))
         with self.assertRaisesRegex(prepare.InputError, "little-endian"):
             self.run_prepare(os.path.join(self.work, "big-endian"), architecture="aarch64", paths=paths)
 
     def test_aarch64_config_rejects_x86_config(self) -> None:
-        paths = self._write_inputs("aarch64-wrong-config")
+        paths = self._write_inputs("aarch64")
         Path(paths["config"]).write_bytes(CONFIGS["x86_64"])
         with self.assertRaisesRegex(prepare.InputError, "requires CONFIG_ARM64=y"):
             self.run_prepare(os.path.join(self.work, "arm-config"), architecture="aarch64", paths=paths)

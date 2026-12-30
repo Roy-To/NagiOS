@@ -144,7 +144,9 @@ sys.path.insert(0, str(Path(script).resolve().parent))
 from task24_release_gate import (  # noqa: E402
     EXPECTED_MARKERS,
     EXPECTED_MARKER_COUNT,
+    GateError,
     check_rustflags,
+    describe_init_elf,
     validate_profile,
     validate_artifacts,
     validate_marker_counts,
@@ -162,8 +164,10 @@ test_harness = artifact_profile.get("test")
 opt_level = artifact_profile.get("opt_level")
 debug_assertions = artifact_profile.get("debug_assertions")
 data = Path(binary_artifact["executable"]).resolve(strict=True).read_bytes()
-if data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00":
-    sys.exit("Task24 output is not a little-endian x86_64 ELF")
+try:
+    elf_shape = describe_init_elf(data)
+except GateError as error:
+    sys.exit(str(error))
 
 counts = {marker: data.count(marker.encode("ascii")) for marker in EXPECTED_MARKERS}
 for marker, count in counts.items():
@@ -219,7 +223,7 @@ receipt = {
     "sources_lock_sha256": sha256(Path("third_party/sources.lock").read_bytes()),
     "catalog_public_key_sha256": sha256(key) if key else None,
     "login_package_sha256": login_pin,
-    "elf": {"path": "nagi-init", "size_bytes": len(data), "sha256": sha256(data)},
+    "elf": {"path": "nagi-init", "size_bytes": len(data), "sha256": sha256(data), **elf_shape},
     "development_marker_counts": counts,
     "development_marker_names": list(EXPECTED_MARKERS),
     "development_marker_expected_count": EXPECTED_MARKER_COUNT,

@@ -547,6 +547,7 @@ dependencies = [
  "nagi-init-service-call",
  "nagi-init-spawn-contract",
  "nagi-linux-account-verifier",
+ "nagi-local-ai-channel",
  "nagi-localization",
  "nagi-model",
  "nagi-model-manager",
@@ -614,6 +615,14 @@ dependencies = [
  "nagi-account-credential",
  "nagi-capability",
  "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nagi-local-ai-channel"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]

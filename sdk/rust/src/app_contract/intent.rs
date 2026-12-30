@@ -1,5 +1,6 @@
 use crate::AppId;
 
+use super::manifest::{valid_payload_type, valid_route_id, valid_symbol};
 use super::{AppError, CorrelationId, ErrorCode};
 
 pub const MAX_INTENT_PAYLOAD_BYTES: usize = 1_048_576;
@@ -99,29 +100,6 @@ pub fn validate_intent(
         _ => return Err(AppError::new(ErrorCode::InvalidRoute)),
     }
     Ok(())
-}
-
-fn valid_route_id(value: &str) -> bool {
-    valid_symbol(value) && !value.contains("..")
-}
-
-fn valid_symbol(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
-        })
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-}
-
-fn valid_payload_type(value: &str) -> bool {
-    let Some((name, version)) = value.split_once('@') else {
-        return false;
-    };
-    valid_symbol(name) && !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]

@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nagi_home_owner_channel::{HomeEnd, HomeOperation, HomeResult};
+use nagi_home_owner_channel::{
+    HomeEnd, HomeOperation, HomeResult, LocalAiOperation, LocalAiResult,
+};
 use nagi_model::AppId;
 
 use super::{registered_apps, Incoming, RegisteredApps};
@@ -37,6 +39,7 @@ pub(super) enum Event {
     /// The registry now has the list, or has none to give.
     AppsSettled,
     ActivitySettled(Option<u64>),
+    LocalAi(LocalAiResult),
     Opened,
     NotOpened(AppId),
 }
@@ -50,6 +53,7 @@ struct Request {
 enum Waiting {
     Apps,
     Activity,
+    LocalAi,
     Open(AppId),
 }
 
@@ -186,6 +190,14 @@ impl OwnerLink {
         asked
     }
 
+    pub(super) fn local_ai(&mut self, operation: LocalAiOperation) -> bool {
+        self.ask(
+            HomeOperation::LocalAi(operation),
+            Instant::now() + LIST_LIMIT,
+            Waiting::LocalAi,
+        )
+    }
+
     fn ask(&mut self, operation: HomeOperation, deadline: Instant, waiting: Waiting) -> bool {
         let request = Request {
             operation,
@@ -206,6 +218,12 @@ impl OwnerLink {
         let waiting = self.waiting.take();
         if answer.is_err() {
             self.requests = None;
+        }
+        if matches!(waiting, Some(Waiting::LocalAi)) {
+            return Event::LocalAi(match answer {
+                Ok(HomeResult::LocalAi(result)) => result,
+                _ => LocalAiResult::Unavailable,
+            });
         }
         // The channel lets through only an answer that fits the request.
         if matches!(waiting, Some(Waiting::Activity)) {
