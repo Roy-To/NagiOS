@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import run_main_image_flow as flow
+from home_focus_frames import FOCUS_LABEL, has_focus_setting
+from home_search_frames import load_glyphs, text_pixels
 from main_image_data import DataError, ProfileSettings, SettingsReadback, profile_settings_from_tree
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA, require_input_acceptance
 
@@ -218,7 +220,8 @@ class GuestBootMediaTests(unittest.TestCase):
 
 
 class BothInputsTests(unittest.TestCase):
-    def run_pair(self, pointer_result, *, include_home=False, profile_settings=False):
+    def run_pair(self, pointer_result, *, include_home=False, profile_settings=False,
+                 home_focus_cycle=False):
         source = "a" * 40
         artifacts = {name: "b" * 64 for name in (*BUNDLE_FILES, "init")}
         criteria = {name: True for name in REQUIRED_CRITERIA}
@@ -241,12 +244,16 @@ class BothInputsTests(unittest.TestCase):
                 "language": "ja-JP", "notifications": True, "model": "standard",
                 "theme": "dark", "revision": 3, "same_data_reboot": True,
             }
+        if home_focus_cycle:
+            keyboard.update(home_notification_display=True, home_focus_cycle=True)
         pointer = {**keyboard, "launch_input": "pointer", **pointer_result}
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             with patch.object(flow.Flow, "run", autospec=True, side_effect=[keyboard, pointer]) as run:
                 result = flow.run_both_inputs(Path("bundle"), output, "ja", include_home=include_home,
-                                              profile_settings=profile_settings)
+                                              profile_settings=profile_settings,
+                                              home_notification_display=home_focus_cycle,
+                                              home_focus_cycle=home_focus_cycle)
                 self.assertEqual([(c.args[0].output.name, c.args[0].pointer_launch)
                                   for c in run.call_args_list],
                                  [("keyboard", False), ("pointer", True)])
@@ -262,6 +269,14 @@ class BothInputsTests(unittest.TestCase):
         denied = self.run_pair({"profile_settings": None}, include_home=True, profile_settings=True)
         self.assertFalse(denied["passed"])
         self.assertIn("Profile Settings", denied["routes"]["pointer"]["error"])
+
+    def test_home_focus_cycle_receipt_requires_both_routes(self):
+        options = dict(include_home=True, profile_settings=True, home_focus_cycle=True)
+        self.assertEqual(self.run_pair({}, **options)["home_focus_cycle"],
+                         {"keyboard": True, "pointer": True})
+        invalid = self.run_pair({"home_focus_cycle": False}, **options)
+        self.assertFalse(invalid["passed"])
+        self.assertIn("Focus cycle", invalid["routes"]["pointer"]["error"])
 
     def test_five_app_runner_writes_a_receipt_accepted_by_the_fixed_bundle_verifier(self):
         result = self.run_pair({}, include_home=True)
@@ -386,6 +401,107 @@ class HomeInputTests(unittest.TestCase):
         guest.click_pointer.assert_not_called()
         self.assertTrue(runner.home_search_observed)
         self.assertEqual(runner.home_close_input, "escape")
+
+    def test_suppression_requires_full_home_and_visible_notice_requires_short_home(self):
+        canvas = bytes((243, 247, 247))
+        ink = bytes((25, 37, 43))
+        strip = bytes((28, 36, 46))
+
+        def frame(locale, height, *, title=True, notice=False, clipped=False):
+            pixels = bytearray(canvas * (320 * 200))
+
+            def set_pixel(x, y, rgb):
+                start = (y * 320 + x) * 3
+                pixels[start:start + 3] = rgb
+
+            if title:
+                label = {"en": "Home", "ja": "ホーム"}[locale]
+                _, title_pixels = text_pixels(load_glyphs(), label)
+                for x, y in title_pixels:
+                    set_pixel(8 + x, 7 + y, ink)
+            for y in (height - 16, height - 4):
+                for x in range(104, 134):
+                    set_pixel(x, y, flow.HOME_FOOTER_BORDER)
+            if clipped:
+                set_pixel(319, 179, strip)
+            if notice:
+                for y in range(176, 200):
+                    set_pixel(319, y, strip)
+                for (top, rgb), rows in zip(flow.HOME_NOTIFICATION_INK, flow.HOME_NOTIFICATION_ROWS[locale]):
+                    for y, row in enumerate(rows, top):
+                        for x in range(row.bit_length()):
+                            if row & (1 << x):
+                                set_pixel(4 + x, y, rgb)
+            return b"P6\n320 200\n255\n" + pixels
+
+        for locale, other in (("en", "ja"), ("ja", "en")):
+            with self.subTest(locale=locale):
+                full = frame(locale, 200)
+                short = frame(locale, 176, notice=True)
+                self.assertTrue(flow.home_focus_frame(full, locale, focus_enabled=True))
+                self.assertTrue(flow.home_focus_frame(short, locale, focus_enabled=False))
+                for wrong in (short, frame(locale, 176), frame(locale, 200, title=False),
+                              frame(locale, 200, notice=True), frame(locale, 200, clipped=True),
+                              full[:20]):
+                    self.assertFalse(flow.home_focus_frame(wrong, locale, focus_enabled=True))
+                for wrong in (full, frame(locale, 200, notice=True), frame(locale, 176),
+                              frame(locale, 176, title=False, notice=True), frame(other, 176, notice=True)):
+                    self.assertFalse(flow.home_focus_frame(wrong, locale, focus_enabled=False))
+
+    def test_profile_settings_focus_compares_the_complete_displayed_label(self):
+        for locale, enabled in FOCUS_LABEL:
+            with self.subTest(locale=locale, enabled=enabled):
+                pixels = bytearray(bytes((28, 39, 52)) * 320 * 200)
+                header = (4 * 320 + 315) * 3
+                pixels[header:header + 3] = bytes((11, 17, 26))
+                width, rows = FOCUS_LABEL[locale, enabled]
+                for y, row in enumerate(rows, 68):
+                    for x in range(width):
+                        if row & (1 << x):
+                            start = (y * 320 + 14 + x) * 3
+                            pixels[start:start + 3] = bytes((237, 243, 246))
+                header_ppm = b"P6\n320 200\n255\n"
+                self.assertTrue(has_focus_setting(header_ppm + pixels, locale, enabled))
+                self.assertFalse(has_focus_setting(header_ppm + pixels, locale, not enabled))
+                pixels[header:header + 3] = bytes((28, 39, 52))
+                self.assertFalse(has_focus_setting(header_ppm + pixels, locale, enabled))
+
+    def test_focus_cycle_requires_the_positive_notification_control(self):
+        with self.assertRaisesRegex(ValueError, "requires Home notification display"):
+            flow.Flow(Path("bundle"), Path("report"), "en", include_home=True,
+                      profile_settings=True, home_focus_cycle=True)
+
+    def test_focus_cycle_reopens_home_on_both_input_routes(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                runner = flow.Flow(Path("bundle"), Path("report"), "en", pointer_launch=pointer,
+                                   include_home=True, profile_settings=True,
+                                   home_notification_display=True, home_focus_cycle=True)
+                with patch.object(runner, "open_app") as open_app, \
+                     patch.object(runner, "shot") as shot, \
+                     patch.object(runner, "open_profile_settings") as open_profile, \
+                     patch.object(runner, "click_after_stable_frame") as click:
+                    runner.exercise_home_focus_cycle(guest)
+                self.assertEqual(open_app.call_args_list, [
+                    call(guest, "settings"), call(guest, "home", advance=True),
+                    call(guest, "settings"), call(guest, "home", advance=True),
+                ])
+                self.assertEqual(open_profile.call_count, 2)
+                self.assertEqual([inv.args[1] for inv in shot.call_args_list], [
+                    "focus-settings-before-on", "focus-settings-on",
+                    "focus-settings-back-on", "focus-home-suppressed", "focus-home-closed-on",
+                    "focus-settings-before-off", "focus-settings-off",
+                    "focus-settings-back-off", "focus-home-restored", "focus-home-closed-off",
+                ])
+                if pointer:
+                    self.assertEqual(click.call_args_list, [call(guest, (12, 66)), call(guest, (12, 86))] * 2)
+                    self.assertEqual(guest.keys.call_args_list, [call("esc")] * 4)
+                else:
+                    self.assertEqual(guest.keys.call_args_list, [
+                        call("up"), call("down", "down", "ret"), call("down", "ret"),
+                        call("esc"), call("esc"),
+                    ] * 2)
 
     def test_notification_witness_must_be_the_recognized_stable_frame(self):
         def notification_frame(locale):
