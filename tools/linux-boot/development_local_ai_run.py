@@ -19,7 +19,9 @@ from main_image_evidence import evidence
 from prepare_development_model_media import (
     DOMAIN, MAX_METADATA, MAX_RECEIPT, is_digest, make_preimage, read_bounded,
 )
-from run_main_image_flow import Flow, Guest, home_footer_point, qemu_argv, query_block_devices, scrub_secret
+from run_main_image_flow import (
+    FAILURE_MARKERS, Flow, Guest, home_footer_point, qemu_argv, query_block_devices, scrub_secret,
+)
 from task24_rfb_automatic import l9_surface_pixels
 
 MAX_CPIO_BYTES = 128 * 1024 * 1024
@@ -296,10 +298,13 @@ def record_home(guest, flow, output, *, answer_timeout=180):
 
 def inspect_recording(path, identity):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
+    serial_text = serial.decode(errors="replace")
+    if any(marker in serial_text for marker in FAILURE_MARKERS):
+        raise ValueError("guest failure in final serial")
     names = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
     frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in names}
     return {
-        "lifecycle": require_lifecycle(serial.decode(errors="replace"), identity["generation"],
+        "lifecycle": require_lifecycle(serial_text, identity["generation"],
                                        identity["worker_sha256"]),
         "home": require_visible_home_change(*frames.values()),
         "recording_sha256": {name: hashlib.sha256(data).hexdigest()

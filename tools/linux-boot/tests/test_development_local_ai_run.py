@@ -278,16 +278,22 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
 
-    def test_recording_persists_only_observed_generated_token_count(self):
+    def test_recording_requires_observed_token_count_and_clean_final_serial(self):
         identity = self.check()
         env = {
             "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
             "GITHUB_SHA": identity["source"],
         }
-        for token_count in (5, None):
-            with self.subTest(token_count=token_count):
-                output = self.bundle / f"recording-{token_count}"
+        cases = (
+            ("complete", 5, ""),
+            ("missing-count", None, ""),
+            ("kernel-panic", 5, "Kernel panic - not syncing: synthetic"),
+            ("pid1-failure", 5, "nagi-init: startup failed"),
+        )
+        for name, token_count, final_line in cases:
+            with self.subTest(name=name):
+                output = self.bundle / name
                 count_field = "" if token_count is None else f" generated_tokens={token_count}"
                 lines = [
                     "owner=accepted home_launch=2 attempt=1",
@@ -300,6 +306,7 @@ class LocalAiRunTests(unittest.TestCase):
                 def capture_home(_guest, _flow, path):
                     (path / "serial.log").write_text(
                         "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)
+                        + (final_line + "\n" if final_line else "")
                     )
                     for name, frame in (
                         ("question", home_capture()),
@@ -322,6 +329,13 @@ class LocalAiRunTests(unittest.TestCase):
                 guest.return_value.stop.assert_called_once()
                 receipt = json.loads((output / "result.json").read_text())
                 self.assertEqual(receipt, result)
+                if final_line:
+                    self.assertFalse(receipt["observations_complete"])
+                    self.assertFalse(receipt["formal_e4_accepted"])
+                    self.assertIsNone(receipt["generated_tokens"])
+                    self.assertNotIn("recording", receipt)
+                    self.assertIn("guest failure in final serial", receipt["error"])
+                    continue
                 self.assertEqual(receipt["generated_tokens"], token_count)
                 lifecycle = receipt["recording"]["lifecycle"]
                 self.assertEqual(lifecycle["generated_tokens"], token_count)
