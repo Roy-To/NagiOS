@@ -1,6 +1,7 @@
 //! PID 1 side of the Files-only channel handed to one exact C3 child.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -14,18 +15,62 @@ use std::time::{Duration, Instant};
 use libnagi::launch::LaunchRecord;
 use nagi_files::{
     owner_channel::{self as wire, Reply, Request},
-    Actor, CapabilityAuthorizer, CapabilityRequest, CapabilityRight, FilesError, FilesErrorKind,
-    FilesService, FilesystemProvider, Location, OwnerScopedSandboxProvider, PermissionDecision,
-    ResourceId,
+    Actor, CapabilityAuthorizer, CapabilityRequest, CapabilityRight, DurableResourceId, FilesError,
+    FilesErrorKind, FilesSearchProvider, FilesService, FilesystemProvider, Location,
+    OwnerScopedSandboxProvider, PermissionDecision, ResourceId,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
+use nagi_profile_volume_notes_owner::FilesRootScope;
 
 use super::super::files_app::LinuxUserFilesAuthorizer;
 use super::super::linux_task24_endpoint_launch::RetainedLoginChild;
 use crate::profile_volume_notes_owner::{AuthorizedAppStorageSessionGuard, AuthorizedFilesRoot};
 
+#[path = "linux_release_files_index.rs"]
+mod index;
+
 const POLL_SLICE: Duration = Duration::from_millis(25);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(2);
+const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+struct SearchIndexRefresh {
+    dirty: bool,
+    last_attempt: Option<Instant>,
+}
+
+impl SearchIndexRefresh {
+    fn note_mutation(&mut self, reply: &Reply) {
+        self.dirty |= matches!(
+            reply,
+            Reply::Changed { .. }
+                | Reply::Trashed { .. }
+                | Reply::PermanentlyDeleted
+                | Reply::ReconciliationRequired
+        );
+    }
+
+    fn start_after_search(&mut self, reply: &Reply, eligible: bool, now: Instant) -> bool {
+        if !eligible
+            || !matches!(reply, Reply::SearchResults { .. })
+            || !self.dirty
+            || self
+                .last_attempt
+                .is_some_and(|last| now.duration_since(last) < INDEX_REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        self.last_attempt = Some(now);
+        true
+    }
+    fn finish(&mut self, result: &io::Result<()>) {
+        self.dirty = result.as_ref().err().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+            )
+        });
+    }
+}
 
 pub(super) type FilesBroker = super::worker::files::OwnerWorker<AuthorizedFilesRoot>;
 
@@ -148,6 +193,11 @@ fn serve(
         OwnerScopedSandboxProvider::new(root.owner_only_scope()),
         authorizer.clone(),
     );
+    let mut index_refresh = SearchIndexRefresh {
+        dirty: true,
+        last_attempt: None,
+    };
+    let mut index_hints: Option<BTreeMap<Location, DurableResourceId>> = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -187,16 +237,29 @@ fn serve(
             }
             Ok(())
         };
+        let mut searchable_query = false;
         let reply = wire::complete_request(request, check_child, |request| match request {
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
-                wire::dispatch_search(&mut service, &query, &mut || {
-                    if Instant::now() >= deadline {
-                        return Err(io::Error::from(io::ErrorKind::TimedOut));
-                    }
-                    check_listing()?;
-                    consent.request_if_needed()
-                })
+                searchable_query = query.len() <= wire::MAX_SEARCH_QUERY_BYTES
+                    && query.chars().any(|character| !character.is_whitespace());
+                wire::dispatch_search_with_index_hints(
+                    &mut service,
+                    &query,
+                    &|location| {
+                        index_hints
+                            .as_ref()
+                            .and_then(|hints| hints.get(location))
+                            .copied()
+                    },
+                    &mut || {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        check_listing()?;
+                        consent.request_if_needed()
+                    },
+                )
             }
             Request::RequestPermanentDelete { trash_id } => {
                 let check_live = || {
@@ -244,9 +307,11 @@ fn serve(
             }
             operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
         })?;
+        index_refresh.note_mutation(&reply);
         let search_results = matches!(&reply, Reply::SearchResults { .. });
-        let frame = wire::encode_message(&reply, wire::MAX_REPLY)
-            .or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
+        let encoded = wire::encode_message(&reply, wire::MAX_REPLY);
+        let eligible_search = searchable_query && encoded.is_ok();
+        let frame = encoded.or_else(|_| wire::encode_message(&Reply::Rejected, wire::MAX_REPLY))?;
         let deadline = Instant::now() + TRANSFER_BUDGET;
         let mut sent = 0;
         while sent < frame.len() {
@@ -280,7 +345,97 @@ fn serve(
                 Err(error) => return Err(error),
             }
         }
+        if eligible_search
+            && !channel_has_input(channel).unwrap_or(true)
+            && index_refresh.start_after_search(&reply, eligible_search, Instant::now())
+        {
+            // Keep the reply independent of index maintenance. Mutations
+            // coalesce until a later authorized search, even when it has no hits.
+            let deadline = Instant::now() + TRANSFER_BUDGET;
+            let check_connection = || {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                check_child()?;
+                index_channel_is_idle(channel)
+            };
+            let check_active = || {
+                check_connection()?;
+                consent.with_declarations(|| consent.allowed())
+            };
+            let publish = |replace: &mut dyn FnMut() -> io::Result<()>| {
+                // Slot I/O and sync run outside the launch registry lock.
+                // Only the final atomic rename is ordered with retirement.
+                consent.with_declarations(|| {
+                    check_connection()?;
+                    consent.allowed()?;
+                    replace()
+                })
+            };
+            let result = refresh_search_index(root, check_active, publish).map(|hints| {
+                index_hints = Some(hints);
+            });
+            index_refresh.finish(&result);
+        }
     }
+}
+
+fn refresh_search_index(
+    root: &AuthorizedFilesRoot,
+    check_active: impl Fn() -> io::Result<()>,
+    publish: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<()>,
+) -> io::Result<BTreeMap<Location, DurableResourceId>> {
+    let owner = root.owner_only_scope();
+    let session = root.broker_session_guard();
+    let session = session.as_app_session();
+    let baseline = session
+        .with_live_session_effect(|| {
+            check_active()?;
+            owner
+                .with_files_root(|view| index::read_index_baseline(&view))
+                .map_err(|_| revoked())?
+        })
+        .map_err(|_| revoked())??;
+
+    // The provider takes the C1 gate itself for every capture operation.
+    let mut service = FilesService::new(
+        OwnerScopedSandboxProvider::new(root.owner_only_scope()),
+        LinuxUserFilesAuthorizer,
+    );
+    let mut stopped = None;
+    let inventory = FilesSearchProvider::default().capture_durable_index(
+        &mut service,
+        index::MAX_INDEX_ENTRIES,
+        &mut || {
+            check_active().map_err(|error| {
+                stopped = Some(error);
+                FilesError::new(FilesErrorKind::ProviderUnavailable)
+            })
+        },
+    );
+    let inventory = inventory.map_err(|error| {
+        stopped.unwrap_or_else(|| match error.kind {
+            FilesErrorKind::Conflict | FilesErrorKind::NotFound | FilesErrorKind::NotDirectory => {
+                io::Error::new(io::ErrorKind::WouldBlock, error)
+            }
+            _ => io::Error::other(error),
+        })
+    })?;
+    let records = index::inventory_records(inventory)?;
+    let hints = index::search_hints_from_inventory(&records);
+    session
+        .with_live_session_effect(|| {
+            check_active()?;
+            owner
+                .with_files_root(|view| {
+                    index::commit_index_records(&view, &baseline, records, publish)
+                })
+                .map_err(|_| revoked())?
+        })
+        .map_err(|_| revoked())??;
+    // A successful commit also covers an identical verified generation.
+    // Reuse its in-memory projection without reopening the index.
+    Ok(hints)
 }
 
 fn confirm_delete<P: FilesystemProvider>(
@@ -371,9 +526,20 @@ fn child_is_live(child: &SpawnedProcessPidfd) -> io::Result<()> {
 }
 
 fn channel_is_live(channel: &UnixStream) -> io::Result<()> {
+    channel_has_input(channel).map(|_| ())
+}
+
+fn index_channel_is_idle(channel: &UnixStream) -> io::Result<()> {
+    if channel_has_input(channel)? {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
+
+fn channel_has_input(channel: &UnixStream) -> io::Result<bool> {
     let mut fd = libc::pollfd {
         fd: channel.as_raw_fd(),
-        events: 0,
+        events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: the channel remains owned for the duration of this zero-time poll.
@@ -384,7 +550,7 @@ fn channel_is_live(channel: &UnixStream) -> io::Result<()> {
     if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
         return Err(io::Error::from(io::ErrorKind::BrokenPipe));
     }
-    Ok(())
+    Ok(fd.revents & libc::POLLIN != 0)
 }
 
 fn wait_socket(channel: &UnixStream, child: &SpawnedProcessPidfd, event: i16) -> io::Result<bool> {
@@ -459,6 +625,100 @@ impl Read for RequestReader<'_> {
 mod tests {
     use super::*;
     use nagi_files::InMemoryProvider;
+
+    #[test]
+    fn files_index_refresh_coalesces_mutations_and_ignores_failed_changes() {
+        let mut refresh = SearchIndexRefresh {
+            dirty: true,
+            last_attempt: None,
+        };
+        let now = Instant::now();
+        let empty = Reply::SearchResults {
+            entries: Vec::new(),
+        };
+        assert!(!refresh.start_after_search(&empty, false, now));
+        assert!(!refresh.start_after_search(&Reply::Rejected, true, now));
+        assert!(refresh.start_after_search(&empty, true, now));
+        refresh.finish(&Ok(()));
+
+        refresh.note_mutation(&Reply::Conflict);
+        refresh.note_mutation(&Reply::Rejected);
+        assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
+
+        refresh.note_mutation(&Reply::Trashed { id: "trash".into() });
+        refresh.note_mutation(&Reply::ReconciliationRequired);
+        assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL / 2));
+        assert!(refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL));
+        refresh.finish(&Ok(()));
+        assert!(!refresh.start_after_search(&empty, true, now + INDEX_REFRESH_INTERVAL * 2));
+    }
+
+    #[test]
+    fn files_index_refresh_retries_busy_storage_without_repeating_denied_work() {
+        let mut refresh = SearchIndexRefresh {
+            dirty: true,
+            last_attempt: None,
+        };
+        let now = Instant::now();
+        let search = Reply::SearchResults {
+            entries: Vec::new(),
+        };
+        assert!(refresh.start_after_search(&search, true, now));
+
+        refresh.finish(&Err(io::ErrorKind::WouldBlock.into()));
+        assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL / 2));
+        assert!(!refresh.start_after_search(&Reply::Rejected, true, now + INDEX_REFRESH_INTERVAL));
+        assert!(refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL));
+
+        refresh.finish(&Ok(()));
+        assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 2));
+
+        refresh.note_mutation(&Reply::Trashed { id: "trash".into() });
+        assert!(refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 2));
+        refresh.finish(&Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(!refresh.start_after_search(&search, true, now + INDEX_REFRESH_INTERVAL * 3));
+    }
+
+    #[test]
+    fn files_index_capture_yields_to_a_queued_list_request() {
+        let (channel, mut peer) = UnixStream::pair().unwrap();
+        let request = Request::List {
+            directory: String::new(),
+            trash: false,
+            after: None,
+            before: None,
+        };
+        let frame = wire::encode_message(&request, wire::MAX_REQUEST).unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider
+            .insert_file(&Location::parse("report").unwrap(), b"fixture body")
+            .unwrap();
+        let mut service = FilesService::new(provider, LinuxUserFilesAuthorizer);
+        let mut checks = 0;
+        let mut deferred = None;
+        let result = FilesSearchProvider::default().capture_durable_index(
+            &mut service,
+            index::MAX_INDEX_ENTRIES,
+            &mut || {
+                checks += 1;
+                if checks == 3 {
+                    // The inventory has begun visiting the root directory.
+                    peer.write_all(&frame).unwrap();
+                }
+                index_channel_is_idle(&channel).map_err(|error| {
+                    deferred = Some(error.kind());
+                    FilesError::new(FilesErrorKind::ProviderUnavailable)
+                })
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(deferred, Some(io::ErrorKind::WouldBlock));
+
+        let request = wire::read_message(&channel, wire::MAX_REQUEST).unwrap();
+        let reply = wire::dispatch_with_check(&mut service, request, &mut || Ok(()));
+        assert!(matches!(reply, Reply::Listed { entries, .. } if entries.len() == 1));
+        index_channel_is_idle(&channel).unwrap();
+    }
 
     #[test]
     fn owner_channel_close_is_detected_without_waiting_for_another_request() {

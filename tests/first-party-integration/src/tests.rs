@@ -1569,60 +1569,127 @@ fn files_read_authorized_rename_captures_a_real_wayback_snapshot() {
             .map(|result| &result.action),
         Some(Some(TypedAction::OpenCheckpoint { checkpoint_id: found })) if *found == checkpoint_id
     ));
+
+    use nagi_history::activity::{ActivityTimeRange, TemporalActivitySearch, TransactionId};
+    let state = host.history.state.lock().unwrap();
+    let query = ActivityQuery::default()
+        .transaction(TransactionId(operation.transaction_id.0))
+        .target(snapshots[0].object_id)
+        .action(ActionKind::ObjectMoved);
+    let viewer = crate::PREVIEW_USER;
+    let mut events = state.activity.search(query, viewer, &PreviewActivityPolicy);
+    let event = events.next().expect("Files rename is in Activity");
+    assert!(events.next().is_none());
+    assert_eq!(event.result(), EventResult::Succeeded);
+    assert_eq!(event.checkpoint_before(), Some(checkpoint_id));
+    let checkpoint = state
+        .checkpoints
+        .get_visible(checkpoint_id, viewer, &PreviewCheckpointPolicy)
+        .expect("the prior Files checkpoint is visible");
+    assert_eq!(checkpoint.created_at().nanos(), event.occurred_at().nanos());
+    assert!(checkpoint.created_at() <= event.occurred_at());
+
+    let timestamp = event.occurred_at();
+    let before = Timestamp::new(timestamp.seconds() - 1, 0).unwrap();
+    let after = Timestamp::new(timestamp.seconds() + 1, 0).unwrap();
+    let excludes_rename = query.time_range(ActivityTimeRange::new(before, timestamp).unwrap());
+    let includes_rename = query.time_range(ActivityTimeRange::new(timestamp, after).unwrap());
+    assert!(state
+        .activity
+        .search(excludes_rename, viewer, &PreviewActivityPolicy)
+        .next()
+        .is_none());
+    let mut within = state
+        .activity
+        .search(includes_rename, viewer, &PreviewActivityPolicy);
+    assert_eq!(within.next().map(ActivityEvent::id), Some(event.id()));
+    assert!(within.next().is_none());
+    let other_user = Actor::new(ActorId(2), ActorKind::User);
+    assert!(state
+        .activity
+        .search(includes_rename, other_user, &PreviewActivityPolicy)
+        .next()
+        .is_none());
 }
 
 #[test]
-fn wayback_keeps_separate_prewrite_versions_for_one_files_resource() {
+fn wayback_keeps_one_file_identity_and_separate_snapshots_across_rename_and_writes() {
     let host = IntegratedHost::new().unwrap();
-    let path = Location::parse("Versioned.txt").unwrap();
-    let (original_id, writes) = {
+    let original_path = Location::parse("Versioned.txt").unwrap();
+    let renamed_path = Location::parse("Renamed.txt").unwrap();
+    let (file_id, operations) = {
         let mut files = host.files.lock().unwrap();
-        let id =
-            insert_preview_file(files.provider_mut(), path.as_str(), b"original payload").unwrap();
-        let original = files.metadata(&path).unwrap();
-        let (changed, first) = files
+        let id = insert_preview_file(
+            files.provider_mut(),
+            original_path.as_str(),
+            b"original payload",
+        )
+        .unwrap();
+        let original = files.metadata(&original_path).unwrap();
+        let (changed, first_write) = files
             .write_file(&original, b"middle payload", FilesActor::User)
             .unwrap();
-        let (latest, second) = files
-            .write_file(&changed, b"current payload", FilesActor::User)
+        let (renamed, rename) = files
+            .rename(
+                &changed,
+                &FileName::parse("Renamed.txt").unwrap(),
+                FilesActor::User,
+            )
             .unwrap();
+        let (latest, second_write) = files
+            .write_file(&renamed, b"current payload", FilesActor::User)
+            .unwrap();
+        assert_eq!(renamed.id, id);
         assert_eq!(latest.id, id);
-        assert_eq!(files.read_file(&path).unwrap(), b"current payload");
-        (id, [first, second])
+        assert_eq!(
+            files.metadata(&original_path).unwrap_err().kind,
+            nagi_files::FilesErrorKind::NotFound
+        );
+        assert_eq!(files.read_file(&renamed_path).unwrap(), b"current payload");
+        (id, [first_write, rename, second_write])
     };
-    assert_ne!(writes[0].transaction_id, writes[1].transaction_id);
-    let object = host.files_objects.resolve(original_id).unwrap();
+
+    let object = host.files_objects.resolve(file_id).unwrap();
     let mut checkpoints = Vec::new();
-    for (write, input) in writes
-        .iter()
-        .zip([b"original payload".as_slice(), b"middle payload"])
-    {
+    let expected = [
+        (&original_path, b"original payload".as_slice()),
+        (&original_path, b"middle payload".as_slice()),
+        (&renamed_path, b"middle payload".as_slice()),
+    ];
+    for (operation, (location, contents)) in operations.iter().zip(expected) {
         assert!(matches!(
-            &write.checkpoint,
+            &operation.checkpoint,
             nagi_files::HookStatus::Created(_)
         ));
-        let transaction = write.transaction_id.0;
+        let transaction = operation.transaction_id.0;
         let checkpoint = host
             .history
             .file_checkpoint_for_transaction(transaction)
             .unwrap()
             .unwrap();
+        assert!(!checkpoints.contains(&checkpoint));
+        checkpoints.push(checkpoint);
         let snapshots = host
             .history
             .file_snapshot_for_transaction(transaction)
             .unwrap()
             .unwrap();
         assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].location, path.as_str());
-        assert_eq!(snapshots[0].contents, input);
-        assert!(has_provider_identity(
-            &host.search("Versioned.txt", Locale::EnUs).unwrap(),
-            "files",
-            &SearchIdentity::Object(object),
-        ));
-        checkpoints.push(checkpoint);
+        assert_eq!(snapshots[0].object_id, object);
+        assert_eq!(snapshots[0].location, location.as_str());
+        assert_eq!(snapshots[0].contents, contents);
     }
-    assert_ne!(checkpoints[0], checkpoints[1]);
+
+    assert!(has_provider_identity(
+        &host.search("Renamed.txt", Locale::EnUs).unwrap(),
+        "files",
+        &SearchIdentity::Object(object),
+    ));
+    assert!(!has_provider_identity(
+        &host.search("Versioned.txt", Locale::EnUs).unwrap(),
+        "files",
+        &SearchIdentity::Object(object),
+    ));
     assert!(host
         .search("middle payload", Locale::EnUs)
         .unwrap()
@@ -1722,7 +1789,7 @@ fn home_registry_and_primary_search_paths_are_bilingual() {
     );
     assert_eq!(
         host.home_apps(Locale::JaJp).unwrap(),
-        vec!["ノート".to_owned(), "ファイル".to_owned()]
+        vec!["メモ".to_owned(), "ファイル".to_owned()]
     );
     let note = create_note(&host, "Integration design", "二言語の検索対象");
     assert!(host

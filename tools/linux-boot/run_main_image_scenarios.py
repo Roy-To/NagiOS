@@ -13,6 +13,7 @@ Scenarios:
               the same Data disk after reopening the app.
   files-delete-confirmation  verify trash rejection and permanent deletion on stopped Data.
   files-search-consent  check trusted Desktop confirmation across Files launches.
+  files-search-consent-reboot  repeat trusted confirmation on the same saved Data.
   edits      wrong password then the right one; edit, delete and restore in
              Notes, Calendar and Files; reboot with the same Data.
   power-cut  QEMU is killed 0.05 s after Enter saves a Files item, and again
@@ -98,10 +99,20 @@ class Scenario:
         self.boots += 1
         return Guest(self.bundle, self.run, self.boots)
 
-    def shot(self, guest: Guest, name: str, step: str) -> bytes:
+    def shot(self, guest: Guest, name: str, step: str, *,
+             expected_frame: Callable[[bytes], bool] | None = None) -> bytes:
         number = len(self.steps) + 1
-        image = guest.settle(self.output / f"{number:02d}-{name}.png")
-        self.steps.append({"step": step, "screen": f"{number:02d}-{name}.png"})
+        extension = "ppm" if expected_frame is not None else "png"
+        filename = f"{number:02d}-{name}.{extension}"
+        if expected_frame is not None:
+            image = guest.settle(self.output / filename, accept_unchanged=True,
+                                 expected_frame=expected_frame)
+            self.steps.append({
+                "step": step, "screen": filename, "sha256": hashlib.sha256(image).hexdigest(),
+            })
+        else:
+            image = guest.settle(self.output / filename)
+            self.steps.append({"step": step, "screen": filename})
         return image
 
     def register(self, guest: Guest) -> None:
@@ -491,6 +502,22 @@ def files_search_caption(
     return True
 
 
+# At 320x200, the normal pointer strip is 40px and the dedicated search
+# strip is 20px. The result heading is 12px above its only result row.
+FILES_SEARCH_LEGACY_HEADING = 134
+FILES_SEARCH_TOOLBAR_HEADING = 154
+
+
+def files_search_match(
+    pixel: Callable[[int, int], bytes], glyphs: dict[str, tuple[int, ...]],
+    target: str, heading: int,
+) -> bool:
+    return (
+        files_search_caption(pixel, glyphs, "Top search results", heading, full_row=True)
+        and files_search_caption(pixel, glyphs, target, heading + 12, full_row=True)
+    )
+
+
 def files_search_reply(
     frame: bytes, glyphs: dict[str, tuple[int, ...]], *, target: str | None = None,
     denied: bool = False,
@@ -498,17 +525,20 @@ def files_search_reply(
     pixel = flow.l9_surface_pixels(frame)
     if pixel is None:
         return False
-    # In the 320x200 owner view the normal pointer strip uses 40 pixels,
-    # leaving 160. The overlay uses 16 pixels for its caption and 12 per row.
+    headings = (FILES_SEARCH_LEGACY_HEADING, FILES_SEARCH_TOOLBAR_HEADING)
     if target is not None:
-        return (
-            files_search_caption(pixel, glyphs, "Top search results", 134, full_row=True)
-            and files_search_caption(pixel, glyphs, target, 146, full_row=True)
-        )
+        return any(files_search_match(pixel, glyphs, target, heading) for heading in headings)
     if denied:
-        # The full permission sentence exceeds the caption width.
-        return files_search_caption(pixel, glyphs, "You do not have permission", 146)
-    return files_search_caption(pixel, glyphs, "No matching files or folders", 146, full_row=True)
+        # A denial dismisses results and retains the ordinary pointer strip.
+        return files_search_caption(
+            pixel, glyphs, "You do not have permission", FILES_SEARCH_LEGACY_HEADING + 12
+        )
+    return any(
+        files_search_caption(
+            pixel, glyphs, "No matching files or folders", heading + 12, full_row=True
+        )
+        for heading in headings
+    )
 
 
 FILES_SEARCH_OBSERVATIONS = (
@@ -623,6 +653,12 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         submit(renamed)
         restored = result("search-restored")
 
+        restored_pixels = flow.l9_surface_pixels(restored)
+        if restored_pixels is not None and files_search_match(
+            restored_pixels, glyphs, renamed, FILES_SEARCH_TOOLBAR_HEADING
+        ):
+            guest.keys("esc")
+            s.shot(guest, "after-allow-search-dismissed", "Files returned to its list")
         reopen("after-allow")
         submit(renamed)
         observe_prompt("search-new-launch")
@@ -652,6 +688,10 @@ def files_search_consent(s: Scenario) -> dict[str, bool]:
         guest.stop()
 
 
+FILES_REBOOT_PHASES = ("initial_boot", "same_data_reboot")
+FILES_REBOOT_FRAME_STAGES = ("confirm", "allow-focused", "confirm-closed", "match")
+
+
 def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     """Require fresh trusted consent after rebooting the same Data copy."""
     if s.locale != "en":
@@ -659,11 +699,14 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
     target = "m23-reboot"
     glyphs = files_ascii_glyphs()
     media = {}
+    frame_digests = {}
 
     def require_frame(guest: Guest, stage: str, predicate) -> None:
-        s.shot(guest, stage, "Files reboot consent evidence")
-        if not predicate(guest.ppm_frame()):
-            raise FlowError(f"missing Files consent reboot evidence at {stage}")
+        try:
+            frame = s.shot(guest, stage, "Files reboot consent evidence", expected_frame=predicate)
+        except FlowError as error:
+            raise FlowError(f"missing Files consent reboot evidence at {stage}") from error
+        frame_digests[stage] = hashlib.sha256(frame).hexdigest()
 
     def submit(guest: Guest) -> None:
         guest.keys("f3")
@@ -688,7 +731,8 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
         require_frame(guest, phase + "-match",
                       lambda frame: files_search_reply(frame, glyphs, target=target))
 
-    for phase in ("initial_boot", "same_data_reboot"):
+    initial_identity = None
+    for phase in FILES_REBOOT_PHASES:
         guest = s.boot()
         try:
             media[phase] = guest.boot_media(s.bundle)
@@ -710,9 +754,21 @@ def files_search_consent_reboot(s: Scenario) -> dict[str, bool]:
             allow_and_observe_match(guest, phase)
         finally:
             guest.stop()
+        if guest.process.returncode != 0:
+            raise FlowError(f"{phase} did not stop cleanly (exit {guest.process.returncode})")
         s.verify_data_identity()
+        stopped_data = read_files_inodes(s.data, ())
+        fixture_inode = stopped_data.entries.get(target)
+        if fixture_inode is None:
+            raise DataError("Files consent reboot fixture is missing from stopped Data")
+        identity = (stopped_data.filesystem_uuid, stopped_data.profile_root, fixture_inode)
+        if initial_identity is None:
+            initial_identity = identity
+        elif identity != initial_identity:
+            raise DataError("Files consent reboot fixture identity changed")
     require_boot_media(media)
     s.info["Files consent reboot media"] = media
+    s.info["Files consent reboot frames"] = frame_digests
     return {
         "M23.06 the same saved folder needs fresh consent after reboot": True,
         "M23.06 the saved folder is visible after fresh consent": True,
@@ -1872,14 +1928,27 @@ def files_public_result(scenario: str, expected_source: str, result: dict) -> di
         }
     if scenario == "files-search-consent-reboot":
         recorded = result.get("recorded")
-        media = recorded.get("Files consent reboot media") if isinstance(recorded, dict) else None
+        if not isinstance(recorded, dict):
+            recorded = {}
+        media = recorded.get("Files consent reboot media")
+        frame_digests = recorded.get("Files consent reboot frames")
+        expected_stages = {
+            f"{phase}-{stage}" for phase in FILES_REBOOT_PHASES for stage in FILES_REBOOT_FRAME_STAGES
+        }
+        valid_frames = (
+            isinstance(frame_digests, dict) and frame_digests.keys() == expected_stages
+            and all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for digest in frame_digests.values())
+        )
         try:
             require_boot_media(media)
         except ValueError:
             public["passed"] = False
         else:
+            public["passed"] = public["passed"] and valid_frames
             if public["passed"]:
                 public["boot_media"] = media
+                public["frame_sha256"] = frame_digests
     if scenario == "files-delete-confirmation":
         recorded = result.get("recorded")
         stage = recorded.get("deletion stage") if isinstance(recorded, dict) else None

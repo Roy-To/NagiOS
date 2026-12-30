@@ -476,7 +476,7 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 - `M28.01` no kernel OOM under reference load;
 - `M28.02` desktop remains interactive;
-- `M28.03` no sustained audio failure caused by background/platform work;
+- `M28.03` audio continuity under background/platform load — outside the 0.2 scope ([DEC-133](product-decisions/DEC-133-audio-0.2-scope.md));
 - `M28.04` model runtime does not monopolize the machine;
 - `M28.05` no major handle/memory leak;
 - `M28.06` denied capabilities remain denied across restart;
@@ -489,9 +489,9 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 
 **Current evidence.** Current-main CI and #163 bounded guest image are inputs only. [tools/linux-boot](../tools/linux-boot) · [workflows/ci.yml](../.github/workflows/ci.yml) · [ci-acceptance/state.json](../.dev/workstreams/ci-acceptance/state.json)
 
-**Linux acceptance work.** Use one immutable Linux image and old reference load. Inject crash + restart, compare UX and audio with competing AI/jobs, run AI-off, denied-capability persistence, durable data, a11y, both locales, memory/handles/OOM and fingerprints.
+**Linux acceptance work.** Use one immutable Linux image and old reference load. Inject crash + restart, compare UX with competing AI/jobs, run AI-off, denied-capability persistence, durable data, a11y, both locales, memory/handles/OOM and fingerprints.
 
-Use the existing reference workload: Desktop, Home, Files, Notes, Albert (3–5 tabs), Terminal, Activity, Wayback, Search, Notification service, background jobs, Granite available, and audio playback on x86-64 QEMU (4 vCPU, 8 GiB). Record host/guest resource limits, image identity, workloads and latency distributions. Compare with DEC-116; the Task24 measurements cover a narrower workload.
+Use the existing reference workload: Desktop, Home, Files, Notes, Albert (3–5 tabs), Terminal, Activity, Wayback, Search, Notification service, background jobs, and Granite available on x86-64 QEMU (4 vCPU, 8 GiB). Record host/guest resource limits, image identity, workloads and latency distributions. Compare with DEC-116; the Task24 measurements cover a narrower workload.
 
 ## 0.2-M29 — Release Hardening / Documentation / Reference Hardware Preparation
 

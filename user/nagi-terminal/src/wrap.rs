@@ -49,17 +49,26 @@ pub(crate) fn rows(line: &Line, columns: usize, start: usize, end: usize) -> Vec
 /// Calls `emit` with the text of each row of `line`, in order.
 fn walk(line: &Line, columns: usize, mut emit: impl FnMut(&str)) {
     let (marker, continuation) = markers(line.kind);
+    // These ASCII markers have equal byte and cell widths. Keep the kind's
+    // visible prefix even on a surface that only fits one cell.
+    let marker = &marker[..marker.len().min(columns)];
+    let continuation = &continuation[..continuation.len().min(columns)];
     let mut row = String::from(marker);
-    let mut used = marker.len();
+    let mut prefix_width = marker.len();
+    let mut used = prefix_width;
     for ch in line.text.chars() {
-        if used + cells(ch) > columns && used > continuation.len() {
+        let width = cells(ch);
+        if used + width > columns && used > prefix_width {
             emit(&row);
             row.clear();
             row.push_str(continuation);
-            used = continuation.len();
+            prefix_width = continuation.len();
+            used = prefix_width;
         }
-        row.push(ch);
-        used += cells(ch);
+        if used + width <= columns {
+            row.push(ch);
+            used += width;
+        }
     }
     emit(&row);
 }

@@ -382,6 +382,63 @@ fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
 }
 
 #[test]
+fn a_new_owner_surface_cannot_search_for_an_app_removed_between_launches() {
+    for listed_files in [true, false] {
+        let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut desktop = start_owner(home_owner);
+        let mut owner = OwnerEnd::new();
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::ListApps
+        );
+        let mut apps = vec![owner_app("org.nagi.notes", "Notes")];
+        if listed_files {
+            apps.push(owner_app("org.nagi.files", "Files"));
+        }
+        owner
+            .reply(&mut pid_one, &HomeResult::Apps { apps })
+            .unwrap();
+        desktop.frame();
+        let query = |desktop: &mut Desktop, keys: &[u16]| {
+            desktop.press(TAB);
+            desktop.send(TAB, false);
+            for &code in keys {
+                desktop.press(code);
+                desktop.send(code, false);
+            }
+        };
+
+        query(&mut desktop, &[FILES_INITIAL, 23, 38]); // fil
+        let expected = if listed_files {
+            "org.nagi.files"
+        } else {
+            // Neither navigation nor activation may send an OpenApp for Files.
+            desktop.send(DOWN, true);
+            desktop.send(DOWN, false);
+            desktop.send(ENTER, true);
+            desktop.send(ENTER, false);
+            desktop.press(ESC);
+            desktop.send(ESC, false);
+            query(&mut desktop, &NOTES);
+            "org.nagi.notes"
+        };
+        desktop.press(DOWN);
+        desktop.send(ENTER, true);
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: expected.to_owned()
+            }
+        );
+        owner
+            .reply(&mut pid_one, &HomeResult::OpenAccepted)
+            .unwrap();
+        assert_eq!(desktop.end(), SessionEnd::Opened);
+    }
+}
+
+#[test]
 fn unavailable_owner_listing_does_not_enable_app_search() {
     let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
     let owner = std::thread::spawn(move || {

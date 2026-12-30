@@ -494,6 +494,33 @@ fn truncation_keeps_the_text_inside_the_assigned_width() {
 }
 
 #[test]
+fn search_status_keeps_only_complete_glyph_cells() {
+    for status in ["A", "検"] {
+        let mut frame = SearchScreen::new(Locale::EnUs).frame();
+        frame.title = "Search".into();
+        frame.status = status.into();
+        frame.keys.clear();
+        let glyph_width = width_of(status);
+
+        let clipped = draw(&frame, (2 * MARGIN + glyph_width - 1) as u16, 80);
+        let status_start = ((FIELD_HEIGHT + 4) * i32::from(clipped.width) * 4) as usize;
+        let status_end = status_start + GLYPH_HEIGHT as usize * usize::from(clipped.width) * 4;
+        assert!(
+            clipped.rgba8[status_start..status_end]
+                .chunks_exact(4)
+                .all(|pixel| pixel == rgba(ColorRole::Canvas)),
+            "status drew without room for its glyph cell: {status}"
+        );
+
+        let exact = draw(&frame, (2 * MARGIN + glyph_width) as u16, 80);
+        assert!(
+            find(&exact, status, ColorRole::TextSecondary).is_some(),
+            "{status}"
+        );
+    }
+}
+
+#[test]
 fn a_narrow_search_footer_keeps_only_whole_key_hints() {
     let keys = [
         "Esc".to_owned(),

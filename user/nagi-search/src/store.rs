@@ -52,6 +52,26 @@ pub(crate) struct StoreState {
     pub workspaces: BTreeMap<WorkspaceId, Workspace>,
 }
 
+/// Encode a complete metadata-only snapshot from records already collected by
+/// the owner. Later records for the same ObjectId take precedence.
+pub fn encode_metadata_records(
+    records: impl IntoIterator<Item = MetadataRecord>,
+) -> Result<Vec<u8>, MetadataStoreError> {
+    let mut state = StoreState::default();
+    for record in records {
+        record
+            .validate()
+            .map_err(MetadataStoreError::InvalidRecord)?;
+        if state.records.len() >= MAX_OBJECT_RECORDS
+            && !state.records.contains_key(&record.object_id)
+        {
+            return Err(MetadataStoreError::Capacity);
+        }
+        state.records.insert(record.object_id, record);
+    }
+    codec::encode(&state)
+}
+
 pub(crate) struct MetadataStore<B> {
     backend: B,
     state: StoreState,
@@ -60,11 +80,18 @@ pub(crate) struct MetadataStore<B> {
 
 impl<B: SnapshotBackend> MetadataStore<B> {
     pub(crate) fn open(mut backend: B) -> Result<Self, MetadataStoreError> {
-        let state = match backend
+        let snapshot = backend
             .load_snapshot()
-            .map_err(MetadataStoreError::Backend)?
-        {
-            Some(snapshot) => codec::decode(&snapshot)?,
+            .map_err(MetadataStoreError::Backend)?;
+        Self::from_snapshot(backend, snapshot.as_deref())
+    }
+
+    pub(crate) fn from_snapshot(
+        backend: B,
+        snapshot: Option<&[u8]>,
+    ) -> Result<Self, MetadataStoreError> {
+        let state = match snapshot {
+            Some(snapshot) => codec::decode(snapshot)?,
             None => StoreState::default(),
         };
         Ok(Self {

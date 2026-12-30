@@ -93,6 +93,7 @@ name = "nagi-profile-volume-notes-owner"
 version = "0.1.0"
 dependencies = [
  "nagi-app-context-contract",
+ "nagi-capability",
  "nagi-model",
  "nagi-notification-core",
  "nagi-persistence-contract",

@@ -706,7 +706,7 @@ fn localized_home_tiles_keep_their_drawn_label_bound_to_the_same_app_id() {
 
     for (locale, files, notes) in [
         (Locale::EnUs, "Files", "Notes"),
-        (Locale::JaJp, "ファイル", "ノート"),
+        (Locale::JaJp, "ファイル", "メモ"),
     ] {
         let frame = ready(locale, known.clone()).frame();
         let (image, targets, _) = super::home::draw_home_with_targets(&frame, 320, 200);

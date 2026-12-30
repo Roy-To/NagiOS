@@ -13,6 +13,7 @@ use crate::semantic::{
     VectorIndex,
 };
 use crate::{
+    guest::{GuestSnapshotBackend, SnapshotFileStore},
     model::{
         AccessContext, AttributeMatch, MetadataRecord, ModelError, Relation, RelationDirection,
         SearchError, SearchHit, SearchMatch, SearchQuery, SearchResponse, SearchSort,
@@ -50,6 +51,23 @@ pub enum ProducerScanError {
 pub struct SearchService<B, V> {
     store: MetadataStore<B>,
     visibility: V,
+}
+
+impl<F: SnapshotFileStore, V: VisibilityFilter> SearchService<GuestSnapshotBackend<F>, V> {
+    /// Open the verified snapshot and return the manifest generation used to
+    /// initialize this service. The generation describes only the opened state.
+    pub fn open_with_committed_generation(
+        mut backend: GuestSnapshotBackend<F>,
+        visibility: V,
+    ) -> Result<(Self, Option<u64>), MetadataStoreError> {
+        let loaded = backend
+            .load_committed_snapshot()
+            .map_err(MetadataStoreError::Backend)?;
+        let generation = loaded.as_ref().map(|(generation, _)| *generation);
+        let bytes = loaded.as_ref().map(|(_, bytes)| bytes.as_slice());
+        let store = MetadataStore::from_snapshot(backend, bytes)?;
+        Ok((Self { store, visibility }, generation))
+    }
 }
 
 impl<B: SnapshotBackend, V: VisibilityFilter> SearchService<B, V> {

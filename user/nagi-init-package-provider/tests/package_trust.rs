@@ -4,10 +4,10 @@ use ed25519_dalek::{Signer, SigningKey};
 use nagi_init_package_provider::{
     linux_package_persistence::LinuxInstalledPackagePersistence,
     package_trust::{
-        InstallationState, InstalledPackageDigestIndex, InstalledPackageDigestRecord,
-        InstalledPackageInventory, InventoryReadError, OwnedPackageInventorySnapshot,
-        PackageProviderError, PackageSecurityProvider, PackageServiceSessionOwner,
-        PackageServiceSessionOwnerError,
+        InstallationState, InstalledPackageBlobStore, InstalledPackageDigestIndex,
+        InstalledPackageDigestRecord, InstalledPackageInventory, InventoryReadError,
+        OwnedPackageInventorySnapshot, PackageProviderError, PackageSecurityProvider,
+        PackageServiceSessionOwner, PackageServiceSessionOwnerError,
     },
 };
 use nagi_model::AppId;
@@ -64,13 +64,14 @@ impl TestPackagePersistence {
 
 fn durable_index_snapshot(
     persistence: &TestPackagePersistence,
+    expected_count: usize,
 ) -> (Vec<u8>, [Option<InstalledPackageDigestRecord>; MAX_SLOTS]) {
     let index = persistence.open_adapter();
     let mut records = [None; MAX_SLOTS];
     index
         .read_snapshot(&mut records)
         .expect("read durable digest index through the production Linux adapter");
-    assert_eq!(records.iter().flatten().count(), 1);
+    assert_eq!(records.iter().flatten().count(), expected_count);
     let bytes = fs::read(persistence.path.join("package-digest-index.v1"))
         .expect("read exact durable digest-index bytes");
     (bytes, records)
@@ -90,7 +91,7 @@ fn assert_rejected_install_preserves_baseline(
         Ok(baseline)
     );
     assert!(owner.lease_for_system_service_dispatch(&baseline).is_ok());
-    let (after_index_bytes, after_records) = durable_index_snapshot(persistence);
+    let (after_index_bytes, after_records) = durable_index_snapshot(persistence, 1);
     assert_eq!(after_index_bytes, before_index_bytes);
     assert_eq!(&after_records, before_records);
 }
@@ -507,7 +508,7 @@ fn release_index_bootstrap_recovers_staging_without_resetting_used_store() {
     owner
         .install_with_persistent_storage(&bytes, policy, &mut blobs, &mut index)
         .unwrap();
-    let (expected_bytes, _) = durable_index_snapshot(&persistence);
+    let (expected_bytes, _) = durable_index_snapshot(&persistence, 1);
     drop((owner, blobs, index));
 
     let reopened = persistence.open_adapter();
@@ -653,6 +654,45 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
     let other = signed_package_with_executable(OTHER_MANIFEST, b"other executable", &signing_key);
     let persistence = TestPackagePersistence::new();
 
+    let visible_inventory = |owner: &PackageServiceSessionOwner<'_>, package: &[u8]| {
+        let manifest = PackageView::parse(package).unwrap().manifest();
+        let generation = owner
+            .capture_for_system_service(package, manifest.id())
+            .unwrap();
+        let lease = owner
+            .lease_for_system_service_dispatch(&generation)
+            .expect("read the live package inventory");
+        let placeholder = InstalledPackage {
+            manifest,
+            generation: 0,
+        };
+        let provider = PackageSecurityProvider::new(Some(&trusted_key), lease.inventory());
+        let mut installed = [placeholder; MAX_SLOTS];
+        let count = provider.list_installed(&mut installed).unwrap();
+        assert!(installed[count..].iter().all(|entry| *entry == placeholder));
+        if count > 1 {
+            let mut short = [placeholder];
+            assert_eq!(
+                provider.list_installed(&mut short),
+                Err(PackageProviderError::InventoryOutputTooSmall)
+            );
+            assert_eq!(short, [placeholder]);
+            assert_eq!(provider.list_installed(&mut installed), Ok(count));
+        }
+        let mut items = installed[..count]
+            .iter()
+            .map(|item| {
+                (
+                    item.manifest.id().to_owned(),
+                    item.manifest.version().to_owned(),
+                    item.generation,
+                )
+            })
+            .collect::<Vec<_>>();
+        items.sort_unstable();
+        items
+    };
+
     {
         let mut blobs = persistence.open_adapter();
         let mut index = persistence.open_adapter();
@@ -664,9 +704,17 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
         owner
             .install_with_persistent_storage(&first, policy, &mut blobs, &mut index)
             .expect("persist first generation");
+        assert_eq!(
+            visible_inventory(&owner, &first),
+            [(b"org.nagi.fixture".to_vec(), b"1.0.0".to_vec(), 1)]
+        );
         owner
             .install_with_persistent_storage(&replacement, policy, &mut blobs, &mut index)
             .expect("persist replacement generation");
+        assert_eq!(
+            visible_inventory(&owner, &replacement),
+            [(b"org.nagi.fixture".to_vec(), b"2.0.0".to_vec(), 2)]
+        );
     }
 
     let mut blobs = persistence.open_adapter();
@@ -697,12 +745,178 @@ fn persistent_restore_preserves_generations_and_advances_next_install() {
     restored
         .install_with_persistent_storage(&other, policy, &mut blobs, &mut index)
         .expect("new install follows the highest restored generation");
+    let other_generation = restored
+        .capture_for_system_service(&other, b"org.nagi.other")
+        .unwrap();
+    assert_eq!(other_generation.generation(), 3);
+
+    let peer = (b"org.nagi.other".to_vec(), b"1.0.0".to_vec(), 3);
     assert_eq!(
-        restored
-            .capture_for_system_service(&other, b"org.nagi.other")
-            .unwrap()
-            .generation(),
-        3
+        visible_inventory(&restored, &other),
+        [
+            (b"org.nagi.fixture".to_vec(), b"2.0.0".to_vec(), 2),
+            peer.clone()
+        ]
+    );
+
+    restored
+        .remove_with_digest_index(AppId::from_identifier(b"org.nagi.fixture"), &mut index)
+        .expect("remove the active fixture from the persistent index");
+    assert_eq!(
+        visible_inventory(&restored, &other).as_slice(),
+        std::slice::from_ref(&peer)
+    );
+    drop(restored);
+    drop(index);
+    drop(blobs);
+    let blobs = persistence.open_adapter();
+    let index = persistence.open_adapter();
+    let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trusted_key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .expect("reopen the remaining installed package from disk");
+    assert_eq!(visible_inventory(&reopened, &other), [peer]);
+    assert_eq!(
+        reopened.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
+        Err(PackageServiceSessionOwnerError::NotInstalled)
+    );
+    assert_eq!(
+        reopened.read_installed_system_service_package(b"org.nagi.other", &blobs),
+        Ok(other)
+    );
+}
+
+#[test]
+fn persistent_update_retry_keeps_the_old_generation_until_the_index_commits() {
+    assert_persistent_update_retry(|_, _, _| {});
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_reclaims_interrupted_update_before_the_same_signed_update_retries() {
+    assert_persistent_update_retry(|blobs, digest, mut staged| {
+        blobs.reclaim_unreferenced_at_boot().unwrap();
+        assert!(matches!(
+            blobs.read_immutable(digest, &mut staged),
+            Err(nagi_init_package_provider::package_trust::InstalledPackageBlobError::Unavailable)
+        ));
+    });
+}
+
+fn assert_persistent_update_retry(
+    before_restore: impl FnOnce(&LinuxInstalledPackagePersistence, &[u8; 32], Vec<u8>),
+) {
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trusted_key = key.verifying_key().to_bytes();
+    let previous = signed_package(MANIFEST, &key);
+    let peer = signed_package(OTHER_MANIFEST, &key);
+    let peer_id = PackageView::parse(&peer).unwrap().manifest().app_id();
+    let peer_digest: [u8; 32] = Sha256::digest(&peer).into();
+    let update_manifest =
+        b"id=org.nagi.fixture\nname=Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\n";
+    let update = signed_package_with_executable(update_manifest, b"updated fixture ELF", &key);
+    let update_digest = Sha256::digest(&update).into();
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+    let persistence = TestPackagePersistence::new();
+    let before;
+    let expected_peer;
+    {
+        let mut blobs = persistence.open_adapter();
+        let mut index = persistence.open_adapter();
+        let mut owner = PackageServiceSessionOwner::new(Some(&trusted_key), PackageService::new());
+        owner
+            .install_with_persistent_storage(&previous, policy, &mut blobs, &mut index)
+            .unwrap();
+        owner
+            .install_with_persistent_storage(&peer, policy, &mut blobs, &mut index)
+            .unwrap();
+        before = durable_index_snapshot(&persistence, 2);
+        expected_peer = before
+            .1
+            .iter()
+            .flatten()
+            .find(|record| record.app_id() == peer_id)
+            .copied()
+            .unwrap();
+        assert_eq!(expected_peer.generation(), 2);
+        assert_eq!(expected_peer.signed_package_sha256(), &peer_digest);
+
+        // The real installer publishes the immutable blob before replacing
+        // the installed-generation index. Stop at that durable boundary.
+        blobs.insert_immutable(&update_digest, &update).unwrap();
+        let mut staged = vec![0; update.len()];
+        blobs.read_immutable(&update_digest, &mut staged).unwrap();
+        assert_eq!(staged, update);
+        assert_eq!(durable_index_snapshot(&persistence, 2), before);
+    }
+
+    let mut blobs = persistence.open_adapter();
+    let mut index = persistence.open_adapter();
+    before_restore(&blobs, &update_digest, vec![0; update.len()]);
+    let mut owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trusted_key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .unwrap();
+    assert_eq!(
+        owner.read_installed_system_service_package(b"org.nagi.fixture", &blobs),
+        Ok(previous.clone())
+    );
+    assert_eq!(durable_index_snapshot(&persistence, 2), before);
+
+    owner
+        .install_with_persistent_storage(&update, policy, &mut blobs, &mut index)
+        .expect("retry the same signed update");
+    let (_, records) = durable_index_snapshot(&persistence, 2);
+    let committed = records
+        .into_iter()
+        .flatten()
+        .find(|record| record.app_id() != peer_id)
+        .unwrap();
+    assert_eq!(committed.generation(), 3);
+    assert!(records.contains(&Some(expected_peer)));
+    assert_eq!(committed.signed_package_sha256(), &update_digest);
+    drop((owner, blobs, index));
+
+    let blobs = persistence.open_adapter();
+    let index = persistence.open_adapter();
+    let reopened = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(&trusted_key),
+        policy,
+        &blobs,
+        &index,
+    )
+    .expect("restore the committed update after another reopen");
+    let installed = reopened
+        .read_installed_system_service_package(b"org.nagi.fixture", &blobs)
+        .unwrap();
+    assert_eq!(installed, update);
+    let captured = reopened
+        .capture_for_system_service(&installed, b"org.nagi.fixture")
+        .unwrap();
+    assert_eq!(captured.generation(), 3);
+    assert_eq!(
+        reopened.read_installed_system_service_package(b"org.nagi.other", &blobs),
+        Ok(peer)
+    );
+    assert!(durable_index_snapshot(&persistence, 2)
+        .1
+        .contains(&Some(expected_peer)));
+    assert_eq!(captured.signed_package_sha256(), &update_digest);
+    assert!(reopened
+        .lease_for_system_service_dispatch(&captured)
+        .is_ok());
+    assert_eq!(
+        reopened.capture(&previous, b"org.nagi.fixture"),
+        Err(PackageServiceSessionOwnerError::InstalledPackageBytesMismatch)
     );
 }
 
@@ -787,7 +1001,7 @@ fn rejected_package_trust_cases_preserve_durable_baseline_and_dispatch() {
     let baseline = owner
         .capture_for_system_service(&baseline_package, b"org.nagi.fixture")
         .expect("capture durable baseline for system-service dispatch");
-    let (baseline_index_bytes, baseline_records) = durable_index_snapshot(&persistence);
+    let (baseline_index_bytes, baseline_records) = durable_index_snapshot(&persistence, 1);
 
     let mut tampered_executable = baseline_package.clone();
     let manifest_length =
@@ -1176,7 +1390,7 @@ fn sdk_manifest_must_match_signed_install_fields_before_the_store_changes() {
         <[u8; 32]>::from(Sha256::digest(&package))
     );
     let baseline_files = fs::read_dir(&persistence.path).unwrap().count();
-    let (baseline_index, baseline_records) = durable_index_snapshot(&persistence);
+    let (baseline_index, baseline_records) = durable_index_snapshot(&persistence, 1);
     let upgrade = signed_package(
         b"id=org.nagi.fixture\nname=Updated Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\ngrant=files.search\ngrant=storage.read\n",
         &key,

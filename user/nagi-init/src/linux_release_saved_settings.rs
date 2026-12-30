@@ -291,6 +291,67 @@ mod tests {
     }
 
     #[test]
+    fn home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision() {
+        use crate::settings_store::codec::{encode_update, ProfileChoiceUpdate};
+        use nagi_settings_watch_contract::{Language, ModelPreference, Settings};
+
+        let (old_revision, old_bytes) = encode_update(
+            None,
+            Locale::JaJp,
+            ThemeMode::Dark,
+            Some(ProfileChoiceUpdate::Notifications(true)),
+        )
+        .unwrap();
+        let (mut old_owner, _) = ProfileSettingsWatch::open(
+            Stored(Ok(Some(old_bytes))),
+            NonZeroU64::new(1).unwrap(),
+            Locale::EnUs,
+        )
+        .unwrap();
+        let old = refresh_subscriber(&mut old_owner, None).unwrap();
+        assert_eq!(
+            old.settings,
+            Settings {
+                language: Language::JaJp,
+                notifications: true,
+                model: ModelPreference::Automatic,
+            }
+        );
+
+        for model in [ModelPreference::Standard, ModelPreference::Lite] {
+            let (new_revision, new_bytes) = encode_update(
+                None,
+                Locale::EnUs,
+                ThemeMode::Light,
+                Some(ProfileChoiceUpdate::Model(model)),
+            )
+            .unwrap();
+            assert_eq!(old_revision, new_revision);
+            let (mut restarted_owner, _) = ProfileSettingsWatch::open(
+                Stored(Ok(Some(new_bytes))),
+                NonZeroU64::new(2).unwrap(),
+                Locale::JaJp,
+            )
+            .unwrap();
+
+            let fresh = refresh_subscriber(&mut restarted_owner, Some(old)).unwrap();
+            assert_ne!(fresh.cursor, old.cursor);
+            assert_eq!(
+                fresh.settings,
+                Settings {
+                    language: Language::EnUs,
+                    notifications: false,
+                    model,
+                }
+            );
+            assert_eq!(
+                refresh_subscriber(&mut restarted_owner, Some(fresh)).unwrap(),
+                fresh
+            );
+        }
+    }
+
+    #[test]
     fn saved_language_and_theme_replace_the_current_ones() {
         let applied = refresh(
             CURRENT,

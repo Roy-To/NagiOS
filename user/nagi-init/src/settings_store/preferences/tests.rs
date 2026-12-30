@@ -449,6 +449,109 @@ fn a_gap_in_storage_revisions_requires_a_fresh_profile_snapshot() {
 }
 
 #[test]
+fn a_missing_confirmed_write_forces_resnapshot_even_when_the_tail_matches() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(12).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    let mut commits = Vec::new();
+    for choice in [
+        ProfileChoiceUpdate::Notifications(true),
+        ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        ProfileChoiceUpdate::Notifications(false),
+    ] {
+        let revision = watch
+            .store
+            .save_profile_choice(Locale::EnUs, choice)
+            .unwrap();
+        let saved = watch.store.scope.storage.snapshot.as_ref().unwrap();
+        commits.push(ConfirmedSettingsCommit::from_applied(revision.get(), &saved.bytes).unwrap());
+    }
+    // The newest commit still matches storage, but an interior revision
+    // was lost before the subscriber received the batch.
+    commits.remove(1);
+    watch.refresh_confirmed(&commits).unwrap();
+
+    let Changes::Resnapshot(replacement) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("a missing revision must prevent replay of the two notification changes");
+    };
+    assert_ne!(replacement.cursor, initial.cursor);
+    assert_eq!(replacement.settings.language, Language::EnUs);
+    assert!(!replacement.settings.notifications);
+    assert_eq!(replacement.settings.model, ModelPreference::Lite);
+    assert_eq!(
+        watch.changes_since(replacement.cursor),
+        Ok(Changes::Events(vec![]))
+    );
+
+    watch
+        .store
+        .save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Standard),
+        )
+        .unwrap();
+    let Changes::Events(events) = watch.changes_since(replacement.cursor).unwrap() else {
+        panic!("a later confirmed value must continue from the replacement cursor");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].update, Update::Model(ModelPreference::Standard));
+}
+
+#[test]
+fn an_unrecognized_saved_locale_cannot_confirm_a_queued_language_change() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::MIN,
+        Locale::EnUs,
+    )
+    .unwrap();
+    let initial = watch.snapshot().unwrap();
+    watch.store.save(DARK_JAPANESE).unwrap();
+    let language = watch.store.scope.storage.snapshot.clone().unwrap();
+    watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    let notifications = watch.store.scope.storage.snapshot.clone().unwrap();
+    let commits = [language, notifications].map(|snapshot| {
+        ConfirmedSettingsCommit::from_applied(snapshot.revision.get(), &snapshot.bytes).unwrap()
+    });
+    // A replacement at the same revision has no recognized language. Its
+    // notification value alone cannot confirm the queued Japanese settings.
+    let revision = NonZeroU64::new(2).unwrap();
+    let bytes = super::super::codec::encode_container(
+        revision,
+        br#"{"schema":1,"locale":"unknown","theme":"dark","notifications_enabled":true}"#,
+    )
+    .unwrap();
+    watch.store.scope.storage.snapshot = Some(Snapshot::new(Revision::new(2).unwrap(), bytes));
+    watch.refresh_confirmed(&commits).unwrap();
+    let Changes::Resnapshot(current) = watch.changes_since(initial.cursor).unwrap() else {
+        panic!("unconfirmed history must be replaced with the current values");
+    };
+    assert_eq!(current.settings.language, Language::EnUs);
+    assert!(current.settings.notifications);
+    assert_eq!(current.settings.model, ModelPreference::Automatic);
+
+    watch
+        .store
+        .save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        )
+        .unwrap();
+    let Changes::Events(events) = watch.changes_since(current.cursor).unwrap() else {
+        panic!("the new model preference must follow the recovered snapshot");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].update, Update::Model(ModelPreference::Lite));
+}
+
+#[test]
 fn consecutive_confirmed_saves_replay_in_owner_order_after_one_authorized_read() {
     let (mut watch, _) = ProfileSettingsWatch::open(
         IssuedSettingsScope::default(),
@@ -490,4 +593,62 @@ fn consecutive_confirmed_saves_replay_in_owner_order_after_one_authorized_read()
             Update::Notifications(false),
         ]
     );
+}
+
+#[test]
+fn a_confirmed_sequence_that_disagrees_with_storage_never_replays_intermediate_values() {
+    let (mut watch, _) = ProfileSettingsWatch::open(
+        IssuedSettingsScope::default(),
+        NonZeroU64::new(11).unwrap(),
+        Locale::EnUs,
+    )
+    .unwrap();
+    let before = watch.snapshot().unwrap();
+    let first_revision = watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(true))
+        .unwrap();
+    let first = watch.store.scope.storage.snapshot.as_ref().unwrap();
+    let first_commit =
+        ConfirmedSettingsCommit::from_applied(first_revision.get(), &first.bytes).unwrap();
+    let (_, different_final) = super::super::codec::encode_update(
+        Some(&first.bytes),
+        Locale::EnUs,
+        ThemeMode::Light,
+        Some(ProfileChoiceUpdate::Model(ModelPreference::Lite)),
+    )
+    .unwrap();
+
+    let final_revision = watch
+        .store
+        .save_profile_choice(Locale::EnUs, ProfileChoiceUpdate::Notifications(false))
+        .unwrap();
+    let different_commit =
+        ConfirmedSettingsCommit::from_applied(final_revision.get(), &different_final).unwrap();
+    watch
+        .refresh_confirmed(&[first_commit, different_commit])
+        .unwrap();
+
+    let Changes::Resnapshot(replacement) = watch.changes.changes_since(before.cursor) else {
+        panic!("a differing authorized read must replace the old cursor");
+    };
+    assert_ne!(replacement.cursor, before.cursor);
+    assert_eq!(replacement.settings, before.settings);
+    assert_eq!(
+        watch.changes_since(replacement.cursor),
+        Ok(Changes::Events(vec![]))
+    );
+
+    watch
+        .store
+        .save_profile_choice(
+            Locale::EnUs,
+            ProfileChoiceUpdate::Model(ModelPreference::Lite),
+        )
+        .unwrap();
+    let Changes::Events(events) = watch.changes_since(replacement.cursor).unwrap() else {
+        panic!("a later authorized change must continue from the replacement cursor");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].update, Update::Model(ModelPreference::Lite));
 }
