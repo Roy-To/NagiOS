@@ -4213,6 +4213,37 @@ mod linux_x86_64_process {
     const LOCAL_AI_SOCKET_FD: i32 = 5;
     const LOCAL_AI_MODEL_FD: i32 = 6;
 
+    #[cfg(any(nagi_dev_local_ai, test))]
+    struct LocalAiWorkerPermit(&'static std::sync::atomic::AtomicBool);
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    impl LocalAiWorkerPermit {
+        fn reserve(slot: &'static std::sync::atomic::AtomicBool) -> io::Result<Self> {
+            use std::sync::atomic::Ordering;
+
+            slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "local AI worker slot is busy")
+                })?;
+            Ok(Self(slot))
+        }
+    }
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    impl Drop for LocalAiWorkerPermit {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    struct LocalAiWorkerResources {
+        media: std::sync::Arc<
+            linux_mount_prerequisites::development_model::DevelopmentModelPayloads,
+        >,
+        _permit: LocalAiWorkerPermit,
+    }
+
     /// Private C3 handoff. The prepared child inherits only the model and
     /// transport. PID 1 retains the verified generation through exact reap.
     pub(super) struct LocalAiWorkerFiles {
@@ -4220,9 +4251,7 @@ mod linux_x86_64_process {
         model: File,
         length: NonZeroU64,
         #[cfg(any(nagi_dev_local_ai, test))]
-        media: Option<
-            std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelPayloads>,
-        >,
+        resources: Option<std::sync::Arc<LocalAiWorkerResources>>,
     }
 
     impl LocalAiWorkerFiles {
@@ -4233,12 +4262,19 @@ mod linux_x86_64_process {
                 linux_mount_prerequisites::development_model::DevelopmentModelPayloads,
             >,
         ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
+            use std::sync::atomic::AtomicBool;
+            static WORKER_SLOT: AtomicBool = AtomicBool::new(false);
+
             validate_static_x86_64_elf(media.executable()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid local AI worker ELF")
             })?;
+            let permit = LocalAiWorkerPermit::reserve(&WORKER_SLOT)?;
             let (model, length) = media.model()?;
             let (mut worker, channel) = Self::pair(model, length)?;
-            worker.media = Some(media);
+            worker.resources = Some(std::sync::Arc::new(LocalAiWorkerResources {
+                media,
+                _permit: permit,
+            }));
             Ok((worker, channel))
         }
 
@@ -4266,7 +4302,7 @@ mod linux_x86_64_process {
                     model,
                     length,
                     #[cfg(any(nagi_dev_local_ai, test))]
-                    media: None,
+                    resources: None,
                 },
                 owner,
             ))
@@ -4278,6 +4314,23 @@ mod linux_x86_64_process {
                 OwnedFd::from_result(unsafe { duplicate_local_ai_fd(self.model.as_raw_fd()) })?,
             ])
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_ai_worker_slot_stays_busy_until_the_last_owner_retires() {
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        static SLOT: AtomicBool = AtomicBool::new(false);
+        let permit = Arc::new(LocalAiWorkerPermit::reserve(&SLOT).unwrap());
+        let reaper_owner = Arc::clone(&permit);
+        drop(permit);
+        assert!(matches!(
+            LocalAiWorkerPermit::reserve(&SLOT),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(reaper_owner);
+        assert!(LocalAiWorkerPermit::reserve(&SLOT).is_ok());
     }
 
     /// Duplicate an owned source above both worker slots without changing its
@@ -8957,10 +9010,10 @@ mod linux_x86_64_process {
                 ));
             }
             #[cfg(any(nagi_dev_local_ai, test))]
-            let local_ai_media = local_ai.and_then(|files| files.media.as_ref());
+            let local_ai_resources = local_ai.and_then(|files| files.resources.as_ref());
             #[cfg(any(nagi_dev_local_ai, test))]
-            if let Some(media) = local_ai_media {
-                if media.executable() != executable.bytes() {
+            if let Some(resources) = local_ai_resources {
+                if resources.media.executable() != executable.bytes() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "local AI executable differs from the verified media",
@@ -8968,7 +9021,7 @@ mod linux_x86_64_process {
                 }
             }
             #[cfg(all(nagi_dev_local_ai, not(test)))]
-            if local_ai.is_some() && local_ai_media.is_none() {
+            if local_ai.is_some() && local_ai_resources.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "local AI worker requires verified development media",
@@ -9317,8 +9370,8 @@ mod linux_x86_64_process {
                     #[cfg(any(nagi_dev_local_ai, test))]
                     let ticket = {
                         let mut ticket = ticket;
-                        if let Some(media) = local_ai_media {
-                            ticket.retain_resource(media.clone());
+                        if let Some(resources) = local_ai_resources {
+                            ticket.retain_resource(resources.clone());
                         }
                         ticket
                     };
