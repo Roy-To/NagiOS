@@ -48,5 +48,14 @@ class M21SdkLinuxProductWorkflowTests(unittest.TestCase):
                 self.assertEqual(expected - event_paths(source, event), set())
 
 
+    def test_bootstrap_fetch_inputs_trigger_pr_and_main_push(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        for event in ("pull_request", "push"):
+            paths = event_paths(source, event)
+            for path in ("tools/nagi-bootstrap/**", "tools/nagi-cli/src/**", "third_party/sources.lock"):
+                with self.subTest(event=event, path=path):
+                    self.assertIn(path, paths)
+
+
 if __name__ == "__main__":
     unittest.main()
