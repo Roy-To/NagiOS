@@ -534,6 +534,32 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         "4e4147492d53455454494e47530000010300000000000000670000002de952fc"
     ) + b'{"locale":"ja-JP","model_preference":"standard","notifications_enabled":true,"schema":1,"theme":"dark"}'
 
+    FOCUS_ENVELOPES = {
+        "true": bytes.fromhex(
+            "4e4147534e5030310300000000000000a100000000000000"
+            "4e4147492d53455454494e475300000103000000000000008100000088c4d632"
+        ),
+        "false": bytes.fromhex(
+            "4e4147534e5030310300000000000000a200000000000000"
+            "4e4147492d53455454494e4753000001030000000000000082000000ccc2f098"
+        ),
+        "1": bytes.fromhex(
+            "4e4147534e50303103000000000000009e00000000000000"
+            "4e4147492d53455454494e475300000103000000000000007e000000ed915745"
+        ),
+        "null": bytes.fromhex(
+            "4e4147534e5030310300000000000000a100000000000000"
+            "4e4147492d53455454494e475300000103000000000000008100000068da6971"
+        ),
+    }
+
+    def focus_record(self, value):
+        return self.FOCUS_ENVELOPES[value] + (
+            b'{"locale":"ja-JP","model_preference":"standard","notification_focus":'
+            + value.encode()
+            + b',"notifications_enabled":true,"schema":1,"theme":"dark"}'
+        )
+
     def settings_fixture(self, tree):
         profile = tree / "profile-settings-v1" / "profile_apps"
         objects = profile / "objects"
@@ -558,6 +584,36 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             self.assertEqual(
                 profile_settings_from_tree(tree).choices, ProfileSettings(1, "ja-JP", False, "automatic", "dark")
             )
+
+    def test_settings_focus_readback_defaults_legacy_off_and_requires_bool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            for record, expected in ((self.CHOICES, False), (self.focus_record("false"), False),
+                                     (self.focus_record("true"), True)):
+                snapshot.write_bytes(record)
+                choices = profile_settings_from_tree(tree).choices
+                self.assertIs(choices.notification_focus, expected)
+                self.assertTrue(choices.notifications)
+            for value in ("1", "null"):
+                with self.subTest(value=value):
+                    snapshot.write_bytes(self.focus_record(value))
+                    with self.assertRaisesRegex(DataError, "invalid Settings choice values"):
+                        profile_settings_from_tree(tree)
+
+    def test_profile_back_receipt_requires_focus_to_remain_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.focus_record("false"))
+            off = profile_settings_from_tree(tree)
+            snapshot.write_bytes(self.focus_record("true"))
+            on = profile_settings_from_tree(tree)
+            with self.assertRaisesRegex(flow.FlowError, "Settings across reboot"):
+                flow.profile_settings_receipt(off, on, "ja")
+            with self.assertRaisesRegex(flow.FlowError, "Notification Focus to remain off"):
+                flow.profile_settings_receipt(on, on, "ja")
+            self.assertTrue(flow.profile_settings_receipt(off, off, "ja")["same_data_reboot"])
 
     def test_same_values_and_revision_do_not_accept_a_different_settings_reservation(self):
         for changed_binding in ("profile", "object"):
