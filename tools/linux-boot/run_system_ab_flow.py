@@ -2,7 +2,7 @@
 """Run the development System A/B flow with one disposable Data image."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -118,9 +118,15 @@ def run_identity_trial_pair(pair: SystemPair, output: Path) -> dict:
 def run_with_observer(pair: SystemPair, output: Path, observe_boot) -> dict:
     output.mkdir(mode=0o700)
     output = output.resolve(strict=True)
-    data = pair.data.resolve(strict=True)
-    with data.open("rb") as original:
-        return run_same_data(pair, output, data, os.fstat(original.fileno()), observe_boot)
+    with ExitStack() as opened_data:
+        with record_failure(
+            output / "failure.json", [pair.a_identity["source"], pair.b_identity["source"]], [],
+            "open-data", "data-image-unavailable", identity_assessment(pair),
+        ):
+            data = pair.data.resolve(strict=True)
+            original = opened_data.enter_context(data.open("rb"))
+            initial_stat = os.fstat(original.fileno())
+        return run_same_data(pair, output, data, initial_stat, observe_boot)
 
 
 def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_result,
