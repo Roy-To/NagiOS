@@ -27,6 +27,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_home_search_acceptance)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_terminal_input_acceptance)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_notification_reboot)");
+    println!("cargo:rustc-check-cfg=cfg(nagi_dev_home_focus_witness)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_package_bootstrap_interrupt)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_sdk_sample)");
     println!("cargo:rustc-check-cfg=cfg(nagi_dev_local_ai)");

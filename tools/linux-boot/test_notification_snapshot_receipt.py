@@ -28,7 +28,8 @@ class NotificationReceiptTest(unittest.TestCase):
 
     def write_image(
         self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False,
-        revision=None, identity_probe=False, second_publication=False,
+        revision=None, identity_probe=False, second_publication=False, focus_probe=False,
+        additional_focus_owner=None,
     ):
         tree = self.work / "tree"
         if tree.exists():
@@ -48,6 +49,9 @@ class NotificationReceiptTest(unittest.TestCase):
         if identity_probe:
             row.update(source_identity="nagi.identity", source_reference="nagi.identity",
                        source_kind="system_service")
+        if focus_probe:
+            row.update(source_identity="nagi.identity", source_reference="nagi.identity",
+                       source_kind="system_service", expires_at=None, read_state="unread")
         records = [row, row] if duplicate else [row]
         if second_publication:
             records.append(dict(row, id=[2] * 16, lifecycle="active", read_state="unread"))
@@ -58,6 +62,19 @@ class NotificationReceiptTest(unittest.TestCase):
             revision = generation
         record = SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, revision, len(body)) + body
         (objects / f"snapshot-{scope.object_id:016x}").write_bytes(record)
+        if additional_focus_owner is not None:
+            other_scope, other_notice = additional_focus_owner
+            other_owner = owner.with_name(other_scope.profile)
+            other_objects = other_owner / "objects"
+            other_objects.mkdir(parents=True)
+            (other_owner / "reservation.v1").write_bytes(other_scope.reservation())
+            other_body = json.dumps({
+                "schema_version": 1, "generation": generation,
+                "records": [dict(row, id=list(other_notice))],
+            }).encode()
+            (other_objects / f"snapshot-{other_scope.object_id:016x}").write_bytes(
+                SNAPSHOT_HEADER.pack(SNAPSHOT_MAGIC, revision, len(other_body)) + other_body,
+            )
         with image.open("wb") as stream:
             stream.truncate(8 * 1024 * 1024)
         if new_uuid or image not in self.uuids:
@@ -66,6 +83,75 @@ class NotificationReceiptTest(unittest.TestCase):
             ["mke2fs", "-q", "-t", "ext4", "-F", "-U", self.uuids[image], "-d", str(tree), str(image)],
             check=True, capture_output=True,
         )
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_focus_witness_matches_the_unread_record_in_the_same_owner(self):
+        from notification_snapshot_receipt import require_focus_notices
+
+        image = self.work / "focus.raw"
+        digest = hashlib.sha256(NOTICE_ID).hexdigest()
+        identity = (b"0000000000000001", b"profile_fixture", b"user:fixture")
+        self.write_image(image, SCOPE, 1, "active", focus_probe=True)
+        with pin_notification_data(image) as data:
+            require_focus_notices(data, {identity: digest})
+            with self.assertRaises(DataError):
+                require_focus_notices(data, {identity: "a" * 64})
+            for wrong in (
+                (b"0000000000000002", *identity[1:]),
+                (identity[0], b"profile_other", identity[2]),
+                (*identity[:2], b"user:other"),
+            ):
+                with self.subTest(wrong=wrong), self.assertRaises(DataError):
+                    require_focus_notices(data, {wrong: digest})
+            self.write_image(image, SCOPE, 2, "active", focus_probe=True, second_publication=True)
+            with self.assertRaises(DataError):
+                require_focus_notices(data, {identity: digest})
+            self.write_image(image, SCOPE, 3, "dismissed", focus_probe=True)
+            with self.assertRaises(DataError):
+                require_focus_notices(data, {identity: digest})
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_focus_profile_pair_rejects_swapped_owners_and_shared_notice_ids(self):
+        from notification_snapshot_receipt import require_focus_notices
+
+        image = self.work / "focus-pair.raw"
+        other_scope = NotificationScope(2, "profile_other", "user:other", 11)
+        other_notice = bytes([2]) * 16
+        owner_a = (b"0000000000000001", b"profile_fixture", b"user:fixture")
+        owner_b = (b"0000000000000002", b"profile_other", b"user:other")
+        digest_a = hashlib.sha256(NOTICE_ID).hexdigest()
+        digest_b = hashlib.sha256(other_notice).hexdigest()
+        ordered = {owner_a: digest_a, owner_b: digest_b}
+
+        self.write_image(image, SCOPE, 1, "active", focus_probe=True,
+                         additional_focus_owner=(other_scope, other_notice))
+        with pin_notification_data(image) as data:
+            source_digest = self.digest(image)
+            require_focus_notices(data, ordered)
+            require_focus_notices(data, {owner_b: digest_b, owner_a: digest_a})
+            self.assertEqual(self.digest(image), source_digest)
+            with self.assertRaisesRegex(DataError, "expected one"):
+                require_focus_notices(data, {owner_a: digest_a})
+            with self.assertRaisesRegex(DataError, "differs from the committed notice"):
+                require_focus_notices(data, {owner_a: digest_b, owner_b: digest_a})
+            with self.assertRaisesRegex(DataError, "owners differ"):
+                require_focus_notices(data, {
+                    owner_a: digest_a, (*owner_b[:2], b"user:fixture"): digest_b,
+                })
+            with self.assertRaisesRegex(DataError, "distinct"):
+                require_focus_notices(data, {owner_a: digest_a, owner_b: digest_a})
+
+            self.write_image(image, SCOPE, 1, "active", focus_probe=True)
+            with self.assertRaisesRegex(DataError, "expected two"):
+                require_focus_notices(data, ordered)
+            self.write_image(image, SCOPE, 1, "active", focus_probe=True,
+                             additional_focus_owner=(other_scope, NOTICE_ID))
+            with self.assertRaisesRegex(DataError, "differs from the committed notice"):
+                require_focus_notices(data, ordered)
 
     def digest(self, image):
         return hashlib.sha256(image.read_bytes()).digest()

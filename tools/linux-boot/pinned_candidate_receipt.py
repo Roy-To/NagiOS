@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_boot_media, require_fixed_guest_identity,
+    BUNDLE_FILES, INPUT_ROUTES, evidence, input_acceptance_preflight, require_boot_media, require_fixed_guest_identity,
     require_guest_check,
     require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
     require_profile_settings,
@@ -47,8 +47,11 @@ def package_digests(observation):
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
+             home_focus_cycle=False,
              package_bootstrap_interrupt=False,
              home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None):
+    if home_focus_cycle and not home_notification_display:
+        raise ValueError("Home Focus cycle requires Home notification display")
     if home_search is not None and (home_search not in HOME_SEARCH_SCENARIOS or any((
             include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
             home_notification_display, package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
@@ -93,6 +96,8 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 for name, value in pins.items())
     )
     success = outcome == "success"
+    if success and home_focus_cycle != (build.get("home_focus_witness") is True):
+        raise ValueError("receipt mode does not match the pinned Home Focus witness")
     identity = {"source": start["source"], "artifacts": pins}
     if home_search is not None:
         receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
@@ -317,6 +322,15 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                or any(value is not True for value in report.values()) for report in observations.values()):
             raise ValueError("expected Home notification display for each locale and input route")
         receipt["home_notification_display"] = observations
+    if success and home_focus_cycle:
+        observations = {}
+        for locale, result in flows.items():
+            report = result.get("home_focus_cycle")
+            if (not isinstance(report, dict) or set(report) != set(INPUT_ROUTES)
+                    or any(value is not True for value in report.values())):
+                raise ValueError("expected Home Focus cycle for each locale and input route")
+            observations[locale] = dict.fromkeys(INPUT_ROUTES, True)
+        receipt["home_focus_cycle"] = observations
     if success and home_registry_open:
         observations = {locale: result.get("home_registry_open") for locale, result in flows.items()}
         if any(not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}
@@ -345,6 +359,7 @@ def main():
     finish.add_argument("--profile-settings", action="store_true")
     finish.add_argument("--notification-reboot", action="store_true")
     finish.add_argument("--home-notification-display", action="store_true")
+    finish.add_argument("--home-focus-cycle", action="store_true")
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     finish.add_argument("--home-registry-open", action="store_true")
     finish.add_argument("--sdk-sample", action="store_true")
@@ -353,6 +368,7 @@ def main():
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
+    verify.add_argument("--home-focus-cycle", action="store_true")
     for command in (start, finish):
         command.add_argument("run", type=int)
         command.add_argument("attempt", type=int)
@@ -361,7 +377,8 @@ def main():
     if args.command == "begin":
         begin(args.directory, args.candidate, args.workflow, args.run, args.attempt)
     elif args.command == "verify":
-        print(json.dumps(evidence(args.bundle, args.candidate), sort_keys=True))
+        print(json.dumps(evidence(args.bundle, args.candidate, home_focus_cycle=args.home_focus_cycle),
+                         sort_keys=True))
     else:
         build = {}
         pins = {}
@@ -369,7 +386,7 @@ def main():
             build = read(args.bundle / "build.json")
             candidate = read(args.directory / "started.json")["source"]
             verify_bundle = input_acceptance_preflight if args.include_home else evidence
-            pins = verify_bundle(args.bundle, candidate)["artifacts"]
+            pins = verify_bundle(args.bundle, candidate, home_focus_cycle=args.home_focus_cycle)["artifacts"]
         flows = {}
         routes = ("en", "ja")
         if args.notification_reboot:
@@ -399,6 +416,7 @@ def main():
                  bootstrap_recovery=args.package_bootstrap_recovery,
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
                  home_notification_display=args.home_notification_display,
+                 home_focus_cycle=args.home_focus_cycle,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
                  sdk_sample=args.sdk_sample, home_search=args.home_search)

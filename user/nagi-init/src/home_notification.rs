@@ -3,7 +3,9 @@
 use crate::ui::{rgba, Painter, Rect};
 use nagi_i18n::{LocaleContext, LocaleId};
 use nagi_localization::Locale;
-use nagi_notification_core::{LifecycleState, NotificationError, NotificationUiView, Timestamp};
+use nagi_notification_core::{
+    LifecycleState, NotificationError, NotificationId, NotificationUiView, Timestamp,
+};
 use std::time::{Duration, Instant};
 
 pub(crate) const STRIP_HEIGHT: u16 = 24;
@@ -89,14 +91,11 @@ impl HomeNotification {
         child_bottom: u16,
         width: u16,
         now: Timestamp,
-    ) {
-        let Some(view) = self
+    ) -> Option<NotificationId> {
+        let view = self
             .view
             .as_ref()
-            .filter(|view| view.expires_at.is_none_or(|deadline| now < deadline))
-        else {
-            return;
-        };
+            .filter(|view| view.expires_at.is_none_or(|deadline| now < deadline))?;
         let top = i32::from(child_bottom);
         let width = i32::from(width);
         painter.fill(
@@ -115,6 +114,7 @@ impl HomeNotification {
             fitting_line(&view.body, width - 2 * INSET).as_bytes(),
             rgba(211, 221, 232),
         );
+        Some(view.id)
     }
 }
 
@@ -195,11 +195,14 @@ mod tests {
         let height = libnagi::SURFACE_HEIGHT as usize;
         let bottom = height - usize::from(STRIP_HEIGHT);
         let mut pixels = vec![1; width * height];
-        slot.paint(
-            &mut Painter::new(&mut pixels),
-            bottom as u16,
-            width as u16,
-            Timestamp(9),
+        assert_eq!(
+            slot.paint(
+                &mut Painter::new(&mut pixels),
+                bottom as u16,
+                width as u16,
+                Timestamp(9),
+            ),
+            Some(projected_notice().id)
         );
         assert!(pixels[..width * bottom].iter().all(|pixel| *pixel == 1));
         assert!(pixels[width * bottom..].iter().all(|pixel| *pixel != 1));
@@ -209,11 +212,14 @@ mod tests {
         assert_eq!(fitting_line("通知", one), "通");
         assert_eq!(fitting_line("Saved\nNew line", 300), "Saved");
         let mut cleared = vec![1; width * height];
-        slot.paint(
-            &mut Painter::new(&mut cleared),
-            bottom as u16,
-            width as u16,
-            Timestamp(10),
+        assert_eq!(
+            slot.paint(
+                &mut Painter::new(&mut cleared),
+                bottom as u16,
+                width as u16,
+                Timestamp(10),
+            ),
+            None
         );
         assert!(cleared.iter().all(|pixel| *pixel == 1));
     }

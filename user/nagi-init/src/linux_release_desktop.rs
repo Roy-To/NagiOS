@@ -2791,8 +2791,9 @@ fn present_frame(
         &dyn HomeNotificationSource,
     )>,
 ) -> Result<(), BackendError> {
+    let mut _painted_notice = None;
     console.prepare_session_frame(|painter| {
-        paint_application_frame(
+        _painted_notice = paint_application_frame(
             painter,
             frame,
             #[cfg(feature = "linux-home-app")]
@@ -2802,7 +2803,17 @@ fn present_frame(
     // Both the login owner and app surface must remain live before staging
     // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
-    commit_session_frame(console, desktop, &mut owners_live)
+    commit_session_frame(console, desktop, &mut owners_live)?;
+    #[cfg(all(nagi_dev_home_focus_witness, feature = "linux-home-app"))]
+    if let Some(id) = _painted_notice {
+        use sha2::{Digest, Sha256};
+
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_HOME_FOCUS_PAINT id_sha256={:x}",
+            Sha256::digest(id),
+        ));
+    }
+    Ok(())
 }
 
 fn paint_application_frame(
@@ -2812,7 +2823,7 @@ fn paint_application_frame(
         &HomeNotification,
         &dyn HomeNotificationSource,
     )>,
-) {
+) -> Option<[u8; 16]> {
     let width = usize::from(frame.width);
     painter.fill(
         crate::ui::Rect::new(
@@ -2832,13 +2843,16 @@ fn paint_application_frame(
     }
     #[cfg(feature = "linux-home-app")]
     if let Some((notice, source)) = notice {
-        notice.paint(
-            painter,
-            libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
-            libnagi::SURFACE_WIDTH as u16,
-            source.monotonic_now(),
-        );
+        return notice
+            .paint(
+                painter,
+                libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
+                libnagi::SURFACE_WIDTH as u16,
+                source.monotonic_now(),
+            )
+            .map(|id| *id.as_bytes());
     }
+    None
 }
 
 #[cfg(feature = "linux-files-app")]
@@ -3584,10 +3598,13 @@ mod tests {
         let locale = presentation_locale(Locale::EnUs);
         let start = Instant::now();
         assert!(notice.poll(&owner, &locale, start));
-        paint_application_frame(
-            &mut Painter::new(&mut pixels),
-            &frame,
-            Some((&notice, &owner)),
+        assert_eq!(
+            paint_application_frame(
+                &mut Painter::new(&mut pixels),
+                &frame,
+                Some((&notice, &owner)),
+            ),
+            Some([1; 16])
         );
         let strip_start = width * child_height;
         assert!(pixels[strip_start..].iter().any(|pixel| *pixel != 0));
@@ -3595,10 +3612,13 @@ mod tests {
         owner.0.set(false);
         assert!(notice.poll(&owner, &locale, start + Duration::from_secs(1)));
         // Reuse both the cached child frame and the previously painted buffer.
-        paint_application_frame(
-            &mut Painter::new(&mut pixels),
-            &frame,
-            Some((&notice, &owner)),
+        assert_eq!(
+            paint_application_frame(
+                &mut Painter::new(&mut pixels),
+                &frame,
+                Some((&notice, &owner)),
+            ),
+            None
         );
         assert!(pixels[..strip_start]
             .iter()
