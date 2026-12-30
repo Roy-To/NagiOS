@@ -272,6 +272,21 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(guest.ppm_frame.call_count, 4)
         self.assertFalse((self.bundle / "reply.ppm").exists())
 
+    def test_answer_wait_reports_a_terminal_owner_failure_without_waiting(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        for outcome in ("failed", "cancelled"):
+            with self.subTest(outcome=outcome):
+                guest.serial.write_text(
+                    f"NAGI_DEV_LOCAL_AI owner={outcome} home_launch=2 attempt=1\n"
+                    "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+                )
+                with patch.object(local_ai.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(ValueError, f"Home request {outcome}"):
+                        local_ai.wait_home_answer(guest, 1)
+                sleep.assert_not_called()
+
     def test_answer_wait_requires_a_complete_serial_record(self):
         guest = Mock()
         guest.process.poll.return_value = None

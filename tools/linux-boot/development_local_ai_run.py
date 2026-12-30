@@ -29,7 +29,10 @@ MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
 REQUEST_NUMBER = r"([1-9][0-9]{0,19})"
 REQUEST_FIELDS = rf" home_launch={REQUEST_NUMBER} attempt={REQUEST_NUMBER}"
-ANSWER_WRITTEN = "NAGI_DEV_LOCAL_AI owner=answer_written" + REQUEST_FIELDS
+HOME_TERMINAL = re.compile(
+    r"^NAGI_DEV_LOCAL_AI owner=(answer_written|failed|cancelled)" + REQUEST_FIELDS + r"\r?\n",
+    re.MULTILINE,
+)
 HOME_CANVAS = b"\xf3\xf7\xf7"
 HOME_TEXT = b"\x19\x25\x2b"
 EMPTY_BODY = HOME_CANVAS * (304 * 86)
@@ -251,14 +254,20 @@ def wait_home_capture(guest, accept, timeout=20):
 
 def wait_home_answer(guest, timeout):
     deadline = time.monotonic() + timeout
-    answer = re.compile("^" + ANSWER_WRITTEN + r"\r?\n", re.MULTILINE)
     while time.monotonic() < deadline:
         if guest.process.poll() is not None:
             raise ValueError("guest exited while waiting for the Home answer")
         serial = read_bounded(guest.serial, MAX_CAPTURE_BYTES).decode(errors="replace")
         if guest_failed(serial):
             raise ValueError("guest failure while waiting for the Home answer")
-        if answer.search(serial):
+        # This recording submits one request, so a terminal rejection cannot
+        # be followed by a successful response for a second request.
+        outcomes = {record.group(1) for record in HOME_TERMINAL.finditer(serial)}
+        if "failed" in outcomes:
+            raise ValueError("Home request failed")
+        if "cancelled" in outcomes:
+            raise ValueError("Home request cancelled")
+        if "answer_written" in outcomes:
             return
         time.sleep(0.2)
     raise ValueError("Home answer was not recorded before the deadline")
