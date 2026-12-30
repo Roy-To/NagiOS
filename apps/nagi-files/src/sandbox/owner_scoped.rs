@@ -1043,6 +1043,31 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         self.observe_durable_resource_with_expected_id(location, Some(expected))
     }
 
+    fn existing_current_durable_resource(
+        &self,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
+        let path = self.public_path(location)?;
+        let metadata = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if resource_id(metadata) != expected {
+            return Ok(None);
+        }
+        let Some((current, id)) = self
+            .root
+            .existing_durable_entry(&path, metadata)
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+        else {
+            return Ok(None);
+        };
+        let state = self.ensure_state()?;
+        let entry = self.entry_from_metadata(&state, location, current)?;
+        Ok(Some((entry, DurableResourceId(id))))
+    }
+
     fn verify_durable_resource(
         &self,
         location: &Location,
@@ -2480,6 +2505,11 @@ mod tests {
                         FilesErrorKind::Cancelled,
                     );
                     assert_identity_unassigned();
+                    assert!(search
+                        .search_existing_ids(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
+                    assert_identity_unassigned();
 
                     let delivered = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
@@ -2492,6 +2522,12 @@ mod tests {
                             .unwrap()
                             .id,
                         original.resource_id,
+                    );
+                    assert_eq!(
+                        search
+                            .search_existing_ids(files, &directory, "report", 1, &mut || Ok(()))
+                            .unwrap(),
+                        [delivered.clone()],
                     );
 
                     let Reply::SearchResults { entries } =
@@ -2542,6 +2578,11 @@ mod tests {
                         owner_channel_round_trip(files, current_read()),
                         Reply::Rejected
                     ));
+                    assert_identity_unassigned();
+                    assert!(search
+                        .search_existing_ids(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
                     assert_identity_unassigned();
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))

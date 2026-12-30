@@ -28,6 +28,12 @@ pub struct DurableSearchRecord {
     pub modified_at: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+enum DurableIdentityAccess {
+    AssignIfMissing,
+    ExistingOnly,
+}
+
 pub struct FilesSearchProvider {
     pub max_depth: usize,
 }
@@ -101,6 +107,53 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        self.search_with_durable_identity(
+            service,
+            start,
+            query,
+            limit,
+            DurableIdentityAccess::AssignIfMissing,
+            check_active,
+        )
+    }
+
+    /// Project a bounded, authorized result whose owner identity already
+    /// exists. An entry without that identity contributes no result.
+    pub fn search_existing_ids<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        self.search_with_durable_identity(
+            service,
+            start,
+            query,
+            limit,
+            DurableIdentityAccess::ExistingOnly,
+            check_active,
+        )
+    }
+
+    fn search_with_durable_identity<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        identity_access: DurableIdentityAccess,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
         check_active()?;
         let limit = limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
         let ranked = self.search_cancellable(service, start, query, limit, check_active)?;
@@ -111,12 +164,22 @@ impl FilesSearchProvider {
             if !matches!(candidate.kind, EntryKind::File | EntryKind::Folder) {
                 continue;
             }
-            match service.observe_current_durable_resource(
-                start,
-                &candidate.location,
-                candidate.resource_id,
-            ) {
-                Ok((entry, resource_id))
+            let observed = match identity_access {
+                DurableIdentityAccess::AssignIfMissing => service
+                    .observe_current_durable_resource(
+                        start,
+                        &candidate.location,
+                        candidate.resource_id,
+                    )
+                    .map(Some),
+                DurableIdentityAccess::ExistingOnly => service.existing_current_durable_resource(
+                    start,
+                    &candidate.location,
+                    candidate.resource_id,
+                ),
+            };
+            match observed {
+                Ok(Some((entry, resource_id)))
                     if entry.id == candidate.resource_id
                         && entry.child_location() == candidate.location
                         && matches!(entry.kind, EntryKind::File | EntryKind::Folder)
@@ -507,6 +570,36 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn home_search_checks_current_owner_access_before_and_after_a_lookup() {
+        let mut service = FilesService::new(
+            crate::InMemoryProvider::new(),
+            crate::CapabilitySet::from_grants([]),
+        );
+        let search = FilesSearchProvider::default();
+        let kind = FilesErrorKind::PermissionDenied;
+        let error = search
+            .search_existing_ids(&mut service, &Location::root(), "", 1, &mut || {
+                Err(FilesError::new(kind))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+
+        let mut checks = 0;
+        let error = search
+            .search_existing_ids(&mut service, &Location::root(), "", 1, &mut || {
+                checks += 1;
+                if checks == 1 {
+                    Ok(())
+                } else {
+                    Err(FilesError::new(kind))
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(checks, 2);
     }
 
     #[test]

@@ -160,6 +160,15 @@ impl FilesRootView<'_> {
         linux_data::durable_files_entry_id(self.directory, relative, expected)
     }
 
+    /// Read the existing identity of the observed entry without assigning one.
+    pub fn existing_durable_entry(
+        &self,
+        relative: &Path,
+        expected: FilesRootMetadata,
+    ) -> io::Result<Option<(FilesRootMetadata, u128)>> {
+        linux_data::existing_durable_files_entry(self.directory, relative, expected)
+    }
+
     /// Read metadata only if the opened entry carries the supplied durable ID.
     /// Missing identities are never assigned by this operation.
     pub fn verify_durable_entry(
@@ -695,7 +704,22 @@ mod tests {
             let root: OwnedFd = File::open(&directory.0).unwrap().into();
             let view = FilesRootView::new(&root);
             view.create_file_new(file, b"persisted").unwrap();
+            let metadata = view.metadata(file).unwrap();
+            assert_eq!(view.existing_durable_entry(file, metadata).unwrap(), None);
+            assert_eq!(
+                rustix::fs::fgetxattr(
+                    &File::open(directory.0.join(file)).unwrap(),
+                    "trusted.nagi.files.identity",
+                    &mut [0u8; 32][..],
+                ),
+                Err(rustix::io::Errno::NODATA),
+            );
             let id = view.observe_durable_entry(file).unwrap().1;
+            let metadata = view.metadata(file).unwrap();
+            assert_eq!(
+                view.existing_durable_entry(file, metadata).unwrap(),
+                Some((metadata, id))
+            );
             view.rename_without_replacement(file, moved).unwrap();
             view.copy_path(moved, copy, || false).unwrap();
             id

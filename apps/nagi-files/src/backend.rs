@@ -270,6 +270,16 @@ pub trait FilesystemProvider {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
     }
 
+    /// Read an existing owner identity for the previously enumerated entry.
+    /// Providers without such an identity cannot supply cross-app results.
+    fn existing_current_durable_resource(
+        &self,
+        location: &Location,
+        _expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
     fn verify_durable_resource(
         &self,
         location: &Location,

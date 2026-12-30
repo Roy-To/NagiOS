@@ -311,6 +311,21 @@ where
         })
     }
 
+    pub(crate) fn existing_current_durable_resource(
+        &mut self,
+        start: &Location,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize_search_path(start, location)?;
+            service
+                .provider
+                .existing_current_durable_resource(location, expected)
+        })
+    }
+
     /// Recheck Read authority and compare an existing durable identity. An
     /// unrelated entry at the supplied location cannot receive an ID here.
     pub fn verify_durable_resource(
