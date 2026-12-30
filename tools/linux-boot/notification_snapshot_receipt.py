@@ -15,10 +15,12 @@ import re
 import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree
+from main_image_evidence import FOCUS_PAINT_MARKER
 
 
 EXT4_SUPERBLOCK_OFFSET = 1024
@@ -207,34 +209,104 @@ _RESERVATION = re.compile(
 )
 
 
-def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
-    """Join the private guest witness with the only synthetic Profile reservation."""
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise DataError("invalid notification guest witness")
+def _development_snapshots(data: PinnedNotificationData, count: int):
     data.verify()
     with read_data_tree(data.image) as (tree, _, repairs):
         if repairs:
             raise DataError("notification Data readback requires an undamaged filesystem")
         namespace = tree / "profile-notifications-v1"
         _identity(namespace, stat.S_ISDIR)
-        children = iter(namespace.iterdir())
-        owner = next(children, None)
-        if owner is None or next(children, None) is not None:
-            raise DataError("expected one synthetic notification Profile")
-        objects = owner / "objects"
-        for directory in (owner, objects):
-            _identity(directory, stat.S_ISDIR)
-        reservation = _RESERVATION.fullmatch(_read_regular(owner / "reservation.v1", 512))
-        if reservation is None:
-            raise DataError("invalid synthetic notification reservation")
-        user, profile, principal, object_id = reservation.groups()
-        scope = NotificationScope(int(user, 16), profile.decode("ascii"),
-                                  principal.decode("ascii"), int(object_id, 16))
-        if scope.profile != owner.name or scope.reservation() != reservation[0]:
-            raise DataError("synthetic notification reservation differs")
-        revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
+        owners = list(islice(namespace.iterdir(), count + 1))
+        if len(owners) != count:
+            raise DataError("expected one synthetic notification Profile" if count == 1
+                            else "expected two synthetic notification Profiles")
+        snapshots = {}
+        for owner in owners:
+            objects = owner / "objects"
+            for directory in (owner, objects):
+                _identity(directory, stat.S_ISDIR)
+            reservation = _RESERVATION.fullmatch(_read_regular(owner / "reservation.v1", 512))
+            if reservation is None:
+                raise DataError("invalid synthetic notification reservation")
+            user, profile, principal, object_id = reservation.groups()
+            scope = NotificationScope(int(user, 16), profile.decode("ascii"),
+                                      principal.decode("ascii"), int(object_id, 16))
+            if scope.profile != owner.name or scope.reservation() != reservation[0]:
+                raise DataError("synthetic notification reservation differs")
+            revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
+            snapshots[(user, profile, principal)] = scope, revision, generation, records
 
     data.verify()
+    return snapshots
+
+
+MAX_FOCUS_SERIAL_WINDOW = 1024 * 1024
+
+
+def read_focus_paint(serial: Path, offset: int) -> str | None:
+    """Read the sole committed notification identity observed in this capture window."""
+    with serial.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size < offset:
+            raise DataError("Home Focus serial window was truncated")
+        stream.seek(offset)
+        window = stream.read(MAX_FOCUS_SERIAL_WINDOW + 1)
+    if len(window) > MAX_FOCUS_SERIAL_WINDOW:
+        raise DataError("Home Focus serial window exceeds its bound")
+    witnesses = set()
+    for line in window.splitlines(keepends=True):
+        if FOCUS_PAINT_MARKER not in line:
+            continue
+        digest = re.fullmatch(re.escape(FOCUS_PAINT_MARKER) + rb"([a-f0-9]{64})\r?\n", line)
+        if digest is None:
+            raise DataError("malformed committed Home Focus witness")
+        witnesses.add(digest[1])
+    if len(witnesses) > 1:
+        raise DataError("more than one notification was committed in a Home Focus capture")
+    return next(iter(witnesses)).decode("ascii") if witnesses else None
+
+
+def redact_focus_paint(serial: bytes) -> bytes:
+    return b"".join(line for line in serial.splitlines(keepends=True) if FOCUS_PAINT_MARKER not in line)
+
+
+def require_focus_notices(
+    data: PinnedNotificationData, witnesses: dict[tuple[bytes, ...], str],
+) -> None:
+    """Join each painted readiness notice to its Settings owner on the same stopped Data."""
+    count = len(witnesses)
+    if count not in (1, 2) or len(set(witnesses.values())) != count:
+        raise DataError("expected distinct Home Focus notice witnesses for one or two Profiles")
+    if any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in witnesses.values()):
+        raise DataError("invalid Home Focus notice witness")
+    snapshots = _development_snapshots(data, count)
+    if snapshots.keys() != witnesses.keys():
+        raise DataError("Home Focus Settings and notification owners differ")
+    for owner, digest in witnesses.items():
+        _, _, _, records = snapshots[owner]
+        _require_active_focus_notice(records, digest)
+
+
+def _require_active_focus_notice(records: list[dict], digest: str) -> None:
+    if len(records) != 1 or not isinstance(records[0], dict) or set(records[0]) != RECORD_FIELDS:
+        raise DataError("expected one Home Focus readiness notification")
+    row = records[0]
+    value = row["id"]
+    if (type(value) is not list or len(value) != 16
+            or not all(type(byte) is int and 0 <= byte <= 255 for byte in value)
+            or not any(value) or hashlib.sha256(bytes(value)).hexdigest() != digest):
+        raise DataError("the saved Home Focus notice differs from the committed notice")
+    if (row["source_identity"] != "nagi.identity" or row["source_reference"] != "nagi.identity"
+            or row["source_kind"] != "system_service" or row["lifecycle"] != "active"
+            or row["read_state"] != "unread" or row["delivery"] != "immediate"
+            or row["expires_at"] is not None):
+        raise DataError("unexpected saved Home Focus readiness state")
+
+
+def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
+    """Join the private guest witness with the only synthetic Profile reservation."""
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise DataError("invalid notification guest witness")
+    ((scope, revision, generation, records),) = _development_snapshots(data, 1).values()
     if len(records) != (2 if reboot else 1):
         raise DataError("unexpected number of Identity readiness notifications")
     matching = []

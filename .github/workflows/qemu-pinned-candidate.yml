@@ -59,6 +59,10 @@ on:
         description: Verify localized Home notifications with both input routes
         default: false
         type: boolean
+      home_focus_cycle:
+        description: Verify the same Home notification before and after toggling Focus
+        default: false
+        type: boolean
       home_registry_open:
         description: Verify registered Notes opens from Home Search on both input routes
         default: false
@@ -116,6 +120,7 @@ jobs:
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
       SDK_SAMPLE: ${{ inputs.sdk_sample }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
+      HOME_FOCUS_CYCLE: ${{ inputs.home_focus_cycle }}
       HOME_SEARCH: ${{ inputs.home_search }}
       HOME_REGISTRY_OPEN: ${{ inputs.home_registry_open }}
       TERMINAL_INPUT: ${{ inputs.terminal_input }}
@@ -143,6 +148,14 @@ jobs:
           fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then
             [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
+          fi
+          if [[ "$HOME_FOCUS_CYCLE" == true ]]; then
+            [[ "$HOME_NOTIFICATION_DISPLAY" == true ]] || exit 1
+            for mode in "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" "$NOTES_LOGICAL_REBOOT" \
+                        "$FILES_MOVE" "$FILES_SEARCH_CONSENT" "$FILES_SEARCH_CONSENT_REBOOT" \
+                        "$FILES_DELETE_CONFIRMATION" "$PACKAGE_INVENTORY" "$PACKAGE_BOOTSTRAP_RECOVERY"; do
+              [[ "$mode" != true ]] || exit 1
+            done
           fi
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
             [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
@@ -250,6 +263,7 @@ jobs:
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_FOCUS_CYCLE" == true ]]; then args+=(--home-focus-witness); fi
           if [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then args+=(--package-bootstrap-interrupt); fi
           if [[ "$SDK_SAMPLE" == true ]]; then args+=(--sdk-sample); fi
           if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--include-terminal); fi
@@ -262,7 +276,9 @@ jobs:
           python3 -B "$builder" "$RUNNER_TEMP/candidate" \
             "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bundle" "${args[@]}"
           git -C "$RUNNER_TEMP/candidate" diff --exit-code
-          python3 -B tools/linux-boot/pinned_candidate_receipt.py verify "$RUNNER_TEMP/bundle" "$CANDIDATE"
+          verify_args=(verify "$RUNNER_TEMP/bundle" "$CANDIDATE")
+          if [[ "$HOME_FOCUS_CYCLE" == true ]]; then verify_args+=(--home-focus-cycle); fi
+          python3 -B tools/linux-boot/pinned_candidate_receipt.py "${verify_args[@]}"
           if [[ "$PACKAGE_INVENTORY" == true || "$PACKAGE_BOOTSTRAP_INTERRUPT" == true || "$SDK_SAMPLE" == true ]]; then
             cargo +nightly-2025-08-01 build --locked \
               --manifest-path "$RUNNER_TEMP/candidate/user/nagi-init-package-provider/Cargo.toml" \
@@ -328,6 +344,7 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_FOCUS_CYCLE" == true ]]; then args+=(--home-focus-cycle); fi
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/en" \
             --locale en --source "$CANDIDATE" "${args[@]}"
@@ -346,6 +363,7 @@ jobs:
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_FOCUS_CYCLE" == true ]]; then args+=(--home-focus-cycle); fi
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           python3 -B tools/linux-boot/run_main_image_flow.py "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/ja" \
             --locale ja --source "$CANDIDATE" "${args[@]}"
@@ -472,6 +490,7 @@ jobs:
           if [[ "$FIVE_APP_INPUT" == true ]]; then args+=(--include-home); fi
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
+          if [[ "$HOME_FOCUS_CYCLE" == true ]]; then args+=(--home-focus-cycle); fi
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi

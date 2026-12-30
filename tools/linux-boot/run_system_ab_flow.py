@@ -2,6 +2,7 @@
 """Run the development System A/B flow with one disposable Data image."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -54,8 +55,8 @@ def identity_assessment(pair: SystemPair) -> dict:
     }
 
 
-def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
-                       error: Exception) -> None:
+def write_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
+                  error: Exception, default_reason: str) -> None:
     if isinstance(error, GuestStartupFailure):
         reason = error.reason
     elif isinstance(error, GuestExitedBeforeReady):
@@ -65,7 +66,7 @@ def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: s
     elif isinstance(error, GuestReadinessTimeout):
         reason = "readiness-timeout"
     else:
-        reason = "boot-observation-failed"
+        reason = default_reason
     receipt = {
         "scope": "development_system_ab",
         **identity_assessment(pair),
@@ -109,12 +110,19 @@ def run_with_observer(pair: SystemPair, output: Path, observe_boot) -> dict:
 
 def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_result,
                   observe_boot) -> dict:
-    store = output / "system-store"
-    store.mkdir(mode=0o700)
-    update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
-    uuid = expected_data_uuid(pair)
-    sample = output / "witness"
-    sample.write_bytes(WITNESS)
+    boots = []
+
+    @contextmanager
+    def retain_failure(phase, default_reason):
+        try:
+            yield
+        except Exception as error:
+            error.add_note(f"System A/B phase: {phase}")
+            try:
+                write_failure(output / "failure.json", pair, boots, phase, error, default_reason)
+            except OSError:
+                error.add_note("Could not save the System A/B failure receipt")
+            raise
 
     def check_data(path, phase):
         if not os.path.samestat(original, path.stat()):
@@ -122,8 +130,13 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
         if data_uuid(path) != uuid:
             raise ValueError(f"Data UUID differs from the signed selection {phase}")
 
-    check_data(data, "before staging")
-    update.initialize(pair.a, pair.a_identity)
+    with retain_failure("initialize-a", "system-initialization-failed"):
+        store = output / "system-store"
+        store.mkdir(mode=0o700)
+        update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
+        uuid = expected_data_uuid(pair)
+        check_data(data, "before staging")
+        update.initialize(pair.a, pair.a_identity)
 
     def witness_digest():
         seen = subprocess.run(
@@ -133,8 +146,6 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
         if seen != WITNESS:
             raise ValueError("synthetic Data witness differs after boot")
         return hashlib.sha256(seen).hexdigest()
-
-    boots = []
 
     def boot(phase, slot, trial, commit_ready=True):
         record = None
@@ -157,41 +168,41 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             if pair.trial_identity is not None and plan.journal_attempt is not None:
                 record["c3_journal_attempt"] = str(plan.journal_attempt)
             digest = witness_digest()
+            check_data(plan.data, f"after {phase} witness read")
             if phase != "initial-a":
                 record["synthetic_witness_sha256"] = digest
             return health
 
-        try:
+        with retain_failure(phase, "boot-observation-failed"):
             plan = update.run_boot(observe)
-        except Exception as error:
-            error.add_note(f"System A/B phase: {phase}")
-            try:
-                write_boot_failure(output / "failure.json", pair, boots, phase, error)
-            except OSError:
-                error.add_note("Could not save the System A/B failure receipt")
-            raise
         boots.append(record)
         return plan
 
     # Seed the disposable filesystem before the first guest can mount it.
-    subprocess.run(
-        ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
-        cwd=output, check=True, capture_output=True, timeout=20,
-    )
-    witness_digest()
+    with retain_failure("seed-data-witness", "data-witness-seed-failed"):
+        (output / "witness").write_bytes(WITNESS)
+        subprocess.run(
+            ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
+            cwd=output, check=True, capture_output=True, timeout=20,
+        )
+        witness_digest()
     initial = boot("initial-a", "A", False)
 
-    update.stage_update(pair.b, pair.b_identity)
+    with retain_failure("stage-initial-b", "stage-update-failed"):
+        update.stage_update(pair.b, pair.b_identity)
     trial = boot("unconfirmed-b", "B", True, commit_ready=False)
     fallback = boot("fallback-a", "A", False)
-    update.stage_update(pair.b, pair.b_identity)
+    with retain_failure("stage-retry-b", "stage-update-failed"):
+        update.stage_update(pair.b, pair.b_identity)
     promoted = boot("healthy-b-retry", "B", True)
     stable = boot("confirmed-b", "B", False)
     if (initial.bundle != fallback.bundle or trial.bundle != promoted.bundle
             or promoted.bundle != stable.bundle or trial.attempt == promoted.attempt):
-        raise ValueError("A/B transitions differ from the fixed staged System plans")
+        with retain_failure("validate-completed-sequence", "system-transition-mismatch"):
+            raise ValueError("A/B transitions differ from the fixed staged System plans")
     if pair.trial_identity is not None and stable.journal_attempt != promoted.attempt:
-        raise ValueError("confirmed B did not reopen the promoted Identity journal attempt")
+        with retain_failure("validate-completed-sequence", "identity-journal-mismatch"):
+            raise ValueError("confirmed B did not reopen the promoted Identity journal attempt")
     return {
         "scope": "development_system_ab",
         **identity_assessment(pair),

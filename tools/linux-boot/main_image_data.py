@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -22,7 +23,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
 PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
@@ -34,6 +35,16 @@ SNAPSHOT_HEADER = struct.Struct("<8sQQ")
 SETTINGS_HEADER = struct.Struct("<16sQII")
 SETTINGS_MAGIC = b"NAGI-SETTINGS\0\0\x01"
 MAX_SETTINGS_PAYLOAD_BYTES = 4096
+# Canonical Settings reservation written by the Linux Profile volume owner.
+SETTINGS_OWNER_BINDING = re.compile(
+    rb"NAGI-SETTINGS-APP-ROOT-2\n"
+    rb"[0-9a-f]{16}\n"                        # user
+    rb"profile_[a-zA-Z0-9_-]{1,128}\n"
+    rb"[a-zA-Z0-9_.:-]{1,128}\n"              # principal
+    rb"org\.nagi\.settings\n0000fffa\n0000fffa\n"  # app ID, UID, GID
+    rb"[0-9a-f]{16}\n[0-9a-f]{16}\n"         # object, app-root inode
+    rb"[0-9a-f]{64}\n"                        # selected Data identity
+)
 INDEX_RECORD_HEADER = struct.Struct(">QQI")
 NOTES_METADATA_FIELDS = {
     b"nagi-notes-version", b"object-id", b"title", b"created-at-ms",
@@ -422,13 +433,42 @@ class FilesInodeView:
 
 def read_files_volume_id(image: Path) -> bytes:
     with image.open("rb") as stream:
-        stream.seek(1024)
-        superblock = stream.read(0x78)
+        return read_ext4_uuid(stream, "Files readback")
+
+
+def read_ext4_uuid(stream: BinaryIO, context: str) -> bytes:
+    stream.seek(1024)
+    superblock = stream.read(0x78)
     filesystem_uuid = superblock[0x68:0x78]
     if (superblock[0x38:0x3a] != b"\x53\xef"
             or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
-        raise DataError("Files readback requires a valid ext4 identity")
+        raise DataError(f"{context} requires a valid ext4 identity")
     return filesystem_uuid
+
+
+@dataclass(frozen=True)
+class Ext4Directory:
+    inode: int
+    mode: int
+    uid: int
+    gid: int
+
+
+def ext4_child_directories(image: Path, path: str) -> dict[str, Ext4Directory]:
+    listing = subprocess.run(
+        ["debugfs", "-R", f"ls -p {path}", str(image)],
+        check=True, capture_output=True, text=True,
+    )
+    if not listing.stdout.startswith("/"):
+        raise DataError("could not list Data image directory")
+    result = {}
+    for line in listing.stdout.splitlines():
+        entry = re.fullmatch(r"/([1-9][0-9]*)/(04[0-7]{4})/([0-9]+)/([0-9]+)/([^/]+)//", line)
+        if entry:
+            inode, mode, uid, gid, name = entry.groups()
+            if name not in (".", "..", ".nagi-files"):
+                result[name] = Ext4Directory(int(inode), int(mode, 8), int(uid), int(gid))
+    return result
 
 
 def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
@@ -442,38 +482,25 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
 
         filesystem_uuid = read_files_volume_id(scratch)
 
-        def directories(path: str) -> dict[str, int]:
-            listing = subprocess.run(
-                ["debugfs", "-R", f"ls -p {path}", str(scratch)],
-                check=True, capture_output=True, text=True,
-            )
-            if not listing.stdout.startswith("/"):
-                raise DataError("could not list Files fixture directory")
-            result = {}
-            for line in listing.stdout.splitlines():
-                entry = re.fullmatch(r"/([1-9][0-9]*)/04[0-7]{4}/[0-9]+/[0-9]+/([^/]+)//", line)
-                if entry and entry[2] not in (".", "..", ".nagi-files"):
-                    result[entry[2]] = int(entry[1])
-            return result
-
-        profiles = directories("/profile-files-v1")
+        profiles = ext4_child_directories(scratch, "/profile-files-v1")
         if len(profiles) != 1:
             raise DataError("Files inode readback requires exactly one development profile")
         profile = next(iter(profiles))
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
             raise DataError("unexpected Files fixture profile name")
         profile_dir = f"/profile-files-v1/{profile}"
-        root_inode = directories(profile_dir).get("root")
-        if root_inode is None:
+        root_entry = ext4_child_directories(scratch, profile_dir).get("root")
+        if root_entry is None:
             raise DataError("missing Files fixture root")
         root = f"{profile_dir}/root"
-        result = directories(root)
+        result = ext4_child_directories(scratch, root)
         for parent in parents:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
                 raise DataError("missing Files fixture parent")
-            result.update({f"{parent}/{name}": inode
-                           for name, inode in directories(f"{root}/{parent}").items()})
-        return FilesInodeView((profile, profiles[profile], root_inode), result, filesystem_uuid)
+            children = ext4_child_directories(scratch, f"{root}/{parent}")
+            result.update({f"{parent}/{name}": entry for name, entry in children.items()})
+        inodes = {name: entry.inode for name, entry in result.items()}
+        return FilesInodeView((profile, profiles[profile].inode, root_entry.inode), inodes, filesystem_uuid)
 
 
 def read_data(image: Path) -> DataView:
@@ -497,11 +524,45 @@ class SettingsReadback:
     owner_binding: tuple[bytes, ...] = field(repr=False)
 
 
+def require_settings_reservation_metadata(image: Path, directory: str) -> None:
+    for name in ("app-root.v2", "reservation.v1"):
+        entry = subprocess.run(
+            ["debugfs", "-R", f"stat {directory}/{name}", str(image)],
+            check=True, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
+        ).stdout
+        mode = re.search(r"^Inode: [1-9][0-9]*\s+Type: regular\s+Mode:\s+(0[0-7]{3,4})\b", entry, re.M)
+        owner = re.search(r"^User:\s+0\s+Group:", entry, re.M)
+        links = re.search(r"^Links:\s+1\s+Blockcount:", entry, re.M)
+        if mode is None or int(mode[1], 8) & 0o777 != 0o600 or owner is None or links is None:
+            raise DataError("invalid Settings reservation file metadata")
+
+
 def read_profile_settings(image: Path) -> SettingsReadback:
-    with read_data_tree(image) as (tree, _fsck_code, fixed):
+    app_root = None
+
+    def observe_app_root(copy: Path) -> None:
+        nonlocal app_root
+        directory = "/profile-settings-v1"
+        profiles = ext4_child_directories(copy, directory)
+        if len(profiles) != 1:
+            raise DataError("Settings readback requires exactly one development profile")
+        profile = next(iter(profiles))
+        if not re.fullmatch(r"profile_[a-zA-Z0-9_-]{1,128}", profile):
+            raise DataError("invalid Settings owner binding")
+        profile_root = f"{directory}/{profile}"
+        require_settings_reservation_metadata(copy, profile_root)
+        app_root = ext4_child_directories(copy, profile_root).get("app-root")
+
+    with read_data_tree(image, validate_image=observe_app_root) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Settings readback requires undamaged Data")
-        return profile_settings_from_tree(tree)
+        observed = profile_settings_from_tree(tree)
+        if app_root is None or app_root.inode != int(observed.owner_binding[8], 16):
+            raise DataError("Settings owner app-root inode does not match its reservation")
+        uid, gid = (int(field, 16) for field in observed.owner_binding[5:7])
+        if (app_root.uid, app_root.gid, app_root.mode & 0o777) != (uid, gid, 0o700):
+            raise DataError("Settings owner app-root permissions do not match its reservation")
+        return observed
 
 
 def profile_settings_from_tree(tree: Path) -> SettingsReadback:
@@ -516,11 +577,18 @@ def profile_settings_from_tree(tree: Path) -> SettingsReadback:
         raise DataError("missing Settings owner binding")
     with marker.open("rb") as stream:
         binding = stream.read(1025)
-    fields = tuple(binding.splitlines())
-    if (len(binding) > 1024 or len(fields) != 10 or fields[0] != b"NAGI-SETTINGS-APP-ROOT-2"
-            or fields[2] != profile.name.encode() or fields[4] != b"org.nagi.settings"
-            or not re.fullmatch(rb"[0-9a-f]{16}", fields[7]) or int(fields[7], 16) == 0):
+    if not SETTINGS_OWNER_BINDING.fullmatch(binding):
         raise DataError("invalid Settings owner binding")
+    fields = tuple(binding.splitlines())
+    if fields[2] != profile.name.encode() or any(int(fields[i], 16) == 0 for i in (1, 7, 8)):
+        raise DataError("invalid Settings owner binding")
+    reservation = profile / "reservation.v1"
+    if reservation.is_symlink() or not reservation.is_file():
+        raise DataError("missing Settings object reservation")
+    expected_reservation = b"\n".join((b"NAGI-SETTINGS-PROFILE-1", *fields[1:4], fields[7], b""))
+    with reservation.open("rb") as stream:
+        if stream.read(len(expected_reservation) + 1) != expected_reservation:
+            raise DataError("Settings object reservation does not match its owner binding")
     snapshot = objects / f"snapshot-{fields[7].decode('ascii')}"
     if snapshot.is_symlink() or not snapshot.is_file():
         raise DataError("Settings owner snapshot missing")

@@ -24,15 +24,20 @@ import socket
 import string
 import subprocess
 import time
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
+from home_focus_frames import HOME_CANVAS, has_focus_setting, has_home_title
 from main_image_evidence import (
     IDENTITY_LIFECYCLE_BOOTS, INPUT_ACCEPTANCE_APPS, evidence, identity_lifecycle,
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
     require_profile_settings,
 )
-from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
+from main_image_data import DataError, SettingsReadback, read_data, read_ext4_uuid, read_profile_settings
+from notification_snapshot_receipt import (
+    PinnedNotificationData, read_focus_paint, redact_focus_paint, require_focus_notices,
+)
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
@@ -369,11 +374,12 @@ HOME_NOTIFICATION_ROWS = {
         ),
     ),
 }
+HOME_NOTIFICATION_BACKGROUND = bytes((28, 36, 46))
 HOME_NOTIFICATION_INK = ((178, bytes((241, 244, 248))), (189, bytes((211, 221, 232))))
 
 
 def home_notification_strip_visible(pixel) -> bool:
-    return pixel is not None and all(pixel(319, y) == bytes((28, 36, 46)) for y in range(176, 200))
+    return pixel is not None and all(pixel(319, y) == HOME_NOTIFICATION_BACKGROUND for y in range(176, 200))
 
 
 def has_home_notification(frame: bytes, locale: str) -> bool:
@@ -410,6 +416,27 @@ def home_footer_point(frame: bytes) -> tuple[int, int]:
     if len(targets) != 1:
         raise FlowError("expected exactly one complete Home or Search footer button")
     return targets[0]
+
+
+def home_focus_frame(frame: bytes, locale: str, *, focus_enabled: bool) -> bool:
+    """Require positive Home identity for both the suppressed and visible notice."""
+    if not has_home_title(frame, locale):
+        return False
+    try:
+        _, footer_y = home_footer_point(frame)
+    except FlowError:
+        return False
+    if focus_enabled:
+        # A full-height Home frame paints its canvas around and below the
+        # footer. A residual or clipped overlay must not count as suppression.
+        pixel = l9_surface_pixels(frame)
+        overlay_colors = {HOME_NOTIFICATION_BACKGROUND, *(ink for _, ink in HOME_NOTIFICATION_INK)}
+        return footer_y == 190 and (
+            all(pixel(x, 199) == HOME_CANVAS for x in range(320))
+            and all(pixel(319, y) == HOME_CANVAS for y in range(176, 200))
+            and all(pixel(x, y) not in overlay_colors for y in range(176, 200) for x in range(320))
+        )
+    return footer_y == 166 and has_home_notification(frame, locale)
 
 
 def selected_search_result_point(frame: bytes) -> tuple[int, int]:
@@ -526,9 +553,12 @@ class Flow:
                  inventory_inputs: tuple[Path, Path] | None = None,
                  bootstrap_recovery: bool = False, profile_settings: bool = False,
                  home_notification_display: bool = False,
+                 home_focus_cycle: bool = False,
                  home_registry_open: bool = False) -> None:
         if home_notification_display and not (include_home and profile_settings):
             raise ValueError("Home notification evidence requires Home and Profile Settings")
+        if home_focus_cycle and not home_notification_display:
+            raise ValueError("Home focus cycle requires Home notification display evidence")
         if home_registry_open and (not include_home or profile_settings):
             raise ValueError("Home registry launch requires the standard five-app flow")
         self.bundle, self.output, self.locale = bundle, output, locale
@@ -537,6 +567,8 @@ class Flow:
         self.bootstrap_recovery = bootstrap_recovery
         self.profile_settings = profile_settings
         self.home_notification_display = home_notification_display
+        self.home_focus_cycle = home_focus_cycle
+        self.focus_notice: str | None = None
         self.home_registry_open = home_registry_open
         self.pointer_launch = pointer_launch
         self.include_home = include_home
@@ -587,16 +619,25 @@ class Flow:
 
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
-        self.open_app(guest, app, advance=advance)
         observe_notification = app == "home" and self.home_notification_display
+        witness_offset = guest.serial.stat().st_size if observe_notification and self.home_focus_cycle else None
+        self.open_app(guest, app, advance=advance)
         if observe_notification:
             guest.wait_for_home_notification(self.locale)
         stable = require_stable or self.pointer_launch or self.include_home
         image = self.shot(guest, name, step, require_stable=stable)
         if observe_notification:
             try:
+                if self.home_focus_cycle:
+                    expected = partial(home_focus_frame, locale=self.locale, focus_enabled=False)
+                else:
+                    expected = partial(has_home_notification, locale=self.locale)
                 self.shot(guest, "home-notification", "Localized Home notification displayed",
-                          expected_ppm=lambda frame: has_home_notification(frame, self.locale))
+                          expected_ppm=expected)
+                if witness_offset is not None:
+                    self.focus_notice = read_focus_paint(guest.serial, witness_offset)
+                    if self.focus_notice is None:
+                        raise FlowError("missing initial committed Home Focus notice")
             finally:
                 # The ordinary PNG remains the baseline for the Home/Search round trip.
                 guest.last = image
@@ -641,6 +682,8 @@ class Flow:
         self.exercise_settings(guest)
         if self.include_home:
             self.exercise_home(guest)
+        if self.home_focus_cycle:
+            self.exercise_home_focus_cycle(guest)
         guest.keys("tab")
         self.shot(guest, "sign-out-focused", "Sign out focused")
         guest.keys("ret")
@@ -672,6 +715,47 @@ class Flow:
             raise FlowError("the Home notification stayed visible after closing Home")
         self.home_close_input = "escape"
         self.home_search_observed = True
+
+    def exercise_home_focus_cycle(self, guest: Guest) -> None:
+        """Reopen Home after each authorized Focus toggle in the same login."""
+        if self.focus_notice is None:
+            raise FlowError("Home Focus cycle requires the initial committed notice")
+        for enabled in (True, False):
+            phase = "on" if enabled else "off"
+            if not self.pointer_launch:
+                # In the standard five-app image Settings immediately precedes Home.
+                guest.keys("up")
+            self.open_app(guest, "settings")
+            guest.wait_for_dark_settings()
+            self.open_profile_settings(guest, from_dark_row=False)
+            self.shot(guest, f"focus-settings-before-{phase}", "Read previous Focus setting",
+                      expected_ppm=lambda frame: has_focus_setting(frame, self.locale, not enabled))
+            if self.pointer_launch:
+                self.click_after_stable_frame(guest, (12, 66))
+            else:
+                guest.keys("down", "down", "ret")
+            self.shot(guest, f"focus-settings-{phase}", f"Focus setting is {phase}",
+                      expected_ppm=lambda frame: has_focus_setting(frame, self.locale, enabled))
+            if self.pointer_launch:
+                self.click_after_stable_frame(guest, (12, 86))
+            else:
+                guest.keys("down", "ret")
+            self.shot(guest, f"focus-settings-back-{phase}", "Returned to Settings",
+                      expected_ppm=is_dark_settings_frame)
+            guest.keys("esc")
+            guest.pause()
+            witness_offset = guest.serial.stat().st_size
+            self.open_app(guest, "home", advance=True)
+            capture = "suppressed" if enabled else "restored"
+            self.shot(guest, f"focus-home-{capture}", f"Home notice {capture}",
+                      expected_ppm=partial(home_focus_frame, locale=self.locale, focus_enabled=enabled))
+            # Compare PNG to PNG for the close transition.
+            guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+            guest.keys("esc")
+            self.shot(guest, f"focus-home-closed-{phase}", "Closed Home", require_stable=True)
+            expected = None if enabled else self.focus_notice
+            if read_focus_paint(guest.serial, witness_offset) != expected:
+                raise FlowError(f"committed Home Focus notice differs during {phase}")
 
     def exercise_notes(self, guest: Guest) -> None:
         if self.pointer_launch:
@@ -894,12 +978,13 @@ class Flow:
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
-        data_identity = None
         data_handle = None
         boot_media = {}
         try:
             if self.include_home:
-                preflight = input_acceptance_preflight(self.bundle, expected_source)
+                preflight = input_acceptance_preflight(
+                    self.bundle, expected_source, home_focus_cycle=self.home_focus_cycle,
+                )
                 identity = {key: preflight[key] for key in ("source", "artifacts")}
             else:
                 identity = evidence(self.bundle, expected_source)
@@ -911,13 +996,30 @@ class Flow:
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
             # Keep the original open so its inode cannot be recycled while
-            # the guest and the stopped-image readers use its path.
-            data_handle = data.open("rb")
+            # the guest and the stopped-image readers use its path. Read
+            # without buffering so UUID checks see writes since the last boot.
+            data_handle = data.open("rb", buffering=0)
             digest = hashlib.file_digest(data_handle, "sha256").hexdigest()
-            if self.inventory_inputs is not None or self.profile_settings:
-                data_identity = os.fstat(data_handle.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
+            focus_data = PinnedNotificationData(data, data_handle) if self.home_focus_cycle else None
+            data_identity = (
+                os.fstat(data_handle.fileno()) if self.inventory_inputs is not None or self.profile_settings
+                else None
+            )
+
+            settings_uuid = (read_ext4_uuid(data_handle, "Settings readback")
+                             if self.profile_settings and focus_data is None else None)
+
+            def verify_data() -> None:
+                if focus_data is not None:
+                    focus_data.verify()
+                    return
+                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                    raise DataError("the original Data copy was replaced")
+                if settings_uuid is not None and read_ext4_uuid(data_handle, "Settings readback") != settings_uuid:
+                    raise DataError("Settings Data filesystem UUID changed")
+
             if self.bootstrap_recovery:
                 if self.inventory_inputs is None:
                     raise ValueError("bootstrap recovery requires package inventory readback")
@@ -928,8 +1030,7 @@ class Flow:
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
-                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                    raise DataError("the original Data copy was replaced")
+                verify_data()
                 guest = Guest(self.bundle, run, boot)
                 try:
                     if self.include_home:
@@ -944,10 +1045,15 @@ class Flow:
                     raise
                 else:
                     guest.stop()
-                    if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                        raise DataError("the original Data copy was replaced")
+                    verify_data()
                     if self.profile_settings:
                         settings_readbacks.append(read_profile_settings(data))
+                        verify_data()
+                    if focus_data is not None and boot == 1:
+                        if self.focus_notice is None:
+                            raise FlowError("missing Home Focus notice after first boot")
+                        settings_owner = settings_readbacks[0].owner_binding[1:4]
+                        require_focus_notices(focus_data, {settings_owner: self.focus_notice})
                     if self.inventory_inputs is not None:
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
@@ -982,13 +1088,14 @@ class Flow:
                 **{f"stored_{name}": value for name, value in result["saved_text"].items()},
             }
             require_guest_check({**result, "passed": True}, identity)
-            if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                raise DataError("the original Data copy was replaced")
+            verify_data()
             if self.profile_settings:
                 saved, reopened = settings_readbacks
                 result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
             if self.home_notification_display:
                 result["home_notification_display"] = True
+            if self.home_focus_cycle:
+                result["home_focus_cycle"] = True
             if self.home_registry_open:
                 result["home_registry_open"] = True
             result["passed"] = True
@@ -1003,8 +1110,10 @@ class Flow:
             (run / "serial.log").unlink(missing_ok=True)
             (run / "qmp.sock").unlink(missing_ok=True)
             for name in ("serial-boot1.log", "serial-boot2.log"):
-                if (run / name).exists():
-                    shutil.move(run / name, self.output / name)
+                serial = run / name
+                if serial.exists():
+                    (self.output / name).write_bytes(redact_focus_paint(serial.read_bytes()))
+                    serial.unlink()
             leaked = scrub_secret(self.output, self.password)
             if leaked:
                 result["passed"] = False
@@ -1018,6 +1127,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                     inventory_inputs: tuple[Path, Path] | None = None,
                     bootstrap_recovery: bool = False, profile_settings: bool = False,
                     home_notification_display: bool = False,
+                    home_focus_cycle: bool = False,
                     home_registry_open: bool = False) -> dict:
     """Run each input route on a fresh copy of the same bundle's Data."""
     routes = {}
@@ -1029,6 +1139,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
     lifecycle = {}
     settings_by_route = {}
     notification_by_route = {}
+    focus_by_route = {}
     registry_by_route = {}
     for route in ("keyboard", "pointer"):
         route_dir = output / route
@@ -1037,7 +1148,7 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                         include_home=include_home, source=source, inventory_inputs=inventory_inputs,
                         bootstrap_recovery=bootstrap_recovery, profile_settings=profile_settings,
                         home_notification_display=home_notification_display,
-                        home_registry_open=home_registry_open).run()
+                        home_focus_cycle=home_focus_cycle, home_registry_open=home_registry_open).run()
         if route == "keyboard":
             identity = {key: observed[key] for key in ("source", "artifacts") if key in observed}
         report = {"receipt": f"{route}/result.json", "passed": False}
@@ -1075,6 +1186,10 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
                 if observed.get("home_notification_display") is not True:
                     raise ValueError("missing Home notification display evidence")
                 notification_by_route[route] = True
+            if home_focus_cycle:
+                if observed.get("home_focus_cycle") is not True:
+                    raise ValueError("missing Home Focus cycle evidence")
+                focus_by_route[route] = True
             if home_registry_open:
                 if observed.get("home_registry_open") is not True:
                     raise ValueError("missing registered app launch evidence")
@@ -1102,6 +1217,8 @@ def run_both_inputs(bundle: Path, output: Path, locale: str, *,
         paired["profile_settings"] = settings_by_route
     if home_notification_display and paired["passed"]:
         paired["home_notification_display"] = notification_by_route
+    if home_focus_cycle and paired["passed"]:
+        paired["home_focus_cycle"] = focus_by_route
     if home_registry_open and paired["passed"]:
         paired["home_registry_open"] = registry_by_route
     if include_home:
@@ -1134,11 +1251,15 @@ def main() -> None:
                         help="exercise Profile Settings and verify the saved choices across reboot")
     parser.add_argument("--home-notification-display", action="store_true",
                         help="verify the localized Home notification after changing Profile Settings")
+    parser.add_argument("--home-focus-cycle", action="store_true",
+                        help="reopen Home with Focus on and then off in the same development login")
     parser.add_argument("--home-registry-open", action="store_true",
                         help="open registered Notes from Home Search after reboot")
     args = parser.parse_args()
     if args.home_registry_open and (not (args.include_home and args.both_inputs) or args.profile_settings):
         parser.error("--home-registry-open requires the standard Home keyboard/pointer pair")
+    if args.home_focus_cycle and not args.home_notification_display:
+        parser.error("--home-focus-cycle requires --home-notification-display")
     if args.home_notification_display and not (args.include_home and args.profile_settings and args.both_inputs):
         parser.error("--home-notification-display requires --include-home --profile-settings --both-inputs")
     if args.package_bootstrap_recovery and not args.package_inventory:
@@ -1152,6 +1273,7 @@ def main() -> None:
                                  bootstrap_recovery=args.package_bootstrap_recovery,
                                  profile_settings=args.profile_settings,
                                  home_notification_display=args.home_notification_display,
+                                 home_focus_cycle=args.home_focus_cycle,
                                  home_registry_open=args.home_registry_open)
         print(json.dumps({key: result[key] for key in ("locale", "passed", "routes")}))
     else:

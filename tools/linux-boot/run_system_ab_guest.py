@@ -76,30 +76,33 @@ def add_checkpoint(failure: Exception, serial_text: str) -> None:
     failure.add_note(f"Last PID 1 checkpoint before failure: {checkpoint}")
 
 
-def reject_startup_failure(serial_text: str) -> None:
-    for line in serial_text.splitlines():
-        for prefix, stage in PID1_STAGE_FAILURES:
-            if line.startswith(prefix):
-                failure = GuestStartupFailure(
-                    f"System trial reported a Linux startup failure (pid1:{stage})",
-                    f"pid1:{stage}",
-                )
-                add_checkpoint(failure, serial_text.partition(line)[0])
-                raise failure
+def startup_failure_for_line(line: str) -> GuestStartupFailure | None:
+    for prefix, stage in PID1_STAGE_FAILURES:
+        if line.startswith(prefix):
+            return GuestStartupFailure(
+                f"System trial reported a Linux startup failure (pid1:{stage})",
+                f"pid1:{stage}",
+            )
     for marker in FAILURE_MARKERS:
-        if marker in serial_text:
-            failure = GuestStartupFailure(
+        if marker in line:
+            return GuestStartupFailure(
                 f"System trial reported a Linux startup failure ({marker!r})",
                 "pid1-startup" if marker == "nagi-init: startup failed" else "kernel-panic",
             )
-            add_checkpoint(failure, serial_text.partition(marker)[0])
-            raise failure
-    if match := OOM.search(serial_text):
-        failure = GuestStartupFailure(
-            "System trial reported a Linux startup failure (out of memory)", "out-of-memory"
+    if OOM.search(line):
+        return GuestStartupFailure(
+            "System trial reported a Linux startup failure (out of memory)", "out-of-memory",
         )
-        add_checkpoint(failure, serial_text[:match.start()])
-        raise failure
+    return None
+
+
+def reject_startup_failure(serial_text: str) -> None:
+    offset = 0
+    for line in serial_text.splitlines(keepends=True):
+        if failure := startup_failure_for_line(line):
+            add_checkpoint(failure, serial_text[:offset])
+            raise failure
+        offset += len(line)
 
 
 def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
