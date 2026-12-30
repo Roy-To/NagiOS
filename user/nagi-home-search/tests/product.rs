@@ -267,6 +267,61 @@ fn next_app_operation(end: &mut OwnerEnd, socket: &mut UnixStream) -> HomeOperat
 }
 
 #[test]
+fn a_resource_search_distinguishes_waiting_empty_and_unavailable() {
+    const KEY_X: u16 = 45;
+
+    let pictures = |disconnect: bool| {
+        let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut desktop = start_owner(home_owner);
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![owner_app("org.nagi.files", "Files")],
+            },
+        )
+        .unwrap();
+        desktop.frame();
+        desktop.press(TAB);
+        let pending = desktop.press(KEY_X);
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::Search {
+                text: "x".into(),
+                targets: vec![nagi_home_owner_channel::SearchTarget::Files],
+            }
+        );
+        if disconnect {
+            drop(pid_one);
+        } else {
+            end.reply(
+                &mut pid_one,
+                &HomeResult::Found {
+                    items: Vec::new(),
+                    unavailable: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        let settled = desktop.frame();
+        assert!(pending != settled, "settled search did not replace waiting");
+        let Desktop { server, app } = desktop;
+        drop(server);
+        assert_eq!(
+            app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+            SessionEnd::SurfaceClosed
+        );
+        settled
+    };
+    assert!(
+        pictures(false) != pictures(true),
+        "disconnection looks like zero results"
+    );
+}
+
+#[test]
 fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
     open_during_resource_search(false);
 }

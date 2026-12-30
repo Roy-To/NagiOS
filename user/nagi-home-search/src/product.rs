@@ -35,8 +35,8 @@ use crate::surface::{
 use crate::{
     ActionAvailability, AppRegistry, CapabilityContext, CapabilityId, HomeController,
     HomeDataSource, HomeError, HomeKeyAction, HomeScreen, Locale, LocalizationCatalog,
-    RegistryError, SearchContext, SearchCoordinator, SearchKey, SearchKeyAction, SearchScreen,
-    TypedAction,
+    RegistryError, SearchContext, SearchCoordinator, SearchKey, SearchKeyAction, SearchPhase,
+    SearchScreen, TypedAction,
 };
 
 mod keys;
@@ -505,7 +505,10 @@ impl Session {
         if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.is_waiting()) {
             if let (Some(request), Some(text)) = (self.resource_request, self.resource_query.take())
             {
-                owner.ask_for_resources(request, text);
+                if !owner.ask_for_resources(request, text) {
+                    let unavailable = owner.resource_targets();
+                    self.receive_resources(request, Vec::new(), unavailable);
+                }
             }
         }
         if !std::mem::take(&mut self.draw_due) {
@@ -514,7 +517,12 @@ impl Session {
         let (width, height) = self.size;
         let (image, selected) = match &self.search {
             Some(search) => {
-                let frame = search.frame();
+                let mut frame = search.frame();
+                if self.resource_request.is_some() && frame.status_key == "search.no_results" {
+                    frame.phase = SearchPhase::Loading;
+                    frame.status_key = "search.loading";
+                    frame.status = LocalizationCatalog.resolve(frame.status_key, self.locale);
+                }
                 let selected = frame.rows.iter().any(|row| row.selected);
                 self.home_targets.clear();
                 let close_label = LocalizationCatalog.resolve("search.key_close", self.locale);
@@ -616,10 +624,10 @@ impl Session {
             return;
         }
         self.resource_request = None;
-        if items.is_empty() && unavailable.is_empty() {
-            return;
-        }
         if let Some(search) = &mut self.search {
+            if items.is_empty() && unavailable.is_empty() && !search.shows_no_results() {
+                return;
+            }
             search.append_owner_results(
                 items.iter().enumerate().map(resource_row),
                 unavailable.into_iter().map(|target| ProviderIssue {

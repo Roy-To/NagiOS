@@ -196,15 +196,19 @@ impl OwnerLink {
         asked
     }
 
-    pub(super) fn ask_for_resources(&mut self, request: SearchRequestId, text: String) -> bool {
-        let targets = [SearchTarget::Files, SearchTarget::Notes]
+    pub(super) fn resource_targets(&self) -> Vec<SearchTarget> {
+        [SearchTarget::Files, SearchTarget::Notes]
             .into_iter()
             .filter(|target| {
                 self.apps
                     .identifier(AppId::from_identifier(target.owner_app_id().as_bytes()))
                     .is_some()
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub(super) fn ask_for_resources(&mut self, request: SearchRequestId, text: String) -> bool {
+        let targets = self.resource_targets();
         !targets.is_empty()
             && self.ask(
                 HomeOperation::Search { text, targets },
@@ -264,7 +268,7 @@ impl OwnerLink {
         if let Some(Waiting::Search(request)) = waiting {
             let (items, unavailable) = match answer {
                 Ok(HomeResult::Found { items, unavailable }) => (items, unavailable),
-                _ => (Vec::new(), Vec::new()),
+                _ => (Vec::new(), self.resource_targets()),
             };
             return Some(Event::SearchSettled {
                 request,

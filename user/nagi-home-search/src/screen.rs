@@ -307,6 +307,11 @@ impl SearchScreen {
         LocalizationCatalog.resolve(key, self.locale)
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn shows_no_results(&self) -> bool {
+        self.status_key() == "search.no_results"
+    }
+
     fn status_key(&self) -> &'static str {
         match (self.refusal, self.phase) {
             (Some(refusal), _) => refusal,
