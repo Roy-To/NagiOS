@@ -63,19 +63,23 @@ def profile_scope_pattern(profile):
             + rb"\n([A-Za-z0-9_.:-]{1,128})\n")
 
 
-def require_notes_witness(image, file_root, profile):
-    # Compare the scope recorded by the two owners, not just the directory name.
-    scope = profile_scope_pattern(profile)
+def files_owner_scope(image, profile):
     files = re.fullmatch(
-        rb"NAGI-FILES-PROFILE-2\n" + scope + rb"[0-9a-f]{16}\n[0-9a-f]{64}\n",
-        owner_record(image, file_root.rsplit("/", 1)[0], "files-root.v2", "Files"),
+        rb"NAGI-FILES-PROFILE-2\n" + profile_scope_pattern(profile)
+        + rb"[0-9a-f]{16}\n[0-9a-f]{64}\n",
+        owner_record(image, f"/profile-files-v1/{profile}", "files-root.v2", "Files"),
     )
     if files is None:
         raise DataError("invalid Files owner reservation")
+    return files.groups()
+
+
+def require_notes_witness(image, profile):
+    scope = files_owner_scope(image, profile)
     notes_profiles = directory_entries(image, "/profile-notes-v1")
     if set(notes_profiles) - {".", ".."} != {profile}:
         raise DataError("expected one same-profile Notes root")
-    require_saved_note(image, notes_profiles, profile, NOTE_TITLE, NOTE_BODY, files.groups())
+    require_saved_note(image, notes_profiles, profile, NOTE_TITLE, NOTE_BODY, scope)
 
 
 def require_profile_note_witnesses(image: Path, profile_a: str, profile_b: str) -> None:
@@ -89,7 +93,9 @@ def require_profile_note_witnesses(image: Path, profile_a: str, profile_b: str) 
     observed = directory_entries(image, "/profile-notes-v1")
     if set(observed) - {".", ".."} != profiles:
         raise DataError("expected both Home Search Notes roots")
-    require_saved_note(image, observed, profile_a, NOTE_TITLE, NOTE_BODY)
+    # Profile A is the source of both the Files and Notes witnesses.
+    scope_a = files_owner_scope(image, profile_a)
+    require_saved_note(image, observed, profile_a, NOTE_TITLE, NOTE_BODY, scope_a)
     require_saved_note(image, observed, profile_b, SECOND_PROFILE_NOTE_TITLE, SECOND_PROFILE_NOTE_BODY)
 
 
@@ -155,7 +161,7 @@ def seed_home_search_files(source: Path, output: Path) -> None:
         if not re.fullmatch(r"/profile-files-v1/profile_[A-Za-z0-9_-]{1,128}/root", root):
             raise DataError("invalid Home search Files fixture root")
         profile = root.rsplit("/", 2)[1]
-        require_notes_witness(staged, root, profile)
+        require_notes_witness(staged, profile)
         root_items = directory_entries(staged, root)
         folder = root_items.get(DIRECTORY)
         if (folder is None or not folder[0].startswith("04")

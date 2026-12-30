@@ -99,8 +99,21 @@ class HomeSearchFixtureTest(unittest.TestCase):
 
         with self.assertRaisesRegex(DataError, "distinct Home Search Profiles"):
             require_profile_note_witnesses(self.source, "profile_fixture", "profile_fixture")
-        with self.assertRaisesRegex(DataError, "one live Notes fixture"):
+        with self.assertRaisesRegex(DataError, "missing Files fixture directory"):
             require_profile_note_witnesses(self.source, "profile_second", "profile_fixture")
+
+        reservation_a = self.files_reservation.read_text(encoding="ascii")
+        for mismatched in (
+            reservation_a.replace("principal_fixture", "principal_different"),
+            reservation_a.replace("0000000000000001", "0000000000000002", 1),
+        ):
+            self.files_reservation.write_text(mismatched, encoding="ascii")
+            self.image()
+            before = self.digest()
+            with self.assertRaisesRegex(DataError, "Files and Notes owner scope differs"):
+                require_profile_note_witnesses(self.source, "profile_fixture", "profile_second")
+            self.assertEqual(self.digest(), before)
+        self.files_reservation.write_text(reservation_a, encoding="ascii")
 
         self.save_notes(
             first, profile_record(1, 2, SECOND_PROFILE_NOTE_TITLE, paragraph("changed")),
