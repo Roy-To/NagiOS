@@ -9,26 +9,60 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from main_image_evidence import evidence
 from package_inventory_observation import SDK_SAMPLE_ID, read_installed_inventory
-from run_main_image_flow import Flow, Guest
+from run_main_image_flow import FAILURE_MARKERS, Flow, Guest
 
 MARKER = "nagi-init: development SDK sample exact reap"
 RECEIPT = re.compile(
     rf"{MARKER} generation=([1-9][0-9]{{0,19}}) executable_sha256=([0-9a-f]{{64}})"
     r" no_undeclared_grant=true retired=true"
 )
+OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
 SCOPE = "development_sdk_sample"
 
 
-def checked_sample(lines, installed):
-    markers = [line.strip() for line in lines if line.startswith(MARKER)]
+def sample_witness(serial, *, pending_ok=False):
+    for failure in FAILURE_MARKERS:
+        if failure in serial:
+            raise ValueError(f"SDK sample guest failed: {failure}")
+    if OOM.search(serial):
+        raise ValueError("SDK sample guest failed: out of memory")
+    complete, _, trailing = serial.rpartition("\n")
+    markers = [line.rstrip("\r") for line in complete.split("\n") if line.startswith(MARKER)]
+    if pending_ok and not markers:
+        return None
     witness = RECEIPT.fullmatch(markers[0]) if len(markers) == 1 else None
-    if (witness is None or int(witness[1]) != installed["generation"]
-            or witness[2] != installed["executable_sha256"]):
+    if witness is None or trailing.startswith(MARKER):
+        raise ValueError("SDK sample launch does not match its stopped Data generation")
+    return witness
+
+
+def wait_for_sample_witness(guest, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        exited = guest.process.poll() is not None
+        witness = None
+        if guest.serial.exists():
+            serial = guest.serial.read_bytes().decode("utf-8", errors="replace")
+            witness = sample_witness(serial, pending_ok=True)
+        if exited or (witness is not None and guest.process.poll() is not None):
+            raise RuntimeError("QEMU exited before the SDK sample witness was confirmed")
+        if witness is not None:
+            if time.monotonic() >= deadline:
+                break
+            return witness
+        time.sleep(0.2)
+    raise TimeoutError("SDK sample witness was not confirmed before the deadline")
+
+
+def checked_sample(witness, installed):
+    if int(witness[1]) != installed["generation"] or witness[2] != installed["executable_sha256"]:
         raise ValueError("SDK sample launch does not match its stopped Data generation")
     return {**installed, "no_undeclared_grant": True, "retired": True}
 
@@ -44,20 +78,34 @@ def run(bundle, scratch, source, public_key, receipt_tool):
         before = os.fstat(original.fileno())
         if hashlib.file_digest(original, "sha256").hexdigest() != identity["artifacts"]["data-template.raw"]:
             raise ValueError("SDK sample Data copy differs from the verified template")
+        if not os.path.samestat(before, data.lstat()):
+            raise ValueError("SDK sample Data image was replaced")
         guest = Guest(bundle, scratch, 1)
         try:
             media = guest.boot_media(bundle)
+            if not os.path.samestat(before, data.lstat()):
+                raise ValueError("SDK sample Data image was replaced")
             flow = Flow(bundle, scratch, "en")
             flow.register_and_unlock(guest)
-            guest.wait_for(MARKER, 30)
-        finally:
-            guest.stop()
+            live_witness = wait_for_sample_witness(guest, 30)
+        except BaseException as primary:
+            try:
+                guest.stop()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as cleanup:
+                primary.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
+            raise
+        guest.stop()
+        if guest.process.returncode != 0:
+            raise ValueError("QEMU did not exit successfully after the SDK sample")
         if not os.path.samestat(before, data.lstat()):
             raise ValueError("SDK sample Data image was replaced")
+        witness = sample_witness(guest.serial.read_bytes().decode("utf-8", errors="replace"))
+        if witness.groups() != live_witness.groups():
+            raise ValueError("SDK sample witness changed after QEMU stopped")
         installed = read_installed_inventory(
             data, bundle / "system.raw", public_key, receipt_tool, include_sdk_sample=True,
         )[SDK_SAMPLE_ID]
-        sample = checked_sample(guest.lines(), installed)
+        sample = checked_sample(witness, installed)
         if sample["executable_sha256"] != build.get("sdk_sample_executable_sha256"):
             raise ValueError("SDK sample receipt differs from the built ELF")
         if not os.path.samestat(before, data.lstat()):

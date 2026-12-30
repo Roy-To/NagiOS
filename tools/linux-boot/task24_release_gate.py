@@ -55,13 +55,15 @@ def validate_profile(profile: Any) -> str:
     return profile
 
 
-def describe_init_elf(data: bytes) -> dict[str, int | bool]:
-    """Report prepare compatibility independently of the release marker gate."""
+def describe_init_elf(data: bytes, *, require_static: bool = False) -> dict[str, int | bool]:
+    """Report prepare compatibility and enforce it when building a release."""
     if data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00":
         raise GateError("Task24 output is not a little-endian x86_64 ELF")
     try:
         validate_init_elf_bytes(data)
-    except InputError:
+    except InputError as error:
+        if require_static:
+            raise GateError(f"Task24 release PID 1 is not a prepare-compatible static ELF: {error}") from error
         prepare_static_elf_accepted = False
     else:
         prepare_static_elf_accepted = True
@@ -327,6 +329,10 @@ def validate_artifacts(
     except (OSError, ValueError) as error:
         raise GateError("PID 1 executable is missing or outside the isolated Cargo target directory") from error
 
+    # Cargo can report linked targets in a different order on each parallel build.
+    checked_linked_profiles.sort(
+        key=lambda profile: (profile["target"], json.dumps(profile, sort_keys=True))
+    )
     return (
         binary,
         {
