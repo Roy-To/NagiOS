@@ -14,7 +14,7 @@ from build_main_image import (
     BootIdentityFixture, BuiltinAppFixture, Signer, newc, prepare_data_fixture,
 )
 from build_system_ab_pair import (
-    build_pair, check_shared_system_packages, read_identity_inputs, shared_app_inputs,
+    SystemPair, build_pair, check_shared_system_packages, read_identity_inputs, shared_app_inputs,
 )
 from main_image_evidence import BUNDLE_FILES, evidence
 from run_system_ab_flow import WITNESS, WITNESS_PATH, main, run_identity_trial_pair, run_pair
@@ -55,6 +55,44 @@ class SystemABCommandTest(unittest.TestCase):
             "failure": {
                 "phase": "build-pair",
                 "reason": "system-pair-build-failed",
+                "last_pid1_checkpoint": "none-observed",
+            },
+        })
+
+    def test_unavailable_data_retains_failure_receipt_before_staging(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source_a, source_b = "a" * 40, "b" * 40
+        pair = SystemPair(
+            a=root / "a", b=root / "b",
+            a_identity={"source": source_a}, b_identity={"source": source_b},
+            public_key=b"", data_selection=b"", data=root / "missing-synthetic-data",
+            identity_sha256={"executable": "c" * 64},
+        )
+        output = root / "run"
+
+        with (
+            patch("run_system_ab_flow.SystemUpdate") as update,
+            patch("run_system_ab_flow.observe_guest") as observe,
+        ):
+            with self.assertRaises(FileNotFoundError) as raised:
+                run_pair(pair, output)
+
+        self.assertEqual(raised.exception.filename, str(pair.data))
+        update.assert_not_called()
+        observe.assert_not_called()
+        self.assertFalse((output / "system-store").exists())
+        receipt = (output / "failure.json").read_text(encoding="utf-8")
+        self.assertNotIn(pair.data.name, receipt)
+        self.assertEqual(json.loads(receipt), {
+            "scope": "development_system_ab",
+            "assessment": "system_switch_rollback_and_data_only",
+            "shared_a_identity_sha256": pair.identity_sha256,
+            "release_accepted": False,
+            "sources": [source_a, source_b],
+            "boots": [],
+            "failure": {
+                "phase": "open-data",
+                "reason": "data-image-unavailable",
                 "last_pid1_checkpoint": "none-observed",
             },
         })
