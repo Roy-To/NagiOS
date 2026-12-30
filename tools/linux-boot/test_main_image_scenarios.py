@@ -538,6 +538,51 @@ class FilesPublicResultTests(unittest.TestCase):
 
 
 class HomePublicResultTests(unittest.TestCase):
+    def test_failure_progress_uses_only_fixed_stages_from_the_matching_run(self):
+        scenario = "home-search-setup"
+        raw = {
+            "scope": "development_guest", "scenario": scenario, "locale": "en",
+            "source": SOURCE, "passed": False, "release_accepted": False,
+            "recorded": {"Home search stage": "verify-files-fixtures"},
+            "error": "/private/working-data.raw",
+        }
+        self.assertEqual(
+            scenarios.home_search_failure_stage(scenario, SOURCE, raw), "verify-files-fixtures",
+        )
+        for invalid in (
+            {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
+            {"release_accepted": True}, {"recorded": {"Home search stage": raw["error"]}},
+            {"recorded": {"Home search stage": ["verify-files-fixtures"]}},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(scenarios.home_search_failure_stage(
+                    scenario, SOURCE, {**raw, **invalid},
+                ))
+        self.assertNotIn("working-data.raw", json.dumps(scenarios.home_public_result(scenario, SOURCE, raw)))
+
+    def test_cli_reports_the_fixed_stage_and_keeps_failure_exit_status(self):
+        scenario = "home-search-setup"
+        raw = {
+            "scope": "development_guest", "scenario": scenario, "locale": "en",
+            "source": SOURCE, "passed": False, "release_accepted": False,
+            "recorded": {"Home search stage": "verify-consent"},
+            "error": "/private/working-data.raw",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            argv = ["scenarios", directory, str(output), "--scenario", scenario,
+                    "--locale", "en", "--source", SOURCE, "--home-public-result"]
+            log = io.StringIO()
+            with (patch("sys.argv", argv), patch.object(scenarios, "run_scenario", return_value=raw),
+                  contextlib.redirect_stdout(log), self.assertRaises(SystemExit) as error):
+                scenarios.main()
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn("Last stage entered: verify-consent.", log.getvalue())
+            self.assertNotIn("working-data.raw", log.getvalue())
+            receipt = json.loads((output / "public-result.json").read_text())
+            self.assertFalse(receipt["passed"])
+            self.assertNotIn("recorded", receipt)
+
     def test_only_fixed_checks_and_image_identity_are_projected(self):
         for scenario, names in scenarios.HOME_PUBLIC_CHECKS.items():
             with self.subTest(scenario=scenario):
