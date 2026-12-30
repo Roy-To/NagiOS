@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -78,9 +79,18 @@ class HomeSearchReceiptTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     complete(bad, identities, manifests)
 
-        same_bundle = {"search": identities["search"], "control": identities["search"]}
-        with self.assertRaises(ValueError):
-            complete(reports, same_bundle, manifests)
+    def test_same_system_init_or_manifest_is_rejected_even_with_matching_report(self):
+        for name in ("system.raw", "init", "home_manifest_sha256"):
+            with self.subTest(name=name):
+                reports, identities, manifests = self.inputs()
+                if name == "home_manifest_sha256":
+                    manifests["control"] = manifests["search"]
+                    reports["control"][name] = manifests["control"]
+                else:
+                    identities["control"]["artifacts"][name] = identities["search"]["artifacts"][name]
+                    reports["control"]["artifacts"] = identities["control"]["artifacts"].copy()
+                with self.assertRaisesRegex(ValueError, "expected distinct Home manifests"):
+                    complete(reports, identities, manifests)
 
     def test_denial_and_isolation_observations_require_exact_values(self):
         reports, identities, manifests = self.inputs()
@@ -99,6 +109,13 @@ class HomeSearchReceiptTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
     def test_cli_checks_actual_bundle_digests_before_writing(self):
+        def fixture_package(manifest):
+            executable = b"synthetic executable"
+            signature_placeholder = bytes(64)
+            return (struct.pack("<4sHHHIHHHHH", b"XAPP", 1, 1, len(manifest), len(executable),
+                                0, 0, 0, len(signature_placeholder), 0)
+                    + manifest + executable + signature_placeholder)
+
         reports, identities, _ = self.inputs()
         source = identities["search"]["source"]
         script = Path(__file__).with_name("home_search_receipt.py")
@@ -116,6 +133,8 @@ class HomeSearchReceiptTest(unittest.TestCase):
                 packages.mkdir()
                 for name in INPUT_ACCEPTANCE_PACKAGES:
                     (packages / name).write_text(f"{mode} {name}", encoding="utf-8")
+                manifest = (manifests / filename).read_bytes()
+                (packages / "home.xapp").write_bytes(fixture_package(manifest))
                 subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d",
                                 str(packages), str(bundle / "system.raw"), "2048"],
                                check=True, capture_output=True)
@@ -128,7 +147,7 @@ class HomeSearchReceiptTest(unittest.TestCase):
                     for name in BUNDLE_FILES
                 }
                 artifacts["init"] = hashlib.sha256(init).hexdigest()
-                manifest_sha = hashlib.sha256((manifests / filename).read_bytes()).hexdigest()
+                manifest_sha = hashlib.sha256(manifest).hexdigest()
                 (bundle / "build.json").write_text(
                     json.dumps({"source": source, "home_manifest_sha256": manifest_sha, **artifacts}),
                     encoding="utf-8",
@@ -145,6 +164,32 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertEqual(receipt["init_sha256"]["search"], reports["search"]["artifacts"]["init"])
 
             invalid_output = root / "invalid.json"
+            command[command.index("--output") + 1] = str(invalid_output)
+            system = root / "search" / "system.raw"
+            packages = root / "search-packages"
+            wrong_manifests = ((manifests / "org.nagi.home.manifest").read_bytes(), None)
+            for manifest in wrong_manifests:
+                with self.subTest(embedded_manifest=manifest is not None):
+                    output = root / f"bad-{manifest is not None}.json"
+                    command[command.index("--output") + 1] = str(output)
+                    (packages / "home.xapp").write_bytes(
+                        fixture_package(manifest) if manifest is not None else b"plain text"
+                    )
+                    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-d",
+                                    str(packages), str(system), "2048"],
+                                   check=True, capture_output=True)
+                    actual = hashlib.sha256(system.read_bytes()).hexdigest()
+                    build_path = root / "search" / "build.json"
+                    build = json.loads(build_path.read_text(encoding="utf-8"))
+                    build["system.raw"] = actual
+                    build_path.write_text(json.dumps(build), encoding="utf-8")
+                    reports["search"]["artifacts"]["system.raw"] = actual
+                    (root / "search.json").write_text(json.dumps(reports["search"]), encoding="utf-8")
+                    invalid = subprocess.run(command, capture_output=True, text=True)
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertIn("System Home package manifest", invalid.stderr)
+                    self.assertFalse(output.exists())
+
             command[command.index("--output") + 1] = str(invalid_output)
             (root / "search" / "kernel.bzImage").write_bytes(b"changed synthetic input")
             invalid = subprocess.run(command, capture_output=True, text=True)

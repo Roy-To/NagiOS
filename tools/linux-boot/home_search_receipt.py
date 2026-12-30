@@ -4,11 +4,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import struct
+import subprocess
 
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
 MODES = ("search", "control")
+XAPP_V1_HEADER = struct.Struct("<4sHHHIHHHHH")
 EXPECTED = {
     "search": {
         "initial": {"files": 0, "notes": 0},
@@ -80,6 +83,27 @@ def read_json(path):
         return json.load(stream)
 
 
+def require_system_home_manifest(bundle, expected, mode):
+    # Check the manifest bytes stored at the v1 header's manifest offset.
+    # PID 1 verifies the package signature when restoring System packages.
+    package = subprocess.run(
+        ["debugfs", "-R", "cat /home.xapp", str(bundle / "system.raw")],
+        check=True, capture_output=True, timeout=20,
+    ).stdout
+    if len(package) >= XAPP_V1_HEADER.size:
+        magic, version, flags, manifest_size, executable, resources, schemas, license_size, signature, _ = (
+            XAPP_V1_HEADER.unpack_from(package)
+        )
+        start = XAPP_V1_HEADER.size
+        end = start + manifest_size
+        if (magic == b"XAPP" and version == 1 and flags == 1 and signature == 64
+                and executable > 0
+                and end + executable + resources + schemas + license_size + signature == len(package)
+                and package[start:end] == expected):
+            return
+    raise ValueError(f"{mode} System Home package manifest differs from the expected signed XAPP input")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
@@ -92,17 +116,17 @@ def main():
     manifest_dir = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
     manifest_files = {"search": "org.nagi.home.search-dev.manifest",
                       "control": "org.nagi.home.manifest"}
-    manifests = {
-        mode: hashlib.sha256((manifest_dir / filename).read_bytes()).hexdigest()
-        for mode, filename in manifest_files.items()
-    }
+    manifests = {}
     identities = {}
     reports = {}
     for mode in MODES:
+        expected = (manifest_dir / manifest_files[mode]).read_bytes()
+        manifests[mode] = hashlib.sha256(expected).hexdigest()
         bundle = getattr(args, f"{mode}_bundle")
         identities[mode] = input_acceptance_preflight(bundle, args.source)
         if read_json(bundle / "build.json").get("home_manifest_sha256") != manifests[mode]:
             raise ValueError(f"{mode} build does not identify its Home manifest")
+        require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
     receipt = complete(reports, identities, manifests)
     with args.output.open("x", encoding="utf-8") as stream:
