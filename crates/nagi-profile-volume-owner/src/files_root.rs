@@ -160,6 +160,15 @@ impl FilesRootView<'_> {
         linux_data::durable_files_entry_id(self.directory, relative, expected)
     }
 
+    /// Read the existing identity of the observed entry without assigning one.
+    pub fn existing_durable_entry(
+        &self,
+        relative: &Path,
+        expected: FilesRootMetadata,
+    ) -> io::Result<Option<(FilesRootMetadata, u128)>> {
+        linux_data::existing_durable_files_entry(self.directory, relative, expected)
+    }
+
     /// Read metadata only if the opened entry carries the supplied durable ID.
     /// Missing identities are never assigned by this operation.
     pub fn verify_durable_entry(
@@ -190,6 +199,36 @@ impl FilesRootView<'_> {
             return effect(&mut FilesRootFileView { file: &mut file }).map(Some);
         }
         Ok(None)
+    }
+
+    /// Visit children relative to the exact open directory whose durable ID
+    /// matched. Subsequent lookup must never reopen the original path.
+    pub fn visit_verified_durable_directory(
+        &self,
+        relative: &Path,
+        id: u128,
+        visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
+    ) -> io::Result<Option<()>> {
+        self.visit_checked_durable_directory(relative, id, || Ok(()), visitor)
+    }
+
+    fn visit_checked_durable_directory(
+        &self,
+        relative: &Path,
+        id: u128,
+        before_visit: impl FnOnce() -> io::Result<()>,
+        visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
+    ) -> io::Result<Option<()>> {
+        let expected = self.symlink_metadata(relative)?;
+        if expected.kind != FilesRootEntryKind::Directory {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let entry = linux_data::open_verified_files_entry(self.directory, relative, expected, id)?;
+        let Some((directory, _)) = entry else {
+            return Ok(None);
+        };
+        before_visit()?;
+        linux_data::visit_files_directory(&directory, Path::new(""), visitor).map(Some)
     }
 
     /// Create a new private file exclusively, write all bytes, sync it and its
@@ -695,7 +734,22 @@ mod tests {
             let root: OwnedFd = File::open(&directory.0).unwrap().into();
             let view = FilesRootView::new(&root);
             view.create_file_new(file, b"persisted").unwrap();
+            let metadata = view.metadata(file).unwrap();
+            assert_eq!(view.existing_durable_entry(file, metadata).unwrap(), None);
+            assert_eq!(
+                rustix::fs::fgetxattr(
+                    &File::open(directory.0.join(file)).unwrap(),
+                    "trusted.nagi.files.identity",
+                    &mut [0u8; 32][..],
+                ),
+                Err(rustix::io::Errno::NODATA),
+            );
             let id = view.observe_durable_entry(file).unwrap().1;
+            let metadata = view.metadata(file).unwrap();
+            assert_eq!(
+                view.existing_durable_entry(file, metadata).unwrap(),
+                Some((metadata, id))
+            );
             view.rename_without_replacement(file, moved).unwrap();
             view.copy_path(moved, copy, || false).unwrap();
             id
@@ -772,6 +826,42 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN and a filesystem supporting trusted attributes"]
+    fn verified_durable_directory_visits_the_open_directory_after_rename() {
+        let directory = TestDir::new();
+        let selected = Path::new("projects");
+        fs::create_dir(directory.0.join(selected)).unwrap();
+        fs::write(directory.0.join("projects/original.txt"), b"original").unwrap();
+        fs::create_dir(directory.0.join("standby")).unwrap();
+        fs::write(directory.0.join("standby/replacement.txt"), b"replacement").unwrap();
+        let root: OwnedFd = File::open(&directory.0).unwrap().into();
+        let view = FilesRootView::new(&root);
+        let (_, id) = view.observe_durable_entry(selected).unwrap();
+
+        let mut names = Vec::new();
+        assert_eq!(
+            view.visit_checked_durable_directory(
+                selected,
+                id,
+                || {
+                    fs::rename(directory.0.join(selected), directory.0.join("original"))?;
+                    fs::rename(directory.0.join("standby"), directory.0.join(selected))
+                },
+                |entry| {
+                    names.push(entry.name);
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            Some(()),
+        );
+        assert_eq!(names, ["original.txt"]);
+        let current = view.list(selected).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].name, "replacement.txt");
     }
 
     #[test]

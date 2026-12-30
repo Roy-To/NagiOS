@@ -1,8 +1,8 @@
 //! Home's side of the owner channel.
 //!
 //! A thread waits for each answer, so Home goes on reading keys and drawing.
-//! Every request has a deadline. When it passes, or the channel breaks, the
-//! channel is closed and an answer that comes later is never used.
+//! Every request has a deadline. An expired search keeps the channel usable
+//! for an app launch, and its result rows are discarded.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -13,12 +13,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nagi_home_owner_channel::{
-    HomeEnd, HomeOperation, HomeResult, LocalAiOperation, LocalAiResult,
+    FoundItem, HomeEnd, HomeOperation, HomeResult, LocalAiOperation, LocalAiResult, SearchTarget,
+    MAX_FRAME_BYTES,
 };
 use nagi_model::AppId;
 
 use super::{registered_apps, Incoming, RegisteredApps};
 use crate::registry::AppDescriptor;
+use crate::search::SearchRequestId;
 use crate::{AppRegistry, RegistryError};
 
 /// How long Home waits for the app list. The first wait counts from the start
@@ -31,6 +33,9 @@ const LIST_LIMIT: Duration = Duration::from_secs(2);
 /// Longer than PID 1 may take, so Home does not report an open that PID 1
 /// accepted in time as failed.
 const OPEN_LIMIT: Duration = Duration::from_secs(3);
+// Both resource providers have a two-second budget plus reply delivery.
+const SEARCH_LIMIT: Duration = Duration::from_secs(5);
+const SEARCH_READ_SLICE: Duration = Duration::from_millis(20);
 
 /// What came of one request. Any error has ended the channel.
 pub(super) type Answer = io::Result<HomeResult>;
@@ -40,6 +45,11 @@ pub(super) enum Event {
     AppsSettled,
     ActivitySettled(Option<u64>),
     LocalAi(LocalAiResult),
+    SearchSettled {
+        request: SearchRequestId,
+        items: Vec<FoundItem>,
+        unavailable: Vec<SearchTarget>,
+    },
     Opened,
     NotOpened(AppId),
 }
@@ -47,13 +57,15 @@ pub(super) enum Event {
 struct Request {
     operation: HomeOperation,
     deadline: Instant,
+    waiting: Waiting,
 }
 
-#[derive(Clone, Copy)]
-enum Waiting {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Waiting {
     Apps,
     Activity,
     LocalAi,
+    Search(SearchRequestId),
     Open(AppId),
 }
 
@@ -106,21 +118,14 @@ impl OwnerLink {
             .name("nagi-home-owner".to_owned())
             .spawn(move || {
                 let mut end = HomeEnd::new();
-                for Request {
-                    operation,
-                    deadline,
-                } in asked
-                {
-                    let mut limited = Limited {
-                        stream: &channel,
-                        deadline,
-                    };
-                    let answer = call_until(&mut end, &mut limited, &operation, deadline);
+                while let Ok(request) = asked.recv() {
+                    let (waiting, answer) =
+                        complete_request(&mut end, &channel, request, &asked, &answers);
                     let ended = matches!(answer, Err(_) | Ok(HomeResult::OpenAccepted));
                     if ended {
                         let _ = channel.shutdown(Shutdown::Both);
                     }
-                    if answers.send(Incoming::Owner(answer)).is_err() || ended {
+                    if answers.send(Incoming::Owner(waiting, answer)).is_err() || ended {
                         return;
                     }
                 }
@@ -142,6 +147,10 @@ impl OwnerLink {
 
     pub(super) fn is_waiting(&self) -> bool {
         self.waiting.is_some()
+    }
+
+    pub(super) fn can_open(&self) -> bool {
+        matches!(self.waiting, None | Some(Waiting::Search(_)))
     }
 
     /// Whether the list was asked for. It is not when it is known already, or
@@ -198,12 +207,49 @@ impl OwnerLink {
         )
     }
 
+    pub(super) fn resource_targets(&self) -> Vec<SearchTarget> {
+        [SearchTarget::Files, SearchTarget::Notes]
+            .into_iter()
+            .filter(|target| {
+                self.apps
+                    .identifier(AppId::from_identifier(target.owner_app_id().as_bytes()))
+                    .is_some()
+            })
+            .collect()
+    }
+
+    pub(super) fn ask_for_resources(&mut self, request: SearchRequestId, text: String) -> bool {
+        let targets = self.resource_targets();
+        !targets.is_empty()
+            && self.ask(
+                HomeOperation::Search { text, targets },
+                Instant::now() + SEARCH_LIMIT,
+                Waiting::Search(request),
+            )
+    }
+
+    pub(super) fn ask_to_open_resource(&mut self, item: &FoundItem) -> bool {
+        let target = item.kind.target();
+        let asked = self.ask(
+            HomeOperation::OpenSearchObject {
+                target,
+                object_id: item.object_id.clone(),
+            },
+            Instant::now() + OPEN_LIMIT,
+            Waiting::Open(AppId::from_identifier(target.owner_app_id().as_bytes())),
+        );
+        self.open_unanswered |= asked;
+        asked
+    }
+
     fn ask(&mut self, operation: HomeOperation, deadline: Instant, waiting: Waiting) -> bool {
         let request = Request {
             operation,
             deadline,
+            waiting,
         };
-        let asked = self.waiting.is_none()
+        let asked = (self.waiting.is_none()
+            || (matches!(waiting, Waiting::Open(_)) && self.can_open()))
             && self
                 .requests
                 .as_ref()
@@ -214,16 +260,19 @@ impl OwnerLink {
         asked
     }
 
-    pub(super) fn receive(&mut self, answer: Answer) -> Event {
+    pub(super) fn receive(&mut self, completed: Waiting, answer: Answer) -> Option<Event> {
+        if self.waiting != Some(completed) && answer.is_ok() {
+            return None;
+        }
         let waiting = self.waiting.take();
         if answer.is_err() {
             self.requests = None;
         }
         if matches!(waiting, Some(Waiting::LocalAi)) {
-            return Event::LocalAi(match answer {
+            return Some(Event::LocalAi(match answer {
                 Ok(HomeResult::LocalAi(result)) => result,
                 _ => LocalAiResult::Unavailable,
-            });
+            }));
         }
         // The channel lets through only an answer that fits the request.
         if matches!(waiting, Some(Waiting::Activity)) {
@@ -231,7 +280,18 @@ impl OwnerLink {
                 Ok(HomeResult::LatestNotesEdit { event_id }) => Some(event_id),
                 _ => None,
             };
-            return Event::ActivitySettled(event);
+            return Some(Event::ActivitySettled(event));
+        }
+        if let Some(Waiting::Search(request)) = waiting {
+            let (items, unavailable) = match answer {
+                Ok(HomeResult::Found { items, unavailable }) => (items, unavailable),
+                _ => (Vec::new(), self.resource_targets()),
+            };
+            return Some(Event::SearchSettled {
+                request,
+                items,
+                unavailable,
+            });
         }
         let Some(Waiting::Open(app_id)) = waiting else {
             if let Ok(HomeResult::Apps { apps }) = answer {
@@ -239,15 +299,15 @@ impl OwnerLink {
                     *known = Some(apps);
                 }
             }
-            return Event::AppsSettled;
+            return Some(Event::AppsSettled);
         };
         if answer.is_ok() {
             self.open_unanswered = false;
         }
-        match answer {
+        Some(match answer {
             Ok(HomeResult::OpenAccepted) => Event::Opened,
             _ => Event::NotOpened(app_id),
-        }
+        })
     }
 
     /// Closes the channel. Whether an open was sent and its answer not read.
@@ -257,6 +317,140 @@ impl OwnerLink {
         let _ = self.thread.join();
         self.open_unanswered
     }
+}
+
+fn complete_request(
+    end: &mut HomeEnd,
+    channel: &UnixStream,
+    request: Request,
+    requests: &mpsc::Receiver<Request>,
+    answers: &SyncSender<Incoming>,
+) -> (Waiting, Answer) {
+    let mut waiting = request.waiting;
+    let mut limited = Limited {
+        stream: channel,
+        deadline: request.deadline,
+    };
+    let answer = if let (Waiting::Search(id), HomeOperation::Search { targets, .. }) =
+        (waiting, &request.operation)
+    {
+        read_search_or_open(
+            end,
+            &mut limited,
+            &request.operation,
+            requests,
+            &mut waiting,
+            || {
+                answers
+                    .send(Incoming::ResourceSearchExpired(id, targets.clone()))
+                    .map_err(|_| ErrorKind::BrokenPipe.into())
+            },
+        )
+    } else {
+        call_until(end, &mut limited, &request.operation, request.deadline)
+    };
+    (waiting, answer)
+}
+
+// Read one bounded search frame in slices. An open can be written between
+// slices, but the old reply must be drained first to preserve wire order.
+fn read_search_or_open(
+    end: &mut HomeEnd,
+    stream: &mut Limited<'_>,
+    operation: &HomeOperation,
+    requests: &mpsc::Receiver<Request>,
+    waiting: &mut Waiting,
+    report_expiry: impl FnOnce() -> io::Result<()>,
+) -> Answer {
+    const HEADER_BYTES: usize = std::mem::size_of::<u32>();
+
+    end.send(stream, operation)?;
+    let search_deadline = stream.deadline;
+    let mut report_expiry = Some(report_expiry);
+    let mut open_deadline = None;
+    let mut drain_deadline = None;
+    let mut reply = vec![0; HEADER_BYTES];
+    let mut filled = 0;
+    loop {
+        if open_deadline.is_none() {
+            match requests.try_recv() {
+                Ok(request) => {
+                    *waiting = request.waiting;
+                    stream.deadline = request.deadline;
+                    end.send(stream, &request.operation)?;
+                    open_deadline = Some(request.deadline);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let now = Instant::now();
+        let slice_end = now + SEARCH_READ_SLICE;
+        let deadline = if let Some(deadline) = open_deadline {
+            deadline
+        } else if now < search_deadline {
+            search_deadline
+        } else {
+            if let Some(report) = report_expiry.take() {
+                // Keep the request in HomeEnd so an Open can still overtake it.
+                report()?;
+            }
+            if filled == 0 {
+                slice_end
+            } else {
+                *drain_deadline.get_or_insert(now + LIST_LIMIT)
+            }
+        };
+        remaining(deadline)?;
+        let mut slice = Limited {
+            stream: stream.stream,
+            deadline: deadline.min(slice_end),
+        };
+        match slice.read(&mut reply[filled..]) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(bytes) => filled += bytes,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+        if filled == reply.len() {
+            if filled != HEADER_BYTES {
+                break;
+            }
+            let header: [u8; HEADER_BYTES] = reply.as_slice().try_into().unwrap();
+            let body_size = u32::from_be_bytes(header) as usize;
+            if !(1..=MAX_FRAME_BYTES - HEADER_BYTES).contains(&body_size) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            reply.resize(HEADER_BYTES + body_size, 0);
+        }
+    }
+
+    let answer = end.receive(&mut reply.as_slice())?;
+    if let Some(deadline) = open_deadline {
+        if answer.is_some() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let opened = end.receive(stream)?;
+        remaining(deadline)?;
+        return opened.ok_or_else(|| ErrorKind::InvalidData.into());
+    }
+    if Instant::now() >= search_deadline {
+        if let Some(report) = report_expiry {
+            report()?;
+        }
+        return Ok(HomeResult::Found {
+            items: Vec::new(),
+            unavailable: Vec::new(),
+        });
+    }
+    answer.ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
 /// The clock is read again once the whole answer is here. The thread may have
@@ -381,6 +575,117 @@ mod tests {
         let answer = call_until(&mut HomeEnd::new(), &mut stream, &operation, deadline);
         answering.join().unwrap();
         answer
+    }
+
+    #[test]
+    fn an_expired_search_still_lets_the_user_open_a_listed_app() {
+        open_after_search_expiry(false);
+    }
+
+    #[test]
+    fn a_search_frame_that_spans_its_deadline_does_not_close_the_launch_channel() {
+        open_after_search_expiry(true);
+    }
+
+    fn open_after_search_expiry(fragmented: bool) {
+        use nagi_home_owner_channel::{FoundKind, HomeApp};
+
+        let (home, mut peer) = UnixStream::pair().unwrap();
+        let time_limit = Duration::from_secs(2);
+        peer.set_read_timeout(Some(time_limit)).unwrap();
+        let (sender, inbox) = mpsc::sync_channel(4);
+        let mut owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut end = OwnerEnd::new();
+
+        assert!(owner.ask_for_apps());
+        assert_eq!(end.receive(&mut peer).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut peer,
+            &HomeResult::Apps {
+                apps: vec![HomeApp::from_manifest("org.nagi.files", b"Files")],
+            },
+        )
+        .unwrap();
+        let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
+            panic!("expected the app list");
+        };
+        assert!(matches!(
+            owner.receive(waiting, answer),
+            Some(Event::AppsSettled)
+        ));
+
+        let request = SearchRequestId(1);
+        let targets = vec![SearchTarget::Files];
+        let search = HomeOperation::Search {
+            text: "report".into(),
+            targets: targets.clone(),
+        };
+        assert!(owner.ask(
+            search.clone(),
+            Instant::now() + Duration::from_millis(250),
+            Waiting::Search(request),
+        ));
+        assert_eq!(end.receive(&mut peer).unwrap(), search);
+        let mut reply = Vec::new();
+        if fragmented {
+            end.reply(
+                &mut reply,
+                &HomeResult::Found {
+                    items: vec![FoundItem {
+                        kind: FoundKind::File,
+                        object_id: "fixture-report".into(),
+                        title: "Report".into(),
+                        title_cut: false,
+                        location: String::new(),
+                        location_cut: false,
+                        modified_unix_seconds: None,
+                        app_id: "org.nagi.files".into(),
+                    }],
+                    unavailable: Vec::new(),
+                },
+            )
+            .unwrap();
+            peer.write_all(&reply[..5]).unwrap();
+        }
+        let Incoming::ResourceSearchExpired(id, unavailable) =
+            inbox.recv_timeout(time_limit).unwrap()
+        else {
+            panic!("the search must expire without closing the owner channel");
+        };
+        assert_eq!(id, request);
+        assert_eq!(unavailable, targets);
+
+        if fragmented {
+            peer.write_all(&reply[5..]).unwrap();
+            let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
+                panic!("expected the search frame to be drained");
+            };
+            assert!(matches!(
+                owner.receive(waiting, answer),
+                Some(Event::SearchSettled { request: actual, items, unavailable })
+                    if actual == request && items.is_empty() && unavailable.is_empty()
+            ));
+        }
+
+        assert!(owner.ask_to_open(AppId::from_identifier(b"org.nagi.files")));
+        assert_eq!(
+            end.receive(&mut peer).unwrap(),
+            HomeOperation::OpenApp {
+                id: "org.nagi.files".into()
+            },
+        );
+        if !fragmented {
+            end.supersede(&mut peer).unwrap();
+        }
+        end.reply(&mut peer, &HomeResult::OpenAccepted).unwrap();
+        let Incoming::Owner(waiting, answer) = inbox.recv_timeout(time_limit).unwrap() else {
+            panic!("expected the launch answer");
+        };
+        assert!(matches!(
+            owner.receive(waiting, answer),
+            Some(Event::Opened)
+        ));
+        assert!(!owner.finish());
     }
 
     #[test]

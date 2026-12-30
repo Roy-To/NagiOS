@@ -281,7 +281,7 @@ jobs:
             --locked --offline
       - name: Files host and Linux session consumer contracts
         run: |
-          cargo test --manifest-path apps/nagi-files/Cargo.toml --locked
+          cargo test --manifest-path apps/nagi-files/Cargo.toml --locked --features linux-product
           cargo check --manifest-path tools/nagi-files-c1-session-consumer/Cargo.toml --locked \
             --target x86_64-unknown-linux-musl --features c1-issued-session
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
@@ -300,6 +300,7 @@ jobs:
             owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity
             owner_scoped_folder_creation_assigns_durable_id_before_read_permission
             owner_scoped_search_filters_denied_matches_without_indexing_payload
+            owner_scoped_home_folder_opens_only_the_verified_directory
             owner_scoped_durable_search_does_not_substitute_a_same_name_replacement
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
             owner_scoped_restore_to_root_rechecks_the_fallback_destination
@@ -501,6 +502,7 @@ jobs:
             files_root::tests::files_search_index_lock_is_shared_across_independent_owner_views
             files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
             files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
+            files_root::tests::verified_durable_directory_visits_the_open_directory_after_rename
             linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length
           )
           owner_root_log="$owner_test_dir/root-test.log"
@@ -680,6 +682,18 @@ jobs:
             linux_init::linux_release_desktop::tests::installed_apps_lists_only_current_startable_packages \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::home_startup_keys_are_discarded_before_the_worker_can_receive_them \
+            linux_init::linux_release_desktop::home_owner::tests::a_slow_provider_leaves_the_completed_provider_available \
+            linux_init::linux_release_desktop::home_owner::tests::home_app_open_stays_available_during_or_after_a_resource_lookup \
+            linux_init::linux_release_desktop::home_owner::tests::a_rejected_provider_result_does_not_break_app_open \
+            linux_init::linux_release_desktop::home_owner::tests::home_search_choices_are_independent_and_start_denied_each_session \
+            linux_init::linux_release_desktop::home_owner::consent::tests::an_in_flight_home_reply_finishes_before_the_permission_changes \
+            linux_init::linux_release_desktop::home_owner::tests::a_signed_home_search_declaration_does_not_supply_provider_consent \
+            linux_init::linux_release_desktop::home_owner::notes_search::tests::a_revoked_notes_provider_leaves_no_rows_and_preserves_files \
+            linux_init::linux_release_desktop::home_owner::files_search::tests::files_projection_uses_a_new_opaque_token_for_each_reply \
+            linux_init::tests::activity_launch_arguments_are_only_available_for_notes \
+            linux_init::linux_release_desktop::home_owner::notes_search::tests::only_the_notes_title_and_opaque_id_are_projected \
+            linux_init::linux_release_desktop::tests::notes_permission_shortcut_belongs_to_desktop_after_home_first_paint \
+            linux_init::linux_release_desktop::tests::home_notes_permission_labels_fit_and_have_complete_glyphs \
             linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close \
             linux_init::linux_release_desktop::saved_settings::tests::home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision \
             settings_store::preferences::tests::the_profile_watch_publishes_only_authorized_committed_values \

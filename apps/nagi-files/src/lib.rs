@@ -57,7 +57,10 @@ pub use surface_adapter::{
     FilesRgba8Canvas, FilesSurfaceAdapter, FilesSurfaceFramePresenter, FilesSurfaceInputReader,
 };
 #[cfg(unix)]
-pub use surface_session::{run_brokered_files_surface_session, run_files_surface_session};
+pub use surface_session::{
+    run_brokered_files_surface_session, run_files_surface_session,
+    run_home_selected_files_surface_session,
+};
 pub use ui::{
     render_three_pane, ContextPublisher, FilesApp, FilesLayout, FilesViewState, InspectorTab,
     LocationItem, SidebarItem, ViewLoadState,

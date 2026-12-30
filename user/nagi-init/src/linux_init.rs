@@ -10025,16 +10025,26 @@ fn application_surface_arguments<'a>(
     app_id: &nagi_model::AppId,
     locale: nagi_localization::Locale,
     note_selector: Option<&'a str>,
+    open_home_item: bool,
     development_local_ai: bool,
 ) -> Result<([&'a str; 4], usize), BackendError> {
     if development_local_ai {
-        if !cfg!(all(nagi_dev_local_ai, feature = "linux-home-app"))
+        if open_home_item
+            || !cfg!(all(nagi_dev_local_ai, feature = "linux-home-app"))
             || app_id != &nagi_model::AppId::from_identifier(b"org.nagi.home")
             || note_selector.is_some()
         {
             return Err(BackendError::ProtocolViolation);
         }
         return Ok((["--locale", locale.code(), "--development-local-ai", ""], 3));
+    }
+    if open_home_item {
+        if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.files")
+            || note_selector.is_some()
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+        return Ok((["--locale", locale.code(), "--open-home-item", ""], 3));
     }
     if let Some(selector) = note_selector {
         if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.notes") {
@@ -10070,6 +10080,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     filesystem_policy: ProcessFilesystemPolicy,
     locale: nagi_localization::Locale,
     note_target: Option<nagi_model::ObjectId>,
+    open_home_item: bool,
     development_local_ai: bool,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
@@ -10196,6 +10207,7 @@ where
         &app_id,
         locale,
         note_selector.as_deref(),
+        open_home_item,
         development_local_ai,
     )?;
     let result = lifecycle.spawn_authorized_application_surface(
@@ -16342,30 +16354,37 @@ mod tests {
         let files = AppId::from_identifier(b"org.nagi.files");
         let locale = nagi_localization::Locale::EnUs;
         let (args, count) =
-            application_surface_arguments(&notes, locale, Some("42"), false).unwrap();
+            application_surface_arguments(&notes, locale, Some("42"), false, false).unwrap();
         assert_eq!(&args[..count], ["--locale", "en-US", "--open-note", "42"]);
         assert!(matches!(
-            application_surface_arguments(&files, locale, Some("42"), false),
+            application_surface_arguments(&files, locale, Some("42"), false, false),
             Err(BackendError::ProtocolViolation)
         ));
-        let (args, count) = application_surface_arguments(&files, locale, None, false).unwrap();
+        let (args, count) =
+            application_surface_arguments(&files, locale, None, false, false).unwrap();
         assert_eq!(&args[..count], ["--locale", "en-US"]);
+        let (args, count) =
+            application_surface_arguments(&files, locale, None, true, false).unwrap();
+        assert_eq!(&args[..count], ["--locale", "en-US", "--open-home-item"]);
+        assert!(application_surface_arguments(&notes, locale, None, true, false).is_err());
+        assert!(application_surface_arguments(&files, locale, Some("42"), true, false).is_err());
     }
 
     #[test]
     fn development_local_ai_arguments_are_exclusive_to_home() {
-        let home = AppId::from_identifier(b"org.nagi.home");
-        let notes = AppId::from_identifier(b"org.nagi.notes");
+        let home = nagi_model::AppId::from_identifier(b"org.nagi.home");
+        let notes = nagi_model::AppId::from_identifier(b"org.nagi.notes");
         let locale = nagi_localization::Locale::EnUs;
         assert!(matches!(
-            application_surface_arguments(&notes, locale, None, true),
+            application_surface_arguments(&notes, locale, None, false, true),
             Err(BackendError::ProtocolViolation)
         ));
         assert!(matches!(
-            application_surface_arguments(&home, locale, Some("42"), true),
+            application_surface_arguments(&home, locale, Some("42"), false, true),
             Err(BackendError::ProtocolViolation)
         ));
-        let development = application_surface_arguments(&home, locale, None, true);
+        assert!(application_surface_arguments(&home, locale, None, true, true).is_err());
+        let development = application_surface_arguments(&home, locale, None, false, true);
         if cfg!(all(nagi_dev_local_ai, feature = "linux-home-app")) {
             let (args, count) = development.unwrap();
             assert_eq!(

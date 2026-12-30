@@ -106,6 +106,47 @@ class SdkSampleImageTests(unittest.TestCase):
 
 
 class HomeImageTests(unittest.TestCase):
+    def test_home_search_development_image_cannot_reuse_ab_inputs(self):
+        repo = Path(__file__).resolve().parents[2]
+        for option in ("shared_signer", "data_fixture", "shared_apps"):
+            with self.subTest(option=option), mock.patch.object(subject, "Signer") as signer:
+                with self.assertRaisesRegex(ValueError, "separate Home Search development image"):
+                    subject.build(repo, repo, repo, repo, include_home=True,
+                                  home_search_acceptance=True, **{option: mock.sentinel.ab_input})
+                signer.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "separate Home Search development image"):
+            subject.build_executables(repo, repo, repo, include_home=True,
+                                      home_search_acceptance=True, reuse_builtin_apps=True)
+
+    def test_home_search_authority_is_only_in_its_development_image(self):
+        repo = Path(__file__).resolve().parents[2]
+        endpoint = (repo / "user/nagi-init/src/linux_task24_endpoint_launch.rs").read_text()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as tmp:
+                elf = Path(tmp) / "fixture.elf"
+                elf.write_bytes(bytes(24) + bytes([1]) + bytes(7))
+                packages = subject.app_packages(True, home_search_acceptance=enabled)
+                manifest = next(row[1] for row in packages if row[0] == "home.xapp")
+                grants = (repo / manifest).read_text().splitlines()
+                self.assertEqual("grant=home.resources.search" in grants, enabled)
+                self.assertIn(f'include_bytes!("../manifests/{Path(manifest).name}")', endpoint)
+                with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                     mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                     mock.patch.object(subject, "validate_marker_counts"), \
+                     mock.patch.object(subject, "validate_login_markers"), \
+                     mock.patch.object(subject, "check_rustflags"):
+                    subject.build_executables(repo, Path(tmp), elf, include_home=True,
+                                              home_search_acceptance=enabled)
+                self.assertEqual("nagi_dev_home_search_acceptance" in cargo.call_args.args[5], enabled)
+        self.assertTrue(all(row[0] != "home.xapp" for row in subject.app_packages(False)))
+
+    def test_home_search_acceptance_rejects_mixed_modes_before_building(self):
+        path = Path("unused")
+        for options in ({}, {"include_home": True, "include_terminal": True},
+                        {"include_home": True, "local_ai_media": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "separate Home Search"):
+                subject.build_executables(path, path, path, home_search_acceptance=True, **options)
+
     def test_e4_rejects_unpaired_invalid_and_unrelated_inputs_before_building(self):
         path = Path("unused")
         pin = "a" * 64
@@ -631,7 +672,7 @@ class KeySwapTests(unittest.TestCase):
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
-                     local_ai_media, reuse_builtin_apps):
+                     local_ai_media, home_search_acceptance, reuse_builtin_apps):
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
@@ -640,6 +681,7 @@ class KeySwapTests(unittest.TestCase):
                 self.assertFalse(home_notification_display)
                 self.assertFalse(package_bootstrap_interrupt)
                 self.assertFalse(local_ai_media)
+                self.assertFalse(home_search_acceptance)
                 seen.append((key.read_bytes(), public.read_bytes()))
                 raise RuntimeError("stop")
 

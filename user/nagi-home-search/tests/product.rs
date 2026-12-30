@@ -11,7 +11,9 @@ use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceClientConfig, SurfaceClientError, SurfaceInputKind,
     SurfaceOwnerBinding, SurfaceReady, SurfaceServer, DESKTOP_SURFACE_APP_ID,
 };
-use nagi_home_owner_channel::{HomeApp as OwnerApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_owner_channel::{
+    FoundItem, FoundKind, HomeApp as OwnerApp, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
+};
 use nagi_home_search::product::{
     run_owner_surface, run_surface, NoAppList, SessionEnd, APP_IDENTIFIER,
 };
@@ -248,6 +250,221 @@ fn an_owner_listing_that_is_unavailable_is_not_an_empty_list() {
     }
 }
 
+// The app launch fixtures answer resource searches with an empty result.
+fn next_app_operation(end: &mut OwnerEnd, socket: &mut UnixStream) -> HomeOperation {
+    loop {
+        match end.receive(socket).unwrap() {
+            HomeOperation::Search { .. } => end
+                .reply(
+                    socket,
+                    &HomeResult::Found {
+                        items: Vec::new(),
+                        unavailable: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            operation => return operation,
+        }
+    }
+}
+
+#[test]
+fn a_resource_search_distinguishes_waiting_empty_and_unavailable() {
+    const KEY_X: u16 = 45;
+
+    let pictures = |disconnect: bool| {
+        let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut desktop = start_owner(home_owner);
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![owner_app("org.nagi.files", "Files")],
+            },
+        )
+        .unwrap();
+        desktop.frame();
+        desktop.press(TAB);
+        let pending = desktop.press(KEY_X);
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::Search {
+                text: "x".into(),
+                targets: vec![SearchTarget::Files],
+            }
+        );
+        if disconnect {
+            drop(pid_one);
+        } else {
+            end.reply(
+                &mut pid_one,
+                &HomeResult::Found {
+                    items: Vec::new(),
+                    unavailable: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        let settled = desktop.frame();
+        assert!(pending != settled, "settled search did not replace waiting");
+        let Desktop { server, app } = desktop;
+        drop(server);
+        assert_eq!(
+            app.recv_timeout(TIMEOUT).unwrap().unwrap(),
+            SessionEnd::SurfaceClosed
+        );
+        settled
+    };
+    assert!(
+        pictures(false) != pictures(true),
+        "disconnection looks like zero results"
+    );
+}
+
+#[test]
+fn a_late_resource_answer_cannot_replace_the_current_query() {
+    const KEY_X: u16 = 45;
+    const KEY_Y: u16 = 21;
+
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(
+        &mut pid_one,
+        &HomeResult::Apps {
+            apps: vec![owner_app("org.nagi.files", "Files")],
+        },
+    )
+    .unwrap();
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(KEY_X);
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::Search {
+            text: "x".into(),
+            targets: vec![SearchTarget::Files],
+        }
+    );
+    desktop.press(KEY_Y);
+    let one_file = |object_id: &str, title: &str| HomeResult::Found {
+        items: vec![FoundItem {
+            object_id: object_id.into(),
+            kind: FoundKind::File,
+            title: title.into(),
+            title_cut: false,
+            location: String::new(),
+            location_cut: false,
+            modified_unix_seconds: None,
+            app_id: SearchTarget::Files.owner_app_id().into(),
+        }],
+        unavailable: Vec::new(),
+    };
+    end.reply(&mut pid_one, &one_file("previous-object", "Previous file"))
+        .unwrap();
+    assert_eq!(
+        end.receive(&mut pid_one)
+            .expect("the previous answer must not cancel the current search"),
+        HomeOperation::Search {
+            text: "xy".into(),
+            targets: vec![SearchTarget::Files],
+        }
+    );
+    end.reply(&mut pid_one, &one_file("current-object", "Current file"))
+        .unwrap();
+    desktop.frame();
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenSearchObject {
+            target: SearchTarget::Files,
+            object_id: "current-object".into(),
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
+
+#[test]
+fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
+    open_during_resource_search(false);
+}
+
+#[test]
+fn opening_a_listed_app_does_not_wait_for_the_rest_of_a_resource_reply() {
+    open_during_resource_search(true);
+}
+
+fn open_during_resource_search(fragmented: bool) {
+    use std::io::Write;
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(
+        &mut pid_one,
+        &HomeResult::Apps {
+            apps: vec![owner_app("org.nagi.files", "Files")],
+        },
+    )
+    .unwrap();
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(FILES_INITIAL);
+    desktop.send(FILES_INITIAL, false);
+    assert!(matches!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::Search { .. }
+    ));
+
+    let mut search_reply = Vec::new();
+    if fragmented {
+        end.reply(
+            &mut search_reply,
+            &HomeResult::Found {
+                items: Vec::new(),
+                unavailable: Vec::new(),
+            },
+        )
+        .unwrap();
+        // Deliver the header and part of the body. The final bytes will wait
+        // until we've read the OpenApp request on the same socket.
+        pid_one.write_all(&search_reply[..2]).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        pid_one.write_all(&search_reply[2..6]).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    let start = Instant::now();
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenApp {
+            id: "org.nagi.files".to_owned(),
+        },
+    );
+    eprintln!(
+        "Home sent OpenApp after {:.1} ms while search was unanswered",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    if fragmented {
+        pid_one.write_all(&search_reply[6..]).unwrap();
+    } else {
+        end.supersede(&mut pid_one).unwrap();
+    }
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
+
 #[test]
 fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
     let (home_owner, mut pidd_one) = UnixStream::pair().unwrap();
@@ -262,7 +479,7 @@ fn an_owner_listing_enables_searching_for_and_opening_its_apps() {
         )
         .unwrap();
         assert_eq!(
-            end.receive(&mut pidd_one).unwrap(),
+            next_app_operation(&mut end, &mut pidd_one),
             HomeOperation::OpenApp {
                 id: "org.nagi.files".to_owned(),
             }
@@ -333,7 +550,7 @@ fn a_new_owner_surface_cannot_search_for_an_app_removed_between_launches() {
         desktop.press(DOWN);
         desktop.send(ENTER, true);
         assert_eq!(
-            owner.receive(&mut pid_one).unwrap(),
+            next_app_operation(&mut owner, &mut pid_one),
             HomeOperation::OpenApp {
                 id: expected.to_owned()
             }
@@ -476,7 +693,7 @@ fn owner_that_never_answers_an_open(
             owner_app("org.nagi.files", "Files"),
         ];
         end.reply(&mut pid_one, &HomeResult::Apps { apps }).unwrap();
-        let open = end.receive(&mut pid_one).unwrap();
+        let open = next_app_operation(&mut end, &mut pid_one);
         assert!(matches!(open, HomeOperation::OpenApp { .. }));
         asked.send(()).unwrap();
         match silence {
@@ -1046,7 +1263,7 @@ fn open_search_result_after_list_refresh(pointer: bool) {
     }
     let id = "org.nagi.files".to_owned();
     assert_eq!(
-        end.receive(&mut pid_one).unwrap(),
+        next_app_operation(&mut end, &mut pid_one),
         HomeOperation::OpenApp { id }
     );
     end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
@@ -1352,6 +1569,90 @@ fn search_focus_row_bottom(pixels: &[u8], width: usize) -> u16 {
 }
 
 #[test]
+fn home_search_pointer_dispatches_the_clicked_resource_to_its_owner() {
+    const KEY_X: u16 = 45;
+
+    let entries = [
+        (FoundKind::File, "shared-token", "Example file"),
+        (FoundKind::Folder, "folder-token", "Example folder"),
+        (FoundKind::Note, "shared-token", "Example note"),
+    ];
+    for (clicked, (kind, token, _)) in entries.iter().enumerate() {
+        let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut desktop = start_owner(home_owner);
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![
+                    owner_app("org.nagi.files", "Files"),
+                    owner_app("org.nagi.notes", "Notes"),
+                ],
+            },
+        )
+        .unwrap();
+        desktop.frame();
+        desktop.press(TAB);
+        desktop.press(KEY_X);
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::Search {
+                text: "x".into(),
+                targets: vec![SearchTarget::Files, SearchTarget::Notes],
+            }
+        );
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Found {
+                items: entries
+                    .iter()
+                    .map(|&(kind, token, title)| FoundItem {
+                        object_id: token.into(),
+                        kind,
+                        title: title.into(),
+                        title_cut: false,
+                        location: String::new(),
+                        location_cut: false,
+                        modified_unix_seconds: None,
+                        app_id: kind.target().owner_app_id().into(),
+                    })
+                    .collect(),
+                unavailable: Vec::new(),
+            },
+        )
+        .unwrap();
+        desktop.frame();
+        let rows = entries.map(|_| {
+            let pixels = desktop.press(DOWN);
+            desktop.send(DOWN, false);
+            search_focus_row_bottom(&pixels, 640) - 2
+        });
+        assert!(rows[0] < rows[1] && rows[1] < rows[2]);
+        if clicked == 2 {
+            desktop.press(UP);
+        }
+
+        desktop.pointer_button(1, true, 12, rows[clicked]);
+        desktop.frame();
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenSearchObject {
+                target: kind.target(),
+                object_id: (*token).into(),
+            }
+        );
+        assert_eq!(
+            end.returned_resource_selection(),
+            Some((kind.target(), *token))
+        );
+        end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+        assert_eq!(desktop.end(), SessionEnd::Opened);
+    }
+}
+
+#[test]
 fn home_primary_press_opens_the_drawn_app_by_identity() {
     let mut desktop = Desktop::start((320, 200), Locale::EnUs, apps());
     desktop.frame();
@@ -1570,7 +1871,7 @@ fn assert_pointer_open_after_search_refusal(retry_same_app: bool) {
             (next_app, HomeResult::OpenAccepted),
         ] {
             assert_eq!(
-                end.receive(&mut pid_one).unwrap(),
+                next_app_operation(&mut end, &mut pid_one),
                 HomeOperation::OpenApp { id: id.to_owned() }
             );
             end.reply(&mut pid_one, &result).unwrap();
@@ -1708,7 +2009,7 @@ fn late_home_owner_listing_populates_only_the_current_search_query() {
     desktop.pointer_button(1, true, 12, search_focus_row_bottom(&selected, 640) - 2);
     desktop.frame();
     assert_eq!(
-        end.receive(&mut pid_one).unwrap(),
+        next_app_operation(&mut end, &mut pid_one),
         HomeOperation::OpenApp {
             id: "org.nagi.notes".to_owned()
         }

@@ -920,6 +920,51 @@ impl OwnerCopyRoot for FilesRootView<'_> {
     }
 }
 
+impl OwnerScopedView<'_, '_> {
+    fn collect_listing_page(
+        &self,
+        location: &Location,
+        mut page: ListingPageBuilder,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+        visit: impl FnOnce(
+            &Path,
+            &mut dyn FnMut(nagi_profile_volume_notes_owner::FilesRootEntry) -> std::io::Result<()>,
+        ) -> std::io::Result<Option<()>>,
+    ) -> Result<ListingPage, FilesError> {
+        let state = self.ensure_state()?;
+        let path = self.public_path(location)?;
+        let mut conversion_error = None;
+        let mut cancellation_error = None;
+        let visited = visit(&path, &mut |entry| {
+            if let Err(error) = check_active() {
+                cancellation_error = Some(error);
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            if location.is_root() && is_internal_component(&entry.name) {
+                return Ok(());
+            }
+            match self.entry_from_root_entry(&state, location, &entry.name, entry.metadata) {
+                Ok(entry) => page.push(entry),
+                Err(error) => {
+                    conversion_error = Some(error);
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+            }
+            Ok(())
+        });
+        if let Some(error) = cancellation_error {
+            return Err(error);
+        }
+        if let Some(error) = conversion_error {
+            return Err(error);
+        }
+        visited
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+            .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(location.clone()))?;
+        Ok(page.finish())
+    }
+}
+
 impl FilesystemProvider for OwnerScopedView<'_, '_> {
     fn availability(&self) -> ProviderAvailability {
         ProviderAvailability::Available
@@ -986,36 +1031,29 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         limit: usize,
         check_active: &mut dyn FnMut() -> Result<(), FilesError>,
     ) -> Result<ListingPage, FilesError> {
-        let state = self.ensure_state()?;
-        let path = self.public_path(location)?;
-        let mut page = ListingPageBuilder::new(cursor, direction, limit);
-        let mut conversion_error = None;
-        let mut cancellation_error = None;
-        let visited = self.root.visit_directory(&path, |entry| {
-            if let Err(error) = check_active() {
-                cancellation_error = Some(error);
-                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
-            }
-            if location.is_root() && is_internal_component(&entry.name) {
-                return Ok(());
-            }
-            match self.entry_from_root_entry(&state, location, &entry.name, entry.metadata) {
-                Ok(entry) => page.push(entry),
-                Err(error) => {
-                    conversion_error = Some(error);
-                    return Err(std::io::ErrorKind::InvalidData.into());
-                }
-            }
-            Ok(())
-        });
-        if let Some(error) = cancellation_error {
-            return Err(error);
-        }
-        if let Some(error) = conversion_error {
-            return Err(error);
-        }
-        visited.map_err(|error| map_io_error(error).at(location.clone()))?;
-        Ok(page.finish())
+        self.collect_listing_page(
+            location,
+            ListingPageBuilder::new(cursor, direction, limit),
+            check_active,
+            |path, visitor| self.root.visit_directory(path, visitor).map(Some),
+        )
+    }
+
+    fn list_durable_directory(
+        &self,
+        location: &Location,
+        id: DurableResourceId,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.collect_listing_page(
+            location,
+            ListingPageBuilder::new(None, ListingDirection::First, crate::DIRECTORY_PAGE_SIZE),
+            check_active,
+            |path, visitor| {
+                self.root
+                    .visit_verified_durable_directory(path, id.0, visitor)
+            },
+        )
     }
 
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError> {
@@ -1041,6 +1079,31 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         expected: ResourceId,
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
         self.observe_durable_resource_with_expected_id(location, Some(expected))
+    }
+
+    fn existing_current_durable_resource(
+        &self,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
+        let path = self.public_path(location)?;
+        let metadata = self
+            .root
+            .metadata(&path)
+            .map_err(|error| map_io_error(error).at(location.clone()))?;
+        if resource_id(metadata) != expected {
+            return Ok(None);
+        }
+        let Some((current, id)) = self
+            .root
+            .existing_durable_entry(&path, metadata)
+            .map_err(|error| map_io_error(error).at(location.clone()))?
+        else {
+            return Ok(None);
+        };
+        let state = self.ensure_state()?;
+        let entry = self.entry_from_metadata(&state, location, current)?;
+        Ok(Some((entry, DurableResourceId(id))))
     }
 
     fn verify_durable_resource(
@@ -2435,6 +2498,9 @@ mod tests {
                 *fixture_directory.borrow_mut() = Some(files_root_fixture_path(data));
                 root.create_file_new(name, b"original")?;
                 root.create_file_new(Path::new("standby"), b"replacement")?;
+                root.create_directory(Path::new("private-folder"))?;
+                root.create_file_new(Path::new("private-folder/other.txt"), b"unrelated")?;
+                root.create_file_new(Path::new("other"), b"legacy exact match")?;
                 Ok(())
             },
             |root| {
@@ -2480,6 +2546,11 @@ mod tests {
                         FilesErrorKind::Cancelled,
                     );
                     assert_identity_unassigned();
+                    assert!(search
+                        .search_existing_ids(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
+                    assert_identity_unassigned();
 
                     let delivered = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
@@ -2493,6 +2564,12 @@ mod tests {
                             .id,
                         original.resource_id,
                     );
+                    assert_eq!(
+                        search
+                            .search_existing_ids(files, &directory, "report", 1, &mut || Ok(()))
+                            .unwrap(),
+                        [delivered.clone()],
+                    );
 
                     let Reply::SearchResults { entries } =
                         dispatch_search(files, "report", &mut || Ok(()))
@@ -2501,6 +2578,10 @@ mod tests {
                     };
                     assert_eq!(entries.len(), 1);
                     assert_eq!(entries[0].name, "report.txt");
+                    assert_eq!(
+                        files.read_durable_file(&delivered.location, delivered.resource_id).unwrap(),
+                        b"original"
+                    );
                     let current_read = || Request::Read {
                         resource: Reference {
                             location: entries[0].name.clone(),
@@ -2538,10 +2619,20 @@ mod tests {
                             .kind,
                         FilesErrorKind::Conflict,
                     );
+                    assert_eq!(
+                        files.read_durable_file(&delivered.location, delivered.resource_id)
+                            .unwrap_err().kind,
+                        FilesErrorKind::Conflict,
+                    );
                     assert!(matches!(
                         owner_channel_round_trip(files, current_read()),
                         Reply::Rejected
                     ));
+                    assert_identity_unassigned();
+                    assert!(search
+                        .search_existing_ids(files, &directory, "report", 1, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
                     assert_identity_unassigned();
                     let fresh = search
                         .search_durable(files, &directory, "report", 1, &mut || Ok(()))
@@ -2572,6 +2663,99 @@ mod tests {
                         ),
                         Reply::Read { contents } if contents == b"replacement"
                     ));
+
+                    // Normal Files search can match a parent path. Home
+                    // projects basenames and must not disclose the path via a hit.
+                    let inventory = search
+                        .search_durable(files, &directory, "private-folder", 10, &mut || Ok(()))
+                        .unwrap();
+                    assert!(inventory.iter().any(|row| row.title == "other.txt"));
+                    let named_folder = search
+                        .search_existing_ids(files, &directory, "private-folder", 10, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(named_folder.len(), 1);
+                    assert_eq!(named_folder[0].title, "private-folder");
+                    assert_eq!(named_folder[0].kind, EntryKind::Folder);
+                    assert_eq!(
+                        search
+                            .search_existing_ids(files, &directory, "other.txt", 10, &mut || Ok(()))
+                            .unwrap().len(),
+                        1,
+                    );
+
+                    // An unassigned exact-name match must not use the sole
+                    // result slot ahead of an eligible partial-name match.
+                    let visible = search
+                        .search_existing_ids(files, &directory, "other", 1, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(visible.len(), 1);
+                    assert_eq!(visible[0].title, "other.txt");
+                    let legacy = File::open(fixture_directory.join("other")).unwrap();
+                    assert_eq!(
+                        rustix::fs::fgetxattr(&legacy, "trusted.nagi.files.identity", &mut [0u8; 32][..]),
+                        Err(rustix::io::Errno::NODATA),
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_home_folder_opens_only_the_verified_directory() {
+        use crate::{CapabilityRight, FilesSearchProvider};
+
+        let chosen = Location::parse("projects").unwrap();
+        let backing = RefCell::new(None);
+        with_owner_scoped_root(
+            |data, root| {
+                *backing.borrow_mut() = Some(files_root_fixture_path(data));
+                root.create_directory(Path::new("projects"))?;
+                root.create_file_new(Path::new("projects/original.txt"), b"kept")?;
+                root.create_directory(Path::new("standby"))?;
+                root.create_file_new(Path::new("standby/replacement.txt"), b"different")?;
+                Ok(())
+            },
+            |root| {
+                let grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                with_files_service(root, grants, |files| {
+                    let search = FilesSearchProvider::default();
+                    let id = search
+                        .search_durable(files, &Location::root(), "projects", 1, &mut || Ok(()))
+                        .unwrap()
+                        .remove(0)
+                        .resource_id;
+                    let hits = search
+                        .search_existing_ids(
+                            files,
+                            &Location::root(),
+                            "projects",
+                            1,
+                            &mut || Ok(()),
+                        )
+                        .unwrap();
+                    assert_eq!(hits[0].kind, EntryKind::Folder);
+                    assert_eq!(hits[0].resource_id, id);
+                    let page = files
+                        .list_durable_directory(&chosen, id, || Ok(()))
+                        .unwrap();
+                    assert_eq!(page.entries.len(), 1);
+                    assert_eq!(page.entries[0].name.as_str(), "original.txt");
+                    assert!(!page.has_next);
+
+                    let backing = backing.borrow();
+                    let path = backing.as_ref().unwrap();
+                    fs::rename(path.join("projects"), path.join("old-projects")).unwrap();
+                    fs::rename(path.join("standby"), path.join("projects")).unwrap();
+                    assert_eq!(
+                        files
+                            .list_durable_directory(&chosen, id, || Ok(()))
+                            .unwrap_err()
+                            .kind,
+                        FilesErrorKind::Conflict,
+                    );
+                    let visible = files.list(&chosen).unwrap();
+                    assert_eq!(visible[0].name.as_str(), "replacement.txt");
                 });
             },
         );

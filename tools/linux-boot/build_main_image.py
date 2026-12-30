@@ -63,6 +63,7 @@ APPS = (
 )
 HOME_APP = ("home.xapp", "user/nagi-init/manifests/org.nagi.home.manifest",
             "user/nagi-home-search/Cargo.toml", "nagi-home-product", "linux-product-entry")
+HOME_SEARCH_MANIFEST = "user/nagi-init/manifests/org.nagi.home.search-dev.manifest"
 SDK_SAMPLE_PACKAGE = "hello-nagi-dev.xapp"
 SDK_SAMPLE_MANIFEST = "samples/hello-nagi/manifest-linux-dev.manifest"
 SDK_SAMPLE_BINARY = "hello-nagi-guest"
@@ -130,8 +131,10 @@ def cargo_build(repo: Path, manifest: str, binary: str, features, env: dict, ext
     return Path(paths[0])
 
 
-def app_packages(include_home: bool, include_terminal: bool = False):
-    packages = (*APPS, HOME_APP) if include_home else APPS
+def app_packages(include_home: bool, include_terminal: bool = False, *,
+                 home_search_acceptance: bool = False):
+    home_app = (HOME_APP[0], HOME_SEARCH_MANIFEST, *HOME_APP[2:]) if home_search_acceptance else HOME_APP
+    packages = (*APPS, home_app) if include_home else APPS
     return (*packages, TERMINAL_APP) if include_terminal else packages
 
 
@@ -150,9 +153,13 @@ def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
     notification_reboot: bool = False, home_notification_display: bool = False,
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
-    local_ai_media: bool = False,
+    local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False,
 ) -> dict[str, Path]:
+    if home_search_acceptance and (not include_home or include_terminal or sdk_sample
+                                   or notification_reboot or home_notification_display
+                                   or package_bootstrap_interrupt or local_ai_media or reuse_builtin_apps):
+        raise ValueError("use a separate Home Search development image")
     if local_ai_media and (not include_home or include_terminal or sdk_sample
                            or notification_reboot or home_notification_display
                            or package_bootstrap_interrupt):
@@ -206,6 +213,8 @@ def build_executables(
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+    if home_search_acceptance:
+        cfgs.extend(("--cfg", "nagi_dev_home_search_acceptance"))
     if local_ai_media:
         cfgs.extend(("--cfg", "nagi_dev_local_ai"))
     if include_terminal:
@@ -306,10 +315,16 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           notification_reboot: bool = False, home_notification_display: bool = False,
           package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
           sdk_sample: bool = False, local_ai_media: Path | None = None,
-          local_ai_receipt_sha256: str | None = None,
+          local_ai_receipt_sha256: str | None = None, home_search_acceptance: bool = False,
           shared_signer: Signer | None = None,
           data_fixture: DataFixture | None = None,
           shared_apps: dict[str, BuiltinAppFixture] | None = None) -> DataFixture:
+    if home_search_acceptance and (not include_home or include_terminal or sdk_sample
+                                   or notification_reboot or home_notification_display
+                                   or package_bootstrap_interrupt or local_ai_media is not None
+                                   or shared_signer is not None or data_fixture is not None
+                                   or shared_apps is not None):
+        raise ValueError("use a separate Home Search development image")
     if (local_ai_media is None) != (local_ai_receipt_sha256 is None):
         raise ValueError("E-4 media and its receipt SHA-256 must be supplied together")
     if local_ai_receipt_sha256 is not None and (
@@ -334,7 +349,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         raise ValueError("Home notification display needs Home without the reboot probe")
     if notification_reboot and not include_home:
         raise ValueError("the notification reboot fixture requires the development Home image")
-    if include_home and not (repo / HOME_APP[1]).is_file():
+    home_manifest = HOME_SEARCH_MANIFEST if home_search_acceptance else HOME_APP[1]
+    if include_home and not (repo / home_manifest).is_file():
         raise ValueError("the pinned source does not contain the Home development manifest")
     if include_terminal and not (repo / TERMINAL_APP[1]).is_file():
         raise ValueError("the pinned source does not contain the Terminal development manifest")
@@ -351,6 +367,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   package_bootstrap_interrupt=package_bootstrap_interrupt,
                                   include_terminal=include_terminal, sdk_sample=sdk_sample,
                                   local_ai_media=local_ai_media is not None,
+                                  home_search_acceptance=home_search_acceptance,
                                   reuse_builtin_apps=shared_apps is not None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
@@ -363,7 +380,9 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
             for name, app in shared_apps.items():
                 (staging / name).write_bytes(app.package)
         else:
-            for name, manifest, *_ in app_packages(include_home, include_terminal):
+            for name, manifest, *_ in app_packages(
+                include_home, include_terminal, home_search_acceptance=home_search_acceptance,
+            ):
                 if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
                     manifest = work / "org.nagi.files.manifest"
                     manifest.write_bytes(
@@ -473,6 +492,8 @@ def main() -> None:
                         help="pause the fresh package store after syncing its first staging index")
     parser.add_argument("--sdk-sample", action="store_true",
                         help="include the development-only native SDK package")
+    parser.add_argument("--home-search-acceptance", action="store_true",
+                        help="use the Home manifest that declares resource search for this separate development image")
     parser.add_argument("--local-ai-media", type=Path,
                         help="stage the pinned E-4 media for a separate Home development run")
     parser.add_argument("--local-ai-receipt-sha256",
@@ -490,7 +511,8 @@ def main() -> None:
           home_notification_display=args.home_notification_display,
           package_bootstrap_interrupt=args.package_bootstrap_interrupt,
           include_terminal=args.include_terminal, sdk_sample=args.sdk_sample,
-          local_ai_media=args.local_ai_media, local_ai_receipt_sha256=args.local_ai_receipt_sha256)
+          local_ai_media=args.local_ai_media, local_ai_receipt_sha256=args.local_ai_receipt_sha256,
+          home_search_acceptance=args.home_search_acceptance)
 
 
 if __name__ == "__main__":
