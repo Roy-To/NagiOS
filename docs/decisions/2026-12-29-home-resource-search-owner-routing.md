@@ -79,22 +79,35 @@ whole channel and both choices. An open checks the current choice and
 session again before dispatch. Profile changes start a new channel with no
 previously issued selections.
 
-The first Notes owner step projects matching live titles and object IDs
-from Notes summaries. It applies the existing text normalization and
-returns no body snippets. Files continues to use its owner search and
-location authorization. Neither owner is connected to the product Home
-channel by the Notes projection alone.
+The Notes owner uses the Notes attachment for the active Desktop Session. It
+projects matching live titles and object IDs from Notes summaries with
+the existing text normalization. When opening a result, the owner checks
+that this channel returned the selection and that the same profile still
+has a live note. The existing application handoff admits Notes after the
+exact Home child exits. Files uses its own storage and location authorization.
+
+On a build with Home, Notes and Files, F7 while the Home surface is visible
+opens a Desktop confirmation for Notes search. Desktop consumes the shortcut
+and queued input before taking a decision. The default action cancels. Upon
+confirmation, Desktop changes only the Notes decision and retires the Home
+surface and broker before returning to Desktop. The user can then reopen Home.
+The next login starts with both choices denied.
+
+This candidate uses the signed Home capability as a prerequisite for granting
+Notes permission. The current development Home manifest remains the previously
+authorized two-grant manifest. A separately admitted package declaring the
+search capability is needed to exercise this route on a guest.
 
 ## Scope and verification
 
-This change gives the existing Search response a fixed destination mapping.
-The Search request and response keep their version 1 fields. An older producer
-that claims a different application for a result is rejected. The current product sends
-only empty or unavailable resource replies. No grant, provider dispatch,
-package manifest, persistent format, or release image changes in this step.
-The channel tests cover matching owners, cross-owner and unrelated app IDs,
-unchanged empty or unavailable replies, and versioned resource selection. The
-provider integration and opening real resources require Linux acceptance.
+Version 1 keeps its Search and OpenSearchObject fields and fixed result owner
+mapping. The channel tests cover cross-owner and unrelated app IDs, empty
+or unavailable replies, and the requirement for a returned selection.
+Release Desktop Host tests also cover the per-Session decision defaults,
+the signed-declaration gate, the title-only projection, removal of Notes
+rows without affecting Files, the Desktop shortcut, and glyph coverage.
+Opening real Notes resources and the full consent lifecycle require Linux
+guest acceptance.
 
 See the [Home owner channel design](../architecture/home-owner-channel-0.2-design.md)
 and [provider identity decision](ADR-0014-search-provider-identity-and-m19-ownership.md).

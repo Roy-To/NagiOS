@@ -1,6 +1,6 @@
 //! Which live Home launch may ask PID 1 to discover apps, open apps, or search.
 
-use libnagi::launch::GrantCheck;
+use libnagi::launch::{GrantCheck, LaunchRecord};
 use nagi_model::AppId;
 
 pub(crate) const DISCOVER: &[u8] = b"apps.discover";
@@ -34,4 +34,12 @@ pub(crate) fn permitted(app_id: AppId, capability: &[u8], check: GrantCheck) -> 
 pub(crate) fn may_request_resource_search(app_id: AppId, check: GrantCheck) -> bool {
     app_id == AppId::from_identifier(b"org.nagi.home")
         && matches!(check, GrantCheck::Granted | GrantCheck::ConsentRequired)
+}
+
+#[cfg(feature = "linux-notes-app")]
+pub(in super::super) fn launch_may_request_resource_search(launch: &LaunchRecord) -> bool {
+    may_request_resource_search(
+        launch.app_id,
+        crate::supervisor::check_grant(launch.app_id, launch.app_session_id, RESOURCE_SEARCH),
+    )
 }

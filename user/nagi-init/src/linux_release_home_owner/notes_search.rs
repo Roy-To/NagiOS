@@ -35,14 +35,7 @@ impl NotesSearch {
 
     fn allowed(&self) -> bool {
         self.consent.allows(SearchTarget::Notes)
-            && grants::may_request_resource_search(
-                self.launch.app_id,
-                crate::supervisor::check_grant(
-                    self.launch.app_id,
-                    self.launch.app_session_id,
-                    grants::RESOURCE_SEARCH,
-                ),
-            )
+            && grants::launch_may_request_resource_search(&self.launch)
             && self.session.check_live().is_ok()
     }
 
