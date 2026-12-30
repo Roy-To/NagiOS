@@ -103,6 +103,9 @@ class Scenario:
         self.boots = 0
         self.data_identity: os.stat_result | None = None
 
+    def record_home_search_stage(self, stage: str) -> None:
+        self.info["Home search stage"] = stage
+
     def verify_data_identity(self) -> None:
         if self.data_identity is not None and not os.path.samestat(
             self.data_identity, self.data.lstat()
@@ -1910,12 +1913,13 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
     def notes_visible(frame: bytes) -> bool:
         return search_state_visible(frame, s.locale, "notes_enabled")
 
-    s.info["Home search stage"] = "open-home"
+    s.record_home_search_stage("open-home")
     keys("esc")
     open_home("home-launcher", "home-open")
+    s.record_home_search_stage("initial-search-results")
     search_home("initial", "initial")
     if control:
-        s.info["Home search stage"] = "verify-standard-home"
+        s.record_home_search_stage("verify-standard-home")
         for key, provider, old_query, new_query in (
             ("f7", "notes", QUERY, SECOND_PROFILE_QUERY),
             ("f8", "files", SECOND_PROFILE_QUERY, QUERY),
@@ -1954,7 +1958,7 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         capture("home-control-notes-open", "Notes displayed the saved fixture title and body",
                expected_frame=lambda frame: notes_document_visible(frame, s.locale))
         return
-    s.info["Home search stage"] = "verify-consent"
+    s.record_home_search_stage("verify-consent")
     for key, provider, caption, cancelled, phase in (
         ("f7", "notes", "Let Home search note titles?", home_visible, "notes_enabled"),
         ("f8", "files", "Let Home search file names?", notes_visible, "both_enabled"),
@@ -1977,7 +1981,7 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         open_home(f"home-{provider}-launcher", f"home-{provider}-reopened")
         search_home(provider, phase)
 
-    s.info["Home search stage"] = "open-destinations"
+    s.record_home_search_stage("open-destinations")
     for stage, role, observation in (
         ("note", "note", "Notes displayed the fixture title and body"),
         ("file", "file_preview", "Files displayed the fixture name and preview text"),
@@ -1999,7 +2003,7 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         ))
 
 
-    s.info["Home search stage"] = "verify-revocation"
+    s.record_home_search_stage("verify-revocation")
     keys("esc")
     open_home("home-before-revoke-launcher", "home-before-revoke-reopened")
     search_home("before-revoke", "both_enabled")
@@ -2018,7 +2022,7 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         search_home(stage, phase)
 
 
-    s.info["Home search stage"] = "verify-relogin"
+    s.record_home_search_stage("verify-relogin")
     # Close Search, then Home, before signing out with both grants enabled.
     keys("esc")
     guest.pause()
@@ -2030,11 +2034,13 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
     require_home_search_input_health(guest, "Home search Sign out launcher")
     guest.click_pointer()
     capture("home-signed-out", "Sign out returned to Unlock", expected_frame=is_unlock_screen)
+    s.record_home_search_stage("relogin-unlock")
     s.unlock(
         guest, "home-relogin-unlock",
         before_input=lambda: require_home_search_input_health(guest, "Home search relogin"),
     )
     open_home("home-relogin-launcher", "home-relogin-reopened")
+    s.record_home_search_stage("relogin-search-results")
     search_home("relogin", "after_relogin")
 
 
@@ -2074,7 +2080,7 @@ def require_home_search_stopped_guest(guest: Guest, observed: bytes, stage: str)
 def exercise_home_search_seeded_files(
     s: Scenario, private: Path, targets: tuple[str, str], *, control: bool = False,
 ) -> None:
-    s.info["Home search stage"] = "verify-files-fixtures"
+    s.record_home_search_stage("verify-files-fixtures")
     data = private / "data.raw"
     data_identity = data.lstat()
     if not stat.S_ISREG(data_identity.st_mode):
@@ -2143,7 +2149,7 @@ def exercise_home_search_seeded_files(
         ))
         check_input_health()
         exercise_home_search_prompt_targets(s, guest, control=control)
-        s.info["Home search stage"] = "finalize-guest"
+        s.record_home_search_stage("finalize-guest")
         observed = observe_home_search_serial_before_stop(guest, "Home search seeded Files")
     finally:
         guest.stop()
@@ -2160,14 +2166,19 @@ def exercise_home_search_seeded_files(
 HOME_SEARCH_STAGES = (
     "verify-manifest",
     "prepare-guest",
+    "save-notes-fixture",
+    "create-files-fixture",
     "seed-files",
     "verify-files-fixtures",
     "open-home",
+    "initial-search-results",
     "verify-standard-home",
     "verify-consent",
     "open-destinations",
     "verify-revocation",
     "verify-relogin",
+    "relogin-unlock",
+    "relogin-search-results",
     "finalize-guest",
 )
 
@@ -2200,14 +2211,14 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
     if s.locale != "en":
         raise FlowError("Home search setup uses the existing English Files search witnesses")
 
-    s.info["Home search stage"] = "verify-manifest"
+    s.record_home_search_stage("verify-manifest")
     try:
         mode = "control" if control else "search"
         s.info["Home search manifest sha256"] = require_bundle_home_manifest(s.bundle, mode)
     except subprocess.SubprocessError as error:
         raise FlowError("could not read the Home search package from System") from error
 
-    s.info["Home search stage"] = "prepare-guest"
+    s.record_home_search_stage("prepare-guest")
     guest = s.boot()
 
     def check_input_health() -> None:
@@ -2228,8 +2239,10 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
         s.unlock(guest, "unlock", before_input=check_input_health)
         keys("ret")
         capture("notes", "Notes opened")
+        s.record_home_search_stage("save-notes-fixture")
         s.note(guest, NOTE_TITLE, NOTE_BODY, first=True, before_input=check_input_health)
         capture("notes-saved", "Notes saved")
+        s.record_home_search_stage("create-files-fixture")
         keys("esc")
         guest.pause()
         next_app(guest, before_input=check_input_health)
@@ -2250,7 +2263,7 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
     require_home_search_stopped_guest(guest, observed, "Home search setup")
     s.info["Home search setup media"] = media
     s.verify_data_identity()
-    s.info["Home search stage"] = "seed-files"
+    s.record_home_search_stage("seed-files")
     with tempfile.TemporaryDirectory(prefix="home-search-setup-", dir=s.run) as private:
         copy = Path(private)
         seed_home_search_files(s.data, copy / "data.raw")

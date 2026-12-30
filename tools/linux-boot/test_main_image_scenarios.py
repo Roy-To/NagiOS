@@ -538,6 +538,27 @@ class FilesPublicResultTests(unittest.TestCase):
 
 
 class HomePublicResultTests(unittest.TestCase):
+    def test_home_open_and_initial_results_report_distinct_stages(self):
+        for screen, stage in (
+            ("home-open", "open-home"),
+            ("home-initial-results", "initial-search-results"),
+        ):
+            with self.subTest(screen=screen):
+                scenario = scenarios.Scenario(Path("bundle"), Path("output"), "en")
+                guest = Mock()
+                guest.run = Path("run")
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
+
+                def stop_at_screen(_guest, name, _description, **_kwargs):
+                    if name == screen:
+                        raise scenarios.FlowError("fixture screen did not appear")
+
+                with (patch.object(scenario, "shot", side_effect=stop_at_screen),
+                      self.assertRaisesRegex(scenarios.FlowError, "fixture screen did not appear")):
+                    scenarios.exercise_home_search_prompt_targets(scenario, guest)
+                self.assertEqual(scenario.info["Home search stage"], stage)
+
     def test_failure_progress_uses_only_fixed_stages_from_the_matching_run(self):
         scenario = "home-search-setup"
         raw = {
