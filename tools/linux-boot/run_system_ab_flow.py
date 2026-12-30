@@ -12,7 +12,8 @@ from uuid import UUID
 
 from build_system_ab_pair import SystemPair, build_pair
 from run_system_ab_guest import (
-    GuestExitedBeforeReady, GuestReadinessTimeout, GuestStartupFailure, observe_guest,
+    GuestExitAfterReady, GuestExitedBeforeReady, GuestReadinessTimeout, GuestStartupFailure,
+    observe_guest,
 )
 from system_ab_update import SystemUpdate
 
@@ -43,6 +44,8 @@ def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: s
         reason = error.reason
     elif isinstance(error, GuestExitedBeforeReady):
         reason = "exit-before-readiness"
+    elif isinstance(error, GuestExitAfterReady):
+        reason = "exit-after-readiness"
     elif isinstance(error, GuestReadinessTimeout):
         reason = "readiness-timeout"
     else:

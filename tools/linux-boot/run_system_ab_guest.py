@@ -45,6 +45,10 @@ class GuestExitedBeforeReady(RuntimeError):
     """QEMU exited before a complete readiness line."""
 
 
+class GuestExitAfterReady(RuntimeError):
+    """QEMU did not return a successful status after readiness."""
+
+
 class GuestReadinessTimeout(TimeoutError):
     """The guest did not report readiness by the deadline."""
 
@@ -151,9 +155,12 @@ def observe_guest(
                 failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
         exit_code = reap_guest(process)
-    reject_startup_failure(serial.read_text(encoding="utf-8", errors="replace"))
+    content = serial.read_text(encoding="utf-8", errors="replace")
+    reject_startup_failure(content)
     if exit_code != 0:
-        raise RuntimeError("System trial QEMU did not exit successfully after readiness")
+        failure = GuestExitAfterReady("System trial QEMU did not exit successfully after readiness")
+        add_checkpoint(failure, content)
+        raise failure
     if commit_ready and plan.attempt is not None:
         return BootHealth(plan.bundle, plan.attempt)
     return None

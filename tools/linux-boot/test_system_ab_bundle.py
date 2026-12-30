@@ -14,7 +14,7 @@ from build_main_image import (
 from build_system_ab_pair import build_pair, check_shared_system_packages, shared_app_inputs
 from main_image_evidence import BUNDLE_FILES, evidence
 from run_system_ab_flow import WITNESS, WITNESS_PATH, run_pair
-from run_system_ab_guest import GuestStartupFailure, wait_for_ready
+from run_system_ab_guest import DESKTOP_READY, GuestStartupFailure, observe_guest, wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
 from system_ab_update import BootHealth, SystemUpdate
@@ -208,6 +208,43 @@ class SystemABBundleTest(unittest.TestCase):
                 "reason": "pid1:package-store-restore",
                 "last_pid1_checkpoint": "devtmpfs-mounted",
             },
+        })
+
+        post_ready_data = self.root / "post-ready-data.raw"
+        shutil.copyfile(pair.a / "data-template.raw", post_ready_data)
+        attempted.clear()
+        stopped = Mock()
+        stopped.poll.return_value = None
+        stopped.wait.return_value = 7
+
+        def launch_trial(_argv, *, cwd, **_options):
+            (cwd / "serial.log").write_text(
+                "nagi-init: boot service package verified generation=fixture detail\n"
+                f"{DESKTOP_READY}\n", encoding="utf-8",
+            )
+            return stopped
+
+        def fail_after_ready(plan, directory, *, commit_ready):
+            attempted.append((plan.bundle.slot, commit_ready))
+            if plan.attempt is not None:
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch_trial):
+                    return observe_guest(plan, directory, commit_ready=commit_ready)
+            return observe(plan, directory, commit_ready=commit_ready)
+
+        post_ready_run = self.root / "post-ready-run"
+        with patch("run_system_ab_flow.observe_guest", side_effect=fail_after_ready):
+            with self.assertRaisesRegex(RuntimeError, "QEMU did not exit successfully"):
+                run_pair(replace(pair, data=post_ready_data), post_ready_run)
+        stopped.wait.assert_called_once_with(timeout=20)
+        self.assertEqual(attempted, [("A", True), ("B", False)])
+        post_ready_text = (post_ready_run / "failure.json").read_text()
+        self.assertNotIn("fixture detail", post_ready_text)
+        post_ready_receipt = json.loads(post_ready_text)
+        self.assertEqual(post_ready_receipt["boots"], [receipt["boots"][0]])
+        self.assertEqual(post_ready_receipt["failure"], {
+            "phase": "unconfirmed-b",
+            "reason": "exit-after-readiness",
+            "last_pid1_checkpoint": "boot-service-verified",
         })
 
         for label, failure in (("timeout", TimeoutError("readiness deadline")),
