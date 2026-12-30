@@ -727,6 +727,35 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertFalse((output / "data.raw").exists())
         self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
+    def test_recording_does_not_publish_a_partial_result(self):
+        identity = self.check()
+        output = self.bundle / "partial-result"
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        original_write_text = Path.write_text
+
+        def fail_result_write(path, content, *args, **kwargs):
+            if path.name == "result.json":
+                original_write_text(path, content[:8], *args, **kwargs)
+                raise OSError("synthetic partial receipt write")
+            return original_write_text(path, content, *args, **kwargs)
+
+        with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+            local_ai, "DevelopmentGuest",
+        ) as guest, patch.object(
+            local_ai, "query_block_devices", side_effect=ValueError("synthetic device failure"),
+        ), patch.object(Path, "write_text", fail_result_write):
+            with self.assertRaisesRegex(OSError, "synthetic partial receipt write"):
+                local_ai.run_recording(self.bundle, output, identity)
+
+        guest.return_value.stop.assert_called_once()
+        self.assertFalse((output / "data.raw").exists())
+        self.assertFalse((output / "result.json").exists())
+        self.assertEqual(list(output.glob(".receipt-*")), [])
+
     def test_recording_keeps_the_primary_error_when_cleanup_also_fails(self):
         identity = self.check()
         env = {
