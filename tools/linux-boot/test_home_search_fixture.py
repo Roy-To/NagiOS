@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from home_search_fixture import DIRECTORY, FILE_BODIES, seed_home_search_files
 from main_image_data import DataError, read_data_tree
@@ -74,6 +75,28 @@ class HomeSearchFixtureTest(unittest.TestCase):
         before = self.digest()
         with self.assertRaisesRegex(DataError, "preview fixture already exists"):
             seed_home_search_files(self.source, self.output)
+        self.assertEqual(self.digest(), before)
+        self.assertFalse(self.output.exists())
+
+    def test_a_failed_second_write_leaves_input_and_output_untouched(self):
+        self.image()
+        before = self.digest()
+        writes = []
+
+        def fail_second_write(image, *commands, write=False):
+            if write:
+                writes.append(commands[0])
+                if len(writes) == 2:
+                    preview = next(path for path in FILE_BODIES if "/" not in path)
+                    contents = debugfs(image, f"cat /{self.relative_root}/{preview}")
+                    self.assertIn(FILE_BODIES[preview].decode("ascii"), contents)
+                    raise DataError("second fixture write failed")
+            return debugfs(image, *commands, write=write)
+
+        with patch("home_search_fixture.debugfs", side_effect=fail_second_write):
+            with self.assertRaisesRegex(DataError, "second fixture write failed"):
+                seed_home_search_files(self.source, self.output)
+        self.assertEqual(len(writes), 2)
         self.assertEqual(self.digest(), before)
         self.assertFalse(self.output.exists())
 
