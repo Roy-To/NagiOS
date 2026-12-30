@@ -3,11 +3,13 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 
-from home_search_destinations import notes_document_visible
+from home_search_destinations import files_first_page_visible, files_preview_visible, notes_document_visible
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
@@ -111,14 +113,33 @@ def require_system_home_manifest(bundle, expected, mode):
     raise ValueError(f"{mode} System Home package manifest differs from the expected signed XAPP input")
 
 
+def read_capture(path: Path, label: str) -> bytes:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"expected a regular {label} capture")
+        frame = stream.read(MAX_CAPTURE_BYTES + 1)
+    if len(frame) > MAX_CAPTURE_BYTES:
+        raise ValueError(f"{label} capture exceeds the size limit")
+    return frame
+
+
 def verify_notes_captures(reference: Path, from_home: Path, locale: str) -> None:
     if reference.samefile(from_home):
         raise ValueError("expected separate Notes captures")
     for path in (reference, from_home):
-        with path.open("rb") as stream:
-            frame = stream.read(MAX_CAPTURE_BYTES + 1)
-        if len(frame) > MAX_CAPTURE_BYTES or not notes_document_visible(frame, locale):
+        if not notes_document_visible(read_capture(path, "Notes"), locale):
             raise ValueError("Notes capture does not show the fixed document")
+
+
+def verify_files_captures(preview: Path, first_page: Path, locale: str) -> None:
+    if preview.samefile(first_page):
+        raise ValueError("expected separate Files captures")
+    for path, kind, matches in (
+        (preview, "preview", files_preview_visible),
+        (first_page, "first page", files_first_page_visible),
+    ):
+        if not matches(read_capture(path, f"Files {kind}"), locale):
+            raise ValueError(f"Files {kind} capture does not show the fixed destination")
 
 
 def main():
@@ -131,6 +152,10 @@ def main():
                         help="private Notes capture after ordinary reopen")
     parser.add_argument("--notes-from-home", type=Path, required=True,
                         help="private Notes capture after selecting the Home result")
+    parser.add_argument("--files-preview", type=Path, required=True,
+                        help="private Files capture after selecting the file result")
+    parser.add_argument("--files-first-page", type=Path, required=True,
+                        help="private Files capture after selecting the folder result")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -151,7 +176,9 @@ def main():
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
     receipt = complete(reports, identities, manifests)
     verify_notes_captures(args.notes_reference, args.notes_from_home, receipt["locale"])
+    verify_files_captures(args.files_preview, args.files_first_page, receipt["locale"])
     receipt["notes_display_match"] = True
+    receipt["files_display_match"] = {"preview": True, "first_page": True}
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)
         stream.write("\n")

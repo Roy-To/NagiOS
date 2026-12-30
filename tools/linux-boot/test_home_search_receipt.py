@@ -1,4 +1,5 @@
 import copy
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 
 from build_main_image import newc
-from home_search_frames import CANVAS, PRIMARY, SURFACE
+from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE
 from home_search_receipt import complete
 from test_home_search_destinations import synthetic_frame
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_PACKAGES
@@ -144,8 +145,22 @@ class HomeSearchReceiptTest(unittest.TestCase):
             frame = synthetic_frame(heading, title, body)
             reference.write_bytes(frame)
             opened.write_bytes(frame)
+            preview = root / "files-preview.ppm"
+            page = root / "files-first-page.ppm"
+            preview_frame = synthetic_frame(
+                (6, 122, "プレビュー", SECONDARY, CANVAS, 308),
+                (6, 134, "crosscheck.txt", SECONDARY, CANVAS, 308),
+                (6, 146, "Home file preview fixture", SECONDARY, CANVAS, 308),
+            )
+            page_frame = synthetic_frame(
+                (5, 2, "ホーム - crosscheck-dir", SECONDARY, CANVAS, 310),
+                (94, 44, "F: page1.txt", PRIMARY, SURFACE, 118),
+            )
+            preview.write_bytes(preview_frame)
+            page.write_bytes(page_frame)
             command = [sys.executable, "-B", str(script), "--source", source, "--output", str(output),
-                       "--notes-reference", str(reference), "--notes-from-home", str(opened)]
+                       "--notes-reference", str(reference), "--notes-from-home", str(opened),
+                       "--files-preview", str(preview), "--files-first-page", str(page)]
             for mode, filename in (("search", "org.nagi.home.search-dev.manifest"),
                                    ("control", "org.nagi.home.manifest")):
                 bundle = root / mode
@@ -185,6 +200,29 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertEqual(receipt["init_sha256"]["search"], reports["search"]["artifacts"]["init"])
 
             self.assertTrue(receipt["notes_display_match"])
+            self.assertEqual(receipt["files_display_match"], {"preview": True, "first_page": True})
+            command[command.index("--output") + 1] = str(root / "bad-files.json")
+            for path, wrong, right, kind in (
+                (preview, page_frame, preview_frame, "preview"),
+                (page, preview_frame, page_frame, "first page"),
+            ):
+                with self.subTest(kind=kind):
+                    path.write_bytes(wrong)
+                    invalid = subprocess.run(command, capture_output=True, text=True)
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertIn(f"Files {kind} capture does not show the fixed destination", invalid.stderr)
+                    self.assertFalse((root / "bad-files.json").exists())
+                    path.write_bytes(right)
+
+            page.unlink()
+            os.mkfifo(page)
+            invalid = subprocess.run(command, capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("expected a regular Files first page capture", invalid.stderr)
+            self.assertFalse((root / "bad-files.json").exists())
+            page.unlink()
+            page.write_bytes(page_frame)
+
             command[command.index("--output") + 1] = str(root / "bad-captures.json")
             for captured in (reference, opened):
                 with self.subTest(captured=captured.name):
