@@ -28,6 +28,25 @@ class M21SdkLinuxProductWorkflowTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertTrue(expected <= event_paths(source, event))
 
+    def test_boot_dependencies_trigger_pr_and_main_push(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        expected = {
+            "tools/linux-boot/boot_acceptance.py",
+            "tools/linux-boot/build_dev_service_cpio.py",
+            "tools/linux-boot/main_image_data.py",
+            "tools/linux-boot/prepare.py",
+            "tools/linux-boot/release_system_image.py",
+            "tools/linux-boot/run_qemu_child.py",
+            "tools/linux-boot/task24_recovery_serials.py",
+            "tools/linux-boot/task24_release_gate.py",
+            "tools/linux-boot/task24_rfb_automatic.py",
+            "tools/linux-boot/task24_rfb_input.py",
+            "tools/linux-boot/test_pinned_candidate_receipt.py",
+        }
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertEqual(expected - event_paths(source, event), set())
+
 
 if __name__ == "__main__":
     unittest.main()
