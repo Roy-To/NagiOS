@@ -428,6 +428,212 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(guest.ppm_frame.call_count, 2)
         self.assertFalse((self.bundle / "question.ppm").exists())
 
+    def test_home_answer_read_does_not_accept_a_guest_that_exits_during_the_read(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        answer = b"NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+
+        def read_serial(*_args):
+            guest.process.poll.return_value = 0
+            return answer
+
+        with patch.object(local_ai, "read_bounded", side_effect=read_serial):
+            with self.assertRaisesRegex(ValueError, "guest exited while waiting for the Home answer"):
+                local_ai.wait_home_answer(guest, 1)
+
+
+    def test_home_capture_and_reply_must_be_observed_before_their_deadline(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.lines.return_value = []
+        guest.ppm_frame.return_value = b"matching frame"
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text("NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n")
+
+        polls = (
+            (lambda: local_ai.wait_home_capture(guest, lambda _: True, 5), b"matching frame",
+             "Home capture did not reach"),
+            (lambda: local_ai.wait_home_answer(guest, 5), guest.serial.read_bytes(), "Home answer was not recorded"),
+        )
+        for observe, expected, error in polls:
+            for observed_at in (4.9, 5.0, 5.1):
+                with self.subTest(operation=error, observed_at=observed_at), patch.object(
+                    local_ai.time, "monotonic", side_effect=[0.0, 1.0, observed_at],
+                ):
+                    if observed_at < 5.0:
+                        self.assertEqual(observe(), expected)
+                    else:
+                        with self.assertRaisesRegex(ValueError, error):
+                            observe()
+
+
+    def test_registration_and_unlock_stop_before_keyboard_input_on_guest_failure(self):
+        for phase, failure in (
+            ("language", "Kernel panic - not syncing: synthetic"),
+            ("create-account", "Out of memory: Killed process"),
+            ("create-account-filled", "Out of memory: Killed process"),
+            ("unlock", "Out of memory: Killed process"),
+            ("unlock", "exit during serial read"),
+            ("unlock", None),
+        ):
+            with self.subTest(phase=phase, failure=failure):
+                guest = object.__new__(local_ai.DevelopmentGuest)
+                guest.process = Mock()
+                guest.process.poll.return_value = None
+                guest.serial = self.bundle / "serial.log"
+                guest.serial.write_text("")
+                guest.wait_for = Mock()
+                guest.pause = Mock()
+                flow = local_ai.Flow(self.bundle, self.bundle, "en")
+                flow.password = "test"
+                sent_at_capture = None
+
+                def capture(path, *, require_stable):
+                    nonlocal sent_at_capture
+                    if path.stem.split("-", 1)[1] == phase:
+                        sent_at_capture = transport.call_count
+                        if failure and failure != "exit during serial read":
+                            guest.serial.write_text(failure)
+                    return b"synthetic frame"
+
+                def read_serial():
+                    if sent_at_capture is not None and failure == "exit during serial read":
+                        guest.process.poll.return_value = 0
+                    return local_ai.Guest.lines(guest)
+
+                guest.settle = Mock(side_effect=capture)
+                guest.lines = read_serial
+                with patch.object(local_ai.Guest, "keys", autospec=True) as transport:
+                    if failure:
+                        reason = "guest exited" if failure == "exit during serial read" else "guest failure"
+                        with self.assertRaisesRegex(ValueError, reason + " before E-4 keyboard input"):
+                            flow.register_and_unlock(guest)
+                        self.assertIsNotNone(sent_at_capture)
+                        self.assertEqual(transport.call_count, sent_at_capture)
+                    else:
+                        flow.register_and_unlock(guest)
+                        self.assertEqual(transport.call_count, sent_at_capture + len(flow.password) + 1)
+                        transport.assert_called_with(guest, "ret")
+
+
+    def test_typing_checks_health_between_keys(self):
+        for failure in ("guest failure", "guest exited", None):
+            with self.subTest(failure=failure):
+                guest = object.__new__(local_ai.DevelopmentGuest)
+                guest.process = Mock()
+                guest.process.poll.return_value = None
+                guest.serial = self.bundle / "serial.log"
+                guest.serial.write_text("")
+                guest.socket = self.bundle / "qmp.sock"
+                sent = []
+
+                def send_key(socket, command, timeout, *, arguments):
+                    self.assertEqual(command, "send-key")
+                    sent.append(arguments["keys"][0]["data"])
+                    if failure == "guest failure":
+                        guest.serial.write_text("Out of memory: Killed process")
+                    elif failure == "guest exited":
+                        guest.process.poll.return_value = 0
+
+                with patch("run_main_image_flow.qmp_command", side_effect=send_key), patch(
+                    "run_main_image_flow.time.sleep"
+                ):
+                    if failure is None:
+                        guest.type("abc")
+                        self.assertEqual(sent, ["a", "b", "c"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, failure + " before E-4 keyboard input"):
+                            guest.type("abc")
+                        self.assertEqual(sent, ["a"])
+
+    def test_home_tile_click_checks_health_after_desktop_capture(self):
+        for failure in ("OOM", "exit", None):
+            with self.subTest(failure=failure):
+                guest = object.__new__(local_ai.DevelopmentGuest)
+                guest.run = self.bundle
+                guest.process = Mock()
+                guest.process.poll.return_value = None
+                guest.serial = self.bundle / "serial.log"
+                guest.serial.write_text("")
+                guest.move_pointer = Mock()
+                flow = local_ai.Flow(self.bundle, self.bundle, "en", pointer_launch=True)
+
+                def capture(*args, **kwargs):
+                    if failure == "OOM":
+                        guest.serial.write_text("Out of memory: Killed process")
+                    return b"synthetic frame"
+
+                def read_serial():
+                    if failure == "exit":
+                        guest.process.poll.return_value = 0
+                    return local_ai.Guest.lines(guest)
+
+                guest.settle = Mock(side_effect=capture)
+                guest.lines = read_serial
+                with patch.object(local_ai.Guest, "click_pointer", autospec=True) as transport:
+                    if failure:
+                        reason = "guest failure" if failure == "OOM" else "guest exited"
+                        with self.assertRaisesRegex(ValueError, reason + " before E-4 pointer click"):
+                            flow.open_app(guest, "home")
+                        transport.assert_not_called()
+                    else:
+                        flow.open_app(guest, "home")
+                        transport.assert_called_once_with(guest)
+                guest.move_pointer.assert_called_once()
+                guest.settle.assert_called_once()
+
+
+    def test_failure_while_reading_a_matching_home_frame_blocks_input(self):
+        for failed_capture in (2, 3):
+            for exited in (False, True):
+                with self.subTest(failed_capture=failed_capture, exited=exited):
+                    guest, flow = Mock(), Mock()
+                    guest.process.poll.return_value = None
+                    guest.lines.return_value = []
+                    frames = iter((b"ordinary Home", home_capture(prompt_x=None), home_capture()))
+
+                    def read_frame():
+                        frame = next(frames)
+                        if guest.ppm_frame.call_count == failed_capture:
+                            if exited:
+                                guest.process.poll.return_value = -9
+                            else:
+                                guest.lines.return_value = ["Out of memory: Killed process"]
+                        return frame
+
+                    guest.ppm_frame.side_effect = read_frame
+                    with patch.object(local_ai, "home_footer_point", return_value=(156, 190)):
+                        detail = "guest exited" if exited else "guest failure"
+                        with self.assertRaisesRegex(ValueError, f"{detail} during Home capture"):
+                            local_ai.record_home(guest, flow, self.bundle)
+
+                    guest.keys.assert_called_once_with("q")
+                    self.assertEqual(guest.type.call_count, int(failed_capture == 3))
+                    self.assertFalse((self.bundle / "question.ppm").exists())
+
+
+    def test_matching_home_frame_requires_guest_alive_after_serial_read(self):
+        for serial_failure in (False, True):
+            with self.subTest(serial_failure=serial_failure):
+                guest = Mock()
+                guest.process.poll.return_value = None
+                guest.ppm_frame.return_value = b"matching frame"
+
+                def read_serial():
+                    if guest.ppm_frame.called:
+                        guest.process.poll.return_value = 0
+                        if serial_failure:
+                            return ["Out of memory: Killed process"]
+                    return []
+
+                guest.lines.side_effect = read_serial
+                detail = "guest failure" if serial_failure else "guest exited"
+                with self.assertRaisesRegex(ValueError, f"{detail} during Home capture"):
+                    local_ai.wait_home_capture(guest, lambda frame: frame == b"matching frame")
+                guest.ppm_frame.assert_called_once()
+
+
     def test_recording_runs_once_and_reaps_after_failure(self):
         identity = self.check()
         output = self.bundle / "recording"

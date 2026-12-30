@@ -269,6 +269,8 @@ def require_healthy_home_guest(guest, context):
     lines = guest.lines()
     if guest_failed("\n".join(lines)):
         raise ValueError(f"guest failure {context}")
+    if guest.process.poll() is not None:
+        raise ValueError(f"guest exited {context}")
     return lines
 
 
@@ -278,6 +280,9 @@ def wait_home_capture(guest, accept, timeout=20):
         require_healthy_home_guest(guest, "during Home capture")
         frame = guest.ppm_frame()
         if accept(frame):
+            require_healthy_home_guest(guest, "during Home capture")
+            if time.monotonic() >= deadline:
+                break
             return frame
         time.sleep(0.2)
     raise ValueError("Home capture did not reach the expected screen before the deadline")
@@ -320,6 +325,10 @@ def wait_home_answer(guest, timeout):
         if "cancelled" in outcomes:
             raise ValueError("Home request cancelled")
         if "answer_written" in outcomes:
+            if guest.process.poll() is not None:
+                raise ValueError("guest exited while waiting for the Home answer")
+            if time.monotonic() >= deadline:
+                break
             return observed
         time.sleep(0.2)
     raise ValueError("Home answer was not recorded before the deadline")
@@ -407,6 +416,15 @@ def inspect_recording(path, identity, *, observed_serial=None):
 class DevelopmentGuest(Guest):
     def launch_argv(self, bundle):
         return development_argv(bundle)
+
+    def keys(self, *names: str) -> None:
+        for name in names:
+            require_healthy_home_guest(self, "before E-4 keyboard input")
+            super().keys(name)
+
+    def click_pointer(self) -> None:
+        require_healthy_home_guest(self, "before E-4 pointer click")
+        super().click_pointer()
 
 
 def require_actions_dispatch(source, environ):
