@@ -26,6 +26,7 @@ from task24_rfb_automatic import l9_surface_pixels
 
 MAX_CPIO_BYTES = 128 * 1024 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
 HOME_CANVAS = b"\xf3\xf7\xf7"
 HOME_TEXT = b"\x19\x25\x2b"
 EMPTY_BODY = HOME_CANVAS * (304 * 86)
@@ -299,7 +300,7 @@ def record_home(guest, flow, output, *, answer_timeout=180):
 def inspect_recording(path, identity):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
     serial_text = serial.decode(errors="replace")
-    if any(marker in serial_text for marker in FAILURE_MARKERS):
+    if any(marker in serial_text for marker in FAILURE_MARKERS) or OOM.search(serial_text):
         raise ValueError("guest failure in final serial")
     names = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
     frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in names}

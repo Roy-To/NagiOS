@@ -369,6 +369,7 @@ class LocalAiRunTests(unittest.TestCase):
             ("missing-count", None, ""),
             ("kernel-panic", 5, "Kernel panic - not syncing: synthetic"),
             ("pid1-failure", 5, "nagi-init: startup failed"),
+            ("guest-oom", 5, "Out of memory: Killed process"),
         )
         for name, token_count, final_line in cases:
             with self.subTest(name=name):
