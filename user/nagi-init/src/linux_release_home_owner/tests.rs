@@ -752,6 +752,35 @@ fn a_rejected_provider_result_does_not_break_app_open() {
     );
 }
 
+#[test]
+fn missing_local_ai_leaves_files_available_on_the_same_home_channel() {
+    use nagi_home_owner_channel::LocalAiOperation;
+
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(HomeOperation::LocalAi(LocalAiOperation::Start {
+            prompt: "test question".into(),
+        })),
+        HomeResult::LocalAi(LocalAiResult::Unavailable),
+    );
+    assert!(fixture.choice.question().is_none());
+    assert_eq!(
+        fixture.call(HomeOperation::ListApps),
+        HomeResult::Apps { apps: apps() },
+    );
+
+    fixture.send(open("org.nagi.files"));
+    let (number, destination) = fixture.question();
+    assert_eq!(destination, Destination::App("org.nagi.files".into()));
+    fixture
+        .choice
+        .answer(number, Some(Shell::Files), Instant::now());
+    assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenAccepted));
+    assert!(fixture.answering_result().is_ok());
+    assert_eq!(fixture.choice.take(Some(0)), Some(Shell::Files));
+    assert_eq!(fixture.choice.take(Some(0)), None);
+}
+
 // Opening an app.
 
 /// U-1: Home may close its screen and exit as soon as it read the answer.
