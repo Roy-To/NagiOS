@@ -23,7 +23,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
 PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
@@ -433,12 +433,16 @@ class FilesInodeView:
 
 def read_files_volume_id(image: Path) -> bytes:
     with image.open("rb") as stream:
-        stream.seek(1024)
-        superblock = stream.read(0x78)
+        return read_ext4_uuid(stream, "Files readback")
+
+
+def read_ext4_uuid(stream: BinaryIO, context: str) -> bytes:
+    stream.seek(1024)
+    superblock = stream.read(0x78)
     filesystem_uuid = superblock[0x68:0x78]
     if (superblock[0x38:0x3a] != b"\x53\xef"
             or len(filesystem_uuid) != 16 or not any(filesystem_uuid)):
-        raise DataError("Files readback requires a valid ext4 identity")
+        raise DataError(f"{context} requires a valid ext4 identity")
     return filesystem_uuid
 
 

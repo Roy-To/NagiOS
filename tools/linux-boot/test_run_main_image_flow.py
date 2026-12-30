@@ -649,11 +649,14 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(flow.FlowError, "owner binding changed"):
                     flow.profile_settings_receipt(saved, reopened, "ja")
 
-    def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
+    def settings_data_result(self, *, stopped_readback=None, final_readback=None, uuid=b"1" * 16):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / "data-template.raw"
-            template.write_bytes(b"synthetic development Data")
+            superblock = bytearray(0x78)
+            superblock[0x38:0x3a] = b"\x53\xef"
+            superblock[0x68:] = uuid
+            template.write_bytes(bytes(1024) + superblock + bytes(64 * 1024))
             source = "a" * 40
             pins = dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)
             pins["data-template.raw"] = flow.hashlib.sha256(template.read_bytes()).hexdigest()
@@ -663,20 +666,61 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                                         (b"fixture owner binding",))
             persisted = {"notes": True, "calendar": True, "files": True}
 
-            def replace_after_read(data):
-                replacement = data.with_name("replacement.raw")
-                replacement.write_bytes(data.read_bytes())
-                replacement.replace(data)
+            def read_settings(data):
+                if stopped_readback:
+                    stopped_readback(data)
+                return readback
+
+            def read_saved_text(data):
+                if final_readback:
+                    final_readback(data)
                 return persisted
 
-            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest"), \
+            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest") as guest, \
                  patch.object(report, "first_boot"), patch.object(report, "second_boot", return_value=persisted), \
-                 patch.object(flow, "read_profile_settings", return_value=readback), \
-                 patch.object(flow, "saved_text", side_effect=replace_after_read):
+                 patch.object(flow, "read_profile_settings", side_effect=read_settings), \
+                 patch.object(flow, "saved_text", side_effect=read_saved_text):
                 result = report.run()
-            self.assertFalse(result["passed"])
-            self.assertIn("original Data copy was replaced", result["error"])
-            self.assertNotIn("profile_settings", result)
+            return result, guest.call_count
+
+    def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
+        def replace_after_read(data):
+            replacement = data.with_name("replacement.raw")
+            replacement.write_bytes(data.read_bytes())
+            replacement.replace(data)
+
+        result, boots = self.settings_data_result(final_readback=replace_after_read)
+        self.assertEqual(boots, 2)
+        self.assertFalse(result["passed"])
+        self.assertIn("original Data copy was replaced", result["error"])
+        self.assertNotIn("profile_settings", result)
+
+    def test_profile_result_keeps_the_pinned_data_uuid(self):
+        result, boots = self.settings_data_result()
+        self.assertEqual(boots, 2)
+        self.assertTrue(result["passed"], result.get("error"))
+        self.assertTrue(result["profile_settings"]["same_data_reboot"])
+
+    def test_profile_result_rejects_an_invalid_initial_data_uuid_before_boot(self):
+        result, boots = self.settings_data_result(uuid=bytes(16))
+        self.assertEqual(boots, 0)
+        self.assertFalse(result["passed"])
+        self.assertIn("valid ext4 identity", result["error"])
+        self.assertNotIn("profile_settings", result)
+
+    def test_profile_result_rejects_an_in_place_data_uuid_change(self):
+        def change_uuid(data):
+            with data.open("r+b") as stream:
+                stream.seek(1024 + 0x68)
+                stream.write(b"2" * 16)
+
+        for phase, expected_boots in (("stopped_readback", 1), ("final_readback", 2)):
+            with self.subTest(phase=phase):
+                result, boots = self.settings_data_result(**{phase: change_uuid})
+                self.assertEqual(boots, expected_boots)
+                self.assertFalse(result["passed"])
+                self.assertIn("Settings Data filesystem UUID changed", result["error"])
+                self.assertNotIn("profile_settings", result)
 
     def test_settings_readback_requires_the_separate_object_reservation(self):
         with tempfile.TemporaryDirectory() as directory:

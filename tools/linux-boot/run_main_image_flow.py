@@ -32,7 +32,7 @@ from main_image_evidence import (
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
     require_profile_settings,
 )
-from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
+from main_image_data import DataError, SettingsReadback, read_data, read_ext4_uuid, read_profile_settings
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
@@ -894,7 +894,6 @@ class Flow:
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
-        data_identity = None
         data_handle = None
         boot_media = {}
         try:
@@ -911,13 +910,22 @@ class Flow:
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
             # Keep the original open so its inode cannot be recycled while
-            # the guest and the stopped-image readers use its path.
-            data_handle = data.open("rb")
+            # the guest and the stopped-image readers use its path. Read
+            # without buffering so UUID checks see writes since the last boot.
+            data_handle = data.open("rb", buffering=0)
             digest = hashlib.file_digest(data_handle, "sha256").hexdigest()
-            if self.inventory_inputs is not None or self.profile_settings:
-                data_identity = os.fstat(data_handle.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
+            data_identity = (os.fstat(data_handle.fileno())
+                             if self.inventory_inputs is not None or self.profile_settings else None)
+            settings_uuid = read_ext4_uuid(data_handle, "Settings readback") if self.profile_settings else None
+
+            def verify_data_copy() -> None:
+                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                    raise DataError("the original Data copy was replaced")
+                if settings_uuid is not None and read_ext4_uuid(data_handle, "Settings readback") != settings_uuid:
+                    raise DataError("Settings Data filesystem UUID changed")
+
             if self.bootstrap_recovery:
                 if self.inventory_inputs is None:
                     raise ValueError("bootstrap recovery requires package inventory readback")
@@ -928,8 +936,7 @@ class Flow:
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
-                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                    raise DataError("the original Data copy was replaced")
+                verify_data_copy()
                 guest = Guest(self.bundle, run, boot)
                 try:
                     if self.include_home:
@@ -944,10 +951,10 @@ class Flow:
                     raise
                 else:
                     guest.stop()
-                    if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                        raise DataError("the original Data copy was replaced")
+                    verify_data_copy()
                     if self.profile_settings:
                         settings_readbacks.append(read_profile_settings(data))
+                        verify_data_copy()
                     if self.inventory_inputs is not None:
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
@@ -982,8 +989,7 @@ class Flow:
                 **{f"stored_{name}": value for name, value in result["saved_text"].items()},
             }
             require_guest_check({**result, "passed": True}, identity)
-            if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                raise DataError("the original Data copy was replaced")
+            verify_data_copy()
             if self.profile_settings:
                 saved, reopened = settings_readbacks
                 result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
