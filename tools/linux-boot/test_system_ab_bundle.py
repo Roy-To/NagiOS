@@ -254,9 +254,14 @@ class SystemABBundleTest(unittest.TestCase):
                 (cwd / "serial.log").write_text(serial, encoding="utf-8")
                 return process
 
-            with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
-                return observe_guest(plan, directory, commit_ready=commit_ready,
-                                     projected_trial=projected_trial)
+            with (
+                patch("run_system_ab_guest.subprocess.Popen", side_effect=launch),
+                patch("run_system_ab_guest.qmp_command") as quit_command,
+            ):
+                health = observe_guest(plan, directory, commit_ready=commit_ready,
+                                       projected_trial=projected_trial)
+                quit_command.assert_called_once_with(directory / "qmp.sock", "quit", 5)
+                return health
 
         pristine = self.root / "trial-pristine.raw"
         shutil.copyfile(pair.data, pristine)
