@@ -15,6 +15,12 @@ from system_ab_trial_boot import ProjectedTrialBoot
 from system_ab_update import BootHealth, BootPlan
 
 
+def qmp_socket_from_launch(launch):
+    argv = launch.args[0]
+    endpoint = argv[argv.index("-qmp") + 1]
+    return launch.kwargs["cwd"] / endpoint.removeprefix("unix:").split(",", 1)[0]
+
+
 class SystemABGuestTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -42,7 +48,7 @@ class SystemABGuestTest(unittest.TestCase):
         with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
             result = observe_guest(self.plan, self.root / "new-boot")
             self.assertEqual(result, BootHealth(self.plan.bundle, self.plan.attempt))
-            self.quit_command.assert_called_once_with(self.root / "new-boot" / "qmp.sock", "quit", 5)
+            self.quit_command.assert_called_once_with(qmp_socket_from_launch(starter.call_args), "quit", 5)
             process.terminate.assert_not_called()
             with self.assertRaises(FileExistsError):
                 observe_guest(self.plan, self.root / "new-boot")
@@ -343,10 +349,10 @@ class SystemABGuestTest(unittest.TestCase):
                     return 0
 
                 process.wait.side_effect = finish
-                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
                     with self.assertRaisesRegex(GuestStartupFailure, "startup failure"):
                         observe_guest(self.plan, directory)
-                self.quit_command.assert_called_with(directory / "qmp.sock", "quit", 5)
+                self.quit_command.assert_called_with(qmp_socket_from_launch(starter.call_args), "quit", 5)
                 process.terminate.assert_not_called()
                 process.wait.assert_called_once_with(timeout=20)
 
@@ -380,10 +386,10 @@ class SystemABGuestTest(unittest.TestCase):
             return process
 
         self.quit_command.side_effect = ConnectionRefusedError
-        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
             with self.assertRaisesRegex(RuntimeError, "did not acknowledge the requested stop"):
                 observe_guest(self.plan, directory)
-        self.quit_command.assert_called_once_with(directory / "qmp.sock", "quit", 5)
+        self.quit_command.assert_called_once_with(qmp_socket_from_launch(starter.call_args), "quit", 5)
 
     def test_unsuccessful_exit_after_readiness_prevents_health_confirmation(self):
         for label, returncode, wait_results in (
