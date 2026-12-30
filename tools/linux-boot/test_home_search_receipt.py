@@ -353,6 +353,37 @@ class HomeSearchReceiptTest(unittest.TestCase):
                              reports["search"]["destination_sha256"])
             pointer_output.unlink()
 
+            relogin.write_bytes(relogin_frame)
+            reports["search"]["search_state_sha256"] = search_state_digests
+            reports["search"]["profile_search_sha256"] = write_profile_search_captures(
+                search_state_dir, "ja",
+            )
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            full_command = pointer_command + [
+                "--require-full-captures", "--search-state-captures", str(search_state_dir),
+                "--profile-search-captures", str(search_state_dir),
+            ]
+            accepted = subprocess.run(full_command, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            full_receipt = json.loads(pointer_output.read_text())
+            for field in ("pre_click_sha256", "destination_sha256",
+                          "search_state_sha256", "profile_search_sha256"):
+                self.assertEqual(full_receipt[field], reports["search"][field])
+            self.assertFalse(full_receipt["release_accepted"])
+            pointer_output.unlink()
+
+            for missing_option in ("--before-note", "--search-state-captures", "--profile-search-captures"):
+                with self.subTest(missing_option=missing_option):
+                    index = full_command.index(missing_option)
+                    incomplete = full_command[:index] + full_command[index + 2:]
+                    rejected = subprocess.run(incomplete, capture_output=True, text=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("full capture evidence requires", rejected.stderr)
+                    self.assertFalse(pointer_output.exists())
+            del reports["search"]["search_state_sha256"]
+            del reports["search"]["profile_search_sha256"]
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+
             # The same document can pass the visual check yet come from a
             # different screenshot than the one observed after the click.
             opened.write_bytes(frame)

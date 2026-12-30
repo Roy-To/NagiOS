@@ -229,8 +229,18 @@ def main():
                         help="directory of private phase-named Home Search PPMs")
     parser.add_argument("--profile-search-captures", type=Path,
                         help="directory of private Home Search Profile isolation PPMs")
+    parser.add_argument("--require-full-captures", action="store_true",
+                        help="require click, consent-state and Profile isolation evidence")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    pre_click_paths = {role: getattr(args, f"before_{role}") for role in FIXTURE_DESTINATIONS}
+    if args.require_full_captures and (
+        not all(pre_click_paths.values())
+        or args.search_state_captures is None
+        or args.profile_search_captures is None
+    ):
+        parser.error("full capture evidence requires all three pre-click captures, "
+                     "search-state captures and Profile search captures")
 
     manifest_dir = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
     manifest_files = {"search": "org.nagi.home.search-dev.manifest",
@@ -247,7 +257,6 @@ def main():
             raise ValueError(f"{mode} build does not identify its Home manifest")
         require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
-    pre_click_paths = {role: getattr(args, f"before_{role}") for role in FIXTURE_DESTINATIONS}
     with_pointer = (
         "pre_click_sha256" in reports["search"]
         or "destination_sha256" in reports["search"]
