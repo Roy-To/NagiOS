@@ -346,6 +346,8 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertEqual([boot["synthetic_witness_sha256"] for boot in receipt["boots"][1:]],
                          receipt["synthetic_witness_sha256"])
 
+        self.check_stage_failures(pair, receipt["boots"])
+
         failed_trial_data = self.root / "failed-trial-data.raw"
         shutil.copyfile(pair.a / "data-template.raw", failed_trial_data)
         observed_failure = self.root / "startup-failed.log"
@@ -511,6 +513,42 @@ class SystemABBundleTest(unittest.TestCase):
                                       pair.data_selection)
                 with update.state.locked() as state:
                     self.assertEqual(state.read().confirmed.slot, confirmed)
+
+    def check_stage_failures(self, pair, completed_boots):
+        stage_update = SystemUpdate.stage_update
+        for stage, completed, phase in ((1, 1, "stage-initial-b"), (2, 3, "stage-retry-b")):
+            with self.subTest(stage=stage):
+                data = self.root / f"{phase}.raw"
+                output = self.root / phase
+                shutil.copyfile(pair.a / "data-template.raw", data)
+                actual_stages = 0
+                error = OSError("internal staging fixture detail")
+
+                def stage_or_stop(update, source, identity):
+                    nonlocal actual_stages
+                    actual_stages += 1
+                    if actual_stages == stage:
+                        raise error
+                    stage_update(update, source, identity)
+
+                with patch.object(SystemUpdate, "stage_update", autospec=True,
+                                  side_effect=stage_or_stop), \
+                        patch("run_system_ab_flow.observe_guest", return_value=None) as observe:
+                    with self.assertRaises(OSError) as caught:
+                        run_pair(replace(pair, data=data), output)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(actual_stages, stage)
+                self.assertEqual(observe.call_count, completed)
+                failure_text = (output / "failure.json").read_text()
+                self.assertNotIn("internal staging fixture detail", failure_text)
+                failure = json.loads(failure_text)
+                self.assertFalse(failure["release_accepted"])
+                self.assertEqual(failure["boots"], completed_boots[:completed])
+                self.assertEqual(failure["failure"], {
+                    "phase": phase,
+                    "reason": "stage-update-failed",
+                    "last_pid1_checkpoint": "none-observed",
+                })
 
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
     def test_same_data_requires_the_exact_same_builtin_package_bytes(self):
