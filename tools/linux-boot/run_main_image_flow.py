@@ -36,7 +36,7 @@ from main_image_evidence import (
 )
 from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
 from notification_snapshot_receipt import (
-    pin_notification_data, read_focus_paint, redact_focus_paint, require_focus_notice,
+    pin_notification_data, read_focus_paint, redact_focus_paint, require_focus_notices,
 )
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
@@ -1039,7 +1039,7 @@ class Flow:
                             raise FlowError("missing Home Focus notice after first boot")
                         settings_owner = settings_readbacks[0].owner_binding[1:4]
                         with pin_notification_data(data) as pinned:
-                            require_focus_notice(pinned, settings_owner, self.focus_notice)
+                            require_focus_notices(pinned, {settings_owner: self.focus_notice})
                     if self.inventory_inputs is not None:
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
