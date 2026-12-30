@@ -41,10 +41,14 @@ pub fn compare_inventories(before: &Inventory, after: &Inventory) -> InventoryDi
             .push(component);
     }
 
-    let mut existing_missing = before
+    let mut existing_missing = after
         .components
         .iter()
-        .filter(|component| missing_license_evidence(component))
+        .filter(|component| {
+            before_by_id
+                .get(component.component_id.as_str())
+                .is_some_and(|previous| has_same_existing_gap(previous, component))
+        })
         .map(|component| component.component_id.as_str())
         .collect::<BTreeSet<_>>();
     let mut version_changes = Vec::new();
@@ -67,7 +71,7 @@ pub fn compare_inventories(before: &Inventory, after: &Inventory) -> InventoryDi
                 });
                 consumed_added.insert(new.component_id.clone());
                 consumed_removed.insert(old.component_id.clone());
-                if missing_license_evidence(old) {
+                if has_same_existing_gap(old, new) {
                     existing_missing.insert(new.component_id.as_str());
                 }
             }
@@ -114,6 +118,12 @@ pub fn compare_inventories(before: &Inventory, after: &Inventory) -> InventoryDi
     }
 }
 
+fn has_same_existing_gap(before: &ComponentRecord, after: &ComponentRecord) -> bool {
+    before.origin == after.origin
+        && before.local_path == after.local_path
+        && missing_license_evidence(before)
+}
+
 pub fn missing_license_evidence(component: &ComponentRecord) -> bool {
     component.declared_license_expression.is_none()
         && component.license_file_declared.is_none()
@@ -155,7 +165,7 @@ mod tests {
             package_type: "cargo".to_owned(),
             version: Some(version.to_owned()),
             revision: None,
-            origin: None,
+            origin: Some("https://registry.example.org/index".to_owned()),
             local_path: None,
             purl: Some(purl),
             checksum: None,
@@ -216,6 +226,22 @@ mod tests {
 
         assert_eq!(diff.version_changes.len(), 1);
         assert_eq!(diff.new_missing_license_conditions, after.components);
+    }
+
+    #[test]
+    fn a_changed_source_reports_its_own_missing_evidence() {
+        let before = inventory(vec![component("1.0.0", None)]);
+        let findings = ["1.0.0", "2.0.0"].map(|version| {
+            let mut changed_source = component(version, None);
+            changed_source.origin = Some("https://mirror.example.org/index".to_owned());
+            let after = inventory(vec![changed_source]);
+
+            compare_inventories(&before, &after)
+                .new_missing_license_conditions
+                .len()
+        });
+
+        assert_eq!(findings, [1, 1]);
     }
 
     #[test]
