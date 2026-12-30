@@ -36,19 +36,21 @@ def expected_data_uuid(pair: SystemPair) -> str:
 
 def run_pair(pair: SystemPair, output: Path) -> dict:
     output.mkdir(mode=0o700)
+    output = output.resolve(strict=True)
+    data = pair.data.resolve(strict=True)
     store = output / "system-store"
     store.mkdir(mode=0o700)
-    update = SystemUpdate(store, pair.data, pair.public_key, pair.data_selection)
+    update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
     uuid = expected_data_uuid(pair)
     sample = output / "witness"
     sample.write_bytes(WITNESS)
-    if data_uuid(pair.data) != uuid:
+    if data_uuid(data) != uuid:
         raise ValueError("initial Data UUID differs from the signed selection")
     update.initialize(pair.a, pair.a_identity)
 
     def witness_digest():
         seen = subprocess.run(
-            ["debugfs", "-R", f"cat {WITNESS_PATH}", pair.data],
+            ["debugfs", "-R", f"cat {WITNESS_PATH}", data],
             check=True, capture_output=True, timeout=20,
         ).stdout
         if seen != WITNESS:
@@ -74,7 +76,7 @@ def run_pair(pair: SystemPair, output: Path) -> dict:
     # Use a host-created witness on the disposable image. This verifies media
     # continuity independently of any application storage contract.
     subprocess.run(
-        ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", pair.data],
+        ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
         cwd=output, check=True, capture_output=True, timeout=20,
     )
 
@@ -113,11 +115,14 @@ def main() -> None:
         head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
         if head != expected:
             parser.error("development checkout does not match the fixed source ID")
+        if subprocess.check_output(["git", "-C", repo, "status", "--porcelain"]):
+            parser.error("development checkouts must be clean")
     args.output.mkdir(mode=0o700)
-    pair = build_pair(args.repo_a, args.source_a, args.repo_b, args.source_b, args.assets,
-                      args.output / "pair")
-    result = run_pair(pair, args.output / "run")
-    (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    output = args.output.resolve(strict=True)
+    pair = build_pair(args.repo_a.resolve(), args.source_a, args.repo_b.resolve(), args.source_b,
+                      args.assets.resolve(), output / "pair")
+    result = run_pair(pair, output / "run")
+    (output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
