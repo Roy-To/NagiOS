@@ -140,6 +140,74 @@ class HomeImageTests(unittest.TestCase):
                 self.assertEqual("nagi_dev_home_search_acceptance" in cargo.call_args.args[5], enabled)
         self.assertTrue(all(row[0] != "home.xapp" for row in subject.app_packages(False)))
 
+    def test_home_build_receipt_identifies_the_manifest_given_to_packaging(self):
+        source = Path(__file__).resolve().parents[2]
+        for include_home, search in ((False, False), (True, False), (True, True)):
+            with self.subTest(include_home=include_home, search=search), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, work, assets, output = (root / name for name in ("repo", "work", "assets", "bundle"))
+                work.mkdir()
+                assets.mkdir()
+                for path in (subject.KEY_FILE, subject.HOME_APP[1],
+                             subject.HOME_SEARCH_MANIFEST, "user/nagi-isolated-app/manifests/org.nagi.files.manifest"):
+                    target = repo / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes((source / path).read_bytes())
+                (assets / "initramfs.cpio").write_bytes(subject.newc([("init", 0o100755, b"development init")], {}))
+                (assets / "kernel.bzImage").write_bytes(b"kernel fixture")
+                executable = work / "fixture.elf"
+                executable.write_bytes(b"ELF fixture")
+                packaged = {}
+
+                def package(_tool, _signer, _public, _work, mode, *args):
+                    target = args[-1]
+                    payload = args[0].read_bytes()
+                    target.write_bytes(payload)
+                    if mode == "app-region":
+                        packaged[target.name] = payload
+                    return target
+
+                def run(args, **_kwargs):
+                    if args[1] == "catalog-preimage":
+                        args[-1].write_bytes(b"catalog")
+                    if args[1] == "store":
+                        args[-1].mkdir()
+                    if args[0] == subject.sys.executable:
+                        stage = work / "system-out"
+                        stage.mkdir()
+                        (stage / "system.raw").write_bytes(b"system")
+                        (stage / "system-boot-metadata.unsigned.json").write_bytes(b"{}")
+                    return mock.Mock(stdout="a" * 40)
+
+                def data_fixture(output, _signer, _reuse):
+                    output.write_bytes(b"data")
+                    return mock.Mock(signed_selection=b"selection")
+
+                packages = subject.app_packages(include_home, home_search_acceptance=search)
+                for _, path, *_ in packages:
+                    if path is not None and not (repo / path).exists():
+                        target = repo / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes((source / path).read_bytes())
+                built = dict.fromkeys([*(app[0] for app in packages), "init", "task24-identity-ready.elf"],
+                                      executable)
+                signer = mock.Mock(public=b"p" * 32, sign=mock.Mock(return_value=b"s" * 64))
+                with (mock.patch.object(subject, "Signer", return_value=signer),
+                      mock.patch.object(subject, "build_executables", return_value=built),
+                      mock.patch.object(subject, "package", side_effect=package),
+                      mock.patch.object(subject, "prepare_data_fixture", side_effect=data_fixture),
+                      mock.patch.object(subject, "run", side_effect=run)):
+                    subject.build(repo, assets, work, output, include_home=include_home,
+                                  home_search_acceptance=search)
+
+                record = json.loads((output / "build.json").read_text())
+                if include_home:
+                    manifest = subject.HOME_SEARCH_MANIFEST if search else subject.HOME_APP[1]
+                    self.assertEqual(packaged["home.xapp"], (source / manifest).read_bytes())
+                    self.assertEqual(record["home_manifest_sha256"], subject.sha256(packaged["home.xapp"]))
+                else:
+                    self.assertNotIn("home_manifest_sha256", record)
+
     def test_home_search_acceptance_rejects_mixed_modes_before_building(self):
         path = Path("unused")
         for options in ({}, {"include_home": True, "include_terminal": True},

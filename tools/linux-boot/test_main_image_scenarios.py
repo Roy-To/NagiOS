@@ -531,6 +531,39 @@ class FilesPublicResultTests(unittest.TestCase):
         self.assertNotIn("private-fixture", json.dumps(public))
 
 
+class HomePublicResultTests(unittest.TestCase):
+    def test_only_fixed_checks_and_image_identity_are_projected(self):
+        for scenario, names in scenarios.HOME_PUBLIC_CHECKS.items():
+            with self.subTest(scenario=scenario):
+                raw = {
+                    "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
+                    "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
+                    "recorded": {"Home search manifest sha256": "a" * 64, "private": "/tmp/fixture.raw"},
+                    "artifacts": {"kernel.bzImage": "b" * 64, "system.raw": "c" * 64},
+                    "steps": [{"screen": "private-screen.ppm"}],
+                }
+                public = scenarios.home_public_result(scenario, SOURCE, raw)
+                self.assertEqual(public, {
+                    "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
+                    "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
+                    "home_manifest_sha256": "a" * 64, "kernel_sha256": "b" * 64,
+                })
+                for invalid in (
+                    {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
+                    {"release_accepted": True}, {"error": "/tmp/fixture.raw"},
+                    {"checks": {**raw["checks"], names[0]: 1}},
+                    {"checks": {**raw["checks"], "private": True}}, {"artifacts": {}},
+                    {"recorded": {"Home search manifest sha256": "/tmp/fixture.raw"}},
+                ):
+                    with self.subTest(invalid=invalid):
+                        failed = scenarios.home_public_result(scenario, SOURCE, {**raw, **invalid})
+                        self.assertFalse(failed["passed"])
+                        self.assertNotIn("home_manifest_sha256", failed)
+                        self.assertNotIn("kernel_sha256", failed)
+                        self.assertNotIn("fixture.raw", json.dumps(failed))
+                        self.assertNotIn("private-screen", json.dumps(failed))
+
+
 class FilesManifestTests(unittest.TestCase):
     def test_files_manifest_grants_only_the_two_search_capabilities(self):
         repo = Path(__file__).resolve().parents[2]

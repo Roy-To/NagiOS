@@ -190,6 +190,8 @@ class HomeSearchFramesTest(unittest.TestCase):
                     settled = self.frame(after, locale=locale)
                     settled = settled[:-1] + bytes([settled[-1] ^ 1])
                     guest = Mock()
+                    guest.lines.return_value = []
+                    guest.process.poll.return_value = None
                     guest.ppm_frame.return_value = initial
                     capture = Path("private-search-selection.ppm")
 
@@ -211,6 +213,31 @@ class HomeSearchFramesTest(unittest.TestCase):
                         with self.assertRaisesRegex(FlowError, "screen did not settle"):
                             click_fixture_row(guest, capture, locale, 2, 1, NOTE[0])
                         guest.click_pointer.assert_not_called()
+
+    def test_pointer_selection_stops_if_guest_fails_during_either_capture(self):
+        frame = self.frame((FOLDER, NOTE, FILE))
+        for capture in ("initial", "settled"):
+            for fault, error in (("oom", "guest reported an OOM"), ("exit", "guest exited before input")):
+                with self.subTest(capture=capture, fault=fault):
+                    guest = Mock()
+                    guest.lines.return_value = []
+                    guest.process.poll.return_value = None
+
+                    def deliver(name):
+                        if name == capture:
+                            if fault == "oom":
+                                guest.lines.return_value = ["oom-kill: synthetic"]
+                            else:
+                                guest.process.poll.return_value = 0
+                        return frame
+
+                    guest.ppm_frame.side_effect = lambda: deliver("initial")
+                    guest.settle.side_effect = lambda *_args, **_kwargs: deliver("settled")
+                    with self.assertRaisesRegex(FlowError, error):
+                        click_fixture_row(guest, Path("selection.ppm"), "en", 2, 1, NOTE[0])
+                    self.assertEqual(guest.move_pointer.call_count, int(capture == "settled"))
+                    self.assertEqual(guest.settle.call_count, int(capture == "settled"))
+                    guest.click_pointer.assert_not_called()
 
     def test_pointer_does_not_move_for_an_absent_title(self):
         guest = Mock()

@@ -357,6 +357,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
     signer = shared_signer if shared_signer is not None else Signer()
+    home_manifest_sha256 = None
     try:
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
@@ -383,7 +384,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
             for name, manifest, *_ in app_packages(
                 include_home, include_terminal, home_search_acceptance=home_search_acceptance,
             ):
-                if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
+                if name == HOME_APP[0]:
+                    manifest_bytes = (repo / manifest).read_bytes()
+                    manifest = work / Path(manifest).name
+                    manifest.write_bytes(manifest_bytes)
+                    home_manifest_sha256 = sha256(manifest_bytes)
+                elif manifest is None:  # PID 1 appends the Files entry to the shared manifest.
                     manifest = work / "org.nagi.files.manifest"
                     manifest.write_bytes(
                         (repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest").read_bytes()
@@ -450,6 +456,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     init_bytes = built["init"].read_bytes()
     record["init"] = sha256(init_bytes)
     record["system_packages"] = staged_package_digests(staging, built, shared_apps)
+    if home_manifest_sha256 is not None:
+        record["home_manifest_sha256"] = home_manifest_sha256
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
