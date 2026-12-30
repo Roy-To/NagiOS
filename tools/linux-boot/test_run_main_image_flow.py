@@ -774,11 +774,20 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             listing = debugfs(f"stat {app_root}")
             inode = int(re.search(r"^Inode: (\d+) ", listing).group(1))
 
+            marker_in_image = f"{guest_profile}/app-root.v2"
+            reservation_in_image = f"{guest_profile}/reservation.v1"
+
+            def make_private(path):
+                debugfs(f"set_inode_field {path} uid 0", write=True)
+                debugfs(f"set_inode_field {path} mode 0100600", write=True)
+
             def reserve_app_root(bound_inode):
                 record[8] = f"{bound_inode:016x}".encode()
                 marker.write_bytes(b"\n".join(record))
-                debugfs(f"write {marker} {guest_profile}/app-root.v2", write=True)
+                debugfs(f"write {marker} {marker_in_image}", write=True)
+                make_private(marker_in_image)
 
+            make_private(reservation_in_image)
             reserve_app_root(inode)
             choices = flow.read_profile_settings(image).choices
             self.assertEqual(choices, ProfileSettings(3, "ja-JP", True, "standard", "dark"))
@@ -791,11 +800,31 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                     finally:
                         debugfs(f"set_inode_field {app_root} {name} {attributes[name]}", write=True)
 
-            debugfs(f"rm {guest_profile}/app-root.v2", write=True)
+            for path in (marker_in_image, reservation_in_image):
+                for field, changed in (("mode", "0100644"), ("uid", "65530")):
+                    with self.subTest(path=path, field=field):
+                        debugfs(f"set_inode_field {path} {field} {changed}", write=True)
+                        try:
+                            with self.assertRaisesRegex(DataError, "Settings reservation file metadata"):
+                                flow.read_profile_settings(image)
+                        finally:
+                            make_private(path)
+                with self.subTest(path=path, field="links"):
+                    alias = f"{path}.alias"
+                    debugfs(f"ln {path} {alias}", write=True)
+                    debugfs(f"set_inode_field {path} links_count 2", write=True)
+                    try:
+                        with self.assertRaisesRegex(DataError, "Settings reservation file metadata"):
+                            flow.read_profile_settings(image)
+                    finally:
+                        debugfs(f"rm {alias}", write=True)
+                        debugfs(f"set_inode_field {path} links_count 1", write=True)
+
+            debugfs(f"rm {marker_in_image}", write=True)
             reserve_app_root(inode + 1)
             with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
                 flow.read_profile_settings(image)
-            debugfs(f"rm {guest_profile}/app-root.v2", write=True)
+            debugfs(f"rm {marker_in_image}", write=True)
             reserve_app_root(inode)
             debugfs(f"rmdir {app_root}", write=True)
             with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):

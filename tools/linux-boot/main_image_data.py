@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
@@ -519,6 +520,19 @@ class SettingsReadback:
     owner_binding: tuple[bytes, ...] = field(repr=False)
 
 
+def require_settings_reservation_metadata(image: Path, directory: str) -> None:
+    for name in ("app-root.v2", "reservation.v1"):
+        entry = subprocess.run(
+            ["debugfs", "-R", f"stat {directory}/{name}", str(image)],
+            check=True, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
+        ).stdout
+        mode = re.search(r"^Inode: [1-9][0-9]*\s+Type: regular\s+Mode:\s+([0-7]{4})\b", entry, re.M)
+        owner = re.search(r"^User:\s+0\s+Group:", entry, re.M)
+        links = re.search(r"^Links:\s+1\s+Blockcount:", entry, re.M)
+        if mode is None or int(mode[1], 8) & 0o777 != 0o600 or owner is None or links is None:
+            raise DataError("invalid Settings reservation file metadata")
+
+
 def read_profile_settings(image: Path) -> SettingsReadback:
     app_root = None
 
@@ -531,7 +545,9 @@ def read_profile_settings(image: Path) -> SettingsReadback:
         profile = next(iter(profiles))
         if not re.fullmatch(r"profile_[a-zA-Z0-9_-]{1,128}", profile):
             raise DataError("invalid Settings owner binding")
-        app_root = ext4_child_directories(copy, f"{directory}/{profile}").get("app-root")
+        profile_root = f"{directory}/{profile}"
+        require_settings_reservation_metadata(copy, profile_root)
+        app_root = ext4_child_directories(copy, profile_root).get("app-root")
 
     with read_data_tree(image, validate_image=observe_app_root) as (tree, _fsck_code, fixed):
         if fixed:
