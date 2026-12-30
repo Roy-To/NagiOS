@@ -10,7 +10,7 @@ from pathlib import Path
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from notification_snapshot_receipt import (
     NotificationScope, observe, observe_development_boot, pin_notification_data,
-    verify_development_reboot, verify_reboot,
+    verify_development_reboot, verify_dismissal_reboot, verify_reboot,
 )
 
 
@@ -28,7 +28,7 @@ class NotificationReceiptTest(unittest.TestCase):
 
     def write_image(
         self, image, scope, generation, lifecycle, *, duplicate=False, new_uuid=False,
-        revision=None, identity_probe=False, second_publication=False, focus_probe=False,
+        revision=None, identity_probe=False, ready_ids=(), focus_probe=False,
         additional_focus_owner=None,
     ):
         tree = self.work / "tree"
@@ -53,8 +53,8 @@ class NotificationReceiptTest(unittest.TestCase):
             row.update(source_identity="nagi.identity", source_reference="nagi.identity",
                        source_kind="system_service", expires_at=None, read_state="unread")
         records = [row, row] if duplicate else [row]
-        if second_publication:
-            records.append(dict(row, id=[2] * 16, lifecycle="active", read_state="unread"))
+        for notice in ready_ids:
+            records.append(dict(row, id=[notice] * 16, lifecycle="active", read_state="unread"))
         body = json.dumps({
             "schema_version": 1, "generation": generation, "records": records,
         }).encode()
@@ -105,7 +105,7 @@ class NotificationReceiptTest(unittest.TestCase):
             ):
                 with self.subTest(wrong=wrong), self.assertRaises(DataError):
                     require_focus_notices(data, {wrong: digest})
-            self.write_image(image, SCOPE, 2, "active", focus_probe=True, second_publication=True)
+            self.write_image(image, SCOPE, 2, "active", focus_probe=True, ready_ids=(2,))
             with self.assertRaises(DataError):
                 require_focus_notices(data, {identity: digest})
             self.write_image(image, SCOPE, 3, "dismissed", focus_probe=True)
@@ -201,24 +201,76 @@ class NotificationReceiptTest(unittest.TestCase):
         witness = hashlib.sha256(NOTICE_ID).hexdigest()
         self.write_image(image, SCOPE, 2, "active", identity_probe=True)
         with pin_notification_data(image) as data:
-            before = observe_development_boot(data, witness, reboot=False)
+            before = observe_development_boot(data, witness, boot=1)
             self.write_image(image, SCOPE, 4, "dismissed", identity_probe=True,
-                             second_publication=True)
-            after = observe_development_boot(data, witness, reboot=True)
+                             ready_ids=(2,))
+            after = observe_development_boot(data, witness, boot=2)
             self.assertEqual(verify_development_reboot(before, after), {
                 "same_owner": True, "read_after_reboot": True, "dismissal_saved": True,
             })
             with self.assertRaisesRegex(DataError, "witness"):
-                observe_development_boot(data, "a" * 64, reboot=True)
+                observe_development_boot(data, "a" * 64, boot=2)
 
             self.write_image(image, SCOPE, 4, "dismissed", identity_probe=True)
             with self.assertRaisesRegex(DataError, "number"):
-                observe_development_boot(data, witness, reboot=True)
+                observe_development_boot(data, witness, boot=2)
 
             self.write_image(image, SCOPE, 5, "dismissed", identity_probe=True,
-                             second_publication=True, revision=4)
+                             ready_ids=(2,), revision=4)
             with self.assertRaisesRegex(DataError, "unexpected readiness"):
-                verify_development_reboot(before, observe_development_boot(data, witness, reboot=True))
+                verify_development_reboot(before, observe_development_boot(data, witness, boot=2))
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_initial_development_evidence_rejects_an_already_dismissed_notice(self):
+        image = self.work / "already-dismissed.raw"
+        witness = hashlib.sha256(NOTICE_ID).hexdigest()
+        self.write_image(image, SCOPE, 2, "dismissed", identity_probe=True)
+        with pin_notification_data(image) as data:
+            with self.assertRaisesRegex(DataError, "initial boot must leave the notification active and read"):
+                observe_development_boot(data, witness, boot=1)
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_development_boot_after_dismissal_preserves_the_same_notice(self):
+        image = self.work / "same.raw"
+        witness = hashlib.sha256(NOTICE_ID).hexdigest()
+        self.write_image(image, SCOPE, 2, "active", identity_probe=True)
+        with pin_notification_data(image) as data:
+            first = observe_development_boot(data, witness, boot=1)
+            self.write_image(image, SCOPE, 4, "dismissed", identity_probe=True, ready_ids=(2,))
+            second = observe_development_boot(data, witness, boot=2)
+
+            self.write_image(image, SCOPE, 5, "dismissed", identity_probe=True, ready_ids=(3, 2))
+            third = observe_development_boot(data, witness, boot=3)
+            self.assertEqual(verify_dismissal_reboot(first, second, third), {
+                "same_owner": True,
+                "read_after_reboot": True,
+                "dismissal_saved": True,
+                "dismissed_after_reboot": True,
+            })
+
+            for scope, lifecycle, revision, generation, ids in (
+                (OTHER_SCOPE, "dismissed", 5, 5, (2, 3)),
+                (SCOPE, "active", 5, 5, (2, 3)),
+                (SCOPE, "dismissed", 6, 5, (2, 3)),
+                (SCOPE, "dismissed", 5, 6, (2, 3)),
+                (SCOPE, "dismissed", 5, 5, (3, 4)),
+            ):
+                with self.subTest(scope=scope, lifecycle=lifecycle,
+                                  revision=revision, generation=generation, ids=ids):
+                    self.write_image(image, scope, generation, lifecycle, revision=revision,
+                                     identity_probe=True, ready_ids=ids)
+                    with self.assertRaisesRegex(DataError, "same Data|dismissal readback"):
+                        verify_dismissal_reboot(
+                            first, second, observe_development_boot(data, witness, boot=3),
+                        )
+
+            self.write_image(image, SCOPE, 5, "dismissed", identity_probe=True, ready_ids=(2, 3))
+            with self.assertRaisesRegex(DataError, "witness"):
+                observe_development_boot(data, hashlib.sha256(bytes([3] * 16)).hexdigest(), boot=3)
 
     @unittest.skipUnless(
         all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
