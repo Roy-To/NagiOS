@@ -240,6 +240,8 @@ class PinnedReceiptTests(unittest.TestCase):
             ("appended", marker + "\r\nnormal shutdown\n", None),
             ("generation-changed", marker + "\r\n", "witness changed"),
             ("executable-changed", marker + "\r\n", "witness changed"),
+            ("prefix-truncated", marker + "\r\n", "serial changed after QEMU stopped"),
+            ("prefix-replaced", marker + "\r\n", "serial changed after QEMU stopped"),
             ("unfinished", marker, "stopped Data generation"),
             ("bare-cr", marker + "\r", "stopped Data generation"),
             ("duplicate", marker + "\n" + marker, "stopped Data generation"),
@@ -270,10 +272,17 @@ class PinnedReceiptTests(unittest.TestCase):
                     live_marker = marker.replace("generation=8", "generation=7")
                 elif label == "executable-changed":
                     live_marker = marker.replace("c" * 64, "d" * 64)
-                guest.serial.write_bytes((live_marker + "\r\n").encode())
+                observed_prefix = b"SDK guest booting\r\n"
+                guest.serial.write_bytes(observed_prefix + (live_marker + "\r\n").encode())
+                if label == "prefix-truncated":
+                    stopped_prefix = b""
+                elif label == "prefix-replaced":
+                    stopped_prefix = b"SDK guest started\r\n"
+                else:
+                    stopped_prefix = observed_prefix
 
                 def stop():
-                    guest.serial.write_bytes(serial_text.encode())
+                    guest.serial.write_bytes(stopped_prefix + serial_text.encode())
 
                 guest.stop.side_effect = stop
                 inventory = mocked["read_installed_inventory"]

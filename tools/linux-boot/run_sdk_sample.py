@@ -43,20 +43,21 @@ def sample_witness(serial, *, pending_ok=False):
     return witness
 
 
-def wait_for_sample_witness(guest, timeout):
+def wait_for_sample_witness(guest, timeout) -> tuple[re.Match[str], bytes]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         exited = guest.process.poll() is not None
         witness = None
+        serial = b""
         if guest.serial.exists():
-            serial = guest.serial.read_bytes().decode("utf-8", errors="replace")
-            witness = sample_witness(serial, pending_ok=True)
+            serial = guest.serial.read_bytes()
+            witness = sample_witness(serial.decode("utf-8", errors="replace"), pending_ok=True)
         if exited or (witness is not None and guest.process.poll() is not None):
             raise RuntimeError("QEMU exited before the SDK sample witness was confirmed")
         if witness is not None:
             if time.monotonic() >= deadline:
                 break
-            return witness
+            return witness, serial
         time.sleep(0.2)
     raise TimeoutError("SDK sample witness was not confirmed before the deadline")
 
@@ -87,7 +88,7 @@ def run(bundle, scratch, source, public_key, receipt_tool):
                 raise ValueError("SDK sample Data image was replaced")
             flow = Flow(bundle, scratch, "en")
             flow.register_and_unlock(guest)
-            live_witness = wait_for_sample_witness(guest, 30)
+            live_witness, live_serial = wait_for_sample_witness(guest, 30)
         except BaseException as primary:
             try:
                 guest.stop()
@@ -99,9 +100,12 @@ def run(bundle, scratch, source, public_key, receipt_tool):
             raise ValueError("QEMU did not exit successfully after the SDK sample")
         if not os.path.samestat(before, data.lstat()):
             raise ValueError("SDK sample Data image was replaced")
-        witness = sample_witness(guest.serial.read_bytes().decode("utf-8", errors="replace"))
+        stopped_serial = guest.serial.read_bytes()
+        witness = sample_witness(stopped_serial.decode("utf-8", errors="replace"))
         if witness.groups() != live_witness.groups():
             raise ValueError("SDK sample witness changed after QEMU stopped")
+        if not stopped_serial.startswith(live_serial):
+            raise ValueError("SDK sample serial changed after QEMU stopped")
         installed = read_installed_inventory(
             data, bundle / "system.raw", public_key, receipt_tool, include_sdk_sample=True,
         )[SDK_SAMPLE_ID]
