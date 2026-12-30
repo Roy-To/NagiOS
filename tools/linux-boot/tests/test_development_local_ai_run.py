@@ -158,19 +158,24 @@ class LocalAiRunTests(unittest.TestCase):
         prefix = "NAGI_DEV_LOCAL_AI "
         lines = [
             prefix + "owner=accepted home_launch=2 attempt=1",
-            prefix + "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1",
+            prefix + "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1"
+            + " worker_file=engine-x86_64-avx2 worker_sha256=" + "6" * 64,
             prefix + "worker=reaped home_launch=2 attempt=1 worker_pid=13",
             prefix + "owner=answer_written home_launch=2 attempt=1",
         ]
-        check = lambda values: local_ai.require_lifecycle("\n".join(values) + "\n", 1)
+        pins = {"baseline": "5" * 64, "avx2": "6" * 64}
+        check = lambda values: local_ai.require_lifecycle("\n".join(values) + "\n", 1, pins)
         self.assertEqual(check(lines), {
             "home_launch": 2, "attempt": 1, "worker_pid": 13, "media_generation": 1,
+            "worker_profile": "avx2", "worker_sha256": "6" * 64,
         })
         self.assertEqual(check([lines[1], lines[0], *lines[2:]]), check(lines))
         mutations = {
             "mixed Home": [*lines[:3], lines[3].replace("home_launch=2", "home_launch=3")],
             "mixed PID": [*lines[:2], lines[2].replace("worker_pid=13", "worker_pid=14"), lines[3]],
             "mixed media": [lines[0], lines[1].replace("media_generation=1", "media_generation=2"), *lines[2:]],
+            "wrong worker profile": [lines[0], lines[1].replace("-avx2", ""), *lines[2:]],
+            "wrong worker digest": [lines[0], lines[1].replace("6" * 64, "5" * 64), *lines[2:]],
             "reap pending": [*lines[:2], lines[2].replace("reaped", "reap_pending"), lines[3]],
             "wrong order": [*lines[:2], lines[3], lines[2]],
             "duplicate": [*lines, lines[-1]],
@@ -179,7 +184,7 @@ class LocalAiRunTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check(mutation)
         with self.assertRaises(ValueError):
-            local_ai.require_lifecycle("\n".join(lines), 1)  # truncated last serial record
+            local_ai.require_lifecycle("\n".join(lines), 1, pins)  # truncated last serial record
 
     def test_disk_model_cli_rejects_qemu_parameter_separator_in_bundle_path(self):
         with self.assertRaisesRegex(ValueError, "bundle path"):

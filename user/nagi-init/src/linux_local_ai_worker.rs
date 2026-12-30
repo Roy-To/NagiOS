@@ -95,8 +95,9 @@ impl LocalAiWorker {
         )?;
         match children.duplicate_live_pidfd(process_id, record) {
             Ok(child) => {
+                let (worker_file, worker_sha256) = media.worker_pin();
                 super::log_pid1_stderr(format_args!(
-                    "NAGI_DEV_LOCAL_AI worker=started home_launch={home_launch} attempt={record} worker_pid={process_id} media_generation={}",
+                    "NAGI_DEV_LOCAL_AI worker=started home_launch={home_launch} attempt={record} worker_pid={process_id} media_generation={} worker_file={worker_file} worker_sha256={worker_sha256}",
                     media.generation()
                 ));
                 Ok(Self {

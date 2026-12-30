@@ -136,14 +136,16 @@ def require_boot_disks(devices, bundle, run):
     return ["system", "data", "model"]
 
 
-def require_lifecycle(serial, media_generation):
+def require_lifecycle(serial, media_generation, worker_pins):
     """Require one admitted request, one reaped worker, and one delivered answer."""
     number = r"([1-9][0-9]{0,19})"
     request = rf" home_launch={number} attempt={number}"
     worker = request + rf" worker_pid={number}"
+    profiles = {"engine-x86_64": "baseline", "engine-x86_64-avx2": "avx2"}
     records = {
         "owner=accepted": request,
-        "worker=started": worker + rf" media_generation={number}",
+        "worker=started": worker + rf" media_generation={number}"
+        + r" worker_file=(engine-x86_64(?:-avx2)?) worker_sha256=([0-9a-f]{64})",
         "worker=reaped": worker,
         "owner=answer_written": request,
     }
@@ -160,19 +162,22 @@ def require_lifecycle(serial, media_generation):
         match = re.fullmatch(prefix + event + records[event] + r"\r?\n", line)
         if not match:
             raise ValueError("malformed development AI lifecycle event")
-        observed[event] = (len(observed), tuple(map(int, match.groups())))
+        observed[event] = (len(observed), match.groups())
     if observed.keys() != records.keys():
         raise ValueError("missing development AI lifecycle event")
     admitted_at, admitted = observed["owner=accepted"]
-    started_at, (launch, attempt, pid, generation) = observed["worker=started"]
+    started_at, (launch, attempt, pid, generation, filename, digest) = observed["worker=started"]
     reaped_at, reaped = observed["worker=reaped"]
     answered_at, answered = observed["owner=answer_written"]
     if (not (started_at < reaped_at < answered_at and admitted_at < answered_at)
             or admitted != (launch, attempt) or answered != admitted
-            or reaped != (launch, attempt, pid) or generation != media_generation):
+            or reaped != (launch, attempt, pid) or int(generation) != media_generation):
         raise ValueError("development AI lifecycle identity or sequence differs")
-    return {"home_launch": launch, "attempt": attempt, "worker_pid": pid,
-            "media_generation": generation}
+    profile = profiles[filename]
+    if worker_pins.get(profile) != digest:
+        raise ValueError("the launched worker differs from its pinned CPU profile")
+    return {"home_launch": int(launch), "attempt": int(attempt), "worker_pid": int(pid),
+            "media_generation": int(generation), "worker_profile": profile, "worker_sha256": digest}
 
 
 def home_pixels(frame, *, question_required=True):
@@ -287,12 +292,13 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     return require_visible_home_change(question, pending, reply, stable)
 
 
-def inspect_recording(path, generation):
+def inspect_recording(path, identity):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
     names = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
     frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in names}
     return {
-        "lifecycle": require_lifecycle(serial.decode(errors="replace"), generation),
+        "lifecycle": require_lifecycle(serial.decode(errors="replace"), identity["generation"],
+                                       identity["worker_sha256"]),
         "home": require_visible_home_change(*frames.values()),
         "recording_sha256": {name: hashlib.sha256(data).hexdigest()
                              for name, data in {"serial.log": serial, **frames}.items()},
@@ -346,7 +352,7 @@ def run_recording(bundle, output, identity):
                 raise ValueError("QEMU did not exit successfully after the recording")
             if not os.path.samestat(inode, data.lstat()):
                 raise ValueError("the original Data copy was replaced")
-        result["recording"] = inspect_recording(output, identity["generation"])
+        result["recording"] = inspect_recording(output, identity)
         result["observations_complete"] = True
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         result["error"] = str(error)
@@ -379,7 +385,7 @@ def main():
         result = preflight(bundle, args.source, args.media_receipt_sha256, expected)
         development_argv(bundle)
         if args.inspect_recording is not None:
-            result["recording"] = inspect_recording(args.inspect_recording, result["generation"])
+            result["recording"] = inspect_recording(args.inspect_recording, result)
         if args.run_recording is not None:
             result = run_recording(bundle, args.run_recording.resolve(), result)
     except (OSError, ValueError, KeyError, TypeError) as error:

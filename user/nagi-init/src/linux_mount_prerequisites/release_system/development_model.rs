@@ -149,6 +149,7 @@ pub(in crate::linux_init) struct DevelopmentModelPayloads {
     model: File,
     model_length: NonZeroU64,
     executable: Vec<u8>,
+    worker_pin: (&'static str, String),
     mount: Arc<DevelopmentModelMount>,
 }
 
@@ -198,10 +199,12 @@ impl DevelopmentModelPayloads {
         )?;
         let model_length =
             NonZeroU64::new(model_pin.size_bytes()).ok_or("model_payload_invalid")?;
+        let worker_pin = (filename, worker_pin.sha256().to_owned());
         Ok(Self {
             model,
             model_length,
             executable,
+            worker_pin,
             mount,
         })
     }
@@ -212,6 +215,10 @@ impl DevelopmentModelPayloads {
 
     pub(in crate::linux_init) fn executable(&self) -> &[u8] {
         &self.executable
+    }
+
+    pub(in crate::linux_init) fn worker_pin(&self) -> (&'static str, &str) {
+        (self.worker_pin.0, &self.worker_pin.1)
     }
 
     pub(in crate::linux_init) fn model(&self) -> std::io::Result<(File, NonZeroU64)> {
