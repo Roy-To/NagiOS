@@ -26,6 +26,8 @@ ISSUE_LABELS = {
     "ja": ("(未完了)", "結果を読み込めませんでした。"),
 }
 FIXTURE_COUNTS = ((0, 0), (0, 1), (2, 0), (2, 1))
+SECOND_PROFILE_QUERY = "secondproof"
+SECOND_PROFILE_NOTE_TITLE = f"{SECOND_PROFILE_QUERY}-note"
 
 SEARCH_STATES = {
     "initial": {"files": 0, "notes": 0},
@@ -94,7 +96,8 @@ def fixture_rows_visible(
 
 
 def fixture_row_targets(
-    frame: bytes, locale: str, files: int, notes: int, *, unavailable: tuple[str, ...] = ()
+    frame: bytes, locale: str, files: int, notes: int, *,
+    unavailable: tuple[str, ...] = (), query: str = QUERY
 ) -> dict[str, tuple[int, int]] | None:
     """Return fixture title to surface coordinate, or None for an invalid frame.
 
@@ -107,6 +110,8 @@ def fixture_row_targets(
     establish settlement and authorization before recording absent resources.
     """
     if locale not in LABELS or (files, notes) not in FIXTURE_COUNTS:
+        return None
+    if query not in (QUERY, SECOND_PROFILE_QUERY) or (query == SECOND_PROFILE_QUERY and files):
         return None
     sources_without_rows = {
         source for source, count in (("files", files), ("notes", notes)) if count == 0
@@ -127,7 +132,7 @@ def fixture_row_targets(
         pixel(8, 20) == pixel(311, 37) == FOCUS
         and pixel(0, 199) == pixel(319, 199) == CANVAS
         and matches_text(pixel, glyphs, 8, 7, title, PRIMARY, room=304)
-        and matches_text(pixel, glyphs, 13, 25, QUERY, PRIMARY, room=294, caret=True)
+        and matches_text(pixel, glyphs, 13, 25, query, PRIMARY, room=294, caret=True)
         and matches_text(pixel, glyphs, 8, 42, status, SECONDARY, room=304)
     ):
         return None
@@ -136,7 +141,7 @@ def fixture_row_targets(
     if files:
         expected.update({f"{QUERY}.txt": file_label, DIRECTORY: file_label})
     if notes:
-        expected[NOTE_TITLE] = note_label
+        expected[SECOND_PROFILE_NOTE_TITLE if query == SECOND_PROFILE_QUERY else NOTE_TITLE] = note_label
 
     top = 53
     if files and notes:
@@ -172,6 +177,17 @@ def fixture_row_targets(
            for y in range(top + 26 * count, 169) for x in range(8, 312)):
         return None
     return targets
+
+
+def isolation_search_visible(frame: bytes, locale: str, current: str, query_profile: str) -> bool:
+    """Check a fixture search after both owners have answered in the current Profile."""
+    fixtures = {"a": (QUERY, 2, 1), "b": (SECOND_PROFILE_QUERY, 0, 1)}
+    if current not in fixtures or query_profile not in fixtures:
+        return False
+    query, files, notes = fixtures[query_profile]
+    if current != query_profile:
+        files, notes = 0, 0
+    return fixture_row_targets(frame, locale, files, notes, query=query) is not None
 
 
 def search_state_visible(frame: bytes, locale: str, phase: str) -> bool:

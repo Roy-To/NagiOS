@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from home_search_frames import (
-    capture_search_state, click_fixture_row, fixture_row_targets, fixture_rows_visible, load_glyphs, text_pixels,
+    capture_search_state, click_fixture_row, fixture_row_targets, fixture_rows_visible,
+    isolation_search_visible, load_glyphs, text_pixels,
 )
 from run_main_image_flow import FlowError
 from task24_rfb_automatic import l9_surface_pixels
@@ -117,6 +118,26 @@ class HomeSearchFramesTest(unittest.TestCase):
                 with self.assertRaisesRegex(FlowError, "unknown Home Search"):
                     capture_search_state(guest, directory, locale, "other")
                 guest.settle.assert_not_called()
+
+    def test_isolation_search_requires_own_positive_and_exact_other_profile_query(self):
+        for locale in ("en", "ja"):
+            with self.subTest(locale=locale):
+                profile_a = self.frame((FILE, FOLDER, NOTE), locale=locale)
+                profile_b = self.frame((("secondproof-note", "Notes"),), query="secondproof", locale=locale)
+                blank_a = self.frame(locale=locale)
+                blank_b = self.frame(query="secondproof", locale=locale)
+                self.assertTrue(isolation_search_visible(profile_a, locale, "a", "a"))
+                self.assertTrue(isolation_search_visible(profile_b, locale, "b", "b"))
+                self.assertTrue(isolation_search_visible(blank_a, locale, "b", "a"))
+                self.assertTrue(isolation_search_visible(blank_b, locale, "a", "b"))
+                self.assertFalse(isolation_search_visible(profile_a, locale, "b", "a"))
+                self.assertFalse(isolation_search_visible(profile_b, locale, "a", "b"))
+                self.assertFalse(isolation_search_visible(blank_a, locale, "a", "b"))
+                self.assertFalse(isolation_search_visible(blank_b, locale, "b", "b"))
+                self.assertFalse(isolation_search_visible(self.frame(
+                    query="secondproof", locale=locale, unavailable=("Notes",)), locale, "a", "b"))
+                other_title = self.frame((NOTE,), query="secondproof", locale=locale)
+                self.assertFalse(isolation_search_visible(other_title, locale, "b", "b"))
 
     def test_pointer_targets_follow_validated_titles_and_issue_line_height(self):
         for locale in ("en", "ja"):
