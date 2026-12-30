@@ -20,6 +20,7 @@ class Trial:
 class Selection:
     confirmed: Bundle
     trial: Trial | None = None
+    confirmed_attempt: UUID | None = None
 
     def stage(self, verified: Bundle) -> "Selection":
         if self.trial is not None:
@@ -44,4 +45,4 @@ class Selection:
             or self.trial.attempt != attempt
         ):
             raise ValueError("readiness receipt does not match the active trial boot")
-        return Selection(confirmed=healthy)
+        return Selection(confirmed=healthy, confirmed_attempt=attempt)

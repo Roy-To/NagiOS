@@ -156,6 +156,7 @@ def build_executables(
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
     local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
+    development_ab_identity: bool = False,
 ) -> dict[str, Path]:
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
@@ -215,6 +216,8 @@ def build_executables(
     check_rustflags(repo, pid1)  # also refuses rustflags in Cargo config files
     cfgs = [arg for cfg in PID1_CFGS for arg in ("--cfg", cfg)]
     features = PID1_FEATURES
+    if development_ab_identity:
+        cfgs.extend(("--cfg", "nagi_dev_ab_identity"))
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
@@ -331,7 +334,15 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           shared_signer: Signer | None = None,
           data_fixture: DataFixture | None = None,
           shared_apps: dict[str, BuiltinAppFixture] | None = None,
-          shared_identity: BootIdentityFixture | None = None) -> DataFixture:
+          shared_identity: BootIdentityFixture | None = None,
+          trial_identity_generation: int | None = None) -> DataFixture:
+    if trial_identity_generation is not None and (
+        shared_signer is None or data_fixture is None or shared_apps is None
+        or shared_identity is not None or notification_reboot or home_notification_display
+        or include_home or include_terminal or sdk_sample or package_bootstrap_interrupt
+        or home_search_acceptance or local_ai_media is not None
+    ):
+        raise ValueError("an Identity trial requires the base A/B development image with paired Data")
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
                                    or package_bootstrap_interrupt or local_ai_media is not None
@@ -386,7 +397,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   local_ai_media=local_ai_media is not None,
                                   home_search_acceptance=home_search_acceptance,
                                   reuse_builtin_apps=shared_apps is not None,
-                                  reuse_boot_identity=shared_identity is not None)
+                                  reuse_boot_identity=shared_identity is not None,
+                                  development_ab_identity=trial_identity_generation is not None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -424,7 +436,11 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         if shared_identity is None:
             shutil.copyfile(built[IDENTITY_EXECUTABLE], identity)
             package(tool, signer, public, work, "identity-region", identity, identity_xapp)
-            run([tool, "catalog-preimage", identity, public, catalog])
+            if trial_identity_generation is None:
+                run([tool, "catalog-preimage", identity, public, catalog])
+            else:
+                run([tool, "trial-catalog-preimage", identity, public,
+                     str(trial_identity_generation), catalog])
             preimage = catalog.read_bytes()
             catalog.write_bytes(preimage + signer.sign(CATALOG_DOMAIN + preimage))
         else:
