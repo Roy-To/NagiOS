@@ -144,9 +144,17 @@ impl LocalAiWorker {
         prompt: String,
         deadline: std::time::Instant,
         stop_requested: impl Fn() -> bool,
-    ) -> Result<String, nagi_local_ai_channel::Failure> {
-        let (answer, generated_tokens) =
-            exchange::generate(&self.stream, self.record, prompt, deadline, stop_requested)?;
+    ) -> Result<String, (nagi_local_ai_channel::Failure, &'static str)> {
+        let mut checkpoint = "awaiting_worker_stage";
+        let (answer, generated_tokens) = exchange::generate(
+            &self.stream,
+            self.record,
+            prompt,
+            deadline,
+            stop_requested,
+            |observed| checkpoint = observed,
+        )
+        .map_err(|failure| (failure, checkpoint))?;
         self.generated_tokens = generated_tokens;
         Ok(answer)
     }

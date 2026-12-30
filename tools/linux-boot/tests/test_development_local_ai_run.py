@@ -297,15 +297,18 @@ class LocalAiRunTests(unittest.TestCase):
         accepted = "NAGI_DEV_LOCAL_AI owner=accepted home_launch=2 attempt=1\n"
         failed = "NAGI_DEV_LOCAL_AI owner=failed home_launch=2 attempt=1\n"
         phase = "NAGI_DEV_LOCAL_AI failure_stage=worker_descriptors home_launch=2 attempt=1\n"
+        exited = phase.replace("worker_descriptors", "worker_exited")
         cases = (
-            (phase + accepted + failed, "worker_descriptors"),
-            (accepted + phase.replace("attempt=1", "attempt=2") + failed, "unknown"),
-            (accepted + phase.replace("worker_descriptors", "unlisted_value") + failed, "unknown"),
-            (accepted + phase + phase + failed, "unknown"),
-            (accepted + failed + phase, "unknown"),
-            (phase + failed, "unknown"),
+            (phase + accepted + failed, "worker_descriptors", None),
+            (accepted + phase.replace("attempt=1", "attempt=2") + failed, "unknown", None),
+            (accepted + phase.replace("worker_descriptors", "unlisted_value") + failed, "unknown", None),
+            (accepted + phase + phase + failed, "unknown", None),
+            (accepted + failed + phase, "unknown", None),
+            (phase + failed, "unknown", None),
+            (accepted + exited.rstrip("\n") + " worker_checkpoint=generating\n" + failed,
+             "worker_exited", "generating"),
         )
-        for index, (serial, expected) in enumerate(cases):
+        for index, (serial, expected, checkpoint) in enumerate(cases):
             with self.subTest(expected=expected, index=index):
                 output = self.bundle / f"stage-{index}"
                 serial_path = self.bundle / "serial.log"
@@ -324,9 +327,35 @@ class LocalAiRunTests(unittest.TestCase):
                     result = local_ai.run_recording(self.bundle, output, identity)
 
                 self.assertEqual(result["request_failure_stage"], expected)
+                self.assertEqual(result.get("last_worker_checkpoint"), checkpoint)
                 self.assertFalse(result["observations_complete"])
                 self.assertEqual(result["error"], "Home request failed")
                 self.assertNotIn("private text", (output / "result.json").read_text())
+
+    def test_worker_exit_preserves_only_the_correlated_fixed_checkpoint(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        accepted = "NAGI_DEV_LOCAL_AI owner=accepted home_launch=9 attempt=1\n"
+        terminal = "NAGI_DEV_LOCAL_AI owner=failed home_launch=9 attempt=1\n"
+        cases = [
+            ("worker_exited", 1, "awaiting_worker_stage", "worker_exited", "awaiting_worker_stage"),
+            ("worker_exited", 1, "checking_model", "worker_exited", "checking_model"),
+            ("worker_exited", 1, "loading_model", "worker_exited", "loading_model"),
+            ("worker_exited", 1, "generating", "worker_exited", "generating"),
+            ("worker_exited", 1, "untrusted_raw_detail", "worker_exited", None),
+            ("worker_exited", 2, "loading_model", "unknown", None),
+            ("model_memory", 1, "generating", "model_memory", None),
+        ]
+        for reason, attempt, checkpoint, stage, expected in cases:
+            with self.subTest(reason=reason, attempt=attempt, checkpoint=checkpoint):
+                marker = (f"NAGI_DEV_LOCAL_AI failure_stage={reason} home_launch=9 attempt={attempt}"
+                          f" worker_checkpoint={checkpoint}\n")
+                guest.serial.write_text(accepted + marker + terminal)
+                with self.assertRaises(local_ai.HomeRequestFailed) as failure:
+                    local_ai.wait_home_answer(guest, 1)
+                self.assertEqual(failure.exception.stage, stage)
+                self.assertEqual(failure.exception.worker_checkpoint, expected)
 
     def test_answer_wait_requires_a_complete_serial_record(self):
         guest = Mock()

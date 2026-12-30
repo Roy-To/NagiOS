@@ -99,7 +99,7 @@ impl Requests {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.active = None;
-                        log_failure(self.home_launch, attempt, "completion_disconnected");
+                        log_failure(self.home_launch, attempt, "completion_disconnected", None);
                         return Ok(LocalAiResult::Failed { attempt });
                     }
                 };
@@ -230,6 +230,7 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
             "session_revalidation"
         }
     };
+    let mut worker_checkpoint = None;
     let result = (|| {
         let media = Arc::new(
             DevelopmentModelPayloads::verify_while(Arc::clone(mount), stopped).map_err(
@@ -256,7 +257,12 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
         })?;
         let text = worker
             .generate(job.prompt, job.deadline, session_stopped)
-            .map_err(exchange_failure_stage)?;
+            .map_err(|(failure, checkpoint)| {
+                if failure == Failure::EngineExited {
+                    worker_checkpoint = Some(checkpoint);
+                }
+                exchange_failure_stage(failure)
+            })?;
         if text.trim().is_empty()
             || text
                 .chars()
@@ -270,7 +276,7 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
         let result = match result {
             Ok(text) => Some(text),
             Err(stage) => {
-                log_failure(home_launch, job.attempt, stage);
+                log_failure(home_launch, job.attempt, stage, worker_checkpoint);
                 None
             }
         };
@@ -294,8 +300,19 @@ fn exchange_failure_stage(failure: Failure) -> &'static str {
     }
 }
 
-fn log_failure(home_launch: u64, attempt: NonZeroU64, stage: &'static str) {
-    super::log_pid1_stderr(format_args!(
-        "NAGI_DEV_LOCAL_AI failure_stage={stage} home_launch={home_launch} attempt={attempt}"
-    ));
+fn log_failure(
+    home_launch: u64,
+    attempt: NonZeroU64,
+    stage: &str,
+    worker_checkpoint: Option<&str>,
+) {
+    if let Some(checkpoint) = worker_checkpoint {
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_LOCAL_AI failure_stage={stage} home_launch={home_launch} attempt={attempt} worker_checkpoint={checkpoint}"
+        ));
+    } else {
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_LOCAL_AI failure_stage={stage} home_launch={home_launch} attempt={attempt}"
+        ));
+    }
 }
