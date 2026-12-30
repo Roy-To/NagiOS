@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 import tomllib
 
@@ -525,7 +526,10 @@ def run_recording(bundle, output, identity):
             result["generated_tokens"] = None
             result.pop("recording", None)
             result["error"] = "the synthetic sign-in password was found in the recording"
-        (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        with TemporaryDirectory(dir=output, prefix=".receipt-") as staging:
+            receipt = Path(staging) / "result.json"
+            receipt.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+            receipt.replace(output / receipt.name)
     return result
 
 
