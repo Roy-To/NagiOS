@@ -42,10 +42,10 @@ HOME_FAILURE = re.compile(
     + r"(?: worker_checkpoint=([a-z_]+))?\r?\n", re.MULTILINE,
 )
 FAILURE_STAGES = frozenset({
-    "answer_validation", "completion_disconnected", "media_revalidation",
+    "answer_validation", "completion_disconnected", "media_revalidation", "media_revalidation_deadline",
     "model_loading", "model_memory", "request_deadline", "session_revalidation",
-    "worker_descriptors", "worker_executable", "worker_exchange", "worker_exited",
-    "worker_identity", "worker_launch", "worker_request",
+    "worker_descriptors", "worker_executable", "worker_exchange", "worker_exchange_deadline",
+    "worker_exited", "worker_identity", "worker_launch", "worker_launch_deadline", "worker_request",
 })
 
 WORKER_CHECKPOINTS = frozenset({"awaiting_worker_stage", "checking_model", "loading_model", "generating"})
@@ -295,7 +295,7 @@ def home_request_failure(serial, terminal):
     if len(markers) != 1 or markers[0].group(1) not in FAILURE_STAGES:
         return HomeRequestFailed("unknown")
     stage, _, _, worker_checkpoint = markers[0].groups()
-    if stage != "worker_exited" or worker_checkpoint not in WORKER_CHECKPOINTS:
+    if stage not in {"worker_exited", "worker_exchange_deadline"} or worker_checkpoint not in WORKER_CHECKPOINTS:
         worker_checkpoint = None
     return HomeRequestFailed(stage, worker_checkpoint)
 
