@@ -21,7 +21,7 @@
 | `app_version` | 既定 `0.1.0`。正本schemaのsemantic version制約を参照、最大256文字 |
 | `sdk_version` | 既定 `0.1.0`。選択checkoutのSDK Cargo package版のみを許容 |
 | `sdk_rev` | 任意。小文字40桁の完全なcommit SHA。指定するとSDKをGit参照で固定する（repo外のproject用） |
-| `profile` | 既定・唯一の構成 `host-contract-library` |
+| `profile` | 既定 `host-contract-library`（libraryだけ）。`linux-static-executable` は静的なLinux実行物も作る |
 
 未知入力は拒否する。権限、任意依存、任意template／shell command、force上書きの入力はない。
 表示名の改行・制御文字・不正Unicodeは拒否し、引用符などはJSONとしてescapeする。
@@ -34,6 +34,17 @@ SDK package版 `0.1.0`、SDK contract版 `1.0`、manifest schema版 `1` は別�
 | `src/lib.rs` | `no_std`、実在する `AppIdentity::new` によるfallibleな第三者identity構築のみ |
 | `README.md` | 仮定、手動検査の候補、非提供artifactとhost／targetの区別 |
 | `UNSUPPORTED_APIS.md` | GUI・runtime I/O／IPC・Action・AI・署名／導入／起動などの未対応表示 |
+
+`linux-static-executable` では次のfileが変わる（`level0.json.profiles`）。`manifest.json` と
+`src/lib.rs` は既定と同じ。Cargoが実行物名として拒否する `build`・`deps`・`examples`・
+`incremental` は、この構成の `package_name` に使えない。
+
+| 生成path | 内容 |
+| --- | --- |
+| `src/main.rs` | SDKで自分のidentityを確かめて終了するだけ。Nagiのserviceは使わない |
+| `.cargo/config.toml` | `x86_64-unknown-linux-musl` 向けのlinkerと非PIEの指定。このtargetだけに効く |
+| `Cargo.toml` | library名を `app` に固定し、大きさ優先のrelease設定を加える |
+| `README.md`、`UNSUPPORTED_APIS.md` | 実行物のbuildと未署名packageの作り方、残る未対応 |
 
 JSONにコメントfieldを追加しない。他の生成物にはgenerated表示を入れる。
 従来M16のhello専用 `HELLO_MANIFEST`／`HELLO_EXECUTABLE` はコピーしない。
@@ -52,7 +63,7 @@ JSONにコメントfieldを追加しない。他の生成物にはgenerated表�
 - repo全体の選択checkoutを保持する。SDKは `nagi-model` をrepo相対で参照するため、
   `sdk/rust` 単独コピーでは足りない。path依存自体はrevisionをpinしない。
   revision選択は呼出側の責務で、未確認の公開crateや外部配布済みSDKを仮定しない。
-- 最小構成はhostで検査できる契約libraryとする。`entrypoint.target=bin/<package_name>` は
+- 既定の最小構成はhostで検査できる契約libraryとする。`entrypoint.target=bin/<package_name>` は
   将来package内のlocatorであり、生成される実行ファイルではない。native runtime adapter・
   executable・package接続は後続作業。metadataの受理と起動可能性を同一視しない。
 - 両言語の表示名を必須入力とし、実行時UIは生成しない。locale解決の正本は既存SDKで、

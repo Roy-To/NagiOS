@@ -103,7 +103,16 @@ def normalize_inputs(inputs, contract=None, repo_root=REPO_ROOT):
                     and value != contract["sdkReference"]["packageVersion"]):
                 raise ValueError("unsupported_sdk_package_version")
         result[key] = value
+    profile = contract["profiles"].get(result["profile"], {})
+    if result["package_name"] in profile.get("reservedPackageNames", []):
+        # Cargo refuses these names for an executable.
+        raise ValueError("invalid_template_input:package_name")
     return result
+
+
+def profile_outputs(contract, profile):
+    """The files of a profile; the default profile uses the top-level list."""
+    return contract["profiles"].get(profile, contract)["outputs"]
 
 
 def _substitute(value, inputs):
@@ -131,7 +140,7 @@ def preview(inputs, contract=None, repo_root=REPO_ROOT):
                                               values.get("sdk_rev"))
     values["sdk_note"] = "\n".join(reference["readmeNote"])
     result = {}
-    for output in contract["outputs"]:
+    for output in profile_outputs(contract, values["profile"]):
         if "data" in output:
             text = json.dumps(_substitute(contract[output["data"]], values),
                               ensure_ascii=False, indent=2) + "\n"

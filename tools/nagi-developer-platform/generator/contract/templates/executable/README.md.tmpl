@@ -1,0 +1,28 @@
+# Level 0 Linux executable
+
+Generated from the NDP-02 contract. This project builds one static x86-64 Linux
+executable that checks its own app identity with the public SDK and exits. It opens
+no window and uses no Nagi service. Display names are in manifest.json, with en-US
+and ja-JP and en-US fallback.
+
+${sdk_note}
+
+## Test, build and package
+
+Prepare the Rust toolchain with the x86_64-unknown-linux-musl target and a built
+nagi-pkg first.
+
+```sh
+cargo test --lib
+nagi-pkg manifest validate manifest.json
+cargo build --release --target x86_64-unknown-linux-musl
+nagi-pkg build manifest.json target/x86_64-unknown-linux-musl/release/${package_name} ${package_name}.xapp
+nagi-pkg info ${package_name}.xapp
+```
+
+manifest.json names bin/${package_name}. It becomes the entry ${package_name} in the package.
+nagi-pkg refuses a package above 1 MiB and fields longer than XAPP v1 allows.
+
+The package is unsigned. It cannot be installed on Nagi, and building it does not show
+that the app starts there. Generation runs none of these commands and fetches nothing.
+See UNSUPPORTED_APIS.md. Host checks are not Nagi target acceptance.

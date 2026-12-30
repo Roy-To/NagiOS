@@ -1,0 +1,10 @@
+// Generated from the NDP-02 Level 0 contract; no Nagi runtime service is used.
+use std::process::ExitCode;
+
+/// Checks the app identity with the public SDK and exits.
+fn main() -> ExitCode {
+    match app::identity() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}

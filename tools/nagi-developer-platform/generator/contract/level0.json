@@ -83,7 +83,7 @@
     "profile": {
       "default": "host-contract-library",
       "type": "string",
-      "enum": ["host-contract-library"]
+      "enum": ["host-contract-library", "linux-static-executable"]
     }
   },
   "manifest": {
@@ -112,6 +112,22 @@
     {"path": "README.md", "template": "templates/README.md.tmpl"},
     {"path": "UNSUPPORTED_APIS.md", "template": "templates/UNSUPPORTED_APIS.md.tmpl"}
   ],
+  "profiles": {
+    "linux-static-executable": {
+      "status": "PROVISIONAL",
+      "rustTarget": "x86_64-unknown-linux-musl",
+      "reservedPackageNames": ["build", "deps", "examples", "incremental"],
+      "outputs": [
+        {"path": ".cargo/config.toml", "template": "templates/executable/config.toml.tmpl"},
+        {"path": "Cargo.toml", "template": "templates/executable/Cargo.toml.tmpl"},
+        {"path": "manifest.json", "data": "manifest"},
+        {"path": "src/lib.rs", "template": "templates/lib.rs.tmpl"},
+        {"path": "src/main.rs", "template": "templates/executable/main.rs.tmpl"},
+        {"path": "README.md", "template": "templates/executable/README.md.tmpl"},
+        {"path": "UNSUPPORTED_APIS.md", "template": "templates/executable/UNSUPPORTED_APIS.md.tmpl"}
+      ]
+    }
+  },
   "writePolicy": {
     "destination": "explicit-new-directory-only",
     "existingDestination": "reject-even-if-empty",

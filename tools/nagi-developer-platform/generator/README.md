@@ -37,6 +37,11 @@ cd <repo外の既存directory>/level-zero && cargo build --lib
 入力の検査には手元のcheckoutのschemaを使うので、SHAのSDKと食い違うことがある。
 repo外でのbuildは [external_build.py](../validation/README.md) が確認する。
 
+`--profile linux-static-executable` を付けると、packageにできる実行物の雛形になる
+（`src/main.rs` と `.cargo/config.toml` が加わる）。既定はこれまでどおりlibraryだけ。
+buildからpackage作成までのcommandは、生成された `README.md` にある。
+形式を選んだ理由と制約は [成果物形式](../../../docs/development/developer-platform/payload-formats.md)。
+
 結果はJSON1行（`created` / `planned` / `failed`）。終了値は成功0、失敗1。
 結果に絶対pathは含めない。Python APIは `generate.plan(...)` / `generate.generate(...)`。
 

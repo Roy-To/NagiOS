@@ -253,6 +253,35 @@ class Level0ContractTests(unittest.TestCase):
         self.assertIn("No executable", first["README.md"])
         self.assertIn("never grants authority", first["UNSUPPORTED_APIS.md"])
 
+    def test_executable_profile_adds_a_program_and_keeps_the_default_unchanged(self):
+        name = "linux-static-executable"
+        profile = self.contract["profiles"][name]
+        default, files = preview(self.inputs), preview(dict(self.inputs, profile=name))
+        self.assertEqual(default, preview(dict(self.inputs, profile="host-contract-library")))
+        self.assertEqual(set(files) - set(default), {".cargo/config.toml", "src/main.rs"})
+        self.assertEqual({path for path in default if default[path] == files[path]},
+                         {"manifest.json", "src/lib.rs"})
+        for path, content in files.items():
+            self.assertNotIn("${", content)
+            if path != "manifest.json":
+                self.assertIn("Generated", content)
+        # The program, the build settings and the README must name the same artifact.
+        target = profile["rustTarget"]
+        self.assertIn("app::identity()", files["src/main.rs"])
+        self.assertRegex(files["Cargo.toml"], r'(?m)^\[lib\]\nname = "app"$')
+        self.assertIn("[target." + target + "]", files[".cargo/config.toml"])
+        self.assertIn("relocation-model=static", files[".cargo/config.toml"])
+        self.assertIn("target/" + target + "/release/level-zero ", files["README.md"])
+        self.assertEqual(json.loads(files["manifest.json"])["entrypoint"],
+                         {"kind": "native", "target": "bin/level-zero"})
+        self.assertIn("not Nagi target acceptance", files["README.md"])
+        self.assertIn("unsigned", files["README.md"])
+        self.assertIn("never grants authority", files["UNSUPPORTED_APIS.md"])
+        for reserved in profile["reservedPackageNames"]:
+            preview(dict(self.inputs, package_name=reserved))
+            with self.subTest(reserved=reserved), self.assertRaises(ValueError):
+                preview(dict(self.inputs, package_name=reserved, profile=name))
+
     def test_json_encodes_display_names_as_data(self):
         inputs = copy.deepcopy(self.inputs)
         inputs["display_name"] = {"en-US": 'Name "quotes" ${app_id} \\', "ja-JP": "日本語😀"}
