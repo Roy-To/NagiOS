@@ -822,6 +822,61 @@ mod tests {
     }
 
     #[test]
+    fn home_title_search_keeps_profile_objects_separate_after_owner_revoke() {
+        use crate::search::{HomeNoteTitle, NotesSearchProvider};
+
+        let owner_a = FakeAccess::new(true);
+        let owner_b = FakeAccess::new(true);
+        let store_a = Arc::new(ProfileNotesObjectStore::new(owner_a.clone()));
+        let store_b = Arc::new(ProfileNotesObjectStore::new(owner_b));
+        let mut doc_a = note();
+        doc_a.title = "crosscheck-note".into();
+        let mut doc_b = doc_a.clone();
+        doc_b.title = "secondproof-note".into();
+        store_a.ensure_initialized().unwrap();
+        store_b.ensure_initialized().unwrap();
+        store_a.commit(&doc_a, 0).unwrap();
+        store_b.commit(&doc_b, 0).unwrap();
+
+        let provider_a = NotesSearchProvider::new(store_a);
+        let provider_b = NotesSearchProvider::new(store_b);
+        let row_a = HomeNoteTitle {
+            object_id: doc_a.id,
+            title: doc_a.title,
+        };
+        let row_b = HomeNoteTitle {
+            object_id: doc_b.id,
+            title: doc_b.title,
+        };
+        assert_eq!(
+            provider_a.search_titles_for_home("crosscheck", 10, || Ok(())),
+            Ok(vec![row_a])
+        );
+        assert_eq!(
+            provider_a.search_titles_for_home("secondproof", 10, || Ok(())),
+            Ok(vec![])
+        );
+        assert_eq!(
+            provider_b.search_titles_for_home("crosscheck", 10, || Ok(())),
+            Ok(vec![])
+        );
+        assert_eq!(
+            provider_b.search_titles_for_home("secondproof", 10, || Ok(())),
+            Ok(vec![row_b.clone()])
+        );
+
+        owner_a.revoke();
+        assert_eq!(
+            provider_a.search_titles_for_home("crosscheck", 10, || Ok(())),
+            Err(StoreError::SessionGateRejected)
+        );
+        assert_eq!(
+            provider_b.search_titles_for_home("secondproof", 10, || Ok(())),
+            Ok(vec![row_b])
+        );
+    }
+
+    #[test]
     fn profile_store_does_not_initialize_an_unreserved_or_corrupt_object() {
         let unreserved = FakeAccess::new(false);
         let store = ProfileNotesObjectStore::new(unreserved.clone());
