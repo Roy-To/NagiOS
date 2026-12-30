@@ -248,6 +248,25 @@ class LocalAiRunTests(unittest.TestCase):
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
 
+    def test_guest_failure_during_question_capture_prevents_submission(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.side_effect = [[], ["Out of memory: Killed process"]]
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home", home_capture(prompt_x=None), home_capture(),
+            home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            with self.assertRaisesRegex(ValueError, "guest failure during Home capture"):
+                local_ai.record_home(guest, flow, self.bundle)
+
+        guest.keys.assert_called_once_with("q")
+        guest.wait_for.assert_not_called()
+        self.assertEqual(guest.ppm_frame.call_count, 2)
+        self.assertFalse((self.bundle / "question.ppm").exists())
+
     def test_recording_runs_once_and_reaps_after_failure(self):
         identity = self.check()
         output = self.bundle / "recording"

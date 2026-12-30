@@ -228,11 +228,17 @@ def require_visible_home_change(question, pending, reply, stable_reply):
     }
 
 
+def guest_failed(serial):
+    return any(marker in serial for marker in FAILURE_MARKERS) or OOM.search(serial) is not None
+
+
 def wait_home_capture(guest, accept, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if guest.process.poll() is not None:
             raise ValueError("guest exited during Home capture")
+        if guest_failed("\n".join(guest.lines())):
+            raise ValueError("guest failure during Home capture")
         frame = guest.ppm_frame()
         if accept(frame):
             return frame
@@ -300,7 +306,7 @@ def record_home(guest, flow, output, *, answer_timeout=180):
 def inspect_recording(path, identity):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
     serial_text = serial.decode(errors="replace")
-    if any(marker in serial_text for marker in FAILURE_MARKERS) or OOM.search(serial_text):
+    if guest_failed(serial_text):
         raise ValueError("guest failure in final serial")
     names = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
     frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in names}
