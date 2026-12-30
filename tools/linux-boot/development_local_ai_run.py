@@ -418,8 +418,9 @@ class DevelopmentGuest(Guest):
         return development_argv(bundle)
 
     def keys(self, *names: str) -> None:
-        require_healthy_home_guest(self, "before E-4 keyboard input")
-        super().keys(*names)
+        for name in names:
+            require_healthy_home_guest(self, "before E-4 keyboard input")
+            super().keys(name)
 
     def click_pointer(self) -> None:
         require_healthy_home_guest(self, "before E-4 pointer click")

@@ -513,9 +513,39 @@ class LocalAiRunTests(unittest.TestCase):
                         self.assertEqual(transport.call_count, sent_at_capture)
                     else:
                         flow.register_and_unlock(guest)
-                        self.assertEqual(transport.call_count, sent_at_capture + 2)
+                        self.assertEqual(transport.call_count, sent_at_capture + len(flow.password) + 1)
                         transport.assert_called_with(guest, "ret")
 
+
+    def test_typing_checks_health_between_keys(self):
+        for failure in ("guest failure", "guest exited", None):
+            with self.subTest(failure=failure):
+                guest = object.__new__(local_ai.DevelopmentGuest)
+                guest.process = Mock()
+                guest.process.poll.return_value = None
+                guest.serial = self.bundle / "serial.log"
+                guest.serial.write_text("")
+                guest.socket = self.bundle / "qmp.sock"
+                sent = []
+
+                def send_key(socket, command, timeout, *, arguments):
+                    self.assertEqual(command, "send-key")
+                    sent.append(arguments["keys"][0]["data"])
+                    if failure == "guest failure":
+                        guest.serial.write_text("Out of memory: Killed process")
+                    elif failure == "guest exited":
+                        guest.process.poll.return_value = 0
+
+                with patch("run_main_image_flow.qmp_command", side_effect=send_key), patch(
+                    "run_main_image_flow.time.sleep"
+                ):
+                    if failure is None:
+                        guest.type("abc")
+                        self.assertEqual(sent, ["a", "b", "c"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, failure + " before E-4 keyboard input"):
+                            guest.type("abc")
+                        self.assertEqual(sent, ["a"])
 
     def test_home_tile_click_checks_health_after_desktop_capture(self):
         for failure in ("OOM", "exit", None):
