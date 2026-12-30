@@ -776,6 +776,7 @@ class Flow:
             self.click_after_stable_frame(guest, (12, 86))
         else:
             guest.keys("down", "down", "ret")
+        guest.wait_for_dark_settings()
         self.shot(guest, "settings-profile-return", "Returned from Profile Settings", require_stable=True)
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:

@@ -600,6 +600,11 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 runner = flow.Flow(Path("bundle"), Path("report"), "ja",
                                    pointer_launch=pointer, profile_settings=True)
                 runner.exercise_profile_settings(guest)
+                guest.wait_for_dark_settings.assert_called_once_with()
+                self.assertLess(guest.mock_calls.index(call.wait_for_dark_settings()),
+                                guest.mock_calls.index(call.settle(
+                                    Path("report/04-settings-profile-return.png"), require_stable=True,
+                                )))
                 # Back is the fourth row, after Notification Focus.
                 if pointer:
                     self.assertEqual(guest.move_pointer.call_args_list,
@@ -616,6 +621,18 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                     "01-settings-profile.png", "02-settings-notifications.png",
                     "03-settings-model.png", "04-settings-profile-return.png",
                 ])
+
+    def test_profile_back_rejects_an_unrecognized_return_screen(self):
+        for pointer in (False, True):
+            with self.subTest(pointer=pointer):
+                guest = Mock(run=Path("fixture"))
+                guest.settle.return_value = b"frame"
+                guest.wait_for_dark_settings.side_effect = flow.FlowError("Dark Settings did not return")
+                runner = flow.Flow(Path("bundle"), Path("report"), "en",
+                                   pointer_launch=pointer, profile_settings=True)
+                with self.assertRaisesRegex(flow.FlowError, "Dark Settings did not return"):
+                    runner.exercise_profile_settings(guest)
+                self.assertFalse(any("profile-return" in step["screen"] for step in runner.steps))
 
     def test_five_app_settings_checks_theme_after_input_before_recording(self):
         for pointer in (False, True):
