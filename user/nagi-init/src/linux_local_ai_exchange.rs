@@ -50,8 +50,14 @@ pub(super) fn generate(
                 2
             }
             Message::Stage(Stage::Generating) => 3,
-            Message::Terminal(Terminal::Answer(text)) if loading_observed => return Ok(text),
-            Message::Terminal(Terminal::Answer(_)) => return Err(Failure::Transport),
+            Message::Terminal(Terminal::Answer(text) | Terminal::MeasuredAnswer { text, .. })
+                if loading_observed =>
+            {
+                return Ok(text);
+            }
+            Message::Terminal(Terminal::Answer(_) | Terminal::MeasuredAnswer { .. }) => {
+                return Err(Failure::Transport);
+            }
             Message::Terminal(Terminal::Failed(failure)) => return Err(failure),
             Message::Client(_) => return Err(Failure::Transport),
         };
