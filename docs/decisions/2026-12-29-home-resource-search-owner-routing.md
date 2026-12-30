@@ -54,6 +54,37 @@ deadline, without displaying its rows. An invalid frame or an incomplete
 drain closes the channel.
 The Desktop and resource owners authorize the operation and perform the open.
 
+## Live provider authorization
+
+The 2026-12-29 product decision permits one Home-only capability for
+searching and requesting that a returned resource open. The proposed signed
+manifest name is `home.resources.search`. It remains outside the
+consent-free grants in ADR 0076. The channel derives the caller and the
+current profile from the admitted Home launch. Request text and resource IDs
+carry no profile or application authority.
+
+Files and Notes keep separate, default-denied choices for the active profile
+session. The provider checks the choice and the live launch before querying
+its own profile storage and again before returning any rows. Home receives a
+bounded list of matched labels and opaque result IDs. The selected resource
+opens through its own app. Home receives neither the resource contents nor a
+general-purpose listing or mutation API.
+
+An unavailable provider and a denied provider have the same reply shape.
+Revocation invalidates pending results and previously issued selections for
+that provider. The revocation path must also clear already displayed rows
+and counts before reporting completion. Closing the Home launch is sufficient
+if its window and outstanding operations are retired. Logout retires the
+whole channel and both choices. An open checks the current choice and
+session again before dispatch. Profile changes start a new channel with no
+previously issued selections.
+
+The first Notes owner step projects matching live titles and object IDs
+from Notes summaries. It applies the existing text normalization and
+returns no body snippets. Files continues to use its owner search and
+location authorization. Neither owner is connected to the product Home
+channel by the Notes projection alone.
+
 ## Scope and verification
 
 This change gives the existing Search response a fixed destination mapping.

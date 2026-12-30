@@ -884,6 +884,71 @@ fn search_provider_emits_note_and_block_metadata_without_owning_an_index() {
 }
 
 #[test]
+fn home_title_search_returns_no_rows_after_permission_changes() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let older = app.create_note("plan 旅行案").unwrap();
+    older.flush().unwrap();
+    let title = app.create_note("ＰＬＡＮ 旅行").unwrap();
+    title.flush().unwrap();
+
+    let body = app.create_note("別のメモ").unwrap();
+    body.append_block(Block::new(
+        app.new_block_id(),
+        BlockKind::Paragraph("plan 旅行".to_owned()),
+    ))
+    .unwrap();
+    body.flush().unwrap();
+
+    let deleted = app.create_note("plan 旅行（削除済み）").unwrap();
+    deleted.flush().unwrap();
+    let deleted_id = deleted.note().id;
+    drop(deleted);
+    app.delete_note(deleted_id).unwrap();
+
+    let provider = NotesSearchProvider::new(store);
+    let rows = provider
+        .search_titles_for_home("plan 旅行", 1, || Ok(()))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].object_id, title.note().id);
+    assert_eq!(rows[0].title, "ＰＬＡＮ 旅行");
+
+    let all_matches = provider
+        .search_titles_for_home("plan 旅行", 10, || Ok(()))
+        .unwrap();
+    assert_eq!(
+        all_matches
+            .iter()
+            .map(|row| row.object_id)
+            .collect::<Vec<_>>(),
+        [title.note().id, older.note().id]
+    );
+
+    assert!(matches!(
+        provider.search_titles_for_home("plan 旅行", 1, || Err(StoreError::SessionGateRejected)),
+        Err(StoreError::SessionGateRejected)
+    ));
+    let mut checks = 0;
+    assert!(matches!(
+        provider.search_titles_for_home("plan 旅行", 1, || {
+            checks += 1;
+            if checks == 1 {
+                Ok(())
+            } else {
+                Err(StoreError::SessionGateRejected)
+            }
+        }),
+        Err(StoreError::SessionGateRejected)
+    ));
+    assert_eq!(checks, 2);
+}
+
+#[test]
 fn search_provider_normalizes_stored_full_width_text() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = make_app(
