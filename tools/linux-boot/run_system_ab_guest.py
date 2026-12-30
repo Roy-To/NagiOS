@@ -118,11 +118,14 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> b
             content = observed.decode("utf-8", errors="replace")
             reject_startup_failure(content)
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
-        if exited:
+        ready = any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines)
+        if exited or (ready and process.poll() is not None):
             failure = GuestExitedBeforeReady("System trial QEMU exited before readiness")
             add_checkpoint(failure, content)
             raise failure
-        if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
+        if ready:
+            if time.monotonic() >= deadline:
+                break
             return observed
         time.sleep(0.2)
     failure = GuestReadinessTimeout("System trial did not report readiness before the deadline")
