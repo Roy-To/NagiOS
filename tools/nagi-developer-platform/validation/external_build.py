@@ -196,7 +196,7 @@ def check_external(revision=None, timeout=300, cancel=None, library_only=False):
             result["package_info"] = package(project / generated_check.MANIFEST_NAME, executable,
                                              scratch / (PROJECT + ".xapp"), env, scratch,
                                              timeout, cancel)
-            result["package"] = "passed"
+            result.update(package="passed", reason="package_verified")
         except generator.GenerationError as error:
             return {**result, "status": "failed", "reason": "generation_failed",
                     "detail": error.code}

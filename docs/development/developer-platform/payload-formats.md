@@ -36,7 +36,8 @@ Manifestの `entrypoint.kind` は `native`、`target` は `bin/<package_name>`�
 
 ### package（XAPP v1と `nagi-pkg build`）
 
-- header・Manifest・実行物の合計で1 MiBまで。雛形のreleaseは大きさを優先した設定にする
+- header・Manifest・実行物の合計で1 MiBまで。雛形のreleaseは大きさを優先した設定にする。
+  identityを確認して終わるだけの雛形で、実行物は375,224 byte（上限の約36%。macOS hostでbuild）
 - 実行物は1つ。entryは `bin/` を除いた平らな名前
 - UTF-8で `id`・英語の表示名・entryは各64 byte、`version` は32 byteまで。雛形の入力上限（IDは255文字など）より短く、超えると `nagi-pkg` が拒否する
 - resources、icon、intents、services、権限要求があるManifestは拒否

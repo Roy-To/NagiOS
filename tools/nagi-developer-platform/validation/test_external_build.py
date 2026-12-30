@@ -206,6 +206,7 @@ class RealBuildTests(unittest.TestCase):
         result = external_build.check_external()
         self.assertEqual(["passed"] * 5, [result[name] for name in (
             "status", "tests", "manifest", "payload", "package")], result)
+        self.assertEqual("package_verified", result["reason"])
         self.assertEqual(("com.example.level-zero", "level-zero"),
                          (result["package_info"]["id"], result["package_info"]["entry"]))
         self.assertLessEqual(result["package_info"]["package_bytes"], 1_048_576)
