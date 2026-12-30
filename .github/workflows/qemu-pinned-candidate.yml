@@ -63,6 +63,14 @@ on:
         description: Verify the same Home notification before and after toggling Focus
         default: false
         type: boolean
+      home_focus_locale:
+        description: Limit a Home Focus development run to one locale and both input routes
+        type: choice
+        default: both
+        options:
+          - both
+          - en
+          - ja
       home_registry_open:
         description: Verify registered Notes opens from Home Search on both input routes
         default: false
@@ -126,6 +134,7 @@ jobs:
       SDK_SAMPLE: ${{ inputs.sdk_sample }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
       HOME_FOCUS_CYCLE: ${{ inputs.home_focus_cycle }}
+      HOME_FOCUS_LOCALE: ${{ inputs.home_focus_locale || 'both' }}
       HOME_SEARCH: ${{ inputs.home_search }}
       HOME_REGISTRY_OPEN: ${{ inputs.home_registry_open }}
       TERMINAL_INPUT: ${{ inputs.terminal_input }}
@@ -155,6 +164,11 @@ jobs:
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then
             [[ "$FIVE_APP_INPUT" == true && "$PROFILE_SETTINGS" == true && "$NOTIFICATION_REBOOT" != true ]] || exit 1
           fi
+          case "$HOME_FOCUS_LOCALE" in
+            both) ;;
+            en|ja) [[ "$HOME_FOCUS_CYCLE" == true ]] || exit 1 ;;
+            *) exit 1 ;;
+          esac
           if [[ "$HOME_FOCUS_CYCLE" == true ]]; then
             [[ "$HOME_NOTIFICATION_DISPLAY" == true ]] || exit 1
             for mode in "$NOTES_ACTIVITY" "$NOTES_ACTIVITY_REBOOT" "$NOTES_LOGICAL_REBOOT" \
@@ -342,7 +356,7 @@ jobs:
             --source "$CANDIDATE" --home-public-result
       - name: Run the English development guest flow
         id: en
-        if: 'inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt'
+        if: 'inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && inputs.home_focus_locale != ''ja'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -361,7 +375,7 @@ jobs:
             --locale en --source "$CANDIDATE" "${args[@]}"
       - name: Run the Japanese development guest flow
         id: ja
-        if: '!cancelled() && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'''
+        if: '!cancelled() && inputs.home_search == ''none'' && !inputs.sdk_sample && !inputs.terminal_input && !inputs.notification_reboot && !inputs.package_bootstrap_interrupt && steps.build.outcome == ''success'' && inputs.home_focus_locale != ''en'''
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows"
@@ -483,7 +497,8 @@ jobs:
             if [[ "${{ steps.notification.outcome }}" == success ]]; then outcome=success; fi
           elif [[ "$PACKAGE_BOOTSTRAP_INTERRUPT" == true ]]; then
             if [[ "${{ steps.package_interrupt.outcome }}" == success ]]; then outcome=success; fi
-          elif [[ "${{ steps.en.outcome }}" == success && "${{ steps.ja.outcome }}" == success ]]; then
+          elif [[ ( "$HOME_FOCUS_LOCALE" == ja || "${{ steps.en.outcome }}" == success ) &&
+                  ( "$HOME_FOCUS_LOCALE" == en || "${{ steps.ja.outcome }}" == success ) ]]; then
             if [[ ( "$FILES_MOVE" != true || "${{ steps.files_move.outcome }}" == success ) &&
                   ( "$FILES_SEARCH_CONSENT" != true || "${{ steps.files_search_consent.outcome }}" == success ) &&
                   ( "$FILES_SEARCH_CONSENT_REBOOT" != true || "${{ steps.files_search_consent_reboot.outcome }}" == success ) &&
@@ -502,6 +517,7 @@ jobs:
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then args+=(--include-home --notification-reboot); fi
           if [[ "$HOME_NOTIFICATION_DISPLAY" == true ]]; then args+=(--home-notification-display); fi
           if [[ "$HOME_FOCUS_CYCLE" == true ]]; then args+=(--home-focus-cycle); fi
+          if [[ "$HOME_FOCUS_LOCALE" != both ]]; then args+=(--home-focus-locale "$HOME_FOCUS_LOCALE"); fi
           if [[ "$PACKAGE_INVENTORY" == true ]]; then args+=(--package-inventory); fi
           if [[ "$PACKAGE_BOOTSTRAP_RECOVERY" == true ]]; then args+=(--package-bootstrap-recovery); fi
           if [[ "$PROFILE_SETTINGS" == true ]]; then args+=(--profile-settings); fi

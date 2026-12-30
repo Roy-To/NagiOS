@@ -47,12 +47,19 @@ def package_digests(observation):
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
-             home_focus_cycle=False,
+             home_focus_cycle=False, home_focus_locale=None,
              package_bootstrap_interrupt=False,
              home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None,
              notification_dismissal_reboot=False):
     if home_focus_cycle and not home_notification_display:
         raise ValueError("Home Focus cycle requires Home notification display")
+    locales = {"en", "ja"}
+    if home_focus_locale is not None:
+        if not home_focus_cycle or home_focus_locale not in locales:
+            raise ValueError("Home Focus locale requires the Focus cycle and en or ja")
+        if package_inventory or bootstrap_recovery:
+            raise ValueError("single-locale Home Focus cannot include package inventory or recovery")
+        locales = {home_focus_locale}
     if notification_dismissal_reboot and not notification_reboot:
         raise ValueError("dismissal readback requires the notification reboot mode")
     if home_search is not None and (home_search not in HOME_SEARCH_SCENARIOS or any((
@@ -256,7 +263,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                            notification_reboot={flag: result[flag] for flag in sorted(flags)})
         write(directory / "completed.json", receipt)
         return receipt
-    if success and (not verified or set(flows) != {"en", "ja"}):
+    if success and (not verified or set(flows) != locales):
         raise ValueError("successful run lacks matching bundle or guest evidence")
 
     require_flow = require_input_acceptance if include_home else require_guest_check
@@ -265,7 +272,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     if verified:
         for locale, result in flows.items():
             try:
-                if locale not in ("en", "ja") or not isinstance(result, dict) or result.get("locale") != locale:
+                if locale not in locales or not isinstance(result, dict) or result.get("locale") != locale:
                     raise ValueError(f"guest evidence locale mismatch: {locale}")
                 require_flow(result, identity)
                 outcomes[locale] = True
@@ -276,6 +283,10 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                "scope": scope if success else "incomplete",
                "artifacts": pins if verified else {}, "guest_flows": outcomes,
                "release_accepted": False}
+    if home_focus_locale is not None:
+        receipt["home_focus_locale"] = home_focus_locale
+        if success:
+            receipt["scope"] = "development_home_focus_locale"
     if include_home and success:
         receipt["input_observations"] = {locale: result["criteria"] for locale, result in flows.items()}
         reports = {locale: result.get("boot_media") for locale, result in flows.items()}
@@ -374,6 +385,7 @@ def main():
     finish.add_argument("--notification-dismissal-reboot", action="store_true")
     finish.add_argument("--home-notification-display", action="store_true")
     finish.add_argument("--home-focus-cycle", action="store_true")
+    finish.add_argument("--home-focus-locale", choices=("en", "ja"))
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     finish.add_argument("--home-registry-open", action="store_true")
     finish.add_argument("--sdk-sample", action="store_true")
@@ -431,7 +443,7 @@ def main():
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
                  notification_dismissal_reboot=args.notification_dismissal_reboot,
                  home_notification_display=args.home_notification_display,
-                 home_focus_cycle=args.home_focus_cycle,
+                 home_focus_cycle=args.home_focus_cycle, home_focus_locale=args.home_focus_locale,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
                  sdk_sample=args.sdk_sample, home_search=args.home_search)
