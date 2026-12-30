@@ -945,8 +945,7 @@ pub(super) fn run_release_login(
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
     startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
-    #[cfg(nagi_dev_local_ai)]
-    development_model_mount: Option<
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
         &std::sync::Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     >,
 ) -> Result<(), BackendError> {

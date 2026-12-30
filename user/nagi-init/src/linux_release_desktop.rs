@@ -187,8 +187,7 @@ pub(super) fn run(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
-    #[cfg(nagi_dev_local_ai)]
-    development_model_mount: Option<
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     >,
     #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
@@ -668,8 +667,7 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
-    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
-    development_model_mount: Option<
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))] development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     >,
     #[cfg(feature = "linux-files-app")]

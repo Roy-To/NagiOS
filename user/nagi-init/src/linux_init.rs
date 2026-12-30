@@ -84,15 +84,24 @@ mod linux_c1_runtime_admission_correlation;
 ))]
 #[path = "linux_c3_boot_launch.rs"]
 mod linux_c3_boot_launch;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
+))]
+#[path = "linux_local_ai_request.rs"]
+mod linux_local_ai_request;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(nagi_dev_local_ai, test)
+))]
+#[path = "linux_local_ai_worker.rs"]
+mod linux_local_ai_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_mount_prerequisites/mod.rs"]
 mod linux_mount_prerequisites;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", any(nagi_dev_local_ai, test)))]
-#[path = "linux_local_ai_worker.rs"]
-mod linux_local_ai_worker;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_local_ai, feature = "linux-home-app"))]
-#[path = "linux_local_ai_request.rs"]
-mod linux_local_ai_request;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_service_lifecycle_log.rs"]
 mod linux_service_lifecycle_log;
@@ -4227,8 +4236,7 @@ mod linux_x86_64_process {
     pub(super) fn poll_local_ai_retired() -> bool {
         use std::sync::atomic::Ordering;
         !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire)
-            || (reap_pending_child_exits().is_ok()
-                && !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire))
+            || (reap_pending_child_exits().is_ok() && !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire))
     }
 
     #[cfg(any(nagi_dev_local_ai, test))]
@@ -4256,9 +4264,8 @@ mod linux_x86_64_process {
 
     #[cfg(any(nagi_dev_local_ai, test))]
     struct LocalAiWorkerResources {
-        media: std::sync::Arc<
-            linux_mount_prerequisites::development_model::DevelopmentModelPayloads,
-        >,
+        media:
+            std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelPayloads>,
         _permit: LocalAiWorkerPermit,
     }
 
@@ -16360,7 +16367,10 @@ mod tests {
         let development = application_surface_arguments(&home, locale, None, true);
         if cfg!(all(nagi_dev_local_ai, feature = "linux-home-app")) {
             let (args, count) = development.unwrap();
-            assert_eq!(&args[..count], ["--locale", "en-US", "--development-local-ai"]);
+            assert_eq!(
+                &args[..count],
+                ["--locale", "en-US", "--development-local-ai"]
+            );
         } else {
             assert!(matches!(development, Err(BackendError::ProtocolViolation)));
         }
