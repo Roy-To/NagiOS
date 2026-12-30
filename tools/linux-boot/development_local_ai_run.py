@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ MAX_CPIO_BYTES = 128 * 1024 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
 MEDIA_UNAVAILABLE = "NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE"
+HOME_LIFECYCLE_LINE = re.compile(rb"^NAGI_DEV_LOCAL_AI ", re.MULTILINE)
 REQUEST_NUMBER = r"([1-9][0-9]{0,19})"
 REQUEST_FIELDS = rf" home_launch={REQUEST_NUMBER} attempt={REQUEST_NUMBER}"
 HOME_TERMINAL = re.compile(
@@ -186,7 +188,8 @@ def require_lifecycle(serial, media_generation, worker_pins):
     }
     observed = {}
     prefix = "NAGI_DEV_LOCAL_AI "
-    for line in serial.splitlines(keepends=True):
+    # Match the LF framing used by the live serial observer, retaining CRLF.
+    for line in StringIO(serial, newline="\n"):
         if line.startswith(MEDIA_UNAVAILABLE):
             raise ValueError("guest rejected the development model media")
         if not line.startswith(prefix):
@@ -306,12 +309,17 @@ def home_request_failure(serial, terminal):
     return HomeRequestFailed(stage, worker_checkpoint)
 
 
-def wait_home_answer(guest, timeout):
+def wait_home_answer(guest, timeout, *, before_submission=b""):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if guest.process.poll() is not None:
             raise ValueError("guest exited while waiting for the Home answer")
         observed = read_bounded(guest.serial, MAX_CAPTURE_BYTES)
+        if not observed.startswith(before_submission):
+            raise ValueError("serial history changed after question submission")
+        first_event = HOME_LIFECYCLE_LINE.search(observed)
+        if first_event is not None and first_event.start() < len(before_submission):
+            raise ValueError("Home request evidence preceded question submission")
         serial = observed.decode(errors="replace")
         if guest_failed(serial):
             raise ValueError("guest failure while waiting for the Home answer")
@@ -371,6 +379,9 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     (output / "question.ppm").write_bytes(question)
     title_prompt, _ = home_pixels(question)
     ready_controls = question_controls(question, height)
+    before_submission = read_bounded(guest.serial, MAX_CAPTURE_BYTES)
+    if HOME_LIFECYCLE_LINE.search(before_submission):
+        raise ValueError("Home request evidence preceded question submission")
     guest.keys("ret")
     # The framebuffer and serial output are sampled independently. The owner
     # can write the answer while an already captured frame still shows pending.
@@ -380,7 +391,7 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     ))
     (output / "pending.ppm").write_bytes(pending)
     _, pending_body = home_pixels(pending)
-    observed_serial = wait_home_answer(guest, answer_timeout)
+    observed_serial = wait_home_answer(guest, answer_timeout, before_submission=before_submission)
 
     def reply_visible(frame):
         return question_form_matches(frame, lambda identity, body: identity == title_prompt

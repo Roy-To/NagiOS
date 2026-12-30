@@ -192,6 +192,24 @@ class LocalAiRunTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             local_ai.require_lifecycle("\n".join(lines), 1, pins)  # truncated last serial record
 
+    def test_lifecycle_records_require_a_serial_line_boundary(self):
+        events = [
+            "owner=accepted home_launch=2 attempt=1",
+            "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1"
+            + " worker_file=engine-x86_64 worker_sha256=" + "5" * 64,
+            "worker=reaped home_launch=2 attempt=1 worker_pid=13",
+            "owner=answer_written home_launch=2 attempt=1",
+        ]
+        lines = ["NAGI_DEV_LOCAL_AI " + event for event in events]
+        pins = {"baseline": "5" * 64}
+        for newline in ("\n", "\r\n"):
+            serial = newline.join(lines) + newline
+            self.assertEqual(local_ai.require_lifecycle(serial, 1, pins)["worker_pid"], 13)
+        for unframed in ("\r", "\v", "\x85", "\u2028"):
+            serial = "\n".join(["unrelated" + unframed + line for line in lines[:-1]] + lines[-1:])
+            with self.subTest(unframed=unframed), self.assertRaisesRegex(ValueError, "lifecycle"):
+                local_ai.require_lifecycle(serial + "\n", 1, pins)
+
     def test_disk_model_cli_rejects_qemu_parameter_separator_in_bundle_path(self):
         with self.assertRaisesRegex(ValueError, "bundle path"):
             local_ai.development_argv(self.bundle / "has,comma")
@@ -222,9 +240,16 @@ class LocalAiRunTests(unittest.TestCase):
         # The owner can finish before the observer reads serial for a frame
         # already captured with the in-flight controls.
         answer = "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"
-        guest.lines.return_value = [answer]
         guest.serial = self.bundle / "serial.log"
-        guest.serial.write_text(answer + "\n")
+        prior = "guest opened Home\n"
+        guest.serial.write_text(prior)
+        guest.lines.side_effect = lambda: guest.serial.read_text().splitlines()
+
+        def key(name):
+            if name == "ret":
+                guest.serial.write_text(prior + answer + "\n")
+
+        guest.keys.side_effect = key
         question = home_capture()
         pending = home_capture(body_x=15, control_x=10)
         reply = home_capture(body_x=17)
@@ -245,22 +270,59 @@ class LocalAiRunTests(unittest.TestCase):
         flow.opened_app.assert_called_once()
         guest.type.assert_called_once_with(local_ai.SYNTHETIC_QUESTION)
         self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("q",), ("ret",)])
-        self.assertEqual(observed_serial, (answer + "\n").encode())
+        self.assertEqual(observed_serial, (prior + answer + "\n").encode())
         self.assertEqual(set(observed_frames), set(local_ai.HOME_FRAME_NAMES))
         for name, frame in (("question", question), ("pending", pending),
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
             self.assertEqual(observed_frames[f"{name}.ppm"], hashlib.sha256(frame).hexdigest())
 
+    def test_operator_rejects_a_home_answer_already_in_serial_before_submission(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.return_value = []
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text("NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n")
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home", home_capture(prompt_x=None), home_capture(),
+            home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ), self.assertRaisesRegex(ValueError, "Home request evidence preceded question submission"):
+            local_ai.record_home(guest, flow, self.bundle)
+        guest.keys.assert_called_once_with("q")
+        self.assertFalse((self.bundle / "pending.ppm").exists())
+
+    def test_answer_wait_preserves_the_submission_boundary(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        answer = b"NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+        for before, final, error in (
+            (b"before question\n", answer, "serial history changed after question submission"),
+            (b"NAGI_DEV_LOCAL_", answer, "Home request evidence preceded question submission"),
+        ):
+            with self.subTest(before=before):
+                guest.serial.write_bytes(final)
+                with self.assertRaisesRegex(ValueError, error):
+                    local_ai.wait_home_answer(guest, 1, before_submission=before)
+
     def test_guest_failure_during_answer_wait_prevents_reply_capture(self):
         guest, flow = Mock(), Mock()
         guest.process.poll.return_value = None
         guest.lines.return_value = []
         guest.serial = self.bundle / "serial.log"
-        guest.serial.write_text(
-            "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
-            "Out of memory: Killed process"
-        )
+        guest.serial.write_bytes(b"")
+
+        def key(name):
+            if name == "ret":
+                guest.serial.write_text(
+                    "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+                    "Out of memory: Killed process"
+                )
+
+        guest.keys.side_effect = key
         guest.ppm_frame.side_effect = [
             b"ordinary Home", home_capture(prompt_x=None), home_capture(),
             home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
