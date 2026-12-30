@@ -1681,6 +1681,32 @@ fn tags_are_resource_metadata_with_permission_checks_and_copy_identity_rules() {
 }
 
 #[test]
+fn duplicate_normalized_tags_do_not_change_files_metadata_or_activity() {
+    let activity = ActivityRecorder::default();
+    let events = activity.0.clone();
+    let mut provider = InMemoryProvider::new();
+    let location = Location::parse("tagged.txt").unwrap();
+    provider.insert_file(&location, b"original").unwrap();
+    let original = provider.set_tags(&location, &["kept".to_owned()]).unwrap();
+    let mut service = FilesService::new(provider, full_capabilities()).with_activity_sink(activity);
+
+    let tags = [
+        Tag::parse("new").unwrap(),
+        Tag::parse("another").unwrap(),
+        Tag::parse(" new ").unwrap(),
+    ];
+    assert_eq!(
+        service
+            .set_tags(&original, &tags, Actor::User)
+            .unwrap_err()
+            .kind,
+        FilesErrorKind::InvalidName
+    );
+    assert_eq!(service.metadata(&location).unwrap().tags, ["kept"]);
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
 fn workspace_action_adds_a_reference_without_moving_the_file() {
     let workspace = WorkspaceRecorder::default();
     let references = workspace.0.clone();
