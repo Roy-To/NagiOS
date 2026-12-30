@@ -17,12 +17,47 @@ from build_system_ab_pair import (
     build_pair, check_shared_system_packages, read_identity_inputs, shared_app_inputs,
 )
 from main_image_evidence import BUNDLE_FILES, evidence
-from run_system_ab_flow import WITNESS, WITNESS_PATH, run_identity_trial_pair, run_pair
+from run_system_ab_flow import WITNESS, WITNESS_PATH, main, run_identity_trial_pair, run_pair
 from run_system_ab_guest import DESKTOP_READY, GuestStartupFailure, observe_guest, wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
 from system_ab_update import BootHealth, SystemUpdate
 from system_verity import VerityError
+
+
+class SystemABCommandTest(unittest.TestCase):
+    def test_build_failure_retains_bounded_receipt_without_booting(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source_a, source_b = "a" * 40, "b" * 40
+        output = root / "output"
+        arguments = [
+            str(root / "checkout-a"), source_a, str(root / "checkout-b"), source_b,
+            str(root / "assets"), str(output), "--trial-identity-generation", "3",
+        ]
+        failure = subprocess.CalledProcessError(1, ["build", "private fixture path"])
+        with patch("sys.argv", ["run_system_ab_flow.py", *arguments]), \
+                patch("run_system_ab_flow.subprocess.check_output",
+                      side_effect=[source_a, "", source_b, ""]), \
+                patch("run_system_ab_flow.build_pair", side_effect=failure), \
+                patch("run_system_ab_flow.run_identity_trial_pair") as run:
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                main()
+        self.assertIs(raised.exception, failure)
+        run.assert_not_called()
+        self.assertFalse((output / "result.json").exists())
+        receipt = (output / "run" / "failure.json").read_text(encoding="utf-8")
+        self.assertNotIn("private fixture path", receipt)
+        self.assertEqual(json.loads(receipt), {
+            "scope": "development_system_ab",
+            "release_accepted": False,
+            "sources": [source_a, source_b],
+            "boots": [],
+            "failure": {
+                "phase": "build-pair",
+                "reason": "system-pair-build-failed",
+                "last_pid1_checkpoint": "none-observed",
+            },
+        })
 
 
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required for the development test key")
