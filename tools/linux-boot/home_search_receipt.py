@@ -1,0 +1,114 @@
+"""Validate the pinned Home resource-search development run and its control."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
+
+SCOPE = "development_home_search"
+MODES = ("search", "control")
+EXPECTED = {
+    "search": {
+        "initial": {"files": 0, "notes": 0},
+        "notes_enabled": {"files": 0, "notes": 1},
+        "both_enabled": {"files": 2, "notes": 1},
+        "files_revoked": {"files": 0, "notes": 1},
+        "notes_revoked": {"files": 2, "notes": 0},
+        "after_relogin": {"files": 0, "notes": 0},
+        "other_profile_initial": {"files": 0, "notes": 0},
+        "opened": {"file_preview": True, "folder_first_page": True, "note": True},
+        "revoked_home_retired": {"files": True, "notes": True},
+        "standalone_files_opened": True,
+        "profiles": {"a_own": True, "b_own": True, "a_sees_b": False, "b_sees_a": False},
+    },
+    "control": {
+        "app_search_and_open": True,
+        "files": 0,
+        "notes": 0,
+        "resource_open": False,
+        "consent_dialogs": {"files": False, "notes": False},
+    },
+}
+
+
+def matches_observations(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return set(actual) == set(expected) and all(
+            matches_observations(actual[key], value) for key, value in expected.items()
+        )
+    return actual == expected
+
+
+def complete(reports, identities, manifests):
+    """Project the fixed result fields after checking both development flows."""
+    report_keys = {"source", "artifacts", "scope", "mode", "locale", "boot_media",
+                   "home_manifest_sha256", "passed", "release_accepted", "observations"}
+    for mode in MODES:
+        report = reports[mode]
+        if (not isinstance(report, dict) or set(report) != report_keys
+                or report["scope"] != SCOPE or report["mode"] != mode
+                or report["locale"] not in ("en", "ja")
+                or report["boot_media"] != ["system", "data"]
+                or report["passed"] is not True or report["release_accepted"] is not False
+                or not DIGEST.fullmatch(manifests[mode])
+                or report["home_manifest_sha256"] != manifests[mode]):
+            raise ValueError(f"invalid {mode} Home search report")
+        require_fixed_guest_identity(report, identities[mode])
+        if not matches_observations(report["observations"], EXPECTED[mode]):
+            raise ValueError(f"incomplete {mode} Home search observations")
+
+    system = {mode: identities[mode]["artifacts"]["system.raw"] for mode in MODES}
+    init = {mode: identities[mode]["artifacts"]["init"] for mode in MODES}
+    candidate, control = (reports[mode] for mode in MODES)
+    if (candidate["source"] != control["source"] or candidate["locale"] != control["locale"]
+            or system["search"] == system["control"] or init["search"] == init["control"]
+            or manifests["search"] == manifests["control"]):
+        raise ValueError("expected distinct Home manifests, PID 1 builds and System images")
+
+    return {"scope": SCOPE, "source": candidate["source"], "locale": candidate["locale"],
+            "release_accepted": False, "system_sha256": system, "init_sha256": init,
+            "home_manifest_sha256": manifests,
+            "observations": {mode: reports[mode]["observations"] for mode in MODES}}
+
+
+def read_json(path):
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True)
+    for mode in MODES:
+        parser.add_argument(f"--{mode}-bundle", type=Path, required=True)
+        parser.add_argument(f"--{mode}-report", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    manifest_dir = Path(__file__).resolve().parents[2] / "user/nagi-init/manifests"
+    manifest_files = {"search": "org.nagi.home.search-dev.manifest",
+                      "control": "org.nagi.home.manifest"}
+    manifests = {
+        mode: hashlib.sha256((manifest_dir / filename).read_bytes()).hexdigest()
+        for mode, filename in manifest_files.items()
+    }
+    identities = {}
+    reports = {}
+    for mode in MODES:
+        bundle = getattr(args, f"{mode}_bundle")
+        identities[mode] = input_acceptance_preflight(bundle, args.source)
+        if read_json(bundle / "build.json").get("home_manifest_sha256") != manifests[mode]:
+            raise ValueError(f"{mode} build does not identify its Home manifest")
+        reports[mode] = read_json(getattr(args, f"{mode}_report"))
+    receipt = complete(reports, identities, manifests)
+    with args.output.open("x", encoding="utf-8") as stream:
+        json.dump(receipt, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+
+if __name__ == "__main__":
+    main()
