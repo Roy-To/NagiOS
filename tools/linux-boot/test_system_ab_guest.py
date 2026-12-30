@@ -70,6 +70,26 @@ class SystemABGuestTest(unittest.TestCase):
                 self.assertEqual(str(caught.exception),
                                  f"System trial reported a Linux startup failure ({marker!r})")
 
+    def test_generic_failure_records_only_the_last_checkpoint_before_stop(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for failure in ("nagi-init: startup failed", "Kernel panic - not syncing:"):
+            with self.subTest(failure=failure):
+                serial.write_text(
+                    "nagi-init: devtmpfs mounted before service startup\r\n"
+                    "nagi-init: boot service package verified generation=123456\r\n"
+                    f"{failure} synthetic detail not for export\r\n"
+                    "nagi-init: release Identity recovery and live C3 continuation verified\r\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(
+                    getattr(caught.exception, "__notes__", []),
+                    ["Last PID 1 checkpoint before failure: boot-service-verified"],
+                )
+
     def test_pid1_startup_failure_reports_only_a_fixed_stage(self):
         serial = self.root / "serial.log"
         process = Mock()
@@ -92,6 +112,54 @@ class SystemABGuestTest(unittest.TestCase):
                         wait_for_ready(process, serial, timeout=1)
                 self.assertEqual(str(caught.exception),
                                  f"System trial reported a Linux startup failure (pid1:{stage})")
+
+    def test_development_package_store_failures_are_distinct(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for detail, stage in (
+            ("boot package-store directory descriptor unavailable", "package-store-fd-missing"),
+            ("cannot retain boot package directory (private detail)", "package-store-fd-retain"),
+            ("package-store directory descriptor rejected (private detail)", "package-store-fd-rejected"),
+            ("package-store restore/admission unavailable (private detail)", "package-store-restore"),
+        ):
+            with self.subTest(stage=stage):
+                serial.write_text(
+                    "nagi-init: devtmpfs mounted before service startup\r\n"
+                    f"nagi-init: {detail}\r\n"
+                    "nagi-init: startup failed (Unavailable); no service is ready\r\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"System trial reported a Linux startup failure (pid1:{stage})",
+                )
+                self.assertEqual(
+                    caught.exception.__notes__,
+                    ["Last PID 1 checkpoint before failure: devtmpfs-mounted"],
+                )
+
+    def test_ready_timeout_preserves_only_the_completed_checkpoint(self):
+        serial = self.root / "serial.log"
+        serial.write_text(
+            "nagi-init: devtmpfs mounted before service startup\n"
+            "nagi-init: boot service package verified generation=123456",
+            encoding="utf-8",
+        )
+        process = Mock()
+        process.poll.return_value = None
+
+        with patch("run_system_ab_guest.time.monotonic", side_effect=(0, 0, 2)):
+            with patch("run_system_ab_guest.time.sleep"):
+                with self.assertRaises(TimeoutError) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+
+        self.assertEqual(
+            caught.exception.__notes__,
+            ["Last PID 1 checkpoint before failure: devtmpfs-mounted"],
+        )
 
     def test_guest_oom_before_reap_is_not_readiness(self):
         serial = self.root / "serial.log"

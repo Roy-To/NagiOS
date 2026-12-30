@@ -17,8 +17,18 @@ PID1_STAGE_FAILURES = (
     ("nagi-init: System boot stopped (", "system-mount"),
     ("nagi-init: Data mount stopped (", "data-mount"),
     ("nagi-init: release Data package store unavailable (", "data-package-store"),
+    ("nagi-init: boot package-store directory descriptor unavailable", "package-store-fd-missing"),
+    ("nagi-init: cannot retain boot package directory (", "package-store-fd-retain"),
+    ("nagi-init: package-store directory descriptor rejected (", "package-store-fd-rejected"),
+    ("nagi-init: package-store restore/admission unavailable (", "package-store-restore"),
     ("nagi-init: release System package admission failed (", "system-package-admission"),
     ("nagi-init: release Identity retirement unavailable (", "identity-retirement"),
+)
+PID1_CHECKPOINTS = (
+    ("nagi-init: devtmpfs mounted before service startup", "devtmpfs-mounted"),
+    ("nagi-init: procfs/sysfs mount prerequisites verified before service startup (", "procfs-sysfs-verified"),
+    ("nagi-init: boot service package verified generation=", "boot-service-verified"),
+    ("nagi-init: release Identity recovery and live C3 continuation verified", "identity-recovered"),
 )
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.IGNORECASE)
 
@@ -37,23 +47,40 @@ def guest_argv(plan: BootPlan) -> list[str]:
     return argv
 
 
+def add_checkpoint(failure: Exception, serial_text: str) -> None:
+    checkpoint = "none-observed"
+    for line in serial_text.split("\n")[:-1]:
+        for prefix, name in PID1_CHECKPOINTS:
+            if line.startswith(prefix):
+                checkpoint = name
+    failure.add_note(f"Last PID 1 checkpoint before failure: {checkpoint}")
+
+
 def reject_startup_failure(serial_text: str) -> None:
     for line in serial_text.splitlines():
         for prefix, stage in PID1_STAGE_FAILURES:
             if line.startswith(prefix):
-                raise GuestStartupFailure(
+                failure = GuestStartupFailure(
                     f"System trial reported a Linux startup failure (pid1:{stage})"
                 )
+                add_checkpoint(failure, serial_text.partition(line)[0])
+                raise failure
     for marker in FAILURE_MARKERS:
         if marker in serial_text:
-            # Preserve the fixed marker, without forwarding the raw serial line.
-            raise GuestStartupFailure(f"System trial reported a Linux startup failure ({marker!r})")
-    if OOM.search(serial_text):
-        raise GuestStartupFailure("System trial reported a Linux startup failure (out of memory)")
+            failure = GuestStartupFailure(
+                f"System trial reported a Linux startup failure ({marker!r})"
+            )
+            add_checkpoint(failure, serial_text.partition(marker)[0])
+            raise failure
+    if match := OOM.search(serial_text):
+        failure = GuestStartupFailure("System trial reported a Linux startup failure (out of memory)")
+        add_checkpoint(failure, serial_text[:match.start()])
+        raise failure
 
 
 def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
     deadline = time.monotonic() + timeout
+    content = ""
     while time.monotonic() < deadline:
         exited = process.poll() is not None
         complete_lines = []
@@ -63,11 +90,15 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
             reject_startup_failure(content)
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
         if exited:
-            raise RuntimeError("System trial QEMU exited before readiness")
+            failure = RuntimeError("System trial QEMU exited before readiness")
+            add_checkpoint(failure, content)
+            raise failure
         if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
             return
         time.sleep(0.2)
-    raise TimeoutError("System trial did not report readiness before the deadline")
+    failure = TimeoutError("System trial did not report readiness before the deadline")
+    add_checkpoint(failure, content)
+    raise failure
 
 
 def reap_guest(process: subprocess.Popen) -> int | None:
