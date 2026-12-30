@@ -34,6 +34,7 @@ pub(super) fn generate(
     let id = attempt.get();
     write_frame(&mut io, id, &Message::Client(Client::Start(prompt))).map_err(frame_failure)?;
     let mut stage = 0;
+    let mut loading_observed = false;
     loop {
         let (received, message) = read_frame(&mut io)
             .map_err(frame_failure)?
@@ -44,9 +45,13 @@ pub(super) fn generate(
         }
         let next_stage = match message {
             Message::Stage(Stage::CheckingModel) => 1,
-            Message::Stage(Stage::LoadingModel) => 2,
+            Message::Stage(Stage::LoadingModel) => {
+                loading_observed = true;
+                2
+            }
             Message::Stage(Stage::Generating) => 3,
-            Message::Terminal(Terminal::Answer(text)) => return Ok(text),
+            Message::Terminal(Terminal::Answer(text)) if loading_observed => return Ok(text),
+            Message::Terminal(Terminal::Answer(_)) => return Err(Failure::Transport),
             Message::Terminal(Terminal::Failed(failure)) => return Err(failure),
             Message::Client(_) => return Err(Failure::Transport),
         };
@@ -192,6 +197,27 @@ mod tests {
             &mut worker,
             2,
             &Message::Terminal(Terminal::Answer("wrong".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            generate(
+                &owner,
+                NonZeroU64::MIN,
+                "Question".into(),
+                Instant::now() + Duration::from_secs(2),
+                || false
+            ),
+            Err(Failure::Transport)
+        );
+    }
+
+    #[test]
+    fn matching_answer_without_model_loading_is_rejected() {
+        let (owner, mut worker) = UnixStream::pair().unwrap();
+        write_frame(
+            &mut worker,
+            1,
+            &Message::Terminal(Terminal::Answer("no model loading".into())),
         )
         .unwrap();
         assert_eq!(

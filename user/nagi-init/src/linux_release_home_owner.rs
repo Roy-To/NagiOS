@@ -88,8 +88,9 @@ pub(super) fn start<App: Copy + Send + 'static>(
         channel,
         move |owner, socket, stopped| {
             #[cfg(nagi_dev_local_ai)]
-            let mut requests = development_model_mount
-                .and_then(|mount| Requests::start(Arc::clone(&owner.session), mount));
+            let mut requests = development_model_mount.and_then(|mount| {
+                Requests::start(Arc::clone(&owner.session), mount, record.app_session_id.0)
+            });
             let _ = child.as_raw_fd().and_then(|child_fd| {
                 serve(
                     owner,
@@ -157,7 +158,11 @@ fn serve<App: Copy, Session: LiveSession>(
                         io.check_child()?;
                         io.check_order()
                     })?;
-                    end.reply(&mut io, &HomeResult::LocalAi(result))?;
+                    let reply = HomeResult::LocalAi(result);
+                    end.reply(&mut io, &reply)?;
+                    if let HomeResult::LocalAi(result) = &reply {
+                        requests.reply_written(result);
+                    }
                     continue;
                 }
                 let _ = action;

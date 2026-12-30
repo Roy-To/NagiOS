@@ -43,6 +43,7 @@ struct Active {
 
 pub(super) struct Requests {
     session: Session,
+    home_launch: u64,
     sender: Option<mpsc::SyncSender<Job>>,
     worker: Option<JoinHandle<()>>,
     active: Option<Active>,
@@ -50,19 +51,24 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn start(session: Session, mount: Arc<DevelopmentModelMount>) -> Option<Self> {
+    pub(super) fn start(
+        session: Session,
+        mount: Arc<DevelopmentModelMount>,
+        home_launch: u64,
+    ) -> Option<Self> {
         let (sender, queue) = mpsc::sync_channel::<Job>(1);
         let worker_session = Arc::clone(&session);
         let worker = thread::Builder::new()
             .name("nagi-home-local-ai".into())
             .spawn(move || {
                 while let Ok(job) = queue.recv() {
-                    execute(&worker_session, &mount, job);
+                    execute(&worker_session, &mount, home_launch, job);
                 }
             })
             .ok()?;
         Some(Self {
             session,
+            home_launch,
             sender: Some(sender),
             worker: Some(worker),
             active: None,
@@ -118,6 +124,20 @@ impl Requests {
                 Ok(LocalAiResult::Cancelled { attempt })
             }
         }
+    }
+
+    pub(super) fn reply_written(&self, result: &LocalAiResult) {
+        let (state, attempt) = match result {
+            LocalAiResult::Accepted { attempt } => ("accepted", attempt),
+            LocalAiResult::Answer { attempt, .. } => ("answer_written", attempt),
+            LocalAiResult::Failed { attempt } => ("failed", attempt),
+            LocalAiResult::Cancelled { attempt } => ("cancelled", attempt),
+            _ => return,
+        };
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_LOCAL_AI owner={state} home_launch={} attempt={attempt}",
+            self.home_launch
+        ));
     }
 
     fn discard_cancelled_if_finished(&mut self) {
@@ -191,7 +211,7 @@ impl Drop for Requests {
     }
 }
 
-fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, job: Job) {
+fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u64, job: Job) {
     let cancelled = || job.cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline;
     let stopped = || {
         cancelled()
@@ -205,8 +225,15 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, job: Job) {
         if stopped() {
             return None;
         }
-        let worker =
-            LocalAiWorker::launch(job.attempt, &job.binding, session, media, cancelled).ok()?;
+        let worker = LocalAiWorker::launch(
+            job.attempt,
+            home_launch,
+            &job.binding,
+            session,
+            media,
+            cancelled,
+        )
+        .ok()?;
         let text = worker.generate(job.prompt, job.deadline, stopped).ok()?;
         (!text.trim().is_empty()
             && text

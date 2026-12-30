@@ -31,6 +31,7 @@ type Lifecycle = ProcessLifecycle<LinuxProcessOs, NonZeroU64, NonZeroU64>;
 pub(super) struct LocalAiWorker {
     children: Lifecycle,
     record: NonZeroU64,
+    home_launch: u64,
     child: SpawnedProcessPidfd,
     stream: UnixStream,
 }
@@ -38,6 +39,7 @@ pub(super) struct LocalAiWorker {
 impl LocalAiWorker {
     pub(super) fn launch(
         record: NonZeroU64,
+        home_launch: u64,
         binding: &LocalAiRequestSession,
         current_session: &Arc<SessionLeaseRevalidationHandle>,
         media: Arc<DevelopmentModelPayloads>,
@@ -92,12 +94,19 @@ impl LocalAiWorker {
             |_, _| Ok(()),
         )?;
         match children.duplicate_live_pidfd(process_id, record) {
-            Ok(child) => Ok(Self {
-                children,
-                record,
-                child,
-                stream,
-            }),
+            Ok(child) => {
+                super::log_pid1_stderr(format_args!(
+                    "NAGI_DEV_LOCAL_AI worker=started home_launch={home_launch} attempt={record} worker_pid={process_id} media_generation={}",
+                    media.generation()
+                ));
+                Ok(Self {
+                    children,
+                    record,
+                    home_launch,
+                    child,
+                    stream,
+                })
+            }
             Err(_) => {
                 let _ = stream.shutdown(Shutdown::Both);
                 let _ = children.terminate_exact(process_id, record, |_, _| Ok(()));
@@ -126,8 +135,18 @@ impl Drop for LocalAiWorker {
         let _ = self.stream.shutdown(Shutdown::Both);
         // A failed bounded termination leaves the existing exact reap ticket
         // registered with both the media and global worker reservation.
-        let _ = self
+        let process_id = self.child.process_id();
+        let retired = self
             .children
-            .terminate_exact(self.child.process_id(), self.record, |_, _| Ok(()));
+            .terminate_exact(process_id, self.record, |_, _| Ok(()));
+        let state = if retired.is_ok() {
+            "reaped"
+        } else {
+            "reap_pending"
+        };
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_LOCAL_AI worker={state} home_launch={} attempt={} worker_pid={process_id}",
+            self.home_launch, self.record
+        ));
     }
 }
