@@ -1,7 +1,7 @@
 import hashlib
 import unittest
 
-from home_search_destinations import files_first_page_visible, files_preview_visible
+from home_search_destinations import files_first_page_visible, files_preview_visible, notes_document_visible
 from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE, load_glyphs, text_pixels
 from task24_rfb_automatic import l9_surface_pixels
 
@@ -65,6 +65,37 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                     repeat[index] = (x, y, wrong, ink, bg, room)
                     self.assertFalse(files_preview_visible(self.frame(*repeat), locale))
                 self.assertFalse(files_preview_visible(self.frame(*labels, bad_tail=b"x"), locale))
+
+    def test_notes_requires_the_same_saved_title_and_entire_visible_body(self):
+        headings = {
+            "en": ("Minagi Notes", "1fdc477c88431d1a0c06509ac92ee0905d9c83102a437f4349492d9e3a9e3d7b"),
+            "ja": ("Minagi メモ", "0aa5eb70f89a0d6e1529ed2b8b8635356e991be762de62eb41b7c157cde9fe18"),
+        }
+        for locale, (caption, heading_digest) in headings.items():
+            with self.subTest(locale=locale):
+                heading = (12, 12, caption, PRIMARY, CANVAS, 296)
+                title = (28, 88, "crosscheck-note", PRIMARY, SURFACE, 264)
+                body = (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264)
+                frame = self.frame(heading, title, body)
+                self.assertTrue(notes_document_visible(frame, locale))
+                pixel = l9_surface_pixels(frame)
+                # Expected masks were measured in the product Notes opening_note render.
+                for label, expected in (
+                    (heading, heading_digest),
+                    (title, "c120bc9ce87b29400d587ea5e82f4038a1949608db0b6ddd2a0be76195667dd3"),
+                    (body, "c58203b6c7f73876e0083aac699c010c4ca3d4e5bd83c814d610bc0c7bbfb4b1"),
+                ):
+                    x, y, _, _, _, width = label
+                    mask = bytes(pixel(x + dx, y + dy) == PRIMARY
+                                 for dy in range(9) for dx in range(width))
+                    self.assertEqual(hashlib.sha256(mask).hexdigest(), expected)
+                self.assertFalse(notes_document_visible(self.frame(heading, title), locale))
+                other_title = (28, 88, "some-other-note", PRIMARY, SURFACE, 264)
+                self.assertFalse(notes_document_visible(self.frame(heading, other_title, body), locale))
+                stale = (28, 120, "Home Notes witness body stale", PRIMARY, SURFACE, 264)
+                self.assertFalse(notes_document_visible(self.frame(heading, title, stale), locale))
+                extra = (28, 134, "Another paragraph", PRIMARY, SURFACE, 264)
+                self.assertFalse(notes_document_visible(self.frame(heading, title, body, extra), locale))
 
     def test_folder_requires_exact_breadcrumb_and_first_resource(self):
         for locale, home in (("en", "Home"), ("ja", "ホーム")):
