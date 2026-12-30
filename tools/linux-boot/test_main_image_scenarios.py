@@ -169,12 +169,15 @@ class FilesSearchConsentTests(unittest.TestCase):
 
         def save_capture(path, *, expected_frame, accept_unchanged):
             self.assertTrue(accept_unchanged and expected_frame(frame))
+            self.assertFalse(path.is_relative_to(output))
+            self.assertFalse((output / "01-confirm.ppm").exists())
             path.write_bytes(frame)
             return frame
 
         guest.settle.side_effect = save_capture
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
+            output = Path(directory) / "evidence"
+            output.mkdir()
             scenario = scenarios.Scenario(output, output, "en")
             self.assertEqual(
                 scenario.shot(guest, "confirm", "Confirmation",
@@ -194,7 +197,8 @@ class FilesSearchConsentTests(unittest.TestCase):
         for frames, should_match in (([old_focus] * 4 + [new_focus] * 4, True),
                                      ([old_focus] * 8, False)):
             with self.subTest(should_match=should_match), tempfile.TemporaryDirectory() as directory:
-                output = Path(directory)
+                output = Path(directory) / "evidence"
+                output.mkdir()
                 scenario = scenarios.Scenario(output, output, "en")
                 guest = object.__new__(scenarios.Guest)
                 guest.last = old_focus
@@ -227,6 +231,8 @@ class FilesSearchConsentTests(unittest.TestCase):
                             scenario.shot(guest, "allow-focused", "Confirmation", expected_frame=goal)
                         self.assertEqual(elapsed, 20)
                         self.assertEqual(scenario.steps, [])
+                        self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual(list(Path(directory).iterdir()), [output])
 
     def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
         deny = search_prompt_frame()

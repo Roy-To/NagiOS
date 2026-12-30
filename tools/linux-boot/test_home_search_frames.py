@@ -1,4 +1,5 @@
 import hashlib
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -185,7 +186,7 @@ class HomeSearchFramesTest(unittest.TestCase):
                 ((FOLDER, FILE, NOTE), False),
                 ((FOLDER, NOTE), False),
             ):
-                with self.subTest(locale=locale, after=after):
+                with self.subTest(locale=locale, after=after), tempfile.TemporaryDirectory() as directory:
                     initial = self.frame((FOLDER, NOTE, FILE), locale=locale)
                     settled = self.frame(after, locale=locale)
                     settled = settled[:-1] + bytes([settled[-1] ^ 1])
@@ -193,15 +194,18 @@ class HomeSearchFramesTest(unittest.TestCase):
                     guest.lines.return_value = []
                     guest.process.poll.return_value = None
                     guest.ppm_frame.return_value = initial
-                    capture = Path("private-search-selection.ppm")
+                    guest.run = Path(directory) / "private"
+                    guest.run.mkdir()
+                    capture = Path(directory) / "private-search-selection.ppm"
 
                     def settle(path, *, accept_unchanged, expected_frame):
-                        self.assertEqual(path, capture)
+                        self.assertEqual(path.suffix, ".ppm")
                         self.assertTrue(accept_unchanged)
                         guest.move_pointer.assert_called_once_with(160, 108)
                         guest.click_pointer.assert_not_called()
                         if not expected_frame(settled):
                             raise FlowError("screen did not settle")
+                        path.write_bytes(settled)
                         return settled
 
                     guest.settle.side_effect = settle
@@ -218,8 +222,9 @@ class HomeSearchFramesTest(unittest.TestCase):
         frame = self.frame((FOLDER, NOTE, FILE))
         for capture in ("initial", "settled"):
             for fault, error in (("oom", "guest reported an OOM"), ("exit", "guest exited before input")):
-                with self.subTest(capture=capture, fault=fault):
+                with self.subTest(capture=capture, fault=fault), tempfile.TemporaryDirectory() as directory:
                     guest = Mock()
+                    guest.run = Path(directory)
                     guest.lines.return_value = []
                     guest.process.poll.return_value = None
 
@@ -238,6 +243,43 @@ class HomeSearchFramesTest(unittest.TestCase):
                     self.assertEqual(guest.move_pointer.call_count, int(capture == "settled"))
                     self.assertEqual(guest.settle.call_count, int(capture == "settled"))
                     guest.click_pointer.assert_not_called()
+
+    def test_selection_capture_is_published_only_after_click_succeeds(self):
+        frame = self.frame((FOLDER, NOTE, FILE))
+        for failure in (None, "screen did not settle", "pointer delivery failed"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / "evidence"
+                output.mkdir()
+                capture = output / "selection.ppm"
+                guest = Mock()
+                guest.run = root / "private"
+                guest.run.mkdir()
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
+                guest.ppm_frame.return_value = frame
+
+                def settle(path, *, accept_unchanged, expected_frame):
+                    self.assertTrue(expected_frame(frame))
+                    self.assertTrue(path.is_relative_to(guest.run))
+                    path.write_bytes(frame)
+                    if failure == "screen did not settle":
+                        raise FlowError(failure)
+                    return frame
+
+                guest.settle.side_effect = settle
+                if failure == "pointer delivery failed":
+                    guest.click_pointer.side_effect = FlowError(failure)
+
+                if failure:
+                    with self.assertRaisesRegex(FlowError, failure):
+                        click_fixture_row(guest, capture, "en", 2, 1, NOTE[0])
+                    self.assertEqual(list(capture.parent.iterdir()), [])
+                else:
+                    digest = click_fixture_row(guest, capture, "en", 2, 1, NOTE[0])
+                    self.assertEqual(capture.read_bytes(), frame)
+                    self.assertEqual(digest, hashlib.sha256(frame).hexdigest())
+                self.assertEqual(list(guest.run.iterdir()), [])
 
     def test_pointer_does_not_move_for_an_absent_title(self):
         guest = Mock()

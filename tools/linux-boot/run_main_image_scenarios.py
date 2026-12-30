@@ -115,19 +115,31 @@ class Scenario:
         return Guest(self.bundle, self.run, self.boots)
 
     def shot(self, guest: Guest, name: str, step: str, *,
-             expected_frame: Callable[[bytes], bool] | None = None) -> bytes:
+             expected_frame: Callable[[bytes], bool] | None = None,
+             before_publish: Callable[[], None] | None = None) -> bytes:
         number = len(self.steps) + 1
         extension = "ppm" if expected_frame is not None else "png"
         filename = f"{number:02d}-{name}.{extension}"
-        if expected_frame is not None:
-            image = guest.settle(self.output / filename, accept_unchanged=True,
-                                 expected_frame=expected_frame)
-            self.steps.append({
-                "step": step, "screen": filename, "sha256": hashlib.sha256(image).hexdigest(),
-            })
+        destination = self.output / filename
+        if expected_frame is None and before_publish is None:
+            image = guest.settle(destination)
         else:
-            image = guest.settle(self.output / filename)
-            self.steps.append({"step": step, "screen": filename})
+            # QEMU writes each sampled frame. Keep samples outside the
+            # evidence directory until the frame and any final check pass.
+            with tempfile.TemporaryDirectory(
+                prefix="minagi-capture-", dir=self.output.resolve().parent
+            ) as scratch:
+                pending = Path(scratch) / filename
+                image = guest.settle(
+                    pending, accept_unchanged=expected_frame is not None, expected_frame=expected_frame,
+                )
+                if before_publish is not None:
+                    before_publish()
+                pending.replace(destination)
+        capture = {"step": step, "screen": filename}
+        if expected_frame is not None:
+            capture["sha256"] = hashlib.sha256(image).hexdigest()
+        self.steps.append(capture)
         return image
 
     def register(self, guest: Guest, *, before_input: Callable[[], None] | None = None) -> None:
@@ -1838,8 +1850,8 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
     type_text = guard_guest_input(guest.type, check_input_health)
 
     def capture(name: str, description: str, *, expected_frame: Callable[[bytes], bool]) -> None:
-        s.shot(guest, name, description, expected_frame=expected_frame)
-        require_home_search_input_health(guest, name)
+        s.shot(guest, name, description, expected_frame=expected_frame,
+               before_publish=lambda: require_home_search_input_health(guest, name))
 
     def launcher_visible(frame: bytes) -> bool:
         pixel = flow.l9_surface_pixels(frame)
@@ -2053,7 +2065,7 @@ def exercise_home_search_seeded_files(
 
     def observe(name: str, prompt: Callable[[bytes], bool]) -> None:
         s.shot(guest, "seeded-files-" + name, "Files search on the prepared Data copy",
-               expected_frame=prompt)
+               expected_frame=prompt, before_publish=check_input_health)
 
     guest = Guest(s.bundle, private, 2)
     try:

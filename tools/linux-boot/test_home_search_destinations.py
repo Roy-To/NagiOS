@@ -1,4 +1,5 @@
 import hashlib
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -43,7 +44,6 @@ class HomeSearchDestinationsTest(unittest.TestCase):
             (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264),
         )
         before = Path("before.ppm")
-        after = Path("after.ppm")
         for role, title, correct, wrong in (
             ("file_preview", "crosscheck.txt", preview, page),
             ("folder_first_page", "crosscheck-dir", page, note),
@@ -53,12 +53,24 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                 guest = Mock()
                 guest.lines.return_value = []
                 guest.process.poll.return_value = None
-                with patch("home_search_destinations.click_fixture_row", return_value="a" * 64) as click:
+                with (
+                    tempfile.TemporaryDirectory() as directory,
+                    patch("home_search_destinations.click_fixture_row", return_value="a" * 64) as click,
+                ):
+                    root = Path(directory)
+                    guest.run = root / "private"
+                    guest.run.mkdir()
+                    output = root / "evidence"
+                    output.mkdir()
+                    after = output / "after.ppm"
+
                     def settle(path, *, expected_frame):
-                        self.assertEqual(path, after)
+                        self.assertEqual(path.suffix, ".ppm")
+                        self.assertTrue(path.is_relative_to(guest.run))
                         click.assert_called_once_with(guest, before, "en", 2, 1, title)
                         self.assertFalse(expected_frame(wrong))
                         self.assertTrue(expected_frame(correct))
+                        path.write_bytes(correct)
                         return correct
 
                     guest.settle.side_effect = settle
@@ -67,9 +79,19 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                         ("a" * 64, hashlib.sha256(correct).hexdigest()),
                     )
 
-                    guest.settle.side_effect = FlowError("wrong destination")
+                    self.assertEqual(after.read_bytes(), correct)
+                    after.unlink()
+
+                    def fail_to_settle(path, *, expected_frame):
+                        self.assertFalse(expected_frame(wrong))
+                        path.write_bytes(wrong)
+                        raise FlowError("wrong destination")
+
+                    guest.settle.side_effect = fail_to_settle
                     with self.assertRaisesRegex(FlowError, "wrong destination"):
                         select_fixture_destination(guest, before, after, "en", role)
+                    self.assertEqual(list(output.iterdir()), [])
+                    self.assertEqual(list(guest.run.iterdir()), [])
 
                     click.reset_mock()
                     with self.assertRaisesRegex(FlowError, "separate"):
@@ -88,8 +110,9 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                 guest.lines.return_value = []
                 guest.process.poll.return_value = None
 
-                def settle(_path, *, expected_frame):
+                def settle(path, *, expected_frame):
                     self.assertTrue(expected_frame(note))
+                    path.write_bytes(note)
                     if fault == "oom":
                         guest.lines.return_value = ["oom-kill: synthetic"]
                     else:
@@ -99,9 +122,18 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                 guest.settle.side_effect = settle
                 with (
                     patch("home_search_destinations.click_fixture_row", return_value="a" * 64),
-                    self.assertRaisesRegex(FlowError, error),
+                    tempfile.TemporaryDirectory() as directory,
                 ):
-                    select_fixture_destination(guest, Path("before.ppm"), Path("after.ppm"), "en", "note")
+                    root = Path(directory)
+                    guest.run = root / "private"
+                    guest.run.mkdir()
+                    output = root / "evidence"
+                    output.mkdir()
+                    after = output / "after.ppm"
+                    with self.assertRaisesRegex(FlowError, error):
+                        select_fixture_destination(guest, Path("before.ppm"), after, "en", "note")
+                    self.assertEqual(list(output.iterdir()), [])
+                    self.assertEqual(list(guest.run.iterdir()), [])
 
     def test_destination_masks_match_the_real_files_renderer(self):
         # Masks captured from OwnerView's actual Home item render at 320x200,
