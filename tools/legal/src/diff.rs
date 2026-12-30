@@ -81,14 +81,14 @@ pub fn compare_inventories(before: &Inventory, after: &Inventory) -> InventoryDi
         .components
         .iter()
         .filter(|component| missing_license_evidence(component))
-        .map(|component| component.component_id.as_str())
+        .map(stable_identity)
         .collect::<BTreeSet<_>>();
     let new_missing_license_conditions = after
         .components
         .iter()
         .filter(|component| {
             missing_license_evidence(component)
-                && !before_missing.contains(component.component_id.as_str())
+                && !before_missing.contains(&stable_identity(component))
         })
         .cloned()
         .collect::<Vec<_>>();

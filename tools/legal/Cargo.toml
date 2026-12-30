@@ -11,6 +11,9 @@ serde_json = "1.0"
 sha2 = "0.10"
 toml = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lib]
 name = "nagi_legal"
 path = "src/lib.rs"

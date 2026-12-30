@@ -111,38 +111,40 @@ pub fn render_notice_candidate(inventory: &Inventory) -> String {
     output.push_str("## Generated project metadata\n\n");
     output.push_str(&format!(
         "- Project: {} {}\n- Repository revision: {}\n- Nagi OS license expression: {}\n\n",
-        inventory.project.name,
-        inventory.project.version,
+        safe_metadata_value(&inventory.project.name),
+        safe_metadata_value(&inventory.project.version),
         inventory
             .repository_revision
             .as_deref()
-            .unwrap_or("unknown"),
+            .map(safe_metadata_value)
+            .unwrap_or_else(|| "unknown".to_owned()),
         inventory
             .project
             .declared_license_expression
             .as_deref()
-            .unwrap_or("unknown / not selected")
+            .map(safe_metadata_value)
+            .unwrap_or_else(|| "unknown / not selected".to_owned())
     ));
 
     output.push_str("## Detected source text and reference locations\n\n");
     for component in &inventory.components {
         output.push_str(&format!(
             "### {}{}\n\n",
-            markdown_safe(&component.name),
+            safe_metadata_value(&component.name),
             component
                 .version
                 .as_deref()
                 .or(component.revision.as_deref())
-                .map(|version| format!(" {version}"))
+                .map(|version| format!(" {}", safe_metadata_value(version)))
                 .unwrap_or_default()
         ));
         output.push_str(&format!(
             "- Package identity: `{}`\n- Declared SPDX expression: {}\n- Raw license metadata when not an SPDX expression: {}\n- License file reference declared by package metadata: {}\n- License files located in the tracked repository: {}\n- NOTICE/copyright references: {}\n- Evidence sources: {}\n- Manual review required: {}\n\n",
-            markdown_safe(&component.component_id),
+            safe_metadata_value(&component.component_id),
             component
                 .declared_license_expression
                 .as_deref()
-                .map(markdown_safe)
+                .map(safe_metadata_value)
                 .unwrap_or_else(|| "unknown".to_owned()),
                 component
                 .raw_license_metadata
@@ -153,7 +155,7 @@ pub fn render_notice_candidate(inventory: &Inventory) -> String {
             component
                 .license_file_declared
                 .as_deref()
-                .map(markdown_safe)
+                .map(safe_metadata_value)
                 .unwrap_or_else(|| "none".to_owned()),
             render_references(&component.detected_license_files),
             render_references(&component.notice_files),
@@ -228,33 +230,38 @@ pub fn render_diff(diff: &InventoryDiff) -> String {
     for change in &diff.version_changes {
         output.push_str(&format!(
             "  VERSION {}: {} -> {}\n",
-            change.name, change.from, change.to
+            safe_metadata_value(&change.name),
+            safe_metadata_value(&change.from),
+            safe_metadata_value(&change.to)
         ));
     }
     for change in &diff.license_changes {
         output.push_str(&format!(
             "  LICENSE {}: {} -> {}\n",
-            change.name,
-            change.from.as_deref().unwrap_or("unknown"),
-            change.to.as_deref().unwrap_or("unknown")
+            safe_metadata_value(&change.name),
+            safe_metadata_value(change.from.as_deref().unwrap_or("unknown")),
+            safe_metadata_value(change.to.as_deref().unwrap_or("unknown"))
         ));
     }
     for component in &diff.added {
         output.push_str(&format!(
             "  ADDED {} {}\n",
-            component.name,
-            component.version.as_deref().unwrap_or("unknown")
+            safe_metadata_value(&component.name),
+            safe_metadata_value(component.version.as_deref().unwrap_or("unknown"))
         ));
     }
     for component in &diff.removed {
         output.push_str(&format!(
             "  REMOVED {} {}\n",
-            component.name,
-            component.version.as_deref().unwrap_or("unknown")
+            safe_metadata_value(&component.name),
+            safe_metadata_value(component.version.as_deref().unwrap_or("unknown"))
         ));
     }
     for component in &diff.new_missing_license_conditions {
-        output.push_str(&format!("  MISSING LICENSE EVIDENCE {}\n", component.name));
+        output.push_str(&format!(
+            "  MISSING LICENSE EVIDENCE {}\n",
+            safe_metadata_value(&component.name)
+        ));
     }
     output
 }
@@ -289,7 +296,8 @@ fn safe_metadata_value(value: &str) -> String {
             .as_bytes()
             .get(2)
             .is_some_and(|byte| matches!(byte, b'/' | b'\\'));
-    if std::path::Path::new(value).is_absolute() || windows_absolute || value.starts_with("file:") {
+    // Metadata can originate on a different OS from the report renderer.
+    if value.starts_with(['/', '\\']) || windows_absolute || value.starts_with("file:") {
         return "[unsafe reference redacted]".to_owned();
     }
     if let Some((scheme, rest)) = value.split_once("://") {

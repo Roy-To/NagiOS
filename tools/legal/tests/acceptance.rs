@@ -1,6 +1,6 @@
 use nagi_legal::diff::compare_inventories;
 use nagi_legal::model::{EvidenceRecord, Finding, Inventory, ModelLicenseRecord};
-use nagi_legal::report::{render_notice_candidate, render_scan_report};
+use nagi_legal::report::{render_diff, render_notice_candidate, render_scan_report};
 use nagi_legal::sbom::{build_spdx_document, validate_spdx_document};
 use nagi_legal::scan::scan_repository;
 use std::fs;
@@ -245,13 +245,16 @@ fn generated_spdx_is_deterministic_except_for_creation_time_and_has_valid_shape(
 #[test]
 fn sbom_and_notice_outputs_exclude_host_paths_credentials_and_upstream_text() {
     let fixture = Fixture::new();
+    let fixture_password = "fixture-passphrase";
+    let fixture_userinfo = format!("alice:{fixture_password}");
     fixture.write(
         "Cargo.toml",
         "[package]\nname = \"fixture-app\"\nversion = \"0.1.0\"\nlicense-file = \"/Users/alice/private/LICENSE\"\n",
     );
     fixture.write(
         "Cargo.lock",
-        r#"version = 4
+        &format!(
+            r#"version = 4
 
 [[package]]
 name = "fixture-app"
@@ -260,21 +263,53 @@ version = "0.1.0"
 [[package]]
 name = "private-git-crate"
 version = "2.0.0"
-source = "git+https://alice:topsecret@example.invalid/private.git#abcdef0123456789"
-"#,
+source = "git+https://{fixture_userinfo}@example.invalid/private.git#abcdef0123456789"
+"#
+        ),
     );
     let inventory = fixture.scan();
     let spdx =
         build_spdx_document(&inventory, "2026-09-28T00:00:00Z").expect("SPDX document builds");
     let serialized = serde_json::to_string(&spdx).expect("serialize SPDX");
     let notice = render_notice_candidate(&inventory);
-    for private in ["/Users/alice", "topsecret", "alice:"] {
+    for private in ["/Users/alice", fixture_password, "alice:"] {
         assert!(!serialized.contains(private));
         assert!(!notice.contains(private));
     }
     assert!(!notice.contains("UPSTREAM_COPYRIGHT_TEXT_SHOULD_NOT_BE_COPIED"));
     assert!(notice.contains("third_party/sample-vendor/LICENSE"));
     assert!(notice.contains("Manual review required"));
+}
+
+#[test]
+fn notice_and_diff_redact_and_flatten_component_metadata() {
+    let fixture = Fixture::new();
+    let before = fixture.scan();
+    let lock_path = fixture.root.join("Cargo.lock");
+    let lock = fs::read_to_string(&lock_path).expect("read lock fixture");
+    let absolute_paths = [
+        "/Users/alice/private",
+        r"C:\Users\alice\private",
+        r"\\fixture-host\private\file",
+        r"\private\file",
+    ];
+    for path in absolute_paths {
+        let injected_lock = lock
+            .replace("version = \"1.2.3\"", "version = \"1.2.3\\n## INJECTED\"")
+            .replace("version = \"0.9.0\"", &format!("version = '{path}'"));
+        fs::write(&lock_path, injected_lock).expect("write injected lock fixture");
+
+        let after = fixture.scan();
+        let notice = render_notice_candidate(&after);
+        let diff = render_diff(&compare_inventories(&before, &after));
+        for output in [&notice, &diff] {
+            assert!(!output.contains("\n## INJECTED"));
+            assert!(
+                !output.contains(path),
+                "absolute path was preserved: {path}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -416,6 +451,137 @@ fn inventory_diff_reports_version_license_and_new_evidence_changes() {
         .new_missing_license_conditions
         .iter()
         .any(|component| component.component_id == old_id));
+}
+
+#[test]
+fn inventory_diff_does_not_report_preexisting_missing_license_after_version_change() {
+    let fixture = Fixture::new();
+    let before = fixture.scan();
+    let transitive = find_component(&before, "transitive-crate");
+    assert!(nagi_legal::diff::missing_license_evidence(transitive));
+
+    let mut after = before.clone();
+    let package = after
+        .components
+        .iter_mut()
+        .find(|component| component.name == "transitive-crate")
+        .expect("transitive package present");
+    package.component_id = "pkg:cargo/transitive-crate@1.0.0".to_owned();
+    package.purl = Some(package.component_id.clone());
+    package.version = Some("1.0.0".to_owned());
+
+    let diff = compare_inventories(&before, &after);
+    assert!(diff.version_changes.iter().any(|change| {
+        change.name == "transitive-crate" && change.from == "0.9.0" && change.to == "1.0.0"
+    }));
+    assert!(!diff
+        .new_missing_license_conditions
+        .iter()
+        .any(|component| component.name == "transitive-crate"));
+}
+
+#[test]
+fn malformed_source_locks_fail_structural_check() {
+    for contents in [
+        "format_version = 2\n[sources]\n",
+        "format_version = 1\n[sources]\nbroken = \"not a table\"\n",
+    ] {
+        let fixture = Fixture::new();
+        fixture.write("third_party/sources.lock", contents);
+        let inventory = fixture.scan();
+        assert!(
+            inventory.findings.iter().any(|finding| {
+                finding.code == "SOURCE_LOCK_UNREADABLE" && finding.severity == "error"
+            }),
+            "expected source-lock error for {contents:?}"
+        );
+        assert_eq!(
+            nagi_legal::cli::run_from(&["check".to_owned()], &fixture.root),
+            1
+        );
+    }
+}
+
+#[test]
+fn malformed_cargo_manifest_is_a_structural_error() {
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", "[package\nname = 'broken'\n");
+    let inventory = fixture.scan();
+    assert!(inventory.findings.iter().any(|finding| {
+        finding.code == "CARGO_MANIFEST_UNREADABLE" && finding.severity == "error"
+    }));
+    assert_eq!(
+        nagi_legal::cli::run_from(&["check".to_owned()], &fixture.root),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_regular_metadata_inputs_are_rejected_without_blocking() {
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn exits_within_two_seconds(args: Vec<String>) -> Option<ExitStatus> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nagi-legal"))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn nagi-legal");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll nagi-legal") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let diff_fixture = Fixture::new();
+    let fifo = diff_fixture.root.join("inventory.fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo")
+        .success());
+    let after = diff_fixture.root.join("after.json");
+    fs::write(&after, "{}").expect("write after fixture");
+    let diff_status = exits_within_two_seconds(vec![
+        "diff".to_owned(),
+        "--before".to_owned(),
+        fifo.to_string_lossy().into_owned(),
+        "--after".to_owned(),
+        after.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        matches!(diff_status, Some(status) if !status.success()),
+        "diff accepted or blocked on a FIFO input: {diff_status:?}"
+    );
+
+    let scan_fixture = Fixture::new();
+    let lock = scan_fixture.root.join("third_party/sources.lock");
+    fs::remove_file(&lock).expect("remove source lock fixture");
+    assert!(Command::new("mkfifo")
+        .arg(&lock)
+        .status()
+        .expect("run mkfifo")
+        .success());
+    let scan_status = exits_within_two_seconds(vec![
+        "scan".to_owned(),
+        "--root".to_owned(),
+        scan_fixture.root.to_string_lossy().into_owned(),
+    ]);
+    assert!(
+        matches!(scan_status, Some(status) if !status.success()),
+        "scan accepted or blocked on a FIFO metadata file: {scan_status:?}"
+    );
 }
 
 #[test]
@@ -585,9 +751,14 @@ license = "MIT OR"
 #[test]
 fn model_evidence_is_repository_relative_and_model_license_claims_are_validated() {
     let fixture = Fixture::new();
+    let fixture_password = "fixture-passphrase";
+    let fixture_userinfo = format!("alice:{fixture_password}");
+    let fixture_query = "fixture-query-marker";
+    let terms_reference =
+        format!("https://{fixture_userinfo}@example.org/terms?token={fixture_query}");
     fixture.write(
         "docs/legal/model-assets.json",
-        r#"{
+        &r#"{
   "schema_version": 1,
   "assets": [{
     "model_id": "fixture.model",
@@ -598,14 +769,14 @@ fn model_evidence_is_repository_relative_and_model_license_claims_are_validated(
     "inclusion_status": "fixture-only",
     "artifact_present": false,
     "opaque_license_identifier": "provider-terms:fixture",
-    "terms_reference": "https://alice:topsecret@example.org/terms?token=topsecret",
+    "terms_reference": "FIXTURE_TERMS_REFERENCE",
     "acknowledgement_required": null,
     "notices": [{"notice_id": "model-notice", "reference": "provider-notice:fixture", "required": true}],
     "declared_license_expression": "DefinitelyNotAnSpdxId",
     "review_status": "manual_review_required",
     "evidence_source": "/Users/alice/private/model.json"
   }]
-}"#,
+}"#.replace("FIXTURE_TERMS_REFERENCE", &terms_reference),
     );
     let inventory = fixture.scan();
     let record = &inventory.model_assets[0];
@@ -626,7 +797,8 @@ fn model_evidence_is_repository_relative_and_model_license_claims_are_validated(
             && finding.severity == "review"));
     let notice = render_notice_candidate(&inventory);
     assert!(!notice.contains("/Users/alice"));
-    assert!(!notice.contains("topsecret"));
+    assert!(!notice.contains(fixture_password));
+    assert!(!notice.contains(fixture_query));
 }
 
 #[test]
