@@ -67,11 +67,60 @@ class PinnedReceiptTests(unittest.TestCase):
                     with self.subTest(locale=locale, invalid=invalid), self.assertRaises(ValueError):
                         bad = {**flows, locale: {**flows[locale], "home_focus_cycle": invalid}}
                         complete(directory, 101, 1, "success", build, bad, pins, **flags)
+            for locale in ("en", "ja"):
+                with self.subTest(single_locale=locale):
+                    localized = directory / locale
+                    localized.mkdir()
+                    begin(localized, source, "2" * 40, 101, 1)
+                    selected = {locale: flows[locale]}
+                    other = "ja" if locale == "en" else "en"
+                    for invalid in ({}, {other: flows[other]}, flows):
+                        with self.assertRaisesRegex(ValueError, "matching bundle or guest evidence"):
+                            complete(localized, 101, 1, "success", build, invalid, pins,
+                                     home_focus_locale=locale, **flags)
+                    with self.assertRaisesRegex(ValueError, "Home Focus locale requires"):
+                        complete(localized, 101, 1, "success", build, selected, pins,
+                                 home_focus_locale=locale, **{**flags, "home_focus_cycle": False})
+                    with self.assertRaisesRegex(ValueError, "matching bundle or guest evidence"):
+                        complete(localized, 101, 1, "success", build, selected, pins, **flags)
+                    with self.assertRaisesRegex(ValueError, "Home Focus locale requires"):
+                        complete(localized, 101, 1, "success", build, selected, pins,
+                                 home_focus_locale="fr", **flags)
+                    with self.assertRaisesRegex(ValueError, "cannot include package inventory"):
+                        complete(localized, 101, 1, "success", build, selected, pins,
+                                 home_focus_locale=locale, package_inventory=True, **flags)
+                    with self.assertRaisesRegex(ValueError, "Home Focus cycle for each"):
+                        no_pointer = {locale: {**flows[locale], "home_focus_cycle": {"keyboard": True}}}
+                        complete(localized, 101, 1, "success", build, no_pointer, pins,
+                                 home_focus_locale=locale, **flags)
+                    self.assertFalse((localized / "completed.json").exists())
+                    partial = complete(localized, 101, 1, "success", build, selected, pins,
+                                       home_focus_locale=locale, **flags)
+                    self.assertEqual(partial["scope"], "development_home_focus_locale")
+                    self.assertEqual(partial["home_focus_locale"], locale)
+                    self.assertEqual(partial["guest_flows"], {locale: True})
+                    self.assertEqual(partial["home_focus_cycle"], {locale: dict.fromkeys(BOOT_MEDIA, True)})
+                    self.assertEqual(set(partial["profile_settings"]), {locale})
+                    self.assertFalse(partial["release_accepted"])
+
+                    failed = directory / f"{locale}-failed"
+                    failed.mkdir()
+                    begin(failed, source, "2" * 40, 101, 1)
+                    incomplete = complete(failed, 101, 1, "failed", {}, flows, {},
+                                          home_focus_locale=locale, **flags)
+                    self.assertEqual(incomplete["scope"], "incomplete")
+                    self.assertEqual(incomplete["home_focus_locale"], locale)
+                    self.assertEqual(incomplete["guest_flows"], {locale: False})
+                    self.assertNotIn("home_focus_cycle", incomplete)
+                    self.assertFalse(incomplete["release_accepted"])
+
             self.assertFalse((directory / "completed.json").exists())
             receipt = complete(directory, 101, 1, "success", build, flows, pins, **flags)
             self.assertEqual(receipt["home_focus_cycle"], {
                 locale: dict.fromkeys(BOOT_MEDIA, True) for locale in flows
             })
+            self.assertEqual(receipt["scope"], "development_guest_input")
+            self.assertNotIn("home_focus_locale", receipt)
             self.assertFalse(receipt["release_accepted"])
             self.assertNotIn("private_marker", json.dumps(receipt))
 
