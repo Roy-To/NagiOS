@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -42,10 +43,17 @@ def run_pair(pair: SystemPair, output: Path) -> dict:
     store.mkdir(mode=0o700)
     update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
     uuid = expected_data_uuid(pair)
+    original = data.stat()
     sample = output / "witness"
     sample.write_bytes(WITNESS)
-    if data_uuid(data) != uuid:
-        raise ValueError("initial Data UUID differs from the signed selection")
+
+    def check_data(path, phase):
+        if not os.path.samestat(original, path.stat()):
+            raise ValueError(f"Data image was replaced {phase}")
+        if data_uuid(path) != uuid:
+            raise ValueError(f"Data UUID differs from the signed selection {phase}")
+
+    check_data(data, "before staging")
     update.initialize(pair.a, pair.a_identity)
 
     def witness_digest():
@@ -61,11 +69,9 @@ def run_pair(pair: SystemPair, output: Path) -> dict:
         def observe(plan):
             if (plan.bundle.slot, plan.attempt is not None) != (slot, trial):
                 raise ValueError(f"unexpected System selection for {phase}")
-            if data_uuid(plan.data) != uuid:
-                raise ValueError(f"Data UUID changed before {phase}")
+            check_data(plan.data, f"before {phase}")
             health = observe_guest(plan, output / phase, commit_ready=commit_ready)
-            if data_uuid(plan.data) != uuid:
-                raise ValueError(f"Data UUID changed after {phase}")
+            check_data(plan.data, f"after {phase}")
             if phase != "initial-a":
                 witness_digest()
             return health

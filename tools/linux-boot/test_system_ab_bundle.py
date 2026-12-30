@@ -1,3 +1,4 @@
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -127,6 +128,20 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertEqual({data for _, data in seen}, {pair.data.resolve()})
         self.assertEqual(len(receipt["synthetic_witness_sha256"]), 4)
         self.assertEqual(len(set(receipt["synthetic_witness_sha256"])), 1)
+
+        def replace_data(plan, _directory, *, commit_ready):
+            if plan.attempt is not None and commit_ready:
+                replacement = plan.data.with_suffix(".replacement")
+                shutil.copyfile(plan.data, replacement)
+                replacement.replace(plan.data)
+                return BootHealth(plan.bundle, plan.attempt)
+            return None
+
+        pristine = self.root / "pristine-data.raw"
+        shutil.copyfile(pair.a / "data-template.raw", pristine)
+        with patch("run_system_ab_flow.observe_guest", side_effect=replace_data):
+            with self.assertRaisesRegex(ValueError, "Data image was replaced after healthy-b-retry"):
+                run_pair(replace(pair, data=pristine), self.root / "replaced-run")
 
     def update_store(self):
         store = self.root / "store"
