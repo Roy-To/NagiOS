@@ -1,6 +1,7 @@
 //! Bounded development-only Home request owner. Each instance belongs to the
 //! exact Home child serving the inherited endpoint.
 
+use std::cell::Cell;
 use std::io;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -214,30 +215,46 @@ impl Drop for Requests {
     }
 }
 
-fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u64, job: Job) {
-    let cancelled = || job.cancel.load(Ordering::Acquire);
-    let expired = || Instant::now() >= job.deadline;
-    let session_stopped = || linux_local_ai_session_check::stopped(session, cancelled);
-    let stopped = || expired() || session_stopped() || expired();
-    let stop_stage = |deadline_stage| {
-        if expired() {
+#[derive(Default)]
+struct DeadlineObservation(Cell<bool>);
+
+impl DeadlineObservation {
+    fn check(&self, expired: bool) -> bool {
+        if expired {
+            self.0.set(true);
+        }
+        expired
+    }
+
+    fn stop_stage(&self, deadline_stage: &'static str) -> &'static str {
+        // Classify from the check that stopped work. Returning from media I/O
+        // or exact-child cleanup can take long enough to cross the deadline.
+        if self.0.get() {
             deadline_stage
         } else {
             "session_revalidation"
         }
-    };
+    }
+}
+
+fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u64, job: Job) {
+    let cancelled = || job.cancel.load(Ordering::Acquire);
+    let deadline = DeadlineObservation::default();
+    let expired = || deadline.check(Instant::now() >= job.deadline);
+    let session_stopped = || linux_local_ai_session_check::stopped(session, cancelled);
+    let stopped = || expired() || session_stopped() || expired();
     let mut worker_checkpoint = None;
     let result = (|| {
         let media = Arc::new(
             DevelopmentModelPayloads::verify_while(Arc::clone(mount), stopped).map_err(
                 |error| match error {
-                    "model_payload_cancelled" => stop_stage("media_revalidation_deadline"),
+                    "model_payload_cancelled" => deadline.stop_stage("media_revalidation_deadline"),
                     _ => "media_revalidation",
                 },
             )?,
         );
         if stopped() {
-            return Err(stop_stage("media_revalidation_deadline"));
+            return Err(deadline.stop_stage("media_revalidation_deadline"));
         }
         let worker = LocalAiWorker::launch(
             job.attempt,
@@ -248,7 +265,7 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
             || cancelled() || expired(),
         )
         .map_err(|failure| match failure {
-            LaunchFailure::Session => stop_stage("worker_launch_deadline"),
+            LaunchFailure::Session => deadline.stop_stage("worker_launch_deadline"),
             _ => failure.stage(),
         })?;
         let text = worker
@@ -310,5 +327,32 @@ fn log_failure(
         super::log_pid1_stderr(format_args!(
             "NAGI_DEV_LOCAL_AI failure_stage={stage} home_launch={home_launch} attempt={attempt}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeadlineObservation;
+    use std::cell::Cell;
+
+    #[test]
+    fn cleanup_does_not_reclassify_an_earlier_session_stop() {
+        let expired = Cell::new(false);
+        let observation = DeadlineObservation::default();
+        for stage in ["media_revalidation_deadline", "worker_launch_deadline"] {
+            expired.set(false);
+            assert!(!observation.check(expired.get()));
+            expired.set(true);
+            assert_eq!(observation.stop_stage(stage), "session_revalidation");
+        }
+    }
+
+    #[test]
+    fn an_observed_deadline_keeps_the_stage_where_work_stopped() {
+        for stage in ["media_revalidation_deadline", "worker_launch_deadline"] {
+            let observation = DeadlineObservation::default();
+            assert!(observation.check(true));
+            assert_eq!(observation.stop_stage(stage), stage);
+        }
     }
 }
