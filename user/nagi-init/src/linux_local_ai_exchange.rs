@@ -18,7 +18,7 @@ pub(super) fn generate(
     prompt: String,
     deadline: Instant,
     stop_requested: impl Fn() -> bool,
-) -> Result<String, Failure> {
+) -> Result<(String, Option<u8>), Failure> {
     let mut io = DeadlineIo {
         stream,
         deadline,
@@ -50,10 +50,14 @@ pub(super) fn generate(
                 2
             }
             Message::Stage(Stage::Generating) => 3,
-            Message::Terminal(Terminal::Answer(text) | Terminal::MeasuredAnswer { text, .. })
-                if loading_observed =>
-            {
-                return Ok(text);
+            Message::Terminal(Terminal::Answer(text)) if loading_observed => {
+                return Ok((text, None));
+            }
+            Message::Terminal(Terminal::MeasuredAnswer {
+                text,
+                generated_tokens,
+            }) if loading_observed => {
+                return Ok((text, Some(generated_tokens)));
             }
             Message::Terminal(Terminal::Answer(_) | Terminal::MeasuredAnswer { .. }) => {
                 return Err(Failure::Transport);
@@ -191,7 +195,7 @@ mod tests {
                     Instant::now() + Duration::from_secs(2),
                     || false
                 ),
-                Ok("答え".into())
+                Ok(("答え".into(), None))
             );
         });
     }
@@ -215,6 +219,36 @@ mod tests {
             ),
             Err(Failure::Transport)
         );
+    }
+
+    #[test]
+    fn only_the_matching_terminal_after_loading_carries_a_token_count() {
+        for (id, expected) in [
+            (1, Ok(("answer".into(), Some(4)))),
+            (2, Err(Failure::Transport)),
+        ] {
+            let (owner, mut worker) = UnixStream::pair().unwrap();
+            write_frame(&mut worker, 1, &Message::Stage(Stage::LoadingModel)).unwrap();
+            write_frame(
+                &mut worker,
+                id,
+                &Message::Terminal(Terminal::MeasuredAnswer {
+                    text: "answer".into(),
+                    generated_tokens: 4,
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                generate(
+                    &owner,
+                    NonZeroU64::MIN,
+                    "Question".into(),
+                    Instant::now() + Duration::from_secs(2),
+                    || false
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

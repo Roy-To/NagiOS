@@ -168,7 +168,10 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(check(lines), {
             "home_launch": 2, "attempt": 1, "worker_pid": 13, "media_generation": 1,
             "worker_profile": "avx2", "worker_sha256": "6" * 64,
+            "generated_tokens": None,
         })
+        self.assertEqual(check([*lines[:2], lines[2] + " generated_tokens=5", lines[3]])[
+            "generated_tokens"], 5)
         self.assertEqual(check([lines[1], lines[0], *lines[2:]]), check(lines))
         mutations = {
             "mixed Home": [*lines[:3], lines[3].replace("home_launch=2", "home_launch=3")],
@@ -176,6 +179,9 @@ class LocalAiRunTests(unittest.TestCase):
             "mixed media": [lines[0], lines[1].replace("media_generation=1", "media_generation=2"), *lines[2:]],
             "wrong worker profile": [lines[0], lines[1].replace("-avx2", ""), *lines[2:]],
             "wrong worker digest": [lines[0], lines[1].replace("6" * 64, "5" * 64), *lines[2:]],
+            "wrong token count": [*lines[:2], lines[2] + " generated_tokens=9", lines[3]],
+            "unreaped count": [*lines[:2], lines[2].replace("reaped", "reap_pending")
+                               + " generated_tokens=5", lines[3]],
             "reap pending": [*lines[:2], lines[2].replace("reaped", "reap_pending"), lines[3]],
             "wrong order": [*lines[:2], lines[3], lines[2]],
             "duplicate": [*lines, lines[-1]],

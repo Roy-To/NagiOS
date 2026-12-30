@@ -146,7 +146,7 @@ def require_lifecycle(serial, media_generation, worker_pins):
         "owner=accepted": request,
         "worker=started": worker + rf" media_generation={number}"
         + r" worker_file=(engine-x86_64(?:-avx2)?) worker_sha256=([0-9a-f]{64})",
-        "worker=reaped": worker,
+        "worker=reaped": worker + r"(?: generated_tokens=([1-8]))?",
         "owner=answer_written": request,
     }
     observed = {}
@@ -167,17 +167,18 @@ def require_lifecycle(serial, media_generation, worker_pins):
         raise ValueError("missing development AI lifecycle event")
     admitted_at, admitted = observed["owner=accepted"]
     started_at, (launch, attempt, pid, generation, filename, digest) = observed["worker=started"]
-    reaped_at, reaped = observed["worker=reaped"]
+    reaped_at, (*reaped, tokens) = observed["worker=reaped"]
     answered_at, answered = observed["owner=answer_written"]
     if (not (started_at < reaped_at < answered_at and admitted_at < answered_at)
             or admitted != (launch, attempt) or answered != admitted
-            or reaped != (launch, attempt, pid) or int(generation) != media_generation):
+            or tuple(reaped) != (launch, attempt, pid) or int(generation) != media_generation):
         raise ValueError("development AI lifecycle identity or sequence differs")
     profile = profiles[filename]
     if worker_pins.get(profile) != digest:
         raise ValueError("the launched worker differs from its pinned CPU profile")
     return {"home_launch": int(launch), "attempt": int(attempt), "worker_pid": int(pid),
-            "media_generation": int(generation), "worker_profile": profile, "worker_sha256": digest}
+            "media_generation": int(generation), "worker_profile": profile, "worker_sha256": digest,
+            "generated_tokens": int(tokens) if tokens is not None else None}
 
 
 def home_pixels(frame, *, question_required=True):
@@ -353,6 +354,9 @@ def run_recording(bundle, output, identity):
             if not os.path.samestat(inode, data.lstat()):
                 raise ValueError("the original Data copy was replaced")
         result["recording"] = inspect_recording(output, identity)
+        result["generated_tokens"] = result["recording"]["lifecycle"]["generated_tokens"]
+        if result["generated_tokens"] is None:
+            raise ValueError("no generated token count was observed for the reaped request")
         result["observations_complete"] = True
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         result["error"] = str(error)
@@ -360,6 +364,7 @@ def run_recording(bundle, output, identity):
         data.unlink(missing_ok=True)
         if scrub_secret(output, flow.password):
             result["observations_complete"] = False
+            result["generated_tokens"] = None
             result.pop("recording", None)
             result["error"] = "the synthetic sign-in password was found in the recording"
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")

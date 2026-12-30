@@ -34,6 +34,7 @@ pub(super) struct LocalAiWorker {
     home_launch: u64,
     child: SpawnedProcessPidfd,
     stream: UnixStream,
+    generated_tokens: Option<u8>,
 }
 
 impl LocalAiWorker {
@@ -106,6 +107,7 @@ impl LocalAiWorker {
                     home_launch,
                     child,
                     stream,
+                    generated_tokens: None,
                 })
             }
             Err(_) => {
@@ -118,12 +120,15 @@ impl LocalAiWorker {
 
     #[cfg(feature = "linux-home-app")]
     pub(super) fn generate(
-        self,
+        mut self,
         prompt: String,
         deadline: std::time::Instant,
         stop_requested: impl Fn() -> bool,
     ) -> Result<String, nagi_local_ai_channel::Failure> {
-        exchange::generate(&self.stream, self.record, prompt, deadline, stop_requested)
+        let (answer, generated_tokens) =
+            exchange::generate(&self.stream, self.record, prompt, deadline, stop_requested)?;
+        self.generated_tokens = generated_tokens;
+        Ok(answer)
     }
 
     pub(super) fn identity(&self) -> nagi_init_spawn_contract::SpawnedProcessIdentity {
@@ -145,9 +150,15 @@ impl Drop for LocalAiWorker {
         } else {
             "reap_pending"
         };
-        super::log_pid1_stderr(format_args!(
-            "NAGI_DEV_LOCAL_AI worker={state} home_launch={} attempt={} worker_pid={process_id}",
-            self.home_launch, self.record
-        ));
+        let log = |observation| {
+            super::log_pid1_stderr(format_args!(
+                "NAGI_DEV_LOCAL_AI worker={state} home_launch={} attempt={} worker_pid={process_id}{observation}",
+                self.home_launch, self.record
+            ));
+        };
+        match (retired.is_ok(), self.generated_tokens) {
+            (true, Some(tokens)) => log(format_args!(" generated_tokens={tokens}")),
+            _ => log(format_args!("")),
+        }
     }
 }
