@@ -28,6 +28,26 @@ const REVOKE_INTERVAL: Duration = Duration::from_millis(25);
 
 type Lifecycle = ProcessLifecycle<LinuxProcessOs, NonZeroU64, NonZeroU64>;
 
+pub(super) enum LaunchFailure {
+    Executable,
+    Descriptors,
+    Session,
+    Launch,
+    Identity,
+}
+
+impl LaunchFailure {
+    pub(super) fn stage(self) -> &'static str {
+        match self {
+            Self::Executable => "worker_executable",
+            Self::Descriptors => "worker_descriptors",
+            Self::Session => "session_revalidation",
+            Self::Launch => "worker_launch",
+            Self::Identity => "worker_identity",
+        }
+    }
+}
+
 pub(super) struct LocalAiWorker {
     children: Lifecycle,
     record: NonZeroU64,
@@ -47,7 +67,7 @@ impl LocalAiWorker {
         // Read only the request's cancellation flag. The release callback
         // invokes it with the C1 live effect already held.
         cancelled: impl Fn() -> bool,
-    ) -> Result<Self, BackendError> {
+    ) -> Result<Self, LaunchFailure> {
         let stop_requested = || {
             cancelled()
                 || !current_session
@@ -55,15 +75,11 @@ impl LocalAiWorker {
                     .is_ok_and(|snapshot| snapshot.status() == LiveStatus::Live)
         };
         let executable = ExecutablePayload::from_package_executable(media.executable())
-            .map_err(|_| BackendError::IdentityRejected)?;
-        let (files, stream) = LocalAiWorkerFiles::from_verified_media(Arc::clone(&media)).map_err(
-            |error| match error.kind() {
-                std::io::ErrorKind::WouldBlock => BackendError::Unavailable,
-                _ => BackendError::TransportFailure,
-            },
-        )?;
+            .map_err(|_| LaunchFailure::Executable)?;
+        let (files, stream) = LocalAiWorkerFiles::from_verified_media(Arc::clone(&media))
+            .map_err(|_| LaunchFailure::Descriptors)?;
         let mut children = Lifecycle::new(LinuxProcessOs);
-        let process_id = children.spawn_authorized(
+        let launched = children.spawn_authorized(
             ProcessLaunch {
                 service: record,
                 executable,
@@ -93,7 +109,11 @@ impl LocalAiWorker {
                     })
             },
             |_, _| Ok(()),
-        )?;
+        );
+        let process_id = launched.map_err(|error| match error {
+            BackendError::Revoked | BackendError::Cancelled => LaunchFailure::Session,
+            _ => LaunchFailure::Launch,
+        })?;
         match children.duplicate_live_pidfd(process_id, record) {
             Ok(child) => {
                 let (worker_file, worker_sha256) = media.worker_pin();
@@ -113,7 +133,7 @@ impl LocalAiWorker {
             Err(_) => {
                 let _ = stream.shutdown(Shutdown::Both);
                 let _ = children.terminate_exact(process_id, record, |_, _| Ok(()));
-                Err(BackendError::TransportFailure)
+                Err(LaunchFailure::Identity)
             }
         }
     }
@@ -124,9 +144,17 @@ impl LocalAiWorker {
         prompt: String,
         deadline: std::time::Instant,
         stop_requested: impl Fn() -> bool,
-    ) -> Result<String, nagi_local_ai_channel::Failure> {
-        let (answer, generated_tokens) =
-            exchange::generate(&self.stream, self.record, prompt, deadline, stop_requested)?;
+    ) -> Result<String, (nagi_local_ai_channel::Failure, &'static str)> {
+        let mut checkpoint = "awaiting_worker_stage";
+        let (answer, generated_tokens) = exchange::generate(
+            &self.stream,
+            self.record,
+            prompt,
+            deadline,
+            stop_requested,
+            |observed| checkpoint = observed,
+        )
+        .map_err(|failure| (failure, checkpoint))?;
         self.generated_tokens = generated_tokens;
         Ok(answer)
     }

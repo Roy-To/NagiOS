@@ -12,8 +12,9 @@ use nagi_home_owner_channel::{LocalAiOperation, LocalAiResult};
 use nagi_identity_session::{
     LiveStatus, LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
 };
+use nagi_local_ai_channel::Failure;
 
-use super::linux_local_ai_worker::LocalAiWorker;
+use super::linux_local_ai_worker::{LaunchFailure, LocalAiWorker};
 use super::linux_mount_prerequisites::development_model::{
     DevelopmentModelMount, DevelopmentModelPayloads,
 };
@@ -98,6 +99,7 @@ impl Requests {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.active = None;
+                        log_failure(self.home_launch, attempt, "completion_disconnected", None);
                         return Ok(LocalAiResult::Failed { attempt });
                     }
                 };
@@ -212,18 +214,34 @@ impl Drop for Requests {
 }
 
 fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u64, job: Job) {
-    let cancelled = || job.cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline;
-    let stopped = || {
+    let cancelled = || job.cancel.load(Ordering::Acquire);
+    let expired = || Instant::now() >= job.deadline;
+    let session_stopped = || {
         cancelled()
             || !session
                 .try_live_snapshot()
                 .is_ok_and(|snapshot| snapshot.status() == LiveStatus::Live)
     };
+    let stopped = || expired() || session_stopped();
+    let stop_stage = || {
+        if expired() {
+            "request_deadline"
+        } else {
+            "session_revalidation"
+        }
+    };
+    let mut worker_checkpoint = None;
     let result = (|| {
-        let media =
-            Arc::new(DevelopmentModelPayloads::verify_while(Arc::clone(mount), stopped).ok()?);
+        let media = Arc::new(
+            DevelopmentModelPayloads::verify_while(Arc::clone(mount), stopped).map_err(
+                |error| match error {
+                    "model_payload_cancelled" => stop_stage(),
+                    _ => "media_revalidation",
+                },
+            )?,
+        );
         if stopped() {
-            return None;
+            return Err(stop_stage());
         }
         let worker = LocalAiWorker::launch(
             job.attempt,
@@ -231,20 +249,70 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
             &job.binding,
             session,
             media,
-            cancelled,
+            || cancelled() || expired(),
         )
-        .ok()?;
-        let text = worker.generate(job.prompt, job.deadline, stopped).ok()?;
-        (!text.trim().is_empty()
-            && text
+        .map_err(|failure| match failure {
+            LaunchFailure::Session => stop_stage(),
+            _ => failure.stage(),
+        })?;
+        let text = worker
+            .generate(job.prompt, job.deadline, session_stopped)
+            .map_err(|(failure, checkpoint)| {
+                if failure == Failure::EngineExited {
+                    worker_checkpoint = Some(checkpoint);
+                }
+                exchange_failure_stage(failure)
+            })?;
+        if text.trim().is_empty()
+            || text
                 .chars()
-                .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r')))
-        .then_some(text)
+                .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+        {
+            return Err("answer_validation");
+        }
+        Ok(text)
     })();
     if !job.cancel.load(Ordering::Acquire) {
+        let result = match result {
+            Ok(text) => Some(text),
+            Err(stage) => {
+                log_failure(home_launch, job.attempt, stage, worker_checkpoint);
+                None
+            }
+        };
         let _ = job.completion.try_send(Completion {
             binding: job.binding,
             result,
         });
+    }
+}
+
+fn exchange_failure_stage(failure: Failure) -> &'static str {
+    match failure {
+        Failure::ModelUnavailable | Failure::ModelMismatch => "model_loading",
+        Failure::MemoryUnavailable | Failure::InsufficientMemory => "model_memory",
+        Failure::Deadline => "request_deadline",
+        Failure::Cancelled => "session_revalidation",
+        Failure::OutputTooLarge => "answer_validation",
+        Failure::EngineExited => "worker_exited",
+        Failure::Transport => "worker_exchange",
+        Failure::Busy | Failure::InvalidRequest => "worker_request",
+    }
+}
+
+fn log_failure(
+    home_launch: u64,
+    attempt: NonZeroU64,
+    stage: &str,
+    worker_checkpoint: Option<&str>,
+) {
+    if let Some(checkpoint) = worker_checkpoint {
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_LOCAL_AI failure_stage={stage} home_launch={home_launch} attempt={attempt} worker_checkpoint={checkpoint}"
+        ));
+    } else {
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_LOCAL_AI failure_stage={stage} home_launch={home_launch} attempt={attempt}"
+        ));
     }
 }

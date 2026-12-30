@@ -34,6 +34,30 @@ HOME_TERMINAL = re.compile(
     r"^NAGI_DEV_LOCAL_AI owner=(answer_written|failed|cancelled)" + REQUEST_FIELDS + r"\r?\n",
     re.MULTILINE,
 )
+HOME_ACCEPTED = re.compile(
+    r"^NAGI_DEV_LOCAL_AI owner=accepted" + REQUEST_FIELDS + r"\r?\n", re.MULTILINE,
+)
+HOME_FAILURE = re.compile(
+    r"^NAGI_DEV_LOCAL_AI failure_stage=([a-z_]+)" + REQUEST_FIELDS
+    + r"(?: worker_checkpoint=([a-z_]+))?\r?\n", re.MULTILINE,
+)
+FAILURE_STAGES = frozenset({
+    "answer_validation", "completion_disconnected", "media_revalidation",
+    "model_loading", "model_memory", "request_deadline", "session_revalidation",
+    "worker_descriptors", "worker_executable", "worker_exchange", "worker_exited",
+    "worker_identity", "worker_launch", "worker_request",
+})
+
+WORKER_CHECKPOINTS = frozenset({"awaiting_worker_stage", "checking_model", "loading_model", "generating"})
+
+
+class HomeRequestFailed(ValueError):
+    def __init__(self, stage, worker_checkpoint=None):
+        super().__init__("Home request failed")
+        self.stage = stage
+        self.worker_checkpoint = worker_checkpoint
+
+
 HOME_CANVAS = b"\xf3\xf7\xf7"
 HOME_TEXT = b"\x19\x25\x2b"
 EMPTY_BODY = HOME_CANVAS * (304 * 86)
@@ -259,6 +283,23 @@ def wait_home_capture(guest, accept, timeout=20):
     raise ValueError("Home capture did not reach the expected screen before the deadline")
 
 
+def home_request_failure(serial, terminal):
+    request = terminal.groups()[1:]
+    accepted = list(HOME_ACCEPTED.finditer(serial, 0, terminal.start()))
+    if len(accepted) != 1 or accepted[0].groups() != request:
+        return HomeRequestFailed("unknown")
+    markers = [
+        marker for marker in HOME_FAILURE.finditer(serial, 0, terminal.start())
+        if marker.groups()[1:3] == request
+    ]
+    if len(markers) != 1 or markers[0].group(1) not in FAILURE_STAGES:
+        return HomeRequestFailed("unknown")
+    stage, _, _, worker_checkpoint = markers[0].groups()
+    if stage != "worker_exited" or worker_checkpoint not in WORKER_CHECKPOINTS:
+        worker_checkpoint = None
+    return HomeRequestFailed(stage, worker_checkpoint)
+
+
 def wait_home_answer(guest, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -269,9 +310,12 @@ def wait_home_answer(guest, timeout):
             raise ValueError("guest failure while waiting for the Home answer")
         # This recording submits one request, so a terminal rejection cannot
         # be followed by a successful response for a second request.
-        outcomes = {record.group(1) for record in HOME_TERMINAL.finditer(serial)}
+        terminals = list(HOME_TERMINAL.finditer(serial))
+        outcomes = {record.group(1) for record in terminals}
         if "failed" in outcomes:
-            raise ValueError("Home request failed")
+            if len(terminals) == 1:
+                raise home_request_failure(serial, terminals[0])
+            raise HomeRequestFailed("unknown")
         if "cancelled" in outcomes:
             raise ValueError("Home request cancelled")
         if "answer_written" in outcomes:
@@ -422,6 +466,11 @@ def run_recording(bundle, output, identity):
         if result["generated_tokens"] is None:
             raise ValueError("no generated token count was observed for the reaped request")
         result["observations_complete"] = True
+    except HomeRequestFailed as error:
+        result["error"] = str(error)
+        result["request_failure_stage"] = error.stage
+        if error.worker_checkpoint is not None:
+            result["last_worker_checkpoint"] = error.worker_checkpoint
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         result["error"] = str(error)
     finally:

@@ -18,6 +18,7 @@ pub(super) fn generate(
     prompt: String,
     deadline: Instant,
     stop_requested: impl Fn() -> bool,
+    mut observe_checkpoint: impl FnMut(&'static str),
 ) -> Result<(String, Option<u8>), Failure> {
     let mut io = DeadlineIo {
         stream,
@@ -43,13 +44,13 @@ pub(super) fn generate(
         if received != id {
             return Err(Failure::Transport);
         }
-        let next_stage = match message {
-            Message::Stage(Stage::CheckingModel) => 1,
+        let (next_stage, checkpoint) = match message {
+            Message::Stage(Stage::CheckingModel) => (1, "checking_model"),
             Message::Stage(Stage::LoadingModel) => {
                 loading_observed = true;
-                2
+                (2, "loading_model")
             }
-            Message::Stage(Stage::Generating) => 3,
+            Message::Stage(Stage::Generating) => (3, "generating"),
             Message::Terminal(Terminal::Answer(text)) if loading_observed => {
                 return Ok((text, None));
             }
@@ -69,6 +70,7 @@ pub(super) fn generate(
             return Err(Failure::Transport);
         }
         stage = next_stage;
+        observe_checkpoint(checkpoint);
     }
 }
 
@@ -166,6 +168,64 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
+    fn exchange(
+        stream: &UnixStream,
+        attempt: NonZeroU64,
+        prompt: String,
+        deadline: Instant,
+        stop_requested: impl Fn() -> bool,
+    ) -> Result<(String, Option<u8>), Failure> {
+        generate(stream, attempt, prompt, deadline, stop_requested, |_| {})
+    }
+
+    #[test]
+    fn exit_retains_the_last_valid_checkpoint_for_this_attempt() {
+        for (stages, expected_exit, expected_checkpoint) in [
+            (&[][..], Failure::EngineExited, "awaiting_worker_stage"),
+            (
+                &[(1, Stage::CheckingModel)][..],
+                Failure::EngineExited,
+                "checking_model",
+            ),
+            (
+                &[(1, Stage::LoadingModel)][..],
+                Failure::EngineExited,
+                "loading_model",
+            ),
+            (
+                &[(1, Stage::LoadingModel), (1, Stage::Generating)][..],
+                Failure::EngineExited,
+                "generating",
+            ),
+            (
+                &[(1, Stage::LoadingModel), (2, Stage::Generating)][..],
+                Failure::Transport,
+                "loading_model",
+            ),
+        ] {
+            let (owner, mut worker) = UnixStream::pair().unwrap();
+            thread::scope(|threads| {
+                threads.spawn(move || {
+                    read_frame(&mut worker).unwrap().unwrap();
+                    for (id, stage) in stages {
+                        write_frame(&mut worker, *id, &Message::Stage(*stage)).unwrap();
+                    }
+                });
+                let mut checkpoint = "awaiting_worker_stage";
+                let result = generate(
+                    &owner,
+                    NonZeroU64::MIN,
+                    "Question".into(),
+                    Instant::now() + Duration::from_secs(2),
+                    || false,
+                    |observed| checkpoint = observed,
+                );
+                assert_eq!(result, Err(expected_exit));
+                assert_eq!(checkpoint, expected_checkpoint);
+            });
+        }
+    }
+
     #[test]
     fn partial_frame_survives_several_poll_slices() {
         let (owner, mut worker) = UnixStream::pair().unwrap();
@@ -188,7 +248,7 @@ mod tests {
                 worker.write_all(&frame[2..]).unwrap();
             });
             assert_eq!(
-                generate(
+                exchange(
                     &owner,
                     NonZeroU64::MIN,
                     "Question".into(),
@@ -210,7 +270,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            generate(
+            exchange(
                 &owner,
                 NonZeroU64::MIN,
                 "Question".into(),
@@ -239,7 +299,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                generate(
+                exchange(
                     &owner,
                     NonZeroU64::MIN,
                     "Question".into(),
@@ -261,7 +321,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            generate(
+            exchange(
                 &owner,
                 NonZeroU64::MIN,
                 "Question".into(),
@@ -283,7 +343,7 @@ mod tests {
                 cancel.store(true, Ordering::Release);
             });
             assert_eq!(
-                generate(
+                exchange(
                     &owner,
                     NonZeroU64::MIN,
                     "Question".into(),
@@ -295,7 +355,7 @@ mod tests {
         });
         let (owner, _silent_worker) = UnixStream::pair().unwrap();
         assert_eq!(
-            generate(
+            exchange(
                 &owner,
                 NonZeroU64::MIN,
                 "Question".into(),
