@@ -70,6 +70,29 @@ class SystemABGuestTest(unittest.TestCase):
                 self.assertEqual(str(caught.exception),
                                  f"System trial reported a Linux startup failure ({marker!r})")
 
+    def test_pid1_startup_failure_reports_only_a_fixed_stage(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for prefix, stage in (
+            ("nagi-init: release boot package inputs rejected (", "boot-package-inputs"),
+            ("nagi-init: failed to mount devtmpfs (", "devtmpfs"),
+            ("nagi-init: procfs/sysfs prerequisites failed (", "procfs-sysfs"),
+            ("nagi-init: System boot stopped (", "system-mount"),
+            ("nagi-init: Data mount stopped (", "data-mount"),
+            ("nagi-init: release Data package store unavailable (", "data-package-store"),
+            ("nagi-init: release System package admission failed (", "system-package-admission"),
+            ("nagi-init: release Identity retirement unavailable (", "identity-retirement"),
+        ):
+            with self.subTest(stage=stage):
+                serial.write_text(f"{prefix}synthetic detail not for export)",
+                                  encoding="utf-8")
+                with patch("run_system_ab_guest.time.sleep", side_effect=AssertionError("kept waiting")):
+                    with self.assertRaises(GuestStartupFailure) as caught:
+                        wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(str(caught.exception),
+                                 f"System trial reported a Linux startup failure (pid1:{stage})")
+
     def test_guest_oom_before_reap_is_not_readiness(self):
         serial = self.root / "serial.log"
         process = Mock()

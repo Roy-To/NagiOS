@@ -9,6 +9,17 @@ from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_REA
 from system_ab_update import BootHealth, BootPlan
 
 
+# These PID 1 messages identify a stopped startup stage. Do not forward their details.
+PID1_STAGE_FAILURES = (
+    ("nagi-init: release boot package inputs rejected (", "boot-package-inputs"),
+    ("nagi-init: failed to mount devtmpfs (", "devtmpfs"),
+    ("nagi-init: procfs/sysfs prerequisites failed (", "procfs-sysfs"),
+    ("nagi-init: System boot stopped (", "system-mount"),
+    ("nagi-init: Data mount stopped (", "data-mount"),
+    ("nagi-init: release Data package store unavailable (", "data-package-store"),
+    ("nagi-init: release System package admission failed (", "system-package-admission"),
+    ("nagi-init: release Identity retirement unavailable (", "identity-retirement"),
+)
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.IGNORECASE)
 
 
@@ -27,6 +38,12 @@ def guest_argv(plan: BootPlan) -> list[str]:
 
 
 def reject_startup_failure(serial_text: str) -> None:
+    for line in serial_text.splitlines():
+        for prefix, stage in PID1_STAGE_FAILURES:
+            if line.startswith(prefix):
+                raise GuestStartupFailure(
+                    f"System trial reported a Linux startup failure (pid1:{stage})"
+                )
     for marker in FAILURE_MARKERS:
         if marker in serial_text:
             # Preserve the fixed marker, without forwarding the raw serial line.
