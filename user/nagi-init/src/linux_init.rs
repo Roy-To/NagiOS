@@ -2042,6 +2042,10 @@ enum ProcessFilesystemPolicy {
     Inherited,
     /// Give a development-only executable a private tmpfs root without Data.
     PrivateTmpfs,
+    /// A dedicated local AI worker has no app root or Desktop endpoint.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[allow(dead_code)] // The verified model owner has yet to supply this policy.
+    LocalAiWorker(linux_x86_64_process::LocalAiWorkerFiles),
     /// Bind only the exact C1-authorized app root into a private tmpfs root.
     Application(crate::profile_volume_notes_owner::AuthorizedAppStorageRoot),
     /// Product Files gets the private app sandbox and its exact owner socket,
@@ -2136,6 +2140,8 @@ impl ProcessFilesystemPolicy {
             Self::BrokeredHomeWithOwnerChannel(_) => true,
             #[cfg(nagi_dev_sdk_sample)]
             Self::DevelopmentSdkSample(_) => true,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::LocalAiWorker(_) => false,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2537,6 +2543,12 @@ impl LinuxExecutionIdentity {
     const DEV_NOTES_DESKTOP: Self = Self {
         uid: DEV_NOTES_DESKTOP_UID,
         gid: DEV_NOTES_DESKTOP_GID,
+    };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const LOCAL_AI_WORKER: Self = Self {
+        uid: 65_525,
+        gid: 65_525,
     };
 
     const APP_FILES: Self = Self {
@@ -4183,6 +4195,102 @@ mod linux_x86_64_process {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd as StdOwnedFd};
     use std::ptr;
+
+    const LOCAL_AI_SOCKET_FD: i32 = 5;
+    const LOCAL_AI_MODEL_FD: i32 = 6;
+
+    /// Private C3 handoff. The caller supplies the open model file and length
+    /// from one verified media lease and retains that lease through exact reap.
+    pub(super) struct LocalAiWorkerFiles {
+        channel: std::os::unix::net::UnixStream,
+        model: File,
+        length: NonZeroU64,
+    }
+
+    impl LocalAiWorkerFiles {
+        #[allow(dead_code)] // Called from the model owner when verification is connected.
+        pub(super) fn pair(
+            model: File,
+            length: NonZeroU64,
+        ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
+            use rustix::fs::{fcntl_getfl, OFlags};
+
+            let flags = fcntl_getfl(&model)?;
+            let metadata = model.metadata()?;
+            if flags.intersects(OFlags::RWMODE | OFlags::PATH)
+                || !metadata.is_file()
+                || metadata.len() != length.get()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "local AI requires a read-only model handle of the verified length",
+                ));
+            }
+            let (channel, owner) = std::os::unix::net::UnixStream::pair()?;
+            Ok((
+                Self {
+                    channel,
+                    model,
+                    length,
+                },
+                owner,
+            ))
+        }
+
+        fn stage_child_fds(&self) -> io::Result<[OwnedFd; 2]> {
+            Ok([
+                OwnedFd::from_result(unsafe { duplicate_local_ai_fd(self.channel.as_raw_fd()) })?,
+                OwnedFd::from_result(unsafe { duplicate_local_ai_fd(self.model.as_raw_fd()) })?,
+            ])
+        }
+    }
+
+    /// Duplicate an owned source above both worker slots without changing its
+    /// open-file access or inheriting the duplicate across exec.
+    unsafe fn duplicate_local_ai_fd(fd: i32) -> isize {
+        unsafe {
+            syscall3(
+                NR_FCNTL,
+                fd as usize,
+                F_DUPFD_CLOEXEC,
+                (LOCAL_AI_MODEL_FD + 1) as usize,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_ai_pair_stages_only_cloexec_sources_above_the_worker_slots() {
+        use std::io::Write;
+        use std::os::fd::BorrowedFd;
+
+        let model = File::open(std::env::current_exe().unwrap()).unwrap();
+        let length = NonZeroU64::new(model.metadata().unwrap().len()).unwrap();
+        let (files, mut owner) = LocalAiWorkerFiles::pair(model, length).unwrap();
+        files
+            .channel
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let [channel, model] = files.stage_child_fds().unwrap();
+        for fd in [&channel, &model] {
+            assert!(fd.raw() > LOCAL_AI_MODEL_FD);
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd.raw()) };
+            assert!(rustix::io::fcntl_getfd(borrowed)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC));
+        }
+        let borrowed = unsafe { BorrowedFd::borrow_raw(model.raw()) };
+        assert!(!rustix::fs::fcntl_getfl(borrowed)
+            .unwrap()
+            .intersects(rustix::fs::OFlags::RWMODE));
+
+        drop(files);
+        owner.write_all(b"A").unwrap();
+        let mut byte = [0];
+        let borrowed = unsafe { BorrowedFd::borrow_raw(channel.raw()) };
+        assert_eq!(rustix::io::read(borrowed, byte.as_mut_slice()).unwrap(), 1);
+        assert_eq!(byte, *b"A");
+    }
 
     /// C3-only socket pair for an app's FD 4 owner channel. Construction
     /// creates both connected endpoints together and stages them above stdio.
@@ -7376,7 +7484,7 @@ mod linux_x86_64_process {
         Ok(())
     }
 
-    unsafe fn close_child_fds_except(keep_fds: [i32; 4]) -> Result<(), usize> {
+    unsafe fn close_child_fds_except(keep_fds: [i32; 6]) -> Result<(), usize> {
         let mut keep_fds = keep_fds;
         keep_fds.sort_unstable();
         let mut next_fd = 3u64;
@@ -7405,7 +7513,7 @@ mod linux_x86_64_process {
     }
 
     #[cfg(test)]
-    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 4]) -> Result<(), usize> {
+    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 6]) -> Result<(), usize> {
         for test_fd in APP_ISOLATION_TEST_FD_CANDIDATES {
             if keep_fds.contains(&test_fd) {
                 continue;
@@ -7440,6 +7548,7 @@ mod linux_x86_64_process {
         task24_endpoint_target: *const i8,
         app_storage_mount_fd: i32,
         app_owner_channel_source_fd: i32,
+        local_ai_fds: Option<[i32; 2]>,
         private_filesystem: bool,
         app_filesystem: bool,
         argv: *const *const i8,
@@ -7582,15 +7691,16 @@ mod linux_x86_64_process {
             } else {
                 -1
             };
-            let error_write = if app_owner_channel_fd >= 0 && error_write == APP_OWNER_CHANNEL_FD {
-                let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
-                if fd < 0 {
-                    send_child_error(error_write, (-fd) as usize);
-                }
-                fd as i32
-            } else {
-                error_write
-            };
+            let mut error_write =
+                if app_owner_channel_fd >= 0 && error_write == APP_OWNER_CHANNEL_FD {
+                    let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
+                    if fd < 0 {
+                        send_child_error(error_write, (-fd) as usize);
+                    }
+                    fd as i32
+                } else {
+                    error_write
+                };
             if endpoint_policy == ProcessEndpointPolicy::Disabled {
                 syscall1(NR_CLOSE, gate_child as usize);
             }
@@ -7658,33 +7768,63 @@ mod linux_x86_64_process {
             } else {
                 -1
             };
+            let local_ai_exec_fds = if let Some([socket, model]) = local_ai_fds {
+                let slots = [LOCAL_AI_SOCKET_FD, LOCAL_AI_MODEL_FD];
+                // The two sources were staged above these slots in PID 1.
+                // Preserve any internal fd that lives in a destination slot
+                // before the first dup replaces it.
+                if slots.contains(&error_write) {
+                    let preserved = duplicate_local_ai_fd(error_write);
+                    if preserved < 0 {
+                        send_child_error(error_write, (-preserved) as usize);
+                    }
+                    error_write = preserved as i32;
+                }
+                if slots.contains(&exec_fd) {
+                    let preserved = duplicate_local_ai_fd(exec_fd);
+                    if preserved < 0 {
+                        send_child_error(error_write, (-preserved) as usize);
+                    }
+                    exec_fd = preserved as i32;
+                }
+                for (source, target) in [socket, model].into_iter().zip(slots) {
+                    if let Err(errno) = install_exec_descriptor(source, target) {
+                        send_child_error(error_write, errno);
+                    }
+                }
+                if let Err(errno) = install_peer_channel_fd_delegation_seccomp() {
+                    send_child_error(error_write, errno);
+                }
+                slots
+            } else {
+                [-1, -1]
+            };
             // CLOEXEC was set on inherited descriptors before setup. Close all
             // remaining unapproved descriptors now as well, including any
             // opened during setup; the only exec-bound descriptors are the
             // sealed ELF, the CLOEXEC error pipe, fd 3 for the C3 surface,
             // and fd 4 for a C3-issued app-owner channel when present.
+            // A local AI child gets fd 5 and fd 6 in place of fd 3 and fd 4.
             let delegated_endpoint_fd = if endpoint_policy.carries_peer_channel() {
                 SERVICE_ENDPOINT_FD
             } else {
                 -1
             };
-            #[cfg(test)]
-            if app_filesystem {
-                if let Err(errno) = install_post_setup_inheritable_test_fd([
-                    exec_fd,
-                    error_write,
-                    delegated_endpoint_fd,
-                    delegated_app_owner_channel_fd,
-                ]) {
-                    send_child_error(error_write, errno);
-                }
-            }
-            if let Err(errno) = close_child_fds_except([
+            let keep_fds = [
                 exec_fd,
                 error_write,
                 delegated_endpoint_fd,
                 delegated_app_owner_channel_fd,
-            ]) {
+                local_ai_exec_fds[0],
+                local_ai_exec_fds[1],
+            ];
+            #[cfg(test)]
+            if app_filesystem {
+                if let Err(errno) = install_post_setup_inheritable_test_fd(keep_fds) {
+                    send_child_error(error_write, errno);
+                }
+            }
+            if let Err(errno) = close_child_fds_except(keep_fds) {
                 send_child_error(error_write, errno);
             }
             if endpoint_policy.carries_peer_channel()
@@ -8766,6 +8906,38 @@ mod linux_x86_64_process {
                     )),
                 );
             }
+            let local_ai = match &filesystem_policy {
+                ProcessFilesystemPolicy::LocalAiWorker(files) => Some(files),
+                _ => None,
+            };
+            let ai_identity = execution_identity == LinuxExecutionIdentity::LOCAL_AI_WORKER;
+            if ai_identity != local_ai.is_some()
+                || (ai_identity
+                    && (endpoint_policy != ProcessEndpointPolicy::Disabled
+                        || !arguments.is_empty()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "local AI requires its dedicated identity, private root and fixed descriptors",
+                ));
+            }
+            let local_ai_fds = local_ai
+                .map(LocalAiWorkerFiles::stage_child_fds)
+                .transpose()?;
+            let local_ai_arguments = local_ai.map(|files| {
+                [
+                    LOCAL_AI_SOCKET_FD.to_string(),
+                    LOCAL_AI_MODEL_FD.to_string(),
+                    files.length.to_string(),
+                ]
+            });
+            let local_ai_arguments = local_ai_arguments
+                .as_ref()
+                .map(|args| args.each_ref().map(String::as_str));
+            let arguments = local_ai_arguments
+                .as_ref()
+                .map(|args| args.as_slice())
+                .unwrap_or(arguments);
             // Copy the exact PackageView executable slice into a private memfd and
             // seal it before creating the gated child. No pathname is resolved.
             let executable_fd = process_prepare_stage(
@@ -9063,6 +9235,9 @@ mod linux_x86_64_process {
                             task24_endpoint_target,
                             app_storage_mount.as_ref().map_or(-1, OwnedFd::raw),
                             app_owner_channel_source_fd,
+                            local_ai_fds
+                                .as_ref()
+                                .map(|fds| [fds[0].raw(), fds[1].raw()]),
                             private_filesystem,
                             app_filesystem,
                             argv.as_ptr(),
@@ -15764,6 +15939,68 @@ mod linux_process_resource_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn local_ai_launch_rejects_app_identity_peer_channel_and_supplied_arguments() {
+        let executable = process_lifecycle_tests::synthetic_static_elf();
+        let mut os = linux_x86_64_process::LinuxProcessOs;
+        for (identity, endpoint, arguments) in [
+            (
+                LinuxExecutionIdentity::APP_FILES,
+                ProcessEndpointPolicy::Disabled,
+                &[][..],
+            ),
+            (
+                LinuxExecutionIdentity::LOCAL_AI_WORKER,
+                ProcessEndpointPolicy::InheritedPeerChannel,
+                &[][..],
+            ),
+            (
+                LinuxExecutionIdentity::LOCAL_AI_WORKER,
+                ProcessEndpointPolicy::Disabled,
+                &["arbitrary"][..],
+            ),
+        ] {
+            let model = File::open(std::env::current_exe().unwrap()).unwrap();
+            let length = NonZeroU64::new(model.metadata().unwrap().len()).unwrap();
+            let policy = ProcessFilesystemPolicy::LocalAiWorker(
+                linux_x86_64_process::LocalAiWorkerFiles::pair(model, length)
+                    .unwrap()
+                    .0,
+            );
+            let error = os
+                .prepare(
+                    ExecutablePayload::from_package_executable(&executable).unwrap(),
+                    arguments,
+                    identity,
+                    endpoint,
+                    policy,
+                )
+                .err()
+                .expect("invalid local AI launch must be denied before cloning");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn local_ai_model_handle_must_be_read_only_and_match_the_verified_length() {
+        use std::os::unix::net::UnixStream;
+
+        let path = std::env::current_exe().unwrap();
+        let file = File::open(path).unwrap();
+        let wrong_length = NonZeroU64::new(file.metadata().unwrap().len() + 1).unwrap();
+        assert!(linux_x86_64_process::LocalAiWorkerFiles::pair(file, wrong_length).is_err());
+
+        let (writer, _) = UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(writer));
+        assert!(linux_x86_64_process::LocalAiWorkerFiles::pair(file, NonZeroU64::MIN).is_err());
+
+        let mut writable = File::from(
+            rustix::fs::memfd_create(c"local-ai-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        std::io::Write::write_all(&mut writable, b"x").unwrap();
+        assert!(linux_x86_64_process::LocalAiWorkerFiles::pair(writable, NonZeroU64::MIN).is_err());
     }
 
     #[test]
