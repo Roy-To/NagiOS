@@ -103,6 +103,17 @@ class PinnedReceiptTests(unittest.TestCase):
                     self.assertEqual(set(partial["profile_settings"]), {locale})
                     self.assertFalse(partial["release_accepted"])
 
+                    failed = directory / f"{locale}-failed"
+                    failed.mkdir()
+                    begin(failed, source, "2" * 40, 101, 1)
+                    incomplete = complete(failed, 101, 1, "failed", {}, flows, {},
+                                          home_focus_locale=locale, **flags)
+                    self.assertEqual(incomplete["scope"], "incomplete")
+                    self.assertEqual(incomplete["home_focus_locale"], locale)
+                    self.assertEqual(incomplete["guest_flows"], {locale: False})
+                    self.assertNotIn("home_focus_cycle", incomplete)
+                    self.assertFalse(incomplete["release_accepted"])
+
             self.assertFalse((directory / "completed.json").exists())
             receipt = complete(directory, 101, 1, "success", build, flows, pins, **flags)
             self.assertEqual(receipt["home_focus_cycle"], {

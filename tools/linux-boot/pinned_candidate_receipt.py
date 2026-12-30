@@ -269,6 +269,8 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     require_flow = require_input_acceptance if include_home else require_guest_check
     scope = "development_guest_input" if include_home else "development_guest"
     outcomes = dict.fromkeys(flows, False)
+    if home_focus_locale is not None:
+        outcomes = {home_focus_locale: False}
     if verified:
         for locale, result in flows.items():
             try:
