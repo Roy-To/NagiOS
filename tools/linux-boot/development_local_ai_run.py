@@ -218,8 +218,15 @@ def require_lifecycle(serial, media_generation, worker_pins):
         if not line.startswith(prefix):
             continue
         event = line[len(prefix):].split(" ", 1)[0]
-        if event not in records or event in observed:
-            raise ValueError("unexpected or duplicate development AI lifecycle event")
+        if event not in records:
+            # The failure receipt is public. Report only fixed event names.
+            known_failure_events = {"worker=reap_pending", "owner=failed", "owner=cancelled"}
+            label = event if event in known_failure_events else "unknown"
+            if event.startswith("failure_stage="):
+                label = "failure_stage"
+            raise ValueError(f"unexpected development AI lifecycle event: {label}")
+        if event in observed:
+            raise ValueError(f"duplicate development AI lifecycle event: {event}")
         match = re.fullmatch(prefix + event + records[event] + r"\r?\n", line)
         if not match:
             raise ValueError("malformed development AI lifecycle event")
