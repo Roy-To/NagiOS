@@ -95,9 +95,8 @@ def run(bundle, scratch, source, public_key, receipt_tool):
             except (OSError, RuntimeError, subprocess.SubprocessError) as cleanup:
                 primary.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
-        guest.stop()
-        if guest.process.returncode != 0:
-            raise ValueError("QEMU did not exit successfully after the SDK sample")
+        if not guest.stop():
+            raise ValueError("QEMU did not exit successfully with an acknowledged SDK sample quit")
         if not os.path.samestat(before, data.lstat()):
             raise ValueError("SDK sample Data image was replaced")
         stopped_serial = guest.serial.read_bytes()
