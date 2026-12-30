@@ -4,9 +4,10 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import shutil
+import subprocess
 
-from build_main_image import SELECTION_DOMAIN, Signer, build
-from main_image_evidence import evidence
+from build_main_image import APPS, SELECTION_DOMAIN, Signer, build
+from main_image_evidence import evidence, system_app_packages
 from system_ab_bundle import verified_payload, verify_bundle
 
 
@@ -19,6 +20,25 @@ class SystemPair:
     public_key: bytes
     data_selection: bytes
     data: Path
+
+
+def check_shared_system_packages(a: Path, b: Path) -> None:
+    """The existing PID 1 bootstrap reopens only exact installed package bytes."""
+    expected = {name for name, *_ in APPS}
+    for bundle in (a, b):
+        present = {name for name in system_app_packages(bundle) if name.endswith(".xapp")}
+        if present != expected:
+            raise ValueError("A/B System image differs from the fixed bootstrap package set")
+    for name in sorted(expected):
+        packages = [
+            subprocess.run(
+                ["debugfs", "-R", f"cat /{name}", bundle / "system.raw"],
+                check=True, capture_output=True, timeout=20,
+            ).stdout
+            for bundle in (a, b)
+        ]
+        if not packages[0] or packages[0] != packages[1]:
+            raise ValueError(f"A/B bootstrap package differs: {name}")
 
 
 def build_pair(
@@ -48,6 +68,7 @@ def build_pair(
     b_digest = verify_bundle(b, b_identity, signer.public, selection)
     if a_digest == b_digest or a_identity["artifacts"]["system.raw"] == b_identity["artifacts"]["system.raw"]:
         raise ValueError("the two A/B builds must have different System images")
+    check_shared_system_packages(a, b)
     data = output / "data.raw"
     shutil.copyfile(data_fixture.template, data)
     return SystemPair(a, b, a_identity, b_identity, signer.public, selection, data)

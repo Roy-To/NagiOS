@@ -22,7 +22,11 @@ UUID on each invocation, so two independent builds are insufficient for
 this fixture. The host verifies the candidate's identity, metadata and
 image before copying it, and verifies the staged copy before recording a
 trial. The guest still uses the existing signed System and Data inputs
-for its normal mount checks.
+for its normal mount checks. The existing Linux bootstrap reopens the
+installed package inventory from Data and requires byte-identical
+copies of the built-in XAPPs on System. The pair preflight compares these
+files directly after verifying both System images. A pair with a built-in
+package change requires a separate package update contract.
 
 The confirmed bundle stays read-only. The runner stages a candidate under
 a new private directory, flushes its files and directory, and then uses
@@ -42,7 +46,7 @@ Host checks cover rejection before staging, interruption before the
 pending record is durable, stale health evidence, and reopen after a
 failed trial. The five-boot runner reaches the existing Linux registration or Desktop
 readiness marker. The first B boot remains unconfirmed whether readiness
-is deliberately withheld or PID 1 reports a startup failure. The runner
+is deliberately withheld or the guest reports a startup failure. The runner
 then observes A, retries B explicitly and observes confirmed B on the
 next boot. An unexplained QEMU exit or a timeout stops the run. The
 sanitized result records the selected System receipt digest, trial

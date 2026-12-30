@@ -3,12 +3,13 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc, prepare_data_fixture
-from build_system_ab_pair import build_pair
+from build_main_image import APPS, SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc, prepare_data_fixture
+from build_system_ab_pair import build_pair, check_shared_system_packages
 from main_image_evidence import BUNDLE_FILES, evidence
 from run_system_ab_flow import run_pair
 from run_system_ab_guest import wait_for_ready
@@ -100,7 +101,8 @@ class SystemABBundleTest(unittest.TestCase):
             return fixture
 
         with patch("build_system_ab_pair.Signer", return_value=self.signer), \
-                patch("build_system_ab_pair.build", side_effect=build_fixture):
+                patch("build_system_ab_pair.build", side_effect=build_fixture), \
+                patch("build_system_ab_pair.check_shared_system_packages"):
             pair = build_pair(
                 self.root, self.source, self.root, self.source, self.root, self.root / "pair"
             )
@@ -188,6 +190,37 @@ class SystemABBundleTest(unittest.TestCase):
         with patch("run_system_ab_flow.observe_guest", side_effect=replace_data):
             with self.assertRaisesRegex(ValueError, "Data image was replaced after healthy-b-retry"):
                 run_pair(replace(pair, data=pristine), self.root / "replaced-run")
+
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
+    def test_same_data_requires_the_exact_same_builtin_package_bytes(self):
+        staging = self.root / "package-fixtures"
+        staging.mkdir()
+        for name, *_ in APPS:
+            (staging / name).write_bytes(name.encode("ascii"))
+        image_a = self.root / "slot-a"
+        image_b = self.root / "slot-b"
+        for bundle in (image_a, image_b):
+            bundle.mkdir()
+            image = bundle / "system.raw"
+            image.touch()
+            subprocess.run(
+                ["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", staging, image, "4096"],
+                check=True, capture_output=True, timeout=20,
+            )
+        check_shared_system_packages(image_a, image_b)
+        (staging / "files.xapp").write_bytes(b"changed Files bytes")
+        subprocess.run(
+            ["debugfs", "-w", "-R", "rm /files.xapp", image_b / "system.raw"],
+            check=True, capture_output=True, timeout=20,
+        )
+        with self.assertRaisesRegex(ValueError, "package set"):
+            check_shared_system_packages(image_a, image_b)
+        subprocess.run(
+            ["debugfs", "-w", "-R", "write files.xapp /files.xapp", image_b / "system.raw"],
+            cwd=staging, check=True, capture_output=True, timeout=20,
+        )
+        with self.assertRaisesRegex(ValueError, r"package differs: files\.xapp"):
+            check_shared_system_packages(image_a, image_b)
 
     def update_store(self):
         store = self.root / "store"
