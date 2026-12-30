@@ -995,6 +995,32 @@ mod tests {
             owner.receive(&mut pid_one).unwrap(),
             HomeOperation::LocalAi(LocalAiOperation::Start { prompt: "a".into() }),
         );
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Unavailable),
+            )
+            .unwrap();
+        receive_answer(&mut session);
+        let unavailable = session.settle().unwrap();
+        let mut first_line = 0;
+        let expected_unavailable = crate::surface::draw_local_ai(
+            (320, 200),
+            &LocalizationCatalog.resolve("ask.title", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.question", Locale::EnUs),
+            "a",
+            &LocalizationCatalog.resolve("ask.unavailable", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.key_edit", Locale::EnUs),
+            &mut first_line,
+        );
+        assert_eq!(unavailable.rgba8, expected_unavailable.rgba8);
+        assert!(session.next_local_ai_poll().is_none());
+        assert_eq!(session.apply(key(5, 28)), None); // Retry the same question.
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Start { prompt: "a".into() }),
+        );
+
         let attempt = NonZeroU64::MIN;
         owner
             .reply(
@@ -1036,7 +1062,7 @@ mod tests {
         assert_ne!(observed.rgba8, pending.rgba8);
         assert_eq!(observed.rgba8, expected.rgba8);
         assert!(session.next_local_ai_poll().is_none());
-        assert_eq!(session.apply(key(5, 1)), None); // Escape returns to Home.
+        assert_eq!(session.apply(key(6, 1)), None); // Escape returns to Home.
         assert!(session.question.is_none());
         assert!(session.settle().is_some());
         drop(pid_one);
