@@ -2,6 +2,7 @@
 """Preflight or record one E-4 development guest in the approved Actions workflow."""
 
 import argparse
+import fcntl
 import hashlib
 from io import StringIO
 import json
@@ -39,6 +40,12 @@ HOME_TERMINAL = re.compile(
 )
 HOME_ACCEPTED = re.compile(
     r"^NAGI_DEV_LOCAL_AI owner=accepted" + REQUEST_FIELDS + r"\r?\n", re.MULTILINE,
+)
+HOME_WORKER_STARTED = re.compile(
+    r"^NAGI_DEV_LOCAL_AI worker=started" + REQUEST_FIELDS
+    + rf" worker_pid={REQUEST_NUMBER} media_generation={REQUEST_NUMBER}"
+    + r" worker_file=engine-x86_64(?:-avx2)? worker_sha256=[0-9a-f]{64}\r?\n",
+    re.MULTILINE,
 )
 HOME_FAILURE = re.compile(
     r"^NAGI_DEV_LOCAL_AI failure_stage=([a-z_]+)" + REQUEST_FIELDS
@@ -135,11 +142,26 @@ def development_argv(bundle):
     """Use the main reference guest with one extra raw disk after System and Data."""
     if "," in str(bundle):
         raise ValueError("bundle path cannot contain QEMU option separators")
+    argv = qemu_argv(bundle)
+    argv[argv.index("-accel") + 1] = "kvm"
+    # Expose real CPU capabilities so the existing guest selector can choose AVX2 or baseline.
+    argv[argv.index("-cpu") + 1] = "host"
     return [
-        *qemu_argv(bundle),
+        *argv,
         "-drive", f"if=none,file={bundle / IMAGE_NAME},format=raw,readonly=on,id=modeldisk",
         "-device", "virtio-blk-pci,drive=modeldisk",
     ]
+
+
+def kvm_available():
+    """Check the runner's KVM device without starting a VM."""
+    try:
+        with open("/dev/kvm", "r+b", buffering=0) as device:
+            fd = device.fileno()
+            # Linux KVM_GET_API_VERSION, _IO(KVMIO, 0x00).
+            return stat.S_ISCHR(os.fstat(fd).st_mode) and fcntl.ioctl(fd, 0xAE00) == 12
+    except OSError:
+        return False
 
 
 def require_boot_disks(devices, bundle, run):
@@ -310,7 +332,7 @@ def home_request_failure(serial, terminal):
     return HomeRequestFailed(stage, worker_checkpoint)
 
 
-def wait_home_answer(guest, timeout, *, before_submission=b""):
+def wait_home_answer(guest, timeout, *, before_submission=b"", timings=None, submitted_at=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if guest.process.poll() is not None:
@@ -321,6 +343,7 @@ def wait_home_answer(guest, timeout, *, before_submission=b""):
         first_event = HOME_LIFECYCLE_LINE.search(observed)
         if first_event is not None and first_event.start() < len(before_submission):
             raise ValueError("Home request evidence preceded question submission")
+        observed_at = time.monotonic() if timings is not None else None
         serial = observed.decode(errors="replace")
         if guest_failed(serial):
             raise ValueError("guest failure while waiting for the Home answer")
@@ -328,6 +351,9 @@ def wait_home_answer(guest, timeout, *, before_submission=b""):
         # be followed by a successful response for a second request.
         terminals = list(HOME_TERMINAL.finditer(serial))
         outcomes = {record.group(1) for record in terminals}
+        if timings is not None and timings["worker_started_observed_ms"] is None:
+            if HOME_WORKER_STARTED.search(serial):
+                timings["worker_started_observed_ms"] = round((observed_at - submitted_at) * 1000)
         if "failed" in outcomes:
             if len(terminals) == 1:
                 raise home_request_failure(serial, terminals[0])
@@ -339,6 +365,8 @@ def wait_home_answer(guest, timeout, *, before_submission=b""):
                 raise ValueError("guest exited while waiting for the Home answer")
             if time.monotonic() >= deadline:
                 break
+            if timings is not None:
+                timings["answer_written_observed_ms"] = round((observed_at - submitted_at) * 1000)
             return observed
         time.sleep(0.2)
     raise ValueError("Home answer was not recorded before the deadline")
@@ -359,7 +387,7 @@ def question_controls(frame, height):
     return b"".join(pixel(x, y) for y in range(height - 17, height - 8) for x in range(8, 312))
 
 
-def record_home(guest, flow, output, *, answer_timeout=180):
+def record_home(guest, flow, output, *, answer_timeout=180, timings=None):
     """Use the normal sign-in, Home tile and Home keys for exactly one synthetic question."""
     flow.register_and_unlock(guest)
     lines = require_healthy_home_guest(guest, "before opening Home")
@@ -383,6 +411,7 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     before_submission = read_bounded(guest.serial, MAX_CAPTURE_BYTES)
     if HOME_LIFECYCLE_LINE.search(before_submission):
         raise ValueError("Home request evidence preceded question submission")
+    submitted_at = time.monotonic()
     guest.keys("ret")
     # The framebuffer and serial output are sampled independently. The owner
     # can write the answer while an already captured frame still shows pending.
@@ -392,7 +421,10 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     ))
     (output / "pending.ppm").write_bytes(pending)
     _, pending_body = home_pixels(pending)
-    observed_serial = wait_home_answer(guest, answer_timeout, before_submission=before_submission)
+    observed_serial = wait_home_answer(
+        guest, answer_timeout, before_submission=before_submission,
+        timings=timings, submitted_at=submitted_at,
+    )
 
     def reply_visible(frame):
         return question_form_matches(frame, lambda identity, body: identity == title_prompt
@@ -462,17 +494,37 @@ def require_original_data(inode, path):
         raise ValueError("the original Data copy was replaced")
 
 
+def write_recording_receipt(output, result):
+    with TemporaryDirectory(dir=output, prefix=".receipt-") as staging:
+        receipt = Path(staging) / "result.json"
+        receipt.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        receipt.replace(output / receipt.name)
+
+
 def run_recording(bundle, output, identity):
     """Capture evidence from a fresh Data copy; the workflow owns launch approval."""
     require_actions_dispatch(identity["source"], os.environ)
     output.mkdir(mode=0o700)
-    flow = Flow(bundle, output, "en", pointer_launch=True, include_home=True,
-                source=identity["source"])
-    data = output / "data.raw"
     result = {
         **identity, "scope": "development_guest", "observations_complete": False,
         "generated_tokens": None, "formal_e4_accepted": False,
+        "guest_started": False, "accelerator": "kvm", "cpu": "host",
     }
+    if not kvm_available():
+        result["no_start_reason"] = "kvm_unavailable"
+        write_recording_receipt(output, result)
+        return result
+    # Serial diagnostics expose worker start and the complete answer, not
+    # elapsed model load or the first generated token. Keep those fields null.
+    # The worker and answer times are host observations since question submission.
+    timings = {
+        "boot_media_check_ms": None, "worker_started_observed_ms": None,
+        "model_load_ms": None, "first_token_ms": None, "answer_written_observed_ms": None,
+    }
+    result["timings_ms"] = timings
+    flow = Flow(bundle, output, "en", pointer_launch=True, include_home=True,
+                source=identity["source"])
+    data = output / "data.raw"
     try:
         shutil.copyfile(bundle / "data-template.raw", data)
         with data.open("rb") as initial:
@@ -484,10 +536,12 @@ def run_recording(bundle, output, identity):
             result["guest_started"] = True
             capture_completed = False
             try:
+                media_started_at = time.monotonic()
                 boot_media = require_boot_disks(query_block_devices(guest.socket), bundle, output)
                 require_original_data(inode, data)
                 result["boot_media"] = boot_media
-                observed_serial, observed_frames = record_home(guest, flow, output)
+                timings["boot_media_check_ms"] = round((time.monotonic() - media_started_at) * 1000)
+                observed_serial, observed_frames = record_home(guest, flow, output, timings=timings)
                 capture_completed = True
             finally:
                 try:
@@ -526,10 +580,7 @@ def run_recording(bundle, output, identity):
             result["generated_tokens"] = None
             result.pop("recording", None)
             result["error"] = "the synthetic sign-in password was found in the recording"
-        with TemporaryDirectory(dir=output, prefix=".receipt-") as staging:
-            receipt = Path(staging) / "result.json"
-            receipt.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-            receipt.replace(output / receipt.name)
+        write_recording_receipt(output, result)
     return result
 
 

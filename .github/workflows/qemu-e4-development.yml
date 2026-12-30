@@ -57,7 +57,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y e2fsprogs openssl musl-tools
           if [[ "$START_GUEST" == true ]]; then
-            sudo apt-get install --no-install-recommends -y qemu-system-x86
+            sudo apt-get install --no-install-recommends -y acl qemu-system-x86
+            if [[ -c /dev/kvm ]]; then
+              sudo setfacl -m "u:$(id -un):rw" /dev/kvm || echo "KVM ACL unavailable; the recording probe will decide"
+            fi
           fi
           rustup toolchain install nightly-2025-08-01 --profile minimal \
             --component rust-src --target x86_64-unknown-linux-musl
@@ -103,7 +106,7 @@ jobs:
             --source "$CANDIDATE" --models-lock third_party/models.lock \
             --media-receipt "$RUNNER_TEMP/e4-media" --media-receipt-sha256 "$MEDIA_RECEIPT_SHA256" \
             > "$RUNNER_TEMP/e4-receipt/preflight.json"
-      - name: Record the single approved TCG development boot
+      - name: Record the single approved KVM development boot
         if: inputs.start_guest
         timeout-minutes: 12
         run: |

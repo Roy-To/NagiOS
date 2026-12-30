@@ -48,6 +48,7 @@ def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False,
 
 class LocalAiRunTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(local_ai, "kvm_available", return_value=True))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.bundle = Path(temp.name)
@@ -122,14 +123,57 @@ class LocalAiRunTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.check()
 
-    def test_only_development_launch_args_add_a_third_readonly_disk(self):
+    def test_only_development_launch_uses_kvm_and_adds_a_third_readonly_disk(self):
         normal = qemu_argv(self.bundle)
         configured = local_ai.development_argv(self.bundle)
+        self.assertEqual(configured[configured.index("-accel") + 1], "kvm")
+        self.assertEqual(configured[configured.index("-cpu") + 1], "host")
+        self.assertEqual(normal[normal.index("-accel") + 1], "tcg,thread=multi")
+        normal[normal.index("-accel") + 1] = "kvm"
+        normal[normal.index("-cpu") + 1] = "host"
         self.assertEqual(configured[:-4], normal)
         self.assertEqual(configured[-4:], [
             "-drive", f"if=none,file={self.bundle / IMAGE_NAME},format=raw,readonly=on,id=modeldisk",
             "-device", "virtio-blk-pci,drive=modeldisk",
         ])
+
+    def test_recording_without_kvm_retains_a_no_start_receipt(self):
+        identity = self.check()
+        output = self.bundle / "no-kvm"
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+            local_ai, "kvm_available", return_value=False,
+        ), patch.object(local_ai, "DevelopmentGuest") as guest, patch.object(
+            local_ai.shutil, "copyfile",
+        ) as copy:
+            result = local_ai.run_recording(self.bundle, output, identity)
+        guest.assert_not_called()
+        copy.assert_not_called()
+        self.assertEqual(result["no_start_reason"], "kvm_unavailable")
+        self.assertFalse(result["guest_started"])
+        self.assertFalse(result["observations_complete"])
+        self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_answer_reports_only_observed_stage_timing(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        prefix = "NAGI_DEV_LOCAL_AI"
+        guest.serial.write_text(
+            f"{prefix} worker=started home_launch=1 attempt=1 worker_pid=2 media_generation=1"
+            f" worker_file=engine-x86_64 worker_sha256={'0' * 64}\n"
+            f"{prefix} owner=answer_written home_launch=1 attempt=1\n"
+        )
+        timings = {"worker_started_observed_ms": None, "answer_written_observed_ms": None}
+        with patch.object(local_ai.time, "monotonic", side_effect=(5, 5, 5.25, 5.5)):
+            local_ai.wait_home_answer(guest, 2, timings=timings, submitted_at=5)
+        self.assertEqual(timings, {
+            "worker_started_observed_ms": 250, "answer_written_observed_ms": 250,
+        })
 
     def test_runtime_must_observe_exact_three_disks(self):
         run = self.bundle / "run"
@@ -386,7 +430,7 @@ class LocalAiRunTests(unittest.TestCase):
                 serial_path = self.bundle / "serial.log"
                 serial_path.write_text(serial + "private text must not appear in a receipt\n")
 
-                def wait(guest, *_args):
+                def wait(guest, *_args, **_kwargs):
                     local_ai.wait_home_answer(guest, 1)
 
                 with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
@@ -880,7 +924,7 @@ class LocalAiRunTests(unittest.TestCase):
                 observed = ("original boot trace\n"
                             + "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)).encode()
 
-                def capture_home(_guest, _flow, path):
+                def capture_home(_guest, _flow, path, *, timings):
                     (path / "serial.log").write_bytes(observed)
                     frames = (
                         ("question", home_capture()),
