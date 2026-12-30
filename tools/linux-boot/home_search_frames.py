@@ -4,7 +4,7 @@ from functools import cache
 from pathlib import Path
 import re
 
-from home_search_fixture import DIRECTORY, QUERY
+from home_search_fixture import DIRECTORY, NOTE_TITLE, QUERY
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -115,7 +115,7 @@ def fixture_rows_visible(
     if files:
         expected.update({f"{QUERY}.txt": file_label, DIRECTORY: file_label})
     if notes:
-        expected[f"{QUERY}-note"] = note_label
+        expected[NOTE_TITLE] = note_label
 
     top = 53
     if files and notes:
