@@ -134,6 +134,30 @@ class SystemABGuestTest(unittest.TestCase):
                     ["Last PID 1 checkpoint before failure: boot-service-verified"],
                 )
 
+    def test_failure_receipt_uses_first_stop_in_serial_order(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for first, expected, later in (
+            ("Out of memory: Killed process", "out-of-memory",
+             "nagi-init: release Identity recovery rejected (synthetic detail)"),
+            ("nagi-init: startup failed", "pid1-startup", "Kernel panic - not syncing:"),
+            ("Kernel panic - not syncing:", "kernel-panic",
+             "nagi-init: release Identity recovery rejected (synthetic detail)"),
+        ):
+            with self.subTest(reason=expected):
+                serial.write_bytes(
+                    ("nagi-init: boot service package verified generation=123456\r\n"
+                     f"{first} private fixture detail\r\n"
+                     "nagi-init: release Identity recovery and live C3 continuation verified\r\n"
+                     f"{later}").encode("utf-8"),
+                )
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(caught.exception.reason, expected)
+                self.assertEqual(caught.exception.last_pid1_checkpoint, "boot-service-verified")
+                self.assertNotIn("private fixture detail", str(caught.exception))
+
     def test_pid1_startup_failure_reports_only_a_fixed_stage(self):
         serial = self.root / "serial.log"
         process = Mock()
