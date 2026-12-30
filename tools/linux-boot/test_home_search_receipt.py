@@ -22,6 +22,8 @@ class HomeSearchReceiptTest(unittest.TestCase):
             "search": {"source": source, "artifacts": dict.fromkeys(artifact_names, "a" * 64)},
             "control": {"source": source, "artifacts": dict.fromkeys(artifact_names, "b" * 64)},
         }
+        for identity in identities.values():
+            identity["artifacts"]["kernel.bzImage"] = "e" * 64
         manifests = {"search": "c" * 64, "control": "d" * 64}
         reports = {
             mode: {**identity, "scope": "development_home_search", "mode": mode,
@@ -52,11 +54,13 @@ class HomeSearchReceiptTest(unittest.TestCase):
         return reports, identities, manifests
 
     def test_repeated_combined_search_keeps_the_control_and_candidate_separate(self):
-        receipt = complete(*self.inputs())
+        reports, identities, manifests = self.inputs()
+        receipt = complete(reports, identities, manifests)
         self.assertEqual(receipt["scope"], "development_home_search")
         self.assertFalse(receipt["release_accepted"])
         self.assertEqual(receipt["observations"]["search"]["both_enabled"], {"files": 2, "notes": 1})
         self.assertEqual(len(set(receipt["system_sha256"].values())), 2)
+        self.assertEqual(receipt["kernel_sha256"], identities["search"]["artifacts"]["kernel.bzImage"])
 
     def test_generic_completion_or_pre_permission_evidence_is_insufficient(self):
         reports, identities, manifests = self.inputs()
@@ -91,6 +95,13 @@ class HomeSearchReceiptTest(unittest.TestCase):
                     reports["control"]["artifacts"] = identities["control"]["artifacts"].copy()
                 with self.assertRaisesRegex(ValueError, "expected distinct Home manifests"):
                     complete(reports, identities, manifests)
+
+    def test_different_control_kernel_is_rejected_with_a_matching_control_report(self):
+        reports, identities, manifests = self.inputs()
+        identities["control"]["artifacts"]["kernel.bzImage"] = "f" * 64
+        reports["control"]["artifacts"] = identities["control"]["artifacts"].copy()
+        with self.assertRaisesRegex(ValueError, "same kernel"):
+            complete(reports, identities, manifests)
 
     def test_denial_and_isolation_observations_require_exact_values(self):
         reports, identities, manifests = self.inputs()
@@ -165,6 +176,27 @@ class HomeSearchReceiptTest(unittest.TestCase):
 
             invalid_output = root / "invalid.json"
             command[command.index("--output") + 1] = str(invalid_output)
+            control_kernel = root / "control" / "kernel.bzImage"
+            original_kernel = control_kernel.read_bytes()
+            control_build = root / "control" / "build.json"
+            control_report = root / "control.json"
+
+            def replace_control_kernel(payload):
+                control_kernel.write_bytes(payload)
+                new_digest = hashlib.sha256(payload).hexdigest()
+                build = json.loads(control_build.read_text(encoding="utf-8"))
+                build["kernel.bzImage"] = new_digest
+                control_build.write_text(json.dumps(build), encoding="utf-8")
+                reports["control"]["artifacts"]["kernel.bzImage"] = new_digest
+                control_report.write_text(json.dumps(reports["control"]), encoding="utf-8")
+
+            replace_control_kernel(b"synthetic differently built control kernel")
+            invalid = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("same kernel", invalid.stderr)
+            self.assertFalse(invalid_output.exists())
+            replace_control_kernel(original_kernel)
+
             system = root / "search" / "system.raw"
             packages = root / "search-packages"
             wrong_manifests = ((manifests / "org.nagi.home.manifest").read_bytes(), None)

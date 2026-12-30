@@ -64,6 +64,10 @@ def complete(reports, identities, manifests):
         if not matches_observations(report["observations"], EXPECTED[mode]):
             raise ValueError(f"incomplete {mode} Home search observations")
 
+    kernel = identities["search"]["artifacts"]["kernel.bzImage"]
+    if identities["control"]["artifacts"]["kernel.bzImage"] != kernel:
+        raise ValueError("expected the same kernel in both Home search images")
+
     system = {mode: identities[mode]["artifacts"]["system.raw"] for mode in MODES}
     init = {mode: identities[mode]["artifacts"]["init"] for mode in MODES}
     candidate, control = (reports[mode] for mode in MODES)
@@ -73,7 +77,8 @@ def complete(reports, identities, manifests):
         raise ValueError("expected distinct Home manifests, PID 1 builds and System images")
 
     return {"scope": SCOPE, "source": candidate["source"], "locale": candidate["locale"],
-            "release_accepted": False, "system_sha256": system, "init_sha256": init,
+            "release_accepted": False, "kernel_sha256": kernel,
+            "system_sha256": system, "init_sha256": init,
             "home_manifest_sha256": manifests,
             "observations": {mode: reports[mode]["observations"] for mode in MODES}}
 
