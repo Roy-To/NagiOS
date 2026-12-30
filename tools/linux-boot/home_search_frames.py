@@ -78,7 +78,17 @@ def matches_text(pixel, glyphs, x, y, label, color, *, room=None, caret=False):
 def fixture_rows_visible(
     frame: bytes, locale: str, files: int, notes: int, *, unavailable: tuple[str, ...] = ()
 ) -> bool:
-    """Check the query, unfiltered result count and all visible fixture rows.
+    """Check the query, unfiltered result count and all visible fixture rows."""
+    return fixture_row_targets(frame, locale, files, notes, unavailable=unavailable) is not None
+
+
+def fixture_row_targets(
+    frame: bytes, locale: str, files: int, notes: int, *, unavailable: tuple[str, ...] = ()
+) -> dict[str, tuple[int, int]] | None:
+    """Return fixture title to surface coordinate, or None for an invalid frame.
+
+    An empty mapping is a valid frame with zero matching rows. Use coordinates
+    only for the same visible result state.
 
     Only the standard 320×200 field-focused layout is covered. An empty frame
     can be drawn while the resource request is still in flight. Denied and
@@ -86,15 +96,15 @@ def fixture_rows_visible(
     establish settlement and authorization before recording absent resources.
     """
     if locale not in LABELS or (files, notes) not in FIXTURE_COUNTS:
-        return False
+        return None
     sources_without_rows = {
         source for source, count in (("files", files), ("notes", notes)) if count == 0
     }
     if len(unavailable) != len(set(unavailable)) or set(unavailable) - sources_without_rows:
-        return False
+        return None
     pixel = l9_surface_pixels(frame)
     if pixel is None:
-        return False
+        return None
     glyphs = load_glyphs()
     title, empty, results, everything, file_label, note_label = LABELS[locale]
     count = files + notes
@@ -109,7 +119,7 @@ def fixture_rows_visible(
         and matches_text(pixel, glyphs, 13, 25, QUERY, PRIMARY, room=294, caret=True)
         and matches_text(pixel, glyphs, 8, 42, status, SECONDARY, room=304)
     ):
-        return False
+        return None
 
     expected = {}
     if files:
@@ -120,7 +130,7 @@ def fixture_rows_visible(
     top = 53
     if files and notes:
         if not matches_text(pixel, glyphs, 12, 56, f"{everything} {count}", PRIMARY):
-            return False
+            return None
         top += 17
 
     source_labels = {"files": file_label, "notes": note_label}
@@ -129,10 +139,11 @@ def fixture_rows_visible(
         line = next((line for line in issue_lines if matches_text(
             pixel, glyphs, 8, top, line, DANGER, room=304)), None)
         if line is None:
-            return False
+            return None
         issue_lines.remove(line)
         top += 11
 
+    targets = {}
     for row_top in range(top, top + 26 * count, 26):
         title = next((title for title in expected if matches_text(
             pixel, glyphs, 13, row_top + 3, title, PRIMARY, room=294)), None)
@@ -140,10 +151,13 @@ def fixture_rows_visible(
         if title is None or not matches_text(
             pixel, glyphs, 13, row_top + 14, expected[title] + "  ", SECONDARY
         ):
-            return False
+            return None
+        targets[title] = (160, row_top + 12)
         del expected[title]
 
     # In the pinned layout the footer is below this region. Reject stale rows
     # even when the status and all expected rows have been drawn.
-    return all(pixel(x, y) == CANVAS
-               for y in range(top + 26 * count, 169) for x in range(8, 312))
+    if any(pixel(x, y) != CANVAS
+           for y in range(top + 26 * count, 169) for x in range(8, 312)):
+        return None
+    return targets

@@ -1,7 +1,7 @@
 import hashlib
 import unittest
 
-from home_search_frames import fixture_rows_visible, load_glyphs, text_pixels
+from home_search_frames import fixture_row_targets, fixture_rows_visible, load_glyphs, text_pixels
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -87,6 +87,21 @@ class HomeSearchFramesTest(unittest.TestCase):
                 with self.subTest(locale=locale, rows=rows):
                     self.assertTrue(fixture_rows_visible(self.frame(rows, locale=locale),
                                                         locale, *counts))
+
+    def test_pointer_targets_follow_validated_titles_and_issue_line_height(self):
+        for locale in ("en", "ja"):
+            with self.subTest(locale=locale):
+                frame = self.frame((FOLDER, NOTE, FILE), locale=locale)
+                self.assertEqual(fixture_row_targets(frame, locale, 2, 1), {
+                    FOLDER[0]: (160, 82), NOTE[0]: (160, 108), FILE[0]: (160, 134),
+                })
+                frame = self.frame((FILE, FOLDER), locale=locale, unavailable=("Notes",))
+                self.assertEqual(fixture_row_targets(frame, locale, 2, 0, unavailable=("notes",)),
+                                 {FILE[0]: (160, 76), FOLDER[0]: (160, 102)})
+                self.assertEqual(fixture_row_targets(self.frame(locale=locale), locale, 0, 0),
+                                 {})
+                frame = self.frame((FOLDER, NOTE, NOTE), locale=locale)
+                self.assertIsNone(fixture_row_targets(frame, locale, 2, 1))
 
     def test_caption_masks_match_the_rust_home_renderer(self):
         # Light-theme 320x200 surface::draw output at 299cd3cf. These values
