@@ -10,6 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
+from uuid import UUID
 
 from build_main_image import (
     APPS, CATALOG_DOMAIN, IDENTITY_EXECUTABLE, SELECTION_DOMAIN, SYSTEM_DOMAIN,
@@ -249,6 +250,56 @@ class SystemABCommandTest(unittest.TestCase):
                 "reason": "data-image-unavailable",
                 "last_pid1_checkpoint": "none-observed",
             },
+        })
+
+
+    def test_uuid_read_from_a_different_data_file_is_rejected_before_staging(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        filesystem = UUID("12345678-9abc-4def-8012-abcdef123456")
+        header = bytearray(1024 + 120)
+        header[1024 + 56:1024 + 58] = b"\x53\xef"
+        header[1024 + 104:1024 + 120] = filesystem.bytes
+        data = root / "data.raw"
+        other = root / "other-data.raw"
+        data.write_bytes(header)
+        other.write_bytes(header)
+        pair = SystemPair(
+            a=root / "a", b=root / "b",
+            a_identity={"source": "a" * 40}, b_identity={"source": "b" * 40},
+            public_key=b"", data_selection=f"filesystem-uuid={filesystem}\n".encode(),
+            data=data, identity_sha256={},
+        )
+        output = root / "run"
+        real_open = Path.open
+        data_opens = 0
+
+        def open_fixture(path, *args, **kwargs):
+            nonlocal data_opens
+            if path == data:
+                data_opens += 1
+                if data_opens == 2:
+                    return real_open(other, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "open", open_fixture),
+            patch("run_system_ab_flow.SystemUpdate") as update,
+            patch("run_system_ab_flow.observe_guest") as observe,
+            patch("run_system_ab_flow.subprocess.run") as command,
+        ):
+            with self.assertRaisesRegex(ValueError, "Data image was replaced before staging"):
+                run_pair(pair, output)
+
+        self.assertEqual(data_opens, 2)
+        update.return_value.initialize.assert_not_called()
+        observe.assert_not_called()
+        command.assert_not_called()
+        receipt = json.loads((output / "failure.json").read_text())
+        self.assertEqual(receipt["boots"], [])
+        self.assertEqual(receipt["failure"], {
+            "phase": "initialize-a",
+            "reason": "system-initialization-failed",
+            "last_pid1_checkpoint": "none-observed",
         })
 
 
