@@ -1,0 +1,82 @@
+name: M15 Linux System A/B development
+
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m15-linux-system-ab-development
+  cancel-in-progress: false
+
+jobs:
+  development-ab:
+    if: >-
+      github.event.label.name == 'm15-development-boot-approved' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'codex/pkgfs-linux-system-ab-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    env:
+      SOURCE_A: ab09735e3d2a71cf47d1f17c5b9439464f2de025
+      SOURCE_B: ${{ github.event.pull_request.head.sha }}
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify sources and prepare test-only tools
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_A" =~ ^[0-9a-f]{40}$ && "$SOURCE_B" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_B"
+          git merge-base --is-ancestor "$SOURCE_A" "$SOURCE_B"
+          git worktree add --detach "$RUNNER_TEMP/system-source-a" "$SOURCE_A"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 e2fsprogs openssl musl-tools
+          rustup toolchain install nightly-2025-08-01 --profile minimal \
+            --component rust-src --target x86_64-unknown-linux-musl
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_system_ab*.py'
+          for checkout in "$RUNNER_TEMP/system-source-a" "$GITHUB_WORKSPACE"; do
+            (cd "$checkout" && cargo +nightly-2025-08-01 run --locked \
+              --manifest-path tools/nagi-bootstrap/Cargo.toml -p nagi-bootstrap -- fetch)
+          done
+
+      - name: Verify the fixed public kernel and initramfs
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/public-inputs"
+          cd "$RUNNER_TEMP/public-inputs"
+          base=https://github.com/Roy-To/NagiOS/releases/download/v0.1.1
+          for asset in kernel.bzImage initramfs.cpio; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              --output "$asset" "$base/$asset"
+          done
+          sha256sum --check <<'SUMS'
+          e060d113779af47b1a03b3ac5a82d3faf654ecee9b36d1bd62233a348cacb55e  kernel.bzImage
+          ff38c0ab1d744741848454ac5ce1e931045d4a9eaa8249732152cfad3d68e023  initramfs.cpio
+          SUMS
+
+      - name: Run the five-boot System and synthetic Data flow
+        run: |
+          set -euo pipefail
+          python3 -B tools/linux-boot/run_system_ab_flow.py \
+            "$RUNNER_TEMP/system-source-a" "$SOURCE_A" \
+            "$GITHUB_WORKSPACE" "$SOURCE_B" \
+            "$RUNNER_TEMP/public-inputs" "$RUNNER_TEMP/system-ab"
+          test -z "$(git status --porcelain)"
+          test -z "$(git -C "$RUNNER_TEMP/system-source-a" status --porcelain)"
+
+      - name: Retain only the sanitized development result
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: m15-linux-system-ab-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/system-ab/result.json
+          if-no-files-found: error
+          retention-days: 14
