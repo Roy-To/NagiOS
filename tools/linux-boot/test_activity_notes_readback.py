@@ -185,7 +185,8 @@ class ActivityReadbackTests(unittest.TestCase):
         scenario.boot.return_value = guest
         seen = []
 
-        def readback(image, title, body, comparison):
+        def readback(image, title, body, comparison, *, expected_identity):
+            self.assertIsNone(expected_identity)
             self.assertEqual(
                 (image, title, body, comparison),
                 (scenario.data, "Activity target", "edited activity body", "Comparison note"),
@@ -235,7 +236,8 @@ class ActivityReadbackTests(unittest.TestCase):
                 scenario.boot.side_effect = (first, second)
                 captures = Mock(side_effect=((reference, True), (after, notes_match)))
 
-                def readback(image, title, body, comparison):
+                def readback(image, title, body, comparison, *, expected_identity):
+                    self.assertIs(expected_identity, scenario.data_identity)
                     self.assertEqual(
                         (image, title, body, comparison),
                         (scenario.data, "Activity target", "edited activity body", "Comparison note"),
@@ -324,6 +326,54 @@ class ActivityReadbackTests(unittest.TestCase):
                         failed.boot_media.assert_called_once_with(scenario.bundle)
                         failed.keys.assert_not_called()
                         scenario.try_start.assert_not_called()
+
+    def test_reboot_binds_stopped_data_copy_to_its_opened_inode(self):
+        from activity_notes_readback import read_stopped_activity
+        from run_main_image_scenarios import Scenario, notes_activity_reboot
+
+        for replaced_boot in (1, 2):
+            with self.subTest(boot=replaced_boot), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                scenario = Scenario(root, root, "en", run=root)
+                scenario.data.write_bytes(b"verified Data")
+                scenario.data_identity = scenario.data.stat()
+                guests = [Mock(run=root), Mock(run=root)]
+                guests[0].settle.side_effect = (
+                    b"initial", b"original", b"edited", b"comparison", b"target",
+                    b"pointer", b"home", b"search", b"query", b"selection", b"target",
+                )
+                guests[1].settle.side_effect = (
+                    b"pointer", b"home", b"search", b"query", b"selection", b"target",
+                )
+                for guest in guests:
+                    guest.process.poll.return_value = None
+                    guest.stop.return_value = True
+                    guest.boot_media.return_value = ["system", "data"]
+
+                def readback(image, *args, **kwargs):
+                    if readback_mock.call_count != replaced_boot:
+                        return ActivityReference((b"owner",), "2", b"digest", 1, "12"), True
+                    guests[replaced_boot - 1].stop.assert_called_once_with()
+                    scenario.verify_data_identity()
+                    image.rename(root / "saved-original.raw")
+                    image.write_bytes(b"replacement Data")
+                    return read_stopped_activity(image, *args, **kwargs)
+
+                with (
+                    patch.object(scenario, "boot", side_effect=guests) as boot,
+                    patch.object(scenario, "register"),
+                    patch.object(scenario, "unlock"),
+                    patch.object(scenario, "try_start", return_value=True),
+                    patch("run_main_image_scenarios.read_stopped_activity", side_effect=readback) as readback_mock,
+                    patch("main_image_data.subprocess.run",
+                          side_effect=AssertionError("opened replacement Data for offline inspection")) as fsck,
+                    self.assertRaisesRegex(DataError, "original Data copy was replaced"),
+                ):
+                    notes_activity_reboot(scenario)
+
+                self.assertEqual(boot.call_count, replaced_boot)
+                self.assertNotIn("Activity reboot boot media", scenario.info)
+                fsck.assert_not_called()
 
     def test_reboot_receipt_requires_every_fixed_observation(self):
         from run_main_image_scenarios import main, notes_activity_observations

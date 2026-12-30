@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import struct
 from pathlib import Path
@@ -109,13 +110,14 @@ def notes_activity_observations(
 
 def read_stopped_activity(
     image: Path, expected_title: str, expected_body: str, comparison_title: str,
+    *, expected_identity: os.stat_result | None = None,
 ) -> tuple[ActivityReference, bool]:
     """Read the reference and check two live notes from one stopped disk copy.
 
     The caller must separately witness the Home selection and resulting Notes
     surface. A matching disk snapshot alone proves no UI action.
     """
-    with read_data_tree(image) as (tree, _fsck_code, fixed):
+    with read_data_tree(image, expected_identity=expected_identity) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Activity readback requires undamaged Data")
         return read_activity_and_notes(tree, expected_title, expected_body, comparison_title)

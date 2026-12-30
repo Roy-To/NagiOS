@@ -1809,7 +1809,10 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     if reboot:
         require_stopped_data("Activity initial boot", clean_stop)
 
-    before, saved_notes_match = read_stopped_activity(s.data, title, edited_body, comparison_title)
+    before, saved_notes_match = read_stopped_activity(
+        s.data, title, edited_body, comparison_title,
+        expected_identity=s.data_identity if reboot else None,
+    )
     checks = notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
         opened_from_activity=opened,
@@ -1835,8 +1838,10 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     require_stopped_data("Activity second boot", clean_stop)
 
     require_boot_media(media)
+    after, retained_notes_match = read_stopped_activity(
+        s.data, title, edited_body, comparison_title, expected_identity=s.data_identity,
+    )
     s.info["Activity reboot boot media"] = media
-    after, retained_notes_match = read_stopped_activity(s.data, title, edited_body, comparison_title)
     checks.update({
         "same reserved Activity event persists across two boots": before == after,
         "retained Activity opens the edited Notes screen after reboot": (

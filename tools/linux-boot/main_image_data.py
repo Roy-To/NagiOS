@@ -401,11 +401,20 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
 
 
 @contextmanager
-def read_data_tree(image: Path, *, validate_image=None):
+def read_data_tree(
+    image: Path, *, validate_image=None, expected_identity: os.stat_result | None = None,
+):
     with tempfile.TemporaryDirectory(prefix="minagi-data-") as scratch:
         scratch = Path(scratch)
         copy = scratch / "data.raw"
-        shutil.copyfile(image, copy)
+        if expected_identity is None:
+            shutil.copyfile(image, copy)
+        else:
+            with image.open("rb") as source:
+                if not os.path.samestat(expected_identity, os.fstat(source.fileno())):
+                    raise DataError("the original Data copy was replaced")
+                with copy.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
         # 0: clean, 1: journal replayed or fixed. Anything higher is damage.
         fsck = subprocess.run(["e2fsck", "-fy", str(copy)], capture_output=True, text=True)
         if fsck.returncode > 1:
