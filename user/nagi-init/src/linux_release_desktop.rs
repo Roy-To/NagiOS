@@ -1387,7 +1387,7 @@ fn launch(
         feature = "linux-notes-app",
         feature = "linux-files-app"
     ))]
-    let mut changed_home_notes_permission = false;
+    let mut pending_home_notes_permission = None;
     let mut keyboard_sync_losses = 0u64;
     #[cfg(feature = "linux-home-app")]
     let mut notice = HomeNotification::default();
@@ -1752,11 +1752,13 @@ fn launch(
                                 && confirmation_session.check_live().is_ok()
                                 && (revoking || launch_may_request_resource_search(record)) =>
                         {
-                            // Retire Home so neither its pending operations nor its cached
-                            // search results survive a confirmed change.
-                            home_search_consent.set(target, !revoking);
-                            changed_home_notes_permission = true;
+                            // Stop deliveries immediately. The decision itself is recorded
+                            // only after the old broker and displayed surface are gone.
+                            pending_home_notes_permission = Some((target, !revoking));
                             home_choice.cancel();
+                            if let Some(broker) = &home_broker {
+                                broker.stop();
+                            }
                             break;
                         }
                         Ok(_)
@@ -1921,33 +1923,47 @@ fn launch(
             ),
         );
     }
-    let retired = retire_app(
-        console,
-        &mut display_cleared,
-        children,
-        reaper,
-        server,
-        files_broker,
-        notes_broker,
-        calendar_broker,
-        settings_broker,
-        home_broker,
-    );
-    if !display_cleared {
-        display_cleared = clear_surface_view(console).is_ok();
-    }
-    if !display_cleared {
-        return Err(AppLaunchError::DisplayUnavailable);
-    }
-    let exit_status = retired?;
+    let finish_retirement = || -> Result<_, AppLaunchError> {
+        let retired = retire_app(
+            console,
+            &mut display_cleared,
+            children,
+            reaper,
+            server,
+            files_broker,
+            notes_broker,
+            calendar_broker,
+            settings_broker,
+            home_broker,
+        );
+        if !display_cleared {
+            display_cleared = clear_surface_view(console).is_ok();
+        }
+        if !display_cleared {
+            return Err(AppLaunchError::DisplayUnavailable);
+        }
+        Ok(retired?)
+    };
     #[cfg(all(
         feature = "linux-home-app",
         feature = "linux-notes-app",
         feature = "linux-files-app"
     ))]
-    if changed_home_notes_permission {
+    if let Some((target, allow)) = pending_home_notes_permission {
+        home_search_consent.change_after_retirement(
+            target,
+            allow,
+            || -> Result<(), AppLaunchError> {
+                finish_retirement()?;
+                if !login_live() || confirmation_session.check_live().is_err() {
+                    return Err(BackendError::Revoked.into());
+                }
+                Ok(())
+            },
+        )?;
         return Ok(None);
     }
+    let exit_status = finish_retirement()?;
     // Home may close its screen with a key still unread, which the surface
     // worker reports as an error. How Home exited decides instead.
     #[cfg(feature = "linux-home-app")]
@@ -2973,6 +2989,25 @@ fn admit_files_confirmation_input(
     })
 }
 
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+fn home_notes_permission_lines(revoking: bool) -> [(i32, Option<&'static str>); 4] {
+    let prompt = if revoking {
+        "consent.home_notes.revoke_prompt"
+    } else {
+        "consent.home_notes.allow_prompt"
+    };
+    [
+        (29, Some("consent.dialog.title")),
+        (49, Some(prompt)),
+        (65, (!revoking).then_some("consent.home_notes.duration")),
+        (81, Some("consent.home_notes.reopen")),
+    ]
+}
+
 #[cfg(feature = "linux-files-app")]
 #[allow(clippy::too_many_arguments)]
 fn render_files_confirmation(
@@ -3028,24 +3063,11 @@ fn render_files_confirmation(
                 feature = "linux-files-app"
             ))]
             FilesConfirmation::HomeNotes { revoking } => {
-                let prompt = if *revoking {
-                    "consent.home_notes.revoke_prompt"
-                } else {
-                    "consent.home_notes.allow_prompt"
-                };
-                for (y, text) in [
-                    (29, nagi_localization::text(locale, "consent.dialog.title")),
-                    (49, nagi_localization::text(locale, prompt)),
-                    (
-                        69,
-                        nagi_localization::text(locale, "consent.home_notes.reopen"),
-                    ),
-                ] {
-                    painter.text(28, y, text.as_bytes(), pixel(ColorRole::TextPrimary));
-                }
-                if !revoking {
-                    let duration = nagi_localization::text(locale, "consent.home_notes.duration");
-                    painter.text(28, 65, duration.as_bytes(), pixel(ColorRole::TextPrimary));
+                for (y, key) in home_notes_permission_lines(*revoking) {
+                    if let Some(key) = key {
+                        let line = nagi_localization::text(locale, key);
+                        painter.text(28, y, line.as_bytes(), pixel(ColorRole::TextPrimary));
+                    }
                 }
                 let label = if *revoking {
                     "consent.home_notes.revoke"
@@ -3509,18 +3531,29 @@ mod tests {
     ))]
     #[test]
     fn home_notes_permission_labels_fit_and_have_complete_glyphs() {
+        use super::{home_notes_permission_lines, FILES_SEARCH_DENY};
         use nagi_localization::{text, Locale};
 
+        let mut labels = vec![
+            ("consent.home_notes.cancel", 104),
+            ("consent.home_notes.revoke", 104),
+            ("consent.dialog.allow_once", 104),
+        ];
+        for revoking in [false, true] {
+            let mut previous_row = None;
+            for (y, key) in home_notes_permission_lines(revoking) {
+                let Some(key) = key else { continue };
+                if let Some(previous) = previous_row {
+                    assert!(y - previous >= 12);
+                }
+                assert!(y + 12 <= FILES_SEARCH_DENY.y);
+                previous_row = Some(y);
+                labels.push((key, 264));
+            }
+        }
+
         for locale in [Locale::EnUs, Locale::JaJp] {
-            for (key, available_width) in [
-                ("consent.home_notes.allow_prompt", 264),
-                ("consent.home_notes.revoke_prompt", 264),
-                ("consent.home_notes.duration", 264),
-                ("consent.home_notes.reopen", 264),
-                ("consent.home_notes.cancel", 104),
-                ("consent.home_notes.revoke", 104),
-                ("consent.dialog.allow_once", 104),
-            ] {
+            for &(key, available_width) in &labels {
                 let label = text(locale, key);
                 assert!(
                     label.chars().all(crate::font::has_glyph),

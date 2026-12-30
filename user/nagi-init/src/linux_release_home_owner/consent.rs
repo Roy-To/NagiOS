@@ -19,10 +19,77 @@ impl SearchConsent {
         self.decision(target).store(allow, Ordering::Release);
     }
 
+    /// The old broker must stop publishing before the new decision takes
+    /// effect. A failed retirement leaves the current decision in place.
+    pub(in super::super) fn change_after_retirement<E>(
+        &self,
+        target: SearchTarget,
+        allow: bool,
+        retire: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        retire()?;
+        self.set(target, allow);
+        Ok(())
+    }
+
     fn decision(&self, target: SearchTarget) -> &AtomicBool {
         match target {
             SearchTarget::Files => &self.files,
             SearchTarget::Notes => &self.notes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    #[test]
+    fn an_in_flight_home_reply_finishes_before_the_permission_changes() {
+        let consent = SearchConsent::default();
+        let target = SearchTarget::Notes;
+        consent.set(target, true);
+        consent.set(SearchTarget::Files, true);
+
+        let (mut home, mut owner) = UnixStream::pair().unwrap();
+        let (reply_started, started) = channel();
+        let (release_reply, released) = channel();
+        let (retirement_started, retiring) = channel();
+        thread::scope(|scope| {
+            let consent = &consent;
+            let broker = scope.spawn(move || {
+                reply_started.send(()).unwrap();
+                released.recv().unwrap();
+                assert!(consent.allows(target));
+                owner.write_all(b"notes search reply").unwrap();
+            });
+            started.recv().unwrap();
+            let desktop = scope.spawn(move || {
+                consent.change_after_retirement(target, false, || {
+                    retirement_started.send(()).unwrap();
+                    broker.join().map_err(|_| ())?;
+                    let mut response = Vec::new();
+                    home.read_to_end(&mut response).map_err(|_| ())?;
+                    assert_eq!(response, b"notes search reply");
+                    Ok::<(), ()>(())
+                })
+            });
+            retiring.recv().unwrap();
+            assert!(consent.allows(target));
+            release_reply.send(()).unwrap();
+            desktop.join().unwrap().unwrap();
+        });
+
+        assert!(!consent.allows(target));
+        assert!(consent.allows(SearchTarget::Files));
+        assert_eq!(
+            consent.change_after_retirement(target, true, || Err(())),
+            Err(())
+        );
+        assert!(!consent.allows(target));
     }
 }

@@ -89,8 +89,11 @@ exact Home child exits. Files uses its own storage and location authorization.
 On a build with Home, Notes and Files, F7 while the Home surface is visible
 opens a Desktop confirmation for Notes search. Desktop consumes the shortcut
 and queued input before taking a decision. The default action cancels. Upon
-confirmation, Desktop changes only the Notes decision and retires the Home
-surface and broker before returning to Desktop. The user can then reopen Home.
+confirmation, Desktop drops pending Home launches, stops the broker and
+clears the displayed Home surface. It changes only the Notes decision after
+the exact Home child and broker have retired and the Session is still live.
+A previous reply cannot publish after the new decision takes effect. The
+user can then reopen Home.
 The next login starts with both choices denied.
 
 This candidate uses the signed Home capability as a prerequisite for granting
