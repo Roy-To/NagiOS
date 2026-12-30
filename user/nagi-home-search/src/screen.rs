@@ -224,6 +224,19 @@ impl SearchScreen {
         true
     }
 
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn append_owner_results(
+        &mut self,
+        results: impl IntoIterator<Item = SearchResult>,
+        issues: impl IntoIterator<Item = ProviderIssue>,
+    ) {
+        if self.phase == SearchPhase::Ready {
+            self.results.extend(results);
+            self.issues.extend(issues);
+            self.settle_focus();
+        }
+    }
+
     /// Tells the size the next frame is drawn at. Categories are only offered
     /// where they can be seen, so none are before the first call.
     pub fn set_surface(&mut self, width: u16, height: u16) {
@@ -292,6 +305,11 @@ impl SearchScreen {
 
     fn text(&self, key: &str) -> String {
         LocalizationCatalog.resolve(key, self.locale)
+    }
+
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn shows_no_results(&self) -> bool {
+        self.status_key() == "search.no_results"
     }
 
     fn status_key(&self) -> &'static str {

@@ -13,7 +13,8 @@ mod package_binding;
 mod preflight;
 
 pub use boot_catalog::{
-    BootCatalogError, BootReadyRoute, VerifiedBootCatalog, VerifiedBootReadyPlan,
+    BootCatalogError, BootReadyRoute, DevelopmentModelFile, DevelopmentModelWorker,
+    VerifiedBootCatalog, VerifiedBootReadyPlan, VerifiedDevelopmentModelMedia,
     VerifiedSystemBootMetadata, MAX_SIGNED_BOOT_CATALOG_BYTES, MAX_SIGNED_SYSTEM_METADATA_BYTES,
 };
 pub use descriptor::{

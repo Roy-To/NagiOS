@@ -1,5 +1,6 @@
 use std::{borrow::Cow, cmp::Ordering};
 
+use crate::service::SearchEntryReadMode;
 use crate::{
     CapabilityAuthorizer, DurableResourceId, EntryKind, FileEntry, FilesError, FilesErrorKind,
     FilesService, FilesystemProvider, Location, ResourceId,
@@ -28,6 +29,27 @@ pub struct DurableSearchRecord {
     pub modified_at: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+enum DurableIdentityAccess {
+    AssignIfMissing,
+    ExistingOnly,
+}
+
+#[derive(Clone, Copy)]
+enum SearchScope {
+    Files,
+    Home,
+}
+
+impl SearchScope {
+    fn matches(self, entry: &FileEntry, location: &Location, query: &str) -> bool {
+        match self {
+            Self::Files => matches_query(entry, location, query),
+            Self::Home => matches_openable_name(entry, location, query),
+        }
+    }
+}
+
 pub struct FilesSearchProvider {
     pub max_depth: usize,
 }
@@ -50,7 +72,15 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, None, &|_| None)
+        self.search_inner(
+            service,
+            start,
+            query,
+            limit,
+            None,
+            &|_| None,
+            SearchScope::Files,
+        )
     }
 
     /// Uses the owner's streaming list path and returns no partial results if
@@ -83,7 +113,15 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, Some(check_active), index_hint)
+        self.search_inner(
+            service,
+            start,
+            query,
+            limit,
+            Some(check_active),
+            index_hint,
+            SearchScope::Files,
+        )
     }
 
     /// Search through the existing bounded traversal, then observe each
@@ -101,9 +139,73 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
+        self.search_with_durable_identity(
+            service,
+            start,
+            query,
+            limit,
+            DurableIdentityAccess::AssignIfMissing,
+            check_active,
+        )
+    }
+
+    /// Search file and folder names under existing Files authorization, for
+    /// an owner consumer that can open only entries with an existing identity.
+    pub fn search_existing_ids<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
+        self.search_with_durable_identity(
+            service,
+            start,
+            query,
+            limit,
+            DurableIdentityAccess::ExistingOnly,
+            check_active,
+        )
+    }
+
+    fn search_with_durable_identity<P, A>(
+        &self,
+        service: &mut FilesService<P, A>,
+        start: &Location,
+        query: &str,
+        limit: usize,
+        identity_access: DurableIdentityAccess,
+        check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<Vec<DurableSearchRecord>, FilesError>
+    where
+        P: FilesystemProvider,
+        A: CapabilityAuthorizer,
+    {
         check_active()?;
         let limit = limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
-        let ranked = self.search_cancellable(service, start, query, limit, check_active)?;
+        let scope = match identity_access {
+            DurableIdentityAccess::AssignIfMissing => SearchScope::Files,
+            DurableIdentityAccess::ExistingOnly => SearchScope::Home,
+        };
+        let ranked = match identity_access {
+            DurableIdentityAccess::AssignIfMissing => {
+                self.search_cancellable(service, start, query, limit, check_active)?
+            }
+            DurableIdentityAccess::ExistingOnly => self.search_inner(
+                service,
+                start,
+                query,
+                limit,
+                Some(check_active),
+                &|_| None,
+                scope,
+            )?,
+        };
         let query = normalize_search_text(query);
         let mut records = Vec::with_capacity(ranked.len());
         for candidate in ranked {
@@ -111,16 +213,26 @@ impl FilesSearchProvider {
             if !matches!(candidate.kind, EntryKind::File | EntryKind::Folder) {
                 continue;
             }
-            match service.observe_current_durable_resource(
-                start,
-                &candidate.location,
-                candidate.resource_id,
-            ) {
-                Ok((entry, resource_id))
+            let observed = match identity_access {
+                DurableIdentityAccess::AssignIfMissing => service
+                    .observe_current_durable_resource(
+                        start,
+                        &candidate.location,
+                        candidate.resource_id,
+                    )
+                    .map(Some),
+                DurableIdentityAccess::ExistingOnly => service.existing_current_durable_resource(
+                    start,
+                    &candidate.location,
+                    candidate.resource_id,
+                ),
+            };
+            match observed {
+                Ok(Some((entry, resource_id)))
                     if entry.id == candidate.resource_id
                         && entry.child_location() == candidate.location
                         && matches!(entry.kind, EntryKind::File | EntryKind::Folder)
-                        && matches_query(&entry, &candidate.location, &query) =>
+                        && scope.matches(&entry, &candidate.location, &query) =>
                 {
                     records.push(DurableSearchRecord {
                         resource_id,
@@ -170,7 +282,8 @@ impl FilesSearchProvider {
                 visited += 1;
                 if matches!(entry.kind, EntryKind::File | EntryKind::Folder) {
                     let child = entry.child_location();
-                    let current = metadata(&child, None)?;
+                    let current = metadata(&child, SearchEntryReadMode::Metadata(None))?
+                        .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(child.clone()))?;
                     if current.id != entry.id
                         || current.kind != entry.kind
                         || current.child_location() != child
@@ -313,6 +426,7 @@ impl FilesSearchProvider {
         limit: usize,
         mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
         index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
+        scope: SearchScope,
     ) -> Result<Vec<SearchRecord>, FilesError>
     where
         P: FilesystemProvider,
@@ -344,13 +458,20 @@ impl FilesSearchProvider {
                 }
 
                 let child = entry.child_location();
-                if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
-                    match metadata(&child, index_hint(&child)) {
-                        Ok(authorized_entry)
+                if entry.kind != EntryKind::Symlink && scope.matches(&entry, &child, &query) {
+                    let mode = match scope {
+                        SearchScope::Files => SearchEntryReadMode::Metadata(index_hint(&child)),
+                        SearchScope::Home => SearchEntryReadMode::ExistingIdentity {
+                            root: start,
+                            expected: entry.id,
+                        },
+                    };
+                    match metadata(&child, mode) {
+                        Ok(Some(authorized_entry))
                             if authorized_entry.id == entry.id
                                 && authorized_entry.child_location() == child
                                 && authorized_entry.kind != EntryKind::Symlink
-                                && matches_query(&authorized_entry, &child, &query) =>
+                                && scope.matches(&authorized_entry, &child, &query) =>
                         {
                             matches.push(SearchRecord {
                                 resource_id: authorized_entry.id,
@@ -366,7 +487,8 @@ impl FilesSearchProvider {
                             }
                         }
                         Ok(_) => {}
-                        Err(error) if inaccessible(error.kind) || vanished(error.kind) => {}
+                        Err(error) if inaccessible(error.kind) || vanished(error.kind)
+                            || (matches!(scope, SearchScope::Home) && error.kind == FilesErrorKind::Conflict) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -441,8 +563,17 @@ fn compare_search_entries(
         .then_with(|| left.1.cmp(right.1))
 }
 
-fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
+fn matches_openable_name(entry: &FileEntry, location: &Location, query: &str) -> bool {
+    matches!(entry.kind, EntryKind::File | EntryKind::Folder)
+        && matches_title(entry, location, query)
+}
+
+fn matches_title(entry: &FileEntry, _: &Location, query: &str) -> bool {
     normalize_search_text(entry.name.as_str()).contains(query)
+}
+
+fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
+    matches_title(entry, location, query)
         || normalize_search_text(location.as_str()).contains(query)
         || entry
             .tags
@@ -507,6 +638,36 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind, FilesErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn home_search_checks_current_owner_access_before_and_after_a_lookup() {
+        let mut service = FilesService::new(
+            crate::InMemoryProvider::new(),
+            crate::CapabilitySet::from_grants([]),
+        );
+        let search = FilesSearchProvider::default();
+        let kind = FilesErrorKind::PermissionDenied;
+        let error = search
+            .search_existing_ids(&mut service, &Location::root(), "", 1, &mut || {
+                Err(FilesError::new(kind))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+
+        let mut checks = 0;
+        let error = search
+            .search_existing_ids(&mut service, &Location::root(), "", 1, &mut || {
+                checks += 1;
+                if checks == 1 {
+                    Ok(())
+                } else {
+                    Err(FilesError::new(kind))
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(checks, 2);
     }
 
     #[test]

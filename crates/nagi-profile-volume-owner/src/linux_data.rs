@@ -1033,6 +1033,15 @@ fn read_files_entry_id(fd: &impl AsFd) -> io::Result<Option<u128>> {
     }
 }
 
+pub(super) fn existing_durable_files_entry(
+    root: &impl AsFd,
+    relative: &Path,
+    expected: FilesRootMetadata,
+) -> io::Result<Option<(FilesRootMetadata, u128)>> {
+    let (fd, actual) = open_files_identity_entry(root, relative, expected)?;
+    Ok(read_files_entry_id(&fd)?.map(|id| (actual, id)))
+}
+
 pub(super) fn open_verified_files_entry(
     root: &impl AsFd,
     relative: &Path,

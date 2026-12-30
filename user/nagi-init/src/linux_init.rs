@@ -84,6 +84,30 @@ mod linux_c1_runtime_admission_correlation;
 ))]
 #[path = "linux_c3_boot_launch.rs"]
 mod linux_c3_boot_launch;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
+))]
+#[path = "linux_local_ai_request.rs"]
+mod linux_local_ai_request;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
+))]
+#[path = "linux_local_ai_session_check.rs"]
+mod linux_local_ai_session_check;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
+))]
+#[path = "linux_local_ai_worker.rs"]
+mod linux_local_ai_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_mount_prerequisites/mod.rs"]
 mod linux_mount_prerequisites;
@@ -693,6 +717,20 @@ pub(crate) fn run() -> ExitCode {
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
+        nagi_dev_local_ai,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    match linux_boot_package_inputs::boot_catalog_public_key().and_then(|key| {
+        linux_mount_prerequisites::development_model::mount_from_boot(&_system_mount, key)
+    }) {
+        Ok(mount) => backend.development_model_mount = Some(std::sync::Arc::new(mount)),
+        Err(reason) => pid1_log!("NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason={reason}"),
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
         linux_boot_identity_runtime,
         linux_task24_initial_login_runtime,
         feature = "system-service-readiness",
@@ -701,7 +739,18 @@ pub(crate) fn run() -> ExitCode {
     if backend.boot_catalog.as_ref().is_some_and(|inputs| {
         inputs.catalog.descriptor().package_id() == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID
     }) {
-        match ReleaseIdentityData::mount() {
+        #[cfg(nagi_dev_ab_identity)]
+        let development_ab = match _system_mount.read_development_ab_selection() {
+            Ok(selection) => selection,
+            Err(reason) => {
+                linux_mount_prerequisites::report_system_failure(reason);
+                wait_in_pid1(wait_for_pid1_os_event);
+            }
+        };
+        match ReleaseIdentityData::mount(
+            #[cfg(nagi_dev_ab_identity)]
+            development_ab,
+        ) {
             Ok(data) => backend.release_identity_data = Some(data),
             Err(reason) => {
                 linux_mount_prerequisites::report_data_failure(reason);
@@ -2042,6 +2091,10 @@ enum ProcessFilesystemPolicy {
     Inherited,
     /// Give a development-only executable a private tmpfs root without Data.
     PrivateTmpfs,
+    /// A dedicated local AI worker has no app root or Desktop endpoint.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[allow(dead_code)] // The verified model owner has yet to supply this policy.
+    LocalAiWorker(linux_x86_64_process::LocalAiWorkerFiles),
     /// Bind only the exact C1-authorized app root into a private tmpfs root.
     Application(crate::profile_volume_notes_owner::AuthorizedAppStorageRoot),
     /// Product Files gets the private app sandbox and its exact owner socket,
@@ -2136,6 +2189,8 @@ impl ProcessFilesystemPolicy {
             Self::BrokeredHomeWithOwnerChannel(_) => true,
             #[cfg(nagi_dev_sdk_sample)]
             Self::DevelopmentSdkSample(_) => true,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::LocalAiWorker(_) => false,
             Self::Inherited | Self::PrivateTmpfs => false,
         }
     }
@@ -2537,6 +2592,12 @@ impl LinuxExecutionIdentity {
     const DEV_NOTES_DESKTOP: Self = Self {
         uid: DEV_NOTES_DESKTOP_UID,
         gid: DEV_NOTES_DESKTOP_GID,
+    };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const LOCAL_AI_WORKER: Self = Self {
+        uid: 65_525,
+        gid: 65_525,
     };
 
     const APP_FILES: Self = Self {
@@ -4183,6 +4244,183 @@ mod linux_x86_64_process {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd as StdOwnedFd};
     use std::ptr;
+
+    const LOCAL_AI_SOCKET_FD: i32 = 5;
+    const LOCAL_AI_MODEL_FD: i32 = 6;
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    static LOCAL_AI_WORKER_SLOT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(nagi_dev_local_ai)]
+    pub(super) fn poll_local_ai_retired() -> bool {
+        use std::sync::atomic::Ordering;
+        !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire)
+            || (reap_pending_child_exits().is_ok() && !LOCAL_AI_WORKER_SLOT.load(Ordering::Acquire))
+    }
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    struct LocalAiWorkerPermit(&'static std::sync::atomic::AtomicBool);
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    impl LocalAiWorkerPermit {
+        fn reserve(slot: &'static std::sync::atomic::AtomicBool) -> io::Result<Self> {
+            use std::sync::atomic::Ordering;
+
+            slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "local AI worker slot is busy")
+                })?;
+            Ok(Self(slot))
+        }
+    }
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    impl Drop for LocalAiWorkerPermit {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(any(nagi_dev_local_ai, test))]
+    struct LocalAiWorkerResources {
+        media:
+            std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelPayloads>,
+        _permit: LocalAiWorkerPermit,
+    }
+
+    /// Private C3 handoff. The prepared child inherits only the model and
+    /// transport. PID 1 retains the verified generation through exact reap.
+    pub(super) struct LocalAiWorkerFiles {
+        channel: std::os::unix::net::UnixStream,
+        model: File,
+        length: NonZeroU64,
+        #[cfg(any(nagi_dev_local_ai, test))]
+        resources: Option<std::sync::Arc<LocalAiWorkerResources>>,
+    }
+
+    impl LocalAiWorkerFiles {
+        #[cfg(any(nagi_dev_local_ai, test))]
+        #[allow(dead_code)] // The development boot owner supplies this from the verified mount.
+        pub(super) fn from_verified_media(
+            media: std::sync::Arc<
+                linux_mount_prerequisites::development_model::DevelopmentModelPayloads,
+            >,
+        ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
+            validate_static_x86_64_elf(media.executable()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid local AI worker ELF")
+            })?;
+            let permit = LocalAiWorkerPermit::reserve(&LOCAL_AI_WORKER_SLOT)?;
+            let (model, length) = media.model()?;
+            let (mut worker, channel) = Self::pair(model, length)?;
+            worker.resources = Some(std::sync::Arc::new(LocalAiWorkerResources {
+                media,
+                _permit: permit,
+            }));
+            Ok((worker, channel))
+        }
+
+        pub(super) fn pair(
+            model: File,
+            length: NonZeroU64,
+        ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
+            use rustix::fs::{fcntl_getfl, OFlags};
+
+            let flags = fcntl_getfl(&model)?;
+            let metadata = model.metadata()?;
+            if flags.intersects(OFlags::RWMODE | OFlags::PATH)
+                || !metadata.is_file()
+                || metadata.len() != length.get()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "local AI requires a read-only model handle of the verified length",
+                ));
+            }
+            let (channel, owner) = std::os::unix::net::UnixStream::pair()?;
+            Ok((
+                Self {
+                    channel,
+                    model,
+                    length,
+                    #[cfg(any(nagi_dev_local_ai, test))]
+                    resources: None,
+                },
+                owner,
+            ))
+        }
+
+        fn stage_child_fds(&self) -> io::Result<[OwnedFd; 2]> {
+            Ok([
+                OwnedFd::from_result(unsafe { duplicate_local_ai_fd(self.channel.as_raw_fd()) })?,
+                OwnedFd::from_result(unsafe { duplicate_local_ai_fd(self.model.as_raw_fd()) })?,
+            ])
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_ai_worker_slot_stays_busy_until_the_last_owner_retires() {
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        static SLOT: AtomicBool = AtomicBool::new(false);
+        let permit = Arc::new(LocalAiWorkerPermit::reserve(&SLOT).unwrap());
+        let reaper_owner = Arc::clone(&permit);
+        drop(permit);
+        assert!(matches!(
+            LocalAiWorkerPermit::reserve(&SLOT),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(reaper_owner);
+        assert!(LocalAiWorkerPermit::reserve(&SLOT).is_ok());
+    }
+
+    /// Duplicate an owned source above both worker slots without changing its
+    /// open-file access or inheriting the duplicate across exec.
+    unsafe fn duplicate_local_ai_fd(fd: i32) -> isize {
+        unsafe {
+            syscall3(
+                NR_FCNTL,
+                fd as usize,
+                F_DUPFD_CLOEXEC,
+                (LOCAL_AI_MODEL_FD + 1) as usize,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_ai_pair_stages_only_cloexec_sources_above_the_worker_slots() {
+        use std::io::Write;
+        use std::os::fd::BorrowedFd;
+
+        let model = File::open(std::env::current_exe().unwrap()).unwrap();
+        let length = NonZeroU64::new(model.metadata().unwrap().len()).unwrap();
+        let (files, mut owner) = LocalAiWorkerFiles::pair(model, length).unwrap();
+        files
+            .channel
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let [channel, model] = files.stage_child_fds().unwrap();
+        for fd in [&channel, &model] {
+            assert!(fd.raw() > LOCAL_AI_MODEL_FD);
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd.raw()) };
+            assert!(rustix::io::fcntl_getfd(borrowed)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC));
+        }
+        let borrowed = unsafe { BorrowedFd::borrow_raw(model.raw()) };
+        assert!(!rustix::fs::fcntl_getfl(borrowed)
+            .unwrap()
+            .intersects(rustix::fs::OFlags::RWMODE));
+
+        drop(files);
+        owner.write_all(b"A").unwrap();
+        let mut byte = [0];
+        let borrowed = unsafe { BorrowedFd::borrow_raw(channel.raw()) };
+        assert_eq!(rustix::io::read(borrowed, byte.as_mut_slice()).unwrap(), 1);
+        assert_eq!(byte, *b"A");
+    }
 
     /// C3-only socket pair for an app's FD 4 owner channel. Construction
     /// creates both connected endpoints together and stages them above stdio.
@@ -7376,7 +7614,7 @@ mod linux_x86_64_process {
         Ok(())
     }
 
-    unsafe fn close_child_fds_except(keep_fds: [i32; 4]) -> Result<(), usize> {
+    unsafe fn close_child_fds_except(keep_fds: [i32; 6]) -> Result<(), usize> {
         let mut keep_fds = keep_fds;
         keep_fds.sort_unstable();
         let mut next_fd = 3u64;
@@ -7405,7 +7643,7 @@ mod linux_x86_64_process {
     }
 
     #[cfg(test)]
-    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 4]) -> Result<(), usize> {
+    unsafe fn install_post_setup_inheritable_test_fd(keep_fds: [i32; 6]) -> Result<(), usize> {
         for test_fd in APP_ISOLATION_TEST_FD_CANDIDATES {
             if keep_fds.contains(&test_fd) {
                 continue;
@@ -7440,6 +7678,7 @@ mod linux_x86_64_process {
         task24_endpoint_target: *const i8,
         app_storage_mount_fd: i32,
         app_owner_channel_source_fd: i32,
+        local_ai_fds: Option<[i32; 2]>,
         private_filesystem: bool,
         app_filesystem: bool,
         argv: *const *const i8,
@@ -7582,15 +7821,16 @@ mod linux_x86_64_process {
             } else {
                 -1
             };
-            let error_write = if app_owner_channel_fd >= 0 && error_write == APP_OWNER_CHANNEL_FD {
-                let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
-                if fd < 0 {
-                    send_child_error(error_write, (-fd) as usize);
-                }
-                fd as i32
-            } else {
-                error_write
-            };
+            let mut error_write =
+                if app_owner_channel_fd >= 0 && error_write == APP_OWNER_CHANNEL_FD {
+                    let fd = syscall3(NR_FCNTL, error_write as usize, F_DUPFD_CLOEXEC, 64);
+                    if fd < 0 {
+                        send_child_error(error_write, (-fd) as usize);
+                    }
+                    fd as i32
+                } else {
+                    error_write
+                };
             if endpoint_policy == ProcessEndpointPolicy::Disabled {
                 syscall1(NR_CLOSE, gate_child as usize);
             }
@@ -7658,33 +7898,63 @@ mod linux_x86_64_process {
             } else {
                 -1
             };
+            let local_ai_exec_fds = if let Some([socket, model]) = local_ai_fds {
+                let slots = [LOCAL_AI_SOCKET_FD, LOCAL_AI_MODEL_FD];
+                // The two sources were staged above these slots in PID 1.
+                // Preserve any internal fd that lives in a destination slot
+                // before the first dup replaces it.
+                if slots.contains(&error_write) {
+                    let preserved = duplicate_local_ai_fd(error_write);
+                    if preserved < 0 {
+                        send_child_error(error_write, (-preserved) as usize);
+                    }
+                    error_write = preserved as i32;
+                }
+                if slots.contains(&exec_fd) {
+                    let preserved = duplicate_local_ai_fd(exec_fd);
+                    if preserved < 0 {
+                        send_child_error(error_write, (-preserved) as usize);
+                    }
+                    exec_fd = preserved as i32;
+                }
+                for (source, target) in [socket, model].into_iter().zip(slots) {
+                    if let Err(errno) = install_exec_descriptor(source, target) {
+                        send_child_error(error_write, errno);
+                    }
+                }
+                if let Err(errno) = install_peer_channel_fd_delegation_seccomp() {
+                    send_child_error(error_write, errno);
+                }
+                slots
+            } else {
+                [-1, -1]
+            };
             // CLOEXEC was set on inherited descriptors before setup. Close all
             // remaining unapproved descriptors now as well, including any
             // opened during setup; the only exec-bound descriptors are the
             // sealed ELF, the CLOEXEC error pipe, fd 3 for the C3 surface,
             // and fd 4 for a C3-issued app-owner channel when present.
+            // A local AI child gets fd 5 and fd 6 in place of fd 3 and fd 4.
             let delegated_endpoint_fd = if endpoint_policy.carries_peer_channel() {
                 SERVICE_ENDPOINT_FD
             } else {
                 -1
             };
-            #[cfg(test)]
-            if app_filesystem {
-                if let Err(errno) = install_post_setup_inheritable_test_fd([
-                    exec_fd,
-                    error_write,
-                    delegated_endpoint_fd,
-                    delegated_app_owner_channel_fd,
-                ]) {
-                    send_child_error(error_write, errno);
-                }
-            }
-            if let Err(errno) = close_child_fds_except([
+            let keep_fds = [
                 exec_fd,
                 error_write,
                 delegated_endpoint_fd,
                 delegated_app_owner_channel_fd,
-            ]) {
+                local_ai_exec_fds[0],
+                local_ai_exec_fds[1],
+            ];
+            #[cfg(test)]
+            if app_filesystem {
+                if let Err(errno) = install_post_setup_inheritable_test_fd(keep_fds) {
+                    send_child_error(error_write, errno);
+                }
+            }
+            if let Err(errno) = close_child_fds_except(keep_fds) {
                 send_child_error(error_write, errno);
             }
             if endpoint_policy.carries_peer_channel()
@@ -8766,6 +9036,63 @@ mod linux_x86_64_process {
                     )),
                 );
             }
+            let local_ai = match &filesystem_policy {
+                ProcessFilesystemPolicy::LocalAiWorker(files) => Some(files),
+                _ => None,
+            };
+            let ai_identity = execution_identity == LinuxExecutionIdentity::LOCAL_AI_WORKER;
+            if ai_identity != local_ai.is_some()
+                || (ai_identity
+                    && (endpoint_policy != ProcessEndpointPolicy::Disabled
+                        || !arguments.is_empty()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "local AI requires its dedicated identity, private root and fixed descriptors",
+                ));
+            }
+            #[cfg(any(nagi_dev_local_ai, test))]
+            let local_ai_resources = local_ai.and_then(|files| files.resources.as_ref());
+            #[cfg(any(nagi_dev_local_ai, test))]
+            if let Some(resources) = local_ai_resources {
+                if resources.media.executable() != executable.bytes() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local AI executable differs from the verified media",
+                    ));
+                }
+            }
+            #[cfg(all(nagi_dev_local_ai, not(test)))]
+            if local_ai.is_some() && local_ai_resources.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "local AI worker requires verified development media",
+                ));
+            }
+            #[cfg(not(any(nagi_dev_local_ai, test)))]
+            if local_ai.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "local AI development media is unavailable in this build",
+                ));
+            }
+            let local_ai_fds = local_ai
+                .map(LocalAiWorkerFiles::stage_child_fds)
+                .transpose()?;
+            let local_ai_arguments = local_ai.map(|files| {
+                [
+                    LOCAL_AI_SOCKET_FD.to_string(),
+                    LOCAL_AI_MODEL_FD.to_string(),
+                    files.length.to_string(),
+                ]
+            });
+            let local_ai_arguments = local_ai_arguments
+                .as_ref()
+                .map(|args| args.each_ref().map(String::as_str));
+            let arguments = local_ai_arguments
+                .as_ref()
+                .map(|args| args.as_slice())
+                .unwrap_or(arguments);
             // Copy the exact PackageView executable slice into a private memfd and
             // seal it before creating the gated child. No pathname is resolved.
             let executable_fd = process_prepare_stage(
@@ -9063,6 +9390,9 @@ mod linux_x86_64_process {
                             task24_endpoint_target,
                             app_storage_mount.as_ref().map_or(-1, OwnedFd::raw),
                             app_owner_channel_source_fd,
+                            local_ai_fds
+                                .as_ref()
+                                .map(|fds| [fds[0].raw(), fds[1].raw()]),
                             private_filesystem,
                             app_filesystem,
                             argv.as_ptr(),
@@ -9079,6 +9409,14 @@ mod linux_x86_64_process {
                             Err(error) => (spawned, None, Some(error)),
                         };
                     let ticket = ticket_reservation.bind_owned(ticket_spawn);
+                    #[cfg(any(nagi_dev_local_ai, test))]
+                    let ticket = {
+                        let mut ticket = ticket;
+                        if let Some(resources) = local_ai_resources {
+                            ticket.retain_resource(resources.clone());
+                        }
+                        ticket
+                    };
                     let mut gate_parent = gate_parent;
                     if let Err(error) = reaper.register(ticket.clone()) {
                         reaper.retain_failed_ticket(ticket.clone());
@@ -9706,7 +10044,27 @@ fn application_surface_arguments<'a>(
     app_id: &nagi_model::AppId,
     locale: nagi_localization::Locale,
     note_selector: Option<&'a str>,
+    open_home_item: bool,
+    development_local_ai: bool,
 ) -> Result<([&'a str; 4], usize), BackendError> {
+    if development_local_ai {
+        if open_home_item
+            || !cfg!(all(nagi_dev_local_ai, feature = "linux-home-app"))
+            || app_id != &nagi_model::AppId::from_identifier(b"org.nagi.home")
+            || note_selector.is_some()
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+        return Ok((["--locale", locale.code(), "--development-local-ai", ""], 3));
+    }
+    if open_home_item {
+        if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.files")
+            || note_selector.is_some()
+        {
+            return Err(BackendError::ProtocolViolation);
+        }
+        return Ok((["--locale", locale.code(), "--open-home-item", ""], 3));
+    }
     if let Some(selector) = note_selector {
         if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.notes") {
             return Err(BackendError::ProtocolViolation);
@@ -9741,6 +10099,8 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     filesystem_policy: ProcessFilesystemPolicy,
     locale: nagi_localization::Locale,
     note_target: Option<nagi_model::ObjectId>,
+    open_home_item: bool,
+    development_local_ai: bool,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
@@ -9862,8 +10222,13 @@ where
         })?;
 
     let note_selector = note_target.map(|id| id.0.to_string());
-    let (arguments, argument_count) =
-        application_surface_arguments(&app_id, locale, note_selector.as_deref())?;
+    let (arguments, argument_count) = application_surface_arguments(
+        &app_id,
+        locale,
+        note_selector.as_deref(),
+        open_home_item,
+        development_local_ai,
+    )?;
     let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
@@ -11291,6 +11656,8 @@ struct ReleaseIdentityData {
     // The AppStorageOwners' root FD must close before the mount owner drops.
     storage: crate::profile_volume_notes_owner::AppStorageOwners,
     _mount: linux_mount_prerequisites::ReleaseDataMountOwner,
+    #[cfg(nagi_dev_ab_identity)]
+    development_ab: linux_mount_prerequisites::development_ab_selection::JournalSelection,
 }
 
 #[cfg(all(
@@ -11302,7 +11669,9 @@ struct ReleaseIdentityData {
     nagi_release_build
 ))]
 impl ReleaseIdentityData {
-    fn mount() -> Result<Self, &'static str> {
+    fn mount(
+        #[cfg(nagi_dev_ab_identity)] development_ab: linux_mount_prerequisites::development_ab_selection::JournalSelection,
+    ) -> Result<Self, &'static str> {
         use nagi_data_boot_selection::{DataBootSelection, MAX_CONFIG_BYTES};
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -11325,6 +11694,8 @@ impl ReleaseIdentityData {
         Ok(Self {
             storage: crate::profile_volume_notes_owner::pending_with_verified_data_root(root),
             _mount: mount,
+            #[cfg(nagi_dev_ab_identity)]
+            development_ab,
         })
     }
 
@@ -11421,6 +11792,15 @@ struct UnconnectedBackend {
     release_identity_data: Option<ReleaseIdentityData>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
     release_system_root: Option<std::fs::File>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_dev_local_ai,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    development_model_mount:
+        Option<std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelMount>>,
     /// Why nobody can sign in, until the login screen takes over the display.
     #[cfg(all(
         target_os = "linux",
@@ -11467,6 +11847,14 @@ impl UnconnectedBackend {
             release_identity_data: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
             release_system_root: None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                nagi_dev_local_ai,
+                nagi_release_build,
+                not(linux_dev_preview_smoke)
+            ))]
+            development_model_mount: None,
             #[cfg(all(
                 target_os = "linux",
                 target_arch = "x86_64",
@@ -11818,10 +12206,11 @@ impl InitBackend for UnconnectedBackend {
                         feature = "system-service-readiness"
                     ))]
                     if descriptor.package_id() == linux_c3_boot_launch::TASK24_IDENTITY_PACKAGE_ID {
-                        let data = self
+                        let release_data = self
                             .release_identity_data
                             .as_ref()
-                            .ok_or(BackendError::Unavailable)?
+                            .ok_or(BackendError::Unavailable)?;
+                        let data = release_data
                             .storage
                             .verified_boot_volume()
                             .map_err(|_| BackendError::Unavailable)?;
@@ -11833,6 +12222,8 @@ impl InitBackend for UnconnectedBackend {
                                 &report,
                                 package,
                                 data,
+                                #[cfg(nagi_dev_ab_identity)]
+                                &release_data.development_ab,
                                 listener,
                             )
                             .map_err(|error| {
@@ -11859,6 +12250,10 @@ impl InitBackend for UnconnectedBackend {
                             let mut runtime = authenticated
                                 .recover_verified_identity_data(&inputs.recovery_catalog)?;
                             runtime.verify_continuing_admission()?;
+                            #[cfg(nagi_dev_ab_identity)]
+                            authenticated
+                                .report_development_ab_readback()
+                                .map_err(linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError::LiveEffect)?;
                             Ok::<_, linux_c3_boot_launch::linux_c1_boot_recovery::BootIdentityRecoveryError>(runtime)
                         })();
                         #[cfg(all(
@@ -11933,6 +12328,8 @@ impl InitBackend for UnconnectedBackend {
                                         &app_persistence,
                                         &mut data.storage,
                                         &mut self.startup_stop,
+                                        #[cfg(nagi_dev_local_ai)]
+                                        self.development_model_mount.as_ref(),
                                     )
                                 })();
                                 #[cfg(not(all(
@@ -15767,6 +16164,68 @@ mod linux_process_resource_tests {
     }
 
     #[test]
+    fn local_ai_launch_rejects_app_identity_peer_channel_and_supplied_arguments() {
+        let executable = process_lifecycle_tests::synthetic_static_elf();
+        let mut os = linux_x86_64_process::LinuxProcessOs;
+        for (identity, endpoint, arguments) in [
+            (
+                LinuxExecutionIdentity::APP_FILES,
+                ProcessEndpointPolicy::Disabled,
+                &[][..],
+            ),
+            (
+                LinuxExecutionIdentity::LOCAL_AI_WORKER,
+                ProcessEndpointPolicy::InheritedPeerChannel,
+                &[][..],
+            ),
+            (
+                LinuxExecutionIdentity::LOCAL_AI_WORKER,
+                ProcessEndpointPolicy::Disabled,
+                &["arbitrary"][..],
+            ),
+        ] {
+            let model = File::open(std::env::current_exe().unwrap()).unwrap();
+            let length = NonZeroU64::new(model.metadata().unwrap().len()).unwrap();
+            let policy = ProcessFilesystemPolicy::LocalAiWorker(
+                linux_x86_64_process::LocalAiWorkerFiles::pair(model, length)
+                    .unwrap()
+                    .0,
+            );
+            let error = os
+                .prepare(
+                    ExecutablePayload::from_package_executable(&executable).unwrap(),
+                    arguments,
+                    identity,
+                    endpoint,
+                    policy,
+                )
+                .err()
+                .expect("invalid local AI launch must be denied before cloning");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn local_ai_model_handle_must_be_read_only_and_match_the_verified_length() {
+        use std::os::unix::net::UnixStream;
+
+        let path = std::env::current_exe().unwrap();
+        let file = File::open(path).unwrap();
+        let wrong_length = NonZeroU64::new(file.metadata().unwrap().len() + 1).unwrap();
+        assert!(linux_x86_64_process::LocalAiWorkerFiles::pair(file, wrong_length).is_err());
+
+        let (writer, _) = UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(writer));
+        assert!(linux_x86_64_process::LocalAiWorkerFiles::pair(file, NonZeroU64::MIN).is_err());
+
+        let mut writable = File::from(
+            rustix::fs::memfd_create(c"local-ai-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        std::io::Write::write_all(&mut writable, b"x").unwrap();
+        assert!(linux_x86_64_process::LocalAiWorkerFiles::pair(writable, NonZeroU64::MIN).is_err());
+    }
+
+    #[test]
     fn app_surface_channel_rejects_a_root_without_authorized_app_storage() {
         let executable = process_lifecycle_tests::synthetic_static_elf();
         let mut os = linux_x86_64_process::LinuxProcessOs;
@@ -15926,14 +16385,47 @@ mod tests {
         let notes = AppId::from_identifier(b"org.nagi.notes");
         let files = AppId::from_identifier(b"org.nagi.files");
         let locale = nagi_localization::Locale::EnUs;
-        let (args, count) = application_surface_arguments(&notes, locale, Some("42")).unwrap();
+        let (args, count) =
+            application_surface_arguments(&notes, locale, Some("42"), false, false).unwrap();
         assert_eq!(&args[..count], ["--locale", "en-US", "--open-note", "42"]);
         assert!(matches!(
-            application_surface_arguments(&files, locale, Some("42")),
+            application_surface_arguments(&files, locale, Some("42"), false, false),
             Err(BackendError::ProtocolViolation)
         ));
-        let (args, count) = application_surface_arguments(&files, locale, None).unwrap();
+        let (args, count) =
+            application_surface_arguments(&files, locale, None, false, false).unwrap();
         assert_eq!(&args[..count], ["--locale", "en-US"]);
+        let (args, count) =
+            application_surface_arguments(&files, locale, None, true, false).unwrap();
+        assert_eq!(&args[..count], ["--locale", "en-US", "--open-home-item"]);
+        assert!(application_surface_arguments(&notes, locale, None, true, false).is_err());
+        assert!(application_surface_arguments(&files, locale, Some("42"), true, false).is_err());
+    }
+
+    #[test]
+    fn development_local_ai_arguments_are_exclusive_to_home() {
+        let home = nagi_model::AppId::from_identifier(b"org.nagi.home");
+        let notes = nagi_model::AppId::from_identifier(b"org.nagi.notes");
+        let locale = nagi_localization::Locale::EnUs;
+        assert!(matches!(
+            application_surface_arguments(&notes, locale, None, false, true),
+            Err(BackendError::ProtocolViolation)
+        ));
+        assert!(matches!(
+            application_surface_arguments(&home, locale, Some("42"), false, true),
+            Err(BackendError::ProtocolViolation)
+        ));
+        assert!(application_surface_arguments(&home, locale, None, true, true).is_err());
+        let development = application_surface_arguments(&home, locale, None, false, true);
+        if cfg!(all(nagi_dev_local_ai, feature = "linux-home-app")) {
+            let (args, count) = development.unwrap();
+            assert_eq!(
+                &args[..count],
+                ["--locale", "en-US", "--development-local-ai"]
+            );
+        } else {
+            assert!(matches!(development, Err(BackendError::ProtocolViolation)));
+        }
     }
 
     #[test]

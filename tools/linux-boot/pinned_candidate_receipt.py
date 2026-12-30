@@ -16,6 +16,7 @@ from package_inventory_observation import SDK_SAMPLE_PACKAGE, require_inventory_
 ARTIFACTS = {*BUNDLE_FILES, "init"}
 OUTCOMES = ("success", "failed")
 COMMIT_ID = re.compile("[0-9a-f]{40}")
+HOME_SEARCH_SCENARIOS = {"search": "home-search-setup", "control": "home-search-control"}
 
 
 def read(path):
@@ -47,7 +48,12 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
              package_bootstrap_interrupt=False,
-             home_registry_open=False, terminal_input=False, sdk_sample=False):
+             home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None):
+    if home_search is not None and (home_search not in HOME_SEARCH_SCENARIOS or any((
+            include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
+            home_notification_display, package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
+    ))):
+        raise ValueError("Home search requires its dedicated development run")
     if terminal_input and any((include_home, package_inventory, bootstrap_recovery,
                                profile_settings, notification_reboot, home_notification_display,
                                package_bootstrap_interrupt, home_registry_open, sdk_sample)):
@@ -88,6 +94,32 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     )
     success = outcome == "success"
     identity = {"source": start["source"], "artifacts": pins}
+    if home_search is not None:
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {}, "guest_flows": {"home-search": False},
+                   "release_accepted": False}
+        if success:
+            from run_main_image_scenarios import HOME_PUBLIC_CHECKS
+
+            result = flows.get("home-search")
+            scenario = HOME_SEARCH_SCENARIOS[home_search]
+            expected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
+                        "source": start["source"], "passed": True, "release_accepted": False}
+            keys = {*expected, "checks", "home_manifest_sha256", "kernel_sha256"}
+            if (not verified or set(flows) != {"home-search"} or not isinstance(result, dict)
+                    or set(result) != keys or any(result[key] != value for key, value in expected.items())
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or not isinstance(result["checks"], dict)
+                    or set(result["checks"]) != set(HOME_PUBLIC_CHECKS[scenario])
+                    or any(value is not True for value in result["checks"].values())
+                    or not isinstance(result["home_manifest_sha256"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", result["home_manifest_sha256"])
+                    or result["home_manifest_sha256"] != build.get("home_manifest_sha256")
+                    or result["kernel_sha256"] != pins["kernel.bzImage"]):
+                raise ValueError("successful run lacks matching Home search evidence")
+            receipt.update(scope="development_home_search", guest_flows={"home-search": True}, home_search=result)
+        write(directory / "completed.json", receipt)
+        return receipt
     if terminal_input:
         scope = "development_terminal_input"
         result = flows.get("terminal")
@@ -317,6 +349,7 @@ def main():
     finish.add_argument("--home-registry-open", action="store_true")
     finish.add_argument("--sdk-sample", action="store_true")
     finish.add_argument("--terminal-input", action="store_true")
+    finish.add_argument("--home-search", choices=HOME_SEARCH_SCENARIOS)
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -347,8 +380,11 @@ def main():
             routes = ("sdk-sample",)
         if args.terminal_input:
             routes = ("terminal",)
+        if args.home_search:
+            routes = ("home-search",)
         for locale in routes:
-            result = args.flows / locale / "result.json"
+            name = "public-result.json" if args.home_search else "result.json"
+            result = args.flows / locale / name
             try:
                 flows[locale] = read(result)
             except FileNotFoundError:
@@ -365,7 +401,7 @@ def main():
                  home_notification_display=args.home_notification_display,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
-                 sdk_sample=args.sdk_sample)
+                 sdk_sample=args.sdk_sample, home_search=args.home_search)
         print("Wrote pinned candidate completion receipt.")
 
 

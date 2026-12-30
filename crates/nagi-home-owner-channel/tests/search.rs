@@ -539,6 +539,51 @@ fn an_open_requires_a_matching_row_in_the_last_completed_search_reply() {
 }
 
 #[test]
+fn a_search_reply_whose_flush_fails_cannot_be_followed_by_an_open() {
+    #[derive(Default)]
+    struct FlushFailure(Vec<u8>);
+
+    impl io::Write for FlushFailure {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    let mut owner = OwnerEnd::new();
+    owner
+        .receive(&mut Cursor::new(frame(&search_message(1))))
+        .unwrap();
+    let mut stream = FlushFailure::default();
+    assert_eq!(
+        owner
+            .reply(&mut stream, &found(vec![item(File, "o1")], &[]))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        messages(&stream.0),
+        [found_message(json!([item_message()]), json!([]))]
+    );
+
+    let mut open = Cursor::new(frame(&json!({
+        "version":3, "request_id":2, "operation":"open_search_object",
+        "target":"files", "object_id":"o1"
+    })));
+    assert_eq!(
+        owner.receive(&mut open).unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(open.position(), 0);
+    assert_eq!(owner.returned_resource_selection(), None);
+}
+
+#[test]
 fn an_answer_may_fill_the_frame_exactly() {
     let mut all = items(File, MAX_ITEMS_PER_TARGET);
     for item in &mut all {

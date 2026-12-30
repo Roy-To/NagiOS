@@ -1,0 +1,613 @@
+"""Host tests for E-4 preflight and its own development QEMU inputs."""
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import development_local_ai_run as local_ai
+from build_main_image import newc
+from development_local_ai_bundle import CPIO_DESCRIPTOR, CPIO_MOUNT, DOMAIN, IMAGE_NAME
+from main_image_evidence import BUNDLE_FILES
+from run_main_image_flow import qemu_argv
+
+
+def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False,
+                 control_x=8):
+    canvas = b"\xf3\xf7\xf7"
+    border = b"\x4d\x5e\x65"
+    ink = b"\x19\x25\x2b"
+    pixels = bytearray(canvas * (320 * 200))
+
+    def paint(x, y, color):
+        offset = 3 * (320 * y + x)
+        pixels[offset:offset + 3] = color
+
+    for x in range(8, 312):
+        for y in (38, 56):
+            paint(x, y, border)
+    for y in range(39, 56):
+        for x in (8, 311):
+            paint(x, y, border)
+    if broken_border:
+        paint(8, 38, canvas)
+    paint(8, 7, ink)
+    if prompt_x is not None:
+        paint(prompt_x, 43, ink)
+    paint(control_x, 183, border)
+    if body_x is not None:
+        paint(body_x, 66, ink)
+    if footer:
+        paint(32, 160, ink)
+    return b"P6\n320 200\n255\n" + pixels
+
+
+class LocalAiRunTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.bundle = Path(temp.name)
+        self.source = "1" * 40
+        self.receipt_sha = "2" * 64
+        self.media = b"model media"
+        self.media_sha = hashlib.sha256(self.media).hexdigest()
+        self.model = {"sha256": "3" * 64, "size_bytes": 100}
+        for filename in ("kernel.bzImage", "system.raw", "data-template.raw"):
+            (self.bundle / filename).write_bytes(filename.encode())
+        self.system_sha = hashlib.sha256((self.bundle / "system.raw").read_bytes()).hexdigest()
+        self.descriptor = {
+            "generation": 1,
+            "image": {"sha256": self.media_sha, "size_bytes": len(self.media)},
+            "system_image_sha256": self.system_sha,
+            "model": {"id": "granite_4_2_3b", "file": self.model},
+            "workers": {"baseline": {"sha256": "5" * 64}, "avx2": {"sha256": "6" * 64}},
+        }
+        self.manifest = {
+            IMAGE_NAME: self.media_sha,
+            "local_ai_receipt_sha256": self.receipt_sha,
+        }
+        (self.bundle / IMAGE_NAME).write_bytes(self.media)
+        self.write_cpio(self.descriptor)
+
+    def write_cpio(self, descriptor):
+        payload = json.dumps(descriptor).encode()
+        (self.bundle / "initramfs.cpio").write_bytes(newc([
+            ("init", 0o100755, b"init"),
+            (CPIO_MOUNT, 0o40755, b""),
+            (CPIO_DESCRIPTOR, 0o100644, payload + b"s" * 64),
+        ], {}))
+        self.preimage = DOMAIN + payload
+
+    def check(self, *, pinned_preimage=None):
+        self.manifest.update({
+            filename: hashlib.sha256((self.bundle / filename).read_bytes()).hexdigest()
+            for filename in BUNDLE_FILES
+        })
+        self.manifest.update(source=self.source, init=hashlib.sha256(b"init").hexdigest())
+        (self.bundle / "build.json").write_text(json.dumps(self.manifest))
+        return local_ai.preflight(self.bundle, self.source, self.receipt_sha,
+                                  pinned_preimage or self.preimage)
+
+    def test_preflight_binds_media_to_reviewed_receipt_and_running_system(self):
+        result = self.check()
+        self.assertEqual(result["artifacts"][IMAGE_NAME], self.media_sha)
+        self.assertEqual(result["generation"], 1)
+        self.assertEqual(result["model_sha256"], self.model["sha256"])
+        self.assertEqual(result["worker_sha256"], {"baseline": "5" * 64, "avx2": "6" * 64})
+        self.assertFalse(result["guest_started"])
+
+    def test_manifest_and_descriptor_substitution_are_rejected(self):
+        self.manifest["local_ai_receipt_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.check()
+        self.manifest["local_ai_receipt_sha256"] = self.receipt_sha
+        pinned = self.preimage
+        self.write_cpio({**self.descriptor, "generation": 2})
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            self.check(pinned_preimage=pinned)
+        self.write_cpio({**self.descriptor, "system_image_sha256": "e" * 64})
+        with self.assertRaisesRegex(ValueError, "System"):
+            self.check()
+
+    def test_media_tamper_and_symlink_are_rejected(self):
+        (self.bundle / IMAGE_NAME).write_bytes(self.media[::-1])
+        with self.assertRaisesRegex(ValueError, "media digest"):
+            self.check()
+        (self.bundle / IMAGE_NAME).rename(self.bundle / "other.raw")
+        (self.bundle / IMAGE_NAME).symlink_to(self.bundle / "other.raw")
+        with self.assertRaises(OSError):
+            self.check()
+
+    def test_only_development_launch_args_add_a_third_readonly_disk(self):
+        normal = qemu_argv(self.bundle)
+        configured = local_ai.development_argv(self.bundle)
+        self.assertEqual(configured[:-4], normal)
+        self.assertEqual(configured[-4:], [
+            "-drive", f"if=none,file={self.bundle / IMAGE_NAME},format=raw,readonly=on,id=modeldisk",
+            "-device", "virtio-blk-pci,drive=modeldisk",
+        ])
+
+    def test_runtime_must_observe_exact_three_disks(self):
+        run = self.bundle / "run"
+        observed = [
+            {"device": name, "qdev": f"/pci/{name}", "inserted": {
+                "file": str(path), "ro": readonly, "drv": "raw", "backing_file_depth": 0,
+            }}
+            for name, path, readonly in [
+                ("systemdisk", self.bundle / "system.raw", True),
+                ("datadisk", run / "data.raw", False),
+                ("modeldisk", self.bundle / IMAGE_NAME, True),
+            ]
+        ]
+        self.assertEqual(local_ai.require_boot_disks(observed, self.bundle, run),
+                         ["system", "data", "model"])
+        with self.assertRaisesRegex(ValueError, "missing"):
+            local_ai.require_boot_disks(observed[:-1], self.bundle, run)
+        for delta in ({"ro": False}, {"file": str(run / "data.raw")}, {"backing_file_depth": 1}):
+            other = {**observed[-1], "inserted": {**observed[-1]["inserted"], **delta}}
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "modeldisk"):
+                local_ai.require_boot_disks([*observed[:-1], other], self.bundle, run)
+        with self.assertRaisesRegex(ValueError, "unexpected or duplicate"):
+            local_ai.require_boot_disks([*observed, observed[-1]], self.bundle, run)
+
+    def test_same_launch_attempt_and_worker_must_reap_before_delivery(self):
+        prefix = "NAGI_DEV_LOCAL_AI "
+        lines = [
+            prefix + "owner=accepted home_launch=2 attempt=1",
+            prefix + "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1"
+            + " worker_file=engine-x86_64-avx2 worker_sha256=" + "6" * 64,
+            prefix + "worker=reaped home_launch=2 attempt=1 worker_pid=13",
+            prefix + "owner=answer_written home_launch=2 attempt=1",
+        ]
+        pins = {"baseline": "5" * 64, "avx2": "6" * 64}
+        check = lambda values: local_ai.require_lifecycle("\n".join(values) + "\n", 1, pins)
+        self.assertEqual(check(lines), {
+            "home_launch": 2, "attempt": 1, "worker_pid": 13, "media_generation": 1,
+            "worker_profile": "avx2", "worker_sha256": "6" * 64,
+            "generated_tokens": None,
+        })
+        self.assertEqual(check([*lines[:2], lines[2] + " generated_tokens=5", lines[3]])[
+            "generated_tokens"], 5)
+        self.assertEqual(check([lines[1], lines[0], *lines[2:]]), check(lines))
+        mutations = {
+            "mixed Home": [*lines[:3], lines[3].replace("home_launch=2", "home_launch=3")],
+            "mixed PID": [*lines[:2], lines[2].replace("worker_pid=13", "worker_pid=14"), lines[3]],
+            "mixed media": [lines[0], lines[1].replace("media_generation=1", "media_generation=2"), *lines[2:]],
+            "wrong worker profile": [lines[0], lines[1].replace("-avx2", ""), *lines[2:]],
+            "wrong worker digest": [lines[0], lines[1].replace("6" * 64, "5" * 64), *lines[2:]],
+            "wrong token count": [*lines[:2], lines[2] + " generated_tokens=9", lines[3]],
+            "unreaped count": [*lines[:2], lines[2].replace("reaped", "reap_pending")
+                               + " generated_tokens=5", lines[3]],
+            "reap pending": [*lines[:2], lines[2].replace("reaped", "reap_pending"), lines[3]],
+            "wrong order": [*lines[:2], lines[3], lines[2]],
+            "duplicate": [*lines, lines[-1]],
+        }
+        for name, mutation in mutations.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check(mutation)
+        with self.assertRaises(ValueError):
+            local_ai.require_lifecycle("\n".join(lines), 1, pins)  # truncated last serial record
+
+    def test_disk_model_cli_rejects_qemu_parameter_separator_in_bundle_path(self):
+        with self.assertRaisesRegex(ValueError, "bundle path"):
+            local_ai.development_argv(self.bundle / "has,comma")
+
+    def test_visible_home_body_changes_and_persists_with_same_question(self):
+        question = home_capture()
+        pending = home_capture(body_x=15)
+        reply = home_capture(body_x=16)
+        self.assertEqual(local_ai.require_visible_home_change(question, pending, reply, reply), {
+            "question_unchanged": True, "body_changed_after_pending": True,
+            "body_stable": True, "human_visual_review_required": True,
+        })
+        for message, frames in (
+            ("did not replace", (question, pending, home_capture(body_x=15, footer=True), pending)),
+            ("did not replace", (question, pending, question, question)),
+            ("did not replace", (question, question, reply, reply)),
+            ("not stable", (question, pending, reply, pending)),
+            ("question changed", (question, pending, reply, home_capture(prompt_x=13, body_x=16))),
+            ("missing or clipped", (question, pending, reply, home_capture(broken_border=True))),
+            ("centered Home", (question, pending, reply, b"not an image")),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                local_ai.require_visible_home_change(*frames)
+
+    def test_operator_submits_one_question_and_waits_for_ready_controls(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        # The owner can finish before the observer reads serial for a frame
+        # already captured with the in-flight controls.
+        answer = "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"
+        guest.lines.return_value = [answer]
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text(answer + "\n")
+        question = home_capture()
+        pending = home_capture(body_x=15, control_x=10)
+        reply = home_capture(body_x=17)
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home",
+            home_capture(prompt_x=None),
+            question,
+            pending,
+            home_capture(body_x=16, control_x=10),
+            reply,
+            reply,
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            result = local_ai.record_home(guest, flow, self.bundle)
+        flow.register_and_unlock.assert_called_once_with(guest)
+        flow.opened_app.assert_called_once()
+        guest.type.assert_called_once_with(local_ai.SYNTHETIC_QUESTION)
+        self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("q",), ("ret",)])
+        self.assertTrue(result["body_stable"])
+        for name, frame in (("question", question), ("pending", pending),
+                            ("reply", reply), ("reply-stable", reply)):
+            self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
+
+    def test_guest_failure_during_answer_wait_prevents_reply_capture(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.return_value = []
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text(
+            "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+            "Out of memory: Killed process"
+        )
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home", home_capture(prompt_x=None), home_capture(),
+            home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            with self.assertRaisesRegex(ValueError, "guest failure while waiting for the Home answer"):
+                local_ai.record_home(guest, flow, self.bundle)
+
+        self.assertEqual(guest.ppm_frame.call_count, 4)
+        self.assertFalse((self.bundle / "reply.ppm").exists())
+
+    def test_answer_wait_reports_a_terminal_owner_failure_without_waiting(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        for outcome in ("failed", "cancelled"):
+            with self.subTest(outcome=outcome):
+                guest.serial.write_text(
+                    f"NAGI_DEV_LOCAL_AI owner={outcome} home_launch=2 attempt=1\n"
+                    "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1\n"
+                )
+                with patch.object(local_ai.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(ValueError, f"Home request {outcome}"):
+                        local_ai.wait_home_answer(guest, 1)
+                sleep.assert_not_called()
+
+    def test_failed_receipt_projects_only_one_matching_fixed_stage(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        accepted = "NAGI_DEV_LOCAL_AI owner=accepted home_launch=2 attempt=1\n"
+        failed = "NAGI_DEV_LOCAL_AI owner=failed home_launch=2 attempt=1\n"
+        phase = "NAGI_DEV_LOCAL_AI failure_stage=worker_descriptors home_launch=2 attempt=1\n"
+        exited = phase.replace("worker_descriptors", "worker_exited")
+        cases = (
+            (phase + accepted + failed, "worker_descriptors", None),
+            (accepted + phase.replace("attempt=1", "attempt=2") + failed, "unknown", None),
+            (accepted + phase.replace("worker_descriptors", "unlisted_value") + failed, "unknown", None),
+            (accepted + phase + phase + failed, "unknown", None),
+            (accepted + failed + phase, "unknown", None),
+            (phase + failed, "unknown", None),
+            (accepted + exited.rstrip("\n") + " worker_checkpoint=generating\n" + failed,
+             "worker_exited", "generating"),
+            (accepted + phase.replace("worker_descriptors", "media_revalidation_deadline") + failed,
+             "media_revalidation_deadline", None),
+            (accepted + phase.replace("worker_descriptors", "worker_launch_deadline") + failed,
+             "worker_launch_deadline", None),
+            (accepted + phase.replace("worker_descriptors", "worker_exchange_deadline").rstrip("\n")
+             + " worker_checkpoint=loading_model\n" + failed, "worker_exchange_deadline", "loading_model"),
+            (accepted + phase.replace("worker_descriptors", "request_deadline") + failed,
+             "request_deadline", None),
+        )
+        for index, (serial, expected, checkpoint) in enumerate(cases):
+            with self.subTest(expected=expected, index=index):
+                output = self.bundle / f"stage-{index}"
+                serial_path = self.bundle / "serial.log"
+                serial_path.write_text(serial + "private text must not appear in a receipt\n")
+
+                def wait(guest, *_args):
+                    local_ai.wait_home_answer(guest, 1)
+
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    local_ai, "DevelopmentGuest",
+                ) as guest, patch.object(local_ai, "query_block_devices"), patch.object(
+                    local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+                ), patch.object(local_ai, "record_home", side_effect=wait):
+                    guest.return_value.process.poll.return_value = None
+                    guest.return_value.serial = serial_path
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                self.assertEqual(result["request_failure_stage"], expected)
+                self.assertEqual(result.get("last_worker_checkpoint"), checkpoint)
+                self.assertFalse(result["observations_complete"])
+                self.assertEqual(result["error"], "Home request failed")
+                self.assertNotIn("private text", (output / "result.json").read_text())
+
+    def test_worker_failure_preserves_only_the_correlated_fixed_checkpoint(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        accepted = "NAGI_DEV_LOCAL_AI owner=accepted home_launch=9 attempt=1\n"
+        terminal = "NAGI_DEV_LOCAL_AI owner=failed home_launch=9 attempt=1\n"
+        cases = [
+            ("worker_exited", 1, "awaiting_worker_stage", "worker_exited", "awaiting_worker_stage"),
+            ("worker_exited", 1, "checking_model", "worker_exited", "checking_model"),
+            ("worker_exited", 1, "loading_model", "worker_exited", "loading_model"),
+            ("worker_exited", 1, "generating", "worker_exited", "generating"),
+            ("worker_exited", 1, "untrusted_raw_detail", "worker_exited", None),
+            ("worker_exited", 2, "loading_model", "unknown", None),
+            ("model_memory", 1, "generating", "model_memory", None),
+            ("worker_exchange_deadline", 1, "checking_model", "worker_exchange_deadline", "checking_model"),
+            ("worker_exchange_deadline", 1, "untrusted_raw_detail", "worker_exchange_deadline", None),
+            ("worker_exchange_deadline", 2, "generating", "unknown", None),
+            ("worker_launch_deadline", 1, "generating", "worker_launch_deadline", None),
+        ]
+        for reason, attempt, checkpoint, stage, expected in cases:
+            with self.subTest(reason=reason, attempt=attempt, checkpoint=checkpoint):
+                marker = (f"NAGI_DEV_LOCAL_AI failure_stage={reason} home_launch=9 attempt={attempt}"
+                          f" worker_checkpoint={checkpoint}\n")
+                guest.serial.write_text(accepted + marker + terminal)
+                with self.assertRaises(local_ai.HomeRequestFailed) as failure:
+                    local_ai.wait_home_answer(guest, 1)
+                self.assertEqual(failure.exception.stage, stage)
+                self.assertEqual(failure.exception.worker_checkpoint, expected)
+
+    def test_answer_wait_requires_a_complete_serial_record(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        answer = "NAGI_DEV_LOCAL_AI owner=answer_written home_launch=2 attempt=1"
+        guest.serial.write_text("prefix " + answer + "\n" + answer)
+
+        def finish_record(_delay):
+            with guest.serial.open("a") as serial:
+                serial.write("\n")
+
+        with patch.object(local_ai.time, "sleep", side_effect=finish_record) as sleep:
+            local_ai.wait_home_answer(guest, 1)
+        sleep.assert_called_once()
+
+    def test_home_entry_stops_before_the_next_input_when_the_guest_reports_oom(self):
+        for during_open in (False, True):
+            with self.subTest(during_open=during_open):
+                guest, flow = Mock(), Mock()
+                guest.process.poll.return_value = None
+                oom = ["Out of memory: Killed process"]
+                guest.lines.side_effect = [[], oom] if during_open else [oom, oom]
+                with patch.object(local_ai, "home_footer_point", return_value=(156, 190)):
+                    with self.assertRaisesRegex(ValueError, "guest failure before"):
+                        local_ai.record_home(guest, flow, self.bundle)
+                self.assertEqual(flow.opened_app.call_count, int(during_open))
+                guest.keys.assert_not_called()
+                guest.type.assert_not_called()
+
+    def test_rejected_model_media_prevents_opening_home(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.return_value = ["NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason=synthetic-private-detail"]
+        flow.opened_app.side_effect = AssertionError("Home opened after model media rejection")
+        with self.assertRaisesRegex(ValueError, "^guest rejected the development model media$"):
+            local_ai.record_home(guest, flow, self.bundle)
+        flow.register_and_unlock.assert_called_once_with(guest)
+        flow.opened_app.assert_not_called()
+        guest.keys.assert_not_called()
+        guest.type.assert_not_called()
+
+    def test_guest_failure_during_question_capture_prevents_submission(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.side_effect = [[], [], [], ["Out of memory: Killed process"]]
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home", home_capture(prompt_x=None), home_capture(),
+            home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            with self.assertRaisesRegex(ValueError, "guest failure during Home capture"):
+                local_ai.record_home(guest, flow, self.bundle)
+
+        guest.keys.assert_called_once_with("q")
+        self.assertEqual(guest.ppm_frame.call_count, 2)
+        self.assertFalse((self.bundle / "question.ppm").exists())
+
+    def test_recording_runs_once_and_reaps_after_failure(self):
+        identity = self.check()
+        output = self.bundle / "recording"
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        with patch.dict(local_ai.os.environ, {**env, "GITHUB_RUN_ATTEMPT": "2"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "first-attempt"):
+                local_ai.run_recording(self.bundle, output, identity)
+        self.assertFalse(output.exists())
+        with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+            local_ai, "DevelopmentGuest",
+        ) as guest, patch.object(
+            local_ai, "query_block_devices", side_effect=ValueError("synthetic device failure"),
+        ):
+            result = local_ai.run_recording(self.bundle, output, identity)
+            with self.assertRaises(FileExistsError):
+                local_ai.run_recording(self.bundle, output, identity)
+        guest.assert_called_once_with(self.bundle, output, 1)
+        guest.return_value.stop.assert_called_once()
+        self.assertTrue(result["guest_started"])
+        self.assertFalse(result["observations_complete"])
+        self.assertFalse(result["formal_e4_accepted"])
+        self.assertEqual(result["error"], "synthetic device failure")
+        self.assertFalse((output / "data.raw").exists())
+        self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_recording_keeps_the_primary_error_when_cleanup_also_fails(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        for capture_failed in (True, False):
+            with self.subTest(capture_failed=capture_failed):
+                output = self.bundle / str(capture_failed)
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    local_ai, "DevelopmentGuest",
+                ) as guest, patch.object(
+                    local_ai, "query_block_devices",
+                ), patch.object(
+                    local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+                ), patch.object(
+                    local_ai, "record_home",
+                    side_effect=ValueError("synthetic capture failure") if capture_failed else None,
+                ), patch.object(local_ai, "inspect_recording") as inspect:
+                    guest.return_value.stop.side_effect = OSError("synthetic cleanup failure")
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                guest.return_value.stop.assert_called_once()
+                inspect.assert_not_called()
+                self.assertFalse(result["observations_complete"])
+                self.assertEqual(result["error"], "synthetic capture failure" if capture_failed
+                                 else "synthetic cleanup failure")
+                self.assertEqual(result["guest_cleanup_error_type"], "OSError")
+                self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_recording_rejects_same_bytes_on_a_different_data_inode(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        file_digest = hashlib.file_digest
+        for phase in ("initial-hash", "media-check"):
+            with self.subTest(phase=phase):
+                output = self.bundle / phase
+                data = output / "data.raw"
+
+                def replace_data():
+                    replacement = output / "replacement.raw"
+                    replacement.write_bytes(data.read_bytes())
+                    replacement.replace(data)
+
+                def digest(file, algorithm):
+                    result = file_digest(file, algorithm)
+                    if Path(file.name) == data and phase == "initial-hash":
+                        replace_data()
+                    return result
+
+                def check_media(*_args):
+                    if phase == "media-check":
+                        replace_data()
+                    return ["system", "data", "model"]
+
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    hashlib, "file_digest", side_effect=digest,
+                ), patch.object(local_ai, "DevelopmentGuest") as guest, patch.object(
+                    local_ai, "query_block_devices",
+                ), patch.object(
+                    local_ai, "require_boot_disks", side_effect=check_media,
+                ), patch.object(local_ai, "record_home") as record_home:
+                    guest.return_value.process.returncode = 0
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                if phase == "initial-hash":
+                    guest.assert_not_called()
+                else:
+                    guest.assert_called_once_with(self.bundle, output, 1)
+                    guest.return_value.stop.assert_called_once()
+                record_home.assert_not_called()
+                self.assertNotIn("boot_media", result)
+                self.assertFalse(result["observations_complete"])
+                self.assertIn("Data copy was replaced", result["error"])
+
+    def test_recording_requires_observed_token_count_and_clean_final_serial(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        cases = (
+            ("complete", 5, ""),
+            ("missing-count", None, ""),
+            ("kernel-panic", 5, "Kernel panic - not syncing: synthetic"),
+            ("pid1-failure", 5, "nagi-init: startup failed"),
+            ("guest-oom", 5, "Out of memory: Killed process"),
+        )
+        for name, token_count, final_line in cases:
+            with self.subTest(name=name):
+                output = self.bundle / name
+                count_field = "" if token_count is None else f" generated_tokens={token_count}"
+                lines = [
+                    "owner=accepted home_launch=2 attempt=1",
+                    "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1"
+                    " worker_file=engine-x86_64-avx2 worker_sha256=" + identity["worker_sha256"]["avx2"],
+                    "worker=reaped home_launch=2 attempt=1 worker_pid=13" + count_field,
+                    "owner=answer_written home_launch=2 attempt=1",
+                ]
+
+                def capture_home(_guest, _flow, path):
+                    (path / "serial.log").write_text(
+                        "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)
+                        + (final_line + "\n" if final_line else "")
+                    )
+                    for name, frame in (
+                        ("question", home_capture()),
+                        ("pending", home_capture(body_x=15)),
+                        ("reply", home_capture(body_x=16)),
+                        ("reply-stable", home_capture(body_x=16)),
+                    ):
+                        (path / f"{name}.ppm").write_bytes(frame)
+
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    local_ai, "DevelopmentGuest",
+                ) as guest, patch.object(
+                    local_ai, "query_block_devices",
+                ), patch.object(
+                    local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+                ), patch.object(local_ai, "record_home", side_effect=capture_home):
+                    guest.return_value.process.returncode = 0
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                guest.return_value.stop.assert_called_once()
+                receipt = json.loads((output / "result.json").read_text())
+                self.assertEqual(receipt, result)
+                if final_line:
+                    self.assertFalse(receipt["observations_complete"])
+                    self.assertFalse(receipt["formal_e4_accepted"])
+                    self.assertIsNone(receipt["generated_tokens"])
+                    self.assertNotIn("recording", receipt)
+                    self.assertIn("guest failure in final serial", receipt["error"])
+                    continue
+                self.assertEqual(receipt["generated_tokens"], token_count)
+                lifecycle = receipt["recording"]["lifecycle"]
+                self.assertEqual(lifecycle["generated_tokens"], token_count)
+                self.assertEqual((lifecycle["home_launch"], lifecycle["attempt"], lifecycle["worker_pid"]),
+                                 (2, 1, 13))
+                self.assertEqual(receipt["observations_complete"], token_count is not None)
+                self.assertFalse(receipt["formal_e4_accepted"])
+                if token_count is None:
+                    self.assertIn("no generated token count", receipt["error"])
+                else:
+                    self.assertNotIn("error", receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,296 @@
+from pathlib import Path
+from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from run_system_ab_guest import (
+    DESKTOP_READY, GuestStartupFailure, guest_argv, observe_guest, wait_for_ready,
+)
+from system_ab_selection import Bundle
+from system_ab_trial_boot import ProjectedTrialBoot
+from system_ab_update import BootHealth, BootPlan
+
+
+class SystemABGuestTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.plan = BootPlan(
+            self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4(), "5" * 64
+        )
+
+    def test_uses_selected_read_only_system_and_same_writable_data(self):
+        argv = guest_argv(self.plan)
+        self.assertNotIn("-qmp", argv)
+        self.assertIn("none", argv)
+        self.assertIn(f"if=none,file={self.plan.system / 'system.raw'},format=raw,readonly=on,id=systemdisk",
+                      argv)
+        self.assertIn(f"if=none,file={self.root / 'single,,data.raw'},format=raw,id=datadisk", argv)
+
+    def test_readiness_uses_new_process_and_attempt(self):
+        def launch(_argv, *, cwd, **_options):
+            (cwd / "serial.log").write_text(DESKTOP_READY + "\r\n", encoding="utf-8")
+            return process
+
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
+            result = observe_guest(self.plan, self.root / "new-boot")
+            self.assertEqual(result, BootHealth(self.plan.bundle, self.plan.attempt))
+            process.terminate.assert_called_once()
+            with self.assertRaises(FileExistsError):
+                observe_guest(self.plan, self.root / "new-boot")
+            starter.assert_called_once()
+
+    def test_projected_boot_requires_exact_complete_c3_readback_after_exit(self):
+        archive = b"private boot archive"
+        prefix = "NAGI_DEV_AB_C3_READBACK "
+        attempt = self.plan.attempt
+        readback = (f"{prefix}system_sha256={'a' * 64} journal_attempt={attempt} "
+                    "mode=trial data_uuid=675f8a0e-2d74-4c5a-ad9d-dd5ad8f20c12")
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        for label, receipt, accepted in (
+            ("valid", readback + "\n", True),
+            ("missing", "", False),
+            ("incomplete", readback, False),
+            ("wrong-attempt", readback.replace(str(attempt), str(uuid4())) + "\n", False),
+            ("wrong-data", readback.replace("675f8a0e", "b75f8a0e") + "\n", False),
+            ("wrong-mode", readback.replace("mode=trial", "mode=confirmed") + "\n", False),
+            ("duplicate", (readback + "\n") * 2, False),
+        ):
+            with self.subTest(label=label):
+                def launch(argv, *, cwd, **_options):
+                    projected = Path(argv[argv.index("-initrd") + 1])
+                    self.assertEqual(projected.parent, cwd)
+                    self.assertEqual(projected.read_bytes(), archive)
+                    self.assertEqual(projected.stat().st_mode & 0o777, 0o600)
+                    (cwd / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+                    return process
+
+                def finish(*, timeout):
+                    with (self.root / label / "serial.log").open("a", encoding="utf-8") as serial:
+                        serial.write(receipt)
+                    return 0
+
+                process.wait.side_effect = finish
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    if accepted:
+                        health = observe_guest(self.plan, self.root / label,
+                                               projected_trial=ProjectedTrialBoot(archive, readback))
+                        self.assertEqual(health, BootHealth(self.plan.bundle, attempt))
+                    else:
+                        with self.assertRaisesRegex(GuestStartupFailure, "exact C3 journal readback"):
+                            observe_guest(self.plan, self.root / label,
+                                          projected_trial=ProjectedTrialBoot(archive, readback))
+
+    def test_readiness_waits_for_lf_after_cr(self):
+        serial = self.root / "serial.log"
+        serial.write_bytes((DESKTOP_READY + "\r").encode())
+        process = Mock()
+        process.poll.return_value = None
+
+        def finish_line(_seconds):
+            with serial.open("ab") as stream:
+                stream.write(b"\n")
+
+        with patch("run_system_ab_guest.time.sleep", side_effect=finish_line) as sleep:
+            wait_for_ready(process, serial, timeout=1)
+        sleep.assert_called_once()
+
+    def test_startup_failure_takes_precedence_over_ready_marker(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for marker in ("nagi-init: startup failed", "Kernel panic - not syncing:"):
+            with self.subTest(marker=marker):
+                serial.write_text(f"{DESKTOP_READY}\r\n{marker} synthetic serial detail\r\n",
+                                  encoding="utf-8")
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(str(caught.exception),
+                                 f"System trial reported a Linux startup failure ({marker!r})")
+
+    def test_generic_failure_records_only_the_last_checkpoint_before_stop(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for failure in ("nagi-init: startup failed", "Kernel panic - not syncing:"):
+            with self.subTest(failure=failure):
+                serial.write_text(
+                    "nagi-init: devtmpfs mounted before service startup\r\n"
+                    "nagi-init: boot service package verified generation=123456\r\n"
+                    f"{failure} synthetic detail not for export\r\n"
+                    "nagi-init: release Identity recovery and live C3 continuation verified\r\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(
+                    getattr(caught.exception, "__notes__", []),
+                    ["Last PID 1 checkpoint before failure: boot-service-verified"],
+                )
+
+    def test_pid1_startup_failure_reports_only_a_fixed_stage(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for prefix, stage in (
+            ("nagi-init: release boot package inputs rejected (", "boot-package-inputs"),
+            ("nagi-init: failed to mount devtmpfs (", "devtmpfs"),
+            ("nagi-init: procfs/sysfs prerequisites failed (", "procfs-sysfs"),
+            ("nagi-init: System boot stopped (", "system-mount"),
+            ("nagi-init: Data mount stopped (", "data-mount"),
+            ("nagi-init: release Data package store unavailable (", "data-package-store"),
+            ("nagi-init: release System package admission failed (", "system-package-admission"),
+            ("nagi-init: release Identity retirement unavailable (", "identity-retirement"),
+        ):
+            with self.subTest(stage=stage):
+                serial.write_text(f"{prefix}synthetic detail not for export)",
+                                  encoding="utf-8")
+                with patch("run_system_ab_guest.time.sleep", side_effect=AssertionError("kept waiting")):
+                    with self.assertRaises(GuestStartupFailure) as caught:
+                        wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(str(caught.exception),
+                                 f"System trial reported a Linux startup failure (pid1:{stage})")
+
+    def test_development_package_store_failures_are_distinct(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for detail, stage in (
+            ("boot package-store directory descriptor unavailable", "package-store-fd-missing"),
+            ("cannot retain boot package directory (private detail)", "package-store-fd-retain"),
+            ("package-store directory descriptor rejected (private detail)", "package-store-fd-rejected"),
+            ("package-store restore/admission unavailable (private detail)", "package-store-restore"),
+        ):
+            with self.subTest(stage=stage):
+                serial.write_text(
+                    "nagi-init: devtmpfs mounted before service startup\r\n"
+                    f"nagi-init: {detail}\r\n"
+                    "nagi-init: startup failed (Unavailable); no service is ready\r\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"System trial reported a Linux startup failure (pid1:{stage})",
+                )
+                self.assertEqual(
+                    caught.exception.__notes__,
+                    ["Last PID 1 checkpoint before failure: devtmpfs-mounted"],
+                )
+
+    def test_ready_timeout_preserves_only_the_completed_checkpoint(self):
+        serial = self.root / "serial.log"
+        serial.write_text(
+            "nagi-init: devtmpfs mounted before service startup\n"
+            "nagi-init: boot service package verified generation=123456",
+            encoding="utf-8",
+        )
+        process = Mock()
+        process.poll.return_value = None
+
+        with patch("run_system_ab_guest.time.monotonic", side_effect=(0, 0, 2)):
+            with patch("run_system_ab_guest.time.sleep"):
+                with self.assertRaises(TimeoutError) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+
+        self.assertEqual(
+            caught.exception.__notes__,
+            ["Last PID 1 checkpoint before failure: devtmpfs-mounted"],
+        )
+
+    def test_guest_oom_before_reap_is_not_readiness(self):
+        serial = self.root / "serial.log"
+        process = Mock()
+        process.poll.return_value = None
+        for failure in ("Out of memory: Killed process", "oom-kill:", "OOM_REAPER:"):
+            with self.subTest(failure=failure):
+                serial.write_text(f"{DESKTOP_READY}\n{failure} synthetic detail",
+                                  encoding="utf-8")
+                with self.assertRaisesRegex(GuestStartupFailure, "out of memory"):
+                    wait_for_ready(process, serial, timeout=1)
+
+    def test_startup_failure_during_reap_prevents_health_confirmation(self):
+        for label, failure in (
+            ("pid1", "nagi-init: startup failed\n"),
+            ("panic", "Kernel panic - not syncing: synthetic trace"),
+            ("oom", "Out of memory: Killed process"),
+        ):
+            with self.subTest(label=label):
+                directory = self.root / label
+                serial = directory / "serial.log"
+                process = Mock()
+                process.poll.return_value = None
+
+                def launch(*_args, **_kwargs):
+                    serial.write_text(DESKTOP_READY + "\n", encoding="utf-8")
+                    return process
+
+                def finish(*, timeout):
+                    with serial.open("a", encoding="utf-8") as log:
+                        log.write(failure)
+                    return 0
+
+                process.wait.side_effect = finish
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    with self.assertRaisesRegex(GuestStartupFailure, "startup failure"):
+                        observe_guest(self.plan, directory)
+                process.terminate.assert_called_once_with()
+                process.wait.assert_called_once_with(timeout=20)
+
+    def test_unsuccessful_exit_after_readiness_prevents_health_confirmation(self):
+        for label, returncode, wait_results in (
+            ("natural", 7, []),
+            ("nonzero", None, [7]),
+            ("unknown", None, [None]),
+            ("forced", None, [TimeoutExpired("fixture", 20), 0]),
+        ):
+            with self.subTest(label=label):
+                directory = self.root / label
+                process = Mock()
+                process.poll.side_effect = [None, returncode]
+                process.wait.side_effect = wait_results
+
+                def launch(*_args, **_kwargs):
+                    (directory / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+                    return process
+
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    with self.assertRaisesRegex(RuntimeError, "QEMU did not exit successfully"):
+                        observe_guest(self.plan, directory)
+                if label == "natural":
+                    process.terminate.assert_not_called()
+                    process.wait.assert_not_called()
+                elif label == "forced":
+                    process.kill.assert_called_once_with()
+
+    def test_reap_failure_preserves_the_startup_failure(self):
+        directory = self.root / "failed-startup"
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [TimeoutExpired("fixture", 20), TimeoutExpired("fixture", 20)]
+
+        def launch(*_args, **_kwargs):
+            (directory / "serial.log").write_text("nagi-init: startup failed\n", encoding="utf-8")
+            return process
+
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+            with self.assertRaisesRegex(GuestStartupFailure, "startup failure") as caught:
+                observe_guest(self.plan, directory)
+        self.assertIn("QEMU cleanup failed (TimeoutExpired)", caught.exception.__notes__)
+        process.kill.assert_called_once_with()
+
+    def test_exit_with_only_readiness_is_not_a_confirmed_boot(self):
+        serial = self.root / "serial.log"
+        serial.write_text(DESKTOP_READY + "\n", encoding="utf-8")
+        process = Mock()
+        process.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "QEMU exited before readiness") as caught:
+            wait_for_ready(process, serial, timeout=1)
+        self.assertNotIsInstance(caught.exception, GuestStartupFailure)
