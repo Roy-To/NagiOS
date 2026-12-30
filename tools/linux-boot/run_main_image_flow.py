@@ -468,6 +468,8 @@ def profile_settings_receipt(
     if reopened.choices != saved.choices:
         raise FlowError("the same Data did not retain its Settings across reboot")
     choices = saved.choices
+    if choices.notification_focus:
+        raise FlowError("Profile Settings expected Notification Focus to remain off")
     report = {
         "language": choices.language, "notifications": choices.notifications,
         "model": choices.model, "theme": choices.theme, "revision": choices.revision,
@@ -546,9 +548,19 @@ class Flow:
         self.reopened: dict[str, bytes] = {}
         self.opened: dict[str, bytes] = {}
 
-    def shot(self, guest: Guest, name: str, step: str, *, require_stable: bool = False) -> bytes:
-        filename = f"{len(self.steps) + 1:02d}-{name}.png"
-        image = guest.settle(self.output / filename, require_stable=require_stable)
+    def shot(self, guest: Guest, name: str, step: str, *, require_stable: bool = False,
+             expected_ppm: Callable[[bytes], bool] | None = None) -> bytes:
+        suffix = "ppm" if expected_ppm is not None else "png"
+        filename = f"{len(self.steps) + 1:02d}-{name}.{suffix}"
+        if expected_ppm is not None:
+            pending = guest.run / "evidence-frame.ppm"
+            try:
+                image = guest.settle(pending, require_stable=True, expected_frame=expected_ppm)
+                (self.output / filename).write_bytes(image)
+            finally:
+                pending.unlink(missing_ok=True)
+        else:
+            image = guest.settle(self.output / filename, require_stable=require_stable)
         self.steps.append({"step": step, "screen": filename,
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
@@ -576,10 +588,19 @@ class Flow:
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
         self.open_app(guest, app, advance=advance)
-        if app == "home" and self.home_notification_display:
+        observe_notification = app == "home" and self.home_notification_display
+        if observe_notification:
             guest.wait_for_home_notification(self.locale)
         stable = require_stable or self.pointer_launch or self.include_home
-        return self.shot(guest, name, step, require_stable=stable)
+        image = self.shot(guest, name, step, require_stable=stable)
+        if observe_notification:
+            try:
+                self.shot(guest, "home-notification", "Localized Home notification displayed",
+                          expected_ppm=lambda frame: has_home_notification(frame, self.locale))
+            finally:
+                # The ordinary PNG remains the baseline for the Home/Search round trip.
+                guest.last = image
+        return image
 
     def register_and_unlock(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
@@ -744,6 +765,9 @@ class Flow:
                   require_stable=self.include_home)
         if self.profile_settings:
             self.exercise_profile_settings(guest)
+            if self.include_home:
+                # Restore a PNG baseline for the keyboard Close comparison.
+                guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
         guest.keys("esc")
         if self.include_home:
             self.shot(guest, "settings-closed", "Settings closed by keyboard", require_stable=True)
@@ -776,7 +800,8 @@ class Flow:
             self.click_after_stable_frame(guest, (12, 86))
         else:
             guest.keys("down", "down", "ret")
-        self.shot(guest, "settings-profile-return", "Returned from Profile Settings", require_stable=True)
+        self.shot(guest, "settings-profile-return", "Returned from Profile Settings",
+                  expected_ppm=is_dark_settings_frame)
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
         close_point = None
