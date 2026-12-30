@@ -203,6 +203,17 @@ class ActivityReadbackTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs["require_stable"] for call in guest.settle.call_args_list))
         guest.type.assert_any_call("activity")
 
+    def write_sampled_frames(self, guest, frames):
+        samples = iter(frames)
+
+        def settle(path, *, accept_unchanged=False, require_stable):
+            self.assertTrue(require_stable)
+            frame = next(samples)
+            if not accept_unchanged:
+                path.write_bytes(frame)
+            return frame
+
+        guest.settle.side_effect = settle
 
     def test_reboot_requires_unchanged_reserved_reference_and_same_target_screen(self):
         from run_main_image_scenarios import notes_activity_reboot
@@ -216,25 +227,35 @@ class ActivityReadbackTests(unittest.TestCase):
             (reference, b"comparison", True, (True, False)),
             (reference, b"target", False, (True, False)),
         ):
-            with self.subTest(after=after, reopened=reopened, notes_match=notes_match):
+            with (
+                self.subTest(after=after, reopened=reopened, notes_match=notes_match),
+                tempfile.TemporaryDirectory() as scratch,
+            ):
                 first = Mock(run=Path("first"))
-                first.settle.side_effect = (
+                self.write_sampled_frames(first, (
                     b"initial", b"original", b"edited", b"comparison", b"target",
                     b"pointer", b"home", b"search", b"query", b"selection", b"target",
-                )
+                ))
                 second = Mock(run=Path("second"))
-                second.settle.side_effect = (
+                self.write_sampled_frames(second, (
                     b"pointer", b"home", b"search", b"query", b"selection", reopened,
-                )
+                ))
                 for guest in (first, second):
                     guest.process.poll.return_value = None
                     guest.process.returncode = 0
                     guest.stop.return_value = True
                     guest.boot_media.return_value = ["system", "data"]
                 scenario = Mock(steps=[], info={}, bundle=Path("fixed-bundle"),
-                                output=Path("output"), data=Path("same-data"))
+                                output=Path(scratch), data=Path("same-data"))
                 scenario.boot.side_effect = (first, second)
                 captures = Mock(side_effect=((reference, True), (after, notes_match)))
+                checks_at_stop = []
+
+                def finish_guest():
+                    checks_at_stop.append(scenario.verify_data_identity.call_count)
+                    return True
+
+                first.stop.side_effect = second.stop.side_effect = finish_guest
 
                 def readback(image, title, body, comparison, *, expected_identity):
                     self.assertIs(expected_identity, scenario.data_identity)
@@ -244,7 +265,7 @@ class ActivityReadbackTests(unittest.TestCase):
                     )
                     first.stop.assert_called_once_with()
                     self.assertEqual(second.stop.call_count, captures.call_count)
-                    self.assertEqual(scenario.verify_data_identity.call_count, captures.call_count + 1)
+                    self.assertGreater(scenario.verify_data_identity.call_count, checks_at_stop[-1])
                     return captures(image)
 
                 with patch("run_main_image_scenarios.read_stopped_activity", side_effect=readback):
@@ -274,16 +295,16 @@ class ActivityReadbackTests(unittest.TestCase):
         for boot in (1, 2):
             for failure in ("wrong media", "exited early", "failed stop",
                             "no quit acknowledgement", "replaced Data"):
-                with self.subTest(boot=boot, failure=failure):
+                with self.subTest(boot=boot, failure=failure), tempfile.TemporaryDirectory() as scratch:
                     first = Mock(run=Path("first"))
-                    first.settle.side_effect = (
+                    self.write_sampled_frames(first, (
                         b"initial", b"original", b"edited", b"comparison", b"target",
                         b"pointer", b"home", b"search", b"query", b"selection", b"target",
-                    )
+                    ))
                     second = Mock(run=Path("second"))
-                    second.settle.side_effect = (
+                    self.write_sampled_frames(second, (
                         b"pointer", b"home", b"search", b"query", b"selection", b"target",
-                    )
+                    ))
                     guests = (first, second)
                     for guest in guests:
                         guest.process.poll.return_value = None
@@ -291,7 +312,7 @@ class ActivityReadbackTests(unittest.TestCase):
                         guest.stop.return_value = True
                         guest.boot_media.return_value = ["system", "data"]
                     scenario = Mock(steps=[], info={}, bundle=Path("fixed-bundle"),
-                                    output=Path("output"), data=Path("same-data"))
+                                    output=Path(scratch), data=Path("same-data"))
                     scenario.boot.side_effect = guests
                     failed = guests[boot - 1]
                     if failure == "wrong media":
@@ -309,9 +330,11 @@ class ActivityReadbackTests(unittest.TestCase):
                         error, message = FlowError, "did not stop cleanly"
                     else:
                         error, message = DataError, "original Data copy was replaced"
-                        scenario.verify_data_identity.side_effect = (
-                            [None] * (boot - 1) + [DataError(message)]
-                        )
+                        def stop_with_changed_data():
+                            scenario.verify_data_identity.side_effect = DataError(message)
+                            return True
+
+                        failed.stop.side_effect = stop_with_changed_data
 
                     with (
                         patch("run_main_image_scenarios.read_stopped_activity",
@@ -338,13 +361,13 @@ class ActivityReadbackTests(unittest.TestCase):
                 scenario.data.write_bytes(b"verified Data")
                 scenario.data_identity = scenario.data.stat()
                 guests = [Mock(run=root), Mock(run=root)]
-                guests[0].settle.side_effect = (
+                self.write_sampled_frames(guests[0], (
                     b"initial", b"original", b"edited", b"comparison", b"target",
                     b"pointer", b"home", b"search", b"query", b"selection", b"target",
-                )
-                guests[1].settle.side_effect = (
+                ))
+                self.write_sampled_frames(guests[1], (
                     b"pointer", b"home", b"search", b"query", b"selection", b"target",
-                )
+                ))
                 for guest in guests:
                     guest.process.poll.return_value = None
                     guest.stop.return_value = True
@@ -374,6 +397,67 @@ class ActivityReadbackTests(unittest.TestCase):
                 self.assertEqual(boot.call_count, replaced_boot)
                 self.assertNotIn("Activity reboot boot media", scenario.info)
                 fsck.assert_not_called()
+
+    def test_reboot_stops_activity_input_when_data_changes_during_home_wait(self):
+        from run_main_image_scenarios import Scenario, notes_activity_reboot
+
+        for changed_boot in (1, 2):
+            for wait in ("pending", "activity-selection"):
+                with self.subTest(boot=changed_boot, wait=wait), tempfile.TemporaryDirectory() as scratch:
+                    root = Path(scratch)
+                    output = root / "evidence"
+                    output.mkdir()
+                    scenario = Scenario(root, output, "en", run=root)
+                    scenario.data.write_bytes(b"original Data")
+                    scenario.data_identity = scenario.data.stat()
+                    first = Mock(run=root)
+                    second = Mock(run=root)
+                    state_at_replacement = []
+
+                    def state(guest):
+                        return (guest.keys.call_count, guest.click_pointer.call_count,
+                                len(scenario.steps), set(output.iterdir()))
+
+                    def configure(guest, boot):
+                        for_name = {
+                            "notes-target": b"edited",
+                            "notes-comparison": b"comparison",
+                            "activity-result": b"edited",
+                        }
+
+                        def settle(path, **_kwargs):
+                            name = path.stem if path.stem == "pending" else path.stem.split("-", 1)[1]
+                            if boot == changed_boot and name == wait:
+                                state_at_replacement.append(state(guest))
+                                scenario.data.rename(root / "original.raw")
+                                scenario.data.write_bytes(b"replacement Data")
+                            frame = for_name.get(name, name.encode())
+                            path.write_bytes(frame)
+                            return frame
+
+                        guest.settle.side_effect = settle
+                        guest.boot_media.return_value = ["system", "data"]
+                        guest.stop.return_value = True
+                        guest.process.poll.return_value = None
+
+                    configure(first, 1)
+                    configure(second, 2)
+                    reference = ActivityReference((b"owner",), "2", b"digest", 1, "12")
+                    with (
+                        patch.object(scenario, "boot", side_effect=(first, second)),
+                        patch.object(scenario, "register"),
+                        patch.object(scenario, "unlock"),
+                        patch.object(scenario, "try_start", return_value=True),
+                        patch("run_main_image_scenarios.read_stopped_activity",
+                              return_value=(reference, True)) as readback,
+                        self.assertRaisesRegex(DataError, "the original Data copy was replaced"),
+                    ):
+                        notes_activity_reboot(scenario)
+
+                    changed = (first, second)[changed_boot - 1]
+                    self.assertEqual(state_at_replacement, [state(changed)])
+                    self.assertEqual(readback.call_count, changed_boot - 1)
+                    changed.stop.assert_called_once_with()
 
     def test_reboot_receipt_requires_every_fixed_observation(self):
         from run_main_image_scenarios import main, notes_activity_observations

@@ -1752,14 +1752,27 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
 
     def stable(name: str, description: str) -> bytes:
         filename = f"{len(s.steps) + 1:02d}-{name}.png"
-        image = guest.settle(s.output / filename, require_stable=True)
+        capture = s.output / filename
+        if reboot:
+            s.verify_data_identity()
+            with tempfile.TemporaryDirectory(prefix="minagi-activity-", dir=s.output.resolve().parent) as scratch:
+                pending = Path(scratch) / filename
+                image = guest.settle(pending, require_stable=True)
+                s.verify_data_identity()
+                pending.replace(capture)
+        else:
+            image = guest.settle(capture, require_stable=True)
         s.steps.append({"step": description, "screen": filename,
                         "sha256": hashlib.sha256(image).hexdigest()})
         return image
 
     def open_from_activity() -> tuple[bytes, bytes]:
+        if reboot:
+            s.verify_data_identity()
         guest.move_pointer(*flow.DESKTOP_TILES["home"])
         guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        if reboot:
+            s.verify_data_identity()
         guest.click_pointer()
         stable("activity-home", "Opened Home")
         guest.keys("tab")
