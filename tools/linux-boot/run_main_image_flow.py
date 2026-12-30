@@ -586,10 +586,19 @@ class Flow:
     def opened_app(self, guest: Guest, app: str, name: str, step: str, *,
                    advance: bool = False, require_stable: bool = False) -> bytes:
         self.open_app(guest, app, advance=advance)
-        if app == "home" and self.home_notification_display:
+        observe_notification = app == "home" and self.home_notification_display
+        if observe_notification:
             guest.wait_for_home_notification(self.locale)
         stable = require_stable or self.pointer_launch or self.include_home
-        return self.shot(guest, name, step, require_stable=stable)
+        image = self.shot(guest, name, step, require_stable=stable)
+        if observe_notification:
+            try:
+                self.shot(guest, "home-notification", "Localized Home notification displayed",
+                          expected_ppm=lambda frame: has_home_notification(frame, self.locale))
+            finally:
+                # The ordinary PNG remains the baseline for the Home/Search round trip.
+                guest.last = image
+        return image
 
     def register_and_unlock(self, guest: Guest) -> None:
         guest.wait_for(REGISTRATION_READY, 120)

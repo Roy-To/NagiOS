@@ -387,26 +387,79 @@ class HomeInputTests(unittest.TestCase):
         self.assertTrue(runner.home_search_observed)
         self.assertEqual(runner.home_close_input, "escape")
 
-    def test_notification_mode_waits_for_home_only_before_capturing_its_open_frame(self):
+    def test_notification_witness_must_be_the_recognized_stable_frame(self):
+        def notification_frame(locale):
+            width, height = 320, 200
+            pixels = bytearray(width * height * 3)
+
+            def pixel(x, y, color):
+                start = (y * width + x) * 3
+                pixels[start:start + 3] = color
+
+            for y in range(176, 200):
+                pixel(319, y, bytes((28, 36, 46)))
+            for (top, ink), rows in zip(flow.HOME_NOTIFICATION_INK, flow.HOME_NOTIFICATION_ROWS[locale]):
+                for y, row in enumerate(rows, top):
+                    for x in range(4, 316):
+                        if row & (1 << (x - 4)):
+                            pixel(x, y, ink)
+            return b"P6\n320 200\n255\n" + pixels
+
+        for locale in ("en", "ja"):
+            correct = notification_frame(locale)
+            wrong = notification_frame("ja" if locale == "en" else "en")
+            for pointer in (False, True):
+                for stable in (correct, wrong):
+                    with self.subTest(locale=locale, pointer=pointer, expected=stable == correct), \
+                         tempfile.TemporaryDirectory() as directory:
+                        output = Path(directory)
+                        guest = Mock(run=output, last=b"desktop")
+                        guest.wait_for_home_notification.return_value = None
+                        runner = flow.Flow(Path("bundle"), output, locale, include_home=True,
+                                           pointer_launch=pointer, profile_settings=True,
+                                           home_notification_display=True)
+
+                        def settle(path, **options):
+                            if path.suffix == ".png":
+                                guest.last = b"home PNG"
+                                return guest.last
+                            frames = iter((correct, *([stable] * 25)))
+
+                            def screen(frame_path):
+                                frame = next(frames)
+                                frame_path.write_bytes(frame)
+                                return frame
+
+                            guest.screen = screen
+                            with patch.object(flow.time, "sleep"), \
+                                 patch.object(flow.time, "monotonic", side_effect=range(25)):
+                                return flow.Guest.settle(guest, path, **options)
+
+                        guest.settle.side_effect = settle
+                        evidence = output / "02-home-notification.ppm"
+                        with patch.object(runner, "open_app"):
+                            if stable != correct:
+                                with self.assertRaisesRegex(flow.FlowError, "screen did not settle"):
+                                    runner.opened_app(guest, "home", "home", "Home opened")
+                                self.assertFalse(evidence.exists())
+                                self.assertEqual(len(runner.steps), 1)
+                            else:
+                                self.assertEqual(runner.opened_app(guest, "home", "home", "Home opened"),
+                                                 b"home PNG")
+                                self.assertEqual(evidence.read_bytes(), stable)
+                                self.assertEqual(runner.steps[-1]["sha256"],
+                                                 flow.hashlib.sha256(stable).hexdigest())
+                        self.assertEqual(guest.last, b"home PNG")
+                        self.assertFalse((output / "evidence-frame.ppm").exists())
+
+    def test_notification_mode_does_not_change_other_application_screens(self):
         guest = Mock()
+        guest.settle.return_value = b"notes PNG"
         runner = flow.Flow(Path("bundle"), Path("report"), "ja", include_home=True,
                            profile_settings=True, home_notification_display=True)
-        order = Mock()
-        order.attach_mock(guest.wait_for_home_notification, "wait_for_notice")
-        order.shot.return_value = b"frame"
-        with patch.object(runner, "open_app", order.open_app), patch.object(runner, "shot", order.shot):
-            runner.opened_app(guest, "notes", "notes", "Notes opened")
-            self.assertEqual(
-                runner.opened_app(guest, "home", "home", "Home opened", advance=True),
-                b"frame",
-            )
-        self.assertEqual(order.mock_calls, [
-            call.open_app(guest, "notes", advance=False),
-            call.shot(guest, "notes", "Notes opened", require_stable=True),
-            call.open_app(guest, "home", advance=True),
-            call.wait_for_notice("ja"),
-            call.shot(guest, "home", "Home opened", require_stable=True),
-        ])
+        with patch.object(runner, "open_app"):
+            self.assertEqual(runner.opened_app(guest, "notes", "notes", "Notes opened"), b"notes PNG")
+        guest.settle.assert_called_once_with(Path("report/01-notes.png"), require_stable=True)
 
     def test_selected_search_result_requires_a_complete_and_unambiguous_focus_outline(self):
         width = 320
