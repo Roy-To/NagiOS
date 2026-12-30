@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nagi_identity_session::{
-    LiveStatus, LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
+    LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
 };
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 
+use super::linux_local_ai_session_check;
 use super::linux_mount_prerequisites::development_model::DevelopmentModelPayloads;
 use super::linux_x86_64_process::{LinuxProcessOs, LocalAiWorkerFiles};
 use super::{
@@ -68,12 +69,7 @@ impl LocalAiWorker {
         // invokes it with the C1 live effect already held.
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, LaunchFailure> {
-        let stop_requested = || {
-            cancelled()
-                || !current_session
-                    .try_live_snapshot()
-                    .is_ok_and(|snapshot| snapshot.status() == LiveStatus::Live)
-        };
+        let stop_requested = || linux_local_ai_session_check::stopped(current_session, &cancelled);
         let executable = ExecutablePayload::from_package_executable(media.executable())
             .map_err(|_| LaunchFailure::Executable)?;
         let (files, stream) = LocalAiWorkerFiles::from_verified_media(Arc::clone(&media))
