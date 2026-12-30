@@ -245,7 +245,7 @@ class LocalAiRunTests(unittest.TestCase):
         flow.opened_app.assert_called_once()
         guest.type.assert_called_once_with(local_ai.SYNTHETIC_QUESTION)
         self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("q",), ("ret",)])
-        self.assertTrue(result["body_stable"])
+        self.assertEqual(result, (answer + "\n").encode())
         for name, frame in (("question", question), ("pending", pending),
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
@@ -546,6 +546,9 @@ class LocalAiRunTests(unittest.TestCase):
         }
         cases = (
             ("complete", 5, ""),
+            ("healthy-append", 5, "guest stopped"),
+            ("replacement", 5, ""),
+            ("truncation", 5, ""),
             ("missing-count", None, ""),
             ("kernel-panic", 5, "Kernel panic - not syncing: synthetic"),
             ("pid1-failure", 5, "nagi-init: startup failed"),
@@ -563,11 +566,11 @@ class LocalAiRunTests(unittest.TestCase):
                     "owner=answer_written home_launch=2 attempt=1",
                 ]
 
+                observed = ("original boot trace\n"
+                            + "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)).encode()
+
                 def capture_home(_guest, _flow, path):
-                    (path / "serial.log").write_text(
-                        "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)
-                        + (final_line + "\n" if final_line else "")
-                    )
+                    (path / "serial.log").write_bytes(observed)
                     for name, frame in (
                         ("question", home_capture()),
                         ("pending", home_capture(body_x=15)),
@@ -575,6 +578,17 @@ class LocalAiRunTests(unittest.TestCase):
                         ("reply-stable", home_capture(body_x=16)),
                     ):
                         (path / f"{name}.ppm").write_bytes(frame)
+                    return observed
+
+                def stop_guest():
+                    final = observed
+                    if name == "replacement":
+                        final = observed.replace(b"original boot trace", b"replaced boot trace")
+                    elif name == "truncation":
+                        final = observed.removeprefix(b"original boot trace\n")
+                    if final_line:
+                        final += (final_line + "\n").encode()
+                    (output / "serial.log").write_bytes(final)
 
                 with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
                     local_ai, "DevelopmentGuest",
@@ -584,12 +598,19 @@ class LocalAiRunTests(unittest.TestCase):
                     local_ai, "require_boot_disks", return_value=["system", "data", "model"],
                 ), patch.object(local_ai, "record_home", side_effect=capture_home):
                     guest.return_value.process.returncode = 0
+                    guest.return_value.stop.side_effect = stop_guest
                     result = local_ai.run_recording(self.bundle, output, identity)
 
                 guest.return_value.stop.assert_called_once()
                 receipt = json.loads((output / "result.json").read_text())
                 self.assertEqual(receipt, result)
-                if final_line:
+                if name in {"replacement", "truncation"}:
+                    self.assertFalse(receipt["observations_complete"])
+                    self.assertIsNone(receipt["generated_tokens"])
+                    self.assertNotIn("recording", receipt)
+                    self.assertIn("final serial does not preserve", receipt["error"])
+                    continue
+                if final_line and name != "healthy-append":
                     self.assertFalse(receipt["observations_complete"])
                     self.assertFalse(receipt["formal_e4_accepted"])
                     self.assertIsNone(receipt["generated_tokens"])

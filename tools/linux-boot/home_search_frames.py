@@ -4,6 +4,7 @@ from functools import cache
 import hashlib
 from pathlib import Path
 import re
+import tempfile
 
 from home_search_fixture import (
     DIRECTORY, NOTE_TITLE, QUERY, SECOND_PROFILE_NOTE_TITLE, SECOND_PROFILE_QUERY,
@@ -240,9 +241,13 @@ def click_fixture_row(
         raise FlowError("expected visible Home Search row before moving the pointer")
     require_home_search_input_health(guest, "Home search row selection")
     guest.move_pointer(*initial[title])
-    settled = guest.settle(
-        capture, accept_unchanged=True, expected_frame=lambda frame: targets(frame) == initial,
-    )
-    require_home_search_input_health(guest, "Home search row selection")
-    guest.click_pointer()
+    # Scenario keeps the guest work area beside the uploaded evidence directory.
+    with tempfile.TemporaryDirectory(dir=guest.run) as scratch:
+        pending = Path(scratch) / capture.name
+        settled = guest.settle(
+            pending, accept_unchanged=True, expected_frame=lambda frame: targets(frame) == initial,
+        )
+        require_home_search_input_health(guest, "Home search row selection")
+        guest.click_pointer()
+        pending.replace(capture)
     return hashlib.sha256(settled).hexdigest()

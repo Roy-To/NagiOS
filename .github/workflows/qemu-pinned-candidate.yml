@@ -83,6 +83,10 @@ on:
         description: Run only the two-boot notification flow on one synthetic Data image
         default: false
         type: boolean
+      notification_dismissal_reboot:
+        description: Also boot the same notification Data a third time to verify its saved dismissal
+        default: false
+        type: boolean
       sdk_sample:
         description: Run the native SDK sample on a dedicated development image
         default: false
@@ -118,6 +122,7 @@ jobs:
       PACKAGE_BOOTSTRAP_INTERRUPT: ${{ inputs.package_bootstrap_interrupt }}
       PROFILE_SETTINGS: ${{ inputs.profile_settings }}
       NOTIFICATION_REBOOT: ${{ inputs.notification_reboot }}
+      NOTIFICATION_DISMISSAL_REBOOT: ${{ inputs.notification_dismissal_reboot }}
       SDK_SAMPLE: ${{ inputs.sdk_sample }}
       HOME_NOTIFICATION_DISPLAY: ${{ inputs.home_notification_display }}
       HOME_FOCUS_CYCLE: ${{ inputs.home_focus_cycle }}
@@ -141,6 +146,7 @@ jobs:
           [[ "$FILES_DELETE_CONFIRMATION" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
           [[ "$PACKAGE_BOOTSTRAP_RECOVERY" != true || "$PACKAGE_INVENTORY" == true ]] || exit 1
           [[ "$PROFILE_SETTINGS" != true || "$FIVE_APP_INPUT" == true ]] || exit 1
+          [[ "$NOTIFICATION_DISMISSAL_REBOOT" != true || "$NOTIFICATION_REBOOT" == true ]] || exit 1
           if [[ "$NOTIFICATION_REBOOT" == true ]]; then
             [[ "$FIVE_APP_INPUT" != true && "$FILES_MOVE" != true && "$PACKAGE_INVENTORY" != true ]] || exit 1
             [[ "$FILES_SEARCH_CONSENT" != true && "$PACKAGE_BOOTSTRAP_RECOVERY" != true && "$PROFILE_SETTINGS" != true ]] || exit 1
@@ -290,8 +296,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/flows/notification"
-          python3 -B tools/linux-boot/run_notification_reboot.py "$RUNNER_TEMP/bundle" \
-            "$RUNNER_TEMP/flows/notification/result.json" --source "$CANDIDATE"
+          runner=tools/linux-boot/run_notification_reboot.py
+          args=("$RUNNER_TEMP/bundle" "$RUNNER_TEMP/flows/notification/result.json" --source "$CANDIDATE")
+          if [[ "$NOTIFICATION_DISMISSAL_REBOOT" == true ]]; then
+            runner="$RUNNER_TEMP/candidate/$runner"
+            args+=(--verify-dismissal)
+          fi
+          python3 -B "$runner" "${args[@]}"
       - name: Interrupt and recover the first package index
         id: package_interrupt
         if: inputs.package_bootstrap_interrupt
@@ -499,6 +510,7 @@ jobs:
           if [[ "$HOME_REGISTRY_OPEN" == true ]]; then args+=(--home-registry-open); fi
           if [[ "$TERMINAL_INPUT" == true ]]; then args+=(--terminal-input); fi
           if [[ "$HOME_SEARCH" != none ]]; then args+=(--home-search "$HOME_SEARCH"); fi
+          if [[ "$NOTIFICATION_DISMISSAL_REBOOT" == true ]]; then args+=(--notification-dismissal-reboot); fi
           python3 -B tools/linux-boot/pinned_candidate_receipt.py complete "$RUNNER_TEMP/receipt" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --outcome "$outcome" \
             --bundle "$RUNNER_TEMP/bundle" --flows "$RUNNER_TEMP/flows" "${args[@]}"

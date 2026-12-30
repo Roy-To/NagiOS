@@ -1,6 +1,7 @@
 """Recognize fixed resource destinations in a development PPM capture."""
 
 import hashlib
+import tempfile
 from pathlib import Path
 
 from home_search_fixture import DIRECTORY, FILE_BODIES, FIRST_PAGE_FILE, NOTE_BODY, NOTE_TITLE, QUERY
@@ -72,6 +73,11 @@ def select_fixture_destination(
         raise FlowError("expected separate Home Search and destination captures")
     title, matches = FIXTURE_DESTINATIONS[role]
     before_digest = click_fixture_row(guest, before, locale, 2, 1, title)
-    settled = guest.settle(destination, expected_frame=lambda frame: matches(frame, locale))
-    require_home_search_input_health(guest, "Home search destination")
+    # The guest writes every sample. Keep them outside the uploaded evidence
+    # directory until the stable frame and final guest health checks pass.
+    with tempfile.TemporaryDirectory(dir=guest.run) as scratch:
+        pending = Path(scratch) / destination.name
+        settled = guest.settle(pending, expected_frame=lambda frame: matches(frame, locale))
+        require_home_search_input_health(guest, "Home search destination")
+        pending.replace(destination)
     return before_digest, hashlib.sha256(settled).hexdigest()
