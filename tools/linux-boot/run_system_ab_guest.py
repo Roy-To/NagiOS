@@ -57,17 +57,22 @@ def observe_guest(
             guest_argv(plan), cwd=directory, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
         )
+        forced_exit = False
         try:
             wait_for_ready(process, serial, timeout)
         finally:
-            if process.poll() is None:
+            exit_code = process.poll()
+            if exit_code is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=20)
+                    exit_code = process.wait(timeout=20)
                 except subprocess.TimeoutExpired:
+                    forced_exit = True
                     process.kill()
-                    process.wait(timeout=20)
+                    exit_code = process.wait(timeout=20)
     reject_startup_failure(serial.read_text(encoding="utf-8", errors="replace").split("\n"))
+    if forced_exit or exit_code != 0:
+        raise RuntimeError("System trial QEMU did not exit successfully after readiness")
     if commit_ready and plan.attempt is not None:
         return BootHealth(plan.bundle, plan.attempt)
     return None

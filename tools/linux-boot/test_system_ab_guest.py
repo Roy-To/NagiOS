@@ -1,4 +1,5 @@
 from pathlib import Path
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -33,6 +34,7 @@ class SystemABGuestTest(unittest.TestCase):
 
         process = Mock()
         process.poll.return_value = None
+        process.wait.return_value = 0
         with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
             result = observe_guest(self.plan, self.root / "new-boot")
             self.assertEqual(result, BootHealth(self.plan.bundle, self.plan.attempt))
@@ -80,6 +82,32 @@ class SystemABGuestTest(unittest.TestCase):
                         observe_guest(self.plan, directory)
                 process.terminate.assert_called_once_with()
                 process.wait.assert_called_once_with(timeout=20)
+
+    def test_unsuccessful_exit_after_readiness_prevents_health_confirmation(self):
+        for label, returncode, wait_results in (
+            ("natural", 7, []),
+            ("nonzero", None, [7]),
+            ("unknown", None, [None]),
+            ("forced", None, [TimeoutExpired("fixture", 20), 0]),
+        ):
+            with self.subTest(label=label):
+                directory = self.root / label
+                process = Mock()
+                process.poll.side_effect = [None, returncode]
+                process.wait.side_effect = wait_results
+
+                def launch(*_args, **_kwargs):
+                    (directory / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+                    return process
+
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    with self.assertRaisesRegex(RuntimeError, "QEMU did not exit successfully"):
+                        observe_guest(self.plan, directory)
+                if label == "natural":
+                    process.terminate.assert_not_called()
+                    process.wait.assert_not_called()
+                elif label == "forced":
+                    process.kill.assert_called_once_with()
 
     def test_exit_with_only_readiness_is_not_a_confirmed_boot(self):
         serial = self.root / "serial.log"
