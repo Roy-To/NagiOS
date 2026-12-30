@@ -8,6 +8,10 @@ from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_REA
 from system_ab_update import BootHealth, BootPlan
 
 
+class GuestStartupFailure(RuntimeError):
+    """PID 1 reported a startup failure in this boot's serial log."""
+
+
 def guest_argv(plan: BootPlan) -> list[str]:
     argv = qemu_argv(plan.system)
     qmp = argv.index("-qmp")
@@ -21,15 +25,17 @@ def guest_argv(plan: BootPlan) -> list[str]:
 def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError("System trial QEMU exited before readiness")
+        exited = process.poll() is not None
+        complete_lines = []
         if serial.exists():
             content = serial.read_text(encoding="utf-8", errors="replace")
-            complete_lines = content.split("\n")[:-1]
-            if any(marker in line for line in complete_lines for marker in FAILURE_MARKERS):
-                raise RuntimeError("System trial reported a Linux startup failure")
-            if any(line.rstrip("\r") in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
-                return
+            complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
+        if any(marker in line for line in complete_lines for marker in FAILURE_MARKERS):
+            raise GuestStartupFailure("System trial reported a Linux startup failure")
+        if exited:
+            raise RuntimeError("System trial QEMU exited before readiness")
+        if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
+            return
         time.sleep(0.2)
     raise TimeoutError("System trial did not report readiness before the deadline")
 

@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from run_system_ab_guest import DESKTOP_READY, guest_argv, observe_guest, wait_for_ready
+from run_system_ab_guest import (
+    DESKTOP_READY, GuestStartupFailure, guest_argv, observe_guest, wait_for_ready,
+)
 from system_ab_selection import Bundle
 from system_ab_update import BootHealth, BootPlan
 
@@ -46,3 +48,12 @@ class SystemABGuestTest(unittest.TestCase):
         process.poll.return_value = None
         with self.assertRaisesRegex(RuntimeError, "startup failure"):
             wait_for_ready(process, serial, timeout=1)
+
+    def test_exit_with_only_readiness_is_not_a_confirmed_boot(self):
+        serial = self.root / "serial.log"
+        serial.write_text(DESKTOP_READY + "\n", encoding="utf-8")
+        process = Mock()
+        process.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "QEMU exited before readiness") as caught:
+            wait_for_ready(process, serial, timeout=1)
+        self.assertNotIsInstance(caught.exception, GuestStartupFailure)

@@ -11,7 +11,7 @@ import subprocess
 from uuid import UUID
 
 from build_system_ab_pair import SystemPair, build_pair
-from run_system_ab_guest import observe_guest
+from run_system_ab_guest import GuestStartupFailure, observe_guest
 from system_ab_update import SystemUpdate
 
 
@@ -76,10 +76,18 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             if (plan.bundle.slot, plan.attempt is not None) != (slot, trial):
                 raise ValueError(f"unexpected System selection for {phase}")
             check_data(plan.data, f"before {phase}")
-            health = observe_guest(plan, output / phase, commit_ready=commit_ready)
+            outcome = "ready" if commit_ready else "readiness-withheld"
+            try:
+                health = observe_guest(plan, output / phase, commit_ready=commit_ready)
+            except GuestStartupFailure:
+                if commit_ready:
+                    raise
+                health = None
+                outcome = "startup-failed"
             check_data(plan.data, f"after {phase}")
             record = {
                 "phase": phase,
+                "outcome": outcome,
                 "slot": plan.bundle.slot,
                 "trial": plan.attempt is not None,
                 "system_receipt_sha256": plan.bundle.receipt_digest,

@@ -5,12 +5,13 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc, prepare_data_fixture
 from build_system_ab_pair import build_pair
 from main_image_evidence import BUNDLE_FILES, evidence
 from run_system_ab_flow import run_pair
+from run_system_ab_guest import wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
 from system_ab_update import BootHealth, SystemUpdate
@@ -143,6 +144,36 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertNotIn("synthetic_witness_sha256", initial)
         self.assertEqual([boot["synthetic_witness_sha256"] for boot in receipt["boots"][1:]],
                          receipt["synthetic_witness_sha256"])
+
+        failed_trial_data = self.root / "failed-trial-data.raw"
+        shutil.copyfile(pair.a / "data-template.raw", failed_trial_data)
+        observed_failure = self.root / "startup-failed.log"
+        observed_failure.write_text("nagi-init: startup failed\n", encoding="utf-8")
+        process = Mock()
+        process.poll.return_value = 1
+
+        def fail_first_trial(plan, directory, *, commit_ready):
+            if plan.attempt is not None and not commit_ready:
+                wait_for_ready(process, observed_failure, timeout=1)
+            return observe(plan, directory, commit_ready=commit_ready)
+
+        with patch("run_system_ab_flow.observe_guest", side_effect=fail_first_trial):
+            recovered = run_pair(replace(pair, data=failed_trial_data), self.root / "failed-trial-run")
+        self.assertEqual(recovered["slots"], ["A", "B", "A", "B", "B"])
+        self.assertEqual(recovered["boots"][1]["outcome"], "startup-failed")
+        self.assertEqual(recovered["synthetic_witness_sha256"], receipt["synthetic_witness_sha256"])
+        self.assertEqual(unconfirmed["outcome"], "readiness-withheld")
+
+        def fail_confirming_trial(plan, directory, *, commit_ready):
+            if plan.attempt is not None and commit_ready:
+                wait_for_ready(process, observed_failure, timeout=1)
+            return observe(plan, directory, commit_ready=commit_ready)
+
+        retry_data = self.root / "failed-retry-data.raw"
+        shutil.copyfile(pair.a / "data-template.raw", retry_data)
+        with patch("run_system_ab_flow.observe_guest", side_effect=fail_confirming_trial):
+            with self.assertRaisesRegex(RuntimeError, "startup failure"):
+                run_pair(replace(pair, data=retry_data), self.root / "failed-retry-run")
 
         def replace_data(plan, _directory, *, commit_ready):
             if plan.attempt is not None and commit_ready:

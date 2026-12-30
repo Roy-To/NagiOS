@@ -41,10 +41,12 @@ selection and Data writes stay independent.
 Host checks cover rejection before staging, interruption before the
 pending record is durable, stale health evidence, and reopen after a
 failed trial. The five-boot runner reaches the existing Linux registration or Desktop
-readiness marker. It withholds confirmation on the first B boot, then
-observes A, retries B explicitly and observes confirmed B on the next
-boot. The sanitized result records the selected System receipt digest
-and trial status per boot, the common Data filesystem UUID, and the
+readiness marker. The first B boot remains unconfirmed whether readiness
+is deliberately withheld or PID 1 reports a startup failure. The runner
+then observes A, retries B explicitly and observes confirmed B on the
+next boot. An unexplained QEMU exit or a timeout stops the run. The
+sanitized result records the selected System receipt digest, trial
+status and outcome per boot, the common Data filesystem UUID, and the
 digest of a host-created synthetic witness read after each subsequent
 boot. A whole-disk hash would also capture expected filesystem writes.
 
