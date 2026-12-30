@@ -33,6 +33,25 @@ def step_script(name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def yaml_block(text: str, heading: str) -> str:
+    lines = text.splitlines()
+    try:
+        start = lines.index(heading)
+    except ValueError as error:
+        raise AssertionError(f"missing YAML block: {heading}") from error
+    indent = len(heading) - len(heading.lstrip())
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def event_block(workflow: str, event: str) -> str:
+    return yaml_block(yaml_block(workflow, "on:"), f"  {event}:")
+
+
 class ChangeScopeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -111,6 +130,67 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertLess(CHANGE_SCOPE.index("Verify required repository files"), CHANGE_SCOPE.index("- id: scope"))
         self.assertIn("test_ci_change_scope.py", CHANGE_SCOPE)
         self.assertIn("shell: bash", CHANGE_SCOPE.split("name: Classify changed files", 1)[1])
+
+    def test_expensive_all_branch_pushes_are_limited_to_main(self) -> None:
+        workflow_dir = ROOT / ".github/workflows"
+        unrestricted = []
+        for path in sorted(workflow_dir.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            try:
+                push = event_block(text, "push")
+                event_block(text, "pull_request")
+            except AssertionError:
+                continue
+            if not re.search(r"(?m)^    (?:branches|tags):", push):
+                unrestricted.append(path.name)
+        self.assertEqual(unrestricted, [])
+
+        for name in ("ci.yml", "nagi-automation-core.yml", "qemu-release-smoke.yml"):
+            with self.subTest(workflow=name):
+                text = (workflow_dir / name).read_text(encoding="utf-8")
+                self.assertRegex(event_block(text, "push"), r"(?m)^    branches: \[main\]$")
+                self.assertNotRegex(event_block(text, "pull_request"), r"(?m)^    branches:")
+                self.assertIn("  workflow_dispatch:\n", yaml_block(text, "on:"))
+
+        for event in ("push", "pull_request"):
+            self.assertIn("paths-ignore:", event_block(WORKFLOW, event))
+            self.assertIn("- '.dev/workstreams/**/state.json'", event_block(WORKFLOW, event))
+
+    def test_pr_reruns_cancel_only_older_runs_for_the_same_pr(self) -> None:
+        workflow_dir = ROOT / ".github/workflows"
+        for name in ("ci.yml", "nagi-automation-core.yml", "qemu-release-smoke.yml"):
+            with self.subTest(workflow=name):
+                text = (workflow_dir / name).read_text(encoding="utf-8")
+                concurrency = yaml_block(text, "concurrency:")
+                self.assertIn(
+                    "group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}",
+                    concurrency,
+                )
+                self.assertIn(
+                    "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
+                    concurrency,
+                )
+
+        required_jobs = {
+            "ubuntu-host": "needs.change-scope.outputs.docs_only != 'true'",
+            "windows-launcher": "needs.change-scope.outputs.docs_only != 'true'",
+            "task24-release-dev-entry-gate": "needs.change-scope.outputs.docs_only != 'true'",
+        }
+        for job_name, condition in required_jobs.items():
+            with self.subTest(required_job=job_name):
+                job = yaml_block(WORKFLOW, f"  {job_name}:")
+                self.assertIn(f"if: {condition}", job)
+                if job_name == "task24-release-dev-entry-gate":
+                    continue
+                concurrency = yaml_block(job, "    concurrency:")
+                self.assertIn(
+                    "group: nagi-ci-" + job_name + "-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}",
+                    concurrency,
+                )
+                self.assertIn(
+                    "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}",
+                    concurrency,
+                )
 
     def test_required_documents_are_not_ignored_by_workflow_trigger(self) -> None:
         triggers = WORKFLOW.split("permissions:", 1)[0]

@@ -2,6 +2,7 @@ name: Automation Core host contract
 
 on:
   push:
+    branches: [main]
     paths:
       - 'crates/nagi-automation-core/**'
       - '.github/workflows/nagi-automation-core.yml'
@@ -12,6 +13,10 @@ on:
       - '.github/workflows/nagi-automation-core.yml'
       - 'rust-toolchain.toml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 permissions:
   contents: read
