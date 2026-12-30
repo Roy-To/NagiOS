@@ -121,6 +121,8 @@ pub fn compare_inventories(before: &Inventory, after: &Inventory) -> InventoryDi
 fn has_same_existing_gap(before: &ComponentRecord, after: &ComponentRecord) -> bool {
     before.origin == after.origin
         && before.local_path == after.local_path
+        && before.revision == after.revision
+        && (before.version != after.version || before.checksum == after.checksum)
         && missing_license_evidence(before)
 }
 
@@ -208,8 +210,12 @@ mod tests {
 
     #[test]
     fn a_unique_version_change_keeps_an_existing_missing_evidence_condition() {
-        let before = inventory(vec![component("1.0.0", None)]);
-        let after = inventory(vec![component("2.0.0", None)]);
+        let mut old = component("1.0.0", None);
+        old.checksum = Some("a".repeat(64));
+        let mut updated = component("2.0.0", None);
+        updated.checksum = Some("b".repeat(64));
+        let before = inventory(vec![old]);
+        let after = inventory(vec![updated]);
 
         let diff = compare_inventories(&before, &after);
 
@@ -242,6 +248,35 @@ mod tests {
         });
 
         assert_eq!(findings, [1, 1]);
+    }
+
+    #[test]
+    fn changing_a_source_pin_revision_reports_new_missing_evidence() {
+        let mut old = component("1.0.0", None);
+        old.package_type = "pinned-source".to_owned();
+        old.revision = Some("a".repeat(40));
+        let mut changed = old.clone();
+        changed.revision = Some("b".repeat(40));
+        let before = inventory(vec![old]);
+        let after = inventory(vec![changed]);
+
+        let diff = compare_inventories(&before, &after);
+
+        assert_eq!(diff.new_missing_license_conditions, after.components);
+    }
+
+    #[test]
+    fn a_changed_checksum_at_the_same_version_reports_new_missing_evidence() {
+        let mut old = component("1.0.0", None);
+        old.checksum = Some("a".repeat(64));
+        let mut changed = old.clone();
+        changed.checksum = Some("b".repeat(64));
+        let before = inventory(vec![old]);
+        let after = inventory(vec![changed]);
+
+        let diff = compare_inventories(&before, &after);
+
+        assert_eq!(diff.new_missing_license_conditions, after.components);
     }
 
     #[test]
