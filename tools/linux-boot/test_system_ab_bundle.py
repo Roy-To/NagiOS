@@ -129,6 +129,21 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertEqual(len(receipt["synthetic_witness_sha256"]), 4)
         self.assertEqual(len(set(receipt["synthetic_witness_sha256"])), 1)
 
+        self.assertFalse(receipt["release_accepted"])
+        initial, unconfirmed, recovered, healthy, stable = receipt["boots"]
+        self.assertEqual([boot["phase"] for boot in receipt["boots"]], [
+            "initial-a", "unconfirmed-b", "fallback-a", "healthy-b-retry", "confirmed-b",
+        ])
+        self.assertEqual([boot["trial"] for boot in receipt["boots"]],
+                         [False, True, False, True, False])
+        self.assertEqual(initial["system_receipt_sha256"], recovered["system_receipt_sha256"])
+        self.assertEqual(unconfirmed["system_receipt_sha256"], healthy["system_receipt_sha256"])
+        self.assertEqual(healthy["system_receipt_sha256"], stable["system_receipt_sha256"])
+        self.assertNotEqual(initial["system_receipt_sha256"], stable["system_receipt_sha256"])
+        self.assertNotIn("synthetic_witness_sha256", initial)
+        self.assertEqual([boot["synthetic_witness_sha256"] for boot in receipt["boots"][1:]],
+                         receipt["synthetic_witness_sha256"])
+
         def replace_data(plan, _directory, *, commit_ready):
             if plan.attempt is not None and commit_ready:
                 replacement = plan.data.with_suffix(".replacement")

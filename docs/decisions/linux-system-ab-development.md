@@ -40,12 +40,16 @@ selection and Data writes stay independent.
 
 Host checks cover rejection before staging, interruption before the
 pending record is durable, stale health evidence, and reopen after a
-failed trial. The Linux development run must observe A, reject or fail a
-B trial, reopen A, then explicitly retry B and confirm it. Read back the
-same Data filesystem UUID, Profile root, persisted object ID, revision
-and contents across those boots. Compare the Data records at each
-transition, including a write that should persist across rollback. A
-whole-disk hash would also capture expected filesystem writes.
+failed trial. The five-boot runner reaches the existing Linux registration or Desktop
+readiness marker. It withholds confirmation on the first B boot, then
+observes A, retries B explicitly and observes confirmed B on the next
+boot. The sanitized result records the selected System receipt digest
+and trial status per boot, the common Data filesystem UUID, and the
+digest of a host-created synthetic witness read after each subsequent
+boot. A whole-disk hash would also capture expected filesystem writes.
+
+Profile root, persisted object ID, revision and contents across rollback
+still require a separate guest application operation and readback.
 
 The development run uses test keys and synthetic Data. Product boot
 control, signed distribution, hardware recovery and compatibility

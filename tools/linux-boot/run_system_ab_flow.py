@@ -69,6 +69,8 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             raise ValueError("synthetic Data witness differs after boot")
         return hashlib.sha256(seen).hexdigest()
 
+    boots = []
+
     def boot(phase, slot, trial, commit_ready=True):
         def observe(plan):
             if (plan.bundle.slot, plan.attempt is not None) != (slot, trial):
@@ -76,8 +78,15 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             check_data(plan.data, f"before {phase}")
             health = observe_guest(plan, output / phase, commit_ready=commit_ready)
             check_data(plan.data, f"after {phase}")
+            record = {
+                "phase": phase,
+                "slot": plan.bundle.slot,
+                "trial": plan.attempt is not None,
+                "system_receipt_sha256": plan.bundle.receipt_digest,
+            }
             if phase != "initial-a":
-                witness_digest()
+                record["synthetic_witness_sha256"] = witness_digest()
+            boots.append(record)
             return health
 
         return update.run_boot(observe)
@@ -92,23 +101,21 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
 
     update.stage_update(pair.b, pair.b_identity)
     trial = boot("unconfirmed-b", "B", True, commit_ready=False)
-    persisted = [witness_digest()]
     fallback = boot("fallback-a", "A", False)
-    persisted.append(witness_digest())
     update.stage_update(pair.b, pair.b_identity)
     promoted = boot("healthy-b-retry", "B", True)
-    persisted.append(witness_digest())
     stable = boot("confirmed-b", "B", False)
-    persisted.append(witness_digest())
     if (initial.bundle != fallback.bundle or trial.bundle != promoted.bundle
             or promoted.bundle != stable.bundle or trial.attempt == promoted.attempt):
         raise ValueError("A/B transitions differ from the fixed staged System plans")
     return {
         "scope": "development_system_ab",
+        "release_accepted": False,
         "sources": [pair.a_identity["source"], pair.b_identity["source"]],
-        "slots": ["A", "B", "A", "B", "B"],
+        "slots": [record["slot"] for record in boots],
         "data_uuid": uuid,
-        "synthetic_witness_sha256": persisted,
+        "boots": boots,
+        "synthetic_witness_sha256": [record["synthetic_witness_sha256"] for record in boots[1:]],
     }
 
 
