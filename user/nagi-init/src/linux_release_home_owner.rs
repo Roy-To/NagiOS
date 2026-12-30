@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libnagi::launch::{GrantCheck, LaunchRecord};
-use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, LocalAiResult, OwnerEnd};
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_model::AppId;
@@ -134,6 +134,7 @@ fn serve<App: Copy, Session: LiveSession>(
         io.next_may_come = matches!(operation, HomeOperation::Search { .. });
         io.deadline = Instant::now() + ANSWER_LIMIT;
         let result = match operation {
+            HomeOperation::LocalAi(_) => HomeResult::LocalAi(LocalAiResult::Unavailable),
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
                 if owner.reply_to_open(&mut io, &mut end, Some(Destination::App(id)))? {
