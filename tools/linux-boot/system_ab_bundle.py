@@ -41,10 +41,13 @@ def verified_payload(record: bytes, domain: bytes, public_key: bytes) -> bytes:
 
 
 def verify_bundle(
-    directory: Path, identity: dict, public_key: bytes, expected_data_selection: bytes
+    directory: Path, identity: object, public_key: bytes, expected_data_selection: bytes
 ) -> str:
     """Require an independently pinned identity and return its selection digest."""
-    if evidence(directory, identity["source"]) != identity:
+    source = identity.get("source") if isinstance(identity, dict) else None
+    if not isinstance(source, str):
+        raise ValueError("invalid System identity source")
+    if evidence(directory, source) != identity:
         raise ValueError("bundle differs from the fixed System identity")
     _, records = _parse_newc_records(
         (directory / "initramfs.cpio").read_bytes(), retain_payloads={SYSTEM_ENTRY, DATA_ENTRY}
