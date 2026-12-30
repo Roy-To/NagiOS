@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC
 from notification_snapshot_receipt import (
@@ -271,6 +272,43 @@ class NotificationReceiptTest(unittest.TestCase):
             self.write_image(image, SCOPE, 5, "dismissed", identity_probe=True, ready_ids=(2, 3))
             with self.assertRaisesRegex(DataError, "witness"):
                 observe_development_boot(data, hashlib.sha256(bytes([3] * 16)).hexdigest(), boot=3)
+
+    @unittest.skipUnless(
+        all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
+    )
+    def test_stopped_readback_checks_the_opened_data_descriptor(self):
+        from notification_snapshot_receipt import read_data_tree
+
+        image = self.work / "data.raw"
+        original = self.work / "original.raw"
+        replacement = self.work / "same-content.raw"
+        digest = hashlib.sha256(NOTICE_ID).hexdigest()
+        self.write_image(image, SCOPE, 2, "active", identity_probe=True)
+
+        def read_after_replacement(path, **options):
+            image.rename(original)
+            replacement.rename(image)
+            return read_data_tree(path, **options)
+
+        readers = {
+            "specific notification": lambda data: observe(data, SCOPE, NOTICE_ID),
+            "development witness": lambda data: observe_development_boot(data, digest, boot=1),
+        }
+        for label, read in readers.items():
+            with self.subTest(reader=label), pin_notification_data(image) as data:
+                shutil.copyfile(image, replacement)
+                try:
+                    with (
+                        patch("notification_snapshot_receipt.read_data_tree", side_effect=read_after_replacement),
+                        patch("main_image_data.subprocess.run", wraps=subprocess.run) as filesystem,
+                        self.assertRaises(DataError),
+                    ):
+                        read(data)
+                    self.assertTrue(original.exists())
+                    filesystem.assert_not_called()
+                finally:
+                    if original.exists():
+                        original.replace(image)
 
     @unittest.skipUnless(
         all(shutil.which(name) for name in ("mke2fs", "e2fsck", "debugfs")), "requires ext4 tools"
