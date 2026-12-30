@@ -271,6 +271,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nagi-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nagi-desktop-surface-contract"
 version = "0.1.0"
 dependencies = [
@@ -306,6 +315,7 @@ dependencies = [
 name = "nagi-first-party-integration"
 version = "0.1.0"
 dependencies = [
+ "nagi-cli",
  "nagi-files",
  "nagi-history",
  "nagi-home-search",

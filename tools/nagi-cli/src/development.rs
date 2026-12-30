@@ -91,7 +91,7 @@ pub fn execute(args: &[String], root: &Path) -> Result<Vec<String>, CliError> {
         "diagnose" => diagnose(&args[1..], root),
         "help" | "--help" | "-h" if args.len() == 1 => Ok(vec![
             "Nagi development workflow".into(),
-            "Commands: dev status, dev resume, dev verify, dev diagnose --stage ID --exit-code N --log PATH [--artifact PATH] --output PATH".into(),
+            "Commands: dev status, dev resume, dev verify, dev diagnose --stage ID --exit-code N --log PATH [--artifact PATH] [--fingerprint PATH] --output PATH".into(),
         ]),
         _ => Err(usage_error()),
     }
@@ -99,7 +99,7 @@ pub fn execute(args: &[String], root: &Path) -> Result<Vec<String>, CliError> {
 
 fn usage_error() -> CliError {
     CliError::new(
-        "usage: nagi dev status|resume|verify | nagi dev diagnose --stage ID --exit-code N --log PATH [--log PATH] [--artifact PATH] [--failure-class CLASS] [--output PATH]",
+        "usage: nagi dev status|resume|verify | nagi dev diagnose --stage ID --exit-code N --log PATH [--log PATH] [--artifact PATH] [--fingerprint PATH] [--failure-class CLASS] [--output PATH]",
         EXIT_USAGE,
     )
 }
@@ -735,6 +735,7 @@ fn diagnose(args: &[String], root: &Path) -> Result<Vec<String>, CliError> {
     let mut declared_class: Option<String> = None;
     let mut logs = Vec::new();
     let mut artifacts = Vec::new();
+    let mut fingerprint = None;
     let mut output = None;
     let mut index = 0;
     while index < args.len() {
@@ -756,6 +757,7 @@ fn diagnose(args: &[String], root: &Path) -> Result<Vec<String>, CliError> {
             }
             "--log" => logs.push(value.clone()),
             "--artifact" => artifacts.push(value.clone()),
+            "--fingerprint" if fingerprint.is_none() => fingerprint = Some(value.clone()),
             "--output" if output.is_none() => output = Some(value.clone()),
             _ => return Err(usage_error()),
         }
@@ -774,6 +776,7 @@ fn diagnose(args: &[String], root: &Path) -> Result<Vec<String>, CliError> {
         declared_class.as_deref(),
         &logs,
         &artifacts,
+        fingerprint.as_deref(),
     )?;
     let bytes = serde_json::to_vec_pretty(&report)
         .map_err(|error| config_error(format!("cannot encode diagnostic report: {error}")))?;
@@ -842,7 +845,11 @@ fn build_diagnostic_report(
     declared_class: Option<&str>,
     log_paths: &[String],
     artifact_paths: &[String],
+    fingerprint_path: Option<&str>,
 ) -> Result<Value, CliError> {
+    let build_fingerprint = fingerprint_path
+        .map(|path| fingerprint::diagnostic_fingerprint_association(root, path))
+        .transpose()?;
     let mut log_reports = Vec::new();
     let mut errors = BTreeSet::new();
     let mut symbols = BTreeSet::new();
@@ -933,6 +940,7 @@ fn build_diagnostic_report(
         "schema_version": 1,
         "source_commit": source_commit,
         "source_worktree_dirty": source_worktree_dirty,
+        "build_fingerprint": build_fingerprint,
         "stage": stage,
         "process_exit_code": exit_code,
         "termination": termination_reason(exit_code, &combined),
@@ -1340,8 +1348,9 @@ impl EmptyFallback for String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_diagnostic_report, diagnose, inventory_log, is_rfc3339_datetime, load_registry,
-        load_state, sha256_file, sha256_hex, suggest_failure_class, validate_state, REGISTRY_PATH,
+        build_diagnostic_report, diagnose, execute_fingerprint_cli, inventory_log,
+        is_rfc3339_datetime, load_registry, load_state, sha256_file, sha256_hex,
+        suggest_failure_class, validate_state, REGISTRY_PATH,
     };
     use serde_json::json;
     use std::path::Path;
@@ -1783,6 +1792,7 @@ mod tests {
             Some("GRAPHICS"),
             &["build.log".into()],
             &["sample.img".into()],
+            None,
         )
         .expect("diagnostic report");
         assert_eq!(report["suggested_failure_class"], "GRAPHICS");
@@ -1801,6 +1811,120 @@ mod tests {
             sha256_hex(b"artifact")
         );
         std::fs::remove_dir_all(temp).expect("cleanup temp directory");
+    }
+
+    #[test]
+    fn diagnostic_report_associates_a_validated_build_fingerprint() {
+        let root = repo_root();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "nagi-diagnostic-fingerprint-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp).expect("create diagnostic test directory");
+        let fingerprint = temp.join("build-fingerprint.json");
+        let fingerprint_result = execute_fingerprint_cli(
+            &["--output".into(), fingerprint.display().to_string()],
+            &root,
+        );
+        assert_eq!(fingerprint_result.exit_code, 0, "{fingerprint_result:?}");
+        let fingerprint_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&fingerprint).expect("read generated fingerprint"),
+        )
+        .expect("parse generated fingerprint");
+        let log = temp.join("runtime.log");
+        let report = temp.join("diagnostics.json");
+        std::fs::write(&log, b"runtime failed\n").expect("write diagnostic input");
+
+        diagnose(
+            &[
+                "--stage".into(),
+                "runtime".into(),
+                "--exit-code".into(),
+                "4".into(),
+                "--log".into(),
+                log.display().to_string(),
+                "--fingerprint".into(),
+                fingerprint.display().to_string(),
+                "--output".into(),
+                report.display().to_string(),
+            ],
+            &root,
+        )
+        .expect("create diagnostic report");
+
+        let report_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).expect("read report"))
+                .expect("parse report");
+        assert_eq!(report_json["build_fingerprint"]["schema_version"], 1);
+        assert_eq!(
+            report_json["build_fingerprint"]["compatibility_digest_algorithm"],
+            fingerprint_json["compatibility"]["digest_algorithm"]
+        );
+        assert_eq!(
+            report_json["build_fingerprint"]["compatibility_digest"],
+            fingerprint_json["compatibility"]["digest"]
+        );
+        assert_eq!(
+            report_json["build_fingerprint"]["source_commit"],
+            fingerprint_json["compatibility"]["inputs"]["source"]["commit_sha"]
+        );
+        assert_eq!(
+            report_json["build_fingerprint"]["source_worktree_dirty"],
+            fingerprint_json["compatibility"]["inputs"]["source"]["dirty"]
+        );
+        assert_eq!(
+            report_json["build_fingerprint"]["artifact_count"],
+            fingerprint_json["artifacts"].as_array().unwrap().len()
+        );
+        let inventory_digest = report_json["build_fingerprint"]["artifact_inventory_digest"]
+            .as_str()
+            .expect("artifact inventory digest");
+        assert_eq!(inventory_digest.len(), 64);
+        assert!(inventory_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')));
+        assert!(!report_json
+            .to_string()
+            .contains(&fingerprint.display().to_string()));
+
+        let mut tampered_fingerprint = fingerprint_json.clone();
+        tampered_fingerprint["compatibility"]["digest"] = "0".repeat(64).into();
+        let tampered = temp.join("tampered-fingerprint.json");
+        std::fs::write(
+            &tampered,
+            serde_json::to_vec(&tampered_fingerprint).expect("encode tampered fingerprint"),
+        )
+        .expect("write tampered fingerprint");
+        let rejected_report = temp.join("rejected-diagnostics.json");
+        let error = diagnose(
+            &[
+                "--stage".into(),
+                "runtime".into(),
+                "--exit-code".into(),
+                "4".into(),
+                "--log".into(),
+                log.display().to_string(),
+                "--fingerprint".into(),
+                tampered.display().to_string(),
+                "--output".into(),
+                rejected_report.display().to_string(),
+            ],
+            &root,
+        )
+        .expect_err("tampered build fingerprint must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("compatibility digest does not match"),
+            "{error}"
+        );
+        assert!(!rejected_report.exists());
+
+        std::fs::remove_dir_all(temp).expect("cleanup diagnostic test directory");
     }
 
     #[test]
@@ -1831,6 +1955,8 @@ mod tests {
             serde_json::from_slice(&first_report).expect("valid diagnostic JSON");
         assert_eq!(report_json["process_exit_code"], 4);
         assert_eq!(report_json["source_commit"], serde_json::Value::Null);
+        assert!(report_json.get("build_fingerprint").is_some());
+        assert_eq!(report_json["build_fingerprint"], serde_json::Value::Null);
         assert_eq!(
             std::fs::read(&log).expect("read unchanged source log"),
             source_log

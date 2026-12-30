@@ -15,6 +15,9 @@ nagi-model = { path = "../../crates/nagi-model" }
 nagi-notes = { path = "../../user/nagi-notes" }
 nagi-ui = { path = "../../user/nagi-ui" }
 
+[dev-dependencies]
+nagi-cli = { path = "../../tools/nagi-cli" }
+
 [[bin]]
 name = "integrated-host-preview"
 path = "src/bin/integrated-host-preview.rs"

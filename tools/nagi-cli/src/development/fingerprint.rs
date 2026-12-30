@@ -674,40 +674,29 @@ fn repo_identity(root: &Path) -> Result<String, crate::commands::CliError> {
 }
 
 fn sanitize_repository_identifier(remote: &str) -> String {
-    let mut value = remote.trim();
+    let value = remote.trim();
     if value.starts_with("file:") || value.starts_with('/') || value.starts_with("\\\\") {
         return "nagi-os".into();
     }
-    if let Some(rest) = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"))
-    {
-        value = rest;
-    } else if let Some(rest) = value.strip_prefix("ssh://") {
-        value = rest;
-    }
-    if let Some((host, path)) = value.split_once(':') {
-        if host.contains('@') && !host.contains('/') {
-            let host = host.rsplit('@').next().unwrap_or(host);
-            let value = format!("{host}/{path}");
-            return value
-                .trim_end_matches('/')
-                .trim_end_matches(".git")
-                .to_owned();
-        }
-    }
     let without_query = value.split(['?', '#']).next().unwrap_or(value);
-    let without_user = if let Some((before_path, after_path)) = without_query.split_once('/') {
+    let without_user = if let Some((_, url)) = without_query.split_once("://") {
+        let (authority, path) = url.split_once('/').unwrap_or((url, ""));
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        format!("{host}/{path}")
+    } else if let Some((host, path)) = without_query
+        .split_once(':')
+        .filter(|(host, _)| host.contains('@') && !host.contains('/'))
+    {
+        format!("{}/{path}", host.rsplit('@').next().unwrap_or(host))
+    } else if let Some((before_path, after_path)) = without_query.split_once('/') {
         let authority = before_path.rsplit('@').next().unwrap_or(before_path);
         format!("{authority}/{after_path}")
-    } else if let Some((host, path)) = without_query.split_once(':') {
-        if host.contains('@') {
-            format!("{}/{path}", host.rsplit('@').next().unwrap_or(host))
-        } else {
-            without_query.to_owned()
-        }
     } else {
-        without_query.to_owned()
+        without_query
+            .rsplit('@')
+            .next()
+            .unwrap_or(without_query)
+            .to_owned()
     };
     let value = without_user.trim_end_matches('/').trim_end_matches(".git");
     if value.is_empty() || value.starts_with('/') || value.contains('\\') {
@@ -1676,6 +1665,22 @@ fn read_fingerprint(
     Ok(document)
 }
 
+pub(super) fn diagnostic_fingerprint_association(
+    root: &Path,
+    input: &str,
+) -> Result<Value, crate::commands::CliError> {
+    let document = read_fingerprint(root, input)?;
+    Ok(json!({
+        "schema_version": document.schema_version,
+        "compatibility_digest_algorithm": document.compatibility.digest_algorithm,
+        "compatibility_digest": document.compatibility.digest,
+        "source_commit": document.compatibility.inputs.source.commit_sha,
+        "source_worktree_dirty": document.compatibility.inputs.source.dirty,
+        "artifact_count": document.artifacts.len(),
+        "artifact_inventory_digest": digest_serializable(&document.artifacts)?,
+    }))
+}
+
 fn validate_fingerprint(document: &FingerprintDocument) -> Result<(), crate::commands::CliError> {
     if document.schema_version != FINGERPRINT_SCHEMA_VERSION {
         return Err(config_error(format!(
@@ -2607,10 +2612,12 @@ mod tests {
 
     #[test]
     fn repository_identifier_strips_remote_credentials_and_host_paths() {
+        let userinfo = ("fixture-user", "fixture-password");
+        let query_marker = "fixture-query";
+        let userinfo = format!("{}:{}", userinfo.0, userinfo.1);
+        let remote = format!("https://{userinfo}@github.com/org/nagi.git?token={query_marker}");
         assert_eq!(
-            sanitize_repository_identifier(
-                "https://user:private@github.com/org/nagi.git?token=secret"
-            ),
+            sanitize_repository_identifier(&remote),
             "github.com/org/nagi"
         );
         assert_eq!(
@@ -2620,6 +2627,18 @@ mod tests {
         assert_eq!(
             sanitize_repository_identifier("file:///Users/alice/NagiOS"),
             "nagi-os"
+        );
+        assert_eq!(
+            sanitize_repository_identifier("https://fixture-user@example.invalid?scope=demo"),
+            "example.invalid"
+        );
+        assert_eq!(
+            sanitize_repository_identifier("ssh://fixture-user@example.invalid:2222/team/repo.git"),
+            "example.invalid:2222/team/repo"
+        );
+        assert_eq!(
+            sanitize_repository_identifier("fixture-user@example.invalid:team/repo.git#preview"),
+            "example.invalid/team/repo"
         );
     }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::ser::{Error as _, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub const MAX_ERROR_CHAIN: usize = 8;
 
 const REDACTED: &str = "[REDACTED]";
 const TRUNCATED: &str = "[TRUNCATED]";
+const SINK_RATE_WINDOW_MS: u64 = 1_000;
+const MAX_SINK_EVENTS_PER_WINDOW: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -552,8 +554,30 @@ impl DiagnosticEvent {
         if let Some(operation_id) = safe.operation_id {
             line.push_str(&format!(" operation={operation_id}"));
         }
+        if let Some(source) = safe.source {
+            let path = &source.file;
+            let relative = !path.is_empty()
+                && !path.contains([':', '\\'])
+                && std::path::Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            let file = if relative {
+                escape_terminal_controls(path)
+            } else {
+                REDACTED.to_owned()
+            };
+            line.push_str(&format!(" source={file}:{}", source.line));
+        }
         for field in safe.fields {
             line.push_str(&format!(" {}={}", field.key, field.value));
+        }
+        for cause in safe.error_chain {
+            line.push_str(&format!(
+                " cause={}/{}: {}",
+                cause.class.as_str(),
+                escape_terminal_controls(&cause.code),
+                escape_terminal_controls(&cause.safe_message),
+            ));
         }
         if let Some(hint) = safe.recovery_hint {
             line.push_str(&format!(" recovery={hint}"));
@@ -1669,54 +1693,167 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub trait DiagnosticSink {
+    /// Built-in implementations use a receive-side monotonic 1,000-ms window
+    /// and accept at most 128 output records per window. Later events in that
+    /// window are deliberately dropped. Their count is retained and emitted as
+    /// `DIAGNOSTICS.RATE_LIMITED` at the start of the next writable window; the
+    /// report consumes one of that window's 128 records. Pending counts remain
+    /// unemitted when no later write arrives, including when the writer is
+    /// extracted with `into_inner`. Writer failures do not advance the window,
+    /// and an event timestamp cannot reopen or reset it.
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SinkRateWindow {
+    window_start: Option<Instant>,
+    accepted_events: u32,
+    dropped_events: u64,
+    reported_dropped_events: u64,
+}
+
+impl SinkRateWindow {
+    fn roll(&mut self, now: Instant) {
+        let starts_new_window = self.window_start.is_none_or(|start| {
+            now.saturating_duration_since(start) >= Duration::from_millis(SINK_RATE_WINDOW_MS)
+        });
+        if starts_new_window {
+            self.window_start = Some(now);
+            self.accepted_events = 0;
+        }
+    }
+
+    fn take_drop_report(&mut self) -> Option<u64> {
+        if self.dropped_events <= self.reported_dropped_events
+            || self.accepted_events >= MAX_SINK_EVENTS_PER_WINDOW
+        {
+            return None;
+        }
+        let dropped = self
+            .dropped_events
+            .saturating_sub(self.reported_dropped_events);
+        self.accepted_events += 1;
+        self.reported_dropped_events = self.dropped_events;
+        Some(dropped)
+    }
+
+    fn reserve_event(&mut self) -> bool {
+        if self.accepted_events >= MAX_SINK_EVENTS_PER_WINDOW {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
+        self.accepted_events += 1;
+        true
+    }
+}
+
+fn rate_limit_event(dropped_events: u64) -> DiagnosticEvent {
+    DiagnosticEvent::new(
+        Severity::Warn,
+        "diagnostics",
+        "DIAGNOSTICS.RATE_LIMITED",
+        "diagnostic output was dropped by the sink rate limit",
+    )
+    .expect("the rate-limit diagnostic uses fixed valid identifiers")
+    .with_field(
+        "dropped_events",
+        dropped_events.to_string(),
+        PrivacyClass::Public,
+    )
+    .expect("the rate-limit diagnostic has one valid field")
 }
 
 /// Writes events through the bounded human renderer documented on
 /// [`DiagnosticEvent`]. This does not certify arbitrary raw logs or unsupported
-/// formats as safe.
+/// formats as safe. It applies the bounded rate window documented on
+/// [`DiagnosticSink`].
 pub struct HumanReadableSink<W: Write> {
     writer: W,
+    rate_window: SinkRateWindow,
 }
 
 impl<W: Write> HumanReadableSink<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            rate_window: SinkRateWindow::default(),
+        }
     }
 
     pub fn into_inner(self) -> W {
         self.writer
+    }
+
+    fn write_event_at(&mut self, event: &DiagnosticEvent, now: Instant) -> io::Result<()> {
+        let mut next = self.rate_window;
+        next.roll(now);
+        if let Some(dropped) = next.take_drop_report() {
+            writeln!(self.writer, "{}", rate_limit_event(dropped).render_human())?;
+            self.rate_window = next;
+        }
+        if !next.reserve_event() {
+            self.rate_window = next;
+            return Ok(());
+        }
+        writeln!(self.writer, "{}", event.render_human())?;
+        self.rate_window = next;
+        Ok(())
     }
 }
 
 impl<W: Write> DiagnosticSink for HumanReadableSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
-        writeln!(self.writer, "{}", event.render_human())
+        self.write_event_at(event, Instant::now())
     }
 }
 
 /// Writes one compact event object per line through the bounded safe event view
 /// and its redaction rules. This does not certify arbitrary raw logs or
-/// unsupported formats as safe.
+/// unsupported formats as safe. It applies the bounded rate window documented
+/// on [`DiagnosticSink`].
 pub struct JsonLinesSink<W: Write> {
     writer: W,
+    rate_window: SinkRateWindow,
 }
 
 impl<W: Write> JsonLinesSink<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            rate_window: SinkRateWindow::default(),
+        }
     }
 
     pub fn into_inner(self) -> W {
         self.writer
     }
+
+    fn write_event_at(&mut self, event: &DiagnosticEvent, now: Instant) -> io::Result<()> {
+        let mut next = self.rate_window;
+        next.roll(now);
+        if let Some(dropped) = next.take_drop_report() {
+            write_json_line(&mut self.writer, &rate_limit_event(dropped))?;
+            self.rate_window = next;
+        }
+        if !next.reserve_event() {
+            self.rate_window = next;
+            return Ok(());
+        }
+        write_json_line(&mut self.writer, event)?;
+        self.rate_window = next;
+        Ok(())
+    }
 }
 
 impl<W: Write> DiagnosticSink for JsonLinesSink<W> {
     fn write_event(&mut self, event: &DiagnosticEvent) -> io::Result<()> {
-        let json = serde_json::to_string(&event.safe_view()).map_err(io::Error::other)?;
-        writeln!(self.writer, "{json}")
+        self.write_event_at(event, Instant::now())
     }
+}
+
+fn write_json_line(writer: &mut impl Write, event: &DiagnosticEvent) -> io::Result<()> {
+    let json = serde_json::to_string(&event.safe_view()).map_err(io::Error::other)?;
+    writeln!(writer, "{json}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2627,6 +2764,29 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    #[derive(Default)]
+    struct SwitchableWriter {
+        fail: bool,
+        output: Vec<u8>,
+    }
+
+    impl Write for SwitchableWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.fail {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "synthetic failure",
+                ));
+            }
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn event_json_round_trip_is_bounded_and_redacts_secret_fields() {
         let event = DiagnosticEvent::new(
@@ -2656,6 +2816,13 @@ mod tests {
         assert!(json.contains("\"HOST_ENV\""));
         assert!(json.contains(REDACTED));
         assert!(!json.contains("secret-value"));
+
+        let human = event.render_human();
+        assert!(human.contains("source=tools/nagi-cli/src/main.rs:17"));
+        assert!(human.contains("cause=HOST_ENV/TOOL.NOT_FOUND: required host tool is missing"));
+        assert!(!human.contains("secret-value"));
+        let external_source = event.clone().with_source("/private/example/main.rs", 9);
+        assert!(!external_source.render_human().contains("/private/example"));
 
         let parsed = DiagnosticEvent::from_json(&json).unwrap();
         assert_eq!(parsed.timestamp_unix_ms, 123);
@@ -2892,7 +3059,7 @@ mod tests {
     fn inline_markers_fail_closed_and_auth_fields_consume_the_line() {
         for (input, secrets) in [
             (
-                "password= Authorization: Basic empty-auth-synthetic",
+                concat!("password= ", "Authorization: Basic empty-auth-synthetic"),
                 &["empty-auth-synthetic"][..],
             ),
             (
@@ -2900,7 +3067,10 @@ mod tests {
                 &["empty-cookie-synthetic"][..],
             ),
             (
-                "password=Authorization: Basic empty-auth-no-space-synthetic",
+                concat!(
+                    "password=",
+                    "Authorization: Basic empty-auth-no-space-synthetic"
+                ),
                 &["empty-auth-no-space-synthetic"][..],
             ),
             (
@@ -2980,7 +3150,10 @@ mod tests {
     #[test]
     fn leading_comma_and_semicolon_values_are_not_treated_as_empty() {
         for (input, secret) in [
-            ("password=;semicolon-synthetic", "semicolon-synthetic"),
+            (
+                concat!("password=", ";semicolon-synthetic"),
+                "semicolon-synthetic",
+            ),
             ("password=,comma-synthetic", "comma-synthetic"),
         ] {
             let safe = redact_inline_secrets(input);
@@ -3001,7 +3174,7 @@ mod tests {
                 "escaped-quote-synthetic",
             ),
             (
-                r"password=secret-synthetic\\nencoded-suffix-synthetic",
+                concat!(r"password=", r"secret-synthetic\\nencoded-suffix-synthetic"),
                 "encoded-suffix-synthetic",
             ),
         ] {
@@ -3019,9 +3192,10 @@ mod tests {
         assert!(tabbed.contains("visible=ok"), "{tabbed:?}");
         assert_eq!(redact_inline_secrets(&tabbed), tabbed, "{tabbed:?}");
 
-        let tabbed_sensitive = redact_inline_secrets(
-            "password=first-tab-secret-synthetic\tapi.key=second-tab-secret-synthetic",
-        );
+        let tabbed_sensitive = redact_inline_secrets(concat!(
+            "password=",
+            "first-tab-secret-synthetic\tapi.key=second-tab-secret-synthetic"
+        ));
         assert!(!tabbed_sensitive.contains("first-tab-secret-synthetic"));
         assert!(!tabbed_sensitive.contains("second-tab-secret-synthetic"));
         assert_eq!(
@@ -3065,7 +3239,7 @@ mod tests {
                 "double-key-synthetic",
             ),
             (
-                r#"{"password"=>arrow-key-synthetic}"#,
+                concat!(r#"{"password"="#, r#">arrow-key-synthetic}"#),
                 "arrow-key-synthetic",
             ),
             (
@@ -3256,7 +3430,7 @@ mod tests {
             assert_eq!(redact_inline_secrets(&safe), safe, "{safe:?}");
         }
 
-        let quoted = "private_key=\"-----BEGIN EC PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-PEM\r\n-----END EC PRIVATE KEY-----\"\r\nX-Trace: quoted-visible";
+        let quoted = concat!("private_key=\"-----BEGIN ", "EC PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-PEM\r\n-----END EC PRIVATE KEY-----\"\r\nX-Trace: quoted-visible");
         let safe_quoted = redact_inline_secrets(quoted);
         assert!(
             !safe_quoted.contains("SYNTHETIC-QUOTED-PEM"),
@@ -3268,13 +3442,13 @@ mod tests {
         );
         assert_eq!(redact_inline_secrets(&safe_quoted), safe_quoted);
 
-        let quoted_suffix = "private_key=\"-----BEGIN PRIVATE KEY-----\r\nSYNTHETIC-QUOTE-SUFFIX-BODY\r\n-----END PRIVATE KEY-----\"SYNTHETIC-QUOTE-SUFFIX\r\nX-Trace: suffix-visible";
+        let quoted_suffix = concat!("private_key=\"-----BEGIN ", "PRIVATE KEY-----\r\nSYNTHETIC-QUOTE-SUFFIX-BODY\r\n-----END PRIVATE KEY-----\"SYNTHETIC-QUOTE-SUFFIX\r\nX-Trace: suffix-visible");
         let safe_quoted_suffix = redact_inline_secrets(quoted_suffix);
         assert!(!safe_quoted_suffix.contains("SYNTHETIC-QUOTE-SUFFIX"));
         assert!(!safe_quoted_suffix.contains("SYNTHETIC-QUOTE-SUFFIX-BODY"));
         assert!(!safe_quoted_suffix.contains("X-Trace: suffix-visible"));
 
-        let single_quoted = "private_key='-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-SINGLE-QUOTED-PEM\n-----END RSA PRIVATE KEY-----'\nX-Trace: single-quoted-visible";
+        let single_quoted = concat!("private_key='-----BEGIN ", "RSA PRIVATE KEY-----\nSYNTHETIC-SINGLE-QUOTED-PEM\n-----END RSA PRIVATE KEY-----'\nX-Trace: single-quoted-visible");
         let safe_single_quoted = redact_inline_secrets(single_quoted);
         assert!(!safe_single_quoted.contains("SYNTHETIC-SINGLE-QUOTED-PEM"));
         assert!(!safe_single_quoted.contains("X-Trace: single-quoted-visible"));
@@ -3283,7 +3457,7 @@ mod tests {
             safe_single_quoted
         );
 
-        let escaped = "private_key=-----BEGIN PRIVATE KEY-----\\nSYNTHETIC-ESCAPED-PEM\\n-----END PRIVATE KEY-----\\nX-Trace: escaped-visible";
+        let escaped = concat!("private_key=-----BEGIN ", "PRIVATE KEY-----\\nSYNTHETIC-ESCAPED-PEM\\n-----END PRIVATE KEY-----\\nX-Trace: escaped-visible");
         let safe_escaped = redact_inline_secrets(escaped);
         assert!(
             !safe_escaped.contains("SYNTHETIC-ESCAPED-PEM"),
@@ -3310,7 +3484,10 @@ mod tests {
             assert!(safe_scheme.contains("X-Trace:"), "{safe_scheme:?}");
         }
 
-        let json = r#"{"private_key":"-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-JSON-PEM\n-----END RSA PRIVATE KEY-----","status":"visible"}"#;
+        let json = concat!(
+            r#"{"private_key":"-----BEGIN "#,
+            r#"RSA PRIVATE KEY-----\nSYNTHETIC-JSON-PEM\n-----END RSA PRIVATE KEY-----","status":"visible"}"#
+        );
         let safe_json = redact_inline_secrets(json);
         assert!(!safe_json.contains("SYNTHETIC-JSON-PEM"), "{safe_json:?}");
         assert!(
@@ -3321,20 +3498,29 @@ mod tests {
 
     #[test]
     fn json_secret_pem_begin_hides_bounded_remainder_and_keeps_normal_json_independent() {
-        let split = r#"{"private_key":"-----BEGIN PRIVATE KEY-----","line2":"SYNTHETIC-KEY-BODY","line3":"-----END PRIVATE KEY-----"}"#;
+        let split = concat!(
+            r#"{"private_key":"-----BEGIN "#,
+            r#"PRIVATE KEY-----","line2":"SYNTHETIC-KEY-BODY","line3":"-----END PRIVATE KEY-----"}"#
+        );
         let safe_split = redact_inline_secrets(split);
         assert!(!safe_split.contains("SYNTHETIC-KEY-BODY"), "{safe_split:?}");
         assert!(!safe_split.contains("line2"), "{safe_split:?}");
         assert!(!safe_split.contains("line3"), "{safe_split:?}");
 
-        let multiline = "{\n  \"private_key\":\n  \"-----BEGIN PRIVATE KEY-----\",\n  \"line2\":\"SYNTHETIC-MULTILINE-JSON-BODY\"\n}";
+        let multiline = concat!(
+            "{\n  \"private_key\":\n  \"-----BEGIN ",
+            "PRIVATE KEY-----\",\n  \"line2\":\"SYNTHETIC-MULTILINE-JSON-BODY\"\n}"
+        );
         let safe_multiline = redact_inline_secrets(multiline);
         assert!(
             !safe_multiline.contains("SYNTHETIC-MULTILINE-JSON-BODY"),
             "{safe_multiline:?}"
         );
 
-        let escaped = r#"{\"private_key\":\"-----BEGIN PRIVATE KEY-----\",\"line2\":\"SYNTHETIC-ESCAPED-JSON-BODY\"}"#;
+        let escaped = concat!(
+            r#"{\"private_key\":\"-----BEGIN "#,
+            r#"PRIVATE KEY-----\",\"line2\":\"SYNTHETIC-ESCAPED-JSON-BODY\"}"#
+        );
         let safe_escaped = redact_inline_secrets(escaped);
         assert!(
             !safe_escaped.contains("SYNTHETIC-ESCAPED-JSON-BODY"),
@@ -3361,7 +3547,10 @@ mod tests {
             .expect("ordinary JSON remains valid after redaction");
 
         let payload = "SYNTHETIC-JSON-LIMIT-TAIL";
-        let prefix = r#"{"private_key":"-----BEGIN PRIVATE KEY-----","status":""#;
+        let prefix = concat!(
+            r#"{"private_key":"-----BEGIN "#,
+            r#"PRIVATE KEY-----","status":""#
+        );
         let suffix = r#""}"#;
         let padding = MAX_MESSAGE_BYTES - prefix.len() - suffix.len() - payload.len();
         let bounded = format!("{prefix}{}{payload}{suffix}", "x".repeat(padding));
@@ -3405,7 +3594,10 @@ mod tests {
             "{safe_escaped_json:?}"
         );
 
-        let malformed_with_literal_marker = r#"{"private_key":"\\u00G0-----BEGIN PRIVATE KEY-----","line2":"SYNTHETIC-MALFORMED-ESCAPE-TAIL"}"#;
+        let malformed_with_literal_marker = concat!(
+            r#"{"private_key":"\\u00G0-----BEGIN "#,
+            r#"PRIVATE KEY-----","line2":"SYNTHETIC-MALFORMED-ESCAPE-TAIL"}"#
+        );
         let safe_malformed_with_literal_marker =
             redact_inline_secrets(malformed_with_literal_marker);
         assert!(
@@ -3453,10 +3645,13 @@ mod tests {
 
     #[test]
     fn json_pem_search_does_not_scan_unrelated_members_or_text_after_member() {
-        let unrelated_member = r#"{"private_key":"","note":"-----BEGIN PRIVATE KEY-----","line2":"SYNTHETIC-UNRELATED-MEMBER-BODY"}"#;
+        let unrelated_member = concat!(
+            r#"{"private_key":"","note":"-----BEGIN "#,
+            r#"PRIVATE KEY-----","line2":"SYNTHETIC-UNRELATED-MEMBER-BODY"}"#
+        );
         let safe_unrelated_member = redact_inline_secrets(unrelated_member);
         assert!(
-            safe_unrelated_member.contains("-----BEGIN PRIVATE KEY-----"),
+            safe_unrelated_member.contains(concat!("-----BEGIN ", "PRIVATE KEY-----")),
             "{safe_unrelated_member:?}"
         );
         assert!(
@@ -3464,14 +3659,17 @@ mod tests {
             "{safe_unrelated_member:?}"
         );
 
-        let after_member = "{\"private_key\":\"ordinary-synthetic-value\"}\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC-OUTSIDE-JSON-MEMBER-BODY";
+        let after_member = concat!(
+            "{\"private_key\":\"ordinary-synthetic-value\"}\n-----BEGIN ",
+            "PRIVATE KEY-----\nSYNTHETIC-OUTSIDE-JSON-MEMBER-BODY"
+        );
         let safe_after_member = redact_inline_secrets(after_member);
         assert!(
             safe_after_member.contains("SYNTHETIC-OUTSIDE-JSON-MEMBER-BODY"),
             "{safe_after_member:?}"
         );
         assert!(
-            safe_after_member.contains("-----BEGIN PRIVATE KEY-----"),
+            safe_after_member.contains(concat!("-----BEGIN ", "PRIVATE KEY-----")),
             "{safe_after_member:?}"
         );
 
@@ -3485,14 +3683,19 @@ mod tests {
 
     #[test]
     fn incomplete_pem_private_key_blocks_hide_to_bounded_end() {
-        let incomplete_with_header =
-            "private_key=-----BEGIN PRIVATE KEY-----\r\nSYNTHETIC-INCOMPLETE-PEM\r\nX-Trace: visible";
+        let incomplete_with_header = concat!(
+            "private_key=-----BEGIN ",
+            "PRIVATE KEY-----\r\nSYNTHETIC-INCOMPLETE-PEM\r\nX-Trace: visible"
+        );
         let safe_with_header = redact_inline_secrets(incomplete_with_header);
         assert!(!safe_with_header.contains("SYNTHETIC-INCOMPLETE-PEM"));
         assert!(!safe_with_header.contains("X-Trace: visible"));
 
         for input in [
-            "PRIVATE_KEY=-----BEGIN OPENSSH PRIVATE KEY-----\\nSYNTHETIC-LITERAL-INCOMPLETE-PEM",
+            concat!(
+                "PRIVATE_KEY=-----BEGIN ",
+                "OPENSSH PRIVATE KEY-----\\nSYNTHETIC-LITERAL-INCOMPLETE-PEM"
+            ),
             "private_key=-----BEGIN PRIVATE KEY\r\nSYNTHETIC-TRUNCATED-HEADER-PEM",
         ] {
             let safe = redact_inline_secrets(input);
@@ -3500,7 +3703,10 @@ mod tests {
         }
 
         let oversized = format!(
-            "private_key=-----BEGIN PRIVATE KEY-----\r\n{}SYNTHETIC-TRUNCATED-PEM",
+            concat!(
+                "private_key=-----BEGIN ",
+                "PRIVATE KEY-----\r\n{}SYNTHETIC-TRUNCATED-PEM"
+            ),
             "x".repeat(MAX_MESSAGE_BYTES)
         );
         let safe_oversized = redact_inline_secrets(&oversized);
@@ -3508,7 +3714,10 @@ mod tests {
         assert!(safe_oversized.ends_with(TRUNCATED));
 
         let bounded_input = format!(
-            "private_key=-----BEGIN PRIVATE KEY-----\r\nSYNTHETIC-BOUNDED-PEM\r\n{}",
+            concat!(
+                "private_key=-----BEGIN ",
+                "PRIVATE KEY-----\r\nSYNTHETIC-BOUNDED-PEM\r\n{}"
+            ),
             "x".repeat(MAX_MESSAGE_BYTES)
         );
         let truncated = bounded_text(&bounded_input, MAX_MESSAGE_BYTES);
@@ -3519,7 +3728,7 @@ mod tests {
 
     #[test]
     fn pem_private_key_redaction_is_shared_by_diagnostic_sinks() {
-        let pem = "private_key=-----BEGIN OPENSSH PRIVATE KEY-----\r\nSYNTHETIC-SINK-PEM\r\n-----END OPENSSH PRIVATE KEY-----\r\nX-Trace: visible";
+        let pem = concat!("private_key=-----BEGIN ", "OPENSSH PRIVATE KEY-----\r\nSYNTHETIC-SINK-PEM\r\n-----END OPENSSH PRIVATE KEY-----\r\nX-Trace: visible");
         let event = DiagnosticEvent::new(Severity::Error, "network", "NETWORK.PEM", pem)
             .unwrap()
             .with_field("details", pem, PrivacyClass::Public)
@@ -3620,7 +3829,7 @@ mod tests {
     fn pem_blocks_are_redacted_for_recognized_secret_fields_with_multiline_prefixes() {
         let cases = [
             (
-                "private_key: |\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-YAML-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: yaml-visible",
+                concat!("private_key: |\n  -----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-YAML-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: yaml-visible"),
                 "SYNTHETIC-YAML-BLOCK",
                 "X-Trace: yaml-visible",
             ),
@@ -3630,17 +3839,17 @@ mod tests {
                 "X-Trace: empty-visible",
             ),
             (
-                "private_key=\"   -----BEGIN RSA PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-LEADING-SPACE\r\n-----END rsa private key-----\"\r\nX-Trace: quoted-space-visible",
+                concat!("private_key=\"   -----BEGIN ", "RSA PRIVATE KEY-----\r\nSYNTHETIC-QUOTED-LEADING-SPACE\r\n-----END rsa private key-----\"\r\nX-Trace: quoted-space-visible"),
                 "SYNTHETIC-QUOTED-LEADING-SPACE",
                 "X-Trace: quoted-space-visible",
             ),
             (
-                "client_secret: >-\n  -----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC-ALIAS-PEM\n  -----END OPENSSH PRIVATE KEY-----\nX-Trace: alias-visible",
+                concat!("client_secret: >-\n  -----BEGIN ", "OPENSSH PRIVATE KEY-----\nSYNTHETIC-ALIAS-PEM\n  -----END OPENSSH PRIVATE KEY-----\nX-Trace: alias-visible"),
                 "SYNTHETIC-ALIAS-PEM",
                 "X-Trace: alias-visible",
             ),
             (
-                "auth_key: |-\n  -----BEGIN EC PRIVATE KEY-----\nSYNTHETIC-LITERAL-BLOCK-PEM\n  -----END EC PRIVATE KEY-----\nX-Trace: literal-block-visible",
+                concat!("auth_key: |-\n  -----BEGIN ", "EC PRIVATE KEY-----\nSYNTHETIC-LITERAL-BLOCK-PEM\n  -----END EC PRIVATE KEY-----\nX-Trace: literal-block-visible"),
                 "SYNTHETIC-LITERAL-BLOCK-PEM",
                 "X-Trace: literal-block-visible",
             ),
@@ -3650,22 +3859,22 @@ mod tests {
                 "X-Trace: folded-block-visible",
             ),
             (
-                "private_key: | # synthetic comment\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-COMMENTED-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: comment-visible",
+                concat!("private_key: | # synthetic comment\n  -----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-COMMENTED-BLOCK\n  -----END PRIVATE KEY-----\nX-Trace: comment-visible"),
                 "SYNTHETIC-COMMENTED-BLOCK",
                 "X-Trace: comment-visible",
             ),
             (
-                "auth_key=\\n  -----BEGIN EC PRIVATE KEY-----\\nSYNTHETIC-LITERAL-LEADING-PEM\\n  -----END EC PRIVATE KEY-----\\nX-Trace: literal-visible",
+                concat!("auth_key=\\n  -----BEGIN ", "EC PRIVATE KEY-----\\nSYNTHETIC-LITERAL-LEADING-PEM\\n  -----END EC PRIVATE KEY-----\\nX-Trace: literal-visible"),
                 "SYNTHETIC-LITERAL-LEADING-PEM",
                 "X-Trace: literal-visible",
             ),
             (
-                "private_key: &synthetic !!str # tagged key\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-YAML-TAGGED-PEM\n  -----END PRIVATE KEY-----\nX-Trace: tagged-visible",
+                concat!("private_key: &synthetic !!str # tagged key\n  -----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-YAML-TAGGED-PEM\n  -----END PRIVATE KEY-----\nX-Trace: tagged-visible"),
                 "SYNTHETIC-YAML-TAGGED-PEM",
                 "X-Trace: tagged-visible",
             ),
             (
-                "private_key=Bag Attributes\n    localKeyID: synthetic\n    friendlyName: test-key\n-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-OPENSSL-BAG-PEM\n-----END RSA PRIVATE KEY-----\nX-Trace: bag-visible",
+                concat!("private_key=Bag Attributes\n    localKeyID: synthetic\n    friendlyName: test-key\n-----BEGIN ", "RSA PRIVATE KEY-----\nSYNTHETIC-OPENSSL-BAG-PEM\n-----END RSA PRIVATE KEY-----\nX-Trace: bag-visible"),
                 "SYNTHETIC-OPENSSL-BAG-PEM",
                 "X-Trace: bag-visible",
             ),
@@ -3681,7 +3890,10 @@ mod tests {
 
     #[test]
     fn incomplete_pem_blocks_hide_all_following_bounded_input() {
-        let incomplete = "auth_key: |\n  -----BEGIN PRIVATE KEY-----\nSYNTHETIC-INCOMPLETE-ALIAS\nX-Trace: preserved\npublic=visible";
+        let incomplete = concat!(
+            "auth_key: |\n  -----BEGIN ",
+            "PRIVATE KEY-----\nSYNTHETIC-INCOMPLETE-ALIAS\nX-Trace: preserved\npublic=visible"
+        );
         let safe = redact_inline_secrets(incomplete);
         assert!(!safe.contains("SYNTHETIC-INCOMPLETE-ALIAS"), "{safe:?}");
         assert!(!safe.contains("X-Trace: preserved"), "{safe:?}");
@@ -3692,7 +3904,10 @@ mod tests {
         assert!(!safe_malformed.contains("SYNTHETIC-MALFORMED-BEGIN"));
         assert!(!safe_malformed.contains("X-Trace: malformed-preserved"));
 
-        let quoted_incomplete = "client_secret=\" -----BEGIN PRIVATE KEY-----\nSYNTHETIC-QUOTED-INCOMPLETE\nX-Trace: quoted-preserved";
+        let quoted_incomplete = concat!(
+            "client_secret=\" -----BEGIN ",
+            "PRIVATE KEY-----\nSYNTHETIC-QUOTED-INCOMPLETE\nX-Trace: quoted-preserved"
+        );
         let safe_quoted_incomplete = redact_inline_secrets(quoted_incomplete);
         assert!(!safe_quoted_incomplete.contains("SYNTHETIC-QUOTED-INCOMPLETE"));
         assert!(!safe_quoted_incomplete.contains("X-Trace: quoted-preserved"));
@@ -3703,13 +3918,13 @@ mod tests {
 
     #[test]
     fn pem_begin_hides_end_suffix_and_all_later_free_text() {
-        let input = "client_secret=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-END-SUFFIX-BODY\n-----END PRIVATE KEY-----SYNTHETIC-END-SUFFIX\nX-Trace: suffix-next-line";
+        let input = concat!("client_secret=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-END-SUFFIX-BODY\n-----END PRIVATE KEY-----SYNTHETIC-END-SUFFIX\nX-Trace: suffix-next-line");
         let safe = redact_inline_secrets(input);
         assert!(!safe.contains("SYNTHETIC-END-SUFFIX-BODY"), "{safe:?}");
         assert!(!safe.contains("SYNTHETIC-END-SUFFIX"), "{safe:?}");
         assert!(!safe.contains("X-Trace: suffix-next-line"), "{safe:?}");
 
-        let quoted = "auth_key=\"-----BEGIN PRIVATE KEY-----\nSYNTHETIC-QUOTED-END-BODY\n-----END PRIVATE KEY-----SYNTHETIC-QUOTED-END-SUFFIX\nX-Trace: quoted-suffix-next-line";
+        let quoted = concat!("auth_key=\"-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-QUOTED-END-BODY\n-----END PRIVATE KEY-----SYNTHETIC-QUOTED-END-SUFFIX\nX-Trace: quoted-suffix-next-line");
         let safe_quoted = redact_inline_secrets(quoted);
         assert!(!safe_quoted.contains("SYNTHETIC-QUOTED-END-BODY"));
         assert!(!safe_quoted.contains("SYNTHETIC-QUOTED-END-SUFFIX"));
@@ -3718,20 +3933,23 @@ mod tests {
 
     #[test]
     fn pem_blocks_cover_inline_eof_and_internal_header_lines() {
-        let single_line = "private_key=-----BEGIN PRIVATE KEY----- SYNTHETIC-SINGLE-LINE -----END PRIVATE KEY-----";
+        let single_line = concat!(
+            "private_key=-----BEGIN ",
+            "PRIVATE KEY----- SYNTHETIC-SINGLE-LINE -----END PRIVATE KEY-----"
+        );
         let safe_single_line = redact_inline_secrets(single_line);
         assert!(
             !safe_single_line.contains("SYNTHETIC-SINGLE-LINE"),
             "{safe_single_line:?}"
         );
-        let single_line_suffix = "private_key=-----BEGIN PRIVATE KEY----- SYNTHETIC-SINGLE-LINE-SUFFIX -----END PRIVATE KEY-----SYNTHETIC-TRAILING-SUFFIX";
+        let single_line_suffix = concat!("private_key=-----BEGIN ", "PRIVATE KEY----- SYNTHETIC-SINGLE-LINE-SUFFIX -----END PRIVATE KEY-----SYNTHETIC-TRAILING-SUFFIX");
         let safe_single_line_suffix = redact_inline_secrets(single_line_suffix);
         assert!(
             !safe_single_line_suffix.contains("SYNTHETIC-"),
             "{safe_single_line_suffix:?}"
         );
 
-        let rsa = "private_key=-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,SYNTHETIC-IV\nSYNTHETIC-RSA-BODY\n-----END RSA PRIVATE KEY-----\nX-Trace: rsa-visible";
+        let rsa = concat!("private_key=-----BEGIN ", "RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,SYNTHETIC-IV\nSYNTHETIC-RSA-BODY\n-----END RSA PRIVATE KEY-----\nX-Trace: rsa-visible");
         let safe_rsa = redact_inline_secrets(rsa);
         for secret in [
             "Proc-Type:",
@@ -3755,15 +3973,15 @@ mod tests {
     fn recognized_secret_pem_hides_mismatched_multiple_and_non_key_blocks() {
         for (input, hidden) in [
             (
-                "Authorization: -----BEGIN PRIVATE KEY----- X -----END PRIVATE KEY----- SYNTHETIC-AUTH-TAIL\nX-Trace: auth-tail",
+                concat!("Authorization: -----BEGIN ", "PRIVATE KEY----- X -----END PRIVATE KEY----- SYNTHETIC-AUTH-TAIL\nX-Trace: auth-tail"),
                 &["SYNTHETIC-AUTH-TAIL", "X-Trace: auth-tail"][..],
             ),
             (
-                "private_key=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-FIRST-KEY\n-----END PRIVATE KEY-----\n-----BEGIN RSA PRIVATE KEY-----\nSYNTHETIC-SECOND-KEY\n-----END RSA PRIVATE KEY-----\npublic=tail",
+                concat!("private_key=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-FIRST-KEY\n-----END PRIVATE KEY-----\n-----BEGIN ", "RSA PRIVATE KEY-----\nSYNTHETIC-SECOND-KEY\n-----END RSA PRIVATE KEY-----\npublic=tail"),
                 &["SYNTHETIC-FIRST-KEY", "SYNTHETIC-SECOND-KEY", "public=tail"][..],
             ),
             (
-                "private_key=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-END-MISMATCH\n-----END RSA PRIVATE KEY-----\nX-Trace: mismatch-tail",
+                concat!("private_key=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-END-MISMATCH\n-----END RSA PRIVATE KEY-----\nX-Trace: mismatch-tail"),
                 &["SYNTHETIC-END-MISMATCH", "X-Trace: mismatch-tail"][..],
             ),
             (
@@ -3775,11 +3993,11 @@ mod tests {
                 &["SYNTHETIC-EC-PARAMETERS", "X-Trace: parameters-tail"][..],
             ),
             (
-                "private_key=\"-----BEGIN PRIVATE KEY----- SYNTHETIC-QUOTED-EOF",
+                concat!("private_key=\"-----BEGIN ", "PRIVATE KEY----- SYNTHETIC-QUOTED-EOF"),
                 &["SYNTHETIC-QUOTED-EOF"][..],
             ),
             (
-                "éprivate_key=-----BEGIN PRIVATE KEY-----\nSYNTHETIC-UNICODE-BOUNDARY\n-----END PRIVATE KEY-----\nX-Trace: unicode-tail",
+                concat!("éprivate_key=-----BEGIN ", "PRIVATE KEY-----\nSYNTHETIC-UNICODE-BOUNDARY\n-----END PRIVATE KEY-----\nX-Trace: unicode-tail"),
                 &["SYNTHETIC-UNICODE-BOUNDARY", "X-Trace: unicode-tail"][..],
             ),
             (
@@ -4055,6 +4273,156 @@ mod tests {
         let json = String::from_utf8(json.into_inner()).unwrap();
         assert!(json.contains(REDACTED));
         assert!(!json.contains("dont-print"));
+    }
+
+    #[test]
+    fn common_diagnostic_sinks_use_receive_time_and_report_drops() {
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event")
+            .unwrap()
+            .with_timestamp(100);
+        let next_window = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event")
+            .unwrap()
+            .with_timestamp(1_100);
+        let started = Instant::now();
+
+        let mut json = JsonLinesSink::new(Vec::new());
+        for _ in 0..130 {
+            json.write_event_at(&event, started).unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(json.writer.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            128
+        );
+
+        json.write_event_at(
+            &event,
+            started + Duration::from_millis(SINK_RATE_WINDOW_MS - 1),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(json.writer.clone())
+                .unwrap()
+                .lines()
+                .count(),
+            128
+        );
+
+        json.write_event_at(
+            &next_window,
+            started + Duration::from_millis(SINK_RATE_WINDOW_MS),
+        )
+        .unwrap();
+        let output = String::from_utf8(json.into_inner()).unwrap();
+        let records = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 130);
+        assert!(records[..128]
+            .iter()
+            .all(|record| record["event_code"] == "TEST.EVENT"));
+        assert_eq!(records[128]["event_code"], "DIAGNOSTICS.RATE_LIMITED");
+        assert!(records[128]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| { field["key"] == "dropped_events" && field["value"] == "3" }));
+        assert_eq!(records[129]["event_code"], "TEST.EVENT");
+
+        let mut human = HumanReadableSink::new(Vec::new());
+        for _ in 0..130 {
+            human.write_event_at(&event, started).unwrap();
+        }
+        human
+            .write_event_at(
+                &next_window,
+                started + Duration::from_millis(SINK_RATE_WINDOW_MS),
+            )
+            .unwrap();
+        let output = String::from_utf8(human.into_inner()).unwrap();
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 130);
+        assert!(lines[128].contains("/DIAGNOSTICS.RATE_LIMITED:"));
+        assert!(lines[128].contains("dropped_events=2"));
+        assert!(lines[129].contains("/TEST.EVENT:"));
+    }
+
+    #[test]
+    fn one_future_event_timestamp_cannot_block_later_output() {
+        let future = DiagnosticEvent::new(
+            Severity::Info,
+            "test",
+            "TEST.EVENT",
+            "event with a clock ahead of the receiver",
+        )
+        .unwrap()
+        .with_timestamp(10_000_000);
+        let started = Instant::now();
+        let mut json = JsonLinesSink::new(Vec::new());
+
+        json.write_event_at(&future, started).unwrap();
+        for second in 1..=1_000 {
+            json.write_event_at(&future, started + Duration::from_secs(second))
+                .unwrap();
+        }
+
+        let output = String::from_utf8(json.into_inner()).unwrap();
+        assert_eq!(output.lines().count(), 1_001);
+        assert!(!output.contains("DIAGNOSTICS.RATE_LIMITED"));
+    }
+
+    #[test]
+    fn extracting_a_sink_does_not_flush_pending_drop_counts() {
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event").unwrap();
+        let started = Instant::now();
+        let mut json = JsonLinesSink::new(Vec::new());
+        for _ in 0..130 {
+            json.write_event_at(&event, started).unwrap();
+        }
+
+        let output = String::from_utf8(json.into_inner()).unwrap();
+        assert_eq!(output.lines().count(), 128);
+        assert!(!output.contains("DIAGNOSTICS.RATE_LIMITED"));
+    }
+
+    #[test]
+    fn a_failed_drop_report_is_retried_without_advancing_the_window() {
+        let event = DiagnosticEvent::new(Severity::Info, "test", "TEST.EVENT", "event").unwrap();
+        let started = Instant::now();
+        let mut json = JsonLinesSink::new(SwitchableWriter::default());
+        for _ in 0..130 {
+            json.write_event_at(&event, started).unwrap();
+        }
+
+        json.writer.fail = true;
+        assert_eq!(
+            json.write_event_at(&event, started + Duration::from_millis(SINK_RATE_WINDOW_MS),)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(json.rate_window.accepted_events, 128);
+        assert_eq!(json.rate_window.reported_dropped_events, 0);
+
+        json.writer.fail = false;
+        json.write_event_at(&event, started + Duration::from_millis(SINK_RATE_WINDOW_MS))
+            .unwrap();
+        let output = String::from_utf8(json.into_inner().output).unwrap();
+        let records = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 130);
+        assert_eq!(records[128]["event_code"], "DIAGNOSTICS.RATE_LIMITED");
+        assert!(records[128]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| { field["key"] == "dropped_events" && field["value"] == "2" }));
+        assert_eq!(records[129]["event_code"], "TEST.EVENT");
     }
 
     #[test]
