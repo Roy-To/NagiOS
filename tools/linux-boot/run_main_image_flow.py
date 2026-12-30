@@ -983,7 +983,9 @@ class Flow:
         boot_media = {}
         try:
             if self.include_home:
-                preflight = input_acceptance_preflight(self.bundle, expected_source)
+                preflight = input_acceptance_preflight(
+                    self.bundle, expected_source, home_focus_cycle=self.home_focus_cycle,
+                )
                 identity = {key: preflight[key] for key in ("source", "artifacts")}
             else:
                 identity = evidence(self.bundle, expected_source)
@@ -992,11 +994,6 @@ class Flow:
                 build = json.loads((self.bundle / "build.json").read_text())
                 if build.get("home_notification_display") is not True:
                     raise FlowError("the pinned bundle does not enable Home notifications")
-                witness_enabled = build.get("home_focus_witness") is True
-                if self.home_focus_cycle != witness_enabled:
-                    raise FlowError("Home Focus cycle and development witness must be enabled together")
-                if self.home_focus_cycle and build.get("terminal_input") is True:
-                    raise FlowError("the Home focus cycle requires the standard five-app tile order")
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
             # Keep the original open so its inode cannot be recycled while
@@ -1102,11 +1099,8 @@ class Flow:
             for name in ("serial-boot1.log", "serial-boot2.log"):
                 serial = run / name
                 if serial.exists():
-                    if self.home_focus_cycle:
-                        (self.output / name).write_bytes(redact_focus_paint(serial.read_bytes()))
-                        serial.unlink()
-                    else:
-                        shutil.move(serial, self.output / name)
+                    (self.output / name).write_bytes(redact_focus_paint(serial.read_bytes()))
+                    serial.unlink()
             leaked = scrub_secret(self.output, self.password)
             if leaked:
                 result["passed"] = False

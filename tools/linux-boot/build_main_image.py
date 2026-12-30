@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boot_acceptance import _parse_newc_records  # noqa: E402
 from build_dev_service_cpio import _entry  # noqa: E402
 from development_local_ai_bundle import IMAGE_NAME, stage as stage_local_ai_media  # noqa: E402
-from main_image_evidence import PACKAGE_LOGIN_WITNESS  # noqa: E402
+from main_image_evidence import FOCUS_PAINT_MARKER, PACKAGE_LOGIN_WITNESS  # noqa: E402
 from system_verity_build_inputs import sha256_file  # noqa: E402
 from task24_release_gate import (  # noqa: E402
     EXPECTED_MARKERS, check_rustflags, validate_login_markers, validate_marker_counts,
@@ -247,7 +247,7 @@ def build_executables(
     has_notification_probe = b"NAGI_DEV_NOTIFICATION_REBOOT phase=" in elf
     if has_notification_probe != notification_reboot:
         raise RuntimeError("PID 1 notification probe does not match the pinned development mode")
-    has_home_focus = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256=" in elf
+    has_home_focus = FOCUS_PAINT_MARKER in elf
     if has_home_focus != home_focus_witness:
         raise RuntimeError("PID 1 Focus witness does not match the pinned development mode")
     has_package_pause = b"NAGI_DEV_PACKAGE_BOOTSTRAP staged_before_publish" in elf

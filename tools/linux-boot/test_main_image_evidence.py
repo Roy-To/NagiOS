@@ -11,12 +11,47 @@ from pathlib import Path
 
 from build_main_image import newc
 from main_image_evidence import (
-    BUNDLE_FILES, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
+    BUNDLE_FILES, FOCUS_PAINT_MARKER, PACKAGE_LOGIN_WITNESS, evidence, input_acceptance_preflight, require_guest_check,
     require_input_acceptance,
 )
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_home_focus_witness_requires_matching_init_manifest_and_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            source = "a" * 40
+            for linked, recorded, display, requested, rejected_mode in (
+                (False, False, True, False, None),
+                (True, True, True, True, None),
+                (True, False, True, False, "pinned init"),
+                (False, True, True, True, "pinned init"),
+                (True, True, False, True, "Home notification"),
+                (True, True, True, False, "enabled together"),
+                (False, False, True, True, "enabled together"),
+            ):
+                with self.subTest(linked=linked, recorded=recorded, display=display,
+                                  requested=requested):
+                    init = FOCUS_PAINT_MARKER if linked else b"init"
+                    build = {"source": source, "init": hashlib.sha256(init).hexdigest(),
+                             "home_notification_display": display}
+                    for name in BUNDLE_FILES:
+                        contents = (newc([("init", 0o100755, init)], {})
+                                    if name == "initramfs.cpio" else name.encode())
+                        (bundle / name).write_bytes(contents)
+                        build[name] = hashlib.sha256(contents).hexdigest()
+                    if recorded:
+                        build["home_focus_witness"] = True
+                    (bundle / "build.json").write_text(json.dumps(build))
+                    if rejected_mode:
+                        with self.assertRaisesRegex(ValueError, rejected_mode):
+                            evidence(bundle, source, home_focus_cycle=requested)
+                    else:
+                        self.assertEqual(
+                            evidence(bundle, source, home_focus_cycle=requested)["artifacts"]["init"],
+                            build["init"],
+                        )
+
     def test_login_witness_capability_matches_the_pinned_init(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)

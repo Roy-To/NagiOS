@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree
+from main_image_evidence import FOCUS_PAINT_MARKER
 
 
 EXT4_SUPERBLOCK_OFFSET = 1024
@@ -235,7 +236,6 @@ def _development_snapshot(data: PinnedNotificationData):
     return scope, revision, generation, records
 
 
-FOCUS_PAINT_MARKER = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256="
 MAX_FOCUS_SERIAL_WINDOW = 1024 * 1024
 
 

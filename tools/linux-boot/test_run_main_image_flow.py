@@ -686,6 +686,62 @@ class HomeInputTests(unittest.TestCase):
             self.assertFalse(result["passed"])
             self.assertIn("missing Home package", result["error"])
 
+    def test_ordinary_home_flow_rejects_a_focus_witness_before_guest_start(self):
+        from build_main_image import newc
+        from notification_snapshot_receipt import FOCUS_PAINT_MARKER
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            source = "a" * 40
+            build = {"source": source, "home_notification_display": True,
+                     "home_focus_witness": True,
+                     "init": flow.hashlib.sha256(FOCUS_PAINT_MARKER).hexdigest()}
+            for name in BUNDLE_FILES:
+                content = (newc([("init", 0o100755, FOCUS_PAINT_MARKER)], {})
+                           if name == "initramfs.cpio" else name.encode())
+                (bundle / name).write_bytes(content)
+                build[name] = flow.hashlib.sha256(content).hexdigest()
+            (bundle / "build.json").write_text(json.dumps(build))
+            runner = flow.Flow(bundle, bundle / "result", "ja", include_home=True,
+                               source=source, profile_settings=True)
+            with patch("main_image_evidence.system_app_packages",
+                       return_value={f"{app}.xapp" for app in INPUT_ACCEPTANCE_APPS}), \
+                 patch.object(flow, "Guest") as guest, \
+                 patch.object(runner, "first_boot", side_effect=flow.FlowError("unexpected guest")):
+                result = runner.run()
+            guest.assert_not_called()
+            self.assertFalse(result["passed"])
+            self.assertIn("enabled together", result["error"])
+            self.assertFalse((runner.output / "serial-boot1.log").exists())
+
+    def test_failed_ordinary_flow_still_redacts_exported_focus_markers(self):
+        from notification_snapshot_receipt import FOCUS_PAINT_MARKER
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            source = "a" * 40
+            template = b"synthetic Data"
+            (bundle / "data-template.raw").write_bytes(template)
+            identity = {"source": source, "artifacts": {
+                "data-template.raw": flow.hashlib.sha256(template).hexdigest(),
+            }}
+            runner = flow.Flow(bundle, bundle / "result", "ja", source=source)
+            logs = b"boot\r\n" + FOCUS_PAINT_MARKER + b"a" * 64 + b"\nordinary receipt\n"
+
+            def stop():
+                (runner.output / "run" / "serial-boot1.log").write_bytes(logs)
+
+            with patch.object(flow, "evidence", return_value=identity), \
+                 patch.object(flow, "Guest") as guest, \
+                 patch.object(runner, "first_boot", side_effect=flow.FlowError("synthetic failure")):
+                guest.return_value.stop.side_effect = stop
+                result = runner.run()
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["error"], "synthetic failure")
+            self.assertEqual((runner.output / "serial-boot1.log").read_bytes(),
+                             b"boot\r\nordinary receipt\n")
+            self.assertFalse((runner.output / "run" / "serial-boot1.log").exists())
+
 
 class SettingsInputEvidenceTests(unittest.TestCase):
     # Inner records emitted by the product Settings codec, in S4 envelopes.
