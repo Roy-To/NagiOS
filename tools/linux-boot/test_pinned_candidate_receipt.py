@@ -474,6 +474,49 @@ class PinnedReceiptTests(unittest.TestCase):
             })
             self.assertFalse(receipt["release_accepted"])
 
+    def test_notification_dismissal_requires_its_own_three_boot_evidence(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "notification_reboot": True, **pins}
+            begin(path, source, "2" * 40, 123, 1)
+            media = BOOT_MEDIA["keyboard"]
+            three_boots = {**media, "dismissal_reboot": ["system", "data"]}
+            flow = {
+                "scope": "development_notification_dismissal_reboot", "source": source,
+                "artifacts": pins, "passed": True, "release_accepted": False,
+                "same_owner": True, "read_after_reboot": True, "dismissal_saved": True,
+                "dismissed_after_reboot": True, "boot_media": three_boots,
+            }
+            with self.assertRaisesRegex(ValueError, "requires the notification reboot"):
+                complete(path, 123, 1, "success", build, {"notification": flow}, pins,
+                         include_home=True, notification_dismissal_reboot=True)
+            with self.assertRaisesRegex(ValueError, "notification reboot evidence"):
+                complete(path, 123, 1, "success", build, {"notification": flow}, pins,
+                         include_home=True, notification_reboot=True)
+            opts = dict(include_home=True, notification_reboot=True, notification_dismissal_reboot=True)
+            for bad in (
+                dict(flow, scope="development_notification_reboot"),
+                dict(flow, dismissed_after_reboot=1),
+                {k: v for k, v in flow.items() if k != "dismissed_after_reboot"},
+                dict(flow, boot_media=media),
+                dict(flow, boot_media={**three_boots, "dismissal_reboot": ["system"]}),
+                dict(flow, boot_media={**three_boots, "unexpected_boot": ["system", "data"]}),
+                dict(flow, boot_media={**three_boots, "initial_boot": ["system"]}),
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    complete(path, 123, 1, "success", build, {"notification": bad}, pins, **opts)
+                self.assertFalse((path / "completed.json").exists())
+            receipt = complete(path, 123, 1, "success", build, {"notification": flow}, pins, **opts)
+            self.assertEqual(receipt["scope"], "development_notification_dismissal_reboot")
+            self.assertEqual(receipt["boot_media"], three_boots)
+            self.assertEqual(receipt["guest_flows"], {"notification": True})
+            self.assertIs(receipt["notification_reboot"]["dismissed_after_reboot"], True)
+            self.assertFalse(receipt["release_accepted"])
+
     def test_package_interruption_completion_requires_the_cut_recovery_and_same_data(self):
         from main_image_evidence import BUNDLE_FILES
 

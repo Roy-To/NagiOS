@@ -49,9 +49,12 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
              home_focus_cycle=False,
              package_bootstrap_interrupt=False,
-             home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None):
+             home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None,
+             notification_dismissal_reboot=False):
     if home_focus_cycle and not home_notification_display:
         raise ValueError("Home Focus cycle requires Home notification display")
+    if notification_dismissal_reboot and not notification_reboot:
+        raise ValueError("dismissal readback requires the notification reboot mode")
     if home_search is not None and (home_search not in HOME_SEARCH_SCENARIOS or any((
             include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
             home_notification_display, package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
@@ -229,17 +232,27 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                    "guest_flows": {"notification": False}, "release_accepted": False}
         if success:
             flags = {"same_owner", "read_after_reboot", "dismissal_saved"}
+            scope = "development_notification_reboot"
+            if notification_dismissal_reboot:
+                flags.add("dismissed_after_reboot")
+                scope = "development_notification_dismissal_reboot"
             expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
             if (not verified or build.get("notification_reboot") is not True
                     or set(flows) != {"notification"} or not isinstance(result, dict)
-                    or set(result) != expected or result["scope"] != "development_notification_reboot"
+                    or set(result) != expected or result["scope"] != scope
                     or result["passed"] is not True or result["release_accepted"] is not False
                     or any(result[flag] is not True for flag in flags)):
                 raise ValueError("successful run lacks matching notification reboot evidence")
             require_fixed_guest_identity(result, identity)
-            require_boot_media(result["boot_media"])
-            receipt.update(scope=result["scope"], guest_flows={"notification": True},
-                           boot_media=result["boot_media"],
+            media = result["boot_media"]
+            if notification_dismissal_reboot:
+                if not isinstance(media, dict) or media.get("dismissal_reboot") != ["system", "data"]:
+                    raise ValueError("expected System and Data boot media on the dismissal reboot")
+                require_boot_media({boot: disks for boot, disks in media.items() if boot != "dismissal_reboot"})
+            else:
+                require_boot_media(media)
+            receipt.update(scope=scope, guest_flows={"notification": True},
+                           boot_media=media,
                            notification_reboot={flag: result[flag] for flag in sorted(flags)})
         write(directory / "completed.json", receipt)
         return receipt
@@ -358,6 +371,7 @@ def main():
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
     finish.add_argument("--profile-settings", action="store_true")
     finish.add_argument("--notification-reboot", action="store_true")
+    finish.add_argument("--notification-dismissal-reboot", action="store_true")
     finish.add_argument("--home-notification-display", action="store_true")
     finish.add_argument("--home-focus-cycle", action="store_true")
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
@@ -415,6 +429,7 @@ def main():
                  package_inventory=args.package_inventory,
                  bootstrap_recovery=args.package_bootstrap_recovery,
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
+                 notification_dismissal_reboot=args.notification_dismissal_reboot,
                  home_notification_display=args.home_notification_display,
                  home_focus_cycle=args.home_focus_cycle,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,

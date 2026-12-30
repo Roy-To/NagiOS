@@ -14,7 +14,7 @@ import os
 import re
 import stat
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
 from typing import BinaryIO
@@ -64,6 +64,7 @@ class _Observation:
     generation: int
     state: tuple[str, str]
     stable_fields: str
+    other_ready_ids: frozenset[bytes] = frozenset()
 
 
 def _identity(path: Path, kind) -> tuple[int, int]:
@@ -113,10 +114,14 @@ class PinnedNotificationData:
 
 
 @contextmanager
-def pin_notification_data(image: Path):
+def pin_notification_data(image: Path, *, expected_template_sha256: str | None = None):
     """Hold the original image open across boot and reboot so its inode cannot be recycled."""
     with _open_image(image) as stream:
         pinned = PinnedNotificationData(image, stream)
+        if expected_template_sha256 is not None:
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected_template_sha256:
+                raise DataError("notification Data copy differs from the verified template")
         pinned.verify()
         yield pinned
         pinned.verify()
@@ -302,15 +307,15 @@ def _require_active_focus_notice(records: list[dict], digest: str) -> None:
         raise DataError("unexpected saved Home Focus readiness state")
 
 
-def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
+def observe_development_boot(data: PinnedNotificationData, digest: str, *, boot: int) -> _Observation:
     """Join the private guest witness with the only synthetic Profile reservation."""
     if not re.fullmatch(r"[a-f0-9]{64}", digest):
         raise DataError("invalid notification guest witness")
     ((scope, revision, generation, records),) = _development_snapshots(data, 1).values()
-    if len(records) != (2 if reboot else 1):
+    if len(records) != boot:
         raise DataError("unexpected number of Identity readiness notifications")
     matching = []
-    other = []
+    other_ready_ids = set()
     ids = set()
     for row in records:
         if (not isinstance(row, dict) or set(row) != RECORD_FIELDS
@@ -327,19 +332,29 @@ def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboo
         ids.add(notice)
         if hashlib.sha256(notice).hexdigest() == digest:
             matching.append(notice)
-        else:
-            other.append((row["lifecycle"], row["read_state"]))
-    if (len(matching) != 1 or other != ([("active", "unread")] if reboot else [])):
+        elif (row["lifecycle"], row["read_state"]) == ("active", "unread"):
+            other_ready_ids.add(notice)
+    if len(matching) != 1 or len(other_ready_ids) != boot - 1:
         raise DataError("the readiness notification records do not match the witness")
-    return _record_observation(data, scope, matching[0], revision, generation, records)
+    observation = _record_observation(data, scope, matching[0], revision, generation, records)
+    if boot == 1 and observation.state != ("active", "read"):
+        raise DataError("the initial boot must leave the notification active and read")
+    return replace(observation, other_ready_ids=frozenset(other_ready_ids))
+
+
+def _same_owner(before: _Observation, after: _Observation) -> bool:
+    return (
+        after.data_pin is before.data_pin
+        and after.scope == before.scope
+        and after.notification_id == before.notification_id
+        and after.stable_fields == before.stable_fields
+    )
 
 
 def verify_development_reboot(before: _Observation, after: _Observation) -> dict:
     """Verify the same notice and two expected writes on the second authenticated boot."""
     before.data_pin.verify()
-    if (after.data_pin is not before.data_pin or after.scope != before.scope
-            or after.notification_id != before.notification_id
-            or after.stable_fields != before.stable_fields):
+    if not _same_owner(before, after):
         raise DataError("notification did not come from the same Data, Profile and reservation")
     # On boot two, READY publishes a new unread notice and the probe then
     # queries and dismisses the matching old read notice.
@@ -349,19 +364,25 @@ def verify_development_reboot(before: _Observation, after: _Observation) -> dict
     return {"same_owner": True, "read_after_reboot": True, "dismissal_saved": True}
 
 
+def verify_dismissal_reboot(first: _Observation, second: _Observation, third: _Observation) -> dict:
+    """Require a third boot that retained the original dismissal without another mutation."""
+    observed = verify_development_reboot(first, second)
+    if not _same_owner(second, third):
+        raise DataError("notification did not come from the same Data, Profile and reservation")
+    # The third boot reads the prior dismissal. Only its new READY notice is written.
+    if (third.state != second.state or third.revision != second.revision + 1
+            or third.generation != second.generation + 1
+            or not second.other_ready_ids < third.other_ready_ids
+            or len(third.other_ready_ids) != len(second.other_ready_ids) + 1):
+        raise DataError("unexpected dismissal readback or READY write after reboot")
+    return {**observed, "dismissed_after_reboot": True}
+
+
 def verify_reboot(before: _Observation, reopened: _Observation, dismissed: _Observation) -> dict:
     """Return publishable observations only after checking private identity and state."""
     before.data_pin.verify()
 
-    def same_owner(other: _Observation) -> bool:
-        return (
-            other.data_pin is before.data_pin
-            and other.scope == before.scope
-            and other.notification_id == before.notification_id
-            and other.stable_fields == before.stable_fields
-        )
-
-    if not all(map(same_owner, (reopened, dismissed))):
+    if not (_same_owner(before, reopened) and _same_owner(before, dismissed)):
         raise DataError("notification did not come from the same Data, Profile and reservation")
     if (before.state != ("active", "read") or reopened.state != before.state
             or (reopened.revision, reopened.generation) != (before.revision, before.generation)
