@@ -15,6 +15,60 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_home_focus_completion_requires_the_witness_and_all_four_route_results(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, "home_notification_display": True,
+                     "home_focus_witness": True, **pins}
+            flags = {"include_home": True, "profile_settings": True,
+                     "home_notification_display": True, "home_focus_cycle": True}
+            begin(directory, source, "2" * 40, 101, 1)
+            flows = {}
+            for locale, language in (("en", "en-US"), ("ja", "ja-JP")):
+                settings = {"language": language, "notifications": True, "model": "standard",
+                            "theme": "dark", "revision": 4, "same_data_reboot": True}
+                flows[locale] = {
+                    "scope": "development_guest_input", "passed": True, "locale": locale,
+                    "source": source, "artifacts": pins, "boot_media": BOOT_MEDIA,
+                    "home_close_inputs": dict.fromkeys(BOOT_MEDIA, "escape"),
+                    "criteria": {app: {route: dict.fromkeys(("opened", "acted", "returned"), True)
+                                       for route in BOOT_MEDIA} for app in INPUT_ACCEPTANCE_APPS},
+                    "profile_settings": dict.fromkeys(BOOT_MEDIA, settings),
+                    "home_notification_display": dict.fromkeys(BOOT_MEDIA, True),
+                    "home_focus_cycle": dict.fromkeys(BOOT_MEDIA, True),
+                    "private_marker": "synthetic marker omitted by projection",
+                }
+
+            # Existing ordinary completion accepted this witness build without
+            # checking that any of the Focus observations were recorded.
+            with self.assertRaisesRegex(ValueError, "Home Focus witness"):
+                complete(directory, 101, 1, "success", build, flows, pins,
+                         include_home=True, profile_settings=True, home_notification_display=True)
+            with self.assertRaisesRegex(ValueError, "Home Focus witness"):
+                complete(directory, 101, 1, "success", {**build, "home_focus_witness": False},
+                         flows, pins, **flags)
+            with self.assertRaisesRegex(ValueError, "Home Focus cycle"):
+                complete(directory, 101, 1, "success", build, flows, pins,
+                         **{**flags, "home_notification_display": False})
+            for locale in flows:
+                for invalid in (None, {"keyboard": True}, {"pointer": True}, True,
+                                {"keyboard": True, "pointer": 1},
+                                {"keyboard": True, "pointer": True, "private": "omit"}):
+                    with self.subTest(locale=locale, invalid=invalid), self.assertRaises(ValueError):
+                        bad = {**flows, locale: {**flows[locale], "home_focus_cycle": invalid}}
+                        complete(directory, 101, 1, "success", build, bad, pins, **flags)
+            self.assertFalse((directory / "completed.json").exists())
+            receipt = complete(directory, 101, 1, "success", build, flows, pins, **flags)
+            self.assertEqual(receipt["home_focus_cycle"], {
+                locale: dict.fromkeys(BOOT_MEDIA, True) for locale in flows
+            })
+            self.assertFalse(receipt["release_accepted"])
+            self.assertNotIn("private_marker", json.dumps(receipt))
+
     def test_home_search_completion_requires_the_selected_scenario_and_matching_digests(self):
         from main_image_evidence import BUNDLE_FILES
         from run_main_image_scenarios import HOME_PUBLIC_CHECKS
