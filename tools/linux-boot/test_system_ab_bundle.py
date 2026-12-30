@@ -253,6 +253,31 @@ class SystemABBundleTest(unittest.TestCase):
             self.assertEqual(fallback.bundle.slot, "A")
             self.assertIsNone(fallback.journal_attempt)
 
+        seen.clear()
+        omit_retry = False
+        journal_data = self.root / "missing-confirmed-journal.raw"
+        shutil.copyfile(pair.a / "data-template.raw", journal_data)
+        output = self.root / "missing-confirmed-journal"
+        select_boot = SystemUpdate._select_boot
+
+        def omit_confirmed_journal(update, state):
+            plan = select_boot(update, state)
+            if plan.bundle.slot == "B" and plan.attempt is None:
+                return replace(plan, journal_attempt=None)
+            return plan
+
+        with (
+            patch.object(SystemUpdate, "_select_boot", autospec=True,
+                         side_effect=omit_confirmed_journal),
+            patch("run_system_ab_flow.observe_guest", side_effect=simulated_observer),
+        ):
+            with self.assertRaisesRegex(ValueError, "did not reopen the promoted Identity"):
+                run_identity_trial_pair(replace(pair, data=journal_data), output)
+        failure = self.check_final_validation_failure(output, "identity-journal-mismatch")
+        self.assertEqual([boot["phase"] for boot in failure["boots"]], [item[0] for item in seen])
+        self.assertIn("c3_journal_attempt", failure["boots"][-2])
+        self.assertNotIn("c3_journal_attempt", failure["boots"][-1])
+
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
     def test_pair_shares_the_signer_and_real_ext4_data_template(self):
         generated = []
@@ -348,6 +373,7 @@ class SystemABBundleTest(unittest.TestCase):
 
         self.check_preboot_failures(pair)
         self.check_stage_failures(pair, receipt["boots"])
+        self.check_system_transition_failure(pair, receipt["boots"], observe)
 
         failed_trial_data = self.root / "failed-trial-data.raw"
         shutil.copyfile(pair.a / "data-template.raw", failed_trial_data)
@@ -514,6 +540,43 @@ class SystemABBundleTest(unittest.TestCase):
                                       pair.data_selection)
                 with update.state.locked() as state:
                     self.assertEqual(state.read().confirmed.slot, confirmed)
+
+    def check_final_validation_failure(self, output, reason):
+        failure = json.loads((output / "failure.json").read_text())
+        self.assertFalse(failure["release_accepted"])
+        self.assertEqual(len(failure["boots"]), 5)
+        self.assertEqual(failure["failure"], {
+            "phase": "validate-completed-sequence",
+            "reason": reason,
+            "last_pid1_checkpoint": "none-observed",
+        })
+        return failure
+
+    def check_system_transition_failure(self, pair, completed_boots, observe):
+        select_boot = SystemUpdate._select_boot
+        data = self.root / "different-confirmed-system.raw"
+        output = self.root / "different-confirmed-system"
+        shutil.copyfile(pair.a / "data-template.raw", data)
+        wrong_digest = "0" * 64
+
+        def change_confirmed_receipt(update, state):
+            plan = select_boot(update, state)
+            if plan.bundle.slot == "B" and plan.attempt is None:
+                return replace(plan, bundle=replace(plan.bundle, receipt_digest=wrong_digest))
+            return plan
+
+        with (
+            patch.object(SystemUpdate, "_select_boot", autospec=True,
+                         side_effect=change_confirmed_receipt),
+            patch("run_system_ab_flow.observe_guest", side_effect=observe),
+        ):
+            with self.assertRaisesRegex(ValueError, "transitions differ from the fixed staged"):
+                run_pair(replace(pair, data=data), output)
+        failure = self.check_final_validation_failure(output, "system-transition-mismatch")
+        expected = [*completed_boots[:-1], {
+            **completed_boots[-1], "system_receipt_sha256": wrong_digest,
+        }]
+        self.assertEqual(failure["boots"], expected)
 
     def check_preboot_failures(self, pair):
         initialize = SystemUpdate.initialize

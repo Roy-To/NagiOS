@@ -198,9 +198,11 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
     stable = boot("confirmed-b", "B", False)
     if (initial.bundle != fallback.bundle or trial.bundle != promoted.bundle
             or promoted.bundle != stable.bundle or trial.attempt == promoted.attempt):
-        raise ValueError("A/B transitions differ from the fixed staged System plans")
+        with retain_failure("validate-completed-sequence", "system-transition-mismatch"):
+            raise ValueError("A/B transitions differ from the fixed staged System plans")
     if pair.trial_identity is not None and stable.journal_attempt != promoted.attempt:
-        raise ValueError("confirmed B did not reopen the promoted Identity journal attempt")
+        with retain_failure("validate-completed-sequence", "identity-journal-mismatch"):
+            raise ValueError("confirmed B did not reopen the promoted Identity journal attempt")
     return {
         "scope": "development_system_ab",
         **identity_assessment(pair),
