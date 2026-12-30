@@ -147,6 +147,7 @@ def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
     notification_reboot: bool = False, home_notification_display: bool = False,
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
+    reuse_builtin_apps: bool = False,
 ) -> dict[str, Path]:
     if sdk_sample and (include_terminal or package_bootstrap_interrupt
                        or notification_reboot or home_notification_display):
@@ -180,8 +181,11 @@ def build_executables(
     # is the development fixture and identifies as org.nagi.dev.task24-identity.
     built = {"task24-identity-ready.elf": cargo_build(
         repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
-    for index, (name, _, manifest, binary, features) in enumerate(app_packages(include_home, include_terminal)):
-        built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
+    if not reuse_builtin_apps:
+        for index, (name, _, manifest, binary, features) in enumerate(
+            app_packages(include_home, include_terminal)
+        ):
+            built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
     if sdk_sample:
         built[SDK_SAMPLE_PACKAGE] = build_sdk_sample(repo, work, apps)
     # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
@@ -243,11 +247,21 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
     return bytes(output)
 
 
-def staged_package_digests(staging, built):
+@dataclass(frozen=True)
+class BuiltinAppFixture:
+    package: bytes
+    executable_sha256: str
+
+
+def staged_package_digests(staging, built, shared_apps=None):
+    if shared_apps is None:
+        shared_apps = {}
     return {
         package.name: {
             "signed_package_sha256": sha256(package.read_bytes()),
-            "executable_sha256": sha256(built[package.name].read_bytes()),
+            "executable_sha256": (shared_apps[package.name].executable_sha256
+                                  if package.name in shared_apps
+                                  else sha256(built[package.name].read_bytes())),
         }
         for package in sorted(staging.glob("*.xapp"))
     }
@@ -280,7 +294,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           notification_reboot: bool = False, home_notification_display: bool = False,
           package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
           sdk_sample: bool = False, shared_signer: Signer | None = None,
-          data_fixture: DataFixture | None = None) -> DataFixture:
+          data_fixture: DataFixture | None = None,
+          shared_apps: dict[str, BuiltinAppFixture] | None = None) -> DataFixture:
+    if shared_apps is not None and (
+            data_fixture is None or include_home or include_terminal or sdk_sample
+            or package_bootstrap_interrupt or set(shared_apps) != {name for name, *_ in APPS}):
+        raise ValueError("shared built-in packages require the base A/B development image")
     if data_fixture is not None and shared_signer is None:
         raise ValueError("paired Data requires the same development signer")
     if sdk_sample and (include_terminal or package_bootstrap_interrupt
@@ -305,7 +324,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   notification_reboot=notification_reboot,
                                   home_notification_display=home_notification_display,
                                   package_bootstrap_interrupt=package_bootstrap_interrupt,
-                                  include_terminal=include_terminal, sdk_sample=sdk_sample)
+                                  include_terminal=include_terminal, sdk_sample=sdk_sample,
+                                  reuse_builtin_apps=shared_apps is not None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -313,13 +333,20 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
 
         staging = work / "system"
         staging.mkdir(mode=0o755)
-        for name, manifest, *_ in app_packages(include_home, include_terminal):
-            if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
-                manifest = work / "org.nagi.files.manifest"
-                manifest.write_bytes((repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest")
-                                     .read_bytes() + b"entry=files.elf\n")
-            package(tool, signer, public, work, "app-region", repo / manifest if isinstance(manifest, str)
-                    else manifest, built[name], staging / name)
+        if shared_apps is not None:
+            for name, app in shared_apps.items():
+                (staging / name).write_bytes(app.package)
+        else:
+            for name, manifest, *_ in app_packages(include_home, include_terminal):
+                if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
+                    manifest = work / "org.nagi.files.manifest"
+                    manifest.write_bytes(
+                        (repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest").read_bytes()
+                        + b"entry=files.elf\n"
+                    )
+                package(tool, signer, public, work, "app-region",
+                        repo / manifest if isinstance(manifest, str) else manifest,
+                        built[name], staging / name)
         if sdk_sample:
             package(tool, signer, public, work, "app-region", repo / SDK_SAMPLE_MANIFEST,
                     built[SDK_SAMPLE_PACKAGE], staging / SDK_SAMPLE_PACKAGE)
@@ -371,7 +398,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
               for name in ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")}
     init_bytes = built["init"].read_bytes()
     record["init"] = sha256(init_bytes)
-    record["system_packages"] = staged_package_digests(staging, built)
+    record["system_packages"] = staged_package_digests(staging, built, shared_apps)
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"

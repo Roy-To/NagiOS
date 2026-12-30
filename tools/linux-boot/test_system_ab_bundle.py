@@ -8,8 +8,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from build_main_image import APPS, SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc, prepare_data_fixture
-from build_system_ab_pair import build_pair, check_shared_system_packages
+from build_main_image import (
+    APPS, SELECTION_DOMAIN, SYSTEM_DOMAIN, BuiltinAppFixture, Signer, newc, prepare_data_fixture,
+)
+from build_system_ab_pair import build_pair, check_shared_system_packages, shared_app_inputs
 from main_image_evidence import BUNDLE_FILES, evidence
 from run_system_ab_flow import run_pair
 from run_system_ab_guest import wait_for_ready
@@ -90,8 +92,13 @@ class SystemABBundleTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "ext4 tools are required")
     def test_pair_shares_the_signer_and_real_ext4_data_template(self):
         generated = []
+        expected_apps = {
+            name: BuiltinAppFixture(name.encode("ascii"), "0" * 64) for name, *_ in APPS
+        }
 
-        def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None):
+        def build_fixture(_repo, _assets, _work, output, *, shared_signer, data_fixture=None,
+                          shared_apps=None):
+            self.assertEqual(shared_apps, expected_apps if generated else None)
             self.assertIs(shared_signer, self.signer)
             self.assertEqual(data_fixture, generated[0] if generated else None)
             output.mkdir()
@@ -102,10 +109,10 @@ class SystemABBundleTest(unittest.TestCase):
 
         with patch("build_system_ab_pair.Signer", return_value=self.signer), \
                 patch("build_system_ab_pair.build", side_effect=build_fixture), \
-                patch("build_system_ab_pair.check_shared_system_packages"):
-            pair = build_pair(
-                self.root, self.source, self.root, self.source, self.root, self.root / "pair"
-            )
+                patch("build_system_ab_pair.check_shared_system_packages"), \
+                patch("build_system_ab_pair.shared_app_inputs", return_value=expected_apps):
+            repo = Path(__file__).resolve().parents[2]
+            pair = build_pair(repo, self.source, repo, self.source, self.root, self.root / "pair")
         self.assertFalse(self.signer.directory.exists())
         self.assertEqual(generated[0].signed_selection, generated[1].signed_selection)
         self.assertEqual(pair.a_identity["artifacts"]["data-template.raw"],
@@ -208,6 +215,22 @@ class SystemABBundleTest(unittest.TestCase):
                 check=True, capture_output=True, timeout=20,
             )
         check_shared_system_packages(image_a, image_b)
+        recorded = {
+            name: {
+                "executable_sha256": "0" * 64,
+                "signed_package_sha256": hashlib.sha256(name.encode("ascii")).hexdigest(),
+            }
+            for name, *_ in APPS
+        }
+        receipt = image_a / "build.json"
+        receipt.write_text(json.dumps({"system_packages": recorded}))
+        self.assertEqual(shared_app_inputs(image_a), {
+            name: BuiltinAppFixture(name.encode("ascii"), "0" * 64) for name, *_ in APPS
+        })
+        recorded["files.xapp"]["signed_package_sha256"] = "0" * 64
+        receipt.write_text(json.dumps({"system_packages": recorded}))
+        with self.assertRaisesRegex(ValueError, r"receipt differs from the signed package: files\.xapp"):
+            shared_app_inputs(image_a)
         (staging / "files.xapp").write_bytes(b"changed Files bytes")
         subprocess.run(
             ["debugfs", "-w", "-R", "rm /files.xapp", image_b / "system.raw"],

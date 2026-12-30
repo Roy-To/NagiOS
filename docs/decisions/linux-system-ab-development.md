@@ -24,9 +24,12 @@ image before copying it, and verifies the staged copy before recording a
 trial. The guest still uses the existing signed System and Data inputs
 for its normal mount checks. The existing Linux bootstrap reopens the
 installed package inventory from Data and requires byte-identical
-copies of the built-in XAPPs on System. The pair preflight compares these
-files directly after verifying both System images. A pair with a built-in
-package change requires a separate package update contract.
+copies of the built-in XAPPs on System. Build and verify slot A first.
+For B, retain the signed XAPPs read from A's verified System and build B's
+own PID 1 and Identity service from its fixed checkout. The two sources
+must declare the same built-in application manifests. The preflight
+compares the XAPPs directly after verifying both System images. A changed
+built-in manifest requires a separate package update contract.
 
 The confirmed bundle stays read-only. The runner stages a candidate under
 a new private directory, flushes its files and directory, and then uses

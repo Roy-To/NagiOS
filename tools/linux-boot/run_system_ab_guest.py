@@ -9,7 +9,7 @@ from system_ab_update import BootHealth, BootPlan
 
 
 class GuestStartupFailure(RuntimeError):
-    """A guest startup failure was reported in this boot's serial log."""
+    """PID 1 failure or kernel panic was reported in this boot's serial log."""
 
 
 def guest_argv(plan: BootPlan) -> list[str]:

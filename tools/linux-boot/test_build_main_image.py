@@ -35,6 +35,34 @@ class SdkSampleImageTests(unittest.TestCase):
                 },
             })
 
+    def test_paired_build_skips_rebuilding_the_shared_app_executables(self):
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            executable = work / "fixture.elf"
+            executable.write_bytes(b"\0" * 24 + b"\1" + b"\0" * 7)
+            with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                 mock.patch.object(subject, "cargo_build", return_value=executable) as cargo, \
+                 mock.patch.object(subject, "check_rustflags"), \
+                 mock.patch.object(subject, "validate_marker_counts"), \
+                 mock.patch.object(subject, "validate_login_markers"):
+                built = subject.build_executables(
+                    repo, work, work / "public", reuse_builtin_apps=True,
+                )
+            self.assertEqual(set(built), {"init", "task24-identity-ready.elf"})
+            self.assertEqual(cargo.call_count, 2)
+
+            staging = work / "system"
+            staging.mkdir()
+            app = subject.BuiltinAppFixture(b"shared signed package", "d" * 64)
+            (staging / "files.xapp").write_bytes(app.package)
+            self.assertEqual(subject.staged_package_digests(staging, built, {"files.xapp": app}), {
+                "files.xapp": {
+                    "signed_package_sha256": subject.sha256(app.package),
+                    "executable_sha256": app.executable_sha256,
+                },
+            })
+
     def test_sdk_sample_is_opt_in_and_requires_matching_pid1(self):
         repo = Path(__file__).resolve().parents[2]
         for enabled, marker_present in ((False, False), (True, True), (False, True), (True, False)):
@@ -567,7 +595,9 @@ class KeySwapTests(unittest.TestCase):
             seen = []
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
-                     home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample):
+                     home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
+                     reuse_builtin_apps):
+                self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)
