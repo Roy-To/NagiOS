@@ -1400,3 +1400,54 @@ fn retained_uninstall_rolls_back_an_interrupted_update_before_removing_the_base(
         b"user revision during the interrupted update"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn uninstall_retries_parent_sync_when_removed_directory_is_already_absent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const PEER: &str = "com.nagi.metadata-peer";
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let app = installer.install(sdk_package("1.0.0")).unwrap();
+    let peer = installer.install(sdk_package_for(PEER, "1.0.0")).unwrap();
+    let app_directory = installer.package_path(&app).unwrap();
+    let note = root.0.join("data").join(APP).join("note");
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    fs::write(&note, b"retained Data").unwrap();
+    let packages = root.0.join("packages");
+    let permissions = fs::metadata(&packages).unwrap().permissions();
+
+    // Search and writes still allow the unlink. Opening the parent to sync
+    // it requires read permission, which privileged test users can bypass.
+    fs::set_permissions(&packages, fs::Permissions::from_mode(0o300)).unwrap();
+    match fs::File::open(&packages) {
+        Ok(_) => {
+            fs::set_permissions(&packages, permissions).unwrap();
+            return;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(error) => {
+            fs::set_permissions(&packages, permissions).unwrap();
+            panic!("could not inspect the packages directory: {error}");
+        }
+    }
+    let uninstall = installer.uninstall(APP);
+    drop(installer);
+    let pending = Installer::open(&root.0).and_then(|installer| installer.inventory());
+    fs::set_permissions(&packages, permissions).unwrap();
+
+    assert!(!uninstall.unwrap().package_files_removed);
+    assert!(!app_directory.exists());
+    let pending = pending.unwrap();
+    assert!(pending.get(APP).is_none());
+    assert_eq!(pending.get(PEER), Some(&peer));
+    assert_eq!(pending.pending_cleanup_app_ids().collect::<Vec<_>>(), [APP]);
+
+    let installer = Installer::open(&root.0).unwrap();
+    let recovered = installer.inventory().unwrap();
+    assert!(recovered.get(APP).is_none());
+    assert_eq!(recovered.get(PEER), Some(&peer));
+    assert_eq!(recovered.pending_cleanup_app_ids().count(), 0);
+    assert_eq!(fs::read(note).unwrap(), b"retained Data");
+}
