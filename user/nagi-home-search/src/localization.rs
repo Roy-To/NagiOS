@@ -51,6 +51,10 @@ impl LocalizationCatalog {
 
 pub const MESSAGE_KEYS: &[&str] = &[
     "ask.title",
+    "ask.key_open",
+    "ask.key_edit",
+    "ask.key_stop",
+    "ask.busy",
     "ask.question",
     "ask.sample",
     "ask.use_sample",
@@ -171,6 +175,10 @@ pub const MESSAGE_KEYS: &[&str] = &[
 fn english(key: &str) -> Option<&'static str> {
     Some(match key {
         "ask.title" => "Ask Home",
+        "ask.key_open" => "Q Ask AI",
+        "ask.key_edit" => "Enter ask · ↑↓ read · Esc back",
+        "ask.key_stop" => "Esc stop",
+        "ask.busy" => "AI is already answering.",
         "ask.question" => "Your question",
         "ask.sample" => "What can Home help with?",
         "ask.use_sample" => "Use example question",
@@ -293,6 +301,10 @@ fn english(key: &str) -> Option<&'static str> {
 fn japanese(key: &str) -> Option<&'static str> {
     Some(match key {
         "ask.title" => "Home に質問",
+        "ask.key_open" => "Q AI に質問",
+        "ask.key_edit" => "Enter 送信 · ↑↓ 読む · Esc 戻る",
+        "ask.key_stop" => "Esc 停止",
+        "ask.busy" => "AI は回答中です。",
         "ask.question" => "質問",
         "ask.sample" => "Home では何ができますか？",
         "ask.use_sample" => "例の質問を使う",

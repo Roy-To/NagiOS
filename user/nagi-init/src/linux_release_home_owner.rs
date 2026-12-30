@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libnagi::launch::{GrantCheck, LaunchRecord};
-use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, LocalAiResult, OwnerEnd};
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_model::AppId;
@@ -30,6 +30,10 @@ pub(super) mod launching;
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;
 
+#[cfg(nagi_dev_local_ai)]
+use crate::linux_init::linux_local_ai_request::Requests;
+#[cfg(nagi_dev_local_ai)]
+use crate::linux_init::linux_mount_prerequisites::development_model::DevelopmentModelMount;
 use choice::{Choice, Destination, Verdict};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
@@ -66,6 +70,7 @@ pub(super) fn start<App: Copy + Send + 'static>(
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<Arc<DevelopmentModelMount>>,
     #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
     HomeBroker::start(
@@ -82,9 +87,20 @@ pub(super) fn start<App: Copy + Send + 'static>(
         },
         channel,
         move |owner, socket, stopped| {
-            let _ = child
-                .as_raw_fd()
-                .and_then(|child_fd| serve(owner, socket, child_fd, stopped));
+            #[cfg(nagi_dev_local_ai)]
+            let mut requests = development_model_mount.and_then(|mount| {
+                Requests::start(Arc::clone(&owner.session), mount, record.app_session_id.0)
+            });
+            let _ = child.as_raw_fd().and_then(|child_fd| {
+                serve(
+                    owner,
+                    socket,
+                    child_fd,
+                    stopped,
+                    #[cfg(nagi_dev_local_ai)]
+                    requests.as_mut(),
+                )
+            });
             // However the answering ended, a choice that Home was not told
             // about is gone.
             owner.choice.answering_ended();
@@ -111,6 +127,7 @@ fn serve<App: Copy, Session: LiveSession>(
     socket: &UnixStream,
     child_fd: i32,
     stopped: &AtomicBool,
+    #[cfg(nagi_dev_local_ai)] mut requests: Option<&mut Requests>,
 ) -> io::Result<()> {
     let mut io = OwnerIo {
         socket,
@@ -134,6 +151,23 @@ fn serve<App: Copy, Session: LiveSession>(
         io.next_may_come = matches!(operation, HomeOperation::Search { .. });
         io.deadline = Instant::now() + ANSWER_LIMIT;
         let result = match operation {
+            HomeOperation::LocalAi(action) => {
+                #[cfg(nagi_dev_local_ai)]
+                if let Some(requests) = requests.as_deref_mut() {
+                    let result = requests.handle(action, || {
+                        io.check_child()?;
+                        io.check_order()
+                    })?;
+                    let reply = HomeResult::LocalAi(result);
+                    end.reply(&mut io, &reply)?;
+                    if let HomeResult::LocalAi(result) = &reply {
+                        requests.reply_written(result);
+                    }
+                    continue;
+                }
+                let _ = action;
+                HomeResult::LocalAi(LocalAiResult::Unavailable)
+            }
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
                 if owner.reply_to_open(&mut io, &mut end, Some(Destination::App(id)))? {

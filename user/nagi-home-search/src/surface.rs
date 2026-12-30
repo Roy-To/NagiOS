@@ -52,6 +52,66 @@ pub struct SearchImage {
     pub shows_selection: bool,
 }
 
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub(crate) fn draw_local_ai(
+    (width, height): (u16, u16),
+    title: &str,
+    label: &str,
+    prompt: &str,
+    body: &str,
+    keys: &str,
+    first_line: &mut usize,
+) -> SearchImage {
+    let mut canvas = Canvas::new(width, height);
+    let (w, h) = (i32::from(width), i32::from(height));
+    let room = w - 2 * MARGIN;
+    canvas.fill(0, 0, w, h, ColorRole::Canvas);
+    canvas.text(
+        MARGIN,
+        7,
+        fitting_start(title, room),
+        ColorRole::TextPrimary,
+    );
+    canvas.text(
+        MARGIN,
+        24,
+        fitting_start(label, room),
+        ColorRole::TextSecondary,
+    );
+    canvas.frame(MARGIN, 38, room, 19, ColorRole::TextSecondary);
+    canvas.text(
+        MARGIN + 4,
+        43,
+        fitting_end(prompt, room - 8),
+        ColorRole::TextPrimary,
+    );
+    let start = 66;
+    let bottom = h - 24;
+    let lines: Vec<_> = body.lines().flat_map(|line| wrap(line, room)).collect();
+    let visible_lines = ((bottom - start) / LINE_PITCH).max(1) as usize;
+    *first_line = (*first_line).min(lines.len().saturating_sub(visible_lines));
+    draw_lines(
+        &mut canvas,
+        &lines[*first_line..],
+        start,
+        bottom,
+        room,
+        ColorRole::TextPrimary,
+    );
+    canvas.text(
+        MARGIN,
+        h - 17,
+        fitting_start(keys, room),
+        ColorRole::TextSecondary,
+    );
+    SearchImage {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+        shows_selection: false,
+    }
+}
+
 /// The text field. Up and Down move the selection in the list below it without
 /// taking its focus. The name is a key of this crate's catalog.
 pub fn field_node(frame: &SearchFrame) -> AccessibleNode {
