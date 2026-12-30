@@ -21,6 +21,99 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_activity_reboot_completion_accepts_only_bound_two_boot_evidence(self):
+        from main_image_evidence import BUNDLE_FILES
+        from run_main_image_scenarios import activity_public_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = "1" * 40
+            pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+            build = {"source": source, **pins}
+            begin(directory, source, "2" * 40, 101, 1)
+            result = {
+                "scope": "development_guest", "scenario": "notes-activity-reboot",
+                "locale": "en", "passed": True, "release_accepted": False,
+                "source": source, "artifacts": pins, "boot_count": 2,
+                "checks": dict.fromkeys((
+                    "Activity target matches the saved edited Notes object",
+                    "edited and comparison Notes screens differ",
+                    "Activity search differs from both Notes screens",
+                    "Activity opens the edited Notes screen",
+                    "same reserved Activity event persists across two boots",
+                    "retained Activity opens the edited Notes screen after reboot",
+                ), True),
+            }
+            raw = {**result, "private_marker": "synthetic fixture"}
+            projected = activity_public_result("notes-activity-reboot", source, "en", raw, pinned_reboot=True)
+            self.assertEqual(projected, result)
+            legacy = activity_public_result("notes-activity-reboot", source, "en", raw)
+            self.assertEqual(legacy, {key: value for key, value in result.items()
+                                      if key not in ("artifacts", "boot_count")})
+            for change in (
+                {"boot_count": 3}, {"boot_count": 2.0}, {"checks": None},
+                {"locale": "ja"}, {"artifacts": {**pins, "private": "synthetic fixture"}},
+                {"artifacts": {**pins, "init": "not a digest"}},
+            ):
+                with self.subTest(projection=change):
+                    bad = activity_public_result("notes-activity-reboot", source, "en",
+                                                 {**raw, **change}, pinned_reboot=True)
+                    self.assertFalse(bad["passed"])
+                    self.assertNotIn("artifacts", bad)
+                    self.assertNotIn("private_marker", bad)
+            flags = {"activity_reboot_only": True}
+            for invalid in (
+                {},
+                {"en": result},
+                {"notes-activity": result, "en": result},
+                *({"notes-activity": {**result, **change}} for change in (
+                    {"locale": "ja"}, {"scenario": "notes-activity"}, {"source": "3" * 40},
+                    {"boot_count": 1}, {"boot_count": 3}, {"boot_count": 2.0},
+                    {"artifacts": {**pins, "init": "b" * 64}},
+                    {"checks": {}}, {"checks": dict.fromkeys(result["checks"], 1)},
+                    {"checks": {**result["checks"], "unexpected": True}},
+                    {"passed": 1}, {"release_accepted": 0}, {"private_marker": "synthetic"},
+                )),
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    complete(directory, 101, 1, "success", build, invalid, pins, **flags)
+            with self.assertRaises(ValueError):
+                complete(directory, 101, 1, "success", build, {"notes-activity": result}, pins,
+                         include_home=True, **flags)
+            self.assertFalse((directory / "completed.json").exists())
+
+            from pinned_candidate_receipt import main
+
+            bundle = directory / "bundle"
+            bundle.mkdir()
+            (bundle / "build.json").write_text(json.dumps(build))
+            flows = directory / "flows"
+            activity = flows / "notes-activity"
+            activity.mkdir(parents=True)
+            (activity / "public-result.json").write_text(json.dumps(projected))
+            command = ["pinned_candidate_receipt", "complete", str(directory), "101", "1",
+                       "--outcome", "success", "--bundle", str(bundle), "--flows", str(flows),
+                       "--activity-reboot-only"]
+            with patch("sys.argv", command), patch("builtins.print"), patch(
+                "pinned_candidate_receipt.input_acceptance_preflight", return_value={"artifacts": pins}
+            ) as preflight:
+                main()
+            preflight.assert_called_once_with(bundle, source, home_focus_cycle=False)
+            sighted = json.loads((directory / "completed.json").read_text())
+            self.assertEqual(sighted["scope"], "development_notes_activity_reboot")
+            self.assertEqual(sighted["guest_flows"], {"notes-activity": True})
+            self.assertEqual(sighted["notes_activity"], result)
+            self.assertFalse(sighted["release_accepted"])
+
+            failed = directory / "failed"
+            failed.mkdir()
+            begin(failed, source, "2" * 40, 101, 1)
+            incomplete = complete(failed, 101, 1, "failed", {}, {"notes-activity": result}, {},
+                                  **flags)
+            self.assertEqual(incomplete["guest_flows"], {"notes-activity": False})
+            self.assertNotIn("notes_activity", incomplete)
+            self.assertFalse(incomplete["release_accepted"])
+
     def test_home_focus_completion_requires_the_witness_and_all_four_route_results(self):
         from main_image_evidence import BUNDLE_FILES
 

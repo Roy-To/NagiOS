@@ -50,7 +50,13 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              home_focus_cycle=False, home_focus_locale=None,
              package_bootstrap_interrupt=False,
              home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None,
-             notification_dismissal_reboot=False):
+             notification_dismissal_reboot=False, activity_reboot_only=False):
+    if activity_reboot_only and (home_search is not None or any((
+            include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
+            home_notification_display, home_focus_cycle, home_focus_locale, package_bootstrap_interrupt,
+            home_registry_open, terminal_input, sdk_sample, notification_dismissal_reboot,
+    ))):
+        raise ValueError("Notes Activity reboot requires its dedicated development run")
     if home_focus_cycle and not home_notification_display:
         raise ValueError("Home Focus cycle requires Home notification display")
     locales = {"en", "ja"}
@@ -133,6 +139,30 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                     or result["kernel_sha256"] != pins["kernel.bzImage"]):
                 raise ValueError("successful run lacks matching Home search evidence")
             receipt.update(scope="development_home_search", guest_flows={"home-search": True}, home_search=result)
+        write(directory / "completed.json", receipt)
+        return receipt
+    if activity_reboot_only:
+        result = flows.get("notes-activity")
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {}, "guest_flows": {"notes-activity": False},
+                   "release_accepted": False}
+        if success:
+            from run_main_image_scenarios import ACTIVITY_PUBLIC_CHECKS, ACTIVITY_REBOOT_CHECKS
+
+            keys = {"scope", "scenario", "locale", "source", "passed", "release_accepted",
+                    "checks", "boot_count", "artifacts"}
+            if (not verified or set(flows) != {"notes-activity"} or not isinstance(result, dict)
+                    or set(result) != keys or result["scope"] != "development_guest"
+                    or result["scenario"] != "notes-activity-reboot" or result["locale"] != "en"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or type(result["boot_count"]) is not int or result["boot_count"] != 2
+                    or not isinstance(result["checks"], dict)
+                    or set(result["checks"]) != set(ACTIVITY_PUBLIC_CHECKS + ACTIVITY_REBOOT_CHECKS)
+                    or any(value is not True for value in result["checks"].values())):
+                raise ValueError("successful run lacks matching Notes Activity reboot evidence")
+            require_fixed_guest_identity(result, identity)
+            receipt.update(scope="development_notes_activity_reboot",
+                           guest_flows={"notes-activity": True}, notes_activity=result)
         write(directory / "completed.json", receipt)
         return receipt
     if terminal_input:
@@ -393,6 +423,7 @@ def main():
     finish.add_argument("--sdk-sample", action="store_true")
     finish.add_argument("--terminal-input", action="store_true")
     finish.add_argument("--home-search", choices=HOME_SEARCH_SCENARIOS)
+    finish.add_argument("--activity-reboot-only", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -413,7 +444,8 @@ def main():
         if args.outcome == "success":
             build = read(args.bundle / "build.json")
             candidate = read(args.directory / "started.json")["source"]
-            verify_bundle = input_acceptance_preflight if args.include_home else evidence
+            verify_bundle = (input_acceptance_preflight
+                             if args.include_home or args.activity_reboot_only else evidence)
             pins = verify_bundle(args.bundle, candidate, home_focus_cycle=args.home_focus_cycle)["artifacts"]
         flows = {}
         routes = ("en", "ja")
@@ -427,8 +459,10 @@ def main():
             routes = ("terminal",)
         if args.home_search:
             routes = ("home-search",)
+        if args.activity_reboot_only:
+            routes = ("notes-activity",)
         for locale in routes:
-            name = "public-result.json" if args.home_search else "result.json"
+            name = "public-result.json" if args.home_search or args.activity_reboot_only else "result.json"
             result = args.flows / locale / name
             try:
                 flows[locale] = read(result)
@@ -448,7 +482,8 @@ def main():
                  home_focus_cycle=args.home_focus_cycle, home_focus_locale=args.home_focus_locale,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
-                 sdk_sample=args.sdk_sample, home_search=args.home_search)
+                 sdk_sample=args.sdk_sample, home_search=args.home_search,
+                 activity_reboot_only=args.activity_reboot_only)
         print("Wrote pinned candidate completion receipt.")
 
 

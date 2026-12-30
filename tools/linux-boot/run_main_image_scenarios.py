@@ -68,7 +68,7 @@ from activity_notes_readback import (
 )
 from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
 from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
-from main_image_evidence import evidence, require_boot_media
+from main_image_evidence import BUNDLE_FILES, evidence, require_boot_media
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, FAILURE_MARKERS, REGISTRATION_READY, FlowError, Guest, next_app, scrub_secret,
 )
@@ -2292,6 +2292,8 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
             checks = SCENARIOS[name](s)
             s.verify_data_identity()
         result["checks"] = checks
+        if name == "notes-activity-reboot":
+            result["boot_count"] = s.boots
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
         result["passed"] = all(checks.values())
@@ -2327,6 +2329,55 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
             result["error"] = "the test password appeared in: " + ", ".join(leaked)
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+ACTIVITY_PUBLIC_CHECKS = (
+    "Activity target matches the saved edited Notes object",
+    "edited and comparison Notes screens differ",
+    "Activity search differs from both Notes screens",
+    "Activity opens the edited Notes screen",
+)
+ACTIVITY_REBOOT_CHECKS = (
+    "same reserved Activity event persists across two boots",
+    "retained Activity opens the edited Notes screen after reboot",
+)
+
+
+def activity_public_result(scenario, expected_source, locale, result, *, pinned_reboot=False):
+    checks = ACTIVITY_PUBLIC_CHECKS
+    if scenario == "notes-activity-reboot":
+        checks += ACTIVITY_REBOOT_CHECKS
+    observed = result.get("checks")
+    if not isinstance(observed, dict):
+        observed = {}
+    source_matches = (re.fullmatch("[0-9a-f]{40}", expected_source) is not None
+                      and result.get("source") == expected_source)
+    fields = {
+        "scope": "development_guest", "scenario": scenario, "locale": locale,
+        "source": expected_source if source_matches else None,
+        "release_accepted": False, "passed": False,
+        "checks": {key: observed.get(key) is True for key in checks},
+    }
+    fields["passed"] = (
+        fields["source"] is not None and result.get("scope") == "development_guest"
+        and result.get("scenario") == scenario and result.get("locale") == locale
+        and result.get("release_accepted") is False and result.get("passed") is True
+        and not result.get("error") and not result.get("cleanup failures")
+        and set(observed) == set(checks) and all(fields["checks"].values())
+    )
+    if pinned_reboot and fields["passed"]:
+        artifacts = result.get("artifacts")
+        boots = result.get("boot_count")
+        fields["passed"] = (
+            scenario == "notes-activity-reboot" and locale == "en"
+            and type(boots) is int and boots == 2 and isinstance(artifacts, dict)
+            and set(artifacts) == {*BUNDLE_FILES, "init"}
+            and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+                    for value in artifacts.values())
+        )
+        if fields["passed"]:
+            fields.update(boot_count=boots, artifacts=artifacts)
+    return fields
 
 
 FILES_PUBLIC_CHECKS = {
@@ -2448,7 +2499,11 @@ def main() -> None:
                             help="write a fixed-field Home resource search result for artifact upload")
     projection.add_argument("--public-result", action="store_true",
                             help="write a fixed-field Notes Activity result for artifact upload")
+    projection.add_argument("--activity-reboot-public-result", action="store_true",
+                            help="retain fixed Notes Activity reboot checks and pinned build digests")
     args = parser.parse_args()
+    if args.activity_reboot_public_result and (args.scenario != "notes-activity-reboot" or args.locale != "en"):
+        parser.error("--activity-reboot-public-result requires the English Notes Activity reboot scenario")
     if args.files_public_result and args.scenario not in FILES_PUBLIC_CHECKS:
         parser.error("--files-public-result requires a Files confirmation scenario")
     if args.home_public_result and (args.scenario not in HOME_PUBLIC_CHECKS or args.locale != "en"):
@@ -2471,34 +2526,10 @@ def main() -> None:
         else:
             print("Home development checks finished.")
         sys.exit(0 if public["passed"] else 1)
-    if args.public_result:
-        extra_checks = ()
-        if args.scenario == "notes-activity-reboot":
-            extra_checks = (
-                "same reserved Activity event persists across two boots",
-                "retained Activity opens the edited Notes screen after reboot",
-            )
-        checks = result.get("checks", {})
-        fields = {
-            "scope": "development_guest",
-            "scenario": args.scenario,
-            "locale": args.locale,
-            "source": result.get("source") if result.get("source") == expected_source else None,
-            "release_accepted": False,
-            "passed": False,
-            "checks": {key: checks.get(key) is True for key in (
-                "Activity target matches the saved edited Notes object",
-                "edited and comparison Notes screens differ",
-                "Activity search differs from both Notes screens",
-                "Activity opens the edited Notes screen",
-            ) + extra_checks},
-        }
-        fields["passed"] = (
-            fields["source"] is not None and result.get("scope") == "development_guest"
-            and result.get("scenario") == args.scenario and result.get("locale") == args.locale
-            and result.get("release_accepted") is False and result.get("passed") is True
-            and not result.get("error") and not result.get("cleanup failures")
-            and set(checks) == set(fields["checks"]) and all(fields["checks"].values())
+    if args.public_result or args.activity_reboot_public_result:
+        fields = activity_public_result(
+            args.scenario, expected_source, args.locale, result,
+            pinned_reboot=args.activity_reboot_public_result,
         )
         (args.output / "public-result.json").write_text(json.dumps(fields, indent=2) + "\n")
         sys.exit(0 if fields["passed"] else 1)
