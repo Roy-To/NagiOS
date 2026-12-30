@@ -56,7 +56,7 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, None, &|_| None)
+        self.search_inner(service, start, query, limit, None, &|_| None, matches_query)
     }
 
     /// Uses the owner's streaming list path and returns no partial results if
@@ -89,7 +89,15 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, Some(check_active), index_hint)
+        self.search_inner(
+            service,
+            start,
+            query,
+            limit,
+            Some(check_active),
+            index_hint,
+            matches_query,
+        )
     }
 
     /// Search through the existing bounded traversal, then observe each
@@ -117,8 +125,8 @@ impl FilesSearchProvider {
         )
     }
 
-    /// Project a bounded, authorized result whose owner identity already
-    /// exists. An entry without that identity contributes no result.
+    /// Search regular file names under existing Files authorization, for an
+    /// owner consumer that can open only files with an existing identity.
     pub fn search_existing_ids<P, A>(
         &self,
         service: &mut FilesService<P, A>,
@@ -156,7 +164,24 @@ impl FilesSearchProvider {
     {
         check_active()?;
         let limit = limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
-        let ranked = self.search_cancellable(service, start, query, limit, check_active)?;
+        let matches = match identity_access {
+            DurableIdentityAccess::AssignIfMissing => matches_query,
+            DurableIdentityAccess::ExistingOnly => matches_openable_name,
+        };
+        let ranked = match identity_access {
+            DurableIdentityAccess::AssignIfMissing => {
+                self.search_cancellable(service, start, query, limit, check_active)?
+            }
+            DurableIdentityAccess::ExistingOnly => self.search_inner(
+                service,
+                start,
+                query,
+                limit,
+                Some(check_active),
+                &|_| None,
+                matches,
+            )?,
+        };
         let query = normalize_search_text(query);
         let mut records = Vec::with_capacity(ranked.len());
         for candidate in ranked {
@@ -183,7 +208,7 @@ impl FilesSearchProvider {
                     if entry.id == candidate.resource_id
                         && entry.child_location() == candidate.location
                         && matches!(entry.kind, EntryKind::File | EntryKind::Folder)
-                        && matches_query(&entry, &candidate.location, &query) =>
+                        && matches(&entry, &candidate.location, &query) =>
                 {
                     records.push(DurableSearchRecord {
                         resource_id,
@@ -376,6 +401,7 @@ impl FilesSearchProvider {
         limit: usize,
         mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
         index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
+        matches_entry: fn(&FileEntry, &Location, &str) -> bool,
     ) -> Result<Vec<SearchRecord>, FilesError>
     where
         P: FilesystemProvider,
@@ -407,13 +433,13 @@ impl FilesSearchProvider {
                 }
 
                 let child = entry.child_location();
-                if entry.kind != EntryKind::Symlink && matches_query(&entry, &child, &query) {
+                if entry.kind != EntryKind::Symlink && matches_entry(&entry, &child, &query) {
                     match metadata(&child, index_hint(&child)) {
                         Ok(authorized_entry)
                             if authorized_entry.id == entry.id
                                 && authorized_entry.child_location() == child
                                 && authorized_entry.kind != EntryKind::Symlink
-                                && matches_query(&authorized_entry, &child, &query) =>
+                                && matches_entry(&authorized_entry, &child, &query) =>
                         {
                             matches.push(SearchRecord {
                                 resource_id: authorized_entry.id,
@@ -504,8 +530,16 @@ fn compare_search_entries(
         .then_with(|| left.1.cmp(right.1))
 }
 
-fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
+fn matches_openable_name(entry: &FileEntry, location: &Location, query: &str) -> bool {
+    entry.kind == EntryKind::File && matches_title(entry, location, query)
+}
+
+fn matches_title(entry: &FileEntry, _: &Location, query: &str) -> bool {
     normalize_search_text(entry.name.as_str()).contains(query)
+}
+
+fn matches_query(entry: &FileEntry, location: &Location, query: &str) -> bool {
+    matches_title(entry, location, query)
         || normalize_search_text(location.as_str()).contains(query)
         || entry
             .tags

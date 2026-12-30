@@ -79,6 +79,27 @@ impl OwnerView {
         self.load_page(app, directory, None, None, None)
     }
 
+    pub(super) fn open_home_file(&mut self) -> io::Result<()> {
+        match self.request(Request::OpenHomeFile) {
+            Ok(Reply::HomeFileOpened { name, contents }) => {
+                self.update_preview(&contents);
+                let heading = name
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(100);
+                self.preview.insert(0, heading.collect());
+                self.preview.truncate(7);
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                self.rejected = true;
+                Ok(())
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(unexpected()),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn name_input(&self) -> Option<(&str, bool)> {
         self.keys.name_input()
@@ -708,7 +729,12 @@ impl OwnerView {
         let Reply::Read { contents } = self.request(Request::Read { resource })? else {
             return Err(unexpected());
         };
-        self.preview = String::from_utf8_lossy(&contents)
+        self.update_preview(&contents);
+        Ok(())
+    }
+
+    fn update_preview(&mut self, contents: &[u8]) {
+        self.preview = String::from_utf8_lossy(contents)
             .lines()
             .take(7)
             .map(|line| {
@@ -718,7 +744,6 @@ impl OwnerView {
                     .collect()
             })
             .collect();
-        Ok(())
     }
 
     fn select_trash_row(&mut self, id: ResourceId) -> InputDisposition {
@@ -2281,6 +2306,39 @@ mod tests {
         assert!(view.rejected);
         assert!(!canvas.texts.iter().any(|text| text.contains("report")));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn home_selected_file_uses_one_parameterless_request_and_never_previews_a_denied_entry() {
+        for granted in [false, true] {
+            let (client, mut owner) = UnixStream::pair().unwrap();
+            let server = thread::spawn(move || {
+                assert!(matches!(
+                    read_message(&mut owner, MAX_REQUEST).unwrap(),
+                    Request::OpenHomeFile
+                ));
+                let reply = if granted {
+                    Reply::HomeFileOpened {
+                        name: "report.txt".into(),
+                        contents: b"exact preview".to_vec(),
+                    }
+                } else {
+                    Reply::Rejected
+                };
+                owner
+                    .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
+                    .unwrap();
+            });
+            let mut view = OwnerView::new(client);
+            view.open_home_file().unwrap();
+            let mut canvas = OverlayCanvas::default();
+            view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
+            for label in ["report.txt", "exact preview"] {
+                assert_eq!(canvas.texts.iter().any(|text| text == label), granted);
+            }
+            assert_eq!(view.rejected, !granted);
+            server.join().unwrap();
+        }
     }
 
     #[test]

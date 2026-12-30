@@ -38,7 +38,7 @@ fn input_event_channel() -> (SyncSender<InputWorkerMessage>, Receiver<InputWorke
 
 /// Runs the display-only surface in the existing host fixtures.
 pub fn run_files_surface_session(stream: UnixStream, locale: Locale) -> io::Result<()> {
-    run_surface(stream, locale, None)
+    run_surface(stream, locale, None, false)
 }
 
 /// Product entry. The Files owner channel is separate from frames and keys.
@@ -47,13 +47,36 @@ pub fn run_brokered_files_surface_session(
     locale: Locale,
     owner: UnixStream,
 ) -> io::Result<()> {
+    run_brokered_surface(stream, locale, owner, false)
+}
+
+/// Product entry when the trusted Desktop requested a one-shot Files preview.
+pub fn run_home_selected_files_surface_session(
+    stream: UnixStream,
+    locale: Locale,
+    owner: UnixStream,
+) -> io::Result<()> {
+    run_brokered_surface(stream, locale, owner, true)
+}
+
+fn run_brokered_surface(
+    stream: UnixStream,
+    locale: Locale,
+    owner: UnixStream,
+    open_home_file: bool,
+) -> io::Result<()> {
     let timeout = Some(std::time::Duration::from_secs(3));
     owner.set_read_timeout(timeout)?;
     owner.set_write_timeout(timeout)?;
-    run_surface(stream, locale, Some(owner))
+    run_surface(stream, locale, Some(owner), open_home_file)
 }
 
-fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) -> io::Result<()> {
+fn run_surface(
+    stream: UnixStream,
+    locale: Locale,
+    owner: Option<UnixStream>,
+    open_home_file: bool,
+) -> io::Result<()> {
     let mut adapter = FilesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
     if owner.is_some() {
@@ -82,6 +105,8 @@ fn run_surface(stream: UnixStream, locale: Locale, owner: Option<UnixStream>) ->
     );
     let mut owner = owner.map(owner_view::OwnerView::new);
     let mut result = match owner.as_mut() {
+        Some(owner) if open_home_file => owner.open_home_file()
+            .and_then(|()| owner.refresh(&mut app, Location::root())),
         Some(owner) => owner.refresh(&mut app, Location::root()),
         None => Ok(()),
     };

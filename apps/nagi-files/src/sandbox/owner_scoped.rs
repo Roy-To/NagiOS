@@ -2460,6 +2460,8 @@ mod tests {
                 *fixture_directory.borrow_mut() = Some(files_root_fixture_path(data));
                 root.create_file_new(name, b"original")?;
                 root.create_file_new(Path::new("standby"), b"replacement")?;
+                root.create_directory(Path::new("private-folder"))?;
+                root.create_file_new(Path::new("private-folder/other.txt"), b"unrelated")?;
                 Ok(())
             },
             |root| {
@@ -2537,6 +2539,10 @@ mod tests {
                     };
                     assert_eq!(entries.len(), 1);
                     assert_eq!(entries[0].name, "report.txt");
+                    assert_eq!(
+                        files.read_durable_file(&delivered.location, delivered.resource_id).unwrap(),
+                        b"original"
+                    );
                     let current_read = || Request::Read {
                         resource: Reference {
                             location: entries[0].name.clone(),
@@ -2572,6 +2578,11 @@ mod tests {
                             .resolve_durable_search_hit(&delivered.location, delivered.resource_id)
                             .unwrap_err()
                             .kind,
+                        FilesErrorKind::Conflict,
+                    );
+                    assert_eq!(
+                        files.read_durable_file(&delivered.location, delivered.resource_id)
+                            .unwrap_err().kind,
                         FilesErrorKind::Conflict,
                     );
                     assert!(matches!(
@@ -2613,6 +2624,23 @@ mod tests {
                         ),
                         Reply::Read { contents } if contents == b"replacement"
                     ));
+
+                    // Normal Files search can match a parent path. Home
+                    // projects basenames and must not disclose the path via a hit.
+                    let inventory = search
+                        .search_durable(files, &directory, "private-folder", 10, &mut || Ok(()))
+                        .unwrap();
+                    assert!(inventory.iter().any(|row| row.title == "other.txt"));
+                    assert!(search
+                        .search_existing_ids(files, &directory, "private-folder", 10, &mut || Ok(()))
+                        .unwrap()
+                        .is_empty());
+                    assert_eq!(
+                        search
+                            .search_existing_ids(files, &directory, "other.txt", 10, &mut || Ok(()))
+                            .unwrap().len(),
+                        1,
+                    );
                 });
             },
         );
