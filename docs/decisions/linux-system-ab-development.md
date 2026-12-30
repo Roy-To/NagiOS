@@ -112,12 +112,37 @@ Existing two-field development records remain readable. Older runner
 versions reject the extended record, so do not reopen a new run's state
 with the old runner. This record is outside the guest Data filesystem.
 
-The implementation still needs a durable boot-control integration and
-fault tests for interruption immediately before and after confirmation,
-stale attempt receipts, a missing or unreadable B journal, and reopening
-the confirmed B journal on subsequent boots. Verify these with the
-existing signed admission path and actual Linux Data before using this
-design to satisfy M15.04 or M15.06.
+For the development integration, use a per-launch initramfs overlay as
+the transport from the trusted boot runner to the development PID 1.
+Build it while the selection lock is held, from the verified bundle and
+the durable selection. The runner must keep the staged bundle immutable
+and supply a single descriptor at a fixed path in the overlay. Derive the
+guest lookup from the descriptor's System image digest and attempt. The
+guest compares the digest to its verified System mount before requesting
+the journal from the existing Data owner. The owner uses the verified
+Data UUID and retains its existing directory and first-provision checks.
+The release kernel has no fw_cfg sysfs interface, and the development
+test does not rely on a kernel command line or guest-writable Data for
+authority over journal selection. This is a development transport, with
+the host boot runner in the trust boundary.
+
+For readiness, distinguish a boot's active trial attempt from the
+journal attempt retained across confirmed boots. A trial confirmation
+requires the current attempt and a receipt that the same journal opened
+again under the verified System and Data scopes. The circuit that
+reports ordinary registration or Desktop readiness is sufficient only
+for the first stage. On a subsequent boot of confirmed B, an unavailable
+journal fails startup under the existing journal policy. An absent
+receipt from trial B leaves the durable confirmation pointing at A. A
+retry uses a different journal attempt and can never consume readiness
+from the previous boot.
+
+The implementation still needs the guest handoff and fault tests for
+interruption immediately before and after confirmation, stale attempt
+receipts, a missing or unreadable B journal, and reopening the confirmed
+B journal on subsequent boots. Verify these with the existing signed
+admission path and actual Linux Data before using this design to satisfy
+M15.04 or M15.06.
 
 The development run uses test keys and synthetic Data. Product boot
 control, signed distribution, hardware recovery and compatibility
