@@ -34,7 +34,7 @@ from main_image_evidence import (
     input_acceptance_preflight, require_app_input_steps, require_boot_media, require_guest_check,
     require_profile_settings,
 )
-from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
+from main_image_data import DataError, SettingsReadback, read_data, read_ext4_uuid, read_profile_settings
 from notification_snapshot_receipt import (
     PinnedNotificationData, read_focus_paint, redact_focus_paint, require_focus_notices,
 )
@@ -996,8 +996,9 @@ class Flow:
             data = run / "data.raw"
             shutil.copyfile(self.bundle / "data-template.raw", data)
             # Keep the original open so its inode cannot be recycled while
-            # the guest and the stopped-image readers use its path.
-            data_handle = data.open("rb")
+            # the guest and the stopped-image readers use its path. Read
+            # without buffering so UUID checks see writes since the last boot.
+            data_handle = data.open("rb", buffering=0)
             digest = hashlib.file_digest(data_handle, "sha256").hexdigest()
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
@@ -1007,11 +1008,17 @@ class Flow:
                 else None
             )
 
-            def verify_data():
+            settings_uuid = (read_ext4_uuid(data_handle, "Settings readback")
+                             if self.profile_settings and focus_data is None else None)
+
+            def verify_data() -> None:
                 if focus_data is not None:
                     focus_data.verify()
-                elif data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                    return
+                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
                     raise DataError("the original Data copy was replaced")
+                if settings_uuid is not None and read_ext4_uuid(data_handle, "Settings readback") != settings_uuid:
+                    raise DataError("Settings Data filesystem UUID changed")
 
             if self.bootstrap_recovery:
                 if self.inventory_inputs is None:
@@ -1041,6 +1048,7 @@ class Flow:
                     verify_data()
                     if self.profile_settings:
                         settings_readbacks.append(read_profile_settings(data))
+                        verify_data()
                     if focus_data is not None and boot == 1:
                         if self.focus_notice is None:
                             raise FlowError("missing Home Focus notice after first boot")

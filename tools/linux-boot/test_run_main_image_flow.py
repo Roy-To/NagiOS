@@ -2,6 +2,9 @@
 
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
@@ -827,6 +830,10 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             "org.nagi.settings\n0000fffa\n0000fffa\n0000000000000007\n"
             "0000000000000001\n" + "0" * 64 + "\n"
         )
+        (profile / "reservation.v1").write_bytes(
+            b"NAGI-SETTINGS-PROFILE-1\n0000000000000001\nprofile_apps\nprincipal_apps\n"
+            b"0000000000000007\n"
+        )
         return objects / "snapshot-0000000000000007"
 
     def test_settings_readback_follows_owner_binding_and_checks_the_persisted_values(self):
@@ -886,22 +893,28 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                 })
                 profile = original.parent.parent
                 marker = profile / "app-root.v2"
+                reservation = profile / "reservation.v1"
                 if changed_binding == "object":
                     original.rename(original.with_name("snapshot-0000000000000008"))
-                    marker.write_text(marker.read_text().replace("0000000000000007", "0000000000000008"))
+                    for record in (marker, reservation):
+                        record.write_bytes(record.read_bytes().replace(b"0000000000000007", b"0000000000000008"))
                 else:
-                    marker.write_text(marker.read_text().replace("profile_apps", "profile_later"))
+                    for record in (marker, reservation):
+                        record.write_bytes(record.read_bytes().replace(b"profile_apps", b"profile_later"))
                     profile.rename(profile.with_name("profile_later"))
                 reopened = profile_settings_from_tree(tree)
                 self.assertEqual(saved.choices, reopened.choices)
                 with self.assertRaisesRegex(flow.FlowError, "owner binding changed"):
                     flow.profile_settings_receipt(saved, reopened, "ja")
 
-    def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
+    def settings_data_result(self, *, stopped_readback=None, final_readback=None, uuid=b"1" * 16):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / "data-template.raw"
-            template.write_bytes(b"synthetic development Data")
+            superblock = bytearray(0x78)
+            superblock[0x38:0x3a] = b"\x53\xef"
+            superblock[0x68:] = uuid
+            template.write_bytes(bytes(1024) + superblock + bytes(64 * 1024))
             source = "a" * 40
             pins = dict.fromkeys((*BUNDLE_FILES, "init"), "b" * 64)
             pins["data-template.raw"] = flow.hashlib.sha256(template.read_bytes()).hexdigest()
@@ -911,20 +924,219 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                                         (b"fixture owner binding",))
             persisted = {"notes": True, "calendar": True, "files": True}
 
-            def replace_after_read(data):
-                replacement = data.with_name("replacement.raw")
-                replacement.write_bytes(data.read_bytes())
-                replacement.replace(data)
+            def read_settings(data):
+                if stopped_readback:
+                    stopped_readback(data)
+                return readback
+
+            def read_saved_text(data):
+                if final_readback:
+                    final_readback(data)
                 return persisted
 
-            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest"), \
+            with patch.object(flow, "evidence", return_value=identity), patch.object(flow, "Guest") as guest, \
                  patch.object(report, "first_boot"), patch.object(report, "second_boot", return_value=persisted), \
-                 patch.object(flow, "read_profile_settings", return_value=readback), \
-                 patch.object(flow, "saved_text", side_effect=replace_after_read):
+                 patch.object(flow, "read_profile_settings", side_effect=read_settings), \
+                 patch.object(flow, "saved_text", side_effect=read_saved_text):
                 result = report.run()
-            self.assertFalse(result["passed"])
-            self.assertIn("original Data copy was replaced", result["error"])
-            self.assertNotIn("profile_settings", result)
+            return result, guest.call_count
+
+    def test_profile_result_rejects_data_replaced_during_the_last_readback(self):
+        def replace_after_read(data):
+            replacement = data.with_name("replacement.raw")
+            replacement.write_bytes(data.read_bytes())
+            replacement.replace(data)
+
+        result, boots = self.settings_data_result(final_readback=replace_after_read)
+        self.assertEqual(boots, 2)
+        self.assertFalse(result["passed"])
+        self.assertIn("original Data copy was replaced", result["error"])
+        self.assertNotIn("profile_settings", result)
+
+    def test_profile_result_keeps_the_pinned_data_uuid(self):
+        result, boots = self.settings_data_result()
+        self.assertEqual(boots, 2)
+        self.assertTrue(result["passed"], result.get("error"))
+        self.assertTrue(result["profile_settings"]["same_data_reboot"])
+
+    def test_profile_result_rejects_an_invalid_initial_data_uuid_before_boot(self):
+        result, boots = self.settings_data_result(uuid=bytes(16))
+        self.assertEqual(boots, 0)
+        self.assertFalse(result["passed"])
+        self.assertIn("valid ext4 identity", result["error"])
+        self.assertNotIn("profile_settings", result)
+
+    def test_profile_result_rejects_an_in_place_data_uuid_change(self):
+        def change_uuid(data):
+            with data.open("r+b") as stream:
+                stream.seek(1024 + 0x68)
+                stream.write(b"2" * 16)
+
+        for phase, expected_boots in (("stopped_readback", 1), ("final_readback", 2)):
+            with self.subTest(phase=phase):
+                result, boots = self.settings_data_result(**{phase: change_uuid})
+                self.assertEqual(boots, expected_boots)
+                self.assertFalse(result["passed"])
+                self.assertIn("Settings Data filesystem UUID changed", result["error"])
+                self.assertNotIn("profile_settings", result)
+
+    def test_settings_readback_requires_the_separate_object_reservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            reservation = snapshot.parent.parent / "reservation.v1"
+            expected = (
+                b"NAGI-SETTINGS-PROFILE-1\n0000000000000001\nprofile_apps\nprincipal_apps\n"
+                b"0000000000000007\n"
+            )
+            reservation.write_bytes(expected)
+            self.assertEqual(profile_settings_from_tree(tree).choices.revision, 3)
+            for original, replacement in (
+                (b"NAGI-SETTINGS-PROFILE-1", b"NAGI-CALENDAR-PROFILE-1"),
+                (b"0000000000000001", b"0000000000000002"),
+                (b"profile_apps", b"profile_later"),
+                (b"principal_apps", b"principal_other"),
+                (b"0000000000000007", b"0000000000000008"),
+            ):
+                with self.subTest(field=original):
+                    reservation.write_bytes(expected.replace(original, replacement))
+                    with self.assertRaisesRegex(DataError, "Settings object reservation"):
+                        profile_settings_from_tree(tree)
+            reservation.unlink()
+            with self.assertRaisesRegex(DataError, "Settings object reservation"):
+                profile_settings_from_tree(tree)
+
+    def test_settings_readback_rejects_noncanonical_owner_reservations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            marker = snapshot.parent.parent / "app-root.v2"
+            original = marker.read_bytes().replace(b"principal_apps", b"principal.apps:dev")
+            marker.write_bytes(original)
+            reservation = marker.with_name("reservation.v1")
+            reservation.write_bytes(reservation.read_bytes().replace(b"principal_apps", b"principal.apps:dev"))
+            self.assertEqual(profile_settings_from_tree(tree).choices.model, "standard")
+            for field, value in (
+                (1, b"0" * 16),
+                (1, b"000000000000000Z"),
+                (3, b"invalid principal"),
+                (3, b"p" * 129),
+                (5, b"0000fffb"),
+                (6, b"0000fffb"),
+                (8, b"0" * 16),
+                (9, b"Z" * 64),
+            ):
+                with self.subTest(field=field, value=value):
+                    fields = original.split(b"\n")
+                    fields[field] = value
+                    marker.write_bytes(b"\n".join(fields))
+                    with self.assertRaisesRegex(DataError, "invalid Settings owner binding"):
+                        profile_settings_from_tree(tree)
+
+            for record in (original.rstrip(b"\n"), original.replace(b"\n", b"\r\n")):
+                with self.subTest(record=record):
+                    marker.write_bytes(record)
+                    with self.assertRaisesRegex(DataError, "invalid Settings owner binding"):
+                        profile_settings_from_tree(tree)
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
+        "ext4 host tools are required",
+    )
+    def test_settings_owner_reservation_matches_the_app_root_inode_on_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "tree"
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            marker = snapshot.parent.parent / "app-root.v2"
+            record = marker.read_bytes().split(b"\n")
+            marker.unlink()
+            (marker.parent / "app-root").mkdir()
+            image = root / "data.raw"
+            subprocess.run(
+                ["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(tree), str(image), "8M"],
+                check=True, capture_output=True,
+            )
+            guest_profile = "/profile-settings-v1/profile_apps"
+
+            def debugfs(command, *, write=False):
+                flags = ["-w"] if write else []
+                return subprocess.run(
+                    ["debugfs", *flags, "-R", command, str(image)],
+                    check=True, capture_output=True, text=True,
+                ).stdout
+
+            app_root = f"{guest_profile}/app-root"
+            attributes = {"mode": "040700", "uid": "65530", "gid": "65530"}
+            for name, value in attributes.items():
+                debugfs(f"set_inode_field {app_root} {name} {value}", write=True)
+            listing = debugfs(f"stat {app_root}")
+            inode = int(re.search(r"^Inode: (\d+) ", listing).group(1))
+
+            marker_in_image = f"{guest_profile}/app-root.v2"
+            reservation_in_image = f"{guest_profile}/reservation.v1"
+
+            def make_private(path):
+                debugfs(f"set_inode_field {path} uid 0", write=True)
+                debugfs(f"set_inode_field {path} mode 0100600", write=True)
+
+            def reserve_app_root(bound_inode):
+                record[8] = f"{bound_inode:016x}".encode()
+                marker.write_bytes(b"\n".join(record))
+                debugfs(f"write {marker} {marker_in_image}", write=True)
+                make_private(marker_in_image)
+
+            make_private(reservation_in_image)
+            reserve_app_root(inode)
+            choices = flow.read_profile_settings(image).choices
+            self.assertEqual(choices, ProfileSettings(3, "ja-JP", True, "standard", "dark"))
+            for name, value in (("mode", "040755"), ("uid", "0"), ("gid", "0")):
+                with self.subTest(field=name):
+                    debugfs(f"set_inode_field {app_root} {name} {value}", write=True)
+                    try:
+                        with self.assertRaisesRegex(DataError, "Settings owner app-root permissions"):
+                            flow.read_profile_settings(image)
+                    finally:
+                        debugfs(f"set_inode_field {app_root} {name} {attributes[name]}", write=True)
+
+            for path in (marker_in_image, reservation_in_image):
+                with self.subTest(path=path, field="owner permission mask"):
+                    debugfs(f"set_inode_field {path} mode 0104600", write=True)
+                    try:
+                        self.assertEqual(flow.read_profile_settings(image).choices, choices)
+                    finally:
+                        make_private(path)
+                for field, changed in (("mode", "0100644"), ("uid", "65530")):
+                    with self.subTest(path=path, field=field):
+                        debugfs(f"set_inode_field {path} {field} {changed}", write=True)
+                        try:
+                            with self.assertRaisesRegex(DataError, "Settings reservation file metadata"):
+                                flow.read_profile_settings(image)
+                        finally:
+                            make_private(path)
+                with self.subTest(path=path, field="links"):
+                    alias = f"{path}.alias"
+                    debugfs(f"ln {path} {alias}", write=True)
+                    debugfs(f"set_inode_field {path} links_count 2", write=True)
+                    try:
+                        with self.assertRaisesRegex(DataError, "Settings reservation file metadata"):
+                            flow.read_profile_settings(image)
+                    finally:
+                        debugfs(f"rm {alias}", write=True)
+                        debugfs(f"set_inode_field {path} links_count 1", write=True)
+
+            debugfs(f"rm {marker_in_image}", write=True)
+            reserve_app_root(inode + 1)
+            with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
+                flow.read_profile_settings(image)
+            debugfs(f"rm {marker_in_image}", write=True)
+            reserve_app_root(inode)
+            debugfs(f"rmdir {app_root}", write=True)
+            with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
+                flow.read_profile_settings(image)
 
     def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
         with tempfile.TemporaryDirectory() as directory:
