@@ -546,9 +546,19 @@ class Flow:
         self.reopened: dict[str, bytes] = {}
         self.opened: dict[str, bytes] = {}
 
-    def shot(self, guest: Guest, name: str, step: str, *, require_stable: bool = False) -> bytes:
-        filename = f"{len(self.steps) + 1:02d}-{name}.png"
-        image = guest.settle(self.output / filename, require_stable=require_stable)
+    def shot(self, guest: Guest, name: str, step: str, *, require_stable: bool = False,
+             expected_ppm: Callable[[bytes], bool] | None = None) -> bytes:
+        suffix = "ppm" if expected_ppm is not None else "png"
+        filename = f"{len(self.steps) + 1:02d}-{name}.{suffix}"
+        if expected_ppm is not None:
+            pending = guest.run / "evidence-frame.ppm"
+            try:
+                image = guest.settle(pending, require_stable=True, expected_frame=expected_ppm)
+                (self.output / filename).write_bytes(image)
+            finally:
+                pending.unlink(missing_ok=True)
+        else:
+            image = guest.settle(self.output / filename, require_stable=require_stable)
         self.steps.append({"step": step, "screen": filename,
                            "sha256": hashlib.sha256(image).hexdigest()})
         return image
@@ -744,6 +754,9 @@ class Flow:
                   require_stable=self.include_home)
         if self.profile_settings:
             self.exercise_profile_settings(guest)
+            if self.include_home:
+                # Restore a PNG baseline for the keyboard Close comparison.
+                guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
         guest.keys("esc")
         if self.include_home:
             self.shot(guest, "settings-closed", "Settings closed by keyboard", require_stable=True)
@@ -776,8 +789,8 @@ class Flow:
             self.click_after_stable_frame(guest, (12, 86))
         else:
             guest.keys("down", "down", "ret")
-        guest.wait_for_dark_settings()
-        self.shot(guest, "settings-profile-return", "Returned from Profile Settings", require_stable=True)
+        self.shot(guest, "settings-profile-return", "Returned from Profile Settings",
+                  expected_ppm=is_dark_settings_frame)
 
     def close_to_desktop(self, guest: Guest, app: str) -> None:
         close_point = None

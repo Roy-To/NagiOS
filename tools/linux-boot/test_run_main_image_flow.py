@@ -597,14 +597,15 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             with self.subTest(pointer=pointer):
                 guest = Mock(run=Path("fixture"))
                 guest.settle.return_value = b"frame"
-                runner = flow.Flow(Path("bundle"), Path("report"), "ja",
-                                   pointer_launch=pointer, profile_settings=True)
-                runner.exercise_profile_settings(guest)
-                guest.wait_for_dark_settings.assert_called_once_with()
-                self.assertLess(guest.mock_calls.index(call.wait_for_dark_settings()),
-                                guest.mock_calls.index(call.settle(
-                                    Path("report/04-settings-profile-return.png"), require_stable=True,
-                                )))
+                with tempfile.TemporaryDirectory() as directory:
+                    runner = flow.Flow(Path("bundle"), Path(directory), "ja",
+                                       pointer_launch=pointer, profile_settings=True)
+                    runner.exercise_profile_settings(guest)
+                guest.wait_for_dark_settings.assert_not_called()
+                self.assertEqual(guest.settle.call_args, call(
+                    Path("fixture/evidence-frame.ppm"), require_stable=True,
+                    expected_frame=flow.is_dark_settings_frame,
+                ))
                 # Back is the fourth row, after Notification Focus.
                 if pointer:
                     self.assertEqual(guest.move_pointer.call_args_list,
@@ -619,20 +620,67 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                     guest.click_pointer.assert_not_called()
                 self.assertEqual([step["screen"] for step in runner.steps], [
                     "01-settings-profile.png", "02-settings-notifications.png",
-                    "03-settings-model.png", "04-settings-profile-return.png",
+                    "03-settings-model.png", "04-settings-profile-return.ppm",
                 ])
 
-    def test_profile_back_rejects_an_unrecognized_return_screen(self):
+    def test_profile_back_requires_the_saved_frame_to_be_recognized(self):
+        blank = b"P6\n320 200\n255\n" + bytes(320 * 200 * 3)
+        recognized = bytearray(blank)
+        header_size = len(blank) - 320 * 200 * 3
+        for x, y, color in ((4, 100, (17, 25, 36)), (315, 4, (11, 17, 26)), (10, 88, (37, 83, 76))):
+            start = header_size + (y * 320 + x) * 3
+            recognized[start:start + 3] = bytes(color)
+        recognized = bytes(recognized)
+
         for pointer in (False, True):
-            with self.subTest(pointer=pointer):
-                guest = Mock(run=Path("fixture"))
-                guest.settle.return_value = b"frame"
-                guest.wait_for_dark_settings.side_effect = flow.FlowError("Dark Settings did not return")
-                runner = flow.Flow(Path("bundle"), Path("report"), "en",
-                                   pointer_launch=pointer, profile_settings=True)
-                with self.assertRaisesRegex(flow.FlowError, "Dark Settings did not return"):
-                    runner.exercise_profile_settings(guest)
-                self.assertFalse(any("profile-return" in step["screen"] for step in runner.steps))
+            for final_frame in (blank, recognized):
+                with self.subTest(pointer=pointer, recognized=final_frame == recognized), \
+                     tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory)
+                    guest = Mock(run=output, last=b"model selection")
+
+                    def settle(path, **options):
+                        if path.name.startswith("04-") or path.name == "evidence-frame.ppm":
+                            frames = iter((recognized, *([final_frame] * 24)))
+
+                            def write_screen(frame_path):
+                                pixels = next(frames)
+                                frame_path.write_bytes(pixels)
+                                return pixels
+
+                            capture = Mock(last=guest.last, screen=write_screen)
+                            with patch.object(flow.time, "sleep"), \
+                                 patch.object(flow.time, "monotonic", side_effect=range(25)):
+                                return flow.Guest.settle(capture, path, **options)
+                        return b"earlier capture"
+
+                    guest.settle.side_effect = settle
+                    runner = flow.Flow(Path("bundle"), output, "en",
+                                       pointer_launch=pointer, profile_settings=True)
+                    evidence = output / "04-settings-profile-return.ppm"
+                    if final_frame == blank:
+                        with self.assertRaisesRegex(flow.FlowError, "screen did not settle"):
+                            runner.exercise_profile_settings(guest)
+                        self.assertFalse(evidence.exists())
+                        self.assertEqual(len(runner.steps), 3)
+                    else:
+                        runner.exercise_profile_settings(guest)
+                        self.assertEqual(evidence.read_bytes(), recognized)
+                        self.assertEqual(runner.steps[-1]["sha256"], flow.hashlib.sha256(recognized).hexdigest())
+                    self.assertFalse((output / "evidence-frame.ppm").exists())
+
+    def test_profile_keyboard_close_uses_a_fresh_png_baseline_before_input(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "en", include_home=True,
+                           profile_settings=True)
+        with patch.object(runner, "exercise_profile_settings"):
+            runner.exercise_settings(guest)
+        self.assertEqual(guest.mock_calls[-3:], [
+            call.settle(Path("fixture/pending.png"), require_stable=True, accept_unchanged=True),
+            call.keys("esc"),
+            call.settle(Path("report/02-settings-closed.png"), require_stable=True),
+        ])
 
     def test_five_app_settings_checks_theme_after_input_before_recording(self):
         for pointer in (False, True):
