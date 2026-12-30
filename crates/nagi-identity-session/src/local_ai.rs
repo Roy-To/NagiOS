@@ -27,16 +27,24 @@ impl LocalAiRequestSession {
         session: &Arc<SessionLeaseRevalidationHandle>,
         admit: impl FnOnce() -> Result<R, E>,
     ) -> Result<(Self, R), LocalAiAdmissionError<E>> {
-        let result = session
-            .with_live_session_effect(admit)
+        Self::admit_request(session, |binding| admit().map(|value| (binding, value)))
+    }
+
+    /// Insert the binding and its request into the same bounded owner queue
+    /// operation. Constructing the queue entry afterwards would let logout
+    /// race publication. The callback must not wait for space or do I/O.
+    pub fn admit_request<R, E>(
+        session: &Arc<SessionLeaseRevalidationHandle>,
+        enqueue: impl FnOnce(Self) -> Result<R, E>,
+    ) -> Result<R, LocalAiAdmissionError<E>> {
+        session
+            .with_live_session_effect(|| {
+                enqueue(Self {
+                    session: Arc::clone(session),
+                })
+            })
             .map_err(LocalAiAdmissionError::Session)?
-            .map_err(LocalAiAdmissionError::Broker)?;
-        Ok((
-            Self {
-                session: Arc::clone(session),
-            },
-            result,
-        ))
+            .map_err(LocalAiAdmissionError::Broker)
     }
 
     /// Recheck the originating Desktop after model verification and before
