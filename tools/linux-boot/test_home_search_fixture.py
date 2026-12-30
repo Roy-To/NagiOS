@@ -691,6 +691,38 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                         paint(28 + index * 7 + column, 49 + row, (25, 37, 43))
         return b"P6\n320 200\n255\n" + pixels
 
+    def test_home_search_does_not_publish_a_matching_frame_after_guest_exit(self):
+        from run_main_image_scenarios import Scenario, exercise_home_search_prompt_targets
+
+        pixels = bytearray(320 * 200 * 3)
+        for x, y, color in ((91, 112, (8, 119, 110)), (197, 32, (8, 119, 110)),
+                            (0, 195, (243, 247, 247)), (319, 195, (243, 247, 247))):
+            position = (y * 320 + x) * 3
+            pixels[position:position + 3] = bytes(color)
+        frame = b"P6\n320 200\n255\n" + pixels
+        guest = Mock()
+        guest.lines.return_value = []
+        guest.process.poll.side_effect = [None, 1]
+
+        def capture(path, *, accept_unchanged, expected_frame):
+            self.assertTrue(accept_unchanged)
+            path.write_bytes(frame)
+            self.assertTrue(expected_frame(frame))
+            return frame
+
+        guest.settle.side_effect = capture
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "evidence"
+            output.mkdir()
+            scenario = Scenario(root, output, "en")
+            with self.assertRaisesRegex(FlowError, "home-launcher guest exited before input"):
+                exercise_home_search_prompt_targets(scenario, guest)
+            self.assertEqual(scenario.steps, [])
+            self.assertEqual(list(output.iterdir()), [])
+            self.assertEqual(list(root.iterdir()), [output])
+            guest.click_pointer.assert_not_called()
+
     def test_home_launcher_and_sign_out_check_health_before_the_next_action(self):
         from run_main_image_scenarios import exercise_home_search_prompt_targets
 
@@ -715,9 +747,10 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                         else:
                             guest.process.poll.return_value = 0
 
-                    def shot(_guest, name, _description, *, expected_frame):
+                    def shot(_guest, name, _description, *, expected_frame, before_publish):
                         if name == shot_name:
                             lose_health()
+                        before_publish()
 
                     def settle(*_args, **_kwargs):
                         if guest.settle.call_count == settle_number:
@@ -760,13 +793,14 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                         return (guest.keys.call_count, guest.type.call_count, guest.click_pointer.call_count,
                                 scenario.replace.call_count, scenario.unlock.call_count)
 
-                    def shot(_guest, name, _description, *, expected_frame):
+                    def shot(_guest, name, _description, *, expected_frame, before_publish):
                         if name == stage:
                             actions_at_fault.append(action_counts())
                             if reason == "OOM":
                                 guest.lines.return_value = ["Out of memory"]
                             else:
                                 guest.process.poll.return_value = 0
+                        before_publish()
 
                     scenario.shot.side_effect = shot
                     with patch("home_search_destinations.select_fixture_destination",
@@ -950,7 +984,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                 caption = ("Let Home search note titles?" if provider == "notes"
                            else "Let Home search file names?")
 
-                def shot(_guest, name, _description, *, expected_frame):
+                def shot(_guest, name, _description, *, expected_frame, before_publish):
                     if name != failed_stage:
                         return
                     for frame in (empty[old], empty[old], empty[old], self.permission_frame(caption)):
