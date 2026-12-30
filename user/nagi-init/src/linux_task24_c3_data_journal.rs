@@ -190,6 +190,16 @@ impl Task24C3DataJournalDirectory {
             ));
         }
         let root = SelectedDataRoot::from_selected_volume(attempt_root)?;
+        let root_fd = root.as_fd();
+        if trial
+            && path_exists_at(root_fd, DATA_JOURNAL_DIRECTORY)?
+            && !path_exists_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME)?
+            && !path_exists_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME)?
+        {
+            return Err(invalid_marker(
+                "development C3 journal is missing its attempt marker",
+            ));
+        }
         Self::open_product_scope(root, service_id, marker_bytes, trial)
     }
 
@@ -1119,7 +1129,39 @@ mod tests {
         assert!(
             Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &foreign).is_err()
         );
-        assert!(!directory.path().join(foreign.directory_name()).exists());
+        let foreign_scope = directory.path().join(foreign.directory_name());
+        assert!(!foreign_scope.exists());
+
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&foreign_scope)
+            .unwrap();
+        let foreign_journal = foreign_scope.join(DATA_JOURNAL_DIRECTORY);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&foreign_journal)
+            .unwrap();
+        for name in [DATA_JOURNAL_FILE, DATA_JOURNAL_LOCK_FILE] {
+            fs::copy(
+                scope.join(DATA_JOURNAL_DIRECTORY).join(name),
+                foreign_journal.join(name),
+            )
+            .unwrap();
+        }
+        let foreign_trial = select("trial", "e938c13a-620d-4bf3-9871-56c4c1fa377d");
+        assert!(Task24C3DataJournalDirectory::open_development_ab(
+            &data,
+            service_id,
+            &foreign_trial
+        )
+        .is_err());
+        assert!(!foreign_scope
+            .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME)
+            .exists());
+        assert!(!foreign_scope
+            .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME)
+            .exists());
         assert_eq!(fs::read(a_marker).unwrap(), a_marker_before);
     }
 
