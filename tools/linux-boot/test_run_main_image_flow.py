@@ -801,6 +801,12 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                         debugfs(f"set_inode_field {app_root} {name} {attributes[name]}", write=True)
 
             for path in (marker_in_image, reservation_in_image):
+                with self.subTest(path=path, field="owner permission mask"):
+                    debugfs(f"set_inode_field {path} mode 0104600", write=True)
+                    try:
+                        self.assertEqual(flow.read_profile_settings(image).choices, choices)
+                    finally:
+                        make_private(path)
                 for field, changed in (("mode", "0100644"), ("uid", "65530")):
                     with self.subTest(path=path, field=field):
                         debugfs(f"set_inode_field {path} {field} {changed}", write=True)

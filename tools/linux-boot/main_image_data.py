@@ -526,7 +526,7 @@ def require_settings_reservation_metadata(image: Path, directory: str) -> None:
             ["debugfs", "-R", f"stat {directory}/{name}", str(image)],
             check=True, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
         ).stdout
-        mode = re.search(r"^Inode: [1-9][0-9]*\s+Type: regular\s+Mode:\s+([0-7]{4})\b", entry, re.M)
+        mode = re.search(r"^Inode: [1-9][0-9]*\s+Type: regular\s+Mode:\s+(0[0-7]{3,4})\b", entry, re.M)
         owner = re.search(r"^User:\s+0\s+Group:", entry, re.M)
         links = re.search(r"^Links:\s+1\s+Blockcount:", entry, re.M)
         if mode is None or int(mode[1], 8) & 0o777 != 0o600 or owner is None or links is None:
