@@ -240,15 +240,17 @@ class LocalAiRunTests(unittest.TestCase):
         with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
             local_ai.time, "sleep",
         ):
-            result = local_ai.record_home(guest, flow, self.bundle)
+            observed_serial, observed_frames = local_ai.record_home(guest, flow, self.bundle)
         flow.register_and_unlock.assert_called_once_with(guest)
         flow.opened_app.assert_called_once()
         guest.type.assert_called_once_with(local_ai.SYNTHETIC_QUESTION)
         self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("q",), ("ret",)])
-        self.assertEqual(result, (answer + "\n").encode())
+        self.assertEqual(observed_serial, (answer + "\n").encode())
+        self.assertEqual(set(observed_frames), set(local_ai.HOME_FRAME_NAMES))
         for name, frame in (("question", question), ("pending", pending),
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
+            self.assertEqual(observed_frames[f"{name}.ppm"], hashlib.sha256(frame).hexdigest())
 
     def test_guest_failure_during_answer_wait_prevents_reply_capture(self):
         guest, flow = Mock(), Mock()
@@ -683,6 +685,7 @@ class LocalAiRunTests(unittest.TestCase):
                     local_ai, "record_home",
                     side_effect=local_ai.HomeRequestFailed("worker_exited", "loading_model")
                     if capture_failed else None,
+                    return_value=(b"observed serial", {}),
                 ), patch.object(local_ai, "inspect_recording") as inspect:
                     guest.return_value.process.returncode = returncode
                     guest.return_value.stop.side_effect = OSError("synthetic cleanup failure")
@@ -766,6 +769,7 @@ class LocalAiRunTests(unittest.TestCase):
             ("truncation", 5, ""),
             ("missing-count", None, ""),
             ("unwitnessed-exit", 5, ""),
+            ("frame-replacement", 5, ""),
             ("kernel-panic", 5, "Kernel panic - not syncing: synthetic"),
             ("pid1-failure", 5, "nagi-init: startup failed"),
             ("guest-oom", 5, "Out of memory: Killed process"),
@@ -787,14 +791,16 @@ class LocalAiRunTests(unittest.TestCase):
 
                 def capture_home(_guest, _flow, path):
                     (path / "serial.log").write_bytes(observed)
-                    for name, frame in (
+                    frames = (
                         ("question", home_capture()),
-                        ("pending", home_capture(body_x=15)),
+                        ("pending", home_capture(body_x=15, control_x=10)),
                         ("reply", home_capture(body_x=16)),
                         ("reply-stable", home_capture(body_x=16)),
-                    ):
+                    )
+                    for name, frame in frames:
                         (path / f"{name}.ppm").write_bytes(frame)
-                    return observed
+                    return observed, {f"{name}.ppm": hashlib.sha256(frame).hexdigest()
+                                      for name, frame in frames}
 
                 def stop_guest():
                     final = observed
@@ -802,6 +808,11 @@ class LocalAiRunTests(unittest.TestCase):
                         final = observed.replace(b"original boot trace", b"replaced boot trace")
                     elif name == "truncation":
                         final = observed.removeprefix(b"original boot trace\n")
+                    if name == "frame-replacement":
+                        for frame_name in ("reply", "reply-stable"):
+                            (output / f"{frame_name}.ppm").write_bytes(
+                                home_capture(body_x=16, control_x=10),
+                            )
                     if final_line:
                         final += (final_line + "\n").encode()
                     (output / "serial.log").write_bytes(final)
@@ -834,6 +845,12 @@ class LocalAiRunTests(unittest.TestCase):
                     self.assertIsNone(receipt["generated_tokens"])
                     self.assertNotIn("recording", receipt)
                     self.assertIn("final serial does not preserve", receipt["error"])
+                    continue
+                if name == "frame-replacement":
+                    self.assertFalse(receipt["observations_complete"])
+                    self.assertIsNone(receipt["generated_tokens"])
+                    self.assertNotIn("recording", receipt)
+                    self.assertIn("final Home frames differ from the observed capture", receipt["error"])
                     continue
                 if final_line and name != "healthy-append":
                     self.assertFalse(receipt["observations_complete"])
