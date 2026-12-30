@@ -192,6 +192,26 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertEqual(attempted, [("A", True), ("B", False)])
         self.assertEqual(unconfirmed["outcome"], "readiness-withheld")
 
+        for label, failure in (("timeout", TimeoutError("readiness deadline")),
+                               ("exit", RuntimeError("QEMU exited before readiness"))):
+            with self.subTest(label=label):
+                halted_data = self.root / f"{label}-data.raw"
+                shutil.copyfile(pair.a / "data-template.raw", halted_data)
+                attempted.clear()
+
+                def fail_guest(plan, directory, *, commit_ready):
+                    attempted.append((plan.bundle.slot, commit_ready))
+                    if plan.attempt is not None:
+                        raise failure
+                    return observe(plan, directory, commit_ready=commit_ready)
+
+                with patch("run_system_ab_flow.observe_guest", side_effect=fail_guest):
+                    with self.assertRaises(type(failure)) as caught:
+                        run_pair(replace(pair, data=halted_data), self.root / f"{label}-run")
+                self.assertIs(caught.exception, failure)
+                self.assertIn("System A/B phase: unconfirmed-b", caught.exception.__notes__)
+                self.assertEqual(attempted, [("A", True), ("B", False)])
+
         def fail_confirming_trial(plan, directory, *, commit_ready):
             if plan.attempt is not None and commit_ready:
                 wait_for_ready(process, observed_failure, timeout=1)

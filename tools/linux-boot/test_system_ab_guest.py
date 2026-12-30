@@ -109,6 +109,22 @@ class SystemABGuestTest(unittest.TestCase):
                 elif label == "forced":
                     process.kill.assert_called_once_with()
 
+    def test_reap_failure_preserves_the_startup_failure(self):
+        directory = self.root / "failed-startup"
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [TimeoutExpired("fixture", 20), TimeoutExpired("fixture", 20)]
+
+        def launch(*_args, **_kwargs):
+            (directory / "serial.log").write_text("nagi-init: startup failed\n", encoding="utf-8")
+            return process
+
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+            with self.assertRaisesRegex(GuestStartupFailure, "startup failure") as caught:
+                observe_guest(self.plan, directory)
+        self.assertIn("QEMU cleanup failed (TimeoutExpired)", caught.exception.__notes__)
+        process.kill.assert_called_once_with()
+
     def test_exit_with_only_readiness_is_not_a_confirmed_boot(self):
         serial = self.root / "serial.log"
         serial.write_text(DESKTOP_READY + "\n", encoding="utf-8")

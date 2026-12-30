@@ -46,6 +46,19 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
     raise TimeoutError("System trial did not report readiness before the deadline")
 
 
+def reap_guest(process: subprocess.Popen) -> int | None:
+    exit_code = process.poll()
+    if exit_code is not None:
+        return exit_code
+    process.terminate()
+    try:
+        return process.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=20)
+        return None
+
+
 def observe_guest(
     plan: BootPlan, directory: Path, *, commit_ready: bool = True, timeout: float = 120
 ) -> BootHealth | None:
@@ -57,21 +70,17 @@ def observe_guest(
             guest_argv(plan), cwd=directory, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
         )
-        forced_exit = False
         try:
             wait_for_ready(process, serial, timeout)
-        finally:
-            exit_code = process.poll()
-            if exit_code is None:
-                process.terminate()
-                try:
-                    exit_code = process.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    forced_exit = True
-                    process.kill()
-                    exit_code = process.wait(timeout=20)
+        except BaseException as failure:
+            try:
+                reap_guest(process)
+            except (OSError, subprocess.SubprocessError) as cleanup:
+                failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
+            raise
+        exit_code = reap_guest(process)
     reject_startup_failure(serial.read_text(encoding="utf-8", errors="replace").split("\n"))
-    if forced_exit or exit_code != 0:
+    if exit_code != 0:
         raise RuntimeError("System trial QEMU did not exit successfully after readiness")
     if commit_ready and plan.attempt is not None:
         return BootHealth(plan.bundle, plan.attempt)

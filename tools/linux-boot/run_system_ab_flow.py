@@ -11,7 +11,7 @@ import subprocess
 from uuid import UUID
 
 from build_system_ab_pair import SystemPair, build_pair
-from run_system_ab_guest import GuestStartupFailure, observe_guest
+from run_system_ab_guest import observe_guest
 from system_ab_update import SystemUpdate
 
 
@@ -77,10 +77,7 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
                 raise ValueError(f"unexpected System selection for {phase}")
             check_data(plan.data, f"before {phase}")
             outcome = "ready" if commit_ready else "readiness-withheld"
-            try:
-                health = observe_guest(plan, output / phase, commit_ready=commit_ready)
-            except GuestStartupFailure as error:
-                raise GuestStartupFailure(f"{phase}: {error}") from error
+            health = observe_guest(plan, output / phase, commit_ready=commit_ready)
             check_data(plan.data, f"after {phase}")
             record = {
                 "phase": phase,
@@ -95,7 +92,11 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             boots.append(record)
             return health
 
-        return update.run_boot(observe)
+        try:
+            return update.run_boot(observe)
+        except Exception as error:
+            error.add_note(f"System A/B phase: {phase}")
+            raise
 
     # Seed the disposable filesystem before the first guest can mount it.
     subprocess.run(
