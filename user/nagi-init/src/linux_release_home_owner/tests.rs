@@ -77,6 +77,8 @@ impl Fixture {
             session: FakeSession(Arc::clone(&session)),
             resource_lookup,
             #[cfg(feature = "linux-notes-app")]
+            notes_search: None,
+            #[cfg(feature = "linux-notes-app")]
             activity: None,
         };
         let (ended, answering): (Sender<io::Result<()>>, _) = channel();
@@ -159,6 +161,49 @@ fn home_without_activity_owner_keeps_normal_app_discovery() {
         fixture.call(HomeOperation::ListApps),
         HomeResult::Apps { apps: apps() },
     );
+}
+
+#[test]
+fn home_search_choices_are_independent_and_start_denied_each_session() {
+    let session = consent::SearchConsent::default();
+    let next_session = consent::SearchConsent::default();
+    assert!(!session.allows(SearchTarget::Files));
+    assert!(!session.allows(SearchTarget::Notes));
+    session.set(SearchTarget::Notes, true);
+    assert!(session.allows(SearchTarget::Notes));
+    assert!(!session.allows(SearchTarget::Files));
+    session.set(SearchTarget::Files, true);
+    session.set(SearchTarget::Notes, false);
+    assert!(session.allows(SearchTarget::Files));
+    assert!(!session.allows(SearchTarget::Notes));
+
+    assert!(!next_session.allows(SearchTarget::Files));
+    assert!(!next_session.allows(SearchTarget::Notes));
+}
+
+#[test]
+fn a_signed_home_search_declaration_does_not_supply_provider_consent() {
+    let home = AppId::from_identifier(HOME.as_bytes());
+    let wrong_app = AppId::from_identifier(b"org.nagi.notes");
+    for state in [
+        GrantCheck::NotLive,
+        GrantCheck::NotDeclared,
+        GrantCheck::Denied,
+    ] {
+        assert!(!grants::may_request_resource_search(home, state));
+    }
+    for state in [GrantCheck::Granted, GrantCheck::ConsentRequired] {
+        assert!(grants::may_request_resource_search(home, state));
+    }
+    assert!(!grants::may_request_resource_search(
+        wrong_app,
+        GrantCheck::Granted
+    ));
+    assert!(!grants::permitted(
+        home,
+        grants::RESOURCE_SEARCH,
+        GrantCheck::ConsentRequired
+    ));
 }
 
 // Permission (ADR 0076).
@@ -468,6 +513,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
         choice: Arc::new(Choice::<Shell>::new()),
         session: FakeSession(Arc::new(AtomicBool::new(true))),
         resource_lookup: None,
+        #[cfg(feature = "linux-notes-app")]
+        notes_search: None,
         #[cfg(feature = "linux-notes-app")]
         activity: None,
     };

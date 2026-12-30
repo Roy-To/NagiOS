@@ -201,6 +201,8 @@ pub(super) fn run(
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+    let home_search_consent = Arc::new(home_owner::consent::SearchConsent::default());
     #[cfg(feature = "linux-settings-surface")]
     let mut settings = saved_settings::SessionSettings::new(locale);
     #[cfg(feature = "linux-settings-surface")]
@@ -338,6 +340,8 @@ pub(super) fn run(
                             settings.publisher(),
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
+                            #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+                            Arc::clone(&home_search_consent),
                             #[cfg(feature = "linux-files-app")]
                             login_child,
                             || {
@@ -659,6 +663,9 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))] home_search_consent: Arc<
+        home_owner::consent::SearchConsent,
+    >,
     #[cfg(feature = "linux-files-app")]
     login_child: &super::linux_task24_endpoint_launch::RetainedLoginChild,
     mut login_live: impl FnMut() -> bool,
@@ -690,6 +697,8 @@ fn launch(
     let mut notes_attachment = None;
     #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
     let mut home_activity = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+    let mut home_notes = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
@@ -834,19 +843,21 @@ fn launch(
         AppId::Home => {
             #[cfg(feature = "linux-notes-app")]
             {
-                home_activity = authority
-                    .request_profile_snapshot(
-                        login_lease,
-                        storage,
-                        crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
-                    )
-                    .ok()
-                    .and_then(|snapshot| {
-                        let (notes, _, _) = authority
-                            .request_notes_attachment(login_lease, storage)
-                            .ok()?;
-                        Some(notes_owner::HomeNotesActivity::new(snapshot, notes))
-                    });
+                if let Ok((notes, _, _)) = authority.request_notes_attachment(login_lease, storage)
+                {
+                    let notes = Arc::new(notes);
+                    home_activity = authority
+                        .request_profile_snapshot(
+                            login_lease,
+                            storage,
+                            crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
+                        )
+                        .ok()
+                        .map(|snapshot| {
+                            notes_owner::HomeNotesActivity::new(snapshot, Arc::clone(&notes))
+                        });
+                    home_notes = Some(notes_owner::HomeNotesSearch::new(notes));
+                }
             }
             let session = authority
                 .desktop_session_revalidation(login_lease)
@@ -1202,6 +1213,10 @@ fn launch(
                 child,
                 #[cfg(feature = "linux-notes-app")]
                 home_activity,
+                #[cfg(feature = "linux-notes-app")]
+                home_notes,
+                #[cfg(feature = "linux-notes-app")]
+                Arc::clone(&home_search_consent),
             ) {
                 Ok(broker) => (Some(broker), None),
                 Err(owner) => {

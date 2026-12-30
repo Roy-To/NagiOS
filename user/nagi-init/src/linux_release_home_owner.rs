@@ -24,6 +24,8 @@ use nagi_model::AppId;
 
 #[path = "linux_release_home_owner/choice.rs"]
 pub(super) mod choice;
+#[path = "linux_release_home_owner/consent.rs"]
+pub(super) mod consent;
 #[path = "linux_release_home_owner/grants.rs"]
 pub(super) mod grants;
 #[path = "linux_release_home_owner/launching.rs"]
@@ -31,6 +33,10 @@ pub(super) mod launching;
 #[cfg(test)]
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;
+
+#[cfg(feature = "linux-notes-app")]
+#[path = "linux_release_home_owner/notes_search.rs"]
+mod notes_search;
 
 use choice::{Choice, Destination, Verdict};
 
@@ -128,6 +134,8 @@ pub(super) struct HomeOwner<App, Session> {
     session: Session,
     resource_lookup: Option<Arc<ResourceLookup>>,
     #[cfg(feature = "linux-notes-app")]
+    notes_search: Option<Arc<notes_search::NotesSearch>>,
+    #[cfg(feature = "linux-notes-app")]
     activity: Option<super::notes_owner::HomeNotesActivity>,
 }
 
@@ -139,7 +147,29 @@ pub(super) fn start<App: Copy + Send + 'static>(
     channel: UnixStream,
     child: SpawnedProcessPidfd,
     #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
+    #[cfg(feature = "linux-notes-app")] notes: Option<super::notes_owner::HomeNotesSearch>,
+    #[cfg(feature = "linux-notes-app")] consent: Arc<consent::SearchConsent>,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
+    #[cfg(feature = "linux-notes-app")]
+    let notes_search = notes.map(|notes| {
+        Arc::new(notes_search::NotesSearch::new(
+            notes,
+            record,
+            Arc::clone(&session),
+            consent,
+        ))
+    });
+    #[cfg(feature = "linux-notes-app")]
+    let resource_lookup = notes_search.as_ref().map(|notes| {
+        let notes = Arc::clone(notes);
+        Arc::new(
+            move |text: &str, targets: &[SearchTarget], cancelled: &AtomicBool| {
+                notes.lookup(text, targets, cancelled)
+            },
+        ) as Arc<ResourceLookup>
+    });
+    #[cfg(not(feature = "linux-notes-app"))]
+    let resource_lookup = None;
     HomeBroker::start(
         HomeOwner {
             apps,
@@ -149,7 +179,9 @@ pub(super) fn start<App: Copy + Send + 'static>(
             }),
             choice,
             session,
-            resource_lookup: None,
+            resource_lookup,
+            #[cfg(feature = "linux-notes-app")]
+            notes_search,
             #[cfg(feature = "linux-notes-app")]
             activity,
         },
@@ -253,8 +285,23 @@ fn serve<App: Copy, Session: LiveSession>(
                     HomeResult::OpenRefused
                 }
             }
-            // No resource provider has issued a visible selection on this channel yet.
-            HomeOperation::OpenSearchObject { .. } => HomeResult::OpenRefused,
+            HomeOperation::OpenSearchObject { .. } => {
+                #[cfg(feature = "linux-notes-app")]
+                {
+                    let destination =
+                        end.returned_resource_selection()
+                            .and_then(|(target, id)| match target {
+                                SearchTarget::Notes => owner.notes_search.as_ref()?.open(id),
+                                SearchTarget::Files => None,
+                            });
+                    if owner.reply_to_open(&mut io, &mut end, destination.map(Destination::Note))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                #[cfg(not(feature = "linux-notes-app"))]
+                HomeResult::OpenRefused
+            }
             HomeOperation::Search { text, targets } => {
                 match lookup_resources(
                     owner.resource_lookup.as_ref(),
@@ -264,6 +311,11 @@ fn serve<App: Copy, Session: LiveSession>(
                     &mut end,
                 )? {
                     ResourceOutcome::Results(result) => {
+                        #[cfg(feature = "linux-notes-app")]
+                        let result = match &owner.notes_search {
+                            Some(notes) => notes.check_reply(result, &targets),
+                            None => result,
+                        };
                         reply_resource_search(&mut end, &mut io, &result, &targets)?;
                     }
                     ResourceOutcome::Overtaken(operation) => overtaking = Some(operation),

@@ -1,10 +1,11 @@
-//! Which app may ask PID 1 for the app list and to open an app (ADR 0076).
+//! Which live Home launch may ask PID 1 to discover apps, open apps, or search.
 
 use libnagi::launch::GrantCheck;
 use nagi_model::AppId;
 
 pub(crate) const DISCOVER: &[u8] = b"apps.discover";
 pub(crate) const LAUNCH: &[u8] = b"apps.launch";
+pub(crate) const RESOURCE_SEARCH: &[u8] = b"home.resources.search";
 
 /// The only capabilities that take effect without a decision by the user. A
 /// new entry needs a decision by the product owner and a new ADR.
@@ -25,4 +26,12 @@ pub(crate) fn permitted(app_id: AppId, capability: &[u8], check: GrantCheck) -> 
         .iter()
         .any(|(app, listed)| AppId::from_identifier(app) == app_id && *listed == capability);
     listed && matches!(check, GrantCheck::Granted | GrantCheck::ConsentRequired)
+}
+
+/// A live signed Home launch may ask Desktop for provider-specific consent.
+/// The caller must still check the selected provider's current Session consent
+/// before any resource lookup or open. Supervisor Deny always takes precedence.
+pub(crate) fn may_request_resource_search(app_id: AppId, check: GrantCheck) -> bool {
+    app_id == AppId::from_identifier(b"org.nagi.home")
+        && matches!(check, GrantCheck::Granted | GrantCheck::ConsentRequired)
 }
