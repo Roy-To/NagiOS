@@ -166,6 +166,57 @@ fn losing_the_history_does_not_reuse_published_visit_identities() {
     }
 }
 
+#[test]
+fn losing_only_bookmarks_keeps_tabs_and_history_across_restarts() {
+    let mut browser = browser();
+    let first = browser.active_tab_id().unwrap();
+    let second = browser.new_tab().unwrap();
+    visit(&mut browser, "third.example", "Third", 30);
+    let request = browser.go_back(first).unwrap();
+    assert_eq!(
+        browser.complete_navigation(first, request.id, "First", 40),
+        Ok(NavigationEventResult::Applied)
+    );
+
+    let intact = restore(&mut saved(&browser));
+    assert_eq!(intact.warnings, []);
+    for truncate in [false, true] {
+        let mut storage = saved(&browser);
+        let expected = if truncate {
+            storage.0.get_mut(&StorageRecord::Bookmarks).unwrap().pop();
+            RestoreWarning::CorruptBookmarks(CodecError::Truncated)
+        } else {
+            storage.0.remove(&StorageRecord::Bookmarks);
+            RestoreWarning::MissingBookmarks
+        };
+
+        let mut restored = restore(&mut storage);
+        assert_eq!(restored.warnings, [expected]);
+        assert!(restored.browser.bookmarks().entries().is_empty());
+        assert_eq!(restored.browser.active_tab_id(), Some(second));
+        assert_eq!(restored.browser.tabs(), intact.browser.tabs());
+        assert_eq!(restored.navigation_requests, intact.navigation_requests);
+        assert_eq!(restored.browser.history(), browser.history());
+        assert_eq!(restored.browser.history_namespace_id(), NAMESPACE);
+        assert!(restored.browser.can_go_forward(first));
+
+        restored.browser.add_bookmark(second, 50).unwrap();
+        let mut again = restore(&mut saved(&restored.browser));
+        assert_eq!(again.warnings, []);
+        let entries = again.browser.bookmarks().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://third.example/");
+        assert_eq!(again.browser.active_tab_id(), Some(second));
+        assert_eq!(again.browser.tabs(), intact.browser.tabs());
+        assert_eq!(again.browser.history(), browser.history());
+        assert_eq!(again.browser.history_namespace_id(), NAMESPACE);
+        assert_eq!(
+            again.browser.go_forward(first).unwrap().url,
+            "https://second.example/"
+        );
+    }
+}
+
 /// Times are ticks that start over with each boot.
 #[test]
 fn bookmarking_a_page_again_after_a_restart_keeps_every_bookmark() {

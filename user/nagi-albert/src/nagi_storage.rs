@@ -275,6 +275,69 @@ mod tests {
     }
 
     #[test]
+    fn the_star_repairs_a_damaged_bookmark_record_without_replacing_the_session() {
+        use crate::persistence::CodecError;
+        use crate::session::RestoreWarning;
+
+        test_service::clear();
+        restart();
+        let mut storage = GuestBrowserStorage;
+        let mut browser = BrowserState::new();
+        let first = browser.active_tab_id().unwrap();
+        visit(&mut browser, first, "https://first.example/", "First", 1);
+        browser.add_bookmark(first, 2).unwrap();
+        let second = browser.new_tab().unwrap();
+        visit(&mut browser, second, "https://second.example/", "Second", 3);
+        assert!(browser.assign_history_namespace_id(27));
+        save(&browser, &mut storage).unwrap();
+
+        // Keep the outer snapshot valid, truncating only the inner bookmark record.
+        let mut records = storage_bundle::decode(&test_service::snapshot().unwrap()).unwrap();
+        let bookmarks = records
+            .iter_mut()
+            .find(|write| write.record == StorageRecord::Bookmarks)
+            .unwrap();
+        assert!(bookmarks.bytes.pop().is_some());
+        test_service::set_snapshot(Some(storage_bundle::encode(&records).unwrap()));
+        restart();
+        let mut restored = restore(&mut storage);
+        assert_eq!(
+            restored.warnings,
+            [RestoreWarning::CorruptBookmarks(CodecError::Truncated)]
+        );
+        assert_eq!(restored.browser.active_tab_id(), Some(second));
+        assert_eq!(restored.navigation_requests.len(), 2);
+        assert_eq!(
+            ui::view(&restored.browser).page_bookmark,
+            PageBookmark::Absent
+        );
+        press_star(&mut restored.browser, &mut storage).unwrap();
+
+        // The star commits a complete batch before another page action or exit.
+        restart();
+        let again = restore(&mut storage);
+        assert_eq!(again.warnings, []);
+        assert_eq!(again.browser.active_tab_id(), Some(second));
+        assert_eq!(again.browser.history(), browser.history());
+        assert_eq!(again.browser.history_namespace_id(), 27);
+        let pages: Vec<_> = again
+            .navigation_requests
+            .iter()
+            .map(|request| (request.tab_id, request.url.as_str()))
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                (first, "https://first.example/"),
+                (second, "https://second.example/"),
+            ]
+        );
+        let bookmarks = again.browser.bookmarks().entries();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].url, "https://second.example/");
+    }
+
+    #[test]
     fn a_page_the_shared_storage_has_no_room_for_is_not_added() {
         test_service::clear();
         let mut browser = BrowserState::new();
