@@ -441,24 +441,30 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
         ready = OBSERVED_SERIAL
         observed = b"earlier startup output\r\n" + ready
         for boot in (1, 2):
-            for final, accepted in (
-                (observed + b"clean shutdown\n", True),
-                (b"", False),
-                (ready, False),
-                (b"changed startup output\r\n" + ready, False),
+            for label, initial, final, exit_at_sample, error in (
+                ("append", observed, observed + b"clean shutdown\n", None, None),
+                ("lost", observed, b"", None, "did not preserve observed serial"),
+                ("truncated", observed, ready, None, "did not preserve observed serial"),
+                ("rewritten", observed, b"changed startup output\r\n" + ready,
+                 None, "did not preserve observed serial"),
+                ("empty before stop", b"", observed, None, "did not record serial before stopping"),
+                ("exited before stop", observed, observed, 0, "guest exited before stop"),
             ):
-                with self.subTest(boot=boot, final=final), tempfile.TemporaryDirectory() as scratch:
+                with self.subTest(boot=boot, scenario=label), tempfile.TemporaryDirectory() as scratch:
                     root = Path(scratch)
                     data = root / "data.raw"
                     data.touch()
                     scenario = Mock(run=root, data=data, info={}, locale="en")
                     guest = scenario.boot.return_value
-                    guest.serial = root / "serial.log"
-                    guest.serial.write_bytes(observed)
-                    guest.process.poll.return_value = None
+                    serial = root / "serial.log"
+                    serial.write_bytes(initial)
+                    guest.serial = Mock(wraps=serial)
+                    guest.process.poll.side_effect = lambda: (
+                        exit_at_sample if guest.serial.read_bytes.called else None
+                    )
                     guest.process.returncode = 0
-                    guest.lines.side_effect = lambda: guest.serial.read_text().splitlines()
-                    guest.stop.side_effect = lambda: guest.serial.write_bytes(final)
+                    guest.lines.side_effect = lambda: serial.read_text().splitlines()
+                    guest.stop.side_effect = lambda: serial.write_bytes(final)
 
                     with (
                         patch("home_search_receipt.require_bundle_home_manifest"),
@@ -474,13 +480,13 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                             exercise = partial(exercise_home_search_seeded_files,
                                                scenario, root, (DIRECTORY, "crosscheck.txt"))
                             media = "Home search seeded Files media"
-                        if accepted:
+                        if error is None:
                             exercise()
                             self.assertIn(media, scenario.info)
                             self.assertEqual(prepare.call_count, int(boot == 1))
                             self.assertEqual(seeded.call_count, int(boot == 1))
                         else:
-                            with self.assertRaisesRegex(FlowError, "did not preserve observed serial"):
+                            with self.assertRaisesRegex(FlowError, error):
                                 exercise()
                             prepare.assert_not_called()
                             seeded.assert_not_called()
