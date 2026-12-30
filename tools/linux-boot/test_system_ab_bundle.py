@@ -11,7 +11,7 @@ from build_system_ab_pair import build_pair
 from main_image_evidence import BUNDLE_FILES, evidence
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
-from system_ab_update import SystemUpdate
+from system_ab_update import BootHealth, SystemUpdate
 from system_verity import VerityError
 
 
@@ -139,6 +139,30 @@ class SystemABBundleTest(unittest.TestCase):
         with reopened.boot() as fallback:
             self.assertEqual(fallback, first)
             self.assertEqual(fallback.data.read_bytes(), b"changed during trial")
+
+    def test_only_current_trial_readiness_is_committed_before_reopening(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, data = self.update_store()
+        update.initialize(a, pin_a)
+        update.stage_update(b, pin_b)
+        crashed = update.run_boot(lambda plan: None)
+        self.assertEqual(crashed.bundle.slot, "B")
+        self.assertEqual(update.run_boot(lambda plan: None).bundle.slot, "A")
+
+        update.stage_update(b, pin_b)
+        with self.assertRaisesRegex(ValueError, "active trial boot"):
+            update.run_boot(lambda plan: BootHealth(crashed.bundle, crashed.attempt))
+        self.assertEqual(update.run_boot(lambda plan: None).bundle.slot, "A")
+
+        update.stage_update(b, pin_b)
+        healthy = update.run_boot(lambda plan: BootHealth(plan.bundle, plan.attempt))
+        self.assertEqual(healthy.bundle.slot, "B")
+        self.assertNotEqual(healthy.attempt, crashed.attempt)
+        reopened = SystemUpdate(update.directory, data, self.signer.public, self.selection)
+        confirmed = reopened.run_boot(lambda plan: None)
+        self.assertEqual(confirmed.bundle, healthy.bundle)
+        self.assertIsNone(confirmed.attempt)
 
     def test_failed_staged_readback_preserves_selection(self):
         a, pin_a = self.bundle("A")

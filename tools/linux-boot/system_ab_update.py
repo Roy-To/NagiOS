@@ -1,5 +1,6 @@
 """Stage and select verified System bundles in a private development directory."""
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
@@ -30,6 +31,13 @@ class BootPlan:
     bundle: Bundle
     attempt: UUID | None
     rejected_trial: bool = False
+
+
+@dataclass(frozen=True)
+class BootHealth:
+    bundle: Bundle
+    attempt: UUID
+
 
 
 class SystemUpdate:
@@ -94,23 +102,35 @@ class SystemUpdate:
             slot = "B" if selected.confirmed.slot == "A" else "A"
             state.write(selected.stage(Bundle(slot, self._stage(source, identity))))
 
+    def _select_boot(self, state: SelectionState) -> BootPlan:
+        selected = state.read()
+        next_selection, bundle = selected.select_boot()
+        rejected_trial = False
+        try:
+            path = self._verify_staged(bundle.receipt_digest)
+        except (FileNotFoundError, ValueError):
+            if bundle == selected.confirmed:
+                raise
+            bundle = selected.confirmed
+            path = self._verify_staged(bundle.receipt_digest)
+            next_selection = Selection(bundle)
+            rejected_trial = True
+        if next_selection != selected:
+            state.write(next_selection)
+        attempt = next_selection.trial.attempt if next_selection.trial else None
+        return BootPlan(path, self.data, bundle, attempt, rejected_trial)
+
     @contextmanager
     def boot(self):
         """Hold the runner lock until the selected guest has stopped."""
         with self.state.locked() as state:
-            selected = state.read()
-            next_selection, bundle = selected.select_boot()
-            rejected_trial = False
-            try:
-                path = self._verify_staged(bundle.receipt_digest)
-            except (FileNotFoundError, ValueError):
-                if bundle == selected.confirmed:
-                    raise
-                bundle = selected.confirmed
-                path = self._verify_staged(bundle.receipt_digest)
-                next_selection = Selection(bundle)
-                rejected_trial = True
-            if next_selection != selected:
-                state.write(next_selection)
-            attempt = next_selection.trial.attempt if next_selection.trial else None
-            yield BootPlan(path, self.data, bundle, attempt, rejected_trial)
+            yield self._select_boot(state)
+
+    def run_boot(self, observe: Callable[[BootPlan], BootHealth | None]) -> BootPlan:
+        """Promote only on readiness tied to the locked, current guest attempt."""
+        with self.state.locked() as state:
+            plan = self._select_boot(state)
+            health = observe(plan)
+            if health is not None:
+                state.write(state.read().promote(health.bundle, health.attempt))
+            return plan
