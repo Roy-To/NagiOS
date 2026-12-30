@@ -79,11 +79,8 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             outcome = "ready" if commit_ready else "readiness-withheld"
             try:
                 health = observe_guest(plan, output / phase, commit_ready=commit_ready)
-            except GuestStartupFailure:
-                if commit_ready:
-                    raise
-                health = None
-                outcome = "startup-failed"
+            except GuestStartupFailure as error:
+                raise GuestStartupFailure(f"{phase}: {error}") from error
             check_data(plan.data, f"after {phase}")
             record = {
                 "phase": phase,

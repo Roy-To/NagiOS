@@ -14,7 +14,7 @@ from build_main_image import (
 from build_system_ab_pair import build_pair, check_shared_system_packages, shared_app_inputs
 from main_image_evidence import BUNDLE_FILES, evidence
 from run_system_ab_flow import run_pair
-from run_system_ab_guest import wait_for_ready
+from run_system_ab_guest import GuestStartupFailure, wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
 from system_ab_update import BootHealth, SystemUpdate
@@ -161,16 +161,18 @@ class SystemABBundleTest(unittest.TestCase):
         process = Mock()
         process.poll.return_value = 1
 
+        attempted = []
+
         def fail_first_trial(plan, directory, *, commit_ready):
+            attempted.append((plan.bundle.slot, commit_ready))
             if plan.attempt is not None and not commit_ready:
                 wait_for_ready(process, observed_failure, timeout=1)
             return observe(plan, directory, commit_ready=commit_ready)
 
         with patch("run_system_ab_flow.observe_guest", side_effect=fail_first_trial):
-            recovered = run_pair(replace(pair, data=failed_trial_data), self.root / "failed-trial-run")
-        self.assertEqual(recovered["slots"], ["A", "B", "A", "B", "B"])
-        self.assertEqual(recovered["boots"][1]["outcome"], "startup-failed")
-        self.assertEqual(recovered["synthetic_witness_sha256"], receipt["synthetic_witness_sha256"])
+            with self.assertRaisesRegex(GuestStartupFailure, "startup failure"):
+                run_pair(replace(pair, data=failed_trial_data), self.root / "failed-trial-run")
+        self.assertEqual(attempted, [("A", True), ("B", False)])
         self.assertEqual(unconfirmed["outcome"], "readiness-withheld")
 
         def fail_confirming_trial(plan, directory, *, commit_ready):
