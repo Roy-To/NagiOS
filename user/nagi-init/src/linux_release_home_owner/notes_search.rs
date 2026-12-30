@@ -2,9 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use libnagi::launch::LaunchRecord;
-use nagi_home_owner_channel::{
-    cut_text, FoundItem, FoundKind, HomeResult, SearchTarget, MAX_ITEMS_PER_TARGET,
-};
+use nagi_home_owner_channel::{cut_text, FoundItem, FoundKind, SearchTarget, MAX_ITEMS_PER_TARGET};
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_model::ObjectId;
 
@@ -39,29 +37,20 @@ impl NotesSearch {
             && self.session.check_live().is_ok()
     }
 
-    pub(super) fn lookup(
-        &self,
-        text: &str,
-        targets: &[SearchTarget],
-        cancelled: &AtomicBool,
-    ) -> ResourceResult {
-        let mut unavailable = targets.to_vec();
-        let mut items = Vec::new();
-        if targets.contains(&SearchTarget::Notes) {
-            let permitted = || !cancelled.load(Ordering::Acquire) && self.allowed();
-            if let Ok(rows) = self.notes.search(text, MAX_ITEMS_PER_TARGET, permitted) {
-                items = rows.into_iter().map(project_title).collect();
-                unavailable.retain(|target| *target != SearchTarget::Notes);
-            }
+    pub(super) fn lookup(&self, text: &str, cancelled: &AtomicBool, result: &mut ResourceResult) {
+        let permitted = || !cancelled.load(Ordering::Acquire) && self.allowed();
+        if let Ok(rows) = self.notes.search(text, MAX_ITEMS_PER_TARGET, permitted) {
+            result.items.extend(rows.into_iter().map(project_title));
+            result
+                .unavailable
+                .retain(|target| *target != SearchTarget::Notes);
         }
-        ResourceResult { items, unavailable }
     }
 
-    pub(super) fn check_reply(&self, result: HomeResult, targets: &[SearchTarget]) -> HomeResult {
-        if targets.contains(&SearchTarget::Notes) && !self.allowed() {
-            return hide_notes(result);
+    pub(super) fn check_reply(&self, result: &mut ResourceResult) {
+        if !self.allowed() {
+            hide_notes(&mut result.items, &mut result.unavailable);
         }
-        result
     }
 
     pub(super) fn open(&self, id: &str) -> Option<ObjectId> {
@@ -69,14 +58,11 @@ impl NotesSearch {
     }
 }
 
-fn hide_notes(mut result: HomeResult) -> HomeResult {
-    if let HomeResult::Found { items, unavailable } = &mut result {
-        items.retain(|item| item.kind.target() != SearchTarget::Notes);
-        if !unavailable.contains(&SearchTarget::Notes) {
-            unavailable.push(SearchTarget::Notes);
-        }
+fn hide_notes(items: &mut Vec<FoundItem>, unavailable: &mut Vec<SearchTarget>) {
+    items.retain(|item| item.kind.target() != SearchTarget::Notes);
+    if !unavailable.contains(&SearchTarget::Notes) {
+        unavailable.push(SearchTarget::Notes);
     }
-    result
 }
 
 fn project_title(row: nagi_notes::HomeNoteTitle) -> FoundItem {
@@ -114,18 +100,12 @@ mod tests {
             title: "Files only".into(),
             ..note.clone()
         };
-        let denied = hide_notes(HomeResult::Found {
-            items: vec![note, file.clone()],
-            unavailable: Vec::new(),
-        });
-        assert_eq!(
-            denied,
-            HomeResult::Found {
-                items: vec![file],
-                unavailable: vec![SearchTarget::Notes],
-            }
-        );
-        assert_eq!(hide_notes(denied.clone()), denied);
+        let mut items = vec![note, file.clone()];
+        let mut unavailable = Vec::new();
+        hide_notes(&mut items, &mut unavailable);
+        hide_notes(&mut items, &mut unavailable);
+        assert_eq!(items, vec![file]);
+        assert_eq!(unavailable, vec![SearchTarget::Notes]);
     }
 
     #[test]

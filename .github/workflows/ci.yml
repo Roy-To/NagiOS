@@ -686,6 +686,8 @@ jobs:
             linux_init::linux_release_desktop::home_owner::consent::tests::an_in_flight_home_reply_finishes_before_the_permission_changes \
             linux_init::linux_release_desktop::home_owner::tests::a_signed_home_search_declaration_does_not_supply_provider_consent \
             linux_init::linux_release_desktop::home_owner::notes_search::tests::a_revoked_notes_provider_leaves_no_rows_and_preserves_files \
+            linux_init::linux_release_desktop::home_owner::files_search::tests::files_projection_uses_a_new_opaque_token_for_each_reply \
+            linux_init::tests::activity_launch_arguments_are_only_available_for_notes \
             linux_init::linux_release_desktop::home_owner::notes_search::tests::only_the_notes_title_and_opaque_id_are_projected \
             linux_init::linux_release_desktop::tests::notes_permission_shortcut_belongs_to_desktop_after_home_first_paint \
             linux_init::linux_release_desktop::tests::home_notes_permission_labels_fit_and_have_complete_glyphs \

@@ -38,6 +38,10 @@ mod tests;
 #[path = "linux_release_home_owner/notes_search.rs"]
 mod notes_search;
 
+#[cfg(feature = "linux-files-app")]
+#[path = "linux_release_home_owner/files_search.rs"]
+mod files_search;
+
 use choice::{Choice, Destination, Verdict};
 
 const POLL_SLICE: Duration = Duration::from_millis(25);
@@ -61,6 +65,27 @@ type ResourceLookup = dyn Fn(&str, &[SearchTarget], &AtomicBool) -> ResourceResu
 struct ResourceResult {
     items: Vec<FoundItem>,
     unavailable: Vec<SearchTarget>,
+    #[cfg(feature = "linux-files-app")]
+    files: Vec<nagi_files::DurableSearchRecord>,
+}
+
+impl ResourceResult {
+    fn unavailable(targets: &[SearchTarget]) -> Self {
+        Self {
+            items: Vec::new(),
+            unavailable: targets.to_vec(),
+            #[cfg(feature = "linux-files-app")]
+            files: Vec::new(),
+        }
+    }
+
+    #[cfg(not(feature = "linux-files-app"))]
+    fn reply(self) -> HomeResult {
+        HomeResult::Found {
+            items: self.items,
+            unavailable: self.unavailable,
+        }
+    }
 }
 
 struct SearchJob {
@@ -114,7 +139,7 @@ impl Drop for SearchJob {
 }
 
 enum ResourceOutcome {
-    Results(HomeResult),
+    Results(ResourceResult),
     Overtaken(HomeOperation),
 }
 
@@ -133,13 +158,15 @@ pub(super) struct HomeOwner<App, Session> {
     choice: Arc<Choice<App>>,
     session: Session,
     resource_lookup: Option<Arc<ResourceLookup>>,
+    #[cfg(feature = "linux-files-app")]
+    files_search: Option<Arc<files_search::FilesSearch>>,
     #[cfg(feature = "linux-notes-app")]
     notes_search: Option<Arc<notes_search::NotesSearch>>,
     #[cfg(feature = "linux-notes-app")]
     activity: Option<super::notes_owner::HomeNotesActivity>,
 }
 
-pub(super) fn start<App: Copy + Send + 'static>(
+pub(super) fn start<App: Clone + Send + 'static>(
     apps: Option<Vec<HomeApp>>,
     record: LaunchRecord,
     choice: Arc<Choice<App>>,
@@ -148,7 +175,12 @@ pub(super) fn start<App: Copy + Send + 'static>(
     child: SpawnedProcessPidfd,
     #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
     #[cfg(feature = "linux-notes-app")] notes: Option<super::notes_owner::HomeNotesSearch>,
-    #[cfg(feature = "linux-notes-app")] consent: Arc<consent::SearchConsent>,
+    #[cfg(feature = "linux-files-app")] files: Option<
+        crate::profile_volume_notes_owner::AuthorizedFilesRoot,
+    >,
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))] consent: Arc<
+        consent::SearchConsent,
+    >,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
     #[cfg(feature = "linux-notes-app")]
     let notes_search = notes.map(|notes| {
@@ -156,19 +188,44 @@ pub(super) fn start<App: Copy + Send + 'static>(
             notes,
             record,
             Arc::clone(&session),
-            consent,
+            Arc::clone(&consent),
         ))
     });
-    #[cfg(feature = "linux-notes-app")]
-    let resource_lookup = notes_search.as_ref().map(|notes| {
-        let notes = Arc::clone(notes);
-        Arc::new(
-            move |text: &str, targets: &[SearchTarget], cancelled: &AtomicBool| {
-                notes.lookup(text, targets, cancelled)
-            },
-        ) as Arc<ResourceLookup>
+    #[cfg(feature = "linux-files-app")]
+    let files_search = files.map(|files| {
+        Arc::new(files_search::FilesSearch::new(
+            files,
+            record,
+            Arc::clone(&session),
+            Arc::clone(&consent),
+        ))
     });
-    #[cfg(not(feature = "linux-notes-app"))]
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+    let resource_lookup: Option<Arc<ResourceLookup>> = {
+        #[cfg(feature = "linux-notes-app")]
+        let notes = notes_search.clone();
+        #[cfg(feature = "linux-files-app")]
+        let files = files_search.clone();
+        Some(Arc::new(move |text, targets, cancelled| {
+            let mut result = ResourceResult::unavailable(targets);
+            #[cfg(feature = "linux-notes-app")]
+            if let Some(notes) = notes
+                .as_ref()
+                .filter(|_| targets.contains(&SearchTarget::Notes))
+            {
+                notes.lookup(text, cancelled, &mut result);
+            }
+            #[cfg(feature = "linux-files-app")]
+            if let Some(files) = files
+                .as_ref()
+                .filter(|_| targets.contains(&SearchTarget::Files))
+            {
+                files.lookup(text, cancelled, &mut result);
+            }
+            result
+        }))
+    };
+    #[cfg(not(any(feature = "linux-notes-app", feature = "linux-files-app")))]
     let resource_lookup = None;
     HomeBroker::start(
         HomeOwner {
@@ -180,6 +237,8 @@ pub(super) fn start<App: Copy + Send + 'static>(
             choice,
             session,
             resource_lookup,
+            #[cfg(feature = "linux-files-app")]
+            files_search,
             #[cfg(feature = "linux-notes-app")]
             notes_search,
             #[cfg(feature = "linux-notes-app")]
@@ -211,7 +270,7 @@ pub(super) fn listed_apps<'a>(
         .collect()
 }
 
-fn serve<App: Copy, Session: LiveSession>(
+fn serve<App: Clone, Session: LiveSession>(
     owner: &HomeOwner<App, Session>,
     socket: &UnixStream,
     child_fd: i32,
@@ -228,6 +287,8 @@ fn serve<App: Copy, Session: LiveSession>(
     let mut end = OwnerEnd::new();
     #[cfg(feature = "linux-notes-app")]
     let mut displayed = None;
+    #[cfg(feature = "linux-files-app")]
+    let mut files_selection = files_search::Selection::default();
     let mut overtaking = None;
     loop {
         io.check_owner()?;
@@ -286,23 +347,27 @@ fn serve<App: Copy, Session: LiveSession>(
                 }
             }
             HomeOperation::OpenSearchObject { .. } => {
-                #[cfg(feature = "linux-notes-app")]
-                {
-                    let destination =
-                        end.returned_resource_selection()
-                            .and_then(|(target, id)| match target {
-                                SearchTarget::Notes => owner.notes_search.as_ref()?.open(id),
-                                SearchTarget::Files => None,
-                            });
-                    if owner.reply_to_open(&mut io, &mut end, destination.map(Destination::Note))? {
-                        return Ok(());
+                let destination = end.returned_resource_selection().and_then(|(target, id)| {
+                    match target {
+                        #[cfg(feature = "linux-notes-app")]
+                        SearchTarget::Notes => owner.notes_search.as_ref()?.open(id).map(Destination::Note),
+                        #[cfg(feature = "linux-files-app")]
+                        SearchTarget::Files => {
+                            let row = files_selection.take(id)?;
+                            owner.files_search.as_ref()?.open(row).map(Destination::File)
+                        }
+                        #[allow(unreachable_patterns)]
+                        _ => None,
                     }
-                    continue;
+                });
+                if owner.reply_to_open(&mut io, &mut end, destination)? {
+                    return Ok(());
                 }
-                #[cfg(not(feature = "linux-notes-app"))]
-                HomeResult::OpenRefused
+                continue;
             }
             HomeOperation::Search { text, targets } => {
+                #[cfg(feature = "linux-files-app")]
+                files_selection.start()?;
                 match lookup_resources(
                     owner.resource_lookup.as_ref(),
                     text,
@@ -310,12 +375,19 @@ fn serve<App: Copy, Session: LiveSession>(
                     &mut io,
                     &mut end,
                 )? {
-                    ResourceOutcome::Results(result) => {
+                    ResourceOutcome::Results(mut result) => {
                         #[cfg(feature = "linux-notes-app")]
-                        let result = match &owner.notes_search {
-                            Some(notes) => notes.check_reply(result, &targets),
-                            None => result,
-                        };
+                        if let Some(notes) = owner.notes_search.as_ref().filter(|_| targets.contains(&SearchTarget::Notes)) {
+                            notes.check_reply(&mut result);
+                        }
+                        #[cfg(feature = "linux-files-app")]
+                        if let Some(files) = owner.files_search.as_ref().filter(|_| targets.contains(&SearchTarget::Files)) {
+                            files.check_reply(&mut result);
+                        }
+                        #[cfg(feature = "linux-files-app")]
+                        let result = files_selection.reply(result);
+                        #[cfg(not(feature = "linux-files-app"))]
+                        let result = result.reply();
                         reply_resource_search(&mut end, &mut io, &result, &targets)?;
                     }
                     ResourceOutcome::Overtaken(operation) => overtaking = Some(operation),
@@ -357,7 +429,7 @@ fn lookup_resources<Session: LiveSession>(
     io: &mut OwnerIo<'_, Session>,
     end: &mut OwnerEnd,
 ) -> io::Result<ResourceOutcome> {
-    let unavailable = unavailable_resource_search(targets);
+    let unavailable = ResourceResult::unavailable(targets);
     let Some(job) = lookup
         .cloned()
         .and_then(|lookup| SearchJob::start(lookup, text, targets.to_vec()))
@@ -384,10 +456,7 @@ fn lookup_resources<Session: LiveSession>(
             continue;
         }
         let result = match job.result.try_recv() {
-            Ok(result) => HomeResult::Found {
-                items: result.items,
-                unavailable: result.unavailable,
-            },
+            Ok(result) => result,
             Err(mpsc::TryRecvError::Disconnected) => unavailable,
             Err(mpsc::TryRecvError::Empty) => continue,
         };
@@ -396,7 +465,7 @@ fn lookup_resources<Session: LiveSession>(
     }
 }
 
-impl<App: Copy, Session: LiveSession> HomeOwner<App, Session> {
+impl<App: Clone, Session: LiveSession> HomeOwner<App, Session> {
     /// Home learns only that it was refused; the reason stays in PID 1's log.
     fn permits(&self, capability: &[u8]) -> bool {
         let check = (self.grant)(capability);

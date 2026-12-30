@@ -86,20 +86,34 @@ that this channel returned the selection and that the same profile still
 has a live note. The existing application handoff admits Notes after the
 exact Home child exits. Files uses its own storage and location authorization.
 
-On a build with Home, Notes and Files, F7 while the Home surface is visible
-opens a Desktop confirmation for Notes search. Desktop consumes the shortcut
-and queued input before taking a decision. The default action cancels. Upon
-confirmation, Desktop drops pending Home launches, stops the broker and
-clears the displayed Home surface. It changes only the Notes decision after
-the exact Home child and broker have retired and the Session is still live.
-A previous reply cannot publish after the new decision takes effect. The
-user can then reopen Home.
-The next login starts with both choices denied.
+Files uses the Files attachment for the same Desktop Session and its normal
+enumerate and read authorization. This candidate matches only regular-file
+names with an already assigned owner ID. It projects the name, kind and
+an opaque per-reply token. Matching parent paths and tags is reserved for
+Files itself. Folder navigation needs a separate owner-verified open path.
 
-This candidate uses the signed Home capability as a prerequisite for granting
-Notes permission. The current development Home manifest remains the previously
-authorized two-grant manifest. A separately admitted package declaring the
-search capability is needed to exercise this route on a guest.
+The Files owner retains the location and durable ID from the current reply.
+A new query invalidates the mapping. An open checks the returned token,
+then checks the active Session, consent and the current Files entry. After
+the exact Home child exits, PID 1 admits the Files child in the same Session.
+Its optional startup flag carries no location or ID. The Files owner permits
+the handoff only on that child's first request, then reads the bounded preview
+from the descriptor whose durable ID matches. A missing or replaced entry
+fails closed. The ordinary Files launch and owner requests still work.
+
+On a build with Home, Notes and Files, F7 opens Desktop confirmation for
+Notes search, and F8 opens it for Files search. Only a visible Home surface
+can trigger the shortcut. The default action cancels. Upon confirmation,
+Desktop drops pending Home launches, stops the broker and clears the
+displayed Home surface. It changes only the selected provider's decision
+after the exact Home child and broker have retired and the Session is still
+live. The user can then reopen Home. The next login starts with both choices
+denied.
+
+A signed Home search declaration is a prerequisite for granting either
+permission. The current development Home manifest retains its two existing
+grants. Guest verification needs a separately admitted package that declares
+the search capability.
 
 ## Scope and verification
 
@@ -109,8 +123,8 @@ or unavailable replies, and the requirement for a returned selection.
 Release Desktop Host tests also cover the per-Session decision defaults,
 the signed-declaration gate, the title-only projection, removal of Notes
 rows without affecting Files, the Desktop shortcut, and glyph coverage.
-Opening real Notes resources and the full consent lifecycle require Linux
-guest acceptance.
+Opening real Files and Notes resources and exercising the full consent
+lifecycle require Linux guest acceptance.
 
 See the [Home owner channel design](../architecture/home-owner-channel-0.2-design.md)
 and [provider identity decision](ADR-0014-search-provider-identity-and-m19-ownership.md).

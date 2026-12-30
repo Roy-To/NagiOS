@@ -36,7 +36,7 @@ pub(crate) fn may_request_resource_search(app_id: AppId, check: GrantCheck) -> b
         && matches!(check, GrantCheck::Granted | GrantCheck::ConsentRequired)
 }
 
-#[cfg(feature = "linux-notes-app")]
+#[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
 pub(in super::super) fn launch_may_request_resource_search(launch: &LaunchRecord) -> bool {
     may_request_resource_search(
         launch.app_id,

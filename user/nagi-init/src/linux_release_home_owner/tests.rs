@@ -76,6 +76,8 @@ impl Fixture {
             choice: Arc::clone(&choice),
             session: FakeSession(Arc::clone(&session)),
             resource_lookup,
+            #[cfg(feature = "linux-files-app")]
+            files_search: None,
             #[cfg(feature = "linux-notes-app")]
             notes_search: None,
             #[cfg(feature = "linux-notes-app")]
@@ -513,6 +515,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
         choice: Arc::new(Choice::<Shell>::new()),
         session: FakeSession(Arc::new(AtomicBool::new(true))),
         resource_lookup: None,
+        #[cfg(feature = "linux-files-app")]
+        files_search: None,
         #[cfg(feature = "linux-notes-app")]
         notes_search: None,
         #[cfg(feature = "linux-notes-app")]
@@ -583,10 +587,7 @@ fn check_open_with_blocked_resource_lookup(overtake: bool) {
         started.send(()).unwrap();
         let _ = release_rx.lock().unwrap().recv();
         let _ = cancelled.send(cancel.load(Ordering::Acquire));
-        ResourceResult {
-            items: Vec::new(),
-            unavailable: targets.to_vec(),
-        }
+        ResourceResult::unavailable(targets)
     });
     let mut fixture = Fixture::with_lookup(
         Some(apps()),

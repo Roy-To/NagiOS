@@ -167,15 +167,44 @@ impl FilesBrokerAuthorizer {
     }
 }
 
+#[cfg(feature = "linux-home-app")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct HomeFile {
+    pub(super) location: Location,
+    pub(super) id: DurableResourceId,
+}
+
+#[cfg(feature = "linux-home-app")]
+fn open_home_file<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    file: HomeFile,
+) -> Option<Reply> {
+    // The exact Files child, not Home, can read the preview. Recheck the
+    // location's search authorization and match the ID again on the read fd.
+    let entry = service
+        .resolve_durable_search_hit(&file.location, file.id)
+        .ok()?;
+    let contents = service.read_durable_file(&file.location, file.id).ok()?;
+    Some(Reply::HomeFileOpened {
+        name: entry.name.to_string(),
+        contents,
+    })
+}
+
 pub(super) fn start(
     root: AuthorizedFilesRoot,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
     consent: Arc<SearchConsent>,
     delete_prompts: mpsc::SyncSender<DeletePrompt>,
+    #[cfg(feature = "linux-home-app")] home_file: Option<HomeFile>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        let _ = serve(root, channel, &child, stopped, &consent, &delete_prompts);
+        let _ = serve(
+            root, channel, &child, stopped, &consent, &delete_prompts,
+            #[cfg(feature = "linux-home-app")]
+            home_file,
+        );
     })
 }
 
@@ -186,6 +215,7 @@ fn serve(
     stopped: &AtomicBool,
     consent: &SearchConsent,
     delete_prompts: &mpsc::SyncSender<DeletePrompt>,
+    #[cfg(feature = "linux-home-app")] mut home_file: Option<HomeFile>,
 ) -> io::Result<()> {
     let session = root.broker_session_guard();
     let authorizer = FilesBrokerAuthorizer::default();
@@ -238,7 +268,13 @@ fn serve(
             Ok(())
         };
         let mut searchable_query = false;
+        #[cfg(feature = "linux-home-app")]
+        let selected_file = home_file.take();
         let reply = wire::complete_request(request, check_child, |request| match request {
+            #[cfg(feature = "linux-home-app")]
+            Request::OpenHomeFile => selected_file
+                .and_then(|file| open_home_file(&mut service, file))
+                .unwrap_or(Reply::Rejected),
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
                 searchable_query = query.len() <= wire::MAX_SEARCH_QUERY_BYTES

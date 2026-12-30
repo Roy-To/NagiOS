@@ -47,15 +47,22 @@ use std::time::{Duration, Instant};
 #[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
 compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ApplicationLaunch {
     app: AppId,
     note: Option<nagi_model::ObjectId>,
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    file: Option<files_owner::HomeFile>,
 }
 
 impl ApplicationLaunch {
     fn app(app: AppId) -> Self {
-        Self { app, note: None }
+        Self {
+            app,
+            note: None,
+            #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+            file: None,
+        }
     }
 }
 
@@ -201,7 +208,7 @@ pub(super) fn run(
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
     let mut model = ShellModel::new(locale);
-    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+    #[cfg(all(feature = "linux-home-app", any(feature = "linux-notes-app", feature = "linux-files-app")))]
     let home_search_consent = Arc::new(home_owner::consent::SearchConsent::default());
     #[cfg(feature = "linux-settings-surface")]
     let mut settings = saved_settings::SessionSettings::new(locale);
@@ -340,7 +347,7 @@ pub(super) fn run(
                             settings.publisher(),
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
-                            #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+                            #[cfg(all(feature = "linux-home-app", any(feature = "linux-notes-app", feature = "linux-files-app")))]
                             Arc::clone(&home_search_consent),
                             #[cfg(feature = "linux-files-app")]
                             login_child,
@@ -530,6 +537,7 @@ fn run_development_sdk_sample(
         filesystem_policy,
         locale,
         None,
+        false,
         TIMEOUT,
         Duration::from_millis(10),
         || session.check_live().is_err(),
@@ -663,9 +671,11 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
-    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))] home_search_consent: Arc<
-        home_owner::consent::SearchConsent,
-    >,
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
+    home_search_consent: Arc<home_owner::consent::SearchConsent>,
     #[cfg(feature = "linux-files-app")]
     login_child: &super::linux_task24_endpoint_launch::RetainedLoginChild,
     mut login_live: impl FnMut() -> bool,
@@ -699,10 +709,24 @@ fn launch(
     let mut home_activity = None;
     #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
     let mut home_notes = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    let mut home_files = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
     let mut settings_snapshot = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    let selected_file = requested.file;
+    #[cfg(not(all(feature = "linux-home-app", feature = "linux-files-app")))]
+    let selected_file: Option<()> = None;
+    let open_home_file = selected_file.is_some();
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    if open_home_file
+        && (app != AppId::Files
+            || !home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files))
+    {
+        return Err(BackendError::Revoked.into());
+    }
     let filesystem_policy = match app {
         AppId::Files => {
             #[cfg(feature = "linux-files-app")]
@@ -841,6 +865,10 @@ fn launch(
         }
         #[cfg(feature = "linux-home-app")]
         AppId::Home => {
+            #[cfg(feature = "linux-files-app")]
+            if home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files) {
+                home_files = authority.request_files_root(login_lease, storage).ok();
+            }
             #[cfg(feature = "linux-notes-app")]
             {
                 if let Ok((notes, _, _)) = authority.request_notes_attachment(login_lease, storage)
@@ -895,6 +923,7 @@ fn launch(
         filesystem_policy,
         locale,
         requested.note,
+        open_home_file,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
@@ -1066,7 +1095,11 @@ fn launch(
         Some((root, channel, child, record)) => {
             let consent = Arc::new(files_owner::SearchConsent::new(record));
             files_consent = Some(Arc::clone(&consent));
-            match files_owner::start(root, channel, child, consent, files_delete_tx) {
+            match files_owner::start(
+                root, channel, child, consent, files_delete_tx,
+                #[cfg(feature = "linux-home-app")]
+                selected_file,
+            ) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -1215,7 +1248,9 @@ fn launch(
                 home_activity,
                 #[cfg(feature = "linux-notes-app")]
                 home_notes,
-                #[cfg(feature = "linux-notes-app")]
+                #[cfg(feature = "linux-files-app")]
+                home_files,
+                #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
                 Arc::clone(&home_search_consent),
             ) {
                 Ok(broker) => (Some(broker), None),
@@ -1387,7 +1422,7 @@ fn launch(
         feature = "linux-notes-app",
         feature = "linux-files-app"
     ))]
-    let mut pending_home_notes_permission = None;
+    let mut pending_home_search_permission = None;
     let mut keyboard_sync_losses = 0u64;
     #[cfg(feature = "linux-home-app")]
     let mut notice = HomeNotification::default();
@@ -1519,13 +1554,30 @@ fn launch(
             |destination| {
                 use home_owner::choice::Destination;
 
-                let (id, note) = match destination {
-                    Destination::App(id) => (id.as_str(), None),
+                let id = match destination {
+                    Destination::App(id) => id.as_str(),
                     #[cfg(feature = "linux-notes-app")]
-                    Destination::Note(target) => ("org.nagi.notes", Some(*target)),
+                    Destination::Note(_) => "org.nagi.notes",
+                    #[cfg(feature = "linux-files-app")]
+                    Destination::File(_) => "org.nagi.files",
                 };
-                let app = openable(id, home_record.as_ref()?, &package_security, home_manifest?)?;
-                Some(ApplicationLaunch { app, note })
+                let record = home_record.as_ref()?;
+                #[cfg(feature = "linux-files-app")]
+                if matches!(destination, Destination::File(_))
+                    && !home_owner::grants::launch_may_request_resource_search(record)
+                {
+                    return None;
+                }
+                let app = openable(id, record, &package_security, home_manifest?)?;
+                let mut requested = ApplicationLaunch::app(app);
+                match destination {
+                    Destination::App(_) => {}
+                    #[cfg(feature = "linux-notes-app")]
+                    Destination::Note(target) => requested.note = Some(*target),
+                    #[cfg(feature = "linux-files-app")]
+                    Destination::File(target) => requested.file = Some(target.clone()),
+                }
+                Some(requested)
             },
             show_frame,
             || key_input.flush_with(|key| send_app_key(&input_tx, key)),
@@ -1668,7 +1720,7 @@ fn launch(
             feature = "linux-notes-app",
             feature = "linux-files-app"
         ))]
-        let mut home_notes_prompt = false;
+        let mut home_search_prompt = None;
         let batch = key_input.read_batch(
             Duration::from_millis(10),
             |key| escape_closes_application(app, key.code, i32::from(key.pressed)),
@@ -1688,25 +1740,20 @@ fn launch(
                         feature = "linux-files-app"
                     ))]
                     DesktopInput::Key(event)
-                        if home_notes_permission_key(
+                        if app == AppId::Home
+                            && matches!(event.code, HOME_NOTES_PERMISSION_KEY | HOME_FILES_PERMISSION_KEY) =>
+                    {
+                        home_search_prompt = home_search_permission_key(
                             app,
                             displayed_frame.is_some(),
                             event.code,
                             event.value,
-                        ) =>
-                    {
-                        home_notes_prompt = true;
-                        worker::KeyRecord::Quiet
-                    }
-                    #[cfg(all(
-                        feature = "linux-home-app",
-                        feature = "linux-notes-app",
-                        feature = "linux-files-app"
-                    ))]
-                    DesktopInput::Key(event)
-                        if app == AppId::Home && event.code == HOME_NOTES_PERMISSION_KEY =>
-                    {
-                        worker::KeyRecord::Other
+                        );
+                        if home_search_prompt.is_some() {
+                            worker::KeyRecord::Quiet
+                        } else {
+                            worker::KeyRecord::Other
+                        }
                     }
                     DesktopInput::Key(event) => app_key_record(
                         app,
@@ -1725,8 +1772,7 @@ fn launch(
             feature = "linux-notes-app",
             feature = "linux-files-app"
         ))]
-        if home_notes_prompt {
-            let target = nagi_home_owner_channel::SearchTarget::Notes;
+        if let Some(target) = home_search_prompt {
             let revoking = home_search_consent.allows(target);
             if let (Some(frame), Some(record)) = (&displayed_frame, &home_record) {
                 use home_owner::grants::launch_may_request_resource_search;
@@ -1739,7 +1785,7 @@ fn launch(
                         locale,
                         pointer,
                         &confirmation_session,
-                        FilesConfirmation::HomeNotes { revoking },
+                        FilesConfirmation::HomeSearch { target, revoking },
                         Instant::now() + Duration::from_secs(30),
                         &mut owner_live,
                     );
@@ -1754,7 +1800,7 @@ fn launch(
                         {
                             // Stop deliveries immediately. The decision itself is recorded
                             // only after the old broker and displayed surface are gone.
-                            pending_home_notes_permission = Some((target, !revoking));
+                            pending_home_search_permission = Some((target, !revoking));
                             home_choice.cancel();
                             if let Some(broker) = &home_broker {
                                 broker.stop();
@@ -1949,7 +1995,7 @@ fn launch(
         feature = "linux-notes-app",
         feature = "linux-files-app"
     ))]
-    if let Some((target, allow)) = pending_home_notes_permission {
+    if let Some((target, allow)) = pending_home_search_permission {
         home_search_consent.change_after_retirement(
             target,
             allow,
@@ -2110,8 +2156,29 @@ const HOME_NOTES_PERMISSION_KEY: u16 = 65; // Linux evdev KEY_F7.
     feature = "linux-notes-app",
     feature = "linux-files-app"
 ))]
-fn home_notes_permission_key(app: AppId, displayed: bool, code: u16, value: i32) -> bool {
-    app == AppId::Home && displayed && code == HOME_NOTES_PERMISSION_KEY && value == 1
+const HOME_FILES_PERMISSION_KEY: u16 = 66; // Linux evdev KEY_F8.
+
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+fn home_search_permission_key(
+    app: AppId,
+    displayed: bool,
+    code: u16,
+    value: i32,
+) -> Option<nagi_home_owner_channel::SearchTarget> {
+    use nagi_home_owner_channel::SearchTarget;
+
+    if app != AppId::Home || !displayed || value != 1 {
+        return None;
+    }
+    match code {
+        HOME_NOTES_PERMISSION_KEY => Some(SearchTarget::Notes),
+        HOME_FILES_PERMISSION_KEY => Some(SearchTarget::Files),
+        _ => None,
+    }
 }
 
 fn app_key_record(app: AppId, displayed: bool, key: worker::AppKey) -> worker::KeyRecord {
@@ -2756,7 +2823,8 @@ enum FilesConfirmation<'a> {
         feature = "linux-notes-app",
         feature = "linux-files-app"
     ))]
-    HomeNotes {
+    HomeSearch {
+        target: nagi_home_owner_channel::SearchTarget,
         revoking: bool,
     },
     Delete(&'a str),
@@ -2785,13 +2853,13 @@ impl FilesConfirmation<'_> {
                 feature = "linux-notes-app",
                 feature = "linux-files-app"
             ))]
-            (Self::HomeNotes { .. }, Choice::Deny) => FILES_SEARCH_DENY,
+            (Self::HomeSearch { .. }, Choice::Deny) => FILES_SEARCH_DENY,
             #[cfg(all(
                 feature = "linux-home-app",
                 feature = "linux-notes-app",
                 feature = "linux-files-app"
             ))]
-            (Self::HomeNotes { .. }, Choice::Confirm) => FILES_SEARCH_ALLOW,
+            (Self::HomeSearch { .. }, Choice::Confirm) => FILES_SEARCH_ALLOW,
             (Self::Delete(_), Choice::Deny) => Rect::new(28, 163, 116, 24),
             (Self::Delete(_), Choice::Confirm) => Rect::new(156, 163, 116, 24),
             (_, Choice::Previous | Choice::Next) => unreachable!("single-page confirmation"),
@@ -2856,7 +2924,7 @@ fn observe_files_confirmation(
             feature = "linux-notes-app",
             feature = "linux-files-app"
         ))]
-        FilesConfirmation::HomeNotes { .. } => Vec::new(),
+        FilesConfirmation::HomeSearch { .. } => Vec::new(),
         FilesConfirmation::Delete(label) => {
             if label.chars().any(char::is_control) {
                 return Ok(false);
@@ -2994,11 +3062,17 @@ fn admit_files_confirmation_input(
     feature = "linux-notes-app",
     feature = "linux-files-app"
 ))]
-fn home_notes_permission_lines(revoking: bool) -> [(i32, Option<&'static str>); 4] {
-    let prompt = if revoking {
-        "consent.home_notes.revoke_prompt"
-    } else {
-        "consent.home_notes.allow_prompt"
+fn home_search_permission_lines(
+    target: nagi_home_owner_channel::SearchTarget,
+    revoking: bool,
+) -> [(i32, Option<&'static str>); 4] {
+    use nagi_home_owner_channel::SearchTarget;
+
+    let prompt = match (target, revoking) {
+        (SearchTarget::Files, false) => "consent.home_files.allow_prompt",
+        (SearchTarget::Files, true) => "consent.home_files.revoke_prompt",
+        (SearchTarget::Notes, false) => "consent.home_notes.allow_prompt",
+        (SearchTarget::Notes, true) => "consent.home_notes.revoke_prompt",
     };
     [
         (29, Some("consent.dialog.title")),
@@ -3062,8 +3136,8 @@ fn render_files_confirmation(
                 feature = "linux-notes-app",
                 feature = "linux-files-app"
             ))]
-            FilesConfirmation::HomeNotes { revoking } => {
-                for (y, key) in home_notes_permission_lines(*revoking) {
+            FilesConfirmation::HomeSearch { target, revoking } => {
+                for (y, key) in home_search_permission_lines(*target, *revoking) {
                     if let Some(key) = key {
                         let line = nagi_localization::text(locale, key);
                         painter.text(28, y, line.as_bytes(), pixel(ColorRole::TextPrimary));
@@ -3112,7 +3186,7 @@ fn render_files_confirmation(
                     feature = "linux-notes-app",
                     feature = "linux-files-app"
                 ))]
-                Choice::Deny if matches!(confirmation, FilesConfirmation::HomeNotes { .. }) => {
+                Choice::Deny if matches!(confirmation, FilesConfirmation::HomeSearch { .. }) => {
                     nagi_localization::text(locale, "consent.home_notes.cancel")
                 }
                 Choice::Deny => nagi_localization::text(locale, "consent.dialog.deny"),
@@ -3508,20 +3582,28 @@ mod tests {
     ))]
     #[test]
     fn notes_permission_shortcut_belongs_to_desktop_after_home_first_paint() {
-        use super::{home_notes_permission_key, HOME_NOTES_PERMISSION_KEY};
+        use super::{
+            home_search_permission_key, HOME_FILES_PERMISSION_KEY, HOME_NOTES_PERMISSION_KEY,
+        };
+        use nagi_home_owner_channel::SearchTarget;
 
-        let key = HOME_NOTES_PERMISSION_KEY;
-        assert!(home_notes_permission_key(AppId::Home, true, key, 1));
-        assert!(!home_notes_permission_key(AppId::Home, false, key, 1));
-        assert!(!home_notes_permission_key(AppId::Notes, true, key, 1));
-        assert!(!home_notes_permission_key(AppId::Home, true, key, 0));
-        assert!(!home_notes_permission_key(AppId::Home, true, key, 2));
-        assert!(!home_notes_permission_key(
-            AppId::Home,
-            true,
-            libnagi::INPUT_KEY_ENTER,
-            1
-        ));
+        for (key, target) in [
+            (HOME_NOTES_PERMISSION_KEY, SearchTarget::Notes),
+            (HOME_FILES_PERMISSION_KEY, SearchTarget::Files),
+        ] {
+            assert_eq!(
+                home_search_permission_key(AppId::Home, true, key, 1),
+                Some(target)
+            );
+            assert_eq!(home_search_permission_key(AppId::Home, false, key, 1), None);
+            assert_eq!(home_search_permission_key(AppId::Notes, true, key, 1), None);
+            assert_eq!(home_search_permission_key(AppId::Home, true, key, 0), None);
+            assert_eq!(home_search_permission_key(AppId::Home, true, key, 2), None);
+        }
+        assert_eq!(
+            home_search_permission_key(AppId::Home, true, libnagi::INPUT_KEY_ENTER, 1),
+            None
+        );
     }
 
     #[cfg(all(
@@ -3531,7 +3613,8 @@ mod tests {
     ))]
     #[test]
     fn home_notes_permission_labels_fit_and_have_complete_glyphs() {
-        use super::{home_notes_permission_lines, FILES_SEARCH_DENY};
+        use super::{home_search_permission_lines, FILES_SEARCH_DENY};
+        use nagi_home_owner_channel::SearchTarget;
         use nagi_localization::{text, Locale};
 
         let mut labels = vec![
@@ -3539,9 +3622,12 @@ mod tests {
             ("consent.home_notes.revoke", 104),
             ("consent.dialog.allow_once", 104),
         ];
-        for revoking in [false, true] {
+        for (target, revoking) in [SearchTarget::Files, SearchTarget::Notes]
+            .into_iter()
+            .flat_map(|target| [false, true].map(|revoking| (target, revoking)))
+        {
             let mut previous_row = None;
-            for (y, key) in home_notes_permission_lines(revoking) {
+            for (y, key) in home_search_permission_lines(target, revoking) {
                 let Some(key) = key else { continue };
                 if let Some(previous) = previous_row {
                     assert!(y - previous >= 12);
