@@ -7,11 +7,13 @@ from pathlib import Path
 import struct
 import subprocess
 
+from home_search_destinations import notes_document_visible
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
 MODES = ("search", "control")
 XAPP_V1_HEADER = struct.Struct("<4sHHHIHHHHH")
+MAX_CAPTURE_BYTES = 4 * 1024 * 1024
 EXPECTED = {
     "search": {
         "initial": {"files": 0, "notes": 0},
@@ -109,12 +111,26 @@ def require_system_home_manifest(bundle, expected, mode):
     raise ValueError(f"{mode} System Home package manifest differs from the expected signed XAPP input")
 
 
+def verify_notes_captures(reference: Path, from_home: Path, locale: str) -> None:
+    if reference.samefile(from_home):
+        raise ValueError("expected separate Notes captures")
+    for path in (reference, from_home):
+        with path.open("rb") as stream:
+            frame = stream.read(MAX_CAPTURE_BYTES + 1)
+        if len(frame) > MAX_CAPTURE_BYTES or not notes_document_visible(frame, locale):
+            raise ValueError("Notes capture does not show the fixed document")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     for mode in MODES:
         parser.add_argument(f"--{mode}-bundle", type=Path, required=True)
         parser.add_argument(f"--{mode}-report", type=Path, required=True)
+    parser.add_argument("--notes-reference", type=Path, required=True,
+                        help="private Notes capture after ordinary reopen")
+    parser.add_argument("--notes-from-home", type=Path, required=True,
+                        help="private Notes capture after selecting the Home result")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -134,6 +150,8 @@ def main():
         require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
     receipt = complete(reports, identities, manifests)
+    verify_notes_captures(args.notes_reference, args.notes_from_home, receipt["locale"])
+    receipt["notes_display_match"] = True
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)
         stream.write("\n")

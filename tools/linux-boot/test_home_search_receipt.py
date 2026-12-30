@@ -10,7 +10,9 @@ import tempfile
 import unittest
 
 from build_main_image import newc
+from home_search_frames import CANVAS, PRIMARY, SURFACE
 from home_search_receipt import complete
+from test_home_search_destinations import synthetic_frame
 from main_image_evidence import BUNDLE_FILES, INPUT_ACCEPTANCE_PACKAGES
 
 
@@ -134,8 +136,16 @@ class HomeSearchReceiptTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             output = root / "completed.json"
-            command = [sys.executable, "-B", str(script), "--source", source,
-                       "--output", str(output)]
+            reference = root / "notes-reference.ppm"
+            opened = root / "notes-from-home.ppm"
+            heading = (12, 12, "Minagi メモ", PRIMARY, CANVAS, 296)
+            title = (28, 88, "crosscheck-note", PRIMARY, SURFACE, 264)
+            body = (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264)
+            frame = synthetic_frame(heading, title, body)
+            reference.write_bytes(frame)
+            opened.write_bytes(frame)
+            command = [sys.executable, "-B", str(script), "--source", source, "--output", str(output),
+                       "--notes-reference", str(reference), "--notes-from-home", str(opened)]
             for mode, filename in (("search", "org.nagi.home.search-dev.manifest"),
                                    ("control", "org.nagi.home.manifest")):
                 bundle = root / mode
@@ -173,6 +183,26 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertFalse(receipt["release_accepted"])
             self.assertEqual(receipt["source"], source)
             self.assertEqual(receipt["init_sha256"]["search"], reports["search"]["artifacts"]["init"])
+
+            self.assertTrue(receipt["notes_display_match"])
+            command[command.index("--output") + 1] = str(root / "bad-captures.json")
+            for captured in (reference, opened):
+                with self.subTest(captured=captured.name):
+                    captured.write_bytes(synthetic_frame(heading, title))
+                    invalid = subprocess.run(command, capture_output=True, text=True)
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertIn("Notes capture does not show the fixed document", invalid.stderr)
+                    self.assertFalse((root / "bad-captures.json").exists())
+                    captured.write_bytes(frame)
+
+            opened.unlink()
+            opened.hardlink_to(reference)
+            invalid = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("expected separate Notes captures", invalid.stderr)
+            self.assertFalse((root / "bad-captures.json").exists())
+            opened.unlink()
+            opened.write_bytes(frame)
 
             invalid_output = root / "invalid.json"
             command[command.index("--output") + 1] = str(invalid_output)

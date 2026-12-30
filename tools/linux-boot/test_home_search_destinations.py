@@ -6,20 +6,22 @@ from home_search_frames import CANVAS, PRIMARY, SECONDARY, SURFACE, load_glyphs,
 from task24_rfb_automatic import l9_surface_pixels
 
 
-class HomeSearchDestinationsTest(unittest.TestCase):
-    def frame(self, *labels, bad_tail=b""):
-        width, height = 800, 600
-        pixels = bytearray(width * height * 3)
-        origin = (200 * width + 240) * 3
-        for x, y, text, ink, background, room in labels:
-            _, mask = text_pixels(load_glyphs(), text)
-            for dy in range(9):
-                start = origin + ((y + dy) * width + x) * 3
-                for dx in range(room):
-                    offset = start + dx * 3
-                    pixels[offset:offset + 3] = ink if (dx, dy) in mask else background
-        return b"P6\n800 600\n255\n" + pixels + bad_tail
+def synthetic_frame(*labels, bad_tail=b""):
+    width, height = 800, 600
+    pixels = bytearray(width * height * 3)
+    origin = (200 * width + 240) * 3
+    for x, y, text, ink, background, room in labels:
+        _, mask = text_pixels(load_glyphs(), text)
+        for dy in range(9):
+            start = origin + ((y + dy) * width + x) * 3
+            for dx in range(room):
+                offset = start + dx * 3
+                pixels[offset:offset + 3] = ink if (dx, dy) in mask else background
+    return b"P6\n800 600\n255\n" + pixels + bad_tail
 
+
+
+class HomeSearchDestinationsTest(unittest.TestCase):
     def test_destination_masks_match_the_real_files_renderer(self):
         # Masks captured from OwnerView's actual Home item render at 320x200,
         # using synthetic owner responses on arm64 macOS.
@@ -46,7 +48,7 @@ class HomeSearchDestinationsTest(unittest.TestCase):
             )
             for x, y, label, ink, bg, width, expected in cases:
                 with self.subTest(locale=locale, label=label):
-                    pixel = l9_surface_pixels(self.frame((x, y, label, ink, bg, width)))
+                    pixel = l9_surface_pixels(synthetic_frame((x, y, label, ink, bg, width)))
                     mask = bytes(pixel(x + dx, y + dy) == ink
                                  for dy in range(9) for dx in range(width))
                     self.assertEqual(hashlib.sha256(mask).hexdigest(), expected)
@@ -57,14 +59,14 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                 labels = ((6, 122, caption, SECONDARY, CANVAS, 308),
                           (6, 134, "crosscheck.txt", SECONDARY, CANVAS, 308),
                           (6, 146, "Home file preview fixture", SECONDARY, CANVAS, 308))
-                self.assertTrue(files_preview_visible(self.frame(*labels), locale))
+                self.assertTrue(files_preview_visible(synthetic_frame(*labels), locale))
                 for index, wrong in enumerate(("Other", "crosscheck.txt.bak",
                                                "Home file preview fixture stale")):
                     repeat = list(labels)
                     x, y, _, ink, bg, room = repeat[index]
                     repeat[index] = (x, y, wrong, ink, bg, room)
-                    self.assertFalse(files_preview_visible(self.frame(*repeat), locale))
-                self.assertFalse(files_preview_visible(self.frame(*labels, bad_tail=b"x"), locale))
+                    self.assertFalse(files_preview_visible(synthetic_frame(*repeat), locale))
+                self.assertFalse(files_preview_visible(synthetic_frame(*labels, bad_tail=b"x"), locale))
 
     def test_notes_requires_the_same_saved_title_and_entire_visible_body(self):
         headings = {
@@ -76,7 +78,7 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                 heading = (12, 12, caption, PRIMARY, CANVAS, 296)
                 title = (28, 88, "crosscheck-note", PRIMARY, SURFACE, 264)
                 body = (28, 120, "Home Notes witness body", PRIMARY, SURFACE, 264)
-                frame = self.frame(heading, title, body)
+                frame = synthetic_frame(heading, title, body)
                 self.assertTrue(notes_document_visible(frame, locale))
                 pixel = l9_surface_pixels(frame)
                 # Expected masks were measured in the product Notes opening_note render.
@@ -89,26 +91,26 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                     mask = bytes(pixel(x + dx, y + dy) == PRIMARY
                                  for dy in range(9) for dx in range(width))
                     self.assertEqual(hashlib.sha256(mask).hexdigest(), expected)
-                self.assertFalse(notes_document_visible(self.frame(heading, title), locale))
+                self.assertFalse(notes_document_visible(synthetic_frame(heading, title), locale))
                 other_title = (28, 88, "some-other-note", PRIMARY, SURFACE, 264)
-                self.assertFalse(notes_document_visible(self.frame(heading, other_title, body), locale))
+                self.assertFalse(notes_document_visible(synthetic_frame(heading, other_title, body), locale))
                 stale = (28, 120, "Home Notes witness body stale", PRIMARY, SURFACE, 264)
-                self.assertFalse(notes_document_visible(self.frame(heading, title, stale), locale))
+                self.assertFalse(notes_document_visible(synthetic_frame(heading, title, stale), locale))
                 extra = (28, 134, "Another paragraph", PRIMARY, SURFACE, 264)
-                self.assertFalse(notes_document_visible(self.frame(heading, title, body, extra), locale))
+                self.assertFalse(notes_document_visible(synthetic_frame(heading, title, body, extra), locale))
 
     def test_folder_requires_exact_breadcrumb_and_first_resource(self):
         for locale, home in (("en", "Home"), ("ja", "ホーム")):
             with self.subTest(locale=locale):
                 breadcrumb = (5, 2, home + " - crosscheck-dir", SECONDARY, CANVAS, 310)
                 child = (94, 44, "F: page1.txt", PRIMARY, SURFACE, 118)
-                self.assertTrue(files_first_page_visible(self.frame(breadcrumb, child), locale))
+                self.assertTrue(files_first_page_visible(synthetic_frame(breadcrumb, child), locale))
                 other = (5, 2, home + " - other", SECONDARY, CANVAS, 310)
-                self.assertFalse(files_first_page_visible(self.frame(other, child), locale))
+                self.assertFalse(files_first_page_visible(synthetic_frame(other, child), locale))
                 for x, y, name in ((94, 44, "D: page1.txt"), (94, 44, "F: page1.txt.old"),
                                    (94, 62, "F: page1.txt")):
                     wrong = (x, y, name, PRIMARY, SURFACE, 118)
-                    self.assertFalse(files_first_page_visible(self.frame(breadcrumb, wrong), locale))
+                    self.assertFalse(files_first_page_visible(synthetic_frame(breadcrumb, wrong), locale))
 
 
 if __name__ == "__main__":
