@@ -225,12 +225,14 @@ M08–M10 share one jointly versioned authority/ABI/IPC seam. Establish the righ
 - `M12.01` valid fixture parses and validates;
 - `M12.02` malformed IDs/versions/capabilities fail;
 - `M12.03` duplicate/conflicting declarations fail deterministically;
-- `M12.04` manifest can be consumed by SDK, installer, Home/App Registry and Supervisor without private copies;
+- `M12.04` The installer checks that the public SDK manifest and signed XAPP v1 agree on the application ID, version, entry point, and grant IDs. The [signed Host fixture](https://github.com/Roy-To/NagiOS/pull/1477) also checks that its XAPP display name matches the SDK’s en-US value. Product consumers read the display name and surface declarations from signed XAPP v1. SDK fields outside the signed projection are unsupported in the 0.2 product path;
 - `M12.05` existing 0.1 package format is migrated rather than silently forked.
 
 **Current evidence.** App SDK contract foundation PASS; system slot manifest and app/package validation serve distinct layers. [crates/nagi-slot-manifest](../crates/nagi-slot-manifest) · [tools/nagi-pkg](../tools/nagi-pkg) · [user/nagi-package](../user/nagi-package) · [app-sdk-contract/state.json](../.dev/workstreams/app-sdk-contract/state.json)
 
-**Linux acceptance work.** Agree one public manifest with installer/SDK/Home/Supervisor and a versioned 0.1 migration. Test ID/version/capability and duplicate/conflict negatives, then validate real consumers against one schema.
+**Accepted 0.2 limitation.** M12.04 is closed with partial acceptance. The signed XAPP v1 projection remains unchanged; SDK fields outside it are documented as unsupported in the [known limitations](0.2/REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md#known-limits-of-the-development-evidence). This does not claim lossless conversion of the full SDK manifest or change the separate M12.05 migration status.
+
+**Linux acceptance work.** Keep product claims to the XAPP v1-supported field set. Full SDK field delivery requires a separately versioned format decision and is outside 0.2.
 
 ## 0.2-M13 — App Supervisor and Background Job Runtime
 
