@@ -9,6 +9,7 @@ from unittest.mock import patch
 from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc, prepare_data_fixture
 from build_system_ab_pair import build_pair
 from main_image_evidence import BUNDLE_FILES, evidence
+from run_system_ab_flow import run_pair
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
 from system_ab_update import BootHealth, SystemUpdate
@@ -111,6 +112,21 @@ class SystemABBundleTest(unittest.TestCase):
         with pair.data.open("rb") as data:
             self.assertEqual(hashlib.file_digest(data, "sha256").hexdigest(),
                              pair.a_identity["artifacts"]["data-template.raw"])
+
+        seen = []
+
+        def observe(plan, _directory, *, commit_ready):
+            seen.append((plan.bundle.slot, plan.data))
+            if commit_ready and plan.attempt is not None:
+                return BootHealth(plan.bundle, plan.attempt)
+            return None
+
+        with patch("run_system_ab_flow.observe_guest", side_effect=observe):
+            receipt = run_pair(pair, self.root / "run")
+        self.assertEqual(receipt["slots"], [slot for slot, _ in seen])
+        self.assertEqual({data for _, data in seen}, {pair.data.resolve()})
+        self.assertEqual(len(receipt["synthetic_witness_sha256"]), 4)
+        self.assertEqual(len(set(receipt["synthetic_witness_sha256"])), 1)
 
     def update_store(self):
         store = self.root / "store"

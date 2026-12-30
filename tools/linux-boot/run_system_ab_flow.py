@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Run the development System A/B flow with one disposable Data image."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+from uuid import UUID
+
+from build_system_ab_pair import SystemPair, build_pair
+from run_system_ab_guest import observe_guest
+from system_ab_update import SystemUpdate
+
+
+WITNESS = b"Minagi System A/B synthetic Data witness\n"
+WITNESS_PATH = "/m15-system-ab-witness"
+
+
+def data_uuid(image: Path) -> str:
+    with image.open("rb") as stream:
+        stream.seek(1024)
+        header = stream.read(120)
+    if len(header) != 120 or header[56:58] != b"\x53\xef":
+        raise ValueError("expected an ext4 Data image")
+    return str(UUID(bytes=header[104:120]))
+
+
+def expected_data_uuid(pair: SystemPair) -> str:
+    matches = re.findall(rb"^filesystem-uuid=([0-9a-f-]{36})$", pair.data_selection, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("signed Data selection must declare one UUID")
+    return str(UUID(matches[0].decode("ascii")))
+
+
+def run_pair(pair: SystemPair, output: Path) -> dict:
+    output.mkdir(mode=0o700)
+    store = output / "system-store"
+    store.mkdir(mode=0o700)
+    update = SystemUpdate(store, pair.data, pair.public_key, pair.data_selection)
+    uuid = expected_data_uuid(pair)
+    sample = output / "witness"
+    sample.write_bytes(WITNESS)
+    if data_uuid(pair.data) != uuid:
+        raise ValueError("initial Data UUID differs from the signed selection")
+    update.initialize(pair.a, pair.a_identity)
+
+    def witness_digest():
+        seen = subprocess.run(
+            ["debugfs", "-R", f"cat {WITNESS_PATH}", pair.data],
+            check=True, capture_output=True, timeout=20,
+        ).stdout
+        if seen != WITNESS:
+            raise ValueError("synthetic Data witness differs after boot")
+        return hashlib.sha256(seen).hexdigest()
+
+    def boot(phase, slot, trial, commit_ready=True):
+        def observe(plan):
+            if (plan.bundle.slot, plan.attempt is not None) != (slot, trial):
+                raise ValueError(f"unexpected System selection for {phase}")
+            if data_uuid(plan.data) != uuid:
+                raise ValueError(f"Data UUID changed before {phase}")
+            health = observe_guest(plan, output / phase, commit_ready=commit_ready)
+            if data_uuid(plan.data) != uuid:
+                raise ValueError(f"Data UUID changed after {phase}")
+            if phase != "initial-a":
+                witness_digest()
+            return health
+
+        return update.run_boot(observe)
+
+    initial = boot("initial-a", "A", False)
+    # Use a host-created witness on the disposable image. This verifies media
+    # continuity independently of any application storage contract.
+    subprocess.run(
+        ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", pair.data],
+        cwd=output, check=True, capture_output=True, timeout=20,
+    )
+
+    update.stage_update(pair.b, pair.b_identity)
+    trial = boot("unconfirmed-b", "B", True, commit_ready=False)
+    persisted = [witness_digest()]
+    fallback = boot("fallback-a", "A", False)
+    persisted.append(witness_digest())
+    update.stage_update(pair.b, pair.b_identity)
+    promoted = boot("healthy-b-retry", "B", True)
+    persisted.append(witness_digest())
+    stable = boot("confirmed-b", "B", False)
+    persisted.append(witness_digest())
+    if (initial.bundle != fallback.bundle or trial.bundle != promoted.bundle
+            or promoted.bundle != stable.bundle or trial.attempt == promoted.attempt):
+        raise ValueError("A/B transitions differ from the fixed staged System plans")
+    return {
+        "scope": "development_system_ab",
+        "sources": [pair.a_identity["source"], pair.b_identity["source"]],
+        "slots": ["A", "B", "A", "B", "B"],
+        "data_uuid": uuid,
+        "synthetic_witness_sha256": persisted,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo_a", type=Path)
+    parser.add_argument("source_a")
+    parser.add_argument("repo_b", type=Path)
+    parser.add_argument("source_b")
+    parser.add_argument("assets", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    for repo, expected in ((args.repo_a, args.source_a), (args.repo_b, args.source_b)):
+        head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        if head != expected:
+            parser.error("development checkout does not match the fixed source ID")
+    args.output.mkdir(mode=0o700)
+    pair = build_pair(args.repo_a, args.source_a, args.repo_b, args.source_b, args.assets,
+                      args.output / "pair")
+    result = run_pair(pair, args.output / "run")
+    (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

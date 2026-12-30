@@ -1,0 +1,59 @@
+"""Observe readiness of one selected System bundle over a fresh serial log."""
+
+from pathlib import Path
+import subprocess
+import time
+
+from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_READY, qemu_argv
+from system_ab_update import BootHealth, BootPlan
+
+
+def guest_argv(plan: BootPlan) -> list[str]:
+    argv = qemu_argv(plan.system)
+    qmp = argv.index("-qmp")
+    del argv[qmp:qmp + 2]
+    data_drive = argv.index("if=none,file=data.raw,format=raw,id=datadisk")
+    data = str(plan.data).replace(",", ",,")
+    argv[data_drive] = f"if=none,file={data},format=raw,id=datadisk"
+    return argv
+
+
+def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("System trial QEMU exited before readiness")
+        if serial.exists():
+            content = serial.read_text(encoding="utf-8", errors="replace")
+            complete_lines = content.split("\n")[:-1]
+            if any(marker in line for line in complete_lines for marker in FAILURE_MARKERS):
+                raise RuntimeError("System trial reported a Linux startup failure")
+            if any(line.rstrip("\r") in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
+                return
+        time.sleep(0.2)
+    raise TimeoutError("System trial did not report readiness before the deadline")
+
+
+def observe_guest(
+    plan: BootPlan, directory: Path, *, commit_ready: bool = True, timeout: float = 120
+) -> BootHealth | None:
+    """Run one isolated development boot and return readiness for this attempt."""
+    directory.mkdir(mode=0o700)
+    with (directory / "qemu.log").open("xb") as log:
+        process = subprocess.Popen(
+            guest_argv(plan), cwd=directory, stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for_ready(process, directory / "serial.log", timeout)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=20)
+    if commit_ready and plan.attempt is not None:
+        return BootHealth(plan.bundle, plan.attempt)
+    return None

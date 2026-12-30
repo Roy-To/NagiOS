@@ -1,0 +1,48 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from run_system_ab_guest import DESKTOP_READY, guest_argv, observe_guest, wait_for_ready
+from system_ab_selection import Bundle
+from system_ab_update import BootHealth, BootPlan
+
+
+class SystemABGuestTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.plan = BootPlan(
+            self.root / "selected", self.root / "single,data.raw", Bundle("B", "trial"), uuid4()
+        )
+
+    def test_uses_selected_read_only_system_and_same_writable_data(self):
+        argv = guest_argv(self.plan)
+        self.assertNotIn("-qmp", argv)
+        self.assertIn("none", argv)
+        self.assertIn(f"if=none,file={self.plan.system / 'system.raw'},format=raw,readonly=on,id=systemdisk",
+                      argv)
+        self.assertIn(f"if=none,file={self.root / 'single,,data.raw'},format=raw,id=datadisk", argv)
+
+    def test_readiness_uses_new_process_and_attempt(self):
+        def launch(_argv, *, cwd, **_options):
+            (cwd / "serial.log").write_text(DESKTOP_READY + "\r\n", encoding="utf-8")
+            return process
+
+        process = Mock()
+        process.poll.return_value = None
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch) as starter:
+            result = observe_guest(self.plan, self.root / "new-boot")
+            self.assertEqual(result, BootHealth(self.plan.bundle, self.plan.attempt))
+            process.terminate.assert_called_once()
+            with self.assertRaises(FileExistsError):
+                observe_guest(self.plan, self.root / "new-boot")
+            starter.assert_called_once()
+
+    def test_startup_failure_takes_precedence_over_ready_marker(self):
+        serial = self.root / "serial.log"
+        serial.write_text(DESKTOP_READY + "\nnagi-init: startup failed\n", encoding="utf-8")
+        process = Mock()
+        process.poll.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "startup failure"):
+            wait_for_ready(process, serial, timeout=1)
