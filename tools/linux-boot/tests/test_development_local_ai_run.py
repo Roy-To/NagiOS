@@ -287,6 +287,47 @@ class LocalAiRunTests(unittest.TestCase):
                         local_ai.wait_home_answer(guest, 1)
                 sleep.assert_not_called()
 
+    def test_failed_receipt_projects_only_one_matching_fixed_stage(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        accepted = "NAGI_DEV_LOCAL_AI owner=accepted home_launch=2 attempt=1\n"
+        failed = "NAGI_DEV_LOCAL_AI owner=failed home_launch=2 attempt=1\n"
+        phase = "NAGI_DEV_LOCAL_AI failure_stage=worker_descriptors home_launch=2 attempt=1\n"
+        cases = (
+            (phase + accepted + failed, "worker_descriptors"),
+            (accepted + phase.replace("attempt=1", "attempt=2") + failed, "unknown"),
+            (accepted + phase.replace("worker_descriptors", "unlisted_value") + failed, "unknown"),
+            (accepted + phase + phase + failed, "unknown"),
+            (accepted + failed + phase, "unknown"),
+            (phase + failed, "unknown"),
+        )
+        for index, (serial, expected) in enumerate(cases):
+            with self.subTest(expected=expected, index=index):
+                output = self.bundle / f"stage-{index}"
+                serial_path = self.bundle / "serial.log"
+                serial_path.write_text(serial + "private text must not appear in a receipt\n")
+
+                def wait(guest, *_args):
+                    local_ai.wait_home_answer(guest, 1)
+
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    local_ai, "DevelopmentGuest",
+                ) as guest, patch.object(local_ai, "query_block_devices"), patch.object(
+                    local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+                ), patch.object(local_ai, "record_home", side_effect=wait):
+                    guest.return_value.process.poll.return_value = None
+                    guest.return_value.serial = serial_path
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                self.assertEqual(result["request_failure_stage"], expected)
+                self.assertFalse(result["observations_complete"])
+                self.assertEqual(result["error"], "Home request failed")
+                self.assertNotIn("private text", (output / "result.json").read_text())
+
     def test_answer_wait_requires_a_complete_serial_record(self):
         guest = Mock()
         guest.process.poll.return_value = None
