@@ -52,6 +52,8 @@ def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: s
         reason = "boot-observation-failed"
     receipt = {
         "scope": "development_system_ab",
+        "assessment": "system_switch_rollback_and_data_only",
+        "shared_a_identity_sha256": pair.identity_sha256,
         "release_accepted": False,
         "sources": [pair.a_identity["source"], pair.b_identity["source"]],
         "boots": boots,
@@ -154,6 +156,8 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
         raise ValueError("A/B transitions differ from the fixed staged System plans")
     return {
         "scope": "development_system_ab",
+        "assessment": "system_switch_rollback_and_data_only",
+        "shared_a_identity_sha256": pair.identity_sha256,
         "release_accepted": False,
         "sources": [pair.a_identity["source"], pair.b_identity["source"]],
         "slots": [record["slot"] for record in boots],

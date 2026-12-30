@@ -672,8 +672,9 @@ class KeySwapTests(unittest.TestCase):
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, package_bootstrap_interrupt, include_terminal, sdk_sample,
-                     local_ai_media, home_search_acceptance, reuse_builtin_apps):
+                     local_ai_media, home_search_acceptance, reuse_builtin_apps, reuse_boot_identity):
                 self.assertFalse(reuse_builtin_apps)
+                self.assertFalse(reuse_boot_identity)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
                 self.assertFalse(include_home)
