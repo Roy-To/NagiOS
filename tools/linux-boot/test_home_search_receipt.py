@@ -228,11 +228,36 @@ class HomeSearchReceiptTest(unittest.TestCase):
                 pointer_command.extend((f"--before-{role.replace('_', '-')}", str(path)))
             report_path = root / "search.json"
             reports["search"]["pre_click_sha256"] = click_digests
+            reports["search"]["destination_sha256"] = {
+                role: hashlib.sha256(data).hexdigest() for role, data in (
+                    ("file_preview", preview_frame), ("folder_first_page", page_frame), ("note", opened_frame),
+                )
+            }
             report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
             accepted = subprocess.run(pointer_command, capture_output=True, text=True)
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
             self.assertEqual(json.loads(pointer_output.read_text())["pre_click_sha256"], click_digests)
+            self.assertEqual(json.loads(pointer_output.read_text())["destination_sha256"],
+                             reports["search"]["destination_sha256"])
             pointer_output.unlink()
+
+            # The same document can pass the visual check yet come from a
+            # different screenshot than the one observed after the click.
+            opened.write_bytes(frame)
+            different = subprocess.run(pointer_command, capture_output=True, text=True)
+            self.assertNotEqual(different.returncode, 0)
+            self.assertIn("note destination capture digest", different.stderr)
+            self.assertFalse(pointer_output.exists())
+            opened.write_bytes(opened_frame)
+
+            destination_digests = reports["search"].pop("destination_sha256")
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            missing = subprocess.run(pointer_command, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("destination digests for all three targets", missing.stderr)
+            self.assertFalse(pointer_output.exists())
+            reports["search"]["destination_sha256"] = destination_digests
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
 
             partial = subprocess.run(pointer_command[:-2], capture_output=True, text=True)
             self.assertNotEqual(partial.returncode, 0)
@@ -260,6 +285,7 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertIn("file_preview pre-click capture", rejected.stderr)
             self.assertFalse(pointer_output.exists())
             del reports["search"]["pre_click_sha256"]
+            del reports["search"]["destination_sha256"]
             report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
 
             command[command.index("--output") + 1] = str(root / "bad-files.json")

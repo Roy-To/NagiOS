@@ -1,5 +1,6 @@
 """Recognize fixed resource destinations in a development PPM capture."""
 
+import hashlib
 from pathlib import Path
 
 from home_search_fixture import DIRECTORY, FILE_BODIES, FIRST_PAGE_FILE, NOTE_BODY, NOTE_TITLE, QUERY
@@ -62,13 +63,13 @@ FIXTURE_DESTINATIONS = {
 
 def select_fixture_destination(
     guest: Guest, before: Path, destination: Path, locale: str, role: str,
-) -> str:
-    """After owner response confirmation, open one row and verify its destination."""
+) -> tuple[str, str]:
+    """Return the before-click and stable destination hashes after an authorized search."""
     if before.resolve() == destination.resolve() or (
         before.exists() and destination.exists() and before.samefile(destination)
     ):
         raise FlowError("expected separate Home Search and destination captures")
     title, matches = FIXTURE_DESTINATIONS[role]
-    digest = click_fixture_row(guest, before, locale, 2, 1, title)
-    guest.settle(destination, expected_frame=lambda frame: matches(frame, locale))
-    return digest
+    before_digest = click_fixture_row(guest, before, locale, 2, 1, title)
+    settled = guest.settle(destination, expected_frame=lambda frame: matches(frame, locale))
+    return before_digest, hashlib.sha256(settled).hexdigest()

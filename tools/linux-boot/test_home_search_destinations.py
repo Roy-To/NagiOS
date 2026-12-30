@@ -57,9 +57,13 @@ class HomeSearchDestinationsTest(unittest.TestCase):
                         click.assert_called_once_with(guest, before, "en", 2, 1, title)
                         self.assertFalse(expected_frame(wrong))
                         self.assertTrue(expected_frame(correct))
+                        return correct
 
                     guest.settle.side_effect = settle
-                    self.assertEqual(select_fixture_destination(guest, before, after, "en", role), "a" * 64)
+                    self.assertEqual(
+                        select_fixture_destination(guest, before, after, "en", role),
+                        ("a" * 64, hashlib.sha256(correct).hexdigest()),
+                    )
 
                     guest.settle.side_effect = FlowError("wrong destination")
                     with self.assertRaisesRegex(FlowError, "wrong destination"):

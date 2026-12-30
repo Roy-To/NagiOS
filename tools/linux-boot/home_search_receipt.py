@@ -167,6 +167,20 @@ def verify_pre_click_captures(paths, reported, locale, opened):
     return digests
 
 
+def verify_destination_digests(reported, captures):
+    expected = {
+        "file_preview": captures["files_preview"],
+        "folder_first_page": captures["files_first_page"],
+        "note": captures["notes_from_home"],
+    }
+    if not isinstance(reported, dict) or set(reported) != set(expected):
+        raise ValueError("expected Home Search destination digests for all three targets")
+    for role, digest in expected.items():
+        if reported[role] != digest:
+            raise ValueError(f"{role} destination capture digest differs from the run report")
+    return expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
@@ -203,16 +217,24 @@ def main():
         require_system_home_manifest(bundle, expected, mode)
         reports[mode] = read_json(getattr(args, f"{mode}_report"))
     pre_click_paths = {role: getattr(args, f"before_{role}") for role in FIXTURE_DESTINATIONS}
-    with_pre_click = "pre_click_sha256" in reports["search"] or any(pre_click_paths.values())
-    if with_pre_click and not all(pre_click_paths.values()):
+    with_pointer = (
+        "pre_click_sha256" in reports["search"]
+        or "destination_sha256" in reports["search"]
+        or any(pre_click_paths.values())
+    )
+    if with_pointer and not all(pre_click_paths.values()):
         raise ValueError("expected a Home Search pre-click capture for each of the three targets")
     reported_pre_click = reports["search"].pop("pre_click_sha256", None)
+    reported_destinations = reports["search"].pop("destination_sha256", None)
     receipt = complete(reports, identities, manifests)
     opened = set()
     receipt["capture_sha256"] = verify_captures(args, receipt["locale"], opened)
-    if with_pre_click:
+    if with_pointer:
         receipt["pre_click_sha256"] = verify_pre_click_captures(
             pre_click_paths, reported_pre_click, receipt["locale"], opened,
+        )
+        receipt["destination_sha256"] = verify_destination_digests(
+            reported_destinations, receipt["capture_sha256"],
         )
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}
