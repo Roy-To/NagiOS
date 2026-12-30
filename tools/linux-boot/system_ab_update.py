@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 import json
 import os
@@ -32,6 +32,7 @@ class BootPlan:
     bundle: Bundle
     attempt: UUID | None
     rejected_trial: bool = False
+    journal_attempt: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -119,12 +120,13 @@ class SystemUpdate:
                 raise
             bundle = selected.confirmed
             path = self._verify_staged(bundle.receipt_digest)
-            next_selection = Selection(bundle)
+            next_selection = replace(selected, trial=None)
             rejected_trial = True
         if next_selection != selected:
             state.write(next_selection)
         attempt = next_selection.trial.attempt if next_selection.trial else None
-        return BootPlan(path, self.data, bundle, attempt, rejected_trial)
+        journal_attempt = attempt if next_selection.trial else next_selection.confirmed_attempt
+        return BootPlan(path, self.data, bundle, attempt, rejected_trial, journal_attempt)
 
     @contextmanager
     def boot(self):

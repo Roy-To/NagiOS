@@ -103,6 +103,15 @@ change still failed before launch. The fixture used a macOS adapter for
 platform I/O and boot IDs. It exercised journal behavior without wiring
 boot control or accepting signed update media.
 
+The development selector retains B's successful trial attempt in the
+same atomic record as its confirmation. Later boots carry that value
+for journal lookup and have no active trial attempt. Keep the preceding
+A and pending B journals after an uncertain directory sync. Reopen the
+selection through its lock before deciding which journal is authoritative.
+Existing two-field development records remain readable. Older runner
+versions reject the extended record, so do not reopen a new run's state
+with the old runner. This record is outside the guest Data filesystem.
+
 The implementation still needs a durable boot-control integration and
 fault tests for interruption immediately before and after confirmation,
 stale attempt receipts, a missing or unreadable B journal, and reopening

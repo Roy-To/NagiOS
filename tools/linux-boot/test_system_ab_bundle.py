@@ -453,6 +453,25 @@ class SystemABBundleTest(unittest.TestCase):
         confirmed = reopened.run_boot(lambda plan: None)
         self.assertEqual(confirmed.bundle, healthy.bundle)
         self.assertIsNone(confirmed.attempt)
+        self.assertEqual(healthy.journal_attempt, healthy.attempt)
+        self.assertEqual(confirmed.journal_attempt, healthy.attempt)
+
+    def test_invalid_reverse_trial_preserves_confirmed_journal_attempt(self):
+        a, pin_a = self.bundle("A")
+        b, pin_b = self.bundle("B")
+        update, _ = self.update_store()
+        update.initialize(a, pin_a)
+        update.stage_update(b, pin_b)
+        healthy = update.run_boot(lambda plan: BootHealth(plan.bundle, plan.attempt))
+        update.stage_update(a, pin_a)
+        trial_bundle = update.state.read().trial.bundle
+        identity = update._path(trial_bundle.receipt_digest) / "identity.json"
+        identity.unlink()
+        recovered = update.run_boot(lambda plan: None)
+        self.assertEqual(recovered.bundle, healthy.bundle)
+        self.assertIsNone(recovered.attempt)
+        self.assertEqual(recovered.journal_attempt, healthy.attempt)
+        self.assertTrue(recovered.rejected_trial)
 
     def test_failed_staged_readback_preserves_selection(self):
         a, pin_a = self.bundle("A")
