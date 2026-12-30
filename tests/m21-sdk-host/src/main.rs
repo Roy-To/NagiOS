@@ -10,9 +10,30 @@ use nagi_sdk::app_contract::{
 };
 use nagi_sdk::{AppSessionId, NodeId, HELLO_APP_ID};
 use std::error::Error;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+
+struct SampleChild(Option<Child>);
+
+impl SampleChild {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("live sample child")
+    }
+
+    fn wait_with_output(mut self) -> io::Result<Output> {
+        self.0.take().expect("live sample child").wait_with_output()
+    }
+}
+
+impl Drop for SampleChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 #[path = "../fixtures/intent.rs"]
 mod intent;
@@ -137,8 +158,8 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
         registry
             .check_launch(app_id, placement)
             .expect("launch precheck");
-        let mut child = command.spawn()?;
-        let pid = child.id();
+        let mut child = SampleChild(Some(command.spawn()?));
+        let pid = child.child().id();
         let record = registry
             .record_launch(pid, app_id, placement)
             .expect("live launch");
@@ -169,7 +190,12 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
                 GrantCheck::NotDeclared
             );
         }
-        child.stdin.take().expect("sample input").write_all(b"\n")?;
+        child
+            .child()
+            .stdin
+            .take()
+            .expect("sample input")
+            .write_all(b"\n")?;
         let output = child.wait_with_output()?;
         assert!(output.status.success(), "sample exit {}", output.status);
         assert_eq!(String::from_utf8(output.stdout)?.trim_end(), expected);
