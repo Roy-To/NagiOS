@@ -441,7 +441,15 @@ def read_files_volume_id(image: Path) -> bytes:
     return filesystem_uuid
 
 
-def ext4_child_directories(image: Path, path: str) -> dict[str, int]:
+@dataclass(frozen=True)
+class Ext4Directory:
+    inode: int
+    mode: int
+    uid: int
+    gid: int
+
+
+def ext4_child_directories(image: Path, path: str) -> dict[str, Ext4Directory]:
     listing = subprocess.run(
         ["debugfs", "-R", f"ls -p {path}", str(image)],
         check=True, capture_output=True, text=True,
@@ -450,9 +458,11 @@ def ext4_child_directories(image: Path, path: str) -> dict[str, int]:
         raise DataError("could not list Data image directory")
     result = {}
     for line in listing.stdout.splitlines():
-        entry = re.fullmatch(r"/([1-9][0-9]*)/04[0-7]{4}/[0-9]+/[0-9]+/([^/]+)//", line)
-        if entry and entry[2] not in (".", "..", ".nagi-files"):
-            result[entry[2]] = int(entry[1])
+        entry = re.fullmatch(r"/([1-9][0-9]*)/(04[0-7]{4})/([0-9]+)/([0-9]+)/([^/]+)//", line)
+        if entry:
+            inode, mode, uid, gid, name = entry.groups()
+            if name not in (".", "..", ".nagi-files"):
+                result[name] = Ext4Directory(int(inode), int(mode, 8), int(uid), int(gid))
     return result
 
 
@@ -474,17 +484,18 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
             raise DataError("unexpected Files fixture profile name")
         profile_dir = f"/profile-files-v1/{profile}"
-        root_inode = ext4_child_directories(scratch, profile_dir).get("root")
-        if root_inode is None:
+        root_entry = ext4_child_directories(scratch, profile_dir).get("root")
+        if root_entry is None:
             raise DataError("missing Files fixture root")
         root = f"{profile_dir}/root"
         result = ext4_child_directories(scratch, root)
         for parent in parents:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
                 raise DataError("missing Files fixture parent")
-            result.update({f"{parent}/{name}": inode
-                           for name, inode in ext4_child_directories(scratch, f"{root}/{parent}").items()})
-        return FilesInodeView((profile, profiles[profile], root_inode), result, filesystem_uuid)
+            children = ext4_child_directories(scratch, f"{root}/{parent}")
+            result.update({f"{parent}/{name}": entry for name, entry in children.items()})
+        inodes = {name: entry.inode for name, entry in result.items()}
+        return FilesInodeView((profile, profiles[profile].inode, root_entry.inode), inodes, filesystem_uuid)
 
 
 def read_data(image: Path) -> DataView:
@@ -509,10 +520,10 @@ class SettingsReadback:
 
 
 def read_profile_settings(image: Path) -> SettingsReadback:
-    root_inode = None
+    app_root = None
 
     def observe_app_root(copy: Path) -> None:
-        nonlocal root_inode
+        nonlocal app_root
         directory = "/profile-settings-v1"
         profiles = ext4_child_directories(copy, directory)
         if len(profiles) != 1:
@@ -520,14 +531,17 @@ def read_profile_settings(image: Path) -> SettingsReadback:
         profile = next(iter(profiles))
         if not re.fullmatch(r"profile_[a-zA-Z0-9_-]{1,128}", profile):
             raise DataError("invalid Settings owner binding")
-        root_inode = ext4_child_directories(copy, f"{directory}/{profile}").get("app-root")
+        app_root = ext4_child_directories(copy, f"{directory}/{profile}").get("app-root")
 
     with read_data_tree(image, validate_image=observe_app_root) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Settings readback requires undamaged Data")
         observed = profile_settings_from_tree(tree)
-        if root_inode != int(observed.owner_binding[8], 16):
+        if app_root is None or app_root.inode != int(observed.owner_binding[8], 16):
             raise DataError("Settings owner app-root inode does not match its reservation")
+        uid, gid = (int(field, 16) for field in observed.owner_binding[5:7])
+        if (app_root.uid, app_root.gid, app_root.mode & 0o777) != (uid, gid, 0o700):
+            raise DataError("Settings owner app-root permissions do not match its reservation")
         return observed
 
 

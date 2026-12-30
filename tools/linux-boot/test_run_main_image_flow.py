@@ -767,21 +767,37 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                     check=True, capture_output=True, text=True,
                 ).stdout
 
-            listing = debugfs(f"stat {guest_profile}/app-root")
+            app_root = f"{guest_profile}/app-root"
+            attributes = {"mode": "040700", "uid": "65530", "gid": "65530"}
+            for name, value in attributes.items():
+                debugfs(f"set_inode_field {app_root} {name} {value}", write=True)
+            listing = debugfs(f"stat {app_root}")
             inode = int(re.search(r"^Inode: (\d+) ", listing).group(1))
-            for bound_inode in (inode, inode + 1, inode):
+
+            def reserve_app_root(bound_inode):
                 record[8] = f"{bound_inode:016x}".encode()
                 marker.write_bytes(b"\n".join(record))
                 debugfs(f"write {marker} {guest_profile}/app-root.v2", write=True)
-                if bound_inode == inode:
-                    choices = flow.read_profile_settings(image).choices
-                    self.assertEqual(choices, ProfileSettings(3, "ja-JP", True, "standard", "dark"))
-                else:
-                    with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
-                        flow.read_profile_settings(image)
-                debugfs(f"rm {guest_profile}/app-root.v2", write=True)
-            debugfs(f"rmdir {guest_profile}/app-root", write=True)
-            debugfs(f"write {marker} {guest_profile}/app-root.v2", write=True)
+
+            reserve_app_root(inode)
+            choices = flow.read_profile_settings(image).choices
+            self.assertEqual(choices, ProfileSettings(3, "ja-JP", True, "standard", "dark"))
+            for name, value in (("mode", "040755"), ("uid", "0"), ("gid", "0")):
+                with self.subTest(field=name):
+                    debugfs(f"set_inode_field {app_root} {name} {value}", write=True)
+                    try:
+                        with self.assertRaisesRegex(DataError, "Settings owner app-root permissions"):
+                            flow.read_profile_settings(image)
+                    finally:
+                        debugfs(f"set_inode_field {app_root} {name} {attributes[name]}", write=True)
+
+            debugfs(f"rm {guest_profile}/app-root.v2", write=True)
+            reserve_app_root(inode + 1)
+            with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
+                flow.read_profile_settings(image)
+            debugfs(f"rm {guest_profile}/app-root.v2", write=True)
+            reserve_app_root(inode)
+            debugfs(f"rmdir {app_root}", write=True)
             with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
                 flow.read_profile_settings(image)
 
