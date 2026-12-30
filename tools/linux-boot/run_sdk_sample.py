@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -68,8 +69,24 @@ def checked_sample(witness, installed):
     return {**installed, "no_undeclared_grant": True, "retired": True}
 
 
+def system_state(path):
+    observed = path.lstat()
+    if not stat.S_ISREG(observed.st_mode):
+        raise ValueError("SDK sample System image must be a regular file")
+    return (observed.st_dev, observed.st_ino, observed.st_size,
+            observed.st_mtime_ns, observed.st_ctime_ns)
+
+
 def run(bundle, scratch, source, public_key, receipt_tool):
+    system = bundle / "system.raw"
+    fixed_system = system_state(system)
+
+    def check_system():
+        if system_state(system) != fixed_system:
+            raise ValueError("SDK sample System image changed")
+
     identity = evidence(bundle, source)
+    check_system()
     build = json.loads((bundle / "build.json").read_text())
     if build.get("sdk_sample") is not True:
         raise ValueError("the pinned bundle does not contain the SDK sample")
@@ -81,9 +98,11 @@ def run(bundle, scratch, source, public_key, receipt_tool):
             raise ValueError("SDK sample Data copy differs from the verified template")
         if not os.path.samestat(before, data.lstat()):
             raise ValueError("SDK sample Data image was replaced")
+        check_system()
         guest = Guest(bundle, scratch, 1)
         try:
             media = guest.boot_media(bundle)
+            check_system()
             if not os.path.samestat(before, data.lstat()):
                 raise ValueError("SDK sample Data image was replaced")
             flow = Flow(bundle, scratch, "en")
@@ -97,6 +116,7 @@ def run(bundle, scratch, source, public_key, receipt_tool):
             raise
         if not guest.stop():
             raise ValueError("QEMU did not exit successfully with an acknowledged SDK sample quit")
+        check_system()
         if not os.path.samestat(before, data.lstat()):
             raise ValueError("SDK sample Data image was replaced")
         stopped_serial = guest.serial.read_bytes()
@@ -106,8 +126,9 @@ def run(bundle, scratch, source, public_key, receipt_tool):
         if not stopped_serial.startswith(live_serial):
             raise ValueError("SDK sample serial changed after QEMU stopped")
         installed = read_installed_inventory(
-            data, bundle / "system.raw", public_key, receipt_tool, include_sdk_sample=True,
+            data, system, public_key, receipt_tool, include_sdk_sample=True,
         )[SDK_SAMPLE_ID]
+        check_system()
         sample = checked_sample(witness, installed)
         if sample["executable_sha256"] != build.get("sdk_sample_executable_sha256"):
             raise ValueError("SDK sample receipt differs from the built ELF")
