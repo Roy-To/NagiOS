@@ -100,6 +100,56 @@ class LocalAiRunTests(unittest.TestCase):
             "-device", "virtio-blk-pci,drive=modeldisk",
         ])
 
+    def test_runtime_must_observe_exact_three_disks(self):
+        run = self.bundle / "run"
+        observed = [
+            {"device": name, "qdev": f"/pci/{name}", "inserted": {
+                "file": str(path), "ro": readonly, "drv": "raw", "backing_file_depth": 0,
+            }}
+            for name, path, readonly in [
+                ("systemdisk", self.bundle / "system.raw", True),
+                ("datadisk", run / "data.raw", False),
+                ("modeldisk", self.bundle / IMAGE_NAME, True),
+            ]
+        ]
+        self.assertEqual(local_ai.require_boot_disks(observed, self.bundle, run),
+                         ["system", "data", "model"])
+        with self.assertRaisesRegex(ValueError, "missing"):
+            local_ai.require_boot_disks(observed[:-1], self.bundle, run)
+        for delta in ({"ro": False}, {"file": str(run / "data.raw")}, {"backing_file_depth": 1}):
+            other = {**observed[-1], "inserted": {**observed[-1]["inserted"], **delta}}
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "modeldisk"):
+                local_ai.require_boot_disks([*observed[:-1], other], self.bundle, run)
+        with self.assertRaisesRegex(ValueError, "unexpected or duplicate"):
+            local_ai.require_boot_disks([*observed, observed[-1]], self.bundle, run)
+
+    def test_same_launch_attempt_and_worker_must_reap_before_delivery(self):
+        prefix = "NAGI_DEV_LOCAL_AI "
+        lines = [
+            prefix + "owner=accepted home_launch=2 attempt=1",
+            prefix + "worker=started home_launch=2 attempt=1 worker_pid=13 media_generation=1",
+            prefix + "worker=reaped home_launch=2 attempt=1 worker_pid=13",
+            prefix + "owner=answer_written home_launch=2 attempt=1",
+        ]
+        check = lambda values: local_ai.require_lifecycle("\n".join(values) + "\n", 1)
+        self.assertEqual(check(lines), {
+            "home_launch": 2, "attempt": 1, "worker_pid": 13, "media_generation": 1,
+        })
+        self.assertEqual(check([lines[1], lines[0], *lines[2:]]), check(lines))
+        mutations = {
+            "mixed Home": [*lines[:3], lines[3].replace("home_launch=2", "home_launch=3")],
+            "mixed PID": [*lines[:2], lines[2].replace("worker_pid=13", "worker_pid=14"), lines[3]],
+            "mixed media": [lines[0], lines[1].replace("media_generation=1", "media_generation=2"), *lines[2:]],
+            "reap pending": [*lines[:2], lines[2].replace("reaped", "reap_pending"), lines[3]],
+            "wrong order": [*lines[:2], lines[3], lines[2]],
+            "duplicate": [*lines, lines[-1]],
+        }
+        for name, mutation in mutations.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                check(mutation)
+        with self.assertRaises(ValueError):
+            local_ai.require_lifecycle("\n".join(lines), 1)  # truncated last serial record
+
     def test_disk_model_cli_rejects_qemu_parameter_separator_in_bundle_path(self):
         with self.assertRaisesRegex(ValueError, "bundle path"):
             local_ai.development_argv(self.bundle / "has,comma")

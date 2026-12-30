@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tomllib
 
@@ -92,6 +93,77 @@ def development_argv(bundle):
         "-drive", f"if=none,file={bundle / IMAGE_NAME},format=raw,readonly=on,id=modeldisk",
         "-device", "virtio-blk-pci,drive=modeldisk",
     ]
+
+
+def require_boot_disks(devices, bundle, run):
+    """Check the QMP response against the exact runtime disk configuration."""
+    expected = {
+        "systemdisk": (bundle / "system.raw", True),
+        "datadisk": (run / "data.raw", False),
+        "modeldisk": (bundle / IMAGE_NAME, True),
+    }
+    if not isinstance(devices, list):
+        raise ValueError("QMP boot media response is not a device list")
+    observed = set()
+    for device in devices:
+        if not isinstance(device, dict):
+            raise ValueError("invalid QMP boot media entry")
+        if "inserted" not in device:
+            continue
+        name, qdev, inserted = device.get("device"), device.get("qdev"), device["inserted"]
+        if (not isinstance(name, str) or name not in expected or name in observed
+                or not isinstance(qdev, str) or not qdev or not isinstance(inserted, dict)):
+            raise ValueError("unexpected or duplicate boot media")
+        path, readonly = expected[name]
+        filename, backing_depth = inserted.get("file"), inserted.get("backing_file_depth")
+        if (not isinstance(filename, str) or not filename
+                or (run / filename).resolve() != path.resolve()
+                or inserted.get("ro") is not readonly or inserted.get("drv") != "raw"
+                or type(backing_depth) is not int or backing_depth != 0):
+            raise ValueError(f"runtime {name} differs from the fixed boot disk")
+        observed.add(name)
+    if observed != set(expected):
+        raise ValueError("missing fixed System, Data or model disk")
+    return ["system", "data", "model"]
+
+
+def require_lifecycle(serial, media_generation):
+    """Require one admitted request, one reaped worker, and one delivered answer."""
+    number = r"([1-9][0-9]{0,19})"
+    request = rf" home_launch={number} attempt={number}"
+    worker = request + rf" worker_pid={number}"
+    records = {
+        "owner=accepted": request,
+        "worker=started": worker + rf" media_generation={number}",
+        "worker=reaped": worker,
+        "owner=answer_written": request,
+    }
+    observed = {}
+    prefix = "NAGI_DEV_LOCAL_AI "
+    for line in serial.splitlines(keepends=True):
+        if line.startswith("NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE"):
+            raise ValueError("guest rejected the development model media")
+        if not line.startswith(prefix):
+            continue
+        event = line[len(prefix):].split(" ", 1)[0]
+        if event not in records or event in observed:
+            raise ValueError("unexpected or duplicate development AI lifecycle event")
+        match = re.fullmatch(prefix + event + records[event] + r"\r?\n", line)
+        if not match:
+            raise ValueError("malformed development AI lifecycle event")
+        observed[event] = (len(observed), tuple(map(int, match.groups())))
+    if observed.keys() != records.keys():
+        raise ValueError("missing development AI lifecycle event")
+    admitted_at, admitted = observed["owner=accepted"]
+    started_at, (launch, attempt, pid, generation) = observed["worker=started"]
+    reaped_at, reaped = observed["worker=reaped"]
+    answered_at, answered = observed["owner=answer_written"]
+    if (not (started_at < reaped_at < answered_at and admitted_at < answered_at)
+            or admitted != (launch, attempt) or answered != admitted
+            or reaped != (launch, attempt, pid) or generation != media_generation):
+        raise ValueError("development AI lifecycle identity or sequence differs")
+    return {"home_launch": launch, "attempt": attempt, "worker_pid": pid,
+            "media_generation": generation}
 
 
 def main():
