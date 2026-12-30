@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import development_local_ai_run as local_ai
@@ -15,7 +16,8 @@ from main_image_evidence import BUNDLE_FILES
 from run_main_image_flow import qemu_argv
 
 
-def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False):
+def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False,
+                 control_x=8):
     canvas = b"\xf3\xf7\xf7"
     border = b"\x4d\x5e\x65"
     ink = b"\x19\x25\x2b"
@@ -34,7 +36,9 @@ def home_capture(*, prompt_x=12, body_x=None, footer=False, broken_border=False)
     if broken_border:
         paint(8, 38, canvas)
     paint(8, 7, ink)
-    paint(prompt_x, 43, ink)
+    if prompt_x is not None:
+        paint(prompt_x, 43, ink)
+    paint(control_x, 183, border)
     if body_x is not None:
         paint(body_x, 66, ink)
     if footer:
@@ -200,6 +204,36 @@ class LocalAiRunTests(unittest.TestCase):
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 local_ai.require_visible_home_change(*frames)
+
+    def test_operator_submits_one_question_and_waits_for_ready_controls(self):
+        guest, flow = Mock(), Mock()
+        guest.process.poll.return_value = None
+        guest.lines.return_value = []
+        question = home_capture()
+        pending = home_capture(body_x=15, control_x=10)
+        reply = home_capture(body_x=17)
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home",
+            home_capture(prompt_x=None),
+            question,
+            pending,
+            home_capture(body_x=16, control_x=10),
+            reply,
+            reply,
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            result = local_ai.record_home(guest, flow, self.bundle)
+        flow.register_and_unlock.assert_called_once_with(guest)
+        flow.opened_app.assert_called_once()
+        guest.type.assert_called_once_with(local_ai.SYNTHETIC_QUESTION)
+        self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("q",), ("ret",)])
+        guest.wait_for.assert_called_once_with("NAGI_DEV_LOCAL_AI owner=answer_written ", 180)
+        self.assertTrue(result["body_stable"])
+        for name, frame in (("question", question), ("pending", pending),
+                            ("reply", reply), ("reply-stable", reply)):
+            self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
 
 
 if __name__ == "__main__":

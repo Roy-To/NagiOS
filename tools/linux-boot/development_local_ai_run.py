@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 import tomllib
 
 from boot_acceptance import _parse_newc_records
@@ -16,11 +17,15 @@ from main_image_evidence import evidence
 from prepare_development_model_media import (
     DOMAIN, MAX_METADATA, MAX_RECEIPT, is_digest, make_preimage, read_bounded,
 )
-from run_main_image_flow import qemu_argv
+from run_main_image_flow import qemu_argv, home_footer_point
 from task24_rfb_automatic import l9_surface_pixels
 
 MAX_CPIO_BYTES = 128 * 1024 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+HOME_CANVAS = b"\xf3\xf7\xf7"
+HOME_TEXT = b"\x19\x25\x2b"
+EMPTY_BODY = HOME_CANVAS * (304 * 86)
+SYNTHETIC_QUESTION = "What color is a clear sky?"
 
 
 def pinned_preimage(bundle, receipt, receipt_sha, models_lock):
@@ -168,39 +173,39 @@ def require_lifecycle(serial, media_generation):
             "media_generation": generation}
 
 
-def require_visible_home_change(question, pending, reply, stable_reply):
-    """Check the fixed light Home display; visual review still identifies the answer."""
-    title_prompt, bodies = [], []
+def home_pixels(frame, *, question_required=True):
+    """Read the fixed light Home question form and its body."""
     border_color = b"\x4d\x5e\x65"
-    text_color = b"\x19\x25\x2b"
-    canvas_color = b"\xf3\xf7\xf7"
+    pixel = l9_surface_pixels(frame)
+    if pixel is None:
+        raise ValueError("expected a centered Home screenshot")
+    if (any(pixel(x, y) != border_color for x in range(8, 312) for y in (38, 56))
+            or any(pixel(x, y) != border_color for x in (8, 311) for y in range(39, 56))):
+        raise ValueError("question field is missing or clipped")
 
-    def region(pixel, left, top, right, bottom):
+    def region(left, top, right, bottom):
         return b"".join(pixel(x, y) for y in range(top, bottom) for x in range(left, right))
 
-    for frame in (question, pending, reply, stable_reply):
-        pixel = l9_surface_pixels(frame)
-        if pixel is None:
-            raise ValueError("expected a centered Home screenshot")
-        if (any(pixel(x, y) != border_color for x in range(8, 312) for y in (38, 56))
-                or any(pixel(x, y) != border_color for x in (8, 311) for y in range(39, 56))):
-            raise ValueError("question field is missing or clipped")
-        title = region(pixel, 8, 7, 312, 16)
-        prompt = region(pixel, 12, 43, 308, 52)
-        if not any(pixel(x, y) == text_color for x in range(12, 308) for y in range(43, 52)):
-            raise ValueError("fixed question is not visible")
-        title_prompt.append((title, prompt))
-        # 176 is the smaller supported child height. Its footer starts below
-        # this band, so a notification or footer change cannot count as a reply.
-        body = region(pixel, 8, 66, 312, 152)
-        if any(body[i:i + 3] not in (canvas_color, text_color) for i in range(0, len(body), 3)):
-            raise ValueError("unexpected pixels in the Home body region")
-        bodies.append(body)
+    title = region(8, 7, 312, 16)
+    prompt = region(12, 43, 308, 52)
+    if question_required and not any(
+        pixel(x, y) == HOME_TEXT for x in range(12, 308) for y in range(43, 52)
+    ):
+        raise ValueError("fixed question is not visible")
+    # The footer is below this band at either supported child height.
+    body = region(8, 66, 312, 152)
+    if any(body[i:i + 3] not in (HOME_CANVAS, HOME_TEXT) for i in range(0, len(body), 3)):
+        raise ValueError("unexpected pixels in the Home body region")
+    return (title, prompt), body
+
+
+def require_visible_home_change(question, pending, reply, stable_reply):
+    """Check the fixed light Home display; visual review still identifies the answer."""
+    title_prompt, bodies = zip(*(home_pixels(frame) for frame in (question, pending, reply, stable_reply)))
     if any(view != title_prompt[0] for view in title_prompt[1:]):
         raise ValueError("Home title or question changed between captures")
     blank_body, pending_body, reply_body, stable_body = bodies
-    canvas = canvas_color * (304 * 86)
-    if blank_body != canvas or pending_body == canvas or reply_body in (canvas, pending_body):
+    if blank_body != EMPTY_BODY or pending_body == EMPTY_BODY or reply_body in (EMPTY_BODY, pending_body):
         raise ValueError("reply body did not replace the pending display")
     if reply_body != stable_body:
         raise ValueError("reply body was not stable")
@@ -210,6 +215,74 @@ def require_visible_home_change(question, pending, reply, stable_reply):
         "body_stable": True,
         "human_visual_review_required": True,
     }
+
+
+def wait_home_capture(guest, accept, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if guest.process.poll() is not None:
+            raise ValueError("guest exited during Home capture")
+        frame = guest.ppm_frame()
+        if accept(frame):
+            return frame
+        time.sleep(0.2)
+    raise ValueError("Home capture did not reach the expected screen before the deadline")
+
+
+def question_form_matches(frame, compare, *, question_required=True):
+    try:
+        title_prompt, body = home_pixels(frame, question_required=question_required)
+    except ValueError:
+        return False
+    return compare(title_prompt, body)
+
+
+def question_controls(frame, height):
+    pixel = l9_surface_pixels(frame)
+    if pixel is None:
+        return None
+    return b"".join(pixel(x, y) for y in range(height - 17, height - 8) for x in range(8, 312))
+
+
+def record_home(guest, flow, output, *, answer_timeout=180):
+    """Use the normal sign-in, Home tile and Home keys for exactly one synthetic question."""
+    flow.register_and_unlock(guest)
+    flow.opened_app(guest, "home", "home-opened", "Home opened", require_stable=True)
+    _, footer_y = home_footer_point(guest.ppm_frame())
+    height = footer_y + 10
+    guest.keys("q")
+    wait_home_capture(guest, lambda frame: question_form_matches(
+        frame, lambda _, body: body == EMPTY_BODY, question_required=False,
+    ))
+    guest.type(SYNTHETIC_QUESTION)
+    question = wait_home_capture(guest, lambda frame: question_form_matches(
+        frame, lambda _, body: body == EMPTY_BODY,
+    ))
+    (output / "question.ppm").write_bytes(question)
+    title_prompt, _ = home_pixels(question)
+    ready_controls = question_controls(question, height)
+    answer_marker = "NAGI_DEV_LOCAL_AI owner=answer_written "
+    guest.keys("ret")
+    pending = wait_home_capture(guest, lambda frame: question_form_matches(
+        frame, lambda identity, body: identity == title_prompt and body != EMPTY_BODY
+        and question_controls(frame, height) != ready_controls
+        and not any(line.startswith(answer_marker) for line in guest.lines()),
+    ))
+    (output / "pending.ppm").write_bytes(pending)
+    _, pending_body = home_pixels(pending)
+    guest.wait_for(answer_marker, answer_timeout)
+
+    def reply_visible(frame):
+        return question_form_matches(frame, lambda identity, body: identity == title_prompt
+                                     and body not in (EMPTY_BODY, pending_body)
+                                     and question_controls(frame, height) == ready_controls)
+
+    reply = wait_home_capture(guest, reply_visible)
+    (output / "reply.ppm").write_bytes(reply)
+    time.sleep(0.5)
+    stable = wait_home_capture(guest, reply_visible)
+    (output / "reply-stable.ppm").write_bytes(stable)
+    return require_visible_home_change(question, pending, reply, stable)
 
 
 def inspect_recording(path, generation):
