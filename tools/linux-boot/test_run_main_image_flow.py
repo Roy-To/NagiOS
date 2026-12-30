@@ -742,6 +742,44 @@ class HomeInputTests(unittest.TestCase):
                              b"boot\r\nordinary receipt\n")
             self.assertFalse((runner.output / "run" / "serial-boot1.log").exists())
 
+    def test_focus_flow_rejects_in_place_data_uuid_change_since_before_boot(self):
+        from notification_snapshot_receipt import EXT4_MAGIC_OFFSET, EXT4_SUPERBLOCK_OFFSET, EXT4_UUID_OFFSET
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            source = "a" * 40
+            uuid_at = EXT4_SUPERBLOCK_OFFSET + EXT4_UUID_OFFSET
+            magic_at = EXT4_SUPERBLOCK_OFFSET + EXT4_MAGIC_OFFSET
+            template = bytearray(uuid_at + 16)
+            template[uuid_at:] = b"a" * 16
+            template[magic_at:magic_at + 2] = b"\x53\xef"
+            (bundle / "data-template.raw").write_bytes(template)
+            (bundle / "build.json").write_text('{"home_notification_display": true}')
+            identity = {"source": source, "artifacts": {
+                "data-template.raw": flow.hashlib.sha256(template).hexdigest(),
+            }}
+            runner = flow.Flow(bundle, bundle / "result", "ja", source=source, include_home=True,
+                               profile_settings=True, home_notification_display=True, home_focus_cycle=True)
+            runner.focus_notice = "a" * 64
+
+            def change_uuid():
+                with (runner.output / "run" / "data.raw").open("r+b") as stream:
+                    stream.seek(uuid_at)
+                    stream.write(b"b" * 16)
+
+            with patch.object(flow, "input_acceptance_preflight", return_value=identity), \
+                 patch.object(flow, "Guest") as guest, patch.object(runner, "first_boot"), \
+                 patch.object(runner, "second_boot", side_effect=flow.FlowError("unexpected second boot")), \
+                 patch.object(flow, "read_profile_settings") as readback, \
+                 patch.object(flow, "require_focus_notices") as observe:
+                guest.return_value.stop.side_effect = change_uuid
+                result = runner.run()
+            self.assertFalse(result["passed"])
+            self.assertIn("notification Data image identity changed", result["error"])
+            guest.assert_called_once()
+            readback.assert_not_called()
+            observe.assert_not_called()
+
 
 class SettingsInputEvidenceTests(unittest.TestCase):
     # Inner records emitted by the product Settings codec, in S4 envelopes.

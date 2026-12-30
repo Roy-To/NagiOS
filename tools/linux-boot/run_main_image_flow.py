@@ -36,7 +36,7 @@ from main_image_evidence import (
 )
 from main_image_data import DataError, SettingsReadback, read_data, read_profile_settings
 from notification_snapshot_receipt import (
-    pin_notification_data, read_focus_paint, redact_focus_paint, require_focus_notices,
+    PinnedNotificationData, read_focus_paint, redact_focus_paint, require_focus_notices,
 )
 from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
@@ -978,7 +978,6 @@ class Flow:
                   "launch_input": "pointer" if self.pointer_launch else "keyboard",
                   "locale": self.locale, "steps": self.steps,
                   "note": "Scheduled check of main. Not 0.2 release acceptance."}
-        data_identity = None
         data_handle = None
         boot_media = {}
         try:
@@ -1000,10 +999,20 @@ class Flow:
             # the guest and the stopped-image readers use its path.
             data_handle = data.open("rb")
             digest = hashlib.file_digest(data_handle, "sha256").hexdigest()
-            if self.inventory_inputs is not None or self.profile_settings:
-                data_identity = os.fstat(data_handle.fileno())
             if digest != identity["artifacts"]["data-template.raw"]:
                 raise ValueError("initial Data copy differs from the verified template")
+            focus_data = PinnedNotificationData(data, data_handle) if self.home_focus_cycle else None
+            data_identity = (
+                os.fstat(data_handle.fileno()) if self.inventory_inputs is not None or self.profile_settings
+                else None
+            )
+
+            def verify_data():
+                if focus_data is not None:
+                    focus_data.verify()
+                elif data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
+                    raise DataError("the original Data copy was replaced")
+
             if self.bootstrap_recovery:
                 if self.inventory_inputs is None:
                     raise ValueError("bootstrap recovery requires package inventory readback")
@@ -1014,8 +1023,7 @@ class Flow:
             for boot, (label, phase) in enumerate(
                 zip(IDENTITY_LIFECYCLE_BOOTS, (self.first_boot, self.second_boot)), start=1
             ):
-                if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                    raise DataError("the original Data copy was replaced")
+                verify_data()
                 guest = Guest(self.bundle, run, boot)
                 try:
                     if self.include_home:
@@ -1030,16 +1038,14 @@ class Flow:
                     raise
                 else:
                     guest.stop()
-                    if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                        raise DataError("the original Data copy was replaced")
+                    verify_data()
                     if self.profile_settings:
                         settings_readbacks.append(read_profile_settings(data))
-                    if self.home_focus_cycle and boot == 1:
+                    if focus_data is not None and boot == 1:
                         if self.focus_notice is None:
                             raise FlowError("missing Home Focus notice after first boot")
                         settings_owner = settings_readbacks[0].owner_binding[1:4]
-                        with pin_notification_data(data) as pinned:
-                            require_focus_notices(pinned, {settings_owner: self.focus_notice})
+                        require_focus_notices(focus_data, {settings_owner: self.focus_notice})
                     if self.inventory_inputs is not None:
                         public_key, tool = self.inventory_inputs
                         inventory[label] = read_installed_inventory(
@@ -1074,8 +1080,7 @@ class Flow:
                 **{f"stored_{name}": value for name, value in result["saved_text"].items()},
             }
             require_guest_check({**result, "passed": True}, identity)
-            if data_identity is not None and not os.path.samestat(data_identity, data.lstat()):
-                raise DataError("the original Data copy was replaced")
+            verify_data()
             if self.profile_settings:
                 saved, reopened = settings_readbacks
                 result["profile_settings"] = profile_settings_receipt(saved, reopened, self.locale)
