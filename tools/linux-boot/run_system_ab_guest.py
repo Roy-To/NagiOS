@@ -30,8 +30,10 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
         if serial.exists():
             content = serial.read_text(encoding="utf-8", errors="replace")
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
-        if any(marker in line for line in complete_lines for marker in FAILURE_MARKERS):
-            raise GuestStartupFailure("System trial reported a Linux startup failure")
+        for marker in FAILURE_MARKERS:
+            if any(marker in line for line in complete_lines):
+                # Preserve the fixed marker, without forwarding the raw serial line.
+                raise GuestStartupFailure(f"System trial reported a Linux startup failure ({marker!r})")
         if exited:
             raise RuntimeError("System trial QEMU exited before readiness")
         if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):

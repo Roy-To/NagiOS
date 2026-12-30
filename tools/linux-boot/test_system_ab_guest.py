@@ -43,11 +43,16 @@ class SystemABGuestTest(unittest.TestCase):
 
     def test_startup_failure_takes_precedence_over_ready_marker(self):
         serial = self.root / "serial.log"
-        serial.write_text(DESKTOP_READY + "\nnagi-init: startup failed\n", encoding="utf-8")
         process = Mock()
         process.poll.return_value = None
-        with self.assertRaisesRegex(RuntimeError, "startup failure"):
-            wait_for_ready(process, serial, timeout=1)
+        for marker in ("nagi-init: startup failed", "Kernel panic - not syncing:"):
+            with self.subTest(marker=marker):
+                serial.write_text(f"{DESKTOP_READY}\r\n{marker} synthetic serial detail\r\n",
+                                  encoding="utf-8")
+                with self.assertRaises(GuestStartupFailure) as caught:
+                    wait_for_ready(process, serial, timeout=1)
+                self.assertEqual(str(caught.exception),
+                                 f"System trial reported a Linux startup failure ({marker!r})")
 
     def test_exit_with_only_readiness_is_not_a_confirmed_boot(self):
         serial = self.root / "serial.log"
