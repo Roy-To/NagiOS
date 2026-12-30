@@ -1,11 +1,17 @@
+import hashlib
 import json
 from pathlib import Path
+from subprocess import TimeoutExpired
 import tempfile
 import unittest
+from unittest.mock import DEFAULT, Mock, patch
 
 from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
+from package_inventory_observation import SDK_SAMPLE_ID
 from pinned_candidate_receipt import begin, complete
-from run_sdk_sample import MARKER, checked_sample
+from run_sdk_sample import (
+    MARKER, checked_sample, run as run_sdk_sample, sample_witness, wait_for_sample_witness,
+)
 
 
 BOOT_MEDIA = {
@@ -108,6 +114,214 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(receipt["terminal_input"], observations)
             self.assertEqual(receipt["guest_flows"], {"terminal": True})
 
+    def test_sdk_sample_requires_successful_guest_exit(self):
+        sample_elf = "c" * 64
+        installed = {"generation": 8, "executable_sha256": sample_elf}
+        marker = (f"{MARKER} generation=8 executable_sha256={sample_elf}"
+                  " no_undeclared_grant=true retired=true")
+        data = b"synthetic SDK Data template"
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            (bundle / "data-template.raw").write_bytes(data)
+            (bundle / "build.json").write_text(json.dumps({
+                "sdk_sample": True, "sdk_sample_executable_sha256": sample_elf,
+            }))
+            cases = ((0, False), (-9, False), (1, False), (None, False), (0, True))
+            for expected_code, exits_during_read in cases:
+                with self.subTest(code=expected_code, exits_during_read=exits_during_read), patch.multiple(
+                    "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
+                    read_installed_inventory=DEFAULT,
+                ) as mocked:
+                    guest = mocked["Guest"].return_value
+                    guest.process.returncode = None
+                    guest.process.poll.return_value = None
+
+                    def stop():
+                        self.assertTrue(guest.serial.read_bytes().endswith(b"\r\n"))
+                        guest.process.returncode = expected_code
+
+                    guest.stop.side_effect = stop
+                    guest.boot_media.return_value = ["system", "data"]
+                    guest.serial = bundle / "serial.log"
+                    guest.serial.write_bytes((marker + "\r").encode())
+
+                    def finish_witness(_seconds):
+                        guest.serial.write_bytes((marker + "\r\n").encode())
+                    mocked["evidence"].return_value = {"artifacts": {
+                        "data-template.raw": hashlib.sha256(data).hexdigest(),
+                    }}
+                    inventory = mocked["read_installed_inventory"]
+                    inventory.return_value = {SDK_SAMPLE_ID: installed}
+                    args = (bundle, bundle, "1" * 40, bundle / "key", bundle / "tool")
+                    read_bytes = Path.read_bytes
+
+                    def read_serial(path):
+                        content = read_bytes(path)
+                        if exits_during_read and path == guest.serial and content.endswith(b"\r\n"):
+                            guest.process.returncode = 0
+                            guest.process.poll.return_value = 0
+                        return content
+
+                    with (patch("time.sleep", side_effect=finish_witness) as wait,
+                          patch.object(Path, "read_bytes", read_serial)):
+                        if exits_during_read:
+                            with self.assertRaisesRegex(RuntimeError, "QEMU exited before"):
+                                run_sdk_sample(*args)
+                            inventory.assert_not_called()
+                        elif expected_code == 0:
+                            self.assertTrue(run_sdk_sample(*args)["passed"])
+                            inventory.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex(ValueError, "QEMU did not exit successfully"):
+                                run_sdk_sample(*args)
+                            inventory.assert_not_called()
+                    wait.assert_called_once()
+                    guest.stop.assert_called_once_with()
+
+    def test_sdk_sample_checks_final_serial_before_inventory(self):
+        marker = (f"{MARKER} generation=8 executable_sha256=" + "c" * 64
+                  + " no_undeclared_grant=true retired=true")
+        for label, serial_text, error in (
+            ("complete", marker + "\r\n", None),
+            ("appended", marker + "\r\nnormal shutdown\n", None),
+            ("generation-changed", marker + "\r\n", "witness changed"),
+            ("executable-changed", marker + "\r\n", "witness changed"),
+            ("unfinished", marker, "stopped Data generation"),
+            ("bare-cr", marker + "\r", "stopped Data generation"),
+            ("duplicate", marker + "\n" + marker, "stopped Data generation"),
+            ("late-error", marker + "\n" + "nagi-init: startup failed", "guest failed"),
+            ("oom", marker + "\nOut of memory: Killed process 42", "guest failed: out of memory"),
+            ("oom-kill", marker + "\noom-kill: synthetic fixture", "guest failed: out of memory"),
+            ("oom-reaper", marker + "\noom_reaper: synthetic fixture", "guest failed: out of memory"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp, patch.multiple(
+                "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
+                read_installed_inventory=DEFAULT,
+            ) as mocked:
+                bundle = Path(tmp)
+                data = b"synthetic SDK Data template"
+                (bundle / "data-template.raw").write_bytes(data)
+                (bundle / "build.json").write_text(json.dumps({
+                    "sdk_sample": True, "sdk_sample_executable_sha256": "c" * 64,
+                }))
+                mocked["evidence"].return_value = {"artifacts": {
+                    "data-template.raw": hashlib.sha256(data).hexdigest(),
+                }}
+                guest = mocked["Guest"].return_value
+                guest.process.returncode = 0
+                guest.process.poll.return_value = None
+                guest.serial = bundle / "serial.log"
+                live_marker = marker
+                if label == "generation-changed":
+                    live_marker = marker.replace("generation=8", "generation=7")
+                elif label == "executable-changed":
+                    live_marker = marker.replace("c" * 64, "d" * 64)
+                guest.serial.write_bytes((live_marker + "\r\n").encode())
+
+                def stop():
+                    guest.serial.write_bytes(serial_text.encode())
+
+                guest.stop.side_effect = stop
+                inventory = mocked["read_installed_inventory"]
+                inventory.return_value = {
+                    SDK_SAMPLE_ID: {"generation": 8, "executable_sha256": "c" * 64},
+                }
+                args = (bundle, bundle, "1" * 40, bundle / "key", bundle / "tool")
+                if error is None:
+                    self.assertTrue(run_sdk_sample(*args)["passed"])
+                    inventory.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        run_sdk_sample(*args)
+                    inventory.assert_not_called()
+                guest.stop.assert_called_once_with()
+
+    def test_sdk_sample_preserves_oom_when_guest_stop_times_out(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
+            read_installed_inventory=DEFAULT,
+        ) as mocked:
+            bundle = Path(tmp)
+            data = b"synthetic SDK Data template"
+            (bundle / "data-template.raw").write_bytes(data)
+            (bundle / "build.json").write_text(json.dumps({"sdk_sample": True}))
+            mocked["evidence"].return_value = {"artifacts": {
+                "data-template.raw": hashlib.sha256(data).hexdigest(),
+            }}
+            guest = mocked["Guest"].return_value
+            guest.process.poll.return_value = None
+            guest.serial = bundle / "serial.log"
+            guest.serial.write_text("Out of memory: synthetic startup detail", encoding="utf-8")
+            guest.stop.side_effect = TimeoutExpired("fixture", 20)
+
+            with self.assertRaisesRegex(ValueError, "guest failed: out of memory") as caught:
+                run_sdk_sample(bundle, bundle, "1" * 40, bundle / "key", bundle / "tool")
+
+            self.assertIn("QEMU cleanup failed (TimeoutExpired)", caught.exception.__notes__)
+            guest.stop.assert_called_once_with()
+            mocked["read_installed_inventory"].assert_not_called()
+
+    def test_sdk_sample_rejects_replaced_boot_data_before_ui_input(self):
+        data = b"synthetic SDK Data template"
+        for stage in ("digest", "media"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                bundle = Path(tmp)
+                (bundle / "data-template.raw").write_bytes(data)
+                (bundle / "build.json").write_text(json.dumps({"sdk_sample": True}))
+                data_path = bundle / "data.raw"
+
+                def replace_data():
+                    replacement = bundle / "other.raw"
+                    replacement.write_bytes(data)
+                    replacement.replace(data_path)
+
+                def digest_then_replace(stream, algorithm):
+                    digest = hashlib.new(algorithm, stream.read())
+                    if stage == "digest":
+                        replace_data()
+                    return digest
+
+                def boot_media(_bundle):
+                    if stage == "media":
+                        replace_data()
+                    return ["system", "data"]
+
+                with patch("run_sdk_sample.hashlib.file_digest", side_effect=digest_then_replace), patch.multiple(
+                    "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
+                    read_installed_inventory=DEFAULT,
+                ) as mocked:
+                    guest = mocked["Guest"].return_value
+                    guest.boot_media.side_effect = boot_media
+                    mocked["evidence"].return_value = {"artifacts": {
+                        "data-template.raw": hashlib.sha256(data).hexdigest(),
+                    }}
+                    with self.assertRaisesRegex(ValueError, "SDK sample Data image was replaced"):
+                        run_sdk_sample(bundle, bundle, "1" * 40, bundle / "key", bundle / "tool")
+                    mocked["Flow"].assert_not_called()
+                    mocked["read_installed_inventory"].assert_not_called()
+                    if stage == "digest":
+                        mocked["Guest"].assert_not_called()
+                    else:
+                        guest.stop.assert_called_once_with()
+
+    def test_sdk_sample_witness_must_be_read_before_the_deadline(self):
+        guest = Mock()
+        guest.process.poll.return_value = None
+        guest.serial.exists.return_value = True
+        guest.serial.read_bytes.return_value = (
+            f"{MARKER} generation=8 executable_sha256=" + "c" * 64
+            + " no_undeclared_grant=true retired=true\n"
+        ).encode("ascii")
+        for observed in (129.9, 130.0, 130.1):
+            with self.subTest(observed=observed), patch(
+                "run_sdk_sample.time.monotonic", side_effect=[100.0, 129.0, observed]
+            ):
+                if observed < 130:
+                    wait_for_sample_witness(guest, 30)
+                else:
+                    with self.assertRaisesRegex(TimeoutError, "before the deadline"):
+                        wait_for_sample_witness(guest, 30)
+
     def test_sdk_sample_matches_the_exact_stopped_data_and_built_elf(self):
         from main_image_evidence import BUNDLE_FILES
 
@@ -122,8 +336,15 @@ class PinnedReceiptTests(unittest.TestCase):
             for lines in ([], [line, line], [line.replace("generation=8", "generation=9")],
                           [line.replace("c" * 64, "d" * 64)]):
                 with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, "stopped Data generation"):
-                    checked_sample(lines, installed)
-            sample = checked_sample([line], installed)
+                    checked_sample(sample_witness("\n".join(lines) + "\n"), installed)
+            for failure in (
+                "[    4.220] Kernel panic - not syncing: test fixture",
+                "nagi-init: startup failed",
+            ):
+                with self.subTest(failure=failure):
+                    with self.assertRaisesRegex(ValueError, "SDK sample guest failed"):
+                        sample_witness(line + "\n" + failure)
+            sample = checked_sample(sample_witness(line + "\n"), installed)
             build = {"source": source, "sdk_sample": True,
                      "sdk_sample_executable_sha256": installed["executable_sha256"], **pins}
             begin(directory, source, "2" * 40, 130, 1)
