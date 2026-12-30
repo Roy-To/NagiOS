@@ -14,7 +14,7 @@ use nagi_home_owner_channel::{
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 
 use super::super::super::files_app::LinuxUserFilesAuthorizer;
-use super::super::files_owner::HomeFile;
+use super::super::files_owner::HomeSelection;
 use super::{consent::SearchConsent, grants, ResourceResult};
 use crate::profile_volume_notes_owner::AuthorizedFilesRoot;
 
@@ -81,7 +81,7 @@ impl FilesSearch {
         }
     }
 
-    pub(super) fn open(&self, row: DurableSearchRecord) -> Option<HomeFile> {
+    pub(super) fn open(&self, row: DurableSearchRecord) -> Option<HomeSelection> {
         if !self.allowed() {
             return None;
         }
@@ -92,10 +92,10 @@ impl FilesSearch {
         let entry = service
             .resolve_durable_search_hit(&row.location, row.resource_id)
             .ok()?;
-        if entry.kind != EntryKind::File || !self.allowed() {
+        if !matches!(entry.kind, EntryKind::File | EntryKind::Folder) || !self.allowed() {
             return None;
         }
-        Some(HomeFile {
+        Some(HomeSelection {
             location: row.location,
             id: row.resource_id,
         })

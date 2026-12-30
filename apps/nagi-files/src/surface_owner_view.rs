@@ -11,8 +11,8 @@ use crate::key_input::{
 use crate::localization::Locale;
 use crate::owner_channel::{exchange, parse_id, Reference, Reply, Request};
 use crate::{
-    EntryKind, FileEntry, FileName, FilesApp, FilesCanvas, FilesCanvasRect, Location, ResourceId,
-    TrashEntry, ViewLoadState,
+    EntryKind, FileEntry, FileName, FilesApp, FilesCanvas, FilesCanvasRect, ListingPage, Location,
+    ResourceId, TrashEntry, ViewLoadState,
 };
 
 use super::InputDisposition;
@@ -79,19 +79,29 @@ impl OwnerView {
         self.load_page(app, directory, None, None, None)
     }
 
-    pub(super) fn open_home_file(&mut self) -> io::Result<()> {
-        match self.request(Request::OpenHomeFile) {
+    pub(super) fn open_home_item(&mut self, app: &mut FilesApp) -> io::Result<()> {
+        match self.request(Request::OpenHomeItem) {
             Ok(Reply::HomeFileOpened { name, contents }) => {
+                self.refresh(app, Location::root())?;
                 self.update_preview(&contents);
-                let heading = name
-                    .chars()
-                    .filter(|character| !character.is_control())
-                    .take(100);
+                let heading = name.chars().filter(|character| !character.is_control()).take(100);
                 self.preview.insert(0, heading.collect());
                 self.preview.truncate(7);
                 Ok(())
             }
+            Ok(Reply::HomeFolderOpened { directory, entries, has_next }) => {
+                let directory = Location::parse(&directory).map_err(|_| unexpected())?;
+                if directory.is_root() {
+                    return Err(unexpected());
+                }
+                let page = Self::decode_page(entries, false, has_next)?;
+                if page.entries.iter().any(|entry| entry.location != directory) {
+                    return Err(unexpected());
+                }
+                self.apply_page(app, directory, page, None)
+            }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                self.refresh(app, Location::root())?;
                 self.rejected = true;
                 Ok(())
             }
@@ -142,10 +152,37 @@ impl OwnerView {
         if used_cursor && entries.is_empty() {
             return self.load_page(app, directory, None, None, Some(false));
         }
-        let entries = entries
-            .into_iter()
+        let page = Self::decode_page(entries, has_previous, has_next)?;
+        self.apply_page(app, directory, page, focus_last)
+    }
+
+    fn decode_page(
+        entries: Vec<crate::owner_channel::Entry>,
+        has_previous: bool,
+        has_next: bool,
+    ) -> io::Result<ListingPage> {
+        let entries = entries.into_iter()
             .map(|entry| entry.into_file())
             .collect::<io::Result<Vec<_>>>()?;
+        Ok(ListingPage {
+            entries,
+            has_previous,
+            has_next,
+        })
+    }
+
+    fn apply_page(
+        &mut self,
+        app: &mut FilesApp,
+        directory: Location,
+        page: ListingPage,
+        focus_last: Option<bool>,
+    ) -> io::Result<()> {
+        let ListingPage {
+            entries,
+            has_previous,
+            has_next,
+        } = page;
         app.state.navigate_to(directory);
         self.resource_scroll = None;
         self.wheel = VerticalWheel::default();
@@ -2315,7 +2352,7 @@ mod tests {
             let server = thread::spawn(move || {
                 assert!(matches!(
                     read_message(&mut owner, MAX_REQUEST).unwrap(),
-                    Request::OpenHomeFile
+                    Request::OpenHomeItem
                 ));
                 let reply = if granted {
                     Reply::HomeFileOpened {
@@ -2328,9 +2365,16 @@ mod tests {
                 owner
                     .write_all(&encode_message(&reply, MAX_REPLY).unwrap())
                     .unwrap();
+                assert!(matches!(
+                    read_message(&mut owner, MAX_REQUEST).unwrap(),
+                    Request::List { ref directory, .. } if directory.is_empty()
+                ));
+                let root = Reply::Listed { entries: Vec::new(), has_previous: false, has_next: false };
+                owner.write_all(&encode_message(&root, MAX_REPLY).unwrap()).unwrap();
             });
             let mut view = OwnerView::new(client);
-            view.open_home_file().unwrap();
+            let mut app = FilesApp::new(Location::root());
+            view.open_home_item(&mut app).unwrap();
             let mut canvas = OverlayCanvas::default();
             view.draw_overlay(&mut canvas, 320, 200, Locale::EnUs);
             for label in ["report.txt", "exact preview"] {
@@ -2339,6 +2383,45 @@ mod tests {
             assert_eq!(view.rejected, !granted);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn home_selected_folder_uses_the_verified_first_page_without_reopening_the_path() {
+        let (client, mut owner) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            assert!(matches!(
+                read_message(&mut owner, MAX_REQUEST).unwrap(),
+                Request::OpenHomeItem
+            ));
+            let page = Reply::HomeFolderOpened {
+                directory: "projects".into(),
+                entries: vec![crate::owner_channel::Entry {
+                    id: ResourceId(4).to_string(),
+                    name: "original.txt".into(),
+                    parent: "projects".into(),
+                    kind: crate::owner_channel::Kind::File,
+                    size: Some(4),
+                }],
+                has_next: true,
+            };
+            owner
+                .write_all(&encode_message(&page, MAX_REPLY).unwrap())
+                .unwrap();
+            owner
+                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            assert!(read_message::<Request>(&mut owner, MAX_REQUEST).is_err());
+        });
+        let mut view = OwnerView::new(client);
+        let mut app = FilesApp::new(Location::root());
+        view.open_home_item(&mut app).unwrap();
+        assert_eq!(
+            app.state.entries[0].child_location().as_str(),
+            "projects/original.txt"
+        );
+        assert!(view.has_next_page);
+        drop(view);
+        server.join().unwrap();
     }
 
     #[test]

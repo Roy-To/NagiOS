@@ -13,7 +13,8 @@ mapping. An opaque object ID is interpreted by its owner and remains separate
 from the application ID and the displayed title.
 
 The owner applies existing authorization to each provider before reading
-metadata. An unavailable target carries the same status whether the provider
+metadata. Each provider has one bounded lookup slot. A slow provider leaves
+any results that the other provider completed before the reply deadline. An unavailable target carries the same status whether the provider
 is absent, cannot read, or lacks permission. Omitted resources contribute
 neither rows nor counts. Local app-name and Activity searches retain their
 existing paths. The version 3 `open_search_object` request carries only the
@@ -87,19 +88,21 @@ has a live note. The existing application handoff admits Notes after the
 exact Home child exits. Files uses its own storage and location authorization.
 
 Files uses the Files attachment for the same Desktop Session and its normal
-enumerate and read authorization. This candidate matches only regular-file
+enumerate and read authorization. This candidate matches file and folder
 names with an already assigned owner ID. It projects the name, kind and
 an opaque per-reply token. Matching parent paths and tags is reserved for
-Files itself. Folder navigation needs a separate owner-verified open path.
+Files itself.
 
 The Files owner retains the location and durable ID from the current reply.
 A new query invalidates the mapping. An open checks the returned token,
 then checks the active Session, consent and the current Files entry. After
 the exact Home child exits, PID 1 admits the Files child in the same Session.
 Its optional startup flag carries no location or ID. The Files owner permits
-the handoff only on that child's first request, then reads the bounded preview
-from the descriptor whose durable ID matches. A missing or replaced entry
-fails closed. The ordinary Files launch and owner requests still work.
+the handoff only on that child's first request. It reads the bounded preview
+or the folder's first page from the descriptor whose durable ID matches.
+The Files client presents that first page without reopening the folder path.
+A missing or replaced entry fails closed. The ordinary Files launch and
+owner requests still work.
 
 On a build with Home, Notes and Files, F7 opens Desktop confirmation for
 Notes search, and F8 opens it for Files search. Only a visible Home surface

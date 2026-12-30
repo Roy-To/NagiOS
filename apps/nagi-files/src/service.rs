@@ -260,8 +260,13 @@ where
                     }
                     SearchEntryReadMode::ExistingIdentity { root, expected } => {
                         service.authorize_search_path(root, child)?;
-                        service.provider.existing_current_durable_resource(child, expected)
-                            .map(|row| row.map(|(entry, _)| entry))
+                        let entry = service
+                            .provider
+                            .existing_current_durable_resource(child, expected)?;
+                        if entry.as_ref().is_some_and(|(entry, _)| entry.kind == EntryKind::Folder) {
+                            service.authorize(CapabilityRight::Enumerate, child)?;
+                        }
+                        Ok(entry.map(|(entry, _)| entry))
                     }
                 })
             })
@@ -368,6 +373,27 @@ where
             service.ensure_available()?;
             service.authorize_search_path(&Location::root(), location)?;
             service.provider.verify_durable_resource(location, id)
+        })
+    }
+
+    /// Open the first page of an already authorized selection without
+    /// substituting a different directory at the same location.
+    pub fn list_durable_directory(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.with_operation(|service| {
+            check_active()?;
+            service.ensure_available()?;
+            service.authorize_search_path(&Location::root(), location)?;
+            service.authorize(CapabilityRight::Enumerate, location)?;
+            let page = service
+                .provider
+                .list_durable_directory(location, id, &mut check_active)?;
+            check_active()?;
+            Ok(page)
         })
     }
 

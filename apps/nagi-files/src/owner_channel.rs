@@ -23,7 +23,7 @@ pub const MAX_REPLY: usize = 5 * 1024 * 1024;
 pub enum Request {
     /// Consume the exact one-shot handoff on this child connection. There is
     /// deliberately no client-supplied path or ID.
-    OpenHomeFile,
+    OpenHomeItem,
     List {
         directory: String,
         trash: bool,
@@ -87,6 +87,11 @@ pub enum Reply {
     HomeFileOpened {
         name: String,
         contents: Vec<u8>,
+    },
+    HomeFolderOpened {
+        directory: String,
+        entries: Vec<Entry>,
+        has_next: bool,
     },
     Listed {
         entries: Vec<Entry>,

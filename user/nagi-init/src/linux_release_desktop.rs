@@ -52,7 +52,7 @@ struct ApplicationLaunch {
     app: AppId,
     note: Option<nagi_model::ObjectId>,
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
-    file: Option<files_owner::HomeFile>,
+    files_item: Option<files_owner::HomeSelection>,
 }
 
 impl ApplicationLaunch {
@@ -61,7 +61,7 @@ impl ApplicationLaunch {
             app,
             note: None,
             #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
-            file: None,
+            files_item: None,
         }
     }
 }
@@ -716,12 +716,12 @@ fn launch(
     #[cfg(feature = "linux-settings-surface")]
     let mut settings_snapshot = None;
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
-    let selected_file = requested.file;
+    let home_selection = requested.files_item;
     #[cfg(not(all(feature = "linux-home-app", feature = "linux-files-app")))]
-    let selected_file: Option<()> = None;
-    let open_home_file = selected_file.is_some();
+    let home_selection: Option<()> = None;
+    let open_home_item = home_selection.is_some();
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
-    if open_home_file
+    if open_home_item
         && (app != AppId::Files
             || !home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files))
     {
@@ -923,7 +923,7 @@ fn launch(
         filesystem_policy,
         locale,
         requested.note,
-        open_home_file,
+        open_home_item,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
@@ -1098,7 +1098,7 @@ fn launch(
             match files_owner::start(
                 root, channel, child, consent, files_delete_tx,
                 #[cfg(feature = "linux-home-app")]
-                selected_file,
+                home_selection,
             ) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
@@ -1559,11 +1559,11 @@ fn launch(
                     #[cfg(feature = "linux-notes-app")]
                     Destination::Note(_) => "org.nagi.notes",
                     #[cfg(feature = "linux-files-app")]
-                    Destination::File(_) => "org.nagi.files",
+                    Destination::FilesItem(_) => "org.nagi.files",
                 };
                 let record = home_record.as_ref()?;
                 #[cfg(feature = "linux-files-app")]
-                if matches!(destination, Destination::File(_))
+                if matches!(destination, Destination::FilesItem(_))
                     && !home_owner::grants::launch_may_request_resource_search(record)
                 {
                     return None;
@@ -1575,7 +1575,7 @@ fn launch(
                     #[cfg(feature = "linux-notes-app")]
                     Destination::Note(target) => requested.note = Some(*target),
                     #[cfg(feature = "linux-files-app")]
-                    Destination::File(target) => requested.file = Some(target.clone()),
+                    Destination::FilesItem(target) => requested.files_item = Some(target.clone()),
                 }
                 Some(requested)
             },

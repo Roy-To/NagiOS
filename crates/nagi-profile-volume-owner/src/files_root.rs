@@ -201,6 +201,25 @@ impl FilesRootView<'_> {
         Ok(None)
     }
 
+    /// Visit children relative to the exact open directory whose durable ID
+    /// matched. Subsequent lookup must never reopen the original path.
+    pub fn visit_verified_durable_directory(
+        &self,
+        relative: &Path,
+        id: u128,
+        visitor: impl FnMut(FilesRootEntry) -> io::Result<()>,
+    ) -> io::Result<Option<()>> {
+        let expected = self.symlink_metadata(relative)?;
+        if expected.kind != FilesRootEntryKind::Directory {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let entry = linux_data::open_verified_files_entry(self.directory, relative, expected, id)?;
+        let Some((directory, _)) = entry else {
+            return Ok(None);
+        };
+        linux_data::visit_files_directory(&directory, Path::new(""), visitor).map(Some)
+    }
+
     /// Create a new private file exclusively, write all bytes, sync it and its
     /// parent, and return only metadata.
     pub fn create_file_new(

@@ -24,7 +24,7 @@ const EXIT_LIMIT: Duration = Duration::from_secs(2);
 pub(in super::super) enum Destination {
     App(String),
     #[cfg(feature = "linux-files-app")]
-    File(super::super::files_owner::HomeFile),
+    FilesItem(super::super::files_owner::HomeSelection),
     #[cfg(feature = "linux-notes-app")]
     Note(ObjectId),
 }

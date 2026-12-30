@@ -86,7 +86,7 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
 ) -> Option<Reply> {
     let actor = Actor::App;
     Some(match request {
-        Request::OpenHomeFile => Reply::Rejected,
+        Request::OpenHomeItem => Reply::Rejected,
         Request::List {
             directory,
             trash: false,

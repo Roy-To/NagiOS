@@ -9706,15 +9706,15 @@ fn application_surface_arguments<'a>(
     app_id: &nagi_model::AppId,
     locale: nagi_localization::Locale,
     note_selector: Option<&'a str>,
-    open_home_file: bool,
+    open_home_item: bool,
 ) -> Result<([&'a str; 4], usize), BackendError>{
-    if open_home_file {
+    if open_home_item {
         if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.files")
             || note_selector.is_some()
         {
             return Err(BackendError::ProtocolViolation);
         }
-        return Ok((["--locale", locale.code(), "--open-home-file", ""], 3));
+        return Ok((["--locale", locale.code(), "--open-home-item", ""], 3));
     }
     if let Some(selector) = note_selector {
         if app_id != &nagi_model::AppId::from_identifier(b"org.nagi.notes") {
@@ -9750,7 +9750,7 @@ fn spawn_with_supervisor<Os, ServiceId, Inventory>(
     filesystem_policy: ProcessFilesystemPolicy,
     locale: nagi_localization::Locale,
     note_target: Option<nagi_model::ObjectId>,
-    open_home_file: bool,
+    open_home_item: bool,
     release_wait_budget: std::time::Duration,
     cancel_check_interval: std::time::Duration,
     cancelled: impl FnMut() -> bool,
@@ -9873,7 +9873,7 @@ where
 
     let note_selector = note_target.map(|id| id.0.to_string());
     let (arguments, argument_count) =
-        application_surface_arguments(&app_id, locale, note_selector.as_deref(), open_home_file)?;
+        application_surface_arguments(&app_id, locale, note_selector.as_deref(), open_home_item)?;
     let result = lifecycle.spawn_authorized_application_surface(
         ProcessLaunch {
             service,
@@ -15946,7 +15946,7 @@ mod tests {
         let (args, count) = application_surface_arguments(&files, locale, None, false).unwrap();
         assert_eq!(&args[..count], ["--locale", "en-US"]);
         let (args, count) = application_surface_arguments(&files, locale, None, true).unwrap();
-        assert_eq!(&args[..count], ["--locale", "en-US", "--open-home-file"]);
+        assert_eq!(&args[..count], ["--locale", "en-US", "--open-home-item"]);
         assert!(application_surface_arguments(&notes, locale, None, true).is_err());
         assert!(application_surface_arguments(&files, locale, Some("42"), true).is_err());
     }

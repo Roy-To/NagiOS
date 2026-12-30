@@ -9,7 +9,7 @@ fn main() {
             process::exit(1);
         }
     };
-    let Some((locale, open_home_file)) = launch_arguments(std::env::args_os().skip(1)) else {
+    let Some((locale, open_home_item)) = launch_arguments(std::env::args_os().skip(1)) else {
         eprintln!("nagi-files: expected a system locale of en-US or ja-JP");
         process::exit(1);
     };
@@ -20,7 +20,7 @@ fn main() {
             process::exit(1);
         }
     };
-    let result = if open_home_file {
+    let result = if open_home_item {
         nagi_files::run_home_selected_files_surface_session(stream, locale, owner)
     } else {
         nagi_files::run_brokered_files_surface_session(stream, locale, owner)
@@ -64,15 +64,15 @@ fn launch_arguments(
         "ja-JP" => Locale::JaJp,
         _ => return None,
     };
-    let open_home_file = match arguments.next() {
+    let open_home_item = match arguments.next() {
         None => false,
-        Some(flag) if flag == OsStr::new("--open-home-file") => true,
+        Some(flag) if flag == OsStr::new("--open-home-item") => true,
         Some(_) => return None,
     };
     arguments
         .next()
         .is_none()
-        .then_some((locale, open_home_file))
+        .then_some((locale, open_home_item))
 }
 
 #[cfg(test)]
@@ -90,8 +90,8 @@ mod tests {
             (&["--locale"][..], None),
             (&["--locale", "ja"][..], None),
             (&["--locale", "fr-FR"][..], None),
-            (&["--locale", "ja-JP", "--open-home-file"][..], Some((Locale::JaJp, true))),
-            (&["--locale", "ja-JP", "--open-home-file", "some-id"][..], None),
+            (&["--locale", "ja-JP", "--open-home-item"][..], Some((Locale::JaJp, true))),
+            (&["--locale", "ja-JP", "--open-home-item", "some-id"][..], None),
             (&["--locale", "ja-JP", "extra"][..], None),
         ] {
             assert_eq!(

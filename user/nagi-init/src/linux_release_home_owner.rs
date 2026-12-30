@@ -369,7 +369,7 @@ fn serve<App: Clone, Session: LiveSession>(
                         #[cfg(feature = "linux-files-app")]
                         SearchTarget::Files => {
                             let row = files_selection.take(id)?;
-                            owner.files_search.as_ref()?.open(row).map(Destination::File)
+                            owner.files_search.as_ref()?.open(row).map(Destination::FilesItem)
                         }
                         #[allow(unreachable_patterns)]
                         _ => None,

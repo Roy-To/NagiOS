@@ -281,7 +281,7 @@ jobs:
             --locked --offline
       - name: Files host and Linux session consumer contracts
         run: |
-          cargo test --manifest-path apps/nagi-files/Cargo.toml --locked
+          cargo test --manifest-path apps/nagi-files/Cargo.toml --locked --features linux-product
           cargo check --manifest-path tools/nagi-files-c1-session-consumer/Cargo.toml --locked \
             --target x86_64-unknown-linux-musl --features c1-issued-session
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
@@ -300,6 +300,7 @@ jobs:
             owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity
             owner_scoped_folder_creation_assigns_durable_id_before_read_permission
             owner_scoped_search_filters_denied_matches_without_indexing_payload
+            owner_scoped_home_folder_opens_only_the_verified_directory
             owner_scoped_durable_search_does_not_substitute_a_same_name_replacement
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
             owner_scoped_restore_to_root_rechecks_the_fallback_destination

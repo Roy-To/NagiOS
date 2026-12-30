@@ -50,7 +50,7 @@ pub fn run_brokered_files_surface_session(
     run_brokered_surface(stream, locale, owner, false)
 }
 
-/// Product entry when the trusted Desktop requested a one-shot Files preview.
+/// Product entry when the trusted Desktop requested a one-shot Files item.
 pub fn run_home_selected_files_surface_session(
     stream: UnixStream,
     locale: Locale,
@@ -63,19 +63,19 @@ fn run_brokered_surface(
     stream: UnixStream,
     locale: Locale,
     owner: UnixStream,
-    open_home_file: bool,
+    open_home_item: bool,
 ) -> io::Result<()> {
     let timeout = Some(std::time::Duration::from_secs(3));
     owner.set_read_timeout(timeout)?;
     owner.set_write_timeout(timeout)?;
-    run_surface(stream, locale, Some(owner), open_home_file)
+    run_surface(stream, locale, Some(owner), open_home_item)
 }
 
 fn run_surface(
     stream: UnixStream,
     locale: Locale,
     owner: Option<UnixStream>,
-    open_home_file: bool,
+    open_home_item: bool,
 ) -> io::Result<()> {
     let mut adapter = FilesSurfaceAdapter::from_inherited_stream(stream).map_err(surface_error)?;
     let ready = adapter.initialize().map_err(surface_error)?;
@@ -105,8 +105,7 @@ fn run_surface(
     );
     let mut owner = owner.map(owner_view::OwnerView::new);
     let mut result = match owner.as_mut() {
-        Some(owner) if open_home_file => owner.open_home_file()
-            .and_then(|()| owner.refresh(&mut app, Location::root())),
+        Some(owner) if open_home_item => owner.open_home_item(&mut app),
         Some(owner) => owner.refresh(&mut app, Location::root()),
         None => Ok(()),
     };

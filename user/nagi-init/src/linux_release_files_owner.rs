@@ -169,26 +169,44 @@ impl FilesBrokerAuthorizer {
 
 #[cfg(feature = "linux-home-app")]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct HomeFile {
+pub(super) struct HomeSelection {
     pub(super) location: Location,
     pub(super) id: DurableResourceId,
 }
 
 #[cfg(feature = "linux-home-app")]
-fn open_home_file<P: FilesystemProvider, A: CapabilityAuthorizer>(
+fn open_home_item<P: FilesystemProvider, A: CapabilityAuthorizer>(
     service: &mut FilesService<P, A>,
-    file: HomeFile,
+    item: HomeSelection,
+    check_active: impl FnMut() -> Result<(), FilesError>,
 ) -> Option<Reply> {
-    // The exact Files child, not Home, can read the preview. Recheck the
-    // location's search authorization and match the ID again on the read fd.
+    use nagi_files::EntryKind;
+
+    // Recheck the path and durable ID in the Files owner's scope. The
+    // consuming operation matches the ID again on the descriptor it uses.
     let entry = service
-        .resolve_durable_search_hit(&file.location, file.id)
+        .resolve_durable_search_hit(&item.location, item.id)
         .ok()?;
-    let contents = service.read_durable_file(&file.location, file.id).ok()?;
-    Some(Reply::HomeFileOpened {
-        name: entry.name.to_string(),
-        contents,
-    })
+    match entry.kind {
+        EntryKind::File => {
+            let contents = service.read_durable_file(&item.location, item.id).ok()?;
+            Some(Reply::HomeFileOpened {
+                name: entry.name.to_string(),
+                contents,
+            })
+        }
+        EntryKind::Folder => {
+            let page = service
+                .list_durable_directory(&item.location, item.id, check_active)
+                .ok()?;
+            Some(Reply::HomeFolderOpened {
+                directory: item.location.as_str().to_owned(),
+                entries: page.entries.into_iter().map(wire::Entry::from).collect(),
+                has_next: page.has_next,
+            })
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn start(
@@ -197,13 +215,13 @@ pub(super) fn start(
     child: SpawnedProcessPidfd,
     consent: Arc<SearchConsent>,
     delete_prompts: mpsc::SyncSender<DeletePrompt>,
-    #[cfg(feature = "linux-home-app")] home_file: Option<HomeFile>,
+    #[cfg(feature = "linux-home-app")] home_selection: Option<HomeSelection>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
         let _ = serve(
             root, channel, &child, stopped, &consent, &delete_prompts,
             #[cfg(feature = "linux-home-app")]
-            home_file,
+            home_selection,
         );
     })
 }
@@ -215,7 +233,7 @@ fn serve(
     stopped: &AtomicBool,
     consent: &SearchConsent,
     delete_prompts: &mpsc::SyncSender<DeletePrompt>,
-    #[cfg(feature = "linux-home-app")] mut home_file: Option<HomeFile>,
+    #[cfg(feature = "linux-home-app")] mut home_selection: Option<HomeSelection>,
 ) -> io::Result<()> {
     let session = root.broker_session_guard();
     let authorizer = FilesBrokerAuthorizer::default();
@@ -269,12 +287,20 @@ fn serve(
         };
         let mut searchable_query = false;
         #[cfg(feature = "linux-home-app")]
-        let selected_file = home_file.take();
+        let selection = home_selection.take();
         let reply = wire::complete_request(request, check_child, |request| match request {
             #[cfg(feature = "linux-home-app")]
-            Request::OpenHomeFile => selected_file
-                .and_then(|file| open_home_file(&mut service, file))
-                .unwrap_or(Reply::Rejected),
+            Request::OpenHomeItem => {
+                let deadline = Instant::now() + TRANSFER_BUDGET;
+                selection.and_then(|item| {
+                    open_home_item(&mut service, item, || {
+                        if Instant::now() >= deadline || check_listing().is_err() {
+                            return Err(FilesError::new(FilesErrorKind::Cancelled));
+                        }
+                        Ok(())
+                    })
+                }).unwrap_or(Reply::Rejected)
+            }
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
                 searchable_query = query.len() <= wire::MAX_SEARCH_QUERY_BYTES

@@ -149,8 +149,8 @@ impl FilesSearchProvider {
         )
     }
 
-    /// Search regular file names under existing Files authorization, for an
-    /// owner consumer that can open only files with an existing identity.
+    /// Search file and folder names under existing Files authorization, for
+    /// an owner consumer that can open only entries with an existing identity.
     pub fn search_existing_ids<P, A>(
         &self,
         service: &mut FilesService<P, A>,
@@ -564,7 +564,8 @@ fn compare_search_entries(
 }
 
 fn matches_openable_name(entry: &FileEntry, location: &Location, query: &str) -> bool {
-    entry.kind == EntryKind::File && matches_title(entry, location, query)
+    matches!(entry.kind, EntryKind::File | EntryKind::Folder)
+        && matches_title(entry, location, query)
 }
 
 fn matches_title(entry: &FileEntry, _: &Location, query: &str) -> bool {
