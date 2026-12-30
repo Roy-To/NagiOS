@@ -9,3 +9,5 @@ dpi = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 servo = { workspace = true, default-features = false, features = ["bundled"] }
 url = { workspace = true }
+nagi-network-broker-contract = { path = "../crates/nagi-network-broker-contract" }
+nagi-servo-broker-fixture = { path = "../nagi-servo-broker-fixture" }
