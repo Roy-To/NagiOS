@@ -13,12 +13,13 @@ from run_main_image_scenarios import debugfs, files_root, offline_fsck
 
 QUERY = "crosscheck"
 DIRECTORY = f"{QUERY}-dir"
+FIRST_PAGE_FILE = "page1.txt"
 NOTE_TITLE = f"{QUERY}-note"
 NOTE_BODY = "Home Notes witness body"
 NOTES_INDEX_MARKER = ".notes-index-initialized-v1"
 FILE_BODIES = {
     f"{QUERY}.txt": b"Home file preview fixture\n",
-    f"{DIRECTORY}/first-page.txt": b"Home folder first page fixture\n",
+    f"{DIRECTORY}/{FIRST_PAGE_FILE}": b"Home folder first page fixture\n",
 }
 
 
