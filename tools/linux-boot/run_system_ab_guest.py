@@ -37,7 +37,7 @@ OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.IGNORECASE)
 
 
 class GuestStartupFailure(RuntimeError):
-    """A Linux startup failure was reported in this boot's serial log."""
+    """The serial log reported a startup failure or could not establish startup."""
 
     def __init__(self, message: str, reason: str):
         super().__init__(message)
@@ -105,15 +105,17 @@ def reject_startup_failure(serial_text: str) -> None:
         offset += len(line)
 
 
-def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> None:
+def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> bytes:
     deadline = time.monotonic() + timeout
     content = ""
     while time.monotonic() < deadline:
         exited = process.poll() is not None
+        observed = b""
         complete_lines = []
         if serial.exists():
             # A trailing CR can be the first byte of a still-pending CRLF.
-            content = serial.read_bytes().decode("utf-8", errors="replace")
+            observed = serial.read_bytes()
+            content = observed.decode("utf-8", errors="replace")
             reject_startup_failure(content)
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
         if exited:
@@ -121,7 +123,7 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
             add_checkpoint(failure, content)
             raise failure
         if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
-            return
+            return observed
         time.sleep(0.2)
     failure = GuestReadinessTimeout("System trial did not report readiness before the deadline")
     add_checkpoint(failure, content)
@@ -164,7 +166,7 @@ def observe_guest(
             stdout=log, stderr=subprocess.STDOUT,
         )
         try:
-            wait_for_ready(process, serial, timeout)
+            observed = wait_for_ready(process, serial, timeout)
         except BaseException as failure:
             try:
                 reap_guest(process)
@@ -172,11 +174,19 @@ def observe_guest(
                 failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
         exit_code = reap_guest(process)
-    content = serial.read_text(encoding="utf-8", errors="replace")
+    stopped = serial.read_bytes()
+    content = stopped.decode("utf-8", errors="replace")
     reject_startup_failure(content)
     if exit_code != 0:
         failure = GuestExitAfterReady("System trial QEMU did not exit successfully after readiness")
         add_checkpoint(failure, content)
+        raise failure
+    if not stopped.startswith(observed):
+        failure = GuestStartupFailure(
+            "System trial did not preserve the serial log observed at readiness",
+            "serial-continuity",
+        )
+        add_checkpoint(failure, observed.decode("utf-8", errors="replace"))
         raise failure
     if projected_trial is not None:
         complete, _, incomplete = content.rpartition("\n")

@@ -87,6 +87,42 @@ class SystemABGuestTest(unittest.TestCase):
                             observe_guest(self.plan, self.root / label,
                                           projected_trial=ProjectedTrialBoot(archive, readback))
 
+    def test_reap_must_preserve_observed_serial_before_confirming_health(self):
+        checkpoint = b"nagi-init: devtmpfs mounted before service startup\n"
+        ready = (DESKTOP_READY + "\r\n").encode()
+        observed = checkpoint + ready
+        for label, stopped in (
+            ("append", observed + b"clean shutdown\n"),
+            ("readiness-lost", checkpoint + b"clean shutdown\n"),
+            ("readiness-retained", b"rewritten startup\n" + ready),
+        ):
+            with self.subTest(label=label):
+                directory = self.root / label
+                serial = directory / "serial.log"
+                process = Mock()
+                process.poll.return_value = None
+
+                def launch(*_args, **_kwargs):
+                    serial.write_bytes(observed)
+                    return process
+
+                def finish(*, timeout):
+                    serial.write_bytes(stopped)
+                    return 0
+
+                process.wait.side_effect = finish
+                with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+                    if label == "append":
+                        self.assertEqual(
+                            observe_guest(self.plan, directory),
+                            BootHealth(self.plan.bundle, self.plan.attempt),
+                        )
+                    else:
+                        with self.assertRaises(GuestStartupFailure) as caught:
+                            observe_guest(self.plan, directory)
+                        self.assertEqual(caught.exception.reason, "serial-continuity")
+                        self.assertEqual(caught.exception.last_pid1_checkpoint, "devtmpfs-mounted")
+
     def test_readiness_waits_for_lf_after_cr(self):
         serial = self.root / "serial.log"
         serial.write_bytes((DESKTOP_READY + "\r").encode())
