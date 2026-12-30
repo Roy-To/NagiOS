@@ -464,9 +464,9 @@ class LocalAiRunTests(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
             "GITHUB_SHA": identity["source"],
         }
-        for capture_failed in (True, False):
-            with self.subTest(capture_failed=capture_failed):
-                output = self.bundle / str(capture_failed)
+        for capture_failed, returncode in ((True, -9), (False, 0), (True, None)):
+            with self.subTest(capture_failed=capture_failed, returncode=returncode):
+                output = self.bundle / f"cleanup-{capture_failed}-{returncode}"
                 with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
                     local_ai, "DevelopmentGuest",
                 ) as guest, patch.object(
@@ -475,16 +475,25 @@ class LocalAiRunTests(unittest.TestCase):
                     local_ai, "require_boot_disks", return_value=["system", "data", "model"],
                 ), patch.object(
                     local_ai, "record_home",
-                    side_effect=ValueError("synthetic capture failure") if capture_failed else None,
+                    side_effect=local_ai.HomeRequestFailed("worker_exited", "loading_model")
+                    if capture_failed else None,
                 ), patch.object(local_ai, "inspect_recording") as inspect:
+                    guest.return_value.process.returncode = returncode
                     guest.return_value.stop.side_effect = OSError("synthetic cleanup failure")
                     result = local_ai.run_recording(self.bundle, output, identity)
 
                 guest.return_value.stop.assert_called_once()
                 inspect.assert_not_called()
                 self.assertFalse(result["observations_complete"])
-                self.assertEqual(result["error"], "synthetic capture failure" if capture_failed
+                self.assertEqual(result["error"], "Home request failed" if capture_failed
                                  else "synthetic cleanup failure")
+                if capture_failed:
+                    self.assertEqual(result["request_failure_stage"], "worker_exited")
+                    self.assertEqual(result["last_worker_checkpoint"], "loading_model")
+                if returncode is None:
+                    self.assertNotIn("qemu_returncode", result)
+                else:
+                    self.assertEqual(result["qemu_returncode"], returncode)
                 self.assertEqual(result["guest_cleanup_error_type"], "OSError")
                 self.assertEqual(json.loads((output / "result.json").read_text()), result)
 

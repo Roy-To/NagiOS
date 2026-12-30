@@ -1058,7 +1058,7 @@ mod tests {
 
     #[test]
     fn development_home_sends_a_typed_question_and_draws_the_owner_answer() {
-        use nagi_home_owner_channel::{HomeOperation, HomeResult, OwnerEnd};
+        use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
         use std::num::NonZeroU64;
 
         let (home, mut pid_one) = UnixStream::pair().unwrap();
@@ -1081,17 +1081,23 @@ mod tests {
             else {
                 panic!("expected an owner answer");
             };
-            assert_eq!(session.receive_answer(waiting, answer), None);
+            session.receive_answer(waiting, answer)
         };
         assert!(session.settle().is_none());
         assert_eq!(
             owner.receive(&mut pid_one).unwrap(),
             HomeOperation::ListApps
         );
+        let files_id = "org.nagi.files";
         owner
-            .reply(&mut pid_one, &HomeResult::Apps { apps: vec![] })
+            .reply(
+                &mut pid_one,
+                &HomeResult::Apps {
+                    apps: vec![HomeApp::from_manifest(files_id, b"Files")],
+                },
+            )
             .unwrap();
-        receive_answer(&mut session);
+        assert_eq!(receive_answer(&mut session), None);
 
         let key = |sequence, code| SurfaceInputEvent {
             surface_id: 1,
@@ -1123,7 +1129,7 @@ mod tests {
                 &HomeResult::LocalAi(LocalAiResult::Unavailable),
             )
             .unwrap();
-        receive_answer(&mut session);
+        assert_eq!(receive_answer(&mut session), None);
         let unavailable = session.settle().unwrap();
         let mut first_line = 0;
         let expected_unavailable = crate::surface::draw_local_ai(
@@ -1150,26 +1156,30 @@ mod tests {
                 &HomeResult::LocalAi(LocalAiResult::Accepted { attempt }),
             )
             .unwrap();
-        receive_answer(&mut session);
+        assert_eq!(receive_answer(&mut session), None);
         let pending = session.settle().unwrap();
 
-        let poll_at = session.next_local_ai_poll().unwrap();
-        std::thread::sleep(poll_at.saturating_duration_since(Instant::now()));
-        let _ = session.settle();
+        let wait_for_poll = |session: &mut Session| {
+            let poll_at = session.next_local_ai_poll().unwrap();
+            std::thread::sleep(poll_at.saturating_duration_since(Instant::now()));
+            let _ = session.settle();
+        };
+        wait_for_poll(&mut session);
         assert_eq!(
             owner.receive(&mut pid_one).unwrap(),
             HomeOperation::LocalAi(LocalAiOperation::Poll { attempt }),
         );
+        let answer_text = r#"{"action":"OpenApp","id":"org.nagi.files"}"#;
         owner
             .reply(
                 &mut pid_one,
                 &HomeResult::LocalAi(LocalAiResult::Answer {
                     attempt,
-                    text: "Synthetic answer".into(),
+                    text: answer_text.into(),
                 }),
             )
             .unwrap();
-        receive_answer(&mut session);
+        assert_eq!(receive_answer(&mut session), None);
         let observed = session.settle().unwrap();
         let mut first_line = 0;
         let expected = crate::surface::draw_local_ai(
@@ -1177,16 +1187,118 @@ mod tests {
             &LocalizationCatalog.resolve("ask.title", Locale::EnUs),
             &LocalizationCatalog.resolve("ask.question", Locale::EnUs),
             "a",
-            "Synthetic answer",
+            answer_text,
             &LocalizationCatalog.resolve("ask.key_edit", Locale::EnUs),
             &mut first_line,
         );
         assert_ne!(observed.rgba8, pending.rgba8);
         assert_eq!(observed.rgba8, expected.rgba8);
+        assert!(!session.owner.as_ref().unwrap().is_waiting());
         assert!(session.next_local_ai_poll().is_none());
-        assert_eq!(session.apply(key(6, 1)), None); // Escape returns to Home.
+        assert_eq!(session.apply(key(6, 28)), None); // Submit again after an answer.
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Start { prompt: "a".into() }),
+        );
+        let next_attempt = NonZeroU64::new(2).unwrap();
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Accepted {
+                    attempt: next_attempt,
+                }),
+            )
+            .unwrap();
+        assert_eq!(receive_answer(&mut session), None);
+        assert_eq!(session.settle().unwrap().rgba8, pending.rgba8);
+        wait_for_poll(&mut session);
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Poll {
+                attempt: next_attempt,
+            }),
+        );
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Failed {
+                    attempt: next_attempt,
+                }),
+            )
+            .unwrap();
+        assert_eq!(receive_answer(&mut session), None);
+        let mut first_line = 0;
+        let expected_failure = crate::surface::draw_local_ai(
+            (320, 200),
+            &LocalizationCatalog.resolve("ask.title", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.question", Locale::EnUs),
+            "a",
+            &LocalizationCatalog.resolve("ask.failed", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.key_edit", Locale::EnUs),
+            &mut first_line,
+        );
+        assert_eq!(session.settle().unwrap().rgba8, expected_failure.rgba8);
+        assert!(session.next_local_ai_poll().is_none());
+        assert_eq!(session.apply(key(7, 28)), None); // Retry after a worker failure.
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Start { prompt: "a".into() }),
+        );
+        assert_eq!(session.apply(key(8, 1)), None); // Cancel before admission.
+        assert!(session.settle().is_some()); // The owner still owes the start reply.
+        let cancelled_attempt = NonZeroU64::new(3).unwrap();
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Accepted {
+                    attempt: cancelled_attempt,
+                }),
+            )
+            .unwrap();
+        assert_eq!(receive_answer(&mut session), None);
+        assert!(session.settle().is_some());
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Cancel {
+                attempt: cancelled_attempt,
+            }),
+        );
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Cancelled {
+                    attempt: cancelled_attempt,
+                }),
+            )
+            .unwrap();
+        assert_eq!(receive_answer(&mut session), None);
+        let expected_stopped = crate::surface::draw_local_ai(
+            (320, 200),
+            &LocalizationCatalog.resolve("ask.title", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.question", Locale::EnUs),
+            "a",
+            &LocalizationCatalog.resolve("ask.stopped", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.key_edit", Locale::EnUs),
+            &mut first_line,
+        );
+        assert_eq!(session.settle().unwrap().rgba8, expected_stopped.rgba8);
+        assert!(session.next_local_ai_poll().is_none());
+        assert_eq!(session.apply(key(9, 1)), None); // Escape returns to Home.
         assert!(session.question.is_none());
         assert!(session.settle().is_some());
+        assert_eq!(session.apply(key(10, 108)), None); // Down selects Files.
+        assert!(session.settle().unwrap().shows_selection);
+        assert_eq!(session.apply(key(11, 28)), None); // Enter opens the selected app.
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenApp {
+                id: files_id.to_owned(),
+            },
+        );
+        owner
+            .reply(&mut pid_one, &HomeResult::OpenAccepted)
+            .unwrap();
+        assert_eq!(receive_answer(&mut session), Some(SessionEnd::Opened));
         drop(pid_one);
         assert!(!session.owner.take().unwrap().finish());
     }
