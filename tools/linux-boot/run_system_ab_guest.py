@@ -1,9 +1,11 @@
 """Observe readiness of one selected System bundle over a fresh serial log."""
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_READY, qemu_argv, qmp_command
@@ -173,7 +175,14 @@ def observe_guest(
         with open(archive, "xb", opener=private_file) as stream:
             stream.write(projected_trial.archive)
         argv[argv.index("-initrd") + 1] = str(archive.resolve())
-    with (directory / "qemu.log").open("xb") as log:
+    with ExitStack() as resources:
+        qmp_socket = directory / "qmp.sock"
+        # Keep the address below the 104-byte sockaddr_un limit on BSD hosts.
+        if len(os.fsencode(qmp_socket.absolute())) >= 104:
+            socket_dir = resources.enter_context(TemporaryDirectory(prefix="nagi-ab-qmp-", dir="/tmp"))
+            qmp_socket = Path(socket_dir) / "qmp.sock"
+            argv[argv.index("-qmp") + 1] = f"unix:{qmp_socket},server=on,wait=off"
+        log = resources.enter_context((directory / "qemu.log").open("xb"))
         process = subprocess.Popen(
             argv, cwd=directory, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
@@ -186,7 +195,7 @@ def observe_guest(
             except (OSError, subprocess.SubprocessError) as cleanup:
                 failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
-        exit_code, quit_acknowledged = stop_ready_guest(process, directory / "qmp.sock")
+        exit_code, quit_acknowledged = stop_ready_guest(process, qmp_socket)
     stopped = serial.read_bytes()
     content = stopped.decode("utf-8", errors="replace")
     reject_startup_failure(content)

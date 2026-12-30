@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
@@ -46,6 +47,28 @@ class SystemABGuestTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 observe_guest(self.plan, self.root / "new-boot")
             starter.assert_called_once()
+
+    def test_deep_output_uses_the_same_short_socket_for_bind_and_quit(self):
+        output = self.root / ("deep-" + "x" * 110)
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+
+        def launch(argv, *, cwd, **_options):
+            endpoint = argv[argv.index("-qmp") + 1]
+            socket = cwd / endpoint.removeprefix("unix:").split(",", 1)[0]
+            self.assertLess(len(os.fsencode(socket)), 104)
+            self.assertEqual(socket.parent.stat().st_mode & 0o777, 0o700)
+            self.quit_command.side_effect = lambda target, *_: self.assertEqual(target, socket)
+            (cwd / "serial.log").write_text(DESKTOP_READY + "\n", encoding="utf-8")
+            return process
+
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+            self.assertEqual(
+                observe_guest(self.plan, output), BootHealth(self.plan.bundle, self.plan.attempt),
+            )
+        self.quit_command.assert_called_once()
+        self.assertFalse(self.quit_command.call_args.args[0].parent.exists())
 
     def test_projected_boot_requires_exact_complete_c3_readback_after_exit(self):
         archive = b"private boot archive"
