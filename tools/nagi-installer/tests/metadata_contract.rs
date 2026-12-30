@@ -10,7 +10,7 @@ use nagi_sdk::app_contract::{
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -585,9 +585,9 @@ fn rollback_restores_only_the_interrupted_sdk_update() {
     );
 }
 
-const UPDATE_CHILD_ROOT: &str = "NAGI_INSTALLER_TEST_UPDATE_ROOT";
-const UPDATE_CHILD_BOUNDARY: &str = "NAGI_INSTALLER_TEST_UPDATE_BOUNDARY";
-const UPDATE_INTERRUPTED: i32 = 74;
+const PACKAGE_CHILD_ROOT: &str = "NAGI_INSTALLER_TEST_PACKAGE_ROOT";
+const PACKAGE_CHILD_BOUNDARY: &str = "NAGI_INSTALLER_TEST_PACKAGE_BOUNDARY";
+const PACKAGE_INTERRUPTED: i32 = 74;
 
 struct ExitAt(FailurePoint);
 
@@ -596,34 +596,66 @@ impl FailureInjector for ExitAt {
         if point == self.0 {
             // Terminate the subprocess without returning through the installer
             // or running its destructors.
-            std::process::exit(UPDATE_INTERRUPTED);
+            std::process::exit(PACKAGE_INTERRUPTED);
         }
         Ok(())
     }
 }
 
 #[test]
-#[ignore = "subprocess for sdk_update_recovers_after_the_installer_process_exits"]
-fn sdk_update_interruption_child() {
-    let root = PathBuf::from(std::env::var_os(UPDATE_CHILD_ROOT).expect("fixture root"));
-    let point = match std::env::var(UPDATE_CHILD_BOUNDARY).as_deref() {
-        Ok("first-staged-file") => FailurePoint::AfterFirstStagedFile,
-        Ok("active-switch") => FailurePoint::AfterActiveSwitch,
-        _ => panic!("missing update interruption boundary"),
-    };
+#[ignore = "subprocess for SDK package interruption tests"]
+fn sdk_package_interruption_child() {
+    let root = PathBuf::from(std::env::var_os(PACKAGE_CHILD_ROOT).expect("fixture root"));
     let installer = Installer::open(root).unwrap();
-    installer
-        .install_with(sdk_package("2.0.0"), &mut NoopPolicy, &mut ExitAt(point))
+    let boundary = std::env::var(PACKAGE_CHILD_BOUNDARY).expect("package interruption boundary");
+    let point = match boundary.as_str() {
+        "first-staged-file" => FailurePoint::AfterFirstStagedFile,
+        "before-active-switch" => FailurePoint::BeforeActiveSwitch,
+        "active-switch" => FailurePoint::AfterActiveSwitch,
+        "uninstall-before-commit" => FailurePoint::BeforeJournalCommit,
+        "uninstall-after-commit" => FailurePoint::BeforeUninstallPackageCleanup,
+        _ => panic!("unknown package interruption boundary"),
+    };
+    let mut exit = ExitAt(point);
+    match point {
+        FailurePoint::BeforeJournalCommit | FailurePoint::BeforeUninstallPackageCleanup => {
+            installer
+                .uninstall_with(APP, &mut NoopPolicy, &mut exit)
+                .unwrap();
+        }
+        _ => {
+            installer
+                .install_with(sdk_package("2.0.0"), &mut NoopPolicy, &mut exit)
+                .unwrap();
+        }
+    }
+    panic!("package operation completed without reaching the selected boundary");
+}
+
+fn interrupt_package_at(root: &Path, boundary: &str) {
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sdk_package_interruption_child", "--ignored"])
+        .env(PACKAGE_CHILD_ROOT, root)
+        .env(PACKAGE_CHILD_BOUNDARY, boundary)
+        .output()
         .unwrap();
-    panic!("update completed without reaching the selected boundary");
+    assert_eq!(
+        result.status.code(),
+        Some(PACKAGE_INTERRUPTED),
+        "child did not reach {boundary}: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
 }
 
 #[test]
 fn sdk_update_recovers_after_the_installer_process_exits() {
     const PEER: &str = "com.nagi.metadata-peer";
-    for (boundary, app_version_while_interrupted) in
-        [("first-staged-file", "1.0.0"), ("active-switch", "2.0.0")]
-    {
+    for (boundary, app_version_while_interrupted, candidate_promoted) in [
+        ("first-staged-file", "1.0.0", false),
+        ("before-active-switch", "1.0.0", true),
+        ("active-switch", "2.0.0", true),
+    ] {
         let root = TestRoot::new();
         let installer = Installer::open(&root.0).unwrap();
         let old = installer.install(sdk_package("1.0.0")).unwrap();
@@ -635,19 +667,20 @@ fn sdk_update_recovers_after_the_installer_process_exits() {
         fs::create_dir_all(&data).unwrap();
         let note = data.join("note.txt");
         fs::write(&note, b"saved before update").unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "sdk_update_interruption_child", "--ignored"])
-            .env(UPDATE_CHILD_ROOT, &root.0)
-            .env(UPDATE_CHILD_BOUNDARY, boundary)
-            .output()
-            .unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(UPDATE_INTERRUPTED),
-            "child did not reach {boundary}: {} {}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr),
-        );
+        interrupt_package_at(&root.0, boundary);
+
+        let mut journals = fs::read_dir(root.0.join("transactions")).unwrap();
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(journals.next().unwrap().unwrap().path()).unwrap())
+                .unwrap();
+        assert!(journals.next().is_none());
+        let candidate = root
+            .0
+            .join(journal["target"]["active_location"].as_str().unwrap());
+        assert_eq!(candidate.exists(), candidate_promoted, "{boundary}");
+        if candidate_promoted {
+            assert_eq!(fs::read(candidate.join(ENTRY)).unwrap(), b"2.0.0");
+        }
 
         let inventory: serde_json::Value =
             serde_json::from_slice(&fs::read(root.0.join("inventory.json")).unwrap()).unwrap();
@@ -672,6 +705,7 @@ fn sdk_update_recovers_after_the_installer_process_exits() {
         assert_eq!(recovered.get(APP), Some(&old));
         assert_eq!(recovered.get(PEER), Some(&peer));
         assert_eq!(recovered.pending_cleanup_app_ids().count(), 0);
+        assert!(!candidate.exists(), "{boundary}");
         assert_eq!(reopened.inventory().unwrap(), recovered);
         assert_eq!(
             fs::read(reopened.package_path(&old).unwrap().join(ENTRY)).unwrap(),
@@ -713,6 +747,78 @@ fn sdk_update_recovers_after_the_installer_process_exits() {
             let metadata = fs::metadata(&note).unwrap();
             assert_eq!((metadata.dev(), metadata.ino()), original_note);
         }
+    }
+}
+
+#[test]
+fn inventory_finishes_a_committed_sdk_update_after_process_exit() {
+    const PEER: &str = "com.nagi.metadata-peer";
+    let root = TestRoot::new();
+    let installer = Installer::open(&root.0).unwrap();
+    let old = installer.install(sdk_package("1.0.0")).unwrap();
+    let peer = installer.install(sdk_package_for(PEER, "3.0.0")).unwrap();
+    let note = root.0.join("data").join(APP).join("note");
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    fs::write(&note, b"before the update").unwrap();
+    drop(installer);
+
+    interrupt_package_at(&root.0, "active-switch");
+    let journals = root.0.join("transactions");
+    let mut pending = fs::read_dir(&journals).unwrap();
+    let journal_path = pending.next().unwrap().unwrap().path();
+    assert!(pending.next().is_none());
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    let inventory_path = root.0.join("inventory.json");
+    let durable_inventory = fs::read(&inventory_path).unwrap();
+    let inventory: serde_json::Value = serde_json::from_slice(&durable_inventory).unwrap();
+    assert_eq!(journal["phase"], "committing");
+    assert_eq!(journal["target"], inventory["packages"][APP]);
+    assert_eq!(journal["target"]["version"], "2.0.0");
+    assert_eq!(journal["prior"]["transaction_id"], old.transaction_id);
+
+    // Model a durable commit marker with cleanup still pending. The child
+    // above produced the actual pre-cleanup inventory and payload on disk.
+    journal["phase"] = "committed".into();
+    let committed_marker = serde_json::to_vec(&journal).unwrap();
+    fs::write(&journal_path, &committed_marker).unwrap();
+    fs::write(&note, b"saved after the interruption").unwrap();
+    let staging = root.0.join(journal["staging_location"].as_str().unwrap());
+    let candidate = root
+        .0
+        .join(journal["target"]["active_location"].as_str().unwrap());
+    let candidate = candidate.canonicalize().unwrap();
+    assert_eq!(fs::read(candidate.join(ENTRY)).unwrap(), b"2.0.0");
+
+    assert!(staging.is_dir());
+    for interrupted_after_staging_cleanup in [false, true] {
+        if interrupted_after_staging_cleanup {
+            // Model an interruption after staging removal and before
+            // removal of the durable journal.
+            fs::write(&journal_path, &committed_marker).unwrap();
+            assert!(!staging.exists());
+        }
+        let reopened = Installer::open(&root.0).unwrap();
+        let inventory = reopened.inventory().unwrap();
+        let active = inventory.get(APP).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(active.version, "2.0.0");
+        assert_eq!(
+            Some(active.transaction_id.as_str()),
+            journal["target"]["transaction_id"].as_str()
+        );
+        assert_eq!(reopened.package_path(active).unwrap(), candidate);
+        assert_eq!(fs::read(candidate.join(ENTRY)).unwrap(), b"2.0.0");
+        assert_eq!(inventory.get(PEER), Some(&peer));
+        assert_eq!(
+            fs::read(reopened.package_path(&peer).unwrap().join(ENTRY)).unwrap(),
+            b"3.0.0"
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"saved after the interruption");
+        assert_eq!(fs::read(&inventory_path).unwrap(), durable_inventory);
+        assert_eq!(inventory.pending_cleanup_app_ids().count(), 0);
+        assert_eq!(fs::read_dir(&journals).unwrap().count(), 0);
+        assert!(!staging.exists());
     }
 }
 
@@ -919,6 +1025,50 @@ fn sdk_adapter_projects_the_installer_fields_from_the_same_manifest() {
         .unwrap(),
         b"projected SDK package"
     );
+}
+
+#[test]
+fn sdk_uninstall_recovers_according_to_the_commit_after_process_exit() {
+    const PEER: &str = "com.nagi.metadata-peer";
+    for (boundary, committed) in [
+        ("uninstall-before-commit", false),
+        ("uninstall-after-commit", true),
+    ] {
+        let root = TestRoot::new();
+        let installer = Installer::open(&root.0).unwrap();
+        let active = installer.install(sdk_package("1.0.0")).unwrap();
+        let peer = installer.install(sdk_package_for(PEER, "1.0.0")).unwrap();
+        let package = installer.package_path(&active).unwrap();
+        let peer_entry = installer.package_path(&peer).unwrap().join(ENTRY);
+        let note = root.0.join("data").join(APP).join("note");
+        fs::create_dir_all(note.parent().unwrap()).unwrap();
+        fs::write(&note, b"before uninstall").unwrap();
+        drop(installer);
+
+        interrupt_package_at(&root.0, boundary);
+        assert!(package.is_dir());
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.0.join("inventory.json")).unwrap()).unwrap();
+        assert!(raw["packages"].get(APP).is_none(), "{boundary}");
+        assert_eq!(raw["packages"][PEER]["version"], "1.0.0");
+        fs::write(&note, b"updated after process exit").unwrap();
+
+        let reopened = Installer::open(&root.0).unwrap();
+        let inventory = reopened.inventory().unwrap();
+        assert_eq!(
+            inventory.get(APP),
+            (!committed).then_some(&active),
+            "{boundary}"
+        );
+        assert_eq!(inventory.get(PEER), Some(&peer));
+        assert_eq!(inventory.pending_cleanup_app_ids().count(), 0);
+        assert_eq!(package.exists(), !committed, "{boundary}");
+        if !committed {
+            assert_eq!(fs::read(package.join(ENTRY)).unwrap(), b"1.0.0");
+        }
+        assert_eq!(fs::read(peer_entry).unwrap(), b"1.0.0");
+        assert_eq!(fs::read(note).unwrap(), b"updated after process exit");
+    }
 }
 
 #[test]
