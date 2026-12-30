@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect the fixed inputs for one E-4 development guest before starting QEMU."""
+"""Preflight or record one E-4 development guest in the approved Actions workflow."""
 
 import argparse
 import hashlib
@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
 import time
 import tomllib
 
@@ -17,7 +19,7 @@ from main_image_evidence import evidence
 from prepare_development_model_media import (
     DOMAIN, MAX_METADATA, MAX_RECEIPT, is_digest, make_preimage, read_bounded,
 )
-from run_main_image_flow import qemu_argv, home_footer_point
+from run_main_image_flow import Flow, Guest, home_footer_point, qemu_argv, query_block_devices, scrub_secret
 from task24_rfb_automatic import l9_surface_pixels
 
 MAX_CPIO_BYTES = 128 * 1024 * 1024
@@ -297,6 +299,67 @@ def inspect_recording(path, generation):
     }
 
 
+class DevelopmentGuest(Guest):
+    def launch_argv(self, bundle):
+        return development_argv(bundle)
+
+
+def require_actions_dispatch(source, environ):
+    fixed = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_OS": "Linux",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": source,
+    }
+    if any(environ.get(key) != value for key, value in fixed.items()):
+        raise ValueError("the development recording requires a first-attempt Linux Actions dispatch on fixed main")
+
+
+def run_recording(bundle, output, identity):
+    """Capture evidence from a fresh Data copy; the workflow owns launch approval."""
+    require_actions_dispatch(identity["source"], os.environ)
+    output.mkdir(mode=0o700)
+    flow = Flow(bundle, output, "en", pointer_launch=True, include_home=True,
+                source=identity["source"])
+    data = output / "data.raw"
+    result = {
+        **identity, "scope": "development_guest", "observations_complete": False,
+        "generated_tokens": None, "formal_e4_accepted": False,
+    }
+    try:
+        shutil.copyfile(bundle / "data-template.raw", data)
+        with data.open("rb") as initial:
+            inode = os.fstat(initial.fileno())
+            if hashlib.file_digest(initial, "sha256").hexdigest() != identity["artifacts"]["data-template.raw"]:
+                raise ValueError("initial Data copy differs from the verified template")
+            guest = DevelopmentGuest(bundle, output, 1)
+            result["guest_started"] = True
+            try:
+                result["boot_media"] = require_boot_disks(query_block_devices(guest.socket), bundle, output)
+                record_home(guest, flow, output)
+            finally:
+                guest.stop()
+            result["qemu_returncode"] = guest.process.returncode
+            if guest.process.returncode != 0:
+                raise ValueError("QEMU did not exit successfully after the recording")
+            if not os.path.samestat(inode, data.lstat()):
+                raise ValueError("the original Data copy was replaced")
+        result["recording"] = inspect_recording(output, identity["generation"])
+        result["observations_complete"] = True
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        result["error"] = str(error)
+    finally:
+        data.unlink(missing_ok=True)
+        if scrub_secret(output, flow.password):
+            result["observations_complete"] = False
+            result.pop("recording", None)
+            result["error"] = "the synthetic sign-in password was found in the recording"
+        (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
@@ -304,8 +367,11 @@ def main():
     parser.add_argument("--media-receipt", type=Path, required=True)
     parser.add_argument("--media-receipt-sha256", required=True)
     parser.add_argument("--models-lock", type=Path, required=True)
-    parser.add_argument("--inspect-recording", type=Path,
-                        help="read existing serial and four Home screenshots without starting QEMU")
+    recording = parser.add_mutually_exclusive_group()
+    recording.add_argument("--inspect-recording", type=Path,
+                           help="read existing serial and four Home screenshots without starting QEMU")
+    recording.add_argument("--run-recording", type=Path, metavar="NEW_OUTPUT",
+                           help="record evidence in a first-attempt Linux Actions main dispatch")
     args = parser.parse_args()
     bundle = args.bundle.resolve()
     try:
@@ -314,9 +380,13 @@ def main():
         development_argv(bundle)
         if args.inspect_recording is not None:
             result["recording"] = inspect_recording(args.inspect_recording, result["generation"])
+        if args.run_recording is not None:
+            result = run_recording(bundle, args.run_recording.resolve(), result)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))
+    if args.run_recording is not None and not result["observations_complete"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

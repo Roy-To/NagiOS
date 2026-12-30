@@ -235,6 +235,35 @@ class LocalAiRunTests(unittest.TestCase):
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
 
+    def test_recording_runs_once_and_reaps_after_failure(self):
+        identity = self.check()
+        output = self.bundle / "recording"
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        with patch.dict(local_ai.os.environ, {**env, "GITHUB_RUN_ATTEMPT": "2"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "first-attempt"):
+                local_ai.run_recording(self.bundle, output, identity)
+        self.assertFalse(output.exists())
+        with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+            local_ai, "DevelopmentGuest",
+        ) as guest, patch.object(
+            local_ai, "query_block_devices", side_effect=ValueError("synthetic device failure"),
+        ):
+            result = local_ai.run_recording(self.bundle, output, identity)
+            with self.assertRaises(FileExistsError):
+                local_ai.run_recording(self.bundle, output, identity)
+        guest.assert_called_once_with(self.bundle, output, 1)
+        guest.return_value.stop.assert_called_once()
+        self.assertTrue(result["guest_started"])
+        self.assertFalse(result["observations_complete"])
+        self.assertFalse(result["formal_e4_accepted"])
+        self.assertEqual(result["error"], "synthetic device failure")
+        self.assertFalse((output / "data.raw").exists())
+        self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
 
 if __name__ == "__main__":
     unittest.main()
