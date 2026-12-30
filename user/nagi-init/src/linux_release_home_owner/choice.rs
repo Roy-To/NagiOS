@@ -173,7 +173,10 @@ impl<App: Clone> Choice<App> {
         let mut state = self.lock();
         if let State::Delivering { app, deadline } = &state.1 {
             state.1 = if written < *deadline {
-                State::Accepted { app: app.clone(), written }
+                State::Accepted {
+                    app: app.clone(),
+                    written,
+                }
             } else {
                 State::Dropped
             };

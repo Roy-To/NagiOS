@@ -219,7 +219,12 @@ pub(super) fn start(
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
         let _ = serve(
-            root, channel, &child, stopped, &consent, &delete_prompts,
+            root,
+            channel,
+            &child,
+            stopped,
+            &consent,
+            &delete_prompts,
             #[cfg(feature = "linux-home-app")]
             home_selection,
         );
@@ -292,14 +297,16 @@ fn serve(
             #[cfg(feature = "linux-home-app")]
             Request::OpenHomeItem => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
-                selection.and_then(|item| {
-                    open_home_item(&mut service, item, || {
-                        if Instant::now() >= deadline || check_listing().is_err() {
-                            return Err(FilesError::new(FilesErrorKind::Cancelled));
-                        }
-                        Ok(())
+                selection
+                    .and_then(|item| {
+                        open_home_item(&mut service, item, || {
+                            if Instant::now() >= deadline || check_listing().is_err() {
+                                return Err(FilesError::new(FilesErrorKind::Cancelled));
+                            }
+                            Ok(())
+                        })
                     })
-                }).unwrap_or(Reply::Rejected)
+                    .unwrap_or(Reply::Rejected)
             }
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
