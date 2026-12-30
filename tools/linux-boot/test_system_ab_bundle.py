@@ -174,7 +174,12 @@ class SystemABBundleTest(unittest.TestCase):
         failed_trial_data = self.root / "failed-trial-data.raw"
         shutil.copyfile(pair.a / "data-template.raw", failed_trial_data)
         observed_failure = self.root / "startup-failed.log"
-        observed_failure.write_text("nagi-init: startup failed\n", encoding="utf-8")
+        observed_failure.write_text(
+            "nagi-init: devtmpfs mounted before service startup\n"
+            "nagi-init: package-store restore/admission unavailable (fixture detail)\n"
+            "nagi-init: startup failed\n",
+            encoding="utf-8",
+        )
         process = Mock()
         process.poll.return_value = 1
 
@@ -191,6 +196,19 @@ class SystemABBundleTest(unittest.TestCase):
                 run_pair(replace(pair, data=failed_trial_data), self.root / "failed-trial-run")
         self.assertEqual(attempted, [("A", True), ("B", False)])
         self.assertEqual(unconfirmed["outcome"], "readiness-withheld")
+        receipt_text = (self.root / "failed-trial-run" / "failure.json").read_text()
+        self.assertNotIn("fixture detail", receipt_text)
+        self.assertEqual(json.loads(receipt_text), {
+            "scope": "development_system_ab",
+            "release_accepted": False,
+            "sources": receipt["sources"],
+            "boots": [receipt["boots"][0]],
+            "failure": {
+                "phase": "unconfirmed-b",
+                "reason": "pid1:package-store-restore",
+                "last_pid1_checkpoint": "devtmpfs-mounted",
+            },
+        })
 
         for label, failure in (("timeout", TimeoutError("readiness deadline")),
                                ("exit", RuntimeError("QEMU exited before readiness"))):

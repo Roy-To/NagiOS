@@ -36,6 +36,18 @@ OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.IGNORECASE)
 class GuestStartupFailure(RuntimeError):
     """A Linux startup failure was reported in this boot's serial log."""
 
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+class GuestExitedBeforeReady(RuntimeError):
+    """QEMU exited before a complete readiness line."""
+
+
+class GuestReadinessTimeout(TimeoutError):
+    """The guest did not report readiness by the deadline."""
+
 
 def guest_argv(plan: BootPlan) -> list[str]:
     argv = qemu_argv(plan.system)
@@ -53,6 +65,7 @@ def add_checkpoint(failure: Exception, serial_text: str) -> None:
         for prefix, name in PID1_CHECKPOINTS:
             if line.startswith(prefix):
                 checkpoint = name
+    failure.last_pid1_checkpoint = checkpoint
     failure.add_note(f"Last PID 1 checkpoint before failure: {checkpoint}")
 
 
@@ -61,19 +74,23 @@ def reject_startup_failure(serial_text: str) -> None:
         for prefix, stage in PID1_STAGE_FAILURES:
             if line.startswith(prefix):
                 failure = GuestStartupFailure(
-                    f"System trial reported a Linux startup failure (pid1:{stage})"
+                    f"System trial reported a Linux startup failure (pid1:{stage})",
+                    f"pid1:{stage}",
                 )
                 add_checkpoint(failure, serial_text.partition(line)[0])
                 raise failure
     for marker in FAILURE_MARKERS:
         if marker in serial_text:
             failure = GuestStartupFailure(
-                f"System trial reported a Linux startup failure ({marker!r})"
+                f"System trial reported a Linux startup failure ({marker!r})",
+                "pid1-startup" if marker == "nagi-init: startup failed" else "kernel-panic",
             )
             add_checkpoint(failure, serial_text.partition(marker)[0])
             raise failure
     if match := OOM.search(serial_text):
-        failure = GuestStartupFailure("System trial reported a Linux startup failure (out of memory)")
+        failure = GuestStartupFailure(
+            "System trial reported a Linux startup failure (out of memory)", "out-of-memory"
+        )
         add_checkpoint(failure, serial_text[:match.start()])
         raise failure
 
@@ -90,13 +107,13 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> N
             reject_startup_failure(content)
             complete_lines = [line.rstrip("\r") for line in content.split("\n")[:-1]]
         if exited:
-            failure = RuntimeError("System trial QEMU exited before readiness")
+            failure = GuestExitedBeforeReady("System trial QEMU exited before readiness")
             add_checkpoint(failure, content)
             raise failure
         if any(line in (REGISTRATION_READY, DESKTOP_READY) for line in complete_lines):
             return
         time.sleep(0.2)
-    failure = TimeoutError("System trial did not report readiness before the deadline")
+    failure = GuestReadinessTimeout("System trial did not report readiness before the deadline")
     add_checkpoint(failure, content)
     raise failure
 

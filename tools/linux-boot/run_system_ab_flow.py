@@ -11,7 +11,9 @@ import subprocess
 from uuid import UUID
 
 from build_system_ab_pair import SystemPair, build_pair
-from run_system_ab_guest import observe_guest
+from run_system_ab_guest import (
+    GuestExitedBeforeReady, GuestReadinessTimeout, GuestStartupFailure, observe_guest,
+)
 from system_ab_update import SystemUpdate
 
 
@@ -33,6 +35,30 @@ def expected_data_uuid(pair: SystemPair) -> str:
     if len(matches) != 1:
         raise ValueError("signed Data selection must declare one UUID")
     return str(UUID(matches[0].decode("ascii")))
+
+
+def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
+                       error: Exception) -> None:
+    if isinstance(error, GuestStartupFailure):
+        reason = error.reason
+    elif isinstance(error, GuestExitedBeforeReady):
+        reason = "exit-before-readiness"
+    elif isinstance(error, GuestReadinessTimeout):
+        reason = "readiness-timeout"
+    else:
+        reason = "boot-observation-failed"
+    receipt = {
+        "scope": "development_system_ab",
+        "release_accepted": False,
+        "sources": [pair.a_identity["source"], pair.b_identity["source"]],
+        "boots": boots,
+        "failure": {
+            "phase": phase,
+            "reason": reason,
+            "last_pid1_checkpoint": getattr(error, "last_pid1_checkpoint", "none-observed"),
+        },
+    }
+    path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
 def run_pair(pair: SystemPair, output: Path) -> dict:
@@ -72,7 +98,10 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
     boots = []
 
     def boot(phase, slot, trial, commit_ready=True):
+        record = None
+
         def observe(plan):
+            nonlocal record
             if (plan.bundle.slot, plan.attempt is not None) != (slot, trial):
                 raise ValueError(f"unexpected System selection for {phase}")
             check_data(plan.data, f"before {phase}")
@@ -89,14 +118,19 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             digest = witness_digest()
             if phase != "initial-a":
                 record["synthetic_witness_sha256"] = digest
-            boots.append(record)
             return health
 
         try:
-            return update.run_boot(observe)
+            plan = update.run_boot(observe)
         except Exception as error:
             error.add_note(f"System A/B phase: {phase}")
+            try:
+                write_boot_failure(output / "failure.json", pair, boots, phase, error)
+            except OSError:
+                error.add_note("Could not save the System A/B failure receipt")
             raise
+        boots.append(record)
+        return plan
 
     # Seed the disposable filesystem before the first guest can mount it.
     subprocess.run(
