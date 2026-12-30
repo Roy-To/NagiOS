@@ -62,6 +62,7 @@ HOME_CANVAS = b"\xf3\xf7\xf7"
 HOME_TEXT = b"\x19\x25\x2b"
 EMPTY_BODY = HOME_CANVAS * (304 * 86)
 SYNTHETIC_QUESTION = "What color is a clear sky?"
+HOME_FRAME_NAMES = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
 
 
 def pinned_preimage(bundle, receipt, receipt_sha, models_lock):
@@ -392,24 +393,28 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     stable = wait_home_capture(guest, reply_visible)
     (output / "reply-stable.ppm").write_bytes(stable)
     require_visible_home_change(question, pending, reply, stable)
-    return observed_serial
+    return observed_serial, {
+        name: hashlib.sha256(frame).hexdigest()
+        for name, frame in zip(HOME_FRAME_NAMES, (question, pending, reply, stable), strict=True)
+    }
 
 
-def inspect_recording(path, identity, *, observed_serial=None):
+def inspect_recording(path, identity, *, observed_serial=None, observed_frames=None):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
     if observed_serial is not None and not serial.startswith(observed_serial):
         raise ValueError("final serial does not preserve the observed Home answer")
     serial_text = serial.decode(errors="replace")
     if guest_failed(serial_text):
         raise ValueError("guest failure in final serial")
-    names = ("question.ppm", "pending.ppm", "reply.ppm", "reply-stable.ppm")
-    frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in names}
+    frames = {name: read_bounded(path / name, MAX_CAPTURE_BYTES) for name in HOME_FRAME_NAMES}
+    frame_digests = {name: hashlib.sha256(data).hexdigest() for name, data in frames.items()}
+    if observed_frames is not None and frame_digests != observed_frames:
+        raise ValueError("final Home frames differ from the observed capture")
     return {
         "lifecycle": require_lifecycle(serial_text, identity["generation"],
                                        identity["worker_sha256"]),
         "home": require_visible_home_change(*frames.values()),
-        "recording_sha256": {name: hashlib.sha256(data).hexdigest()
-                             for name, data in {"serial.log": serial, **frames}.items()},
+        "recording_sha256": {"serial.log": hashlib.sha256(serial).hexdigest(), **frame_digests},
     }
 
 
@@ -470,11 +475,11 @@ def run_recording(bundle, output, identity):
                 boot_media = require_boot_disks(query_block_devices(guest.socket), bundle, output)
                 require_original_data(inode, data)
                 result["boot_media"] = boot_media
-                observed_serial = record_home(guest, flow, output)
+                observed_serial, observed_frames = record_home(guest, flow, output)
                 capture_completed = True
             finally:
                 try:
-                    guest.stop()
+                    result["qemu_clean_stop"] = guest.stop() is True
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as cleanup_error:
                     result["guest_cleanup_error_type"] = type(cleanup_error).__name__
                     if capture_completed:
@@ -485,8 +490,12 @@ def run_recording(bundle, output, identity):
                         result["qemu_returncode"] = returncode
             if result.get("qemu_returncode") != 0:
                 raise ValueError("QEMU did not exit successfully after the recording")
+            if not result["qemu_clean_stop"]:
+                raise ValueError("QEMU exited without a witnessed QMP quit after the recording")
             require_original_data(inode, data)
-        result["recording"] = inspect_recording(output, identity, observed_serial=observed_serial)
+        result["recording"] = inspect_recording(
+            output, identity, observed_serial=observed_serial, observed_frames=observed_frames,
+        )
         result["generated_tokens"] = result["recording"]["lifecycle"]["generated_tokens"]
         if result["generated_tokens"] is None:
             raise ValueError("no generated token count was observed for the reaped request")
