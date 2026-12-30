@@ -4199,16 +4199,35 @@ mod linux_x86_64_process {
     const LOCAL_AI_SOCKET_FD: i32 = 5;
     const LOCAL_AI_MODEL_FD: i32 = 6;
 
-    /// Private C3 handoff. The caller supplies the open model file and length
-    /// from one verified media lease and retains that lease through exact reap.
+    /// Private C3 handoff. The prepared child inherits only the model and
+    /// transport. PID 1 retains the verified generation through exact reap.
     pub(super) struct LocalAiWorkerFiles {
         channel: std::os::unix::net::UnixStream,
         model: File,
         length: NonZeroU64,
+        #[cfg(not(nagi_release_build))]
+        media: Option<
+            std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelPayloads>,
+        >,
     }
 
     impl LocalAiWorkerFiles {
-        #[allow(dead_code)] // Called from the model owner when verification is connected.
+        #[cfg(not(nagi_release_build))]
+        #[allow(dead_code)] // The development boot owner supplies this from the verified mount.
+        pub(super) fn from_verified_media(
+            media: std::sync::Arc<
+                linux_mount_prerequisites::development_model::DevelopmentModelPayloads,
+            >,
+        ) -> io::Result<(Self, std::os::unix::net::UnixStream)> {
+            validate_static_x86_64_elf(media.executable()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid local AI worker ELF")
+            })?;
+            let (model, length) = media.model()?;
+            let (mut worker, channel) = Self::pair(model, length)?;
+            worker.media = Some(media);
+            Ok((worker, channel))
+        }
+
         pub(super) fn pair(
             model: File,
             length: NonZeroU64,
@@ -4232,6 +4251,8 @@ mod linux_x86_64_process {
                     channel,
                     model,
                     length,
+                    #[cfg(not(nagi_release_build))]
+                    media: None,
                 },
                 owner,
             ))
@@ -8921,6 +8942,31 @@ mod linux_x86_64_process {
                     "local AI requires its dedicated identity, private root and fixed descriptors",
                 ));
             }
+            #[cfg(not(nagi_release_build))]
+            let local_ai_media = local_ai.and_then(|files| files.media.as_ref());
+            #[cfg(not(nagi_release_build))]
+            if let Some(media) = local_ai_media {
+                if media.executable() != executable.bytes() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local AI executable differs from the verified media",
+                    ));
+                }
+            }
+            #[cfg(all(not(nagi_release_build), not(test)))]
+            if local_ai.is_some() && local_ai_media.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "local AI worker requires verified development media",
+                ));
+            }
+            #[cfg(all(nagi_release_build, not(test)))]
+            if local_ai.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "local AI development media is unavailable in this build",
+                ));
+            }
             let local_ai_fds = local_ai
                 .map(LocalAiWorkerFiles::stage_child_fds)
                 .transpose()?;
@@ -9254,6 +9300,14 @@ mod linux_x86_64_process {
                             Err(error) => (spawned, None, Some(error)),
                         };
                     let ticket = ticket_reservation.bind_owned(ticket_spawn);
+                    #[cfg(not(nagi_release_build))]
+                    let ticket = {
+                        let mut ticket = ticket;
+                        if let Some(media) = local_ai_media {
+                            ticket.retain_resource(media.clone());
+                        }
+                        ticket
+                    };
                     let mut gate_parent = gate_parent;
                     if let Err(error) = reaper.register(ticket.clone()) {
                         reaper.retain_failed_ticket(ticket.clone());

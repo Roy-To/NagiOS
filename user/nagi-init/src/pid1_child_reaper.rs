@@ -29,6 +29,9 @@ pub(super) struct ReapTicket {
     pidfd_owner: Option<Arc<Mutex<SpawnedProcessPidfd>>>,
     identity: Option<SpawnedProcessIdentity>,
     cleanup_only: bool,
+    // The registry's copy keeps this resource live on prepare failure,
+    // owner drop, or an unknown exact wait result.
+    retained_resource: Option<Arc<dyn Send + Sync>>,
     state: Arc<Mutex<ChildReapState>>,
     #[cfg(test)]
     terminal_close_observer: Arc<Mutex<Option<Sender<ServiceExitStatus>>>>,
@@ -49,6 +52,7 @@ impl ReapTicketReservation {
             pidfd_owner: None,
             identity: Some(identity),
             cleanup_only: false,
+            retained_resource: None,
             state: self.state,
             #[cfg(test)]
             terminal_close_observer: Arc::new(Mutex::new(None)),
@@ -67,6 +71,7 @@ impl ReapTicketReservation {
             pidfd_owner: Some(Arc::new(Mutex::new(pidfd_owner))),
             identity: Some(identity),
             cleanup_only: false,
+            retained_resource: None,
             state: self.state,
             #[cfg(test)]
             terminal_close_observer: Arc::new(Mutex::new(None)),
@@ -84,6 +89,7 @@ impl ReapTicketReservation {
             pidfd_owner: None,
             identity: None,
             cleanup_only: true,
+            retained_resource: None,
             state,
             #[cfg(test)]
             terminal_close_observer: Arc::new(Mutex::new(None)),
@@ -106,6 +112,7 @@ impl ReapTicket {
             pidfd_owner: None,
             identity: None,
             cleanup_only: false,
+            retained_resource: None,
             state: Arc::new(Mutex::new(ChildReapState::Unobserved)),
             #[cfg(test)]
             terminal_close_observer: Arc::new(Mutex::new(None)),
@@ -119,10 +126,16 @@ impl ReapTicket {
             pidfd_owner: None,
             identity: None,
             cleanup_only: false,
+            retained_resource: None,
             state: Arc::new(Mutex::new(ChildReapState::Unknown)),
             #[cfg(test)]
             terminal_close_observer: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(super) fn retain_resource(&mut self, resource: Arc<dyn Send + Sync>) {
+        debug_assert!(self.retained_resource.is_none());
+        self.retained_resource = Some(resource);
     }
 
     pub(super) fn identity(&self) -> Option<&SpawnedProcessIdentity> {
@@ -583,7 +596,10 @@ mod tests {
     #[test]
     fn tracked_and_orphan_children_share_one_exact_reap_owner() {
         let mut reaper = Pid1ChildReaper::default();
-        let tracked = ReapTicket::new(41, 9041).unwrap();
+        let mut tracked = ReapTicket::new(41, 9041).unwrap();
+        let media = Arc::new(());
+        let media_lifetime = Arc::downgrade(&media);
+        tracked.retain_resource(media);
         reaper.register(tracked.clone()).unwrap();
         let mut kernel = FakeKernel::new(
             [Ok(Some(41)), Ok(Some(99)), Ok(None)],
@@ -591,8 +607,11 @@ mod tests {
             [Ok(Some(status(7))), Ok(Some(status(2)))],
         );
 
+        assert!(media_lifetime.upgrade().is_some());
         assert_eq!(reaper.drain(&mut kernel).unwrap(), 2);
         assert_eq!(tracked.exit_status().unwrap(), Some(status(7)));
+        drop(tracked);
+        assert!(media_lifetime.upgrade().is_none());
         assert_eq!(
             kernel.events,
             [
@@ -672,7 +691,10 @@ mod tests {
     #[test]
     fn p_all_echild_with_lost_pidfd_observation_marks_the_ticket_unknown() {
         let mut reaper = Pid1ChildReaper::default();
-        let tracked = ReapTicket::new(41, 9041).unwrap();
+        let mut tracked = ReapTicket::new(41, 9041).unwrap();
+        let media = Arc::new(());
+        let media_lifetime = Arc::downgrade(&media);
+        tracked.retain_resource(media);
         reaper.register(tracked.clone()).unwrap();
         let mut kernel = FakeKernel::new([Err("ECHILD")], [Err("ECHILD")], []);
 
@@ -684,6 +706,8 @@ mod tests {
         );
         assert!(reaper.drain(&mut kernel).is_err());
         assert_eq!(kernel.events.len(), 2);
+        drop(tracked);
+        assert!(media_lifetime.upgrade().is_some());
     }
 
     #[test]
