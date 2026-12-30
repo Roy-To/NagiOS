@@ -27,6 +27,7 @@ from task24_rfb_automatic import l9_surface_pixels
 MAX_CPIO_BYTES = 128 * 1024 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.I)
+MEDIA_UNAVAILABLE = "NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE"
 REQUEST_NUMBER = r"([1-9][0-9]{0,19})"
 REQUEST_FIELDS = rf" home_launch={REQUEST_NUMBER} attempt={REQUEST_NUMBER}"
 HOME_TERMINAL = re.compile(
@@ -161,7 +162,7 @@ def require_lifecycle(serial, media_generation, worker_pins):
     observed = {}
     prefix = "NAGI_DEV_LOCAL_AI "
     for line in serial.splitlines(keepends=True):
-        if line.startswith("NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE"):
+        if line.startswith(MEDIA_UNAVAILABLE):
             raise ValueError("guest rejected the development model media")
         if not line.startswith(prefix):
             continue
@@ -291,6 +292,8 @@ def question_controls(frame, height):
 def record_home(guest, flow, output, *, answer_timeout=180):
     """Use the normal sign-in, Home tile and Home keys for exactly one synthetic question."""
     flow.register_and_unlock(guest)
+    if any(line.startswith(MEDIA_UNAVAILABLE) for line in guest.lines()):
+        raise ValueError("guest rejected the development model media")
     flow.opened_app(guest, "home", "home-opened", "Home opened", require_stable=True)
     _, footer_y = home_footer_point(guest.ppm_frame())
     height = footer_y + 10

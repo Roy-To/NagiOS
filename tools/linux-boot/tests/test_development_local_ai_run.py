@@ -302,10 +302,21 @@ class LocalAiRunTests(unittest.TestCase):
             local_ai.wait_home_answer(guest, 1)
         sleep.assert_called_once()
 
+    def test_rejected_model_media_prevents_opening_home(self):
+        guest, flow = Mock(), Mock()
+        guest.lines.return_value = ["NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason=synthetic-private-detail"]
+        flow.opened_app.side_effect = AssertionError("Home opened after model media rejection")
+        with self.assertRaisesRegex(ValueError, "^guest rejected the development model media$"):
+            local_ai.record_home(guest, flow, self.bundle)
+        flow.register_and_unlock.assert_called_once_with(guest)
+        flow.opened_app.assert_not_called()
+        guest.keys.assert_not_called()
+        guest.type.assert_not_called()
+
     def test_guest_failure_during_question_capture_prevents_submission(self):
         guest, flow = Mock(), Mock()
         guest.process.poll.return_value = None
-        guest.lines.side_effect = [[], ["Out of memory: Killed process"]]
+        guest.lines.side_effect = [[], [], ["Out of memory: Killed process"]]
         guest.ppm_frame.side_effect = [
             b"ordinary Home", home_capture(prompt_x=None), home_capture(),
             home_capture(body_x=15, control_x=10), home_capture(body_x=17), home_capture(body_x=17),
