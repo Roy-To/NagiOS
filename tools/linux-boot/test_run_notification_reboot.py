@@ -262,12 +262,16 @@ class GuestWitnessTests(unittest.TestCase):
                 reboot.assert_called_once_with(1, 2)
                 dismissal.assert_not_called()
 
-    def test_a_guest_exit_after_a_witness_prevents_data_readback_and_further_boots(self):
+    def test_an_unclean_guest_stop_prevents_data_readback_and_further_boots(self):
         digest = "a" * 64
         phases = ("marked-read", "reopened-dismissed", "verified-dismissed")
         template = b"synthetic Data template"
-        for failure in (1, 2, 3):
-            with self.subTest(boot=failure), tempfile.TemporaryDirectory() as directory:
+        cases = product((1, 2, 3), (
+            (-9, "did not stop cleanly"),
+            (0, "without an acknowledged QMP quit"),
+        ))
+        for failure, (exit_code, error) in cases:
+            with self.subTest(boot=failure, exit_code=exit_code), tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory)
                 bundle = scratch / "bundle"
                 bundle.mkdir()
@@ -292,12 +296,16 @@ class GuestWitnessTests(unittest.TestCase):
                     ]
 
                     def stop():
-                        guest.process.returncode = -9 if guest.stop.call_count == failure else 0
+                        failed = guest.stop.call_count == failure
+                        guest.process.returncode = exit_code if failed else 0
+                        return not failed
 
                     guest.stop.side_effect = stop
-                    with self.assertRaisesRegex(DataError, r"did not stop cleanly \(exit -9\)"):
+                    with self.assertRaisesRegex(DataError, error):
                         run(bundle, scratch, "fixture", verify_dismissal=True)
                     self.assertEqual(guest_class.call_count, failure)
+                    self.assertEqual(guest.stop.call_count, failure)
+                    self.assertEqual(guest.serial.read_bytes.call_count, failure - 1)
                     self.assertEqual(observe.call_count, failure - 1)
                     dismissal.assert_not_called()
 

@@ -106,9 +106,11 @@ def run(bundle: Path, scratch: Path, source: str, *, verify_dismissal: bool = Fa
                     operation_error.add_note(f"{label}: guest cleanup also failed: {cleanup_error}")
                 raise
             else:
-                guest.stop()
+                clean_stop = guest.stop()
             if guest.process.returncode != 0:
                 raise DataError(f"{label} did not stop cleanly (exit {guest.process.returncode})")
+            if not clean_stop:
+                raise DataError(f"{label} exited without an acknowledged QMP quit")
             final_serial = guest.serial.read_bytes()
             serial = final_serial.decode(errors="replace")
             require_healthy_serial(serial, f"in final serial for {label}")

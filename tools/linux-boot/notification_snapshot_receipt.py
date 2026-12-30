@@ -113,6 +113,15 @@ class PinnedNotificationData:
                 raise DataError("notification Data image identity changed")
 
 
+    @contextmanager
+    def read_stopped_tree(self):
+        """Read a copy from the verified Data file after its guest has stopped."""
+        self.verify()
+        expected_identity = os.fstat(self._stream.fileno())
+        with read_data_tree(self.image, expected_identity=expected_identity) as result:
+            yield result
+        self.verify()
+
 @contextmanager
 def pin_notification_data(image: Path, *, expected_template_sha256: str | None = None):
     """Hold the original image open across boot and reboot so its inode cannot be recycled."""
@@ -171,8 +180,7 @@ def observe(data: PinnedNotificationData, scope: NotificationScope, notification
     if type(notification_id) is not bytes or len(notification_id) != 16 or not any(notification_id):
         raise DataError("invalid notification fixture ID")
     reservation = scope.reservation()
-    data.verify()
-    with read_data_tree(data.image) as (tree, _, repairs):
+    with data.read_stopped_tree() as (tree, _, repairs):
         if repairs:
             raise DataError("notification Data readback requires an undamaged filesystem")
         namespace = tree / "profile-notifications-v1"
@@ -184,7 +192,6 @@ def observe(data: PinnedNotificationData, scope: NotificationScope, notification
             raise DataError("notification Profile or object reservation differs")
         revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
 
-    data.verify()
     return _record_observation(data, scope, notification_id, revision, generation, records)
 
 
@@ -215,8 +222,7 @@ _RESERVATION = re.compile(
 
 
 def _development_snapshots(data: PinnedNotificationData, count: int):
-    data.verify()
-    with read_data_tree(data.image) as (tree, _, repairs):
+    with data.read_stopped_tree() as (tree, _, repairs):
         if repairs:
             raise DataError("notification Data readback requires an undamaged filesystem")
         namespace = tree / "profile-notifications-v1"
@@ -241,7 +247,6 @@ def _development_snapshots(data: PinnedNotificationData, count: int):
             revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
             snapshots[(user, profile, principal)] = scope, revision, generation, records
 
-    data.verify()
     return snapshots
 
 
