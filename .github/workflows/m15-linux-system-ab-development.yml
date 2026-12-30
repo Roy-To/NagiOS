@@ -64,6 +64,7 @@ jobs:
           SUMS
 
       - name: Run the five-boot System and synthetic Data flow
+        id: ab_trial
         run: |
           set -euo pipefail
           python3 -B tools/linux-boot/run_system_ab_flow.py \
@@ -74,9 +75,12 @@ jobs:
           test -z "$(git -C "$RUNNER_TEMP/system-source-a" status --porcelain)"
 
       - name: Retain only the sanitized development result
+        if: ${{ !cancelled() && steps.ab_trial.outcome != 'skipped' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: m15-linux-system-ab-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/system-ab/result.json
+          path: |
+            ${{ runner.temp }}/system-ab/result.json
+            ${{ runner.temp }}/system-ab/run/failure.json
           if-no-files-found: error
           retention-days: 14
