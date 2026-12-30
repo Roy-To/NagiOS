@@ -324,6 +324,25 @@ class SystemABGuestTest(unittest.TestCase):
                 process.terminate.assert_called_once_with()
                 process.wait.assert_called_once_with(timeout=20)
 
+    def test_natural_exit_zero_before_requested_stop_prevents_health_confirmation(self):
+        directory = self.root / "natural-exit-zero"
+        process = Mock()
+        process.poll.side_effect = [None, None, 0]
+
+        def launch(*_args, **_kwargs):
+            (directory / "serial.log").write_text(
+                "nagi-init: devtmpfs mounted before service startup\n" + DESKTOP_READY + "\n",
+                encoding="utf-8",
+            )
+            return process
+
+        with patch("run_system_ab_guest.subprocess.Popen", side_effect=launch):
+            with self.assertRaisesRegex(RuntimeError, "exited before the requested stop") as caught:
+                observe_guest(self.plan, directory)
+        self.assertEqual(caught.exception.last_pid1_checkpoint, "devtmpfs-mounted")
+        process.terminate.assert_not_called()
+        process.wait.assert_not_called()
+
     def test_unsuccessful_exit_after_readiness_prevents_health_confirmation(self):
         for label, returncode, wait_results in (
             ("natural", 7, []),

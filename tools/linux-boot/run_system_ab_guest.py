@@ -133,17 +133,18 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> b
     raise failure
 
 
-def reap_guest(process: subprocess.Popen) -> int | None:
+def reap_guest(process: subprocess.Popen) -> tuple[int | None, bool]:
+    """Return the exit status and whether the runner initiated the stop."""
     exit_code = process.poll()
     if exit_code is not None:
-        return exit_code
+        return exit_code, False
     process.terminate()
     try:
-        return process.wait(timeout=20)
+        return process.wait(timeout=20), True
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=20)
-        return None
+        return None, True
 
 
 def private_file(name: str, flags: int) -> int:
@@ -176,12 +177,16 @@ def observe_guest(
             except (OSError, subprocess.SubprocessError) as cleanup:
                 failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
-        exit_code = reap_guest(process)
+        exit_code, requested_stop = reap_guest(process)
     stopped = serial.read_bytes()
     content = stopped.decode("utf-8", errors="replace")
     reject_startup_failure(content)
     if exit_code != 0:
         failure = GuestExitAfterReady("System trial QEMU did not exit successfully after readiness")
+        add_checkpoint(failure, content)
+        raise failure
+    if not requested_stop:
+        failure = GuestExitAfterReady("System trial QEMU exited before the requested stop")
         add_checkpoint(failure, content)
         raise failure
     if not stopped.startswith(observed):
