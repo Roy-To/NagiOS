@@ -2,6 +2,9 @@
 
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
@@ -699,6 +702,52 @@ class SettingsInputEvidenceTests(unittest.TestCase):
                     marker.write_bytes(record)
                     with self.assertRaisesRegex(DataError, "invalid Settings owner binding"):
                         profile_settings_from_tree(tree)
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
+        "ext4 host tools are required",
+    )
+    def test_settings_owner_reservation_matches_the_app_root_inode_on_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "tree"
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.CHOICES)
+            marker = snapshot.parent.parent / "app-root.v2"
+            record = marker.read_bytes().split(b"\n")
+            marker.unlink()
+            (marker.parent / "app-root").mkdir()
+            image = root / "data.raw"
+            subprocess.run(
+                ["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(tree), str(image), "8M"],
+                check=True, capture_output=True,
+            )
+            guest_profile = "/profile-settings-v1/profile_apps"
+
+            def debugfs(command, *, write=False):
+                flags = ["-w"] if write else []
+                return subprocess.run(
+                    ["debugfs", *flags, "-R", command, str(image)],
+                    check=True, capture_output=True, text=True,
+                ).stdout
+
+            listing = debugfs(f"stat {guest_profile}/app-root")
+            inode = int(re.search(r"^Inode: (\d+) ", listing).group(1))
+            for bound_inode in (inode, inode + 1, inode):
+                record[8] = f"{bound_inode:016x}".encode()
+                marker.write_bytes(b"\n".join(record))
+                debugfs(f"write {marker} {guest_profile}/app-root.v2", write=True)
+                if bound_inode == inode:
+                    choices = flow.read_profile_settings(image).choices
+                    self.assertEqual(choices, ProfileSettings(3, "ja-JP", True, "standard", "dark"))
+                else:
+                    with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
+                        flow.read_profile_settings(image)
+                debugfs(f"rm {guest_profile}/app-root.v2", write=True)
+            debugfs(f"rmdir {guest_profile}/app-root", write=True)
+            debugfs(f"write {marker} {guest_profile}/app-root.v2", write=True)
+            with self.assertRaisesRegex(DataError, "Settings owner app-root inode"):
+                flow.read_profile_settings(image)
 
     def test_settings_readback_rejects_mismatched_revisions_corruption_and_missing_owner_object(self):
         with tempfile.TemporaryDirectory() as directory:

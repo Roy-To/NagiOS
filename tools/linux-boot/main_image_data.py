@@ -441,6 +441,21 @@ def read_files_volume_id(image: Path) -> bytes:
     return filesystem_uuid
 
 
+def ext4_child_directories(image: Path, path: str) -> dict[str, int]:
+    listing = subprocess.run(
+        ["debugfs", "-R", f"ls -p {path}", str(image)],
+        check=True, capture_output=True, text=True,
+    )
+    if not listing.stdout.startswith("/"):
+        raise DataError("could not list Data image directory")
+    result = {}
+    for line in listing.stdout.splitlines():
+        entry = re.fullmatch(r"/([1-9][0-9]*)/04[0-7]{4}/[0-9]+/[0-9]+/([^/]+)//", line)
+        if entry and entry[2] not in (".", "..", ".nagi-files"):
+            result[entry[2]] = int(entry[1])
+    return result
+
+
 def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
     """Read the Files root identity and directory inodes from a fresh copy."""
     with tempfile.TemporaryDirectory(prefix="minagi-files-") as directory:
@@ -452,37 +467,23 @@ def read_files_inodes(image: Path, parents: tuple[str, ...]) -> FilesInodeView:
 
         filesystem_uuid = read_files_volume_id(scratch)
 
-        def directories(path: str) -> dict[str, int]:
-            listing = subprocess.run(
-                ["debugfs", "-R", f"ls -p {path}", str(scratch)],
-                check=True, capture_output=True, text=True,
-            )
-            if not listing.stdout.startswith("/"):
-                raise DataError("could not list Files fixture directory")
-            result = {}
-            for line in listing.stdout.splitlines():
-                entry = re.fullmatch(r"/([1-9][0-9]*)/04[0-7]{4}/[0-9]+/[0-9]+/([^/]+)//", line)
-                if entry and entry[2] not in (".", "..", ".nagi-files"):
-                    result[entry[2]] = int(entry[1])
-            return result
-
-        profiles = directories("/profile-files-v1")
+        profiles = ext4_child_directories(scratch, "/profile-files-v1")
         if len(profiles) != 1:
             raise DataError("Files inode readback requires exactly one development profile")
         profile = next(iter(profiles))
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
             raise DataError("unexpected Files fixture profile name")
         profile_dir = f"/profile-files-v1/{profile}"
-        root_inode = directories(profile_dir).get("root")
+        root_inode = ext4_child_directories(scratch, profile_dir).get("root")
         if root_inode is None:
             raise DataError("missing Files fixture root")
         root = f"{profile_dir}/root"
-        result = directories(root)
+        result = ext4_child_directories(scratch, root)
         for parent in parents:
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent) or parent not in result:
                 raise DataError("missing Files fixture parent")
             result.update({f"{parent}/{name}": inode
-                           for name, inode in directories(f"{root}/{parent}").items()})
+                           for name, inode in ext4_child_directories(scratch, f"{root}/{parent}").items()})
         return FilesInodeView((profile, profiles[profile], root_inode), result, filesystem_uuid)
 
 
@@ -508,10 +509,26 @@ class SettingsReadback:
 
 
 def read_profile_settings(image: Path) -> SettingsReadback:
-    with read_data_tree(image) as (tree, _fsck_code, fixed):
+    root_inode = None
+
+    def observe_app_root(copy: Path) -> None:
+        nonlocal root_inode
+        directory = "/profile-settings-v1"
+        profiles = ext4_child_directories(copy, directory)
+        if len(profiles) != 1:
+            raise DataError("Settings readback requires exactly one development profile")
+        profile = next(iter(profiles))
+        if not re.fullmatch(r"profile_[a-zA-Z0-9_-]{1,128}", profile):
+            raise DataError("invalid Settings owner binding")
+        root_inode = ext4_child_directories(copy, f"{directory}/{profile}").get("app-root")
+
+    with read_data_tree(image, validate_image=observe_app_root) as (tree, _fsck_code, fixed):
         if fixed:
             raise DataError("Settings readback requires undamaged Data")
-        return profile_settings_from_tree(tree)
+        observed = profile_settings_from_tree(tree)
+        if root_inode != int(observed.owner_binding[8], 16):
+            raise DataError("Settings owner app-root inode does not match its reservation")
+        return observed
 
 
 def profile_settings_from_tree(tree: Path) -> SettingsReadback:
