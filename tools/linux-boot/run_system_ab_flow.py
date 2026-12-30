@@ -89,20 +89,21 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
                 "trial": plan.attempt is not None,
                 "system_receipt_sha256": plan.bundle.receipt_digest,
             }
+            digest = witness_digest()
             if phase != "initial-a":
-                record["synthetic_witness_sha256"] = witness_digest()
+                record["synthetic_witness_sha256"] = digest
             boots.append(record)
             return health
 
         return update.run_boot(observe)
 
-    initial = boot("initial-a", "A", False)
-    # Use a host-created witness on the disposable image. This verifies media
-    # continuity independently of any application storage contract.
+    # Seed the disposable filesystem before the first guest can mount it.
     subprocess.run(
         ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
         cwd=output, check=True, capture_output=True, timeout=20,
     )
+    witness_digest()
+    initial = boot("initial-a", "A", False)
 
     update.stage_update(pair.b, pair.b_identity)
     trial = boot("unconfirmed-b", "B", True, commit_ready=False)

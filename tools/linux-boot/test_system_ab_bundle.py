@@ -13,7 +13,7 @@ from build_main_image import (
 )
 from build_system_ab_pair import build_pair, check_shared_system_packages, shared_app_inputs
 from main_image_evidence import BUNDLE_FILES, evidence
-from run_system_ab_flow import run_pair
+from run_system_ab_flow import WITNESS, WITNESS_PATH, run_pair
 from run_system_ab_guest import GuestStartupFailure, wait_for_ready
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
@@ -132,7 +132,24 @@ class SystemABBundleTest(unittest.TestCase):
                 return BootHealth(plan.bundle, plan.attempt)
             return None
 
-        with patch("run_system_ab_flow.observe_guest", side_effect=observe):
+        run_command = subprocess.run
+
+        def check_ext4_access(argv, *args, **kwargs):
+            if argv[:2] == ["debugfs", "-w"]:
+                self.assertFalse(seen, "host must seed Data before any guest runs")
+            return run_command(argv, *args, **kwargs)
+
+        def observe_seeded_data(plan, directory, *, commit_ready):
+            if not seen:
+                stored = run_command(
+                    ["debugfs", "-R", f"cat {WITNESS_PATH}", plan.data],
+                    check=True, capture_output=True,
+                )
+                self.assertEqual(stored.stdout, WITNESS)
+            return observe(plan, directory, commit_ready=commit_ready)
+
+        with patch("run_system_ab_flow.subprocess.run", side_effect=check_ext4_access), \
+                patch("run_system_ab_flow.observe_guest", side_effect=observe_seeded_data):
             receipt = run_pair(pair, self.root / "run")
         self.assertEqual(receipt["slots"], [slot for slot, _ in seen])
         self.assertEqual({data for _, data in seen}, {pair.data.resolve()})
