@@ -17,7 +17,8 @@ const MOUNT_PATH: &str = "/system";
 const DEVICE_MAPPER_CONTROL: &str = "/dev/mapper/control";
 const DEVICE_MAPPER_NAME: &[u8] = b"nagi-release-system";
 
-#[cfg(not(nagi_release_build))]
+#[cfg(any(nagi_dev_local_ai, test))]
+#[cfg_attr(not(nagi_dev_local_ai), allow(dead_code))]
 pub(in crate::linux_init) mod development_model;
 const PRODUCT_KEY: &[u8; 32] = include_bytes!("../../../../release/linux-0.1/public/ed25519.raw");
 
@@ -191,6 +192,8 @@ pub(in crate::linux_init) struct SystemMount {
     root: File,
     _mount: MountGuard,
     _mapping: Mapping,
+    #[cfg(any(nagi_dev_local_ai, test))]
+    metadata: VerifiedSystemBootMetadata,
 }
 
 impl SystemMount {
@@ -338,6 +341,8 @@ pub(in crate::linux_init) fn verify_and_mount(
         root: mounted,
         _mount: guard,
         _mapping: mapping,
+        #[cfg(any(nagi_dev_local_ai, test))]
+        metadata,
     })
 }
 

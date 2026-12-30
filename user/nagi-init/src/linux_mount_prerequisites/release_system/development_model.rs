@@ -1,11 +1,14 @@
 //! Separate read-only model mount for the development boot path.
 
-use super::{disk_has_required_geometry, mount_id, open_read, Mapping, MountGuard, MOUNT_FLAGS};
+use super::{
+    disk_has_required_geometry, mount_id, open_read, Mapping, MountGuard, SystemMount, MOUNT_FLAGS,
+};
 use nagi_system_service_launch::{DevelopmentModelWorker, VerifiedDevelopmentModelMedia};
 use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
+use std::io::Read;
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
@@ -15,6 +18,45 @@ const MOUNT_PATH: &str = "/nagi-model";
 const MOUNT_TARGET: &CStr = c"/nagi-model";
 // The fixed #1504 worker pair is below 7 MiB. Bound the staging allocation.
 const MAX_WORKER_BYTES: u64 = 16 * 1024 * 1024;
+
+const SIGNED_DESCRIPTOR: &str = "/nagi-development-model-media.signed";
+const MODEL_DISK: &str = "/dev/vdc";
+const SELECTED_GENERATION: u64 = 1;
+const MAX_SIGNED_DESCRIPTOR: u64 = 4096 + 64;
+
+/// The one-shot development image binds its medium to the already authenticated
+/// and mounted System. The same throwaway boot signer uses a separate model
+/// descriptor domain. The runtime accepts neither a key nor a disk path from Home.
+pub(in crate::linux_init) fn mount_from_boot(
+    system: &SystemMount,
+    key: &[u8; 32],
+) -> Result<DevelopmentModelMount, &'static str> {
+    let descriptor = open_read(SIGNED_DESCRIPTOR).map_err(|_| "model_descriptor_unavailable")?;
+    let bytes = read_descriptor(descriptor)?;
+    let descriptor = VerifiedDevelopmentModelMedia::verify(
+        &bytes,
+        key,
+        system.metadata.image_sha256(),
+        SELECTED_GENERATION,
+    )
+    .map_err(|_| "model_descriptor_rejected")?;
+    let disk = open_read(MODEL_DISK).map_err(|_| "model_disk_unavailable")?;
+    DevelopmentModelMount::mount(disk, descriptor)
+}
+
+fn read_descriptor(file: File) -> Result<Vec<u8>, &'static str> {
+    if !file.metadata().is_ok_and(|info| info.is_file()) {
+        return Err("model_descriptor_unavailable");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SIGNED_DESCRIPTOR + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "model_descriptor_unavailable")?;
+    if bytes.len() as u64 > MAX_SIGNED_DESCRIPTOR {
+        return Err("model_descriptor_too_large");
+    }
+    Ok(bytes)
+}
 
 pub(in crate::linux_init) struct DevelopmentModelMount {
     // Close the root, unmount, remove the mapping, then release the source device.
@@ -276,6 +318,20 @@ mod tests {
             verify_payload(&file, 3, "", |_| {}),
             Err("model_payload_digest_mismatch")
         );
+    }
+
+    #[test]
+    fn descriptor_read_rejects_nonfiles_and_bytes_past_the_limit() {
+        assert_eq!(
+            read_descriptor(open_read("/dev/null").unwrap()),
+            Err("model_descriptor_unavailable")
+        );
+        let file = File::from(
+            rustix::fs::memfd_create(c"model-descriptor-test", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap(),
+        );
+        file.set_len(MAX_SIGNED_DESCRIPTOR + 1).unwrap();
+        assert_eq!(read_descriptor(file), Err("model_descriptor_too_large"));
     }
 
     #[test]

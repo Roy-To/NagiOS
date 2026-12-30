@@ -63,6 +63,10 @@ impl VerifiedSystemBootMetadata {
         Ok(Self(record))
     }
 
+    pub fn image_sha256(&self) -> &str {
+        &self.0.system.sha256
+    }
+
     pub fn image_size_bytes(&self) -> u64 {
         self.0.system.size_bytes
     }
@@ -168,6 +172,7 @@ mod tests {
         let file = envelope(&payload(), DOMAIN, &signer);
         let verified =
             VerifiedSystemBootMetadata::verify(&file, signer.verifying_key().as_bytes()).unwrap();
+        assert_eq!(verified.image_sha256(), "b".repeat(64));
         assert_eq!(verified.image_size_bytes(), 16912384);
         assert_eq!(verified.sectors(), 32768);
         assert_eq!(

@@ -35,8 +35,7 @@ pub(super) use release_data::{
     mount_verified_selection as mount_release_data, report_failure as report_data_failure,
     ReleaseDataMountOwner,
 };
-#[cfg(not(nagi_release_build))]
-#[allow(unused_imports)]
+#[cfg(any(nagi_dev_local_ai, test))]
 pub(super) use release_system::development_model;
 #[cfg(nagi_release_build)]
 pub(super) use release_system::{

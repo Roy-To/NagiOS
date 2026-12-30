@@ -693,6 +693,20 @@ pub(crate) fn run() -> ExitCode {
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
+        nagi_dev_local_ai,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    match linux_boot_package_inputs::boot_catalog_public_key().and_then(|key| {
+        linux_mount_prerequisites::development_model::mount_from_boot(&_system_mount, key)
+    }) {
+        Ok(mount) => backend.development_model_mount = Some(mount),
+        Err(reason) => pid1_log!("NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason={reason}"),
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
         linux_boot_identity_runtime,
         linux_task24_initial_login_runtime,
         feature = "system-service-readiness",
@@ -4205,14 +4219,14 @@ mod linux_x86_64_process {
         channel: std::os::unix::net::UnixStream,
         model: File,
         length: NonZeroU64,
-        #[cfg(not(nagi_release_build))]
+        #[cfg(any(nagi_dev_local_ai, test))]
         media: Option<
             std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelPayloads>,
         >,
     }
 
     impl LocalAiWorkerFiles {
-        #[cfg(not(nagi_release_build))]
+        #[cfg(any(nagi_dev_local_ai, test))]
         #[allow(dead_code)] // The development boot owner supplies this from the verified mount.
         pub(super) fn from_verified_media(
             media: std::sync::Arc<
@@ -4251,7 +4265,7 @@ mod linux_x86_64_process {
                     channel,
                     model,
                     length,
-                    #[cfg(not(nagi_release_build))]
+                    #[cfg(any(nagi_dev_local_ai, test))]
                     media: None,
                 },
                 owner,
@@ -8942,9 +8956,9 @@ mod linux_x86_64_process {
                     "local AI requires its dedicated identity, private root and fixed descriptors",
                 ));
             }
-            #[cfg(not(nagi_release_build))]
+            #[cfg(any(nagi_dev_local_ai, test))]
             let local_ai_media = local_ai.and_then(|files| files.media.as_ref());
-            #[cfg(not(nagi_release_build))]
+            #[cfg(any(nagi_dev_local_ai, test))]
             if let Some(media) = local_ai_media {
                 if media.executable() != executable.bytes() {
                     return Err(io::Error::new(
@@ -8953,14 +8967,14 @@ mod linux_x86_64_process {
                     ));
                 }
             }
-            #[cfg(all(not(nagi_release_build), not(test)))]
+            #[cfg(all(nagi_dev_local_ai, not(test)))]
             if local_ai.is_some() && local_ai_media.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "local AI worker requires verified development media",
                 ));
             }
-            #[cfg(all(nagi_release_build, not(test)))]
+            #[cfg(not(any(nagi_dev_local_ai, test)))]
             if local_ai.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -9300,7 +9314,7 @@ mod linux_x86_64_process {
                             Err(error) => (spawned, None, Some(error)),
                         };
                     let ticket = ticket_reservation.bind_owned(ticket_spawn);
-                    #[cfg(not(nagi_release_build))]
+                    #[cfg(any(nagi_dev_local_ai, test))]
                     let ticket = {
                         let mut ticket = ticket;
                         if let Some(media) = local_ai_media {
@@ -11650,6 +11664,15 @@ struct UnconnectedBackend {
     release_identity_data: Option<ReleaseIdentityData>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
     release_system_root: Option<std::fs::File>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_dev_local_ai,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    development_model_mount:
+        Option<linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     /// Why nobody can sign in, until the login screen takes over the display.
     #[cfg(all(
         target_os = "linux",
@@ -11696,6 +11719,14 @@ impl UnconnectedBackend {
             release_identity_data: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_release_build))]
             release_system_root: None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                nagi_dev_local_ai,
+                nagi_release_build,
+                not(linux_dev_preview_smoke)
+            ))]
+            development_model_mount: None,
             #[cfg(all(
                 target_os = "linux",
                 target_arch = "x86_64",
