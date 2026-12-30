@@ -355,13 +355,20 @@ def run_recording(bundle, output, identity):
             require_original_data(inode, data)
             guest = DevelopmentGuest(bundle, output, 1)
             result["guest_started"] = True
+            capture_completed = False
             try:
                 boot_media = require_boot_disks(query_block_devices(guest.socket), bundle, output)
                 require_original_data(inode, data)
                 result["boot_media"] = boot_media
                 record_home(guest, flow, output)
+                capture_completed = True
             finally:
-                guest.stop()
+                try:
+                    guest.stop()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as cleanup_error:
+                    result["guest_cleanup_error_type"] = type(cleanup_error).__name__
+                    if capture_completed:
+                        raise
             result["qemu_returncode"] = guest.process.returncode
             if guest.process.returncode != 0:
                 raise ValueError("QEMU did not exit successfully after the recording")

@@ -277,6 +277,37 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertFalse((output / "data.raw").exists())
         self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
+    def test_recording_keeps_the_primary_error_when_cleanup_also_fails(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        for capture_failed in (True, False):
+            with self.subTest(capture_failed=capture_failed):
+                output = self.bundle / str(capture_failed)
+                with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+                    local_ai, "DevelopmentGuest",
+                ) as guest, patch.object(
+                    local_ai, "query_block_devices",
+                ), patch.object(
+                    local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+                ), patch.object(
+                    local_ai, "record_home",
+                    side_effect=ValueError("synthetic capture failure") if capture_failed else None,
+                ), patch.object(local_ai, "inspect_recording") as inspect:
+                    guest.return_value.stop.side_effect = OSError("synthetic cleanup failure")
+                    result = local_ai.run_recording(self.bundle, output, identity)
+
+                guest.return_value.stop.assert_called_once()
+                inspect.assert_not_called()
+                self.assertFalse(result["observations_complete"])
+                self.assertEqual(result["error"], "synthetic capture failure" if capture_failed
+                                 else "synthetic cleanup failure")
+                self.assertEqual(result["guest_cleanup_error_type"], "OSError")
+                self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
     def test_recording_rejects_same_bytes_on_a_different_data_inode(self):
         identity = self.check()
         env = {
