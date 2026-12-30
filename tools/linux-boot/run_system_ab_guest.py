@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 
-from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_READY, qemu_argv
+from run_main_image_flow import DESKTOP_READY, FAILURE_MARKERS, REGISTRATION_READY, qemu_argv, qmp_command
 from system_ab_trial_boot import READBACK_PREFIX, ProjectedTrialBoot
 from system_ab_update import BootHealth, BootPlan
 
@@ -58,8 +58,6 @@ class GuestReadinessTimeout(TimeoutError):
 
 def guest_argv(plan: BootPlan) -> list[str]:
     argv = qemu_argv(plan.system)
-    qmp = argv.index("-qmp")
-    del argv[qmp:qmp + 2]
     data_drive = argv.index("if=none,file=data.raw,format=raw,id=datadisk")
     data = str(plan.data).replace(",", ",,")
     argv[data_drive] = f"if=none,file={data},format=raw,id=datadisk"
@@ -133,18 +131,29 @@ def wait_for_ready(process: subprocess.Popen, serial: Path, timeout: float) -> b
     raise failure
 
 
-def reap_guest(process: subprocess.Popen) -> tuple[int | None, bool]:
-    """Return the exit status and whether the runner initiated the stop."""
+def reap_guest(process: subprocess.Popen) -> int | None:
     exit_code = process.poll()
     if exit_code is not None:
-        return exit_code, False
+        return exit_code
     process.terminate()
     try:
-        return process.wait(timeout=20), True
+        return process.wait(timeout=20)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=20)
-        return None, True
+        return None
+
+
+def stop_ready_guest(process: subprocess.Popen, socket: Path) -> tuple[int | None, bool]:
+    """Require a QMP quit response before a successful exit can establish health."""
+    exit_code = process.poll()
+    if exit_code is not None:
+        return exit_code, False
+    try:
+        qmp_command(socket, "quit", 5)
+        return process.wait(timeout=20), True
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return reap_guest(process), False
 
 
 def private_file(name: str, flags: int) -> int:
@@ -177,7 +186,7 @@ def observe_guest(
             except (OSError, subprocess.SubprocessError) as cleanup:
                 failure.add_note(f"QEMU cleanup failed ({type(cleanup).__name__})")
             raise
-        exit_code, requested_stop = reap_guest(process)
+        exit_code, quit_acknowledged = stop_ready_guest(process, directory / "qmp.sock")
     stopped = serial.read_bytes()
     content = stopped.decode("utf-8", errors="replace")
     reject_startup_failure(content)
@@ -185,8 +194,8 @@ def observe_guest(
         failure = GuestExitAfterReady("System trial QEMU did not exit successfully after readiness")
         add_checkpoint(failure, content)
         raise failure
-    if not requested_stop:
-        failure = GuestExitAfterReady("System trial QEMU exited before the requested stop")
+    if not quit_acknowledged:
+        failure = GuestExitAfterReady("System trial QEMU did not acknowledge the requested stop")
         add_checkpoint(failure, content)
         raise failure
     if not stopped.startswith(observed):
