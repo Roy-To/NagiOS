@@ -113,54 +113,71 @@ fn run_sample(executable: &[u8], store: &Path, enable_intent: bool) -> Result<()
     let user = accounts
         .authenticate(b"fixture", fixture_account_input.as_bytes())
         .expect("fixture session");
-    registry
-        .record_decision(&user, app_id, DECLARED.as_bytes(), GrantDecision::Allow)
-        .expect("fixture consent");
-
-    let placement = LaunchPlacement {
-        app_session_id: AppSessionId(1),
-        node_id: NodeId(1),
-        workspace_id: None,
-    };
-    registry
-        .check_launch(app_id, placement)
-        .expect("launch precheck");
     let installed_entry = installer.package_path(&installed)?.join(ENTRY);
     assert_eq!(std::fs::read(&installed_entry)?, verified.executable);
     let mut command = Command::new(installed_entry);
     if greeting_opted_in {
         command.arg("--intent");
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let pid = child.id();
-    let record = registry
-        .record_launch(pid, app_id, placement)
-        .expect("live launch");
-    assert_eq!(
-        registry.check_grant(app_id, record.app_session_id, DECLARED.as_bytes()),
-        GrantCheck::Granted
-    );
-    assert_eq!(
-        registry.check_grant(app_id, record.app_session_id, UNDECLARED),
-        GrantCheck::NotDeclared
-    );
-    child.stdin.take().expect("sample input").write_all(b"\n")?;
-    let output = child.wait_with_output()?;
-    assert!(output.status.success(), "sample exit {}", output.status);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let greeting = format!("Hello Nagi SDK {}", app_id.0);
     let expected = if enable_intent {
         format!("{greeting} with public intent")
     } else {
         greeting
     };
-    assert_eq!(String::from_utf8(output.stdout)?.trim_end(), expected);
-    assert_eq!(registry.record_exit(pid), Some(record));
-    assert_eq!(
-        registry.check_grant(app_id, record.app_session_id, DECLARED.as_bytes()),
-        GrantCheck::NotLive
-    );
+    // The replacement process gets a fresh Host registry session. The
+    // prior session's one-time answer must not carry over to this launch.
+    for session_id in [AppSessionId(1), AppSessionId(2)] {
+        let placement = LaunchPlacement {
+            app_session_id: session_id,
+            node_id: NodeId(1),
+            workspace_id: None,
+        };
+        registry
+            .check_launch(app_id, placement)
+            .expect("launch precheck");
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        let record = registry
+            .record_launch(pid, app_id, placement)
+            .expect("live launch");
+        assert_eq!(
+            registry.check_grant(app_id, session_id, DECLARED.as_bytes()),
+            GrantCheck::ConsentRequired
+        );
+        assert_eq!(
+            registry.request_consent(app_id, session_id, UNDECLARED),
+            Err(GrantCheck::NotDeclared)
+        );
+        assert_eq!(registry.next_consent_request(), None);
+        if session_id == AppSessionId(1) {
+            let request = registry
+                .request_consent(app_id, session_id, DECLARED.as_bytes())
+                .expect("declared capability requests consent");
+            assert_eq!(registry.next_consent_request(), Some(request));
+            registry
+                .resolve_consent(&user, &request, Some(GrantDecision::AllowOnce(session_id)))
+                .expect("fixture consents to this launch");
+            assert_eq!(registry.next_consent_request(), None);
+            assert_eq!(
+                registry.check_grant(app_id, session_id, DECLARED.as_bytes()),
+                GrantCheck::Granted
+            );
+            assert_eq!(
+                registry.check_grant(app_id, session_id, UNDECLARED),
+                GrantCheck::NotDeclared
+            );
+        }
+        child.stdin.take().expect("sample input").write_all(b"\n")?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "sample exit {}", output.status);
+        assert_eq!(String::from_utf8(output.stdout)?.trim_end(), expected);
+        assert_eq!(registry.record_exit(pid), Some(record));
+        assert_eq!(
+            registry.check_grant(app_id, session_id, DECLARED.as_bytes()),
+            GrantCheck::NotLive
+        );
+    }
     Ok(())
 }
