@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import DEFAULT, Mock, patch
 
+from main_image_data import DataError
 from main_image_evidence import INPUT_ACCEPTANCE_APPS, REQUIRED_CRITERIA
 from package_inventory_observation import SDK_SAMPLE_ID
 from pinned_candidate_receipt import begin, complete
@@ -522,6 +523,57 @@ class PinnedReceiptTests(unittest.TestCase):
                         mocked["Guest"].assert_not_called()
                     else:
                         guest.stop.assert_called_once_with()
+
+    def test_sdk_sample_rejects_a_different_file_opened_for_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            "run_sdk_sample", Guest=DEFAULT, Flow=DEFAULT, evidence=DEFAULT,
+        ) as mocked:
+            bundle = Path(tmp)
+            data = b"synthetic SDK Data template"
+            executable = "c" * 64
+            (bundle / "system.raw").write_bytes(b"synthetic SDK System image")
+            (bundle / "data-template.raw").write_bytes(data)
+            (bundle / "build.json").write_text(json.dumps({
+                "sdk_sample": True, "sdk_sample_executable_sha256": executable,
+            }))
+            key = bundle / "key"
+            key.write_bytes(bytes(32))
+            data_path = bundle / "data.raw"
+            other = bundle / "other-data.raw"
+            other.write_bytes(data)
+            real_open = Path.open
+            data_opens = 0
+
+            def open_fixture(path, *args, **kwargs):
+                nonlocal data_opens
+                if path == data_path:
+                    data_opens += 1
+                    if data_opens == 2:
+                        return real_open(other, *args, **kwargs)
+                return real_open(path, *args, **kwargs)
+
+            mocked["evidence"].return_value = {"artifacts": {
+                "data-template.raw": hashlib.sha256(data).hexdigest(),
+            }}
+            guest = mocked["Guest"].return_value
+            guest.process.poll.return_value = None
+            guest.boot_media.return_value = ["system", "data"]
+            guest.stop.return_value = True
+            guest.serial = bundle / "serial.log"
+            guest.serial.write_text(
+                f"{MARKER} generation=8 executable_sha256={executable}"
+                " no_undeclared_grant=true retired=true\n",
+            )
+            with (
+                patch.object(Path, "open", open_fixture),
+                patch("main_image_data.subprocess.run",
+                      side_effect=AssertionError("unexpected offline inventory inspection")) as inspect,
+            ):
+                with self.assertRaisesRegex(DataError, "the original Data copy was replaced"):
+                    run_sdk_sample(bundle, bundle, "1" * 40, key, bundle / "tool")
+            self.assertEqual(data_opens, 2)
+            guest.stop.assert_called_once_with()
+            inspect.assert_not_called()
 
     def test_sdk_sample_binds_system_image_to_boot_and_inventory(self):
         data = b"synthetic SDK Data template"

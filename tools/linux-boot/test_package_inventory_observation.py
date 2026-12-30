@@ -55,8 +55,9 @@ class PackageInventoryObservationTests(unittest.TestCase):
             packages = {app: f"synthetic {app} package".encode() for app in (*BASE_APPS, "home")}
 
             @contextmanager
-            def extracted(image, *, validate_image):
+            def extracted(image, *, validate_image, expected_identity):
                 self.assertEqual(image, data)
+                self.assertIsNone(expected_identity)
                 self.assertEqual(validate_image.__name__, "require_guest_package_store")
                 yield tree, 0, []
 
