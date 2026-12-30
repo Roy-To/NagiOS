@@ -13,6 +13,10 @@ from run_main_image_scenarios import debugfs
 from test_run_main_audit_checks import profile_record
 
 
+def paragraph(text):
+    return b"<!--nagi:block-id=0000000000000002-->\n" + text.encode("ascii") + b"\n"
+
+
 @unittest.skipUnless(
     all(shutil.which(tool) for tool in ("mke2fs", "e2fsck", "debugfs")),
     "requires ext4 host tools",
@@ -27,9 +31,16 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.files = self.tree / self.relative_root
         self.files.mkdir(parents=True)
         (self.files / DIRECTORY).mkdir()
-        (self.files.parent / "files-root.v2").write_bytes(b"fixture reservation")
+        self.files_reservation = self.files.parent / "files-root.v2"
+        self.files_reservation.write_text(
+            "NAGI-FILES-PROFILE-2\n0000000000000001\nprofile_fixture\nprincipal_fixture\n"
+            "000000000000000a\n" + "1" * 64 + "\n", encoding="ascii")
+        self.files_reservation.chmod(0o600)
         self.notes = self.tree / "profile-notes-v1/profile_fixture/objects"
         self.notes.mkdir(parents=True)
+        self.note_directories = (self.notes, self.notes.parent, self.notes.parent.parent)
+        for directory in self.note_directories:
+            directory.chmod(0o700)
         self.index_name = "0123456789abcdef"
         self.reservation = self.notes.parent / "reservation.v1"
         self.reservation.write_text(
@@ -38,8 +49,8 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.reservation.chmod(0o600)
         self.marker = self.notes / ".notes-index-initialized-v1"
         self.marker.write_text(self.index_name, encoding="ascii")
-        self.save_notes(profile_record(1, 1, NOTE_TITLE, b"draft"),
-                        profile_record(1, 2, NOTE_TITLE, NOTE_BODY.encode()))
+        self.save_notes(profile_record(1, 1, NOTE_TITLE, paragraph("draft")),
+                        profile_record(1, 2, NOTE_TITLE, paragraph(NOTE_BODY)))
         self.source = self.scratch / "original.raw"
         self.output = self.scratch / "seeded.raw"
 
@@ -55,13 +66,19 @@ class HomeSearchFixtureTest(unittest.TestCase):
         )
         folder = f"/{self.relative_root}/{DIRECTORY}"
         commands = [f"sif {folder} uid 1101", f"sif {folder} gid 1201"]
-        if self.reservation.exists():
-            reservation = self.reservation.relative_to(self.tree)
-            commands.append(f"sif /{reservation} uid 0")
+        for protected in (*self.note_directories, self.reservation, self.files_reservation):
+            if protected.exists():
+                commands.append(f"sif /{protected.relative_to(self.tree)} uid 0")
         debugfs(self.source, *commands, write=True)
 
     def digest(self):
         return hashlib.sha256(self.source.read_bytes()).digest()
+
+    def test_positive_index_matches_the_rust_notes_store_writer(self):
+        # Real ProfileNotesObjectStore::commit created the two revisions.
+        expected = "40367518b8b2baf94b7255ccf61a972dbeed2973892a1a80623c5a3e09e9d45e"
+        snapshot = (self.notes / self.index_name).read_bytes()
+        self.assertEqual(hashlib.sha256(snapshot[SNAPSHOT_HEADER.size:]).hexdigest(), expected)
 
     def test_adds_both_witnesses_without_changing_input_or_owner_record(self):
         self.image()
@@ -83,7 +100,8 @@ class HomeSearchFixtureTest(unittest.TestCase):
                 self.assertRegex(stat, r"User:\s+1101\s+Group:\s+1201\b")
                 attributes = debugfs(self.output, f"ea_list /{self.relative_root}/{path}")
                 self.assertNotIn("trusted.nagi.files.identity", attributes)
-            self.assertEqual((files.parent / "files-root.v2").read_bytes(), b"fixture reservation")
+            self.assertEqual((files.parent / "files-root.v2").read_bytes(),
+                             self.files_reservation.read_bytes())
 
     def test_rejects_a_nonempty_folder_before_writing_a_seeded_copy(self):
         (self.files / DIRECTORY / "existing.txt").write_bytes(b"preserve")
@@ -127,16 +145,16 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_rejects_note_found_only_in_an_older_revision(self):
-        self.save_notes(profile_record(1, 1, NOTE_TITLE, NOTE_BODY.encode()),
-                        profile_record(1, 2, NOTE_TITLE, b"changed"))
+        self.save_notes(profile_record(1, 1, NOTE_TITLE, paragraph(NOTE_BODY)),
+                        profile_record(1, 2, NOTE_TITLE, paragraph("changed")))
         self.image()
         with self.assertRaisesRegex(DataError, "one live Notes fixture"):
             seed_home_search_files(self.source, self.output)
         self.assertFalse(self.output.exists())
 
     def test_rejects_duplicate_live_witnesses(self):
-        self.save_notes(profile_record(1, 1, NOTE_TITLE, NOTE_BODY.encode()),
-                        profile_record(2, 1, NOTE_TITLE, NOTE_BODY.encode()))
+        self.save_notes(profile_record(1, 1, NOTE_TITLE, paragraph(NOTE_BODY)),
+                        profile_record(2, 1, NOTE_TITLE, paragraph(NOTE_BODY)))
         self.image()
         with self.assertRaisesRegex(DataError, "one live Notes fixture"):
             seed_home_search_files(self.source, self.output)
@@ -163,6 +181,35 @@ class HomeSearchFixtureTest(unittest.TestCase):
         self.reservation.write_text(reservation.replace("profile_fixture", "profile_other"))
         self.image()
         with self.assertRaisesRegex(DataError, "same-profile Notes owner reservation"):
+            seed_home_search_files(self.source, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_notes_scope_that_differs_from_the_files_owner(self):
+        exact = self.reservation.read_text()
+        for original, foreign in (
+            ("0000000000000001", "0000000000000002"),
+            ("principal_fixture", "principal_other"),
+        ):
+            with self.subTest(field=original):
+                self.reservation.write_text(exact.replace(original, foreign))
+                self.image()
+                with self.assertRaisesRegex(DataError, "Files and Notes owner scope"):
+                    seed_home_search_files(self.source, self.output)
+                self.assertFalse(self.output.exists())
+
+    def test_rejects_a_notes_directory_with_public_permissions(self):
+        self.notes.chmod(0o755)
+        self.image()
+        with self.assertRaisesRegex(DataError, "private Notes directory"):
+            seed_home_search_files(self.source, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_a_hard_linked_notes_reservation(self):
+        self.image()
+        reservation = self.reservation.relative_to(self.tree)
+        debugfs(self.source, f"ln /{reservation} /{reservation}.alias",
+                f"sif /{reservation} links_count 2", write=True)
+        with self.assertRaisesRegex(DataError, "single-link Notes owner reservation"):
             seed_home_search_files(self.source, self.output)
         self.assertFalse(self.output.exists())
 

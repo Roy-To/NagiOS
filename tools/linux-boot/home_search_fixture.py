@@ -44,21 +44,44 @@ def image_file(image, path):
     ).stdout
 
 
-def require_notes_witness(image, profile):
-    root = f"/profile-notes-v1/{profile}"
-    root_entries = directory_entries(image, root)
-    reservation = root_entries.get("reservation.v1")
-    objects_entry = root_entries.get("objects")
-    if (reservation is None or reservation[:2] != ("100600", "0")
-            or objects_entry is None or not objects_entry[0].startswith("04")):
-        raise DataError("missing same-profile Notes owner reservation")
-    identity = re.fullmatch(
-        rb"NAGI-NOTES-PROFILE-2\n([0-9a-f]{16})\n" + re.escape(profile.encode("ascii"))
-        + rb"\n[A-Za-z0-9_.:-]{1,128}\n([0-9a-f]{16})\n",
-        image_file(image, f"{root}/reservation.v1"),
+def owner_record(image, directory, name, label):
+    entry = directory_entries(image, directory).get(name)
+    path = f"{directory}/{name}"
+    if entry is None or entry[:2] != ("100600", "0"):
+        raise DataError(f"missing private {label} owner reservation")
+    if re.search(r"^Links:\s+1\s+Blockcount:", debugfs(image, f"stat {path}"), re.M) is None:
+        raise DataError(f"expected single-link {label} owner reservation")
+    return image_file(image, path)
+
+
+def require_notes_witness(image, file_root, profile):
+    # Compare the scope recorded by the two owners, not just the directory name.
+    scope = (rb"([0-9a-f]{16})\n" + re.escape(profile.encode("ascii"))
+             + rb"\n([A-Za-z0-9_.:-]{1,128})\n")
+    files = re.fullmatch(
+        rb"NAGI-FILES-PROFILE-2\n" + scope + rb"[0-9a-f]{16}\n[0-9a-f]{64}\n",
+        owner_record(image, file_root.rsplit("/", 1)[0], "files-root.v2", "Files"),
     )
-    if identity is None or any(int(value, 16) == 0 for value in identity.groups()):
+    if files is None:
+        raise DataError("invalid Files owner reservation")
+
+    root = f"/profile-notes-v1/{profile}"
+    notes_parent = directory_entries(image, "/").get("profile-notes-v1")
+    notes_profile = directory_entries(image, "/profile-notes-v1")
+    if set(notes_profile) - {".", ".."} != {profile}:
+        raise DataError("expected one same-profile Notes root")
+    objects_entry = directory_entries(image, root).get("objects")
+    if any(entry is None or entry[:2] != ("040700", "0")
+           for entry in (notes_parent, notes_profile.get(profile), objects_entry)):
+        raise DataError("expected a private Notes directory")
+    identity = re.fullmatch(
+        rb"NAGI-NOTES-PROFILE-2\n" + scope + rb"([0-9a-f]{16})\n",
+        owner_record(image, root, "reservation.v1", "Notes"),
+    )
+    if identity is None or int(identity[1], 16) == 0 or int(identity[3], 16) == 0:
         raise DataError("invalid same-profile Notes owner reservation")
+    if files.groups() != identity.groups()[:2]:
+        raise DataError("Files and Notes owner scope differs")
 
     objects = f"{root}/objects"
     entries = directory_entries(image, objects)
@@ -66,7 +89,7 @@ def require_notes_witness(image, profile):
     if marker is None or not marker[0].startswith("10"):
         raise DataError("missing same-profile Notes index marker")
     object_name = image_file(image, f"{objects}/{NOTES_INDEX_MARKER}")
-    if object_name != identity[2]:
+    if object_name != identity[3]:
         raise DataError("same-profile Notes index marker differs from its reservation")
     name = object_name.decode("ascii")
     index = entries.get(name)
@@ -75,7 +98,8 @@ def require_notes_witness(image, profile):
     snapshot = image_file(image, f"{objects}/{name}")
     if not snapshot.startswith(SNAPSHOT_MAGIC):
         raise DataError("invalid same-profile Notes snapshot envelope")
-    # parse_notes validates and returns each object's revisions in owner order.
+    # Readback checks the saved records and digests. Guest acceptance must
+    # still open the store through the real Notes app and owner.
     latest = dict(parse_notes(snapshot))
     live = [note for note in latest.values() if not note.deleted]
     if len(live) != 1 or (live[0].title, live[0].body) != (NOTE_TITLE, NOTE_BODY):
@@ -104,10 +128,7 @@ def seed_home_search_files(source: Path, output: Path) -> None:
         if not re.fullmatch(r"/profile-files-v1/profile_[A-Za-z0-9_-]{1,128}/root", root):
             raise DataError("invalid Home search Files fixture root")
         profile = root.rsplit("/", 2)[1]
-        profiles = directory_entries(staged, "/profile-notes-v1")
-        if set(profiles) - {".", ".."} != {profile} or not profiles[profile][0].startswith("04"):
-            raise DataError("expected one same-profile Notes root")
-        require_notes_witness(staged, profile)
+        require_notes_witness(staged, root, profile)
         root_items = directory_entries(staged, root)
         folder = root_items.get(DIRECTORY)
         if (folder is None or not folder[0].startswith("04")
