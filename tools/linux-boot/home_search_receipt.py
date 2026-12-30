@@ -12,7 +12,7 @@ import subprocess
 from home_search_destinations import (
     FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
 )
-from home_search_frames import SEARCH_STATES, fixture_row_targets, search_state_visible
+from home_search_frames import SEARCH_STATES, fixture_row_targets, isolation_search_visible, search_state_visible
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
@@ -161,6 +161,23 @@ def verify_search_state_captures(directory, reported, locale, opened):
     return digests
 
 
+def verify_profile_search_captures(directory, reported, locale, opened):
+    cases = {"a_own": ("a", "a"), "b_own": ("b", "b"),
+             "a_sees_b": ("a", "b"), "b_sees_a": ("b", "a")}
+    if not isinstance(reported, dict) or set(reported) != set(cases):
+        raise ValueError("expected Home Search digests for all four profile searches")
+    digests = {}
+    for phase, (current, queried) in cases.items():
+        frame = read_separate_capture(directory / f"{phase}.ppm", f"{phase} profile search", opened)
+        if not isolation_search_visible(frame, locale, current, queried):
+            raise ValueError(f"{phase} capture does not show the expected profile search results")
+        digest = hashlib.sha256(frame).hexdigest()
+        if digest != reported[phase]:
+            raise ValueError(f"{phase} profile search capture digest differs from the run report")
+        digests[phase] = digest
+    return digests
+
+
 def verify_pre_click_captures(paths, reported, locale, opened):
     if not isinstance(reported, dict) or set(reported) != set(FIXTURE_DESTINATIONS):
         raise ValueError("expected Home Search pre-click digests for all three targets")
@@ -210,6 +227,8 @@ def main():
                             help="private Home Search capture immediately before selecting this result")
     parser.add_argument("--search-state-captures", type=Path,
                         help="directory of private phase-named Home Search PPMs")
+    parser.add_argument("--profile-search-captures", type=Path,
+                        help="directory of private Home Search Profile isolation PPMs")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -241,6 +260,9 @@ def main():
     if "search_state_sha256" in reports["search"] and args.search_state_captures is None:
         raise ValueError("expected a directory of Home Search state captures")
     reported_search_states = reports["search"].pop("search_state_sha256", None)
+    if "profile_search_sha256" in reports["search"] and args.profile_search_captures is None:
+        raise ValueError("expected a directory of Home Search Profile captures")
+    reported_profile_searches = reports["search"].pop("profile_search_sha256", None)
     receipt = complete(reports, identities, manifests)
     opened = set()
     receipt["capture_sha256"] = verify_captures(args, receipt["locale"], opened)
@@ -254,6 +276,10 @@ def main():
     if args.search_state_captures is not None:
         receipt["search_state_sha256"] = verify_search_state_captures(
             args.search_state_captures, reported_search_states, receipt["locale"], opened,
+        )
+    if args.profile_search_captures is not None:
+        receipt["profile_search_sha256"] = verify_profile_search_captures(
+            args.profile_search_captures, reported_profile_searches, receipt["locale"], opened,
         )
     receipt["notes_display_match"] = True
     receipt["files_display_match"] = {"preview": True, "first_page": True}

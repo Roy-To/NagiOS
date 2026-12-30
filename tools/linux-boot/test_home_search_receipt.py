@@ -36,6 +36,21 @@ def write_search_state_captures(captures, locale):
     return digests
 
 
+def write_profile_search_captures(captures, locale):
+    cases = {
+        "a_own": ((search_frames.FILE, search_frames.FOLDER, search_frames.NOTE), "crosscheck"),
+        "b_own": ((("secondproof-note", "Notes"),), "secondproof"),
+        "a_sees_b": ((), "secondproof"),
+        "b_sees_a": ((), "crosscheck"),
+    }
+    digests = {}
+    for phase, (rows, query) in cases.items():
+        frame = search_frames.HomeSearchFramesTest.frame(rows, locale=locale, query=query)
+        (captures / f"{phase}.ppm").write_bytes(frame)
+        digests[phase] = hashlib.sha256(frame).hexdigest()
+    return digests
+
+
 class HomeSearchReceiptTest(unittest.TestCase):
     def inputs(self):
         source = "1" * 40
@@ -290,6 +305,34 @@ class HomeSearchReceiptTest(unittest.TestCase):
             self.assertIn("expected a directory", no_captures.stderr)
             self.assertFalse(state_output.exists())
             del reports["search"]["search_state_sha256"]
+
+            profile_digests = write_profile_search_captures(search_state_dir, "ja")
+            profile_command = state_command[:-2] + ["--profile-search-captures", str(search_state_dir)]
+            reports["search"]["profile_search_sha256"] = profile_digests
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            accepted = subprocess.run(profile_command, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(json.loads(state_output.read_text())["profile_search_sha256"], profile_digests)
+            state_output.unlink()
+
+            cross = search_state_dir / "a_sees_b.ppm"
+            cross.unlink()
+            cross.hardlink_to(search_state_dir / "b_own.ppm")
+            invalid = subprocess.run(profile_command, capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("separate file for the a_sees_b profile search", invalid.stderr)
+            self.assertFalse(state_output.exists())
+            cross.unlink()
+
+            leaked = (search_state_dir / "b_own.ppm").read_bytes()
+            cross.write_bytes(leaked)
+            profile_digests["a_sees_b"] = hashlib.sha256(leaked).hexdigest()
+            report_path.write_text(json.dumps(reports["search"]), encoding="utf-8")
+            invalid = subprocess.run(profile_command, capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("a_sees_b capture does not show", invalid.stderr)
+            self.assertFalse(state_output.exists())
+            del reports["search"]["profile_search_sha256"]
 
             pointer_command = command.copy()
             pointer_output = root / "pointer.json"
