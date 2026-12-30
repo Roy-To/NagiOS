@@ -259,13 +259,14 @@ fn provider_results_cross_the_owner_channel_and_open_uses_current_permission() {
 }
 
 #[test]
-fn unavailable_notes_do_not_hide_the_files_result_on_the_owner_channel() {
+fn a_revoked_notes_lookup_does_not_hide_the_files_result_on_the_owner_channel() {
     use nagi_home_owner_channel::{
         FoundItem, FoundKind, HomeEnd, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
     };
 
     let host = IntegratedHost::new().unwrap();
     seed_file(&host, "旅行 tickets.txt", b"tickets");
+    let note_id = seed_note(&host, "旅行 notes");
     let mut home = HomeEnd::new();
     let mut owner = OwnerEnd::new();
     let operation = HomeOperation::Search {
@@ -278,22 +279,50 @@ fn unavailable_notes_do_not_hide_the_files_result_on_the_owner_channel() {
         panic!("expected a search request");
     };
 
-    let file = host
-        .search(text, Locale::JaJp)
-        .unwrap()
-        .results
-        .into_iter()
-        .find(|result| result.category == SearchCategory::Files)
+    let notes = nagi_notes::NotesSearchProvider::new(Arc::clone(&host.note_store));
+    let allowed_notes = notes
+        .search_titles_for_home(&text, nagi_home_owner_channel::MAX_ITEMS_PER_TARGET, || {
+            Ok(())
+        })
         .unwrap();
-    let Some(action @ TypedAction::OpenObject { object_id, .. }) = file.action else {
-        panic!("expected the Files owner's action");
+    assert_eq!(allowed_notes.len(), 1);
+    assert_eq!(allowed_notes[0].object_id, note_id);
+
+    let mut allowed = true;
+    let notes =
+        notes.search_titles_for_home(&text, nagi_home_owner_channel::MAX_ITEMS_PER_TARGET, || {
+            if std::mem::take(&mut allowed) {
+                Ok(())
+            } else {
+                Err(nagi_notes::StoreError::SessionGateRejected)
+            }
+        });
+    assert!(matches!(
+        notes,
+        Err(nagi_notes::StoreError::SessionGateRejected)
+    ));
+
+    let file = nagi_files::FilesSearchProvider::default()
+        .search(
+            &mut *host.files.lock().unwrap(),
+            &Location::root(),
+            &text,
+            1,
+        )
+        .unwrap()
+        .pop()
+        .expect("the Files owner can still find its own match");
+    let object_id = host.files_objects.resolve(file.resource_id).unwrap();
+    let action = TypedAction::OpenObject {
+        object_id,
+        app_id: AppId::from_identifier(SearchTarget::Files.owner_app_id().as_bytes()),
     };
     let item = FoundItem {
         object_id: format!("{:016x}", object_id.0),
         kind: FoundKind::File,
         title: file.title,
         title_cut: false,
-        location: file.subtitle.unwrap_or_default(),
+        location: file.location.to_string(),
         location_cut: false,
         modified_unix_seconds: None,
         app_id: SearchTarget::Files.owner_app_id().into(),
