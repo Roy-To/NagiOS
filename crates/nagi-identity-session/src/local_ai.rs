@@ -49,6 +49,20 @@ impl LocalAiRequestSession {
         self.with_current_session(current_session, || ())
     }
 
+    /// Admit a bounded C3 start request after model verification, within the
+    /// same Session effect as the final liveness check. The callback only
+    /// commits the start request to the broker. Process launch, blocking I/O,
+    /// cancellation and exact reap remain the C3 owner's responsibility.
+    pub fn admit_spawn<R, E>(
+        &self,
+        current_session: &Arc<SessionLeaseRevalidationHandle>,
+        enqueue: impl FnOnce() -> Result<R, E>,
+    ) -> Result<R, LocalAiAdmissionError<E>> {
+        self.with_current_session(current_session, enqueue)
+            .map_err(LocalAiAdmissionError::Session)?
+            .map_err(LocalAiAdmissionError::Broker)
+    }
+
     /// Deliver a single terminal reply on the retained Desktop lease. The
     /// current handle must come from the trusted reply destination. The broker
     /// checks its request/child match and performs bounded delivery inside

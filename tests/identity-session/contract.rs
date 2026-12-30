@@ -2527,6 +2527,20 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
 
     let (request, ()) = LocalAiRequestSession::accept(&lease, || admit(2)).unwrap();
     assert_eq!(request.revalidate_before_spawn(&Arc::clone(&lease)), Ok(()));
+    let starts = Cell::new(0);
+    let enqueue = || {
+        starts.set(starts.get() + 1);
+        Ok::<_, ()>(37)
+    };
+    assert_eq!(request.admit_spawn(&lease, enqueue), Ok(37));
+    assert_eq!(
+        request.admit_spawn(&other_lease, enqueue),
+        Err(LocalAiAdmissionError::Session(ResolutionError::Denied))
+    );
+    assert_eq!(
+        request.admit_spawn(&lease, || Err::<(), _>("start cancelled")),
+        Err(LocalAiAdmissionError::Broker("start cancelled"))
+    );
     assert_eq!(
         request.revalidate_before_spawn(&other_lease),
         Err(ResolutionError::Denied)
@@ -2547,6 +2561,11 @@ fn local_ai_reply_requires_the_original_live_desktop_lease() {
         request.revalidate_before_spawn(&lease),
         Err(ResolutionError::Ended)
     );
+    assert_eq!(
+        request.admit_spawn(&lease, enqueue),
+        Err(LocalAiAdmissionError::Session(ResolutionError::Ended))
+    );
+    assert_eq!(starts.get(), 1);
     assert_eq!(
         request.deliver(&lease, || calls.set(99)),
         Err(ResolutionError::Ended)
