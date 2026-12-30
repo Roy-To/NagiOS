@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN, Signer, newc
-from data_boot_config import CONFIG_ENTRY
 from main_image_evidence import BUNDLE_FILES, evidence
 from release_system_image import DATA_BLOCK_SIZE, MIN_DATA_BLOCKS, describe_image, encode_metadata
 from system_ab_bundle import SYSTEM_ENTRY, verify_bundle
@@ -43,7 +42,7 @@ class SystemABBundleTest(unittest.TestCase):
         archive = newc([
             ("init", 0o100755, initial),
             (SYSTEM_ENTRY, 0o100644, signed_system),
-            (CONFIG_ENTRY, 0o100644, signed_selection),
+            ("nagi-data-selection.signed", 0o100644, signed_selection),
         ], {})
         (path / "initramfs.cpio").write_bytes(archive)
         (path / "kernel.bzImage").write_bytes(b"synthetic kernel")

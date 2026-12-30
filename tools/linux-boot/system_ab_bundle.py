@@ -8,13 +8,13 @@ from tempfile import TemporaryDirectory
 
 from boot_acceptance import _parse_newc_records
 from build_main_image import SELECTION_DOMAIN, SYSTEM_DOMAIN
-from data_boot_config import CONFIG_ENTRY
 from main_image_evidence import evidence
 from release_signing import SPKI_PREFIX
 from release_system_image import verify_image
 
 
 SYSTEM_ENTRY = "nagi-system-boot-metadata.signed"
+DATA_ENTRY = "nagi-data-selection.signed"
 SIGNATURE_BYTES = 64
 
 
@@ -47,10 +47,10 @@ def verify_bundle(
     if evidence(directory, identity["source"]) != identity:
         raise ValueError("bundle differs from the fixed System identity")
     _, records = _parse_newc_records(
-        (directory / "initramfs.cpio").read_bytes(), retain_payloads={SYSTEM_ENTRY, CONFIG_ENTRY}
+        (directory / "initramfs.cpio").read_bytes(), retain_payloads={SYSTEM_ENTRY, DATA_ENTRY}
     )
     metadata = [data for name, _, data in records if name == SYSTEM_ENTRY]
-    selection = [data for name, _, data in records if name == CONFIG_ENTRY]
+    selection = [data for name, _, data in records if name == DATA_ENTRY]
     if len(metadata) != 1 or len(selection) != 1:
         raise ValueError("expected one signed System metadata and one signed Data selection")
     system_metadata = verified_payload(metadata[0], SYSTEM_DOMAIN, public_key)
