@@ -5,7 +5,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use nagi_local_ai_channel::{Failure, MAX_ANSWER_BYTES};
+use nagi_local_ai_channel::{Failure, MAX_ANSWER_BYTES, MAX_MEASURED_TOKENS};
+
+pub struct Answer {
+    pub text: String,
+    pub generated_tokens: u8,
+}
 
 extern "C" {
     fn nagi_llama_generate(
@@ -31,7 +36,7 @@ pub fn infer(
     expected_size: u64,
     prompt: String,
     cancel: &AtomicBool,
-) -> Result<String, Failure> {
+) -> Result<Answer, Failure> {
     let len = c_int::try_from(prompt.len()).map_err(|_| Failure::InvalidRequest)?;
     if prompt.trim().is_empty() {
         return Err(Failure::InvalidRequest);
@@ -56,7 +61,11 @@ pub fn infer(
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
-    if !(1..=8).contains(&tokens) || written == 0 || written > output.len() {
+    let generated_tokens = u8::try_from(tokens).map_err(|_| Failure::EngineExited)?;
+    if !(1..=MAX_MEASURED_TOKENS).contains(&generated_tokens)
+        || written == 0
+        || written > output.len()
+    {
         return Err(Failure::EngineExited);
     }
     output.truncate(written);
@@ -64,5 +73,8 @@ pub fn infer(
     if answer.trim().is_empty() {
         return Err(Failure::EngineExited);
     }
-    Ok(answer)
+    Ok(Answer {
+        text: answer,
+        generated_tokens,
+    })
 }

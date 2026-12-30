@@ -13,7 +13,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nagi_home_owner_channel::{
-    FoundItem, HomeEnd, HomeOperation, HomeResult, SearchTarget, MAX_FRAME_BYTES,
+    FoundItem, HomeEnd, HomeOperation, HomeResult, LocalAiOperation, LocalAiResult, SearchTarget,
+    MAX_FRAME_BYTES,
 };
 use nagi_model::AppId;
 
@@ -43,6 +44,7 @@ pub(super) enum Event {
     /// The registry now has the list, or has none to give.
     AppsSettled,
     ActivitySettled(Option<u64>),
+    LocalAi(LocalAiResult),
     SearchSettled {
         request: SearchRequestId,
         items: Vec<FoundItem>,
@@ -62,6 +64,7 @@ struct Request {
 pub(super) enum Waiting {
     Apps,
     Activity,
+    LocalAi,
     Search(SearchRequestId),
     Open(AppId),
 }
@@ -196,6 +199,14 @@ impl OwnerLink {
         asked
     }
 
+    pub(super) fn local_ai(&mut self, operation: LocalAiOperation) -> bool {
+        self.ask(
+            HomeOperation::LocalAi(operation),
+            Instant::now() + LIST_LIMIT,
+            Waiting::LocalAi,
+        )
+    }
+
     pub(super) fn resource_targets(&self) -> Vec<SearchTarget> {
         [SearchTarget::Files, SearchTarget::Notes]
             .into_iter()
@@ -256,6 +267,12 @@ impl OwnerLink {
         let waiting = self.waiting.take();
         if answer.is_err() {
             self.requests = None;
+        }
+        if matches!(waiting, Some(Waiting::LocalAi)) {
+            return Some(Event::LocalAi(match answer {
+                Ok(HomeResult::LocalAi(result)) => result,
+                _ => LocalAiResult::Unavailable,
+            }));
         }
         // The channel lets through only an answer that fits the request.
         if matches!(waiting, Some(Waiting::Activity)) {

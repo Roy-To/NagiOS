@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use libnagi::launch::{GrantCheck, LaunchRecord};
 use nagi_home_owner_channel::{
-    FoundItem, HomeApp, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
+    FoundItem, HomeApp, HomeOperation, HomeResult, LocalAiResult, OwnerEnd, SearchTarget,
 };
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
@@ -33,6 +33,11 @@ pub(super) mod launching;
 #[cfg(test)]
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;
+
+#[cfg(nagi_dev_local_ai)]
+use crate::linux_init::linux_local_ai_request::Requests;
+#[cfg(nagi_dev_local_ai)]
+use crate::linux_init::linux_mount_prerequisites::development_model::DevelopmentModelMount;
 
 #[cfg(feature = "linux-notes-app")]
 #[path = "linux_release_home_owner/notes_search.rs"]
@@ -186,6 +191,7 @@ pub(super) fn start<App: Clone + Send + 'static>(
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<Arc<DevelopmentModelMount>>,
     #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
     #[cfg(feature = "linux-notes-app")] notes: Option<super::notes_owner::HomeNotesSearch>,
     #[cfg(feature = "linux-files-app")] files: Option<
@@ -261,9 +267,20 @@ pub(super) fn start<App: Clone + Send + 'static>(
         },
         channel,
         move |owner, socket, stopped| {
-            let _ = child
-                .as_raw_fd()
-                .and_then(|child_fd| serve(owner, socket, child_fd, stopped));
+            #[cfg(nagi_dev_local_ai)]
+            let mut requests = development_model_mount.and_then(|mount| {
+                Requests::start(Arc::clone(&owner.session), mount, record.app_session_id.0)
+            });
+            let _ = child.as_raw_fd().and_then(|child_fd| {
+                serve(
+                    owner,
+                    socket,
+                    child_fd,
+                    stopped,
+                    #[cfg(nagi_dev_local_ai)]
+                    requests.as_mut(),
+                )
+            });
             // However the answering ended, a choice that Home was not told
             // about is gone.
             owner.choice.answering_ended();
@@ -290,6 +307,7 @@ fn serve<App: Clone, Session: LiveSession>(
     socket: &UnixStream,
     child_fd: i32,
     stopped: &AtomicBool,
+    #[cfg(nagi_dev_local_ai)] mut requests: Option<&mut Requests>,
 ) -> io::Result<()> {
     let mut io = OwnerIo {
         socket,
@@ -320,6 +338,23 @@ fn serve<App: Clone, Session: LiveSession>(
         io.next_may_come = matches!(operation, HomeOperation::Search { .. });
         io.deadline = Instant::now() + ANSWER_LIMIT;
         let result = match operation {
+            HomeOperation::LocalAi(action) => {
+                #[cfg(nagi_dev_local_ai)]
+                if let Some(requests) = requests.as_deref_mut() {
+                    let result = requests.handle(action, || {
+                        io.check_child()?;
+                        io.check_order()
+                    })?;
+                    let reply = HomeResult::LocalAi(result);
+                    end.reply(&mut io, &reply)?;
+                    if let HomeResult::LocalAi(result) = &reply {
+                        requests.reply_written(result);
+                    }
+                    continue;
+                }
+                let _ = action;
+                HomeResult::LocalAi(LocalAiResult::Unavailable)
+            }
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
                 if owner.reply_to_open(&mut io, &mut end, Some(Destination::App(id)))? {
@@ -362,19 +397,25 @@ fn serve<App: Clone, Session: LiveSession>(
                 }
             }
             HomeOperation::OpenSearchObject { .. } => {
-                let destination = end.returned_resource_selection().and_then(|(target, id)| {
-                    match target {
-                        #[cfg(feature = "linux-notes-app")]
-                        SearchTarget::Notes => owner.notes_search.as_ref()?.open(id).map(Destination::Note),
-                        #[cfg(feature = "linux-files-app")]
-                        SearchTarget::Files => {
-                            let row = files_selection.take(id)?;
-                            owner.files_search.as_ref()?.open(row).map(Destination::FilesItem)
-                        }
-                        #[allow(unreachable_patterns)]
-                        _ => None,
-                    }
-                });
+                let destination =
+                    end.returned_resource_selection()
+                        .and_then(|(target, id)| match target {
+                            #[cfg(feature = "linux-notes-app")]
+                            SearchTarget::Notes => {
+                                owner.notes_search.as_ref()?.open(id).map(Destination::Note)
+                            }
+                            #[cfg(feature = "linux-files-app")]
+                            SearchTarget::Files => {
+                                let row = files_selection.take(id)?;
+                                owner
+                                    .files_search
+                                    .as_ref()?
+                                    .open(row)
+                                    .map(Destination::FilesItem)
+                            }
+                            #[allow(unreachable_patterns)]
+                            _ => None,
+                        });
                 if owner.reply_to_open(&mut io, &mut end, destination)? {
                     return Ok(());
                 }
@@ -392,11 +433,19 @@ fn serve<App: Clone, Session: LiveSession>(
                 )? {
                     ResourceOutcome::Results(mut result) => {
                         #[cfg(feature = "linux-notes-app")]
-                        if let Some(notes) = owner.notes_search.as_ref().filter(|_| targets.contains(&SearchTarget::Notes)) {
+                        if let Some(notes) = owner
+                            .notes_search
+                            .as_ref()
+                            .filter(|_| targets.contains(&SearchTarget::Notes))
+                        {
                             notes.check_reply(&mut result);
                         }
                         #[cfg(feature = "linux-files-app")]
-                        if let Some(files) = owner.files_search.as_ref().filter(|_| targets.contains(&SearchTarget::Files)) {
+                        if let Some(files) = owner
+                            .files_search
+                            .as_ref()
+                            .filter(|_| targets.contains(&SearchTarget::Files))
+                        {
                             files.check_reply(&mut result);
                         }
                         #[cfg(feature = "linux-files-app")]

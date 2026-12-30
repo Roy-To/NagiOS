@@ -52,7 +52,7 @@ sha256sum "$report/frame.png" >"$report/frame.sha256"
 mkdir -- "$report/trace-config" "$report/trace-cache"
 XDG_CONFIG_HOME="$report/trace-config" XDG_CACHE_HOME="$report/trace-cache" \
     timeout 120 strace -f -qq -o "$report/trace.txt" \
-    -e trace=clone,clone3,fork,vfork,sendmsg,sendmmsg,io_uring_setup,io_uring_enter,io_uring_register \
+    -e trace=clone,clone3,fork,vfork,sendmsg,sendmmsg,io_uring_setup,io_uring_enter,io_uring_register,pidfd_getfd \
     "$binary" -z -x -f --window-size 1024x768 -o "$report/trace-frame.png" "$page" \
     >"$report/trace-servo.log" 2>&1
 test -s "$report/trace-frame.png"

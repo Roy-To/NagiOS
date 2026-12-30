@@ -85,7 +85,14 @@ impl Fixture {
         };
         let (ended, answering): (Sender<io::Result<()>>, _) = channel();
         thread::spawn(move || {
-            let result = serve(&owner, &socket, quiet.as_raw_fd(), &AtomicBool::new(false));
+            let result = serve(
+                &owner,
+                &socket,
+                quiet.as_raw_fd(),
+                &AtomicBool::new(false),
+                #[cfg(nagi_dev_local_ai)]
+                None,
+            );
             owner.choice.answering_ended();
             let _ = ended.send(result);
         });
@@ -539,6 +546,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
                 &socket,
                 child_fd.as_raw_fd().unwrap(),
                 &AtomicBool::new(false),
+                #[cfg(nagi_dev_local_ai)]
+                None,
             );
             owner.choice.answering_ended();
             result

@@ -138,7 +138,7 @@ impl AppManifestContract<'_> {
             if !valid_payload_type(intent.payload_type) {
                 return Err(InvalidPayloadType(index));
             }
-            if intent.route_id.is_some_and(|route| !valid_symbol(route)) {
+            if intent.route_id.is_some_and(|route| !valid_route_id(route)) {
                 return Err(InvalidRouteId(index));
             }
         }
@@ -248,7 +248,14 @@ fn valid_media_type(value: &str) -> bool {
     nagi_model::validate_media_type(value).is_ok()
 }
 
-fn valid_payload_type(value: &str) -> bool {
+pub(super) fn valid_route_id(value: &str) -> bool {
+    valid_symbol(value) && !value.contains("..")
+}
+
+pub(super) fn valid_payload_type(value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
     let Some((name, version)) = value.split_once('@') else {
         return false;
     };
@@ -315,6 +322,96 @@ mod tests {
         assert_eq!(manifest(&[EN_US, JA_JP]).validate(), Ok(()));
         assert!(valid_locale_tag("fr-CA"));
         assert!(!valid_locale_tag("EN-us"));
+    }
+
+    #[test]
+    fn manifest_route_validation_matches_deep_link_grammar() {
+        use crate::app_contract::DeepLink;
+
+        let mut candidate = manifest(&[EN_US]);
+        assert!(DeepLink::parse("nagi://com.nagi.sdk-fixture.notes/open-note").is_ok());
+        assert_eq!(candidate.validate_detailed(), Ok(()));
+
+        let intents = [IntentDeclaration {
+            route_id: Some("notes..open"),
+            ..candidate.intents[0]
+        }];
+        candidate.intents = &intents;
+        assert_eq!(
+            DeepLink::parse("nagi://com.nagi.sdk-fixture.notes/notes..open")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRoute
+        );
+        assert_eq!(
+            candidate.validate_detailed(),
+            Err(ManifestDiagnostic::InvalidRouteId(0))
+        );
+    }
+
+    #[test]
+    fn manifest_intent_and_ipc_share_the_payload_type_size_limit() {
+        use crate::app_contract::{
+            validate_intent, CorrelationId, Intent, IpcEnvelope, MessageKind, OrderingMetadata,
+            IPC_PROTOCOL_VERSION,
+        };
+        use crate::AppId;
+
+        let mut token = [b'x'; 129];
+        token[126..].copy_from_slice(b"@10");
+        let mut frame = [0; 256];
+        for size in [128, 129] {
+            let payload_type = core::str::from_utf8(&token[..size]).unwrap();
+            let mut candidate = manifest(&[EN_US]);
+            let declarations = [IntentDeclaration {
+                payload_type,
+                route_id: None,
+                ..candidate.intents[0]
+            }];
+            candidate.intents = &declarations;
+            let intent = Intent {
+                id: declarations[0].id,
+                version: declarations[0].version,
+                source_app: AppId(1),
+                target_app: None,
+                correlation_id: CorrelationId([0; 16]),
+                payload_type,
+                payload: &[],
+                deep_link: None,
+            };
+            let envelope = IpcEnvelope {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                source: intent.source_app,
+                destination: None,
+                kind: MessageKind::Event,
+                correlation_id: intent.correlation_id,
+                request_id: None,
+                ordering: OrderingMetadata {
+                    timestamp_micros: None,
+                    sequence: None,
+                },
+                payload_type,
+                payload: &[],
+            };
+
+            let manifest_result = candidate.validate_detailed();
+            let intent_result =
+                validate_intent(&intent, "com.nagi.sdk-fixture.notes", &declarations);
+            let ipc_result = envelope.encode(&mut frame);
+            if size == 128 {
+                assert_eq!(manifest_result, Ok(()));
+                assert_eq!(intent_result, Ok(()));
+                let bytes = ipc_result.unwrap();
+                assert_eq!(IpcEnvelope::decode(&frame[..bytes]).unwrap(), envelope);
+            } else {
+                assert_eq!(
+                    manifest_result,
+                    Err(ManifestDiagnostic::InvalidPayloadType(0))
+                );
+                assert_eq!(intent_result.unwrap_err().code, ErrorCode::InvalidManifest);
+                assert_eq!(ipc_result.unwrap_err().code, ErrorCode::InvalidIpcMessage);
+            }
+        }
     }
 
     #[test]

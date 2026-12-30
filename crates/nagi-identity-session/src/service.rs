@@ -14791,6 +14791,71 @@ mod durable_store_failure_tests {
     }
 
     #[test]
+    fn local_ai_queue_inserts_the_exact_lease_and_refuses_starts_after_logout() {
+        use crate::{LocalAiAdmissionError, LocalAiRequestSession};
+        use std::sync::{mpsc::sync_channel, Arc};
+
+        let directory = DurableTestDirectory::new();
+        let caller = TestCaller::new("local-ai-queue");
+        let mut issuer = service(&directory, TestClock::at(100));
+        issuer.recover(&caller).unwrap();
+        let (user, profile) = issuer
+            .create_local_user(
+                &caller,
+                LocalUserMetadata::new("AI test owner").unwrap(),
+                ProfileMetadata::new("Home", Some("en-US".into())).unwrap(),
+            )
+            .unwrap();
+        let session = issuer
+            .login_local(
+                &caller,
+                user,
+                profile,
+                None,
+                IdempotencyKey::new("local-ai-queue").unwrap(),
+            )
+            .unwrap();
+        let context = issuer.interactive_session(&caller).unwrap();
+        let original = Arc::new(context.revalidation_handle().unwrap());
+        let different_handle = Arc::new(context.revalidation_handle().unwrap());
+        drop(context);
+
+        let (sender, receiver) = sync_channel(1);
+        assert!(LocalAiRequestSession::admit_request(&original, |binding| {
+            sender.try_send(binding)
+        })
+        .is_ok());
+        assert!(matches!(
+            LocalAiRequestSession::admit_request(&original, |binding| sender.try_send(binding)),
+            Err(LocalAiAdmissionError::Broker(
+                std::sync::mpsc::TrySendError::Full(_)
+            ))
+        ));
+
+        let binding = receiver.try_recv().unwrap();
+        let (start, started) = sync_channel(1);
+        assert_eq!(
+            binding.admit_spawn(&different_handle, || start.try_send(())),
+            Err(LocalAiAdmissionError::Session(ResolutionError::Denied))
+        );
+        assert!(started.try_recv().is_err());
+        assert_eq!(
+            issuer.end_session(&caller, &session),
+            Ok(EndSessionResult::Ended)
+        );
+        assert!(matches!(
+            binding.admit_spawn(&original, || start.try_send(())),
+            Err(LocalAiAdmissionError::Session(_))
+        ));
+        assert!(matches!(
+            LocalAiRequestSession::admit_request(&original, |binding| sender.try_send(binding)),
+            Err(LocalAiAdmissionError::Session(_))
+        ));
+        assert!(started.try_recv().is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn issuer_shutdown_drains_multiple_live_effects_before_durable_recovery() {
         let directory = DurableTestDirectory::new();
         let callers = [

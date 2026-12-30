@@ -875,7 +875,9 @@ where
             .map(|tag| tag.as_str().to_owned())
             .collect::<Vec<_>>();
         normalized.sort();
-        normalized.dedup();
+        if normalized.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
         let mut intent = OperationIntent::new(OperationKind::SetTags, actor);
         intent.source = Some(location.clone());
         intent.affected.push(source.id);

@@ -139,7 +139,7 @@ fn finish_work(
     state: &mut Lifecycle,
     id: u64,
     cancelling: Option<Failure>,
-    result: Result<String, Failure>,
+    result: Result<native::Answer, Failure>,
     now: Instant,
 ) -> Result<(), FrameError> {
     let reason = observe_deadline(state, id, now)?.or(cancelling);
@@ -156,7 +156,10 @@ fn finish_work(
     }
 
     let reply = match result {
-        Ok(answer) => Terminal::Answer(answer),
+        Ok(answer) => Terminal::MeasuredAnswer {
+            text: answer.text,
+            generated_tokens: answer.generated_tokens,
+        },
         Err(reason) => Terminal::Failed(reason),
     };
     send_terminal(stream, state, id, reply, now)
@@ -172,7 +175,7 @@ fn serve(
         u64,
         String,
         Arc<AtomicBool>,
-    ) -> thread::JoinHandle<Result<String, Failure>>,
+    ) -> thread::JoinHandle<Result<native::Answer, Failure>>,
 ) -> Result<(), FrameError> {
     let mut state = Lifecycle::default();
     loop {
@@ -294,6 +297,13 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    fn answer(text: impl Into<String>) -> native::Answer {
+        native::Answer {
+            text: text.into(),
+            generated_tokens: 3,
+        }
+    }
+
     #[test]
     fn queued_input_does_not_delay_a_completed_request() {
         let (server, mut peer) = UnixStream::pair().unwrap();
@@ -309,7 +319,7 @@ mod tests {
         let model = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
         let size = model.metadata().unwrap().len();
         serve(&server, &recv, model, size, |_, _, prompt, _| {
-            let work = thread::spawn(move || Ok(prompt));
+            let work = thread::spawn(move || Ok(answer(prompt)));
             while !work.is_finished() {
                 thread::yield_now();
             }
@@ -323,7 +333,8 @@ mod tests {
         ));
         assert!(matches!(
             read_frame(&mut peer).unwrap(),
-            Some((1, Message::Terminal(Terminal::Answer(answer)))) if answer == "first"
+            Some((1, Message::Terminal(Terminal::MeasuredAnswer { text, generated_tokens: 3 })))
+                if text == "first"
         ));
         assert!(matches!(
             read_frame(&mut peer).unwrap(),
@@ -338,13 +349,13 @@ mod tests {
         let now = Instant::now();
         let mut state = Lifecycle::default();
         assert_eq!(state.start(1, now), Admission::Accepted);
-        finish_work(&server, &mut state, 1, None, Ok("late".into()), now).unwrap();
+        finish_work(&server, &mut state, 1, None, Ok(answer("late")), now).unwrap();
 
         assert_eq!(
             state.start(2, now + Duration::from_secs(1)),
             Admission::Accepted
         );
-        finish_work(&server, &mut state, 2, None, Ok("retry".into()), now).unwrap();
+        finish_work(&server, &mut state, 2, None, Ok(answer("retry")), now).unwrap();
 
         assert!(matches!(
             read_frame(&mut peer).unwrap(),
@@ -352,7 +363,8 @@ mod tests {
         ));
         assert!(matches!(
             read_frame(&mut peer).unwrap(),
-            Some((2, Message::Terminal(Terminal::Answer(answer)))) if answer == "retry"
+            Some((2, Message::Terminal(Terminal::MeasuredAnswer { text, generated_tokens: 3 })))
+                if text == "retry"
         ));
         peer.set_nonblocking(true).unwrap();
         assert_eq!(

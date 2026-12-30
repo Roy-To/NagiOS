@@ -91,9 +91,13 @@ def check_worker(worker, model, pin):
             if read_reply(peer) != {"kind": "stage", "body": "loading_model"}:
                 raise ValueError("worker did not start loading the verified model")
             terminal = read_reply(peer)
-            if terminal["kind"] != "terminal" or terminal["body"]["kind"] != "answer":
-                raise ValueError("worker did not answer the synthetic prompt")
-            answer_bytes = len(terminal["body"]["body"].encode())
+            if terminal["kind"] != "terminal" or terminal["body"]["kind"] != "measured_answer":
+                raise ValueError("worker did not answer the synthetic prompt with a measured count")
+            observation = terminal["body"]["body"]
+            generated_tokens = observation["generated_tokens"]
+            if type(generated_tokens) is not int or not 1 <= generated_tokens <= 8:
+                raise ValueError("worker returned an invalid measured count")
+            answer_bytes = len(observation["text"].encode())
             if not 0 < answer_bytes <= 16 * 1024:
                 raise ValueError("worker sent an empty or oversized response")
             peer.shutdown(socket.SHUT_WR)
@@ -101,7 +105,8 @@ def check_worker(worker, model, pin):
                 raise ValueError("worker emitted extra bytes or exited unsuccessfully")
 
     return {"scope": "isolated_host", "rejected_bootstraps": rejected,
-            "answer_bytes": answer_bytes, "model_sha256": pin["sha256"]}
+            "answer_bytes": answer_bytes, "generated_tokens": generated_tokens,
+            "model_sha256": pin["sha256"]}
 
 
 def main():

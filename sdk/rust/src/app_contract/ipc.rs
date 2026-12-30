@@ -1,5 +1,6 @@
 use crate::AppId;
 
+use super::manifest::valid_payload_type;
 use super::{AppError, CorrelationId, ErrorCode, RequestId};
 
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
@@ -64,7 +65,6 @@ impl IpcEnvelope<'_> {
             return Err(AppError::new(ErrorCode::IpcProtocolMismatch));
         }
         if !valid_payload_type(self.payload_type)
-            || self.payload_type.len() > u16::MAX as usize
             || self.payload.len() > MAX_IPC_PAYLOAD_BYTES
             || self.payload.len() > u32::MAX as usize
             || self.kind.requires_request_id() && self.request_id.is_none()
@@ -192,18 +192,6 @@ impl IpcEnvelope<'_> {
             payload,
         })
     }
-}
-
-fn valid_payload_type(value: &str) -> bool {
-    if value.is_empty() || value.len() > 128 {
-        return false;
-    }
-    let Some((name, version)) = value.split_once('@') else {
-        return false;
-    };
-    super::manifest::valid_symbol(name)
-        && !version.is_empty()
-        && version.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn write_u16(buffer: &mut [u8], offset: &mut usize, value: u16) {

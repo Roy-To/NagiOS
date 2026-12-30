@@ -15,7 +15,9 @@ use nagi_desktop_surface_contract::{
     SurfaceClient, SurfaceClientError, SurfaceInputEvent, SurfaceInputKind, VerticalWheel,
 };
 use nagi_history::activity::EventId;
-use nagi_home_owner_channel::{FoundItem, HomeApp as OwnerApp, SearchTarget};
+use nagi_home_owner_channel::{
+    FoundItem, HomeApp as OwnerApp, LocalAiOperation, LocalAiResult, SearchTarget,
+};
 use nagi_model::{AppId, ObjectId};
 use nagi_ui::interaction::KeyCode;
 
@@ -40,6 +42,7 @@ use crate::{
 };
 
 mod keys;
+mod local_ai;
 mod owner;
 use keys::{Keys, Press};
 use owner::{Answer, OwnerLink, Waiting};
@@ -161,7 +164,7 @@ pub fn run_surface(
     capabilities: CapabilityContext,
 ) -> Result<SessionEnd, SurfaceClientError> {
     let queue = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
-    run_surface_with(stream, locale, registry, None, capabilities, queue)
+    run_surface_with(stream, locale, registry, None, capabilities, queue, false)
 }
 
 /// Runs Home with the inherited owner channel. The app list comes from the
@@ -177,6 +180,28 @@ pub fn run_owner_surface(
     locale: Locale,
     capabilities: CapabilityContext,
 ) -> Result<SessionEnd, SurfaceClientError> {
+    run_owned(started, stream, owner_stream, locale, capabilities, false)
+}
+
+/// Runs the opt-in development question screen on the inherited Home owner channel.
+pub fn run_development_ai_surface(
+    started: Instant,
+    stream: UnixStream,
+    owner_stream: UnixStream,
+    locale: Locale,
+    capabilities: CapabilityContext,
+) -> Result<SessionEnd, SurfaceClientError> {
+    run_owned(started, stream, owner_stream, locale, capabilities, true)
+}
+
+fn run_owned(
+    started: Instant,
+    stream: UnixStream,
+    owner_stream: UnixStream,
+    locale: Locale,
+    capabilities: CapabilityContext,
+    development_ai: bool,
+) -> Result<SessionEnd, SurfaceClientError> {
     let (sender, received) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
     let owner = OwnerLink::start(owner_stream, started, sender.clone())
         .map_err(SurfaceClientError::StreamClone)?;
@@ -188,6 +213,7 @@ pub fn run_owner_surface(
         Some(owner),
         capabilities,
         (sender, received),
+        development_ai,
     )
 }
 
@@ -198,6 +224,7 @@ fn run_surface_with(
     owner: Option<OwnerLink>,
     capabilities: CapabilityContext,
     (sender, received): (mpsc::SyncSender<Incoming>, Receiver<Incoming>),
+    development_ai: bool,
 ) -> Result<SessionEnd, SurfaceClientError> {
     let (mut client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
     client.negotiate_launched_pointer_wheel()?;
@@ -222,6 +249,7 @@ fn run_surface_with(
 
     let size = (ready.max_width, ready.max_height);
     let mut session = Session::new(size, locale, registry, owner, capabilities);
+    session.development_ai = development_ai;
     let mut inbox = Inbox {
         received,
         held: VecDeque::new(),
@@ -276,6 +304,21 @@ impl Inbox {
         self.held.pop_front().unwrap_or_else(|| self.wait())
     }
 
+    fn next_until(&mut self, deadline: Instant) -> Option<Incoming> {
+        use mpsc::RecvTimeoutError;
+        if let Some(incoming) = self.held.pop_front() {
+            return Some(incoming);
+        }
+        match self
+            .received
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(incoming) => Some(incoming),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Incoming::Input(Ok(None))),
+        }
+    }
+
     fn try_next(&mut self) -> Option<Incoming> {
         self.held
             .pop_front()
@@ -296,7 +339,16 @@ fn drive(
         if let Some(image) = session.settle() {
             present(&image)?;
         }
-        let mut event = match inbox.next() {
+        let incoming = match session.next_local_ai_poll() {
+            Some(deadline) => {
+                let Some(incoming) = inbox.next_until(deadline) else {
+                    continue;
+                };
+                incoming
+            }
+            None => inbox.next(),
+        };
+        let mut event = match incoming {
             Incoming::Owner(waiting, answer) => match session.receive_answer(waiting, answer) {
                 Some(end) => return Ok(end),
                 None => continue,
@@ -413,6 +465,8 @@ struct Session {
     wheel: VerticalWheel,
     /// Search while it covers Home.
     search: Option<SearchScreen>,
+    question: Option<local_ai::Question>,
+    development_ai: bool,
     resource_request: Option<SearchRequestId>,
     resource_query: Option<String>,
     resource_items: Vec<FoundItem>,
@@ -463,6 +517,8 @@ impl Session {
             footer_target: None,
             wheel: VerticalWheel::default(),
             search: None,
+            question: None,
+            development_ai: false,
             resource_request: None,
             resource_query: None,
             resource_items: Vec::new(),
@@ -502,6 +558,15 @@ impl Session {
         if std::mem::take(&mut self.search_due) {
             self.run_search();
         }
+        if self.owner.as_ref().is_some_and(|owner| !owner.is_waiting()) {
+            if let Some(operation) = self
+                .question
+                .as_ref()
+                .and_then(local_ai::Question::follow_up)
+            {
+                self.send_local_ai(operation);
+            }
+        }
         if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.is_waiting()) {
             if let (Some(request), Some(text)) = (self.resource_request, self.resource_query.take())
             {
@@ -513,6 +578,11 @@ impl Session {
         }
         if !std::mem::take(&mut self.draw_due) {
             return None;
+        }
+        if let Some(question) = self.question.as_mut() {
+            self.drawn = true;
+            self.selection_unseen = false;
+            return Some(question.draw(self.size, self.locale));
         }
         let (width, height) = self.size;
         let (image, selected) = match &self.search {
@@ -534,7 +604,12 @@ impl Session {
                 (image, selected)
             }
             None => {
-                let frame = self.home.frame();
+                let mut frame = self.home.frame();
+                if self.development_ai {
+                    frame
+                        .keys
+                        .push(LocalizationCatalog.resolve("ask.key_open", self.locale));
+                }
                 let selected = frame.rows.iter().any(|row| row.selected);
                 let (image, targets, footer) = draw_home_with_targets(&frame, width, height);
                 self.search_targets.clear();
@@ -548,6 +623,32 @@ impl Session {
         self.selection_unseen = selected && !image.shows_selection;
         self.drawn = true;
         Some(image)
+    }
+
+    fn next_local_ai_poll(&self) -> Option<Instant> {
+        if self.owner.as_ref()?.is_waiting() {
+            return None;
+        }
+        self.question.as_ref()?.next_poll()
+    }
+
+    fn local_ai_result(&mut self, result: LocalAiResult) {
+        if let Some(question) = self.question.as_mut() {
+            question.receive(result);
+            self.draw_due = true;
+        }
+    }
+
+    fn send_local_ai(&mut self, operation: LocalAiOperation) {
+        let Some(owner) = self.owner.as_mut() else {
+            self.local_ai_result(LocalAiResult::Unavailable);
+            return;
+        };
+        if owner.is_waiting() {
+            self.local_ai_result(LocalAiResult::Busy);
+        } else if !owner.local_ai(operation) {
+            self.local_ai_result(LocalAiResult::Unavailable);
+        }
     }
 
     fn is_searching_activity(&self) -> bool {
@@ -601,6 +702,7 @@ impl Session {
                 self.search_due = self.search.is_some();
                 self.draw_due = true;
             }
+            owner::Event::LocalAi(result) => self.local_ai_result(result),
             owner::Event::SearchSettled {
                 request,
                 items,
@@ -682,7 +784,7 @@ impl Session {
 
     /// Whether the event only changes the text of Search, or nothing.
     fn only_edits_text(&self, event: &SurfaceInputEvent) -> bool {
-        self.search.is_some()
+        (self.search.is_some() || self.question.is_some())
             && match event.kind {
                 SurfaceInputKind::Key { code, pressed } => !pressed || Keys::is_text(code),
                 SurfaceInputKind::PointerButton {
@@ -704,6 +806,15 @@ impl Session {
     }
 
     fn apply(&mut self, event: SurfaceInputEvent) -> Option<SessionEnd> {
+        if let Some(question) = self.question.as_mut() {
+            match question.edit(self.keys.press(&event)?) {
+                local_ai::Edit::Keep => {}
+                local_ai::Edit::Close => self.question = None,
+                local_ai::Edit::Send(operation) => self.send_local_ai(operation),
+            }
+            self.draw_due = true;
+            return None;
+        }
         if let SurfaceInputKind::PointerMotion { x, y } = event.kind {
             if !self.pointer_over_rows(x, y) {
                 self.wheel = VerticalWheel::default();
@@ -798,6 +909,11 @@ impl Session {
     }
 
     fn apply_to_home(&mut self, press: Press) -> Option<SessionEnd> {
+        if self.development_ai && matches!(press, Press::Text('q' | 'Q')) {
+            self.question = Some(local_ai::Question::default());
+            self.draw_due = true;
+            return None;
+        }
         let Press::Navigation(key) = press else {
             return None;
         };
@@ -939,6 +1055,141 @@ fn resource_provider(target: SearchTarget) -> (SearchCategory, ProviderId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_home_sends_a_typed_question_and_draws_the_owner_answer() {
+        use nagi_home_owner_channel::{HomeOperation, HomeResult, OwnerEnd};
+        use std::num::NonZeroU64;
+
+        let (home, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (sender, received) = mpsc::sync_channel(4);
+        let owner = OwnerLink::start(home, Instant::now(), sender).unwrap();
+        let mut session = Session::new(
+            (320, 200),
+            Locale::EnUs,
+            owner.registry(),
+            Some(owner),
+            CapabilityContext::default(),
+        );
+        let mut owner = OwnerEnd::new();
+        let receive_answer = |session: &mut Session| {
+            let Incoming::Owner(waiting, answer) =
+                received.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected an owner answer");
+            };
+            assert_eq!(session.receive_answer(waiting, answer), None);
+        };
+        assert!(session.settle().is_none());
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::ListApps
+        );
+        owner
+            .reply(&mut pid_one, &HomeResult::Apps { apps: vec![] })
+            .unwrap();
+        receive_answer(&mut session);
+
+        let key = |sequence, code| SurfaceInputEvent {
+            surface_id: 1,
+            surface_generation: 1,
+            focus_generation: 1,
+            sequence,
+            kind: SurfaceInputKind::Key {
+                code,
+                pressed: true,
+            },
+        };
+        let usual = session.settle().unwrap();
+        assert_eq!(session.apply(key(1, 16)), None); // Q in ordinary Home.
+        assert!(session.settle().is_none());
+
+        session.development_ai = true;
+        assert_eq!(session.apply(key(2, 16)), None); // Q in development Home.
+        let question = session.settle().unwrap();
+        assert_ne!(usual.rgba8, question.rgba8);
+        assert_eq!(session.apply(key(3, 30)), None); // a
+        assert_eq!(session.apply(key(4, 28)), None); // Enter
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Start { prompt: "a".into() }),
+        );
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Unavailable),
+            )
+            .unwrap();
+        receive_answer(&mut session);
+        let unavailable = session.settle().unwrap();
+        let mut first_line = 0;
+        let expected_unavailable = crate::surface::draw_local_ai(
+            (320, 200),
+            &LocalizationCatalog.resolve("ask.title", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.question", Locale::EnUs),
+            "a",
+            &LocalizationCatalog.resolve("ask.unavailable", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.key_edit", Locale::EnUs),
+            &mut first_line,
+        );
+        assert_eq!(unavailable.rgba8, expected_unavailable.rgba8);
+        assert!(session.next_local_ai_poll().is_none());
+        assert_eq!(session.apply(key(5, 28)), None); // Retry the same question.
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Start { prompt: "a".into() }),
+        );
+
+        let attempt = NonZeroU64::MIN;
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Accepted { attempt }),
+            )
+            .unwrap();
+        receive_answer(&mut session);
+        let pending = session.settle().unwrap();
+
+        let poll_at = session.next_local_ai_poll().unwrap();
+        std::thread::sleep(poll_at.saturating_duration_since(Instant::now()));
+        let _ = session.settle();
+        assert_eq!(
+            owner.receive(&mut pid_one).unwrap(),
+            HomeOperation::LocalAi(LocalAiOperation::Poll { attempt }),
+        );
+        owner
+            .reply(
+                &mut pid_one,
+                &HomeResult::LocalAi(LocalAiResult::Answer {
+                    attempt,
+                    text: "Synthetic answer".into(),
+                }),
+            )
+            .unwrap();
+        receive_answer(&mut session);
+        let observed = session.settle().unwrap();
+        let mut first_line = 0;
+        let expected = crate::surface::draw_local_ai(
+            (320, 200),
+            &LocalizationCatalog.resolve("ask.title", Locale::EnUs),
+            &LocalizationCatalog.resolve("ask.question", Locale::EnUs),
+            "a",
+            "Synthetic answer",
+            &LocalizationCatalog.resolve("ask.key_edit", Locale::EnUs),
+            &mut first_line,
+        );
+        assert_ne!(observed.rgba8, pending.rgba8);
+        assert_eq!(observed.rgba8, expected.rgba8);
+        assert!(session.next_local_ai_poll().is_none());
+        assert_eq!(session.apply(key(6, 1)), None); // Escape returns to Home.
+        assert!(session.question.is_none());
+        assert!(session.settle().is_some());
+        drop(pid_one);
+        assert!(!session.owner.take().unwrap().finish());
+    }
 
     #[test]
     fn home_and_search_list_and_open_only_apps_returned_by_the_owner() {

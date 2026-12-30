@@ -9,5 +9,5 @@ mod wire;
 pub use lifecycle::{Admission, Lifecycle, Stop};
 pub use wire::{
     read_frame, write_frame, Client, Failure, FrameError, Message, Stage, Terminal,
-    MAX_ANSWER_BYTES, MAX_FRAME_BYTES, MAX_PROMPT_BYTES, VERSION,
+    MAX_ANSWER_BYTES, MAX_FRAME_BYTES, MAX_MEASURED_TOKENS, MAX_PROMPT_BYTES, VERSION,
 };

@@ -103,7 +103,9 @@ impl Lifecycle {
             return false;
         }
         let reply = match reply {
-            Terminal::Answer(text) if text.len() > MAX_ANSWER_BYTES => {
+            Terminal::Answer(text) | Terminal::MeasuredAnswer { text, .. }
+                if text.len() > MAX_ANSWER_BYTES =>
+            {
                 Terminal::Failed(Failure::OutputTooLarge)
             }
             reply => reply,

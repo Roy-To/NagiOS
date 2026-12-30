@@ -194,6 +194,9 @@ pub(super) fn run(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
+        &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
     #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
     locale: nagi_localization::Locale,
     #[cfg(feature = "linux-files-app")]
@@ -207,8 +210,13 @@ pub(super) fn run(
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
+    #[cfg(all(nagi_dev_local_ai, not(feature = "linux-home-app")))]
+    let _ = development_model_mount;
     let mut model = ShellModel::new(locale);
-    #[cfg(all(feature = "linux-home-app", any(feature = "linux-notes-app", feature = "linux-files-app")))]
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
     let home_search_consent = Arc::new(home_owner::consent::SearchConsent::default());
     #[cfg(feature = "linux-settings-surface")]
     let mut settings = saved_settings::SessionSettings::new(locale);
@@ -347,7 +355,12 @@ pub(super) fn run(
                             settings.publisher(),
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
-                            #[cfg(all(feature = "linux-home-app", any(feature = "linux-notes-app", feature = "linux-files-app")))]
+                            #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+                            development_model_mount,
+                            #[cfg(all(
+                                feature = "linux-home-app",
+                                any(feature = "linux-notes-app", feature = "linux-files-app")
+                            ))]
                             Arc::clone(&home_search_consent),
                             #[cfg(feature = "linux-files-app")]
                             login_child,
@@ -671,6 +684,9 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))] development_model_mount: Option<
+        &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
     #[cfg(all(
         feature = "linux-home-app",
         any(feature = "linux-notes-app", feature = "linux-files-app")
@@ -907,6 +923,10 @@ fn launch(
     worker_session
         .check_live()
         .map_err(|_| BackendError::Revoked)?;
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+    let development_local_ai = app == AppId::Home && development_model_mount.is_some();
+    #[cfg(not(all(nagi_dev_local_ai, feature = "linux-home-app")))]
+    let development_local_ai = false;
     let handoff = spawn_with_supervisor(
         children,
         &package_security,
@@ -924,6 +944,7 @@ fn launch(
         locale,
         requested.note,
         open_home_item,
+        development_local_ai,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
@@ -1096,7 +1117,11 @@ fn launch(
             let consent = Arc::new(files_owner::SearchConsent::new(record));
             files_consent = Some(Arc::clone(&consent));
             match files_owner::start(
-                root, channel, child, consent, files_delete_tx,
+                root,
+                channel,
+                child,
+                consent,
+                files_delete_tx,
                 #[cfg(feature = "linux-home-app")]
                 home_selection,
             ) {
@@ -1244,6 +1269,8 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
+                #[cfg(nagi_dev_local_ai)]
+                development_model_mount.cloned(),
                 #[cfg(feature = "linux-notes-app")]
                 home_activity,
                 #[cfg(feature = "linux-notes-app")]
@@ -1741,7 +1768,10 @@ fn launch(
                     ))]
                     DesktopInput::Key(event)
                         if app == AppId::Home
-                            && matches!(event.code, HOME_NOTES_PERMISSION_KEY | HOME_FILES_PERMISSION_KEY) =>
+                            && matches!(
+                                event.code,
+                                HOME_NOTES_PERMISSION_KEY | HOME_FILES_PERMISSION_KEY
+                            ) =>
                     {
                         home_search_prompt = home_search_permission_key(
                             app,
