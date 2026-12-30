@@ -617,10 +617,20 @@ class SystemABBundleTest(unittest.TestCase):
             return None
 
         run_command = subprocess.run
+        media = pair.data.stat()
+        fd_commands = []
 
         def check_ext4_access(argv, *args, **kwargs):
-            if argv[:2] == ["debugfs", "-w"]:
-                self.assertFalse(seen, "host must seed Data before any guest runs")
+            if argv[0] == "debugfs":
+                writing = argv[1] == "-w"
+                if writing:
+                    self.assertFalse(seen, "host must seed Data before any guest runs")
+                inherited = kwargs.get("pass_fds", ())
+                self.assertEqual(len(inherited), 1, "witness I/O must inherit the checked Data FD")
+                (fd,) = inherited
+                self.assertEqual(argv[-1], f"/dev/fd/{fd}")
+                self.assertTrue(os.path.samestat(media, os.fstat(fd)))
+                fd_commands.append(writing)
             return run_command(argv, *args, **kwargs)
 
         def observe_seeded_data(plan, directory, *, commit_ready):
@@ -635,6 +645,7 @@ class SystemABBundleTest(unittest.TestCase):
         with patch("run_system_ab_flow.subprocess.run", side_effect=check_ext4_access), \
                 patch("run_system_ab_flow.observe_guest", side_effect=observe_seeded_data):
             receipt = run_pair(pair, self.root / "run")
+        self.assertEqual(fd_commands, [True] + [False] * 6)
         self.assertEqual(receipt["slots"], [slot for slot, _ in seen])
         self.assertEqual({data for _, data in seen}, {pair.data.resolve()})
         self.assertEqual(len(receipt["synthetic_witness_sha256"]), 4)
