@@ -15,6 +15,7 @@ from run_system_ab_guest import (
     GuestExitAfterReady, GuestExitedBeforeReady, GuestReadinessTimeout, GuestStartupFailure,
     observe_guest,
 )
+from system_ab_trial_boot import prepare_trial_boot
 from system_ab_update import SystemUpdate
 
 
@@ -38,6 +39,21 @@ def expected_data_uuid(pair: SystemPair) -> str:
     return str(UUID(matches[0].decode("ascii")))
 
 
+def identity_assessment(pair: SystemPair) -> dict:
+    trial = pair.trial_identity
+    if trial is None:
+        return {
+            "assessment": "system_switch_rollback_and_data_only",
+            "shared_a_identity_sha256": pair.identity_sha256,
+        }
+    return {
+        "assessment": "system_switch_rollback_with_trial_identity_readback",
+        "a_identity_sha256": pair.identity_sha256,
+        "b_identity_sha256": trial.b_sha256,
+        "identity_catalog_generations": [trial.a_generation, trial.b_generation],
+    }
+
+
 def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
                        error: Exception) -> None:
     if isinstance(error, GuestStartupFailure):
@@ -52,8 +68,7 @@ def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: s
         reason = "boot-observation-failed"
     receipt = {
         "scope": "development_system_ab",
-        "assessment": "system_switch_rollback_and_data_only",
-        "shared_a_identity_sha256": pair.identity_sha256,
+        **identity_assessment(pair),
         "release_accepted": False,
         "sources": [pair.a_identity["source"], pair.b_identity["source"]],
         "boots": boots,
@@ -69,14 +84,31 @@ def write_boot_failure(path: Path, pair: SystemPair, boots: list[dict], phase: s
 def run_pair(pair: SystemPair, output: Path) -> dict:
     if pair.trial_identity is not None:
         raise ValueError("the first-stage runner requires the shared A Identity")
+    return run_with_observer(pair, output, observe_guest)
+
+
+def run_identity_trial_pair(pair: SystemPair, output: Path) -> dict:
+    if pair.trial_identity is None:
+        raise ValueError("the Identity trial runner requires a distinct verified B Identity")
+    filesystem_uuid = expected_data_uuid(pair)
+
+    def observe(plan, directory, *, commit_ready):
+        projected = prepare_trial_boot(plan, pair.public_key, filesystem_uuid)
+        return observe_guest(plan, directory, commit_ready=commit_ready, projected_trial=projected)
+
+    return run_with_observer(pair, output, observe)
+
+
+def run_with_observer(pair: SystemPair, output: Path, observe_boot) -> dict:
     output.mkdir(mode=0o700)
     output = output.resolve(strict=True)
     data = pair.data.resolve(strict=True)
     with data.open("rb") as original:
-        return run_same_data(pair, output, data, os.fstat(original.fileno()))
+        return run_same_data(pair, output, data, os.fstat(original.fileno()), observe_boot)
 
 
-def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_result) -> dict:
+def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_result,
+                  observe_boot) -> dict:
     store = output / "system-store"
     store.mkdir(mode=0o700)
     update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
@@ -113,7 +145,7 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
                 raise ValueError(f"unexpected System selection for {phase}")
             check_data(plan.data, f"before {phase}")
             outcome = "ready" if commit_ready else "readiness-withheld"
-            health = observe_guest(plan, output / phase, commit_ready=commit_ready)
+            health = observe_boot(plan, output / phase, commit_ready=commit_ready)
             check_data(plan.data, f"after {phase}")
             record = {
                 "phase": phase,
@@ -122,6 +154,8 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
                 "trial": plan.attempt is not None,
                 "system_receipt_sha256": plan.bundle.receipt_digest,
             }
+            if pair.trial_identity is not None and plan.journal_attempt is not None:
+                record["c3_journal_attempt"] = str(plan.journal_attempt)
             digest = witness_digest()
             if phase != "initial-a":
                 record["synthetic_witness_sha256"] = digest
@@ -156,10 +190,11 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
     if (initial.bundle != fallback.bundle or trial.bundle != promoted.bundle
             or promoted.bundle != stable.bundle or trial.attempt == promoted.attempt):
         raise ValueError("A/B transitions differ from the fixed staged System plans")
+    if pair.trial_identity is not None and stable.journal_attempt != promoted.attempt:
+        raise ValueError("confirmed B did not reopen the promoted Identity journal attempt")
     return {
         "scope": "development_system_ab",
-        "assessment": "system_switch_rollback_and_data_only",
-        "shared_a_identity_sha256": pair.identity_sha256,
+        **identity_assessment(pair),
         "release_accepted": False,
         "sources": [pair.a_identity["source"], pair.b_identity["source"]],
         "slots": [record["slot"] for record in boots],
@@ -177,6 +212,7 @@ def main() -> None:
     parser.add_argument("source_b")
     parser.add_argument("assets", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--trial-identity-generation", type=int)
     args = parser.parse_args()
     for repo, expected in ((args.repo_a, args.source_a), (args.repo_b, args.source_b)):
         head = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
@@ -187,8 +223,10 @@ def main() -> None:
     args.output.mkdir(mode=0o700)
     output = args.output.resolve(strict=True)
     pair = build_pair(args.repo_a.resolve(), args.source_a, args.repo_b.resolve(), args.source_b,
-                      args.assets.resolve(), output / "pair")
-    result = run_pair(pair, output / "run")
+                      args.assets.resolve(), output / "pair",
+                      trial_identity_generation=args.trial_identity_generation)
+    runner = run_pair if args.trial_identity_generation is None else run_identity_trial_pair
+    result = runner(pair, output / "run")
     (output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
 

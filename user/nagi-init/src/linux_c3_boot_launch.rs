@@ -70,6 +70,8 @@ pub(super) struct LinuxBootServiceOwner {
     boot_reservation: super::linux_service_lifecycle_log::BootLaunchReservation,
     #[cfg(not(linux_dev_preview_smoke))]
     _task24_data_journal: Option<Task24C3DataJournalDirectory>,
+    #[cfg(nagi_dev_ab_identity)]
+    development_ab: Option<JournalSelection>,
     // Capture the prior boot's proof while the journal still describes that
     // boot. The current reservation may make the latest-row API unavailable.
     #[cfg(linux_boot_identity_runtime)]
@@ -259,6 +261,8 @@ impl LinuxBootServiceOwner {
             boot_reservation: Default::default(),
             #[cfg(not(linux_dev_preview_smoke))]
             _task24_data_journal: task24_data_journal,
+            #[cfg(nagi_dev_ab_identity)]
+            development_ab: development_ab.cloned(),
             #[cfg(linux_boot_identity_runtime)]
             validate_previous_identity_terminal,
             #[cfg(linux_boot_identity_runtime)]
@@ -808,6 +812,31 @@ impl AuthenticatedBootService<'_> {
                 Ok(receive(binding))
             })
             .map_err(|error| io::Error::other(format!("live boot mapping rejected: {error:?}")))?
+    }
+
+    #[cfg(nagi_dev_ab_identity)]
+    pub(super) fn report_development_ab_readback(&self) -> io::Result<()> {
+        let selection = self.owner.development_ab.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "development C3 readback requires the selected journal",
+            )
+        })?;
+        let data = self.verified_identity_data.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "development C3 readback requires verified Data",
+            )
+        })?;
+        let filesystem_uuid = data.verified_filesystem_uuid()?;
+        self.owner
+            .c3
+            .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)?;
+        super::log_pid1_stderr(format_args!(
+            "{}",
+            selection.durable_readback_message(filesystem_uuid)
+        ));
+        Ok(())
     }
 
     pub(super) fn retire(mut self) -> io::Result<()> {

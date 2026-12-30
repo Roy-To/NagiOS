@@ -4,7 +4,7 @@ use std::io::Read;
 
 const MAX_DESCRIPTOR_BYTES: u64 = 192;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct JournalSelection {
     pub(crate) attempt: String,
     system_sha256: String,
@@ -15,9 +15,20 @@ impl JournalSelection {
     pub(crate) fn directory_name(&self) -> String {
         format!("c3-identity-trial-{}-{}", self.system_sha256, self.attempt)
     }
+
+    pub(crate) fn durable_readback_message(&self, filesystem_uuid: &str) -> String {
+        let mode = match self.mode {
+            JournalMode::Trial => "trial",
+            JournalMode::Confirmed => "confirmed",
+        };
+        format!(
+            "NAGI_DEV_AB_C3_READBACK system_sha256={} journal_attempt={} mode={mode} data_uuid={filesystem_uuid}",
+            self.system_sha256, self.attempt
+        )
+    }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JournalMode {
     Trial,
     Confirmed,
@@ -118,6 +129,11 @@ mod tests {
                 format!("c3-identity-trial-{DIGEST}-{ATTEMPT}")
             );
             assert_eq!(parsed.mode, expected);
+            let data_uuid = "675f8a0e-2d74-4c5a-ad9d-dd5ad8f20c12";
+            assert_eq!(
+                parsed.durable_readback_message(data_uuid),
+                format!("NAGI_DEV_AB_C3_READBACK system_sha256={DIGEST} journal_attempt={ATTEMPT} mode={mode} data_uuid={data_uuid}")
+            );
         }
     }
 

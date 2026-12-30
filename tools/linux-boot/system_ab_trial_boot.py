@@ -1,5 +1,6 @@
 """Project the verified development selection into a private boot archive."""
 
+from dataclasses import dataclass
 import hashlib
 import json
 
@@ -10,9 +11,26 @@ from system_ab_bundle import SYSTEM_ENTRY, verified_payload
 from system_ab_update import BootPlan
 
 TRIAL_ENTRY = "nagi-development-ab-selection"
+READBACK_PREFIX = "NAGI_DEV_AB_C3_READBACK "
+
+
+@dataclass(frozen=True)
+class ProjectedTrialBoot:
+    archive: bytes
+    expected_readback: str | None
+
+
+def prepare_trial_boot(plan: BootPlan, public_key: bytes, data_uuid: str) -> ProjectedTrialBoot:
+    archive, readback = _project_initramfs(plan, public_key)
+    return ProjectedTrialBoot(archive, None if readback is None else f"{readback} data_uuid={data_uuid}")
 
 
 def build_trial_initramfs(plan: BootPlan, public_key: bytes) -> bytes:
+    archive, _ = _project_initramfs(plan, public_key)
+    return archive
+
+
+def _project_initramfs(plan: BootPlan, public_key: bytes) -> tuple[bytes, str | None]:
     """Read only the archive selected by a locked, verified development boot plan."""
     original = (plan.system / "initramfs.cpio").read_bytes()
     if hashlib.sha256(original).hexdigest() != plan.initramfs_sha256:
@@ -23,7 +41,7 @@ def build_trial_initramfs(plan: BootPlan, public_key: bytes) -> bytes:
     if plan.attempt is not None and plan.attempt != plan.journal_attempt:
         raise ValueError("the active trial attempt differs from the journal attempt")
     if plan.journal_attempt is None:
-        return original
+        return original, None
 
     signed = next((payload for name, _, payload in entries if name == SYSTEM_ENTRY), None)
     if signed is None:
@@ -53,4 +71,6 @@ def build_trial_initramfs(plan: BootPlan, public_key: bytes) -> bytes:
     projected = bytearray(original[:trailer])
     _entry(projected, TRIAL_ENTRY, inode=inode, mode=0o100400, nlink=1, payload=descriptor)
     projected.extend(original[trailer:])
-    return bytes(projected)
+    readback = (f"{READBACK_PREFIX}system_sha256={digest} "
+                f"journal_attempt={plan.journal_attempt} mode={mode}")
+    return bytes(projected), readback
