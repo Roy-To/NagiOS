@@ -11,8 +11,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_CONFIRMATIONS: usize = 1024;
 
+pub(crate) enum SearchEntryReadMode<'a> {
+    Metadata(Option<DurableResourceId>),
+    ExistingIdentity {
+        root: &'a Location,
+        expected: ResourceId,
+    },
+}
+
 type SearchEntryRead<'a> =
-    dyn Fn(&Location, Option<DurableResourceId>) -> Result<FileEntry, FilesError> + 'a;
+    dyn Fn(&Location, SearchEntryReadMode<'_>) -> Result<Option<FileEntry>, FilesError> + 'a;
 
 struct CopyControl<'a> {
     cancellation: &'a CancellationToken,
@@ -235,7 +243,8 @@ where
     }
 
     /// Visits a directory under Enumerate authority. The callback can repeat
-    /// the ordinary Read check for an entry without acquiring another scope.
+    /// the ordinary Read check or read an existing durable ID without
+    /// acquiring another scope.
     pub(crate) fn visit_search_entries(
         &mut self,
         location: &Location,
@@ -245,8 +254,15 @@ where
             service.ensure_available()?;
             service.authorize(CapabilityRight::Enumerate, location)?;
             service.provider.visit_entries(location, &mut |entry| {
-                visit(entry, &|child, hint| {
-                    service.metadata_with_index_hint(child, hint)
+                visit(entry, &|child, mode| match mode {
+                    SearchEntryReadMode::Metadata(hint) => {
+                        service.metadata_with_index_hint(child, hint).map(Some)
+                    }
+                    SearchEntryReadMode::ExistingIdentity { root, expected } => {
+                        service.authorize_search_path(root, child)?;
+                        service.provider.existing_current_durable_resource(child, expected)
+                            .map(|row| row.map(|(entry, _)| entry))
+                    }
                 })
             })
         })

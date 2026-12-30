@@ -1,5 +1,6 @@
 use std::{borrow::Cow, cmp::Ordering};
 
+use crate::service::SearchEntryReadMode;
 use crate::{
     CapabilityAuthorizer, DurableResourceId, EntryKind, FileEntry, FilesError, FilesErrorKind,
     FilesService, FilesystemProvider, Location, ResourceId,
@@ -34,6 +35,21 @@ enum DurableIdentityAccess {
     ExistingOnly,
 }
 
+#[derive(Clone, Copy)]
+enum SearchScope {
+    Files,
+    Home,
+}
+
+impl SearchScope {
+    fn matches(self, entry: &FileEntry, location: &Location, query: &str) -> bool {
+        match self {
+            Self::Files => matches_query(entry, location, query),
+            Self::Home => matches_openable_name(entry, location, query),
+        }
+    }
+}
+
 pub struct FilesSearchProvider {
     pub max_depth: usize,
 }
@@ -56,7 +72,15 @@ impl FilesSearchProvider {
         P: FilesystemProvider,
         A: CapabilityAuthorizer,
     {
-        self.search_inner(service, start, query, limit, None, &|_| None, matches_query)
+        self.search_inner(
+            service,
+            start,
+            query,
+            limit,
+            None,
+            &|_| None,
+            SearchScope::Files,
+        )
     }
 
     /// Uses the owner's streaming list path and returns no partial results if
@@ -96,7 +120,7 @@ impl FilesSearchProvider {
             limit,
             Some(check_active),
             index_hint,
-            matches_query,
+            SearchScope::Files,
         )
     }
 
@@ -164,9 +188,9 @@ impl FilesSearchProvider {
     {
         check_active()?;
         let limit = limit.min(crate::backend::DIRECTORY_PAGE_SIZE);
-        let matches = match identity_access {
-            DurableIdentityAccess::AssignIfMissing => matches_query,
-            DurableIdentityAccess::ExistingOnly => matches_openable_name,
+        let scope = match identity_access {
+            DurableIdentityAccess::AssignIfMissing => SearchScope::Files,
+            DurableIdentityAccess::ExistingOnly => SearchScope::Home,
         };
         let ranked = match identity_access {
             DurableIdentityAccess::AssignIfMissing => {
@@ -179,7 +203,7 @@ impl FilesSearchProvider {
                 limit,
                 Some(check_active),
                 &|_| None,
-                matches,
+                scope,
             )?,
         };
         let query = normalize_search_text(query);
@@ -208,7 +232,7 @@ impl FilesSearchProvider {
                     if entry.id == candidate.resource_id
                         && entry.child_location() == candidate.location
                         && matches!(entry.kind, EntryKind::File | EntryKind::Folder)
-                        && matches(&entry, &candidate.location, &query) =>
+                        && scope.matches(&entry, &candidate.location, &query) =>
                 {
                     records.push(DurableSearchRecord {
                         resource_id,
@@ -258,7 +282,8 @@ impl FilesSearchProvider {
                 visited += 1;
                 if matches!(entry.kind, EntryKind::File | EntryKind::Folder) {
                     let child = entry.child_location();
-                    let current = metadata(&child, None)?;
+                    let current = metadata(&child, SearchEntryReadMode::Metadata(None))?
+                        .ok_or_else(|| FilesError::new(FilesErrorKind::Conflict).at(child.clone()))?;
                     if current.id != entry.id
                         || current.kind != entry.kind
                         || current.child_location() != child
@@ -401,7 +426,7 @@ impl FilesSearchProvider {
         limit: usize,
         mut check_active: Option<&mut dyn FnMut() -> Result<(), FilesError>>,
         index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
-        matches_entry: fn(&FileEntry, &Location, &str) -> bool,
+        scope: SearchScope,
     ) -> Result<Vec<SearchRecord>, FilesError>
     where
         P: FilesystemProvider,
@@ -433,13 +458,20 @@ impl FilesSearchProvider {
                 }
 
                 let child = entry.child_location();
-                if entry.kind != EntryKind::Symlink && matches_entry(&entry, &child, &query) {
-                    match metadata(&child, index_hint(&child)) {
-                        Ok(authorized_entry)
+                if entry.kind != EntryKind::Symlink && scope.matches(&entry, &child, &query) {
+                    let mode = match scope {
+                        SearchScope::Files => SearchEntryReadMode::Metadata(index_hint(&child)),
+                        SearchScope::Home => SearchEntryReadMode::ExistingIdentity {
+                            root: start,
+                            expected: entry.id,
+                        },
+                    };
+                    match metadata(&child, mode) {
+                        Ok(Some(authorized_entry))
                             if authorized_entry.id == entry.id
                                 && authorized_entry.child_location() == child
                                 && authorized_entry.kind != EntryKind::Symlink
-                                && matches_entry(&authorized_entry, &child, &query) =>
+                                && scope.matches(&authorized_entry, &child, &query) =>
                         {
                             matches.push(SearchRecord {
                                 resource_id: authorized_entry.id,
@@ -455,7 +487,8 @@ impl FilesSearchProvider {
                             }
                         }
                         Ok(_) => {}
-                        Err(error) if inaccessible(error.kind) || vanished(error.kind) => {}
+                        Err(error) if inaccessible(error.kind) || vanished(error.kind)
+                            || (matches!(scope, SearchScope::Home) && error.kind == FilesErrorKind::Conflict) => {}
                         Err(error) => return Err(error),
                     }
                 }

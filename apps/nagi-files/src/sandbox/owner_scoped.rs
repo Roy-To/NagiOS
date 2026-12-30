@@ -2462,6 +2462,7 @@ mod tests {
                 root.create_file_new(Path::new("standby"), b"replacement")?;
                 root.create_directory(Path::new("private-folder"))?;
                 root.create_file_new(Path::new("private-folder/other.txt"), b"unrelated")?;
+                root.create_file_new(Path::new("other"), b"legacy exact match")?;
                 Ok(())
             },
             |root| {
@@ -2640,6 +2641,19 @@ mod tests {
                             .search_existing_ids(files, &directory, "other.txt", 10, &mut || Ok(()))
                             .unwrap().len(),
                         1,
+                    );
+
+                    // An unassigned exact-name match must not use the sole
+                    // result slot ahead of an eligible partial-name match.
+                    let visible = search
+                        .search_existing_ids(files, &directory, "other", 1, &mut || Ok(()))
+                        .unwrap();
+                    assert_eq!(visible.len(), 1);
+                    assert_eq!(visible[0].title, "other.txt");
+                    let legacy = File::open(fixture_directory.join("other")).unwrap();
+                    assert_eq!(
+                        rustix::fs::fgetxattr(&legacy, "trusted.nagi.files.identity", &mut [0u8; 32][..]),
+                        Err(rustix::io::Errno::NODATA),
                     );
                 });
             },
