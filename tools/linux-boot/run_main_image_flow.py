@@ -23,6 +23,7 @@ import shutil
 import socket
 import string
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 from functools import partial
 from pathlib import Path
@@ -149,11 +150,23 @@ class Guest:
         self.serial = run / "serial.log"
         self.serial.unlink(missing_ok=True)
         self.socket = run / "qmp.sock"
-        self.socket.unlink(missing_ok=True)
-        log = (run / f"qemu-boot{boot}.log").open("wb")
-        self.process = subprocess.Popen(self.launch_argv(bundle), cwd=run, stdin=subprocess.DEVNULL,
-                                        stdout=log, stderr=subprocess.STDOUT)
-        log.close()
+        self._qmp_directory = None
+        argv = self.launch_argv(bundle)
+        try:
+            # BSD sockaddr_un allows at most 103 path bytes plus the terminator.
+            if len(os.fsencode(self.socket.absolute())) >= 104:
+                self._qmp_directory = TemporaryDirectory(prefix="nagi-dev-qmp-", dir="/tmp")
+                self.socket = Path(self._qmp_directory.name) / "qmp.sock"
+                argv[argv.index("-qmp") + 1] = f"unix:{self.socket},server=on,wait=off"
+            else:
+                self.socket.unlink(missing_ok=True)
+            with (run / f"qemu-boot{boot}.log").open("wb") as log:
+                self.process = subprocess.Popen(argv, cwd=run, stdin=subprocess.DEVNULL,
+                                                stdout=log, stderr=subprocess.STDOUT)
+        except BaseException:
+            if self._qmp_directory is not None:
+                self._qmp_directory.cleanup()
+            raise
         self.last = b""
 
     def launch_argv(self, bundle: Path) -> list[str]:
@@ -321,7 +334,11 @@ class Guest:
             except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
                 self.process.kill()
                 self.process.wait()
-        shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+        try:
+            shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+        finally:
+            if self._qmp_directory is not None:
+                self._qmp_directory.cleanup()
         return clean
 
 
