@@ -187,6 +187,10 @@ pub(super) fn run(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
+    #[cfg(nagi_dev_local_ai)]
+    _development_model_mount: Option<
+        &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
     #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
     locale: nagi_localization::Locale,
     #[cfg(feature = "linux-files-app")]

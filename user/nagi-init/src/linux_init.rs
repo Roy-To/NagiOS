@@ -700,7 +700,7 @@ pub(crate) fn run() -> ExitCode {
     match linux_boot_package_inputs::boot_catalog_public_key().and_then(|key| {
         linux_mount_prerequisites::development_model::mount_from_boot(&_system_mount, key)
     }) {
-        Ok(mount) => backend.development_model_mount = Some(mount),
+        Ok(mount) => backend.development_model_mount = Some(std::sync::Arc::new(mount)),
         Err(reason) => pid1_log!("NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE reason={reason}"),
     }
 
@@ -11672,7 +11672,7 @@ struct UnconnectedBackend {
         not(linux_dev_preview_smoke)
     ))]
     development_model_mount:
-        Option<linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+        Option<std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelMount>>,
     /// Why nobody can sign in, until the login screen takes over the display.
     #[cfg(all(
         target_os = "linux",
@@ -12193,6 +12193,8 @@ impl InitBackend for UnconnectedBackend {
                                         &app_persistence,
                                         &mut data.storage,
                                         &mut self.startup_stop,
+                                        #[cfg(nagi_dev_local_ai)]
+                                        self.development_model_mount.as_ref(),
                                     )
                                 })();
                                 #[cfg(not(all(

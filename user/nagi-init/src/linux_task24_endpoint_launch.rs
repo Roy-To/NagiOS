@@ -945,6 +945,10 @@ pub(super) fn run_release_login(
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
     startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
+    #[cfg(nagi_dev_local_ai)]
+    development_model_mount: Option<
+        &std::sync::Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -1133,6 +1137,8 @@ pub(super) fn run_release_login(
                         package.owner,
                         blobs,
                         storage,
+                        #[cfg(nagi_dev_local_ai)]
+                        development_model_mount,
                         #[cfg(feature = "linux-notification-owner")]
                         notifications.as_ref(),
                         locale,

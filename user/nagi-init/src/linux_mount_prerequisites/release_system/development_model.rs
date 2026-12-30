@@ -12,6 +12,7 @@ use std::io::Read;
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::sync::Arc;
 
 const MAPPING_NAME: &[u8] = b"nagi-development-model";
 const MOUNT_PATH: &str = "/nagi-model";
@@ -148,12 +149,12 @@ pub(in crate::linux_init) struct DevelopmentModelPayloads {
     model: File,
     model_length: NonZeroU64,
     executable: Vec<u8>,
-    mount: DevelopmentModelMount,
+    mount: Arc<DevelopmentModelMount>,
 }
 
 impl DevelopmentModelPayloads {
     pub(in crate::linux_init) fn verify(
-        mount: DevelopmentModelMount,
+        mount: Arc<DevelopmentModelMount>,
     ) -> Result<Self, &'static str> {
         let profile = worker_profile([
             // Rust's AVX feature detection includes the OS XCR0 state check.
