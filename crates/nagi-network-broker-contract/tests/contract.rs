@@ -55,6 +55,52 @@ fn authorization_precedes_lookup() {
 }
 
 #[test]
+fn missing_consent_and_another_session_never_resolve() {
+    for (expected, current) in [
+        (
+            Binding {
+                grant: 0,
+                ..binding()
+            },
+            Binding {
+                grant: 0,
+                ..binding()
+            },
+        ),
+        (
+            binding(),
+            Binding {
+                session: 6,
+                ..binding()
+            },
+        ),
+    ] {
+        assert!(matches!(
+            prepare(
+                request(),
+                expected,
+                current,
+                |_| false,
+                || panic!("unexpected lookup")
+            ),
+            Err(Error::BindingChanged)
+        ));
+    }
+}
+
+#[test]
+fn revoked_consent_prevents_dial_start() {
+    let ticket = prepare_ticket(&[FIRST], &[]).unwrap();
+    assert!(matches!(
+        ticket.start(Binding {
+            grant: 0,
+            ..binding()
+        }),
+        Err(Error::BindingChanged)
+    ));
+}
+
+#[test]
 fn all_answers_must_be_allowed() {
     for (answers, selected_link) in [
         (vec![FIRST, LOCAL], vec![]),
@@ -180,6 +226,29 @@ fn exact_endpoint_and_current_binding_are_required_at_delivery() {
         assert!(result.is_err());
         assert_eq!(count.get(), 1);
     }
+}
+
+#[test]
+fn revoked_consent_during_connect_drops_the_undelivered_stream() {
+    let dropped = Rc::new(Cell::new(0));
+    let attempt = prepare_ticket(&[FIRST], &[])
+        .unwrap()
+        .start(binding())
+        .unwrap();
+    let endpoint = attempt.endpoint();
+    let rejected = deliver(
+        attempt,
+        Binding {
+            grant: 0,
+            ..binding()
+        },
+        Connected {
+            endpoint,
+            stream: Stream(dropped.clone()),
+        },
+    );
+    assert!(matches!(rejected, Err(Error::BindingChanged)));
+    assert_eq!(dropped.get(), 1);
 }
 
 #[test]
