@@ -55,8 +55,8 @@ def identity_assessment(pair: SystemPair) -> dict:
     }
 
 
-def write_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
-                  error: Exception, default_reason: str) -> None:
+def write_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
+                  error: Exception, default_reason: str, assessment: dict) -> None:
     if isinstance(error, GuestStartupFailure):
         reason = error.reason
     elif isinstance(error, GuestExitedBeforeReady):
@@ -69,9 +69,9 @@ def write_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
         reason = default_reason
     receipt = {
         "scope": "development_system_ab",
-        **identity_assessment(pair),
+        **assessment,
         "release_accepted": False,
-        "sources": [pair.a_identity["source"], pair.b_identity["source"]],
+        "sources": sources,
         "boots": boots,
         "failure": {
             "phase": phase,
@@ -80,6 +80,21 @@ def write_failure(path: Path, pair: SystemPair, boots: list[dict], phase: str,
         },
     }
     path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
+@contextmanager
+def record_failure(path: Path, sources: list[str], boots: list[dict], phase: str,
+                   default_reason: str, assessment: dict):
+    try:
+        yield
+    except Exception as error:
+        error.add_note(f"System A/B phase: {phase}")
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_failure(path, sources, boots, phase, error, default_reason, assessment)
+        except OSError:
+            error.add_note("Could not save the System A/B failure receipt")
+        raise
 
 
 def run_pair(pair: SystemPair, output: Path) -> dict:
@@ -112,17 +127,12 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
                   observe_boot) -> dict:
     boots = []
 
-    @contextmanager
     def retain_failure(phase, default_reason):
-        try:
-            yield
-        except Exception as error:
-            error.add_note(f"System A/B phase: {phase}")
-            try:
-                write_failure(output / "failure.json", pair, boots, phase, error, default_reason)
-            except OSError:
-                error.add_note("Could not save the System A/B failure receipt")
-            raise
+        return record_failure(
+            output / "failure.json",
+            [pair.a_identity["source"], pair.b_identity["source"]],
+            boots, phase, default_reason, identity_assessment(pair),
+        )
 
     def check_data(path, phase):
         if not os.path.samestat(original, path.stat()):
@@ -233,9 +243,13 @@ def main() -> None:
             parser.error("development checkouts must be clean")
     args.output.mkdir(mode=0o700)
     output = args.output.resolve(strict=True)
-    pair = build_pair(args.repo_a.resolve(), args.source_a, args.repo_b.resolve(), args.source_b,
-                      args.assets.resolve(), output / "pair",
-                      trial_identity_generation=args.trial_identity_generation)
+    with record_failure(
+        output / "run" / "failure.json", [args.source_a, args.source_b], [],
+        "build-pair", "system-pair-build-failed", {},
+    ):
+        pair = build_pair(args.repo_a.resolve(), args.source_a, args.repo_b.resolve(), args.source_b,
+                          args.assets.resolve(), output / "pair",
+                          trial_identity_generation=args.trial_identity_generation)
     runner = run_pair if args.trial_identity_generation is None else run_identity_trial_pair
     result = runner(pair, output / "run")
     (output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
