@@ -311,15 +311,18 @@ class Guest:
         """Let the guest finish the last key before the next one."""
         self.settle(self.run / "pending.png", timeout=10.0)
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Archive serial and report whether QMP quit was acknowledged and exited cleanly."""
+        clean = False
         if self.process.poll() is None:
             try:
                 qmp_command(self.socket, "quit", 5)
-                self.process.wait(timeout=20)
+                clean = self.process.wait(timeout=20) == 0
             except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
                 self.process.kill()
                 self.process.wait()
         shutil.copyfile(self.serial, self.run / f"serial-boot{self.boot}.log")
+        return clean
 
 
 # Reference glyph pixels rendered by the Desktop Painter at 320 × 200.
