@@ -219,9 +219,9 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
     let expired = || Instant::now() >= job.deadline;
     let session_stopped = || linux_local_ai_session_check::stopped(session, cancelled);
     let stopped = || expired() || session_stopped() || expired();
-    let stop_stage = || {
+    let stop_stage = |deadline_stage| {
         if expired() {
-            "request_deadline"
+            deadline_stage
         } else {
             "session_revalidation"
         }
@@ -231,13 +231,13 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
         let media = Arc::new(
             DevelopmentModelPayloads::verify_while(Arc::clone(mount), stopped).map_err(
                 |error| match error {
-                    "model_payload_cancelled" => stop_stage(),
+                    "model_payload_cancelled" => stop_stage("media_revalidation_deadline"),
                     _ => "media_revalidation",
                 },
             )?,
         );
         if stopped() {
-            return Err(stop_stage());
+            return Err(stop_stage("media_revalidation_deadline"));
         }
         let worker = LocalAiWorker::launch(
             job.attempt,
@@ -248,13 +248,13 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
             || cancelled() || expired(),
         )
         .map_err(|failure| match failure {
-            LaunchFailure::Session => stop_stage(),
+            LaunchFailure::Session => stop_stage("worker_launch_deadline"),
             _ => failure.stage(),
         })?;
         let text = worker
             .generate(job.prompt, job.deadline, session_stopped)
             .map_err(|(failure, checkpoint)| {
-                if failure == Failure::EngineExited {
+                if matches!(failure, Failure::EngineExited | Failure::Deadline) {
                     worker_checkpoint = Some(checkpoint);
                 }
                 exchange_failure_stage(failure)
@@ -287,7 +287,7 @@ fn exchange_failure_stage(failure: Failure) -> &'static str {
     match failure {
         Failure::ModelUnavailable | Failure::ModelMismatch => "model_loading",
         Failure::MemoryUnavailable | Failure::InsufficientMemory => "model_memory",
-        Failure::Deadline => "request_deadline",
+        Failure::Deadline => "worker_exchange_deadline",
         Failure::Cancelled => "session_revalidation",
         Failure::OutputTooLarge => "answer_validation",
         Failure::EngineExited => "worker_exited",
