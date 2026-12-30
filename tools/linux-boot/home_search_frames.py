@@ -1,10 +1,12 @@
 """Recognize fixed synthetic Home Search rows in a development PPM capture."""
 
 from functools import cache
+import hashlib
 from pathlib import Path
 import re
 
 from home_search_fixture import DIRECTORY, NOTE_TITLE, QUERY
+from run_main_image_flow import FlowError, Guest
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -161,3 +163,22 @@ def fixture_row_targets(
            for y in range(top + 26 * count, 169) for x in range(8, 312)):
         return None
     return targets
+
+
+def click_fixture_row(
+    guest: Guest, capture: Path, locale: str, files: int, notes: int, title: str,
+    *, unavailable: tuple[str, ...] = (),
+) -> str:
+    """Click a validated row after the caller has confirmed the owner response."""
+    def targets(frame):
+        return fixture_row_targets(frame, locale, files, notes, unavailable=unavailable)
+
+    initial = targets(guest.ppm_frame())
+    if initial is None or title not in initial:
+        raise FlowError("expected visible Home Search row before moving the pointer")
+    guest.move_pointer(*initial[title])
+    settled = guest.settle(
+        capture, accept_unchanged=True, expected_frame=lambda frame: targets(frame) == initial,
+    )
+    guest.click_pointer()
+    return hashlib.sha256(settled).hexdigest()

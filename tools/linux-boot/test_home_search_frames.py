@@ -1,7 +1,10 @@
 import hashlib
 import unittest
+from pathlib import Path
+from unittest.mock import Mock
 
-from home_search_frames import fixture_row_targets, fixture_rows_visible, load_glyphs, text_pixels
+from home_search_frames import click_fixture_row, fixture_row_targets, fixture_rows_visible, load_glyphs, text_pixels
+from run_main_image_flow import FlowError
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -102,6 +105,48 @@ class HomeSearchFramesTest(unittest.TestCase):
                                  {})
                 frame = self.frame((FOLDER, NOTE, NOTE), locale=locale)
                 self.assertIsNone(fixture_row_targets(frame, locale, 2, 1))
+
+    def test_pointer_click_requires_the_same_rows_after_movement(self):
+        for locale in ("en", "ja"):
+            for after, accepted in (
+                ((FOLDER, NOTE, FILE), True),
+                ((FOLDER, FILE, NOTE), False),
+                ((FOLDER, NOTE), False),
+            ):
+                with self.subTest(locale=locale, after=after):
+                    initial = self.frame((FOLDER, NOTE, FILE), locale=locale)
+                    settled = self.frame(after, locale=locale)
+                    settled = settled[:-1] + bytes([settled[-1] ^ 1])
+                    guest = Mock()
+                    guest.ppm_frame.return_value = initial
+                    capture = Path("private-search-selection.ppm")
+
+                    def settle(path, *, accept_unchanged, expected_frame):
+                        self.assertEqual(path, capture)
+                        self.assertTrue(accept_unchanged)
+                        guest.move_pointer.assert_called_once_with(160, 108)
+                        guest.click_pointer.assert_not_called()
+                        if not expected_frame(settled):
+                            raise FlowError("screen did not settle")
+                        return settled
+
+                    guest.settle.side_effect = settle
+                    if accepted:
+                        digest = click_fixture_row(guest, capture, locale, 2, 1, NOTE[0])
+                        self.assertEqual(digest, hashlib.sha256(settled).hexdigest())
+                        guest.click_pointer.assert_called_once_with()
+                    else:
+                        with self.assertRaisesRegex(FlowError, "screen did not settle"):
+                            click_fixture_row(guest, capture, locale, 2, 1, NOTE[0])
+                        guest.click_pointer.assert_not_called()
+
+    def test_pointer_does_not_move_for_an_absent_title(self):
+        guest = Mock()
+        guest.ppm_frame.return_value = self.frame((FOLDER, FILE))
+        with self.assertRaisesRegex(FlowError, "expected visible Home Search row"):
+            click_fixture_row(guest, Path("private-selection.ppm"), "en", 2, 0, NOTE[0])
+        guest.move_pointer.assert_not_called()
+        guest.click_pointer.assert_not_called()
 
     def test_caption_masks_match_the_rust_home_renderer(self):
         # Light-theme 320x200 surface::draw output at 299cd3cf. These values
