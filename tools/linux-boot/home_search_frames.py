@@ -14,9 +14,14 @@ SURFACE = bytes((255, 255, 255))
 PRIMARY = bytes((25, 37, 43))
 SECONDARY = bytes((77, 94, 101))
 FOCUS = bytes((0, 116, 108))
+DANGER = bytes((174, 48, 58))
 LABELS = {
     "en": ("Search", "No matching results.", "results", "Everything", "Files", "Notes"),
     "ja": ("検索", "一致する結果はありません。", "件", "全て", "ファイル", "メモ"),
+}
+ISSUE_LABELS = {
+    "en": ("(incomplete)", "Could not get results."),
+    "ja": ("(未完了)", "結果を読み込めませんでした。"),
 }
 FIXTURE_COUNTS = ((0, 0), (0, 1), (2, 0), (2, 1))
 
@@ -70,14 +75,22 @@ def matches_text(pixel, glyphs, x, y, label, color, *, room=None, caret=False):
     )
 
 
-def fixture_rows_visible(frame: bytes, locale: str, files: int, notes: int) -> bool:
+def fixture_rows_visible(
+    frame: bytes, locale: str, files: int, notes: int, *, unavailable: tuple[str, ...] = ()
+) -> bool:
     """Check the query, unfiltered result count and all visible fixture rows.
 
     Only the standard 320×200 field-focused layout is covered. An empty frame
-    can be drawn while the resource request is still in flight. The caller must
-    independently establish settlement before recording absent resource rows.
+    can be drawn while the resource request is still in flight. Denied and
+    failed providers use the same issue labels. The caller must independently
+    establish settlement and authorization before recording absent resources.
     """
     if locale not in LABELS or (files, notes) not in FIXTURE_COUNTS:
+        return False
+    sources_without_rows = {
+        source for source, count in (("files", files), ("notes", notes)) if count == 0
+    }
+    if len(unavailable) != len(set(unavailable)) or set(unavailable) - sources_without_rows:
         return False
     pixel = l9_surface_pixels(frame)
     if pixel is None:
@@ -86,6 +99,9 @@ def fixture_rows_visible(frame: bytes, locale: str, files: int, notes: int) -> b
     title, empty, results, everything, file_label, note_label = LABELS[locale]
     count = files + notes
     status = f"{count} {results}" if count else empty
+    incomplete, provider_failure = ISSUE_LABELS[locale]
+    if unavailable:
+        status += f" {incomplete}"
     if not (
         pixel(8, 20) == pixel(311, 37) == FOCUS
         and pixel(0, 199) == pixel(319, 199) == CANVAS
@@ -106,6 +122,17 @@ def fixture_rows_visible(frame: bytes, locale: str, files: int, notes: int) -> b
         if not matches_text(pixel, glyphs, 12, 56, f"{everything} {count}", PRIMARY):
             return False
         top += 17
+
+    source_labels = {"files": file_label, "notes": note_label}
+    issue_lines = {f"{source_labels[source]}: {provider_failure}" for source in unavailable}
+    for _ in unavailable:
+        line = next((line for line in issue_lines if matches_text(
+            pixel, glyphs, 8, top, line, DANGER, room=304)), None)
+        if line is None:
+            return False
+        issue_lines.remove(line)
+        top += 11
+
     for row_top in range(top, top + 26 * count, 26):
         title = next((title for title in expected if matches_text(
             pixel, glyphs, 13, row_top + 3, title, PRIMARY, room=294)), None)

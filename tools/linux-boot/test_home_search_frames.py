@@ -1,6 +1,8 @@
+import hashlib
 import unittest
 
 from home_search_frames import fixture_rows_visible, load_glyphs, text_pixels
+from task24_rfb_automatic import l9_surface_pixels
 
 
 CANVAS = bytes((243, 247, 247))
@@ -8,6 +10,7 @@ SURFACE = bytes((255, 255, 255))
 PRIMARY = bytes((25, 37, 43))
 SECONDARY = bytes((77, 94, 101))
 FOCUS = bytes((0, 116, 108))
+DANGER = bytes((174, 48, 58))
 
 FILE = ("crosscheck.txt", "Files")
 FOLDER = ("crosscheck-dir", "Files")
@@ -20,7 +23,7 @@ class HomeSearchFramesTest(unittest.TestCase):
         cls.glyphs = load_glyphs()
 
     def frame(self, rows=(), *, status=None, query="crosscheck", locale="en", width=800,
-              scroll=0, caret=True):
+              scroll=0, caret=True, unavailable=()):
         origin_x, origin_y = (width - 320) // 2, 200
         pixels = bytearray(bytes((0, 0, 0)) * (width * 600))
 
@@ -48,12 +51,19 @@ class HomeSearchFramesTest(unittest.TestCase):
                 status = f"{len(rows)} " + ("件" if japanese else "results")
             else:
                 status = "一致する結果はありません。" if japanese else "No matching results."
+        if unavailable:
+            status += " (未完了)" if japanese else " (incomplete)"
         label(8, 42, status, SECONDARY)
 
         top = 53
         if len({category for _, category in rows}) > 1:
             label(12, 56, "全て 3" if japanese else "Everything 3", PRIMARY)
             top += 17
+        for category in unavailable:
+            provider = categories.get(category, category)
+            issue = "結果を読み込めませんでした。" if japanese else "Could not get results."
+            label(8, top, f"{provider}: {issue}", DANGER)
+            top += 11
         for index, (title, category) in enumerate(rows[scroll:]):
             y = top + index * 26
             if index == 0:
@@ -61,6 +71,8 @@ class HomeSearchFramesTest(unittest.TestCase):
                 fill(9, y + 1, 302, 23, SURFACE)
             label(13, y + 3, title, PRIMARY)
             detail = categories.get(category, category)
+            if title == "crosscheck.txt":
+                detail += "  fixture location"
             label(13, y + 14, detail, SECONDARY)
         label(8, 186, "Esc", SECONDARY)
         return f"P6\n{width} 600\n255\n".encode() + pixels
@@ -75,6 +87,49 @@ class HomeSearchFramesTest(unittest.TestCase):
                 with self.subTest(locale=locale, rows=rows):
                     self.assertTrue(fixture_rows_visible(self.frame(rows, locale=locale),
                                                         locale, *counts))
+
+    def test_caption_masks_match_the_rust_home_renderer(self):
+        # Light-theme 320x200 surface::draw output at 299cd3cf. These values
+        # come from actual Rust pixels, independent of the Python glyph reader.
+        expected = {
+            "en": (
+                "c473fca9caf91ad38933819e27bebfbfda58bc07601041076d802b713a1fb2c9",
+                "5473b05dbfd6f2ed7664fc763bea73929948defecee3772f36c50c24de8dcf3a",
+            ),
+            "ja": (
+                "20759b2c09cd5903e40dedc65fcfb7564c105ced0dff3b7f9af7da2cf6408a31",
+                "42a8caf6bec58807f5a718c959fbeb8fc24aad0e2c8974e3918bbbaac1fb498f",
+            ),
+        }
+        query_digest = "1c50057a0836bd0c780357bc9eb970ee42eae6fe3be0f9c77bf57177aea4a341"
+        for locale, digests in expected.items():
+            pixel = l9_surface_pixels(self.frame((FILE, FOLDER, NOTE), locale=locale))
+            crops = ((13, 25, 70, PRIMARY), (8, 42, 256, SECONDARY),
+                     (13, 84, 250, SECONDARY))
+            for (x, y, width, ink), digest in zip(crops, (query_digest, *digests), strict=True):
+                with self.subTest(locale=locale, x=x, y=y):
+                    mask = bytes(pixel(x + dx, y + dy) == ink
+                                 for dy in range(9) for dx in range(width))
+                    self.assertEqual(hashlib.sha256(mask).hexdigest(), digest)
+
+    def test_requires_exact_unavailable_sources_and_rejects_missed_issues(self):
+        for locale in ("en", "ja"):
+            cases = (
+                ((), (0, 0), ("Notes", "Files"), ("files", "notes")),
+                ((NOTE,), (0, 1), ("Files",), ("files",)),
+                ((FOLDER, FILE), (2, 0), ("Notes",), ("notes",)),
+            )
+            for rows, counts, displayed, expected in cases:
+                with self.subTest(locale=locale, expected=expected):
+                    frame = self.frame(rows, locale=locale, unavailable=displayed)
+                    self.assertTrue(fixture_rows_visible(frame, locale, *counts,
+                                                        unavailable=expected))
+                    self.assertFalse(fixture_rows_visible(frame, locale, *counts))
+                    self.assertFalse(fixture_rows_visible(
+                        self.frame(rows, locale=locale), locale, *counts,
+                        unavailable=expected))
+        wrong_issue = self.frame((NOTE,), unavailable=("Notes",))
+        self.assertFalse(fixture_rows_visible(wrong_issue, "en", 0, 1, unavailable=("files",)))
 
     def test_rejects_loading_wrong_query_filtered_and_incomplete_answers(self):
         for frame in (
