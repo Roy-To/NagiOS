@@ -110,31 +110,6 @@ def run_with_observer(pair: SystemPair, output: Path, observe_boot) -> dict:
 
 def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_result,
                   observe_boot) -> dict:
-    store = output / "system-store"
-    store.mkdir(mode=0o700)
-    update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
-    uuid = expected_data_uuid(pair)
-    sample = output / "witness"
-    sample.write_bytes(WITNESS)
-
-    def check_data(path, phase):
-        if not os.path.samestat(original, path.stat()):
-            raise ValueError(f"Data image was replaced {phase}")
-        if data_uuid(path) != uuid:
-            raise ValueError(f"Data UUID differs from the signed selection {phase}")
-
-    check_data(data, "before staging")
-    update.initialize(pair.a, pair.a_identity)
-
-    def witness_digest():
-        seen = subprocess.run(
-            ["debugfs", "-R", f"cat {WITNESS_PATH}", data],
-            check=True, capture_output=True, timeout=20,
-        ).stdout
-        if seen != WITNESS:
-            raise ValueError("synthetic Data witness differs after boot")
-        return hashlib.sha256(seen).hexdigest()
-
     boots = []
 
     @contextmanager
@@ -148,6 +123,29 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             except OSError:
                 error.add_note("Could not save the System A/B failure receipt")
             raise
+
+    def check_data(path, phase):
+        if not os.path.samestat(original, path.stat()):
+            raise ValueError(f"Data image was replaced {phase}")
+        if data_uuid(path) != uuid:
+            raise ValueError(f"Data UUID differs from the signed selection {phase}")
+
+    with retain_failure("initialize-a", "system-initialization-failed"):
+        store = output / "system-store"
+        store.mkdir(mode=0o700)
+        update = SystemUpdate(store, data, pair.public_key, pair.data_selection)
+        uuid = expected_data_uuid(pair)
+        check_data(data, "before staging")
+        update.initialize(pair.a, pair.a_identity)
+
+    def witness_digest():
+        seen = subprocess.run(
+            ["debugfs", "-R", f"cat {WITNESS_PATH}", data],
+            check=True, capture_output=True, timeout=20,
+        ).stdout
+        if seen != WITNESS:
+            raise ValueError("synthetic Data witness differs after boot")
+        return hashlib.sha256(seen).hexdigest()
 
     def boot(phase, slot, trial, commit_ready=True):
         record = None
@@ -181,11 +179,13 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
         return plan
 
     # Seed the disposable filesystem before the first guest can mount it.
-    subprocess.run(
-        ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
-        cwd=output, check=True, capture_output=True, timeout=20,
-    )
-    witness_digest()
+    with retain_failure("seed-data-witness", "data-witness-seed-failed"):
+        (output / "witness").write_bytes(WITNESS)
+        subprocess.run(
+            ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
+            cwd=output, check=True, capture_output=True, timeout=20,
+        )
+        witness_digest()
     initial = boot("initial-a", "A", False)
 
     with retain_failure("stage-initial-b", "stage-update-failed"):

@@ -346,6 +346,7 @@ class SystemABBundleTest(unittest.TestCase):
         self.assertEqual([boot["synthetic_witness_sha256"] for boot in receipt["boots"][1:]],
                          receipt["synthetic_witness_sha256"])
 
+        self.check_preboot_failures(pair)
         self.check_stage_failures(pair, receipt["boots"])
 
         failed_trial_data = self.root / "failed-trial-data.raw"
@@ -513,6 +514,50 @@ class SystemABBundleTest(unittest.TestCase):
                                       pair.data_selection)
                 with update.state.locked() as state:
                     self.assertEqual(state.read().confirmed.slot, confirmed)
+
+    def check_preboot_failures(self, pair):
+        initialize = SystemUpdate.initialize
+        run_command = subprocess.run
+        for phase, reason in (
+            ("initialize-a", "system-initialization-failed"),
+            ("seed-data-witness", "data-witness-seed-failed"),
+        ):
+            with self.subTest(preboot=phase):
+                data = self.root / f"{phase}.raw"
+                output = self.root / phase
+                shutil.copyfile(pair.a / "data-template.raw", data)
+                error = OSError("internal preboot fixture detail")
+
+                def initialize_or_stop(update, source, identity):
+                    if phase == "initialize-a":
+                        raise error
+                    return initialize(update, source, identity)
+
+                def seed_or_stop(argv, *args, **kwargs):
+                    if argv[:2] == ["debugfs", "-w"]:
+                        raise error
+                    return run_command(argv, *args, **kwargs)
+
+                with (
+                    patch.object(SystemUpdate, "initialize", autospec=True,
+                                 side_effect=initialize_or_stop),
+                    patch("run_system_ab_flow.subprocess.run", side_effect=seed_or_stop),
+                    patch("run_system_ab_flow.observe_guest") as observe,
+                ):
+                    with self.assertRaises(OSError) as caught:
+                        run_pair(replace(pair, data=data), output)
+                self.assertIs(caught.exception, error)
+                observe.assert_not_called()
+                failure_text = (output / "failure.json").read_text()
+                self.assertNotIn("internal preboot fixture detail", failure_text)
+                failure = json.loads(failure_text)
+                self.assertFalse(failure["release_accepted"])
+                self.assertEqual(failure["boots"], [])
+                self.assertEqual(failure["failure"], {
+                    "phase": phase,
+                    "reason": reason,
+                    "last_pid1_checkpoint": "none-observed",
+                })
 
     def check_stage_failures(self, pair, completed_boots):
         stage_update = SystemUpdate.stage_update
