@@ -11,7 +11,9 @@ use nagi_desktop_surface_contract::{
     InputSecurityMode, SurfaceClientConfig, SurfaceClientError, SurfaceInputKind,
     SurfaceOwnerBinding, SurfaceReady, SurfaceServer, DESKTOP_SURFACE_APP_ID,
 };
-use nagi_home_owner_channel::{HomeApp as OwnerApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_owner_channel::{
+    FoundItem, FoundKind, HomeApp as OwnerApp, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
+};
 use nagi_home_search::product::{
     run_owner_surface, run_surface, NoAppList, SessionEnd, APP_IDENTIFIER,
 };
@@ -290,7 +292,7 @@ fn a_resource_search_distinguishes_waiting_empty_and_unavailable() {
             end.receive(&mut pid_one).unwrap(),
             HomeOperation::Search {
                 text: "x".into(),
-                targets: vec![nagi_home_owner_channel::SearchTarget::Files],
+                targets: vec![SearchTarget::Files],
             }
         );
         if disconnect {
@@ -1497,6 +1499,90 @@ fn search_focus_row_bottom(pixels: &[u8], width: usize) -> u16 {
         .expect("selected result outline") as u16;
     assert!(row > 40, "focus outline should be below the search field");
     row
+}
+
+#[test]
+fn home_search_pointer_dispatches_the_clicked_resource_to_its_owner() {
+    const KEY_X: u16 = 45;
+
+    let entries = [
+        (FoundKind::File, "shared-token", "Example file"),
+        (FoundKind::Folder, "folder-token", "Example folder"),
+        (FoundKind::Note, "shared-token", "Example note"),
+    ];
+    for (clicked, (kind, token, _)) in entries.iter().enumerate() {
+        let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+        pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut desktop = start_owner(home_owner);
+        let mut end = OwnerEnd::new();
+        assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Apps {
+                apps: vec![
+                    owner_app("org.nagi.files", "Files"),
+                    owner_app("org.nagi.notes", "Notes"),
+                ],
+            },
+        )
+        .unwrap();
+        desktop.frame();
+        desktop.press(TAB);
+        desktop.press(KEY_X);
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::Search {
+                text: "x".into(),
+                targets: vec![SearchTarget::Files, SearchTarget::Notes],
+            }
+        );
+        end.reply(
+            &mut pid_one,
+            &HomeResult::Found {
+                items: entries
+                    .iter()
+                    .map(|&(kind, token, title)| FoundItem {
+                        object_id: token.into(),
+                        kind,
+                        title: title.into(),
+                        title_cut: false,
+                        location: String::new(),
+                        location_cut: false,
+                        modified_unix_seconds: None,
+                        app_id: kind.target().owner_app_id().into(),
+                    })
+                    .collect(),
+                unavailable: Vec::new(),
+            },
+        )
+        .unwrap();
+        desktop.frame();
+        let rows = entries.map(|_| {
+            let pixels = desktop.press(DOWN);
+            desktop.send(DOWN, false);
+            search_focus_row_bottom(&pixels, 640) - 2
+        });
+        assert!(rows[0] < rows[1] && rows[1] < rows[2]);
+        if clicked == 2 {
+            desktop.press(UP);
+        }
+
+        desktop.pointer_button(1, true, 12, rows[clicked]);
+        desktop.frame();
+        assert_eq!(
+            end.receive(&mut pid_one).unwrap(),
+            HomeOperation::OpenSearchObject {
+                target: kind.target(),
+                object_id: (*token).into(),
+            }
+        );
+        assert_eq!(
+            end.returned_resource_selection(),
+            Some((kind.target(), *token))
+        );
+        end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+        assert_eq!(desktop.end(), SessionEnd::Opened);
+    }
 }
 
 #[test]
