@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from home_search_frames import (
-    capture_search_state, click_fixture_row, fixture_row_targets, fixture_rows_visible,
+    capture_profile_search, capture_search_state, click_fixture_row, fixture_row_targets,
+    fixture_rows_visible,
     isolation_search_visible, load_glyphs, text_pixels,
 )
 from run_main_image_flow import FlowError
@@ -138,6 +139,29 @@ class HomeSearchFramesTest(unittest.TestCase):
                     query="secondproof", locale=locale, unavailable=("Notes",)), locale, "a", "b"))
                 other_title = self.frame((NOTE,), query="secondproof", locale=locale)
                 self.assertFalse(isolation_search_visible(other_title, locale, "b", "b"))
+
+    def test_profile_capture_rejects_a_leaked_result_and_the_wrong_empty_query(self):
+        directory = Path("private-profile-searches")
+        guest = Mock()
+        leaked = self.frame((("secondproof-note", "Notes"),), query="secondproof")
+        wrong_query = self.frame()
+        expected = self.frame(query="secondproof")
+
+        def settle(path, *, accept_unchanged, expected_frame):
+            self.assertEqual(path, directory / "a_sees_b.ppm")
+            self.assertTrue(accept_unchanged)
+            self.assertFalse(expected_frame(leaked))
+            self.assertFalse(expected_frame(wrong_query))
+            self.assertTrue(expected_frame(expected))
+            return expected
+
+        guest.settle.side_effect = settle
+        self.assertEqual(capture_profile_search(guest, directory, "en", "a_sees_b"),
+                         hashlib.sha256(expected).hexdigest())
+        guest.settle.reset_mock()
+        with self.assertRaisesRegex(FlowError, "unknown Home Search profile search"):
+            capture_profile_search(guest, directory, "en", "../other")
+        guest.settle.assert_not_called()
 
     def test_pointer_targets_follow_validated_titles_and_issue_line_height(self):
         for locale in ("en", "ja"):

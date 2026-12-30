@@ -12,7 +12,9 @@ import subprocess
 from home_search_destinations import (
     FIXTURE_DESTINATIONS, files_first_page_visible, files_preview_visible, notes_document_visible,
 )
-from home_search_frames import SEARCH_STATES, fixture_row_targets, isolation_search_visible, search_state_visible
+from home_search_frames import (
+    PROFILE_SEARCHES, SEARCH_STATES, fixture_row_targets, isolation_search_visible, search_state_visible,
+)
 from main_image_evidence import DIGEST, input_acceptance_preflight, require_fixed_guest_identity
 
 SCOPE = "development_home_search"
@@ -162,12 +164,10 @@ def verify_search_state_captures(directory, reported, locale, opened):
 
 
 def verify_profile_search_captures(directory, reported, locale, opened):
-    cases = {"a_own": ("a", "a"), "b_own": ("b", "b"),
-             "a_sees_b": ("a", "b"), "b_sees_a": ("b", "a")}
-    if not isinstance(reported, dict) or set(reported) != set(cases):
+    if not isinstance(reported, dict) or set(reported) != set(PROFILE_SEARCHES):
         raise ValueError("expected Home Search digests for all four profile searches")
     digests = {}
-    for phase, (current, queried) in cases.items():
+    for phase, (current, queried) in PROFILE_SEARCHES.items():
         frame = read_separate_capture(directory / f"{phase}.ppm", f"{phase} profile search", opened)
         if not isolation_search_visible(frame, locale, current, queried):
             raise ValueError(f"{phase} capture does not show the expected profile search results")

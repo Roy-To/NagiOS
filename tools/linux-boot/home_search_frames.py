@@ -29,6 +29,13 @@ FIXTURE_COUNTS = ((0, 0), (0, 1), (2, 0), (2, 1))
 SECOND_PROFILE_QUERY = "secondproof"
 SECOND_PROFILE_NOTE_TITLE = f"{SECOND_PROFILE_QUERY}-note"
 
+PROFILE_SEARCHES = {
+    "a_own": ("a", "a"),
+    "b_own": ("b", "b"),
+    "a_sees_b": ("a", "b"),
+    "b_sees_a": ("b", "a"),
+}
+
 SEARCH_STATES = {
     "initial": {"files": 0, "notes": 0},
     "notes_enabled": {"files": 0, "notes": 1},
@@ -203,6 +210,18 @@ def capture_search_state(guest: Guest, directory: Path, locale: str, phase: str)
     frame = guest.settle(
         directory / f"{phase}.ppm", accept_unchanged=True,
         expected_frame=lambda frame: search_state_visible(frame, locale, phase),
+    )
+    return hashlib.sha256(frame).hexdigest()
+
+
+def capture_profile_search(guest: Guest, directory: Path, locale: str, phase: str) -> str:
+    """Save a stable Profile search after the caller checks identity and owner replies."""
+    if phase not in PROFILE_SEARCHES:
+        raise FlowError("unknown Home Search profile search")
+    current, queried = PROFILE_SEARCHES[phase]
+    frame = guest.settle(
+        directory / f"{phase}.ppm", accept_unchanged=True,
+        expected_frame=lambda frame: isolation_search_visible(frame, locale, current, queried),
     )
     return hashlib.sha256(frame).hexdigest()
 
