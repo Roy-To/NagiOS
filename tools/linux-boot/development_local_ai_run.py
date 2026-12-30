@@ -305,7 +305,8 @@ def wait_home_answer(guest, timeout):
     while time.monotonic() < deadline:
         if guest.process.poll() is not None:
             raise ValueError("guest exited while waiting for the Home answer")
-        serial = read_bounded(guest.serial, MAX_CAPTURE_BYTES).decode(errors="replace")
+        observed = read_bounded(guest.serial, MAX_CAPTURE_BYTES)
+        serial = observed.decode(errors="replace")
         if guest_failed(serial):
             raise ValueError("guest failure while waiting for the Home answer")
         # This recording submits one request, so a terminal rejection cannot
@@ -319,7 +320,7 @@ def wait_home_answer(guest, timeout):
         if "cancelled" in outcomes:
             raise ValueError("Home request cancelled")
         if "answer_written" in outcomes:
-            return
+            return observed
         time.sleep(0.2)
     raise ValueError("Home answer was not recorded before the deadline")
 
@@ -369,7 +370,7 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     ))
     (output / "pending.ppm").write_bytes(pending)
     _, pending_body = home_pixels(pending)
-    wait_home_answer(guest, answer_timeout)
+    observed_serial = wait_home_answer(guest, answer_timeout)
 
     def reply_visible(frame):
         return question_form_matches(frame, lambda identity, body: identity == title_prompt
@@ -381,11 +382,14 @@ def record_home(guest, flow, output, *, answer_timeout=180):
     time.sleep(0.5)
     stable = wait_home_capture(guest, reply_visible)
     (output / "reply-stable.ppm").write_bytes(stable)
-    return require_visible_home_change(question, pending, reply, stable)
+    require_visible_home_change(question, pending, reply, stable)
+    return observed_serial
 
 
-def inspect_recording(path, identity):
+def inspect_recording(path, identity, *, observed_serial=None):
     serial = read_bounded(path / "serial.log", MAX_CAPTURE_BYTES)
+    if observed_serial is not None and not serial.startswith(observed_serial):
+        raise ValueError("final serial does not preserve the observed Home answer")
     serial_text = serial.decode(errors="replace")
     if guest_failed(serial_text):
         raise ValueError("guest failure in final serial")
@@ -448,7 +452,7 @@ def run_recording(bundle, output, identity):
                 boot_media = require_boot_disks(query_block_devices(guest.socket), bundle, output)
                 require_original_data(inode, data)
                 result["boot_media"] = boot_media
-                record_home(guest, flow, output)
+                observed_serial = record_home(guest, flow, output)
                 capture_completed = True
             finally:
                 try:
@@ -461,7 +465,7 @@ def run_recording(bundle, output, identity):
             if guest.process.returncode != 0:
                 raise ValueError("QEMU did not exit successfully after the recording")
             require_original_data(inode, data)
-        result["recording"] = inspect_recording(output, identity)
+        result["recording"] = inspect_recording(output, identity, observed_serial=observed_serial)
         result["generated_tokens"] = result["recording"]["lifecycle"]["generated_tokens"]
         if result["generated_tokens"] is None:
             raise ValueError("no generated token count was observed for the reaped request")
