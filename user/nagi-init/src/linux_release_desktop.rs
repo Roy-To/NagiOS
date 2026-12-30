@@ -534,6 +534,7 @@ fn run_development_sdk_sample(
         filesystem_policy,
         locale,
         None,
+        false,
         TIMEOUT,
         Duration::from_millis(10),
         || session.check_live().is_err(),
@@ -880,6 +881,10 @@ fn launch(
     worker_session
         .check_live()
         .map_err(|_| BackendError::Revoked)?;
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+    let development_local_ai = app == AppId::Home && development_model_mount.is_some();
+    #[cfg(not(all(nagi_dev_local_ai, feature = "linux-home-app")))]
+    let development_local_ai = false;
     let handoff = spawn_with_supervisor(
         children,
         &package_security,
@@ -896,6 +901,7 @@ fn launch(
         filesystem_policy,
         locale,
         requested.note,
+        development_local_ai,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
