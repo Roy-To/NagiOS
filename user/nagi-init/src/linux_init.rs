@@ -98,6 +98,14 @@ mod linux_local_ai_request;
     nagi_dev_local_ai,
     feature = "linux-home-app"
 ))]
+#[path = "linux_local_ai_session_check.rs"]
+mod linux_local_ai_session_check;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    nagi_dev_local_ai,
+    feature = "linux-home-app"
+))]
 #[path = "linux_local_ai_worker.rs"]
 mod linux_local_ai_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

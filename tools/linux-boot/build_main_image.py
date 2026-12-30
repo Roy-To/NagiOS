@@ -69,6 +69,7 @@ SDK_SAMPLE_MANIFEST = "samples/hello-nagi/manifest-linux-dev.manifest"
 SDK_SAMPLE_BINARY = "hello-nagi-guest"
 TERMINAL_APP = ("terminal.xapp", "user/nagi-init/manifests/org.nagi.terminal.manifest",
                 "user/nagi-terminal/Cargo.toml", "nagi-terminal-product", "linux-product-entry")
+IDENTITY_EXECUTABLE = "task24-identity-ready.elf"
 CATALOG_DOMAIN = b"Nagi Linux boot system service catalog v1\0"
 SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
 SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
@@ -154,11 +155,12 @@ def build_executables(
     notification_reboot: bool = False, home_notification_display: bool = False,
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
     local_ai_media: bool = False, home_search_acceptance: bool = False,
-    reuse_builtin_apps: bool = False,
+    reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
 ) -> dict[str, Path]:
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
-                                   or package_bootstrap_interrupt or local_ai_media or reuse_builtin_apps):
+                                   or package_bootstrap_interrupt or local_ai_media or reuse_builtin_apps
+                                   or reuse_boot_identity):
         raise ValueError("use a separate Home Search development image")
     if local_ai_media and (not include_home or include_terminal or sdk_sample
                            or notification_reboot or home_notification_display
@@ -194,8 +196,11 @@ def build_executables(
                         f"-L native={libdir}/self-contained -l static=c"))
     # The product Identity (org.nagi.identity). tools/linux-boot/task24-identity-ready
     # is the development fixture and identifies as org.nagi.dev.task24-identity.
-    built = {"task24-identity-ready.elf": cargo_build(
-        repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services)}
+    built = {}
+    if not reuse_boot_identity:
+        built[IDENTITY_EXECUTABLE] = cargo_build(
+            repo, "services/nagi-identity-ready/Cargo.toml", "nagi-identity-ready", None, services,
+        )
     if not reuse_builtin_apps:
         for index, (name, _, manifest, binary, features) in enumerate(
             app_packages(include_home, include_terminal)
@@ -269,6 +274,13 @@ def newc(files: list[tuple[str, int, bytes]], devices) -> bytes:
 
 
 @dataclass(frozen=True)
+class BootIdentityFixture:
+    executable: bytes
+    signed_package: bytes
+    signed_catalog: bytes
+
+
+@dataclass(frozen=True)
 class BuiltinAppFixture:
     package: bytes
     executable_sha256: str
@@ -318,12 +330,13 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           local_ai_receipt_sha256: str | None = None, home_search_acceptance: bool = False,
           shared_signer: Signer | None = None,
           data_fixture: DataFixture | None = None,
-          shared_apps: dict[str, BuiltinAppFixture] | None = None) -> DataFixture:
+          shared_apps: dict[str, BuiltinAppFixture] | None = None,
+          shared_identity: BootIdentityFixture | None = None) -> DataFixture:
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
                                    or package_bootstrap_interrupt or local_ai_media is not None
                                    or shared_signer is not None or data_fixture is not None
-                                   or shared_apps is not None):
+                                   or shared_apps is not None or shared_identity is not None):
         raise ValueError("use a separate Home Search development image")
     if (local_ai_media is None) != (local_ai_receipt_sha256 is None):
         raise ValueError("E-4 media and its receipt SHA-256 must be supplied together")
@@ -340,6 +353,9 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
             data_fixture is None or include_home or include_terminal or sdk_sample
             or package_bootstrap_interrupt or set(shared_apps) != {name for name, *_ in APPS}):
         raise ValueError("shared built-in packages require the base A/B development image")
+    if shared_identity is not None and (shared_apps is None or notification_reboot
+                                        or home_notification_display or local_ai_media is not None):
+        raise ValueError("shared Identity requires the base A/B development image")
     if data_fixture is not None and shared_signer is None:
         raise ValueError("paired Data requires the same development signer")
     if sdk_sample and (include_terminal or package_bootstrap_interrupt
@@ -357,6 +373,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     key_path = repo / KEY_FILE
     original_key = key_path.read_bytes()
     signer = shared_signer if shared_signer is not None else Signer()
+    home_manifest_sha256 = None
     try:
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
@@ -368,7 +385,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   include_terminal=include_terminal, sdk_sample=sdk_sample,
                                   local_ai_media=local_ai_media is not None,
                                   home_search_acceptance=home_search_acceptance,
-                                  reuse_builtin_apps=shared_apps is not None)
+                                  reuse_builtin_apps=shared_apps is not None,
+                                  reuse_boot_identity=shared_identity is not None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -383,7 +401,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
             for name, manifest, *_ in app_packages(
                 include_home, include_terminal, home_search_acceptance=home_search_acceptance,
             ):
-                if manifest is None:  # PID 1 appends the Files entry to the shared manifest.
+                if name == HOME_APP[0]:
+                    manifest_bytes = (repo / manifest).read_bytes()
+                    manifest = work / Path(manifest).name
+                    manifest.write_bytes(manifest_bytes)
+                    home_manifest_sha256 = sha256(manifest_bytes)
+                elif manifest is None:  # PID 1 appends the Files entry to the shared manifest.
                     manifest = work / "org.nagi.files.manifest"
                     manifest.write_bytes(
                         (repo / "user/nagi-isolated-app/manifests/org.nagi.files.manifest").read_bytes()
@@ -395,14 +418,20 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         if sdk_sample:
             package(tool, signer, public, work, "app-region", repo / SDK_SAMPLE_MANIFEST,
                     built[SDK_SAMPLE_PACKAGE], staging / SDK_SAMPLE_PACKAGE)
-        identity = staging / "task24-identity-ready.elf"
-        shutil.copyfile(built["task24-identity-ready.elf"], identity)
-        identity.chmod(0o755)
-        identity_xapp = package(tool, signer, public, work, "identity-region", identity,
-                                work / "identity.xapp")
+        identity = staging / IDENTITY_EXECUTABLE
+        identity_xapp = work / "identity.xapp"
         catalog = work / "catalog.bin"
-        run([tool, "catalog-preimage", identity, public, catalog])
-        catalog.write_bytes(catalog.read_bytes() + signer.sign(CATALOG_DOMAIN + catalog.read_bytes()))
+        if shared_identity is None:
+            shutil.copyfile(built[IDENTITY_EXECUTABLE], identity)
+            package(tool, signer, public, work, "identity-region", identity, identity_xapp)
+            run([tool, "catalog-preimage", identity, public, catalog])
+            preimage = catalog.read_bytes()
+            catalog.write_bytes(preimage + signer.sign(CATALOG_DOMAIN + preimage))
+        else:
+            identity.write_bytes(shared_identity.executable)
+            identity_xapp.write_bytes(shared_identity.signed_package)
+            catalog.write_bytes(shared_identity.signed_catalog)
+        identity.chmod(0o755)
         run([tool, "store", catalog, identity_xapp, public, work / "package-store"])
 
         output.mkdir(mode=0o700)
@@ -450,6 +479,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     init_bytes = built["init"].read_bytes()
     record["init"] = sha256(init_bytes)
     record["system_packages"] = staged_package_digests(staging, built, shared_apps)
+    if home_manifest_sha256 is not None:
+        record["home_manifest_sha256"] = home_manifest_sha256
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"

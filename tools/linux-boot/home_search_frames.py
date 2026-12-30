@@ -9,6 +9,7 @@ from home_search_fixture import (
     DIRECTORY, NOTE_TITLE, QUERY, SECOND_PROFILE_NOTE_TITLE, SECOND_PROFILE_QUERY,
 )
 from run_main_image_flow import FlowError, Guest
+from run_main_image_scenarios import require_home_search_input_health
 from task24_rfb_automatic import l9_surface_pixels
 
 
@@ -237,9 +238,11 @@ def click_fixture_row(
     initial = targets(guest.ppm_frame())
     if initial is None or title not in initial:
         raise FlowError("expected visible Home Search row before moving the pointer")
+    require_home_search_input_health(guest, "Home search row selection")
     guest.move_pointer(*initial[title])
     settled = guest.settle(
         capture, accept_unchanged=True, expected_frame=lambda frame: targets(frame) == initial,
     )
+    require_home_search_input_health(guest, "Home search row selection")
     guest.click_pointer()
     return hashlib.sha256(settled).hexdigest()

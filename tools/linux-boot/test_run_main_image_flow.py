@@ -387,26 +387,79 @@ class HomeInputTests(unittest.TestCase):
         self.assertTrue(runner.home_search_observed)
         self.assertEqual(runner.home_close_input, "escape")
 
-    def test_notification_mode_waits_for_home_only_before_capturing_its_open_frame(self):
+    def test_notification_witness_must_be_the_recognized_stable_frame(self):
+        def notification_frame(locale):
+            width, height = 320, 200
+            pixels = bytearray(width * height * 3)
+
+            def pixel(x, y, color):
+                start = (y * width + x) * 3
+                pixels[start:start + 3] = color
+
+            for y in range(176, 200):
+                pixel(319, y, bytes((28, 36, 46)))
+            for (top, ink), rows in zip(flow.HOME_NOTIFICATION_INK, flow.HOME_NOTIFICATION_ROWS[locale]):
+                for y, row in enumerate(rows, top):
+                    for x in range(4, 316):
+                        if row & (1 << (x - 4)):
+                            pixel(x, y, ink)
+            return b"P6\n320 200\n255\n" + pixels
+
+        for locale in ("en", "ja"):
+            correct = notification_frame(locale)
+            wrong = notification_frame("ja" if locale == "en" else "en")
+            for pointer in (False, True):
+                for stable in (correct, wrong):
+                    with self.subTest(locale=locale, pointer=pointer, expected=stable == correct), \
+                         tempfile.TemporaryDirectory() as directory:
+                        output = Path(directory)
+                        guest = Mock(run=output, last=b"desktop")
+                        guest.wait_for_home_notification.return_value = None
+                        runner = flow.Flow(Path("bundle"), output, locale, include_home=True,
+                                           pointer_launch=pointer, profile_settings=True,
+                                           home_notification_display=True)
+
+                        def settle(path, **options):
+                            if path.suffix == ".png":
+                                guest.last = b"home PNG"
+                                return guest.last
+                            frames = iter((correct, *([stable] * 25)))
+
+                            def screen(frame_path):
+                                frame = next(frames)
+                                frame_path.write_bytes(frame)
+                                return frame
+
+                            guest.screen = screen
+                            with patch.object(flow.time, "sleep"), \
+                                 patch.object(flow.time, "monotonic", side_effect=range(25)):
+                                return flow.Guest.settle(guest, path, **options)
+
+                        guest.settle.side_effect = settle
+                        evidence = output / "02-home-notification.ppm"
+                        with patch.object(runner, "open_app"):
+                            if stable != correct:
+                                with self.assertRaisesRegex(flow.FlowError, "screen did not settle"):
+                                    runner.opened_app(guest, "home", "home", "Home opened")
+                                self.assertFalse(evidence.exists())
+                                self.assertEqual(len(runner.steps), 1)
+                            else:
+                                self.assertEqual(runner.opened_app(guest, "home", "home", "Home opened"),
+                                                 b"home PNG")
+                                self.assertEqual(evidence.read_bytes(), stable)
+                                self.assertEqual(runner.steps[-1]["sha256"],
+                                                 flow.hashlib.sha256(stable).hexdigest())
+                        self.assertEqual(guest.last, b"home PNG")
+                        self.assertFalse((output / "evidence-frame.ppm").exists())
+
+    def test_notification_mode_does_not_change_other_application_screens(self):
         guest = Mock()
+        guest.settle.return_value = b"notes PNG"
         runner = flow.Flow(Path("bundle"), Path("report"), "ja", include_home=True,
                            profile_settings=True, home_notification_display=True)
-        order = Mock()
-        order.attach_mock(guest.wait_for_home_notification, "wait_for_notice")
-        order.shot.return_value = b"frame"
-        with patch.object(runner, "open_app", order.open_app), patch.object(runner, "shot", order.shot):
-            runner.opened_app(guest, "notes", "notes", "Notes opened")
-            self.assertEqual(
-                runner.opened_app(guest, "home", "home", "Home opened", advance=True),
-                b"frame",
-            )
-        self.assertEqual(order.mock_calls, [
-            call.open_app(guest, "notes", advance=False),
-            call.shot(guest, "notes", "Notes opened", require_stable=True),
-            call.open_app(guest, "home", advance=True),
-            call.wait_for_notice("ja"),
-            call.shot(guest, "home", "Home opened", require_stable=True),
-        ])
+        with patch.object(runner, "open_app"):
+            self.assertEqual(runner.opened_app(guest, "notes", "notes", "Notes opened"), b"notes PNG")
+        guest.settle.assert_called_once_with(Path("report/01-notes.png"), require_stable=True)
 
     def test_selected_search_result_requires_a_complete_and_unambiguous_focus_outline(self):
         width = 320
@@ -481,6 +534,32 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         "4e4147492d53455454494e47530000010300000000000000670000002de952fc"
     ) + b'{"locale":"ja-JP","model_preference":"standard","notifications_enabled":true,"schema":1,"theme":"dark"}'
 
+    FOCUS_ENVELOPES = {
+        "true": bytes.fromhex(
+            "4e4147534e5030310300000000000000a100000000000000"
+            "4e4147492d53455454494e475300000103000000000000008100000088c4d632"
+        ),
+        "false": bytes.fromhex(
+            "4e4147534e5030310300000000000000a200000000000000"
+            "4e4147492d53455454494e4753000001030000000000000082000000ccc2f098"
+        ),
+        "1": bytes.fromhex(
+            "4e4147534e50303103000000000000009e00000000000000"
+            "4e4147492d53455454494e475300000103000000000000007e000000ed915745"
+        ),
+        "null": bytes.fromhex(
+            "4e4147534e5030310300000000000000a100000000000000"
+            "4e4147492d53455454494e475300000103000000000000008100000068da6971"
+        ),
+    }
+
+    def focus_record(self, value):
+        return self.FOCUS_ENVELOPES[value] + (
+            b'{"locale":"ja-JP","model_preference":"standard","notification_focus":'
+            + value.encode()
+            + b',"notifications_enabled":true,"schema":1,"theme":"dark"}'
+        )
+
     def settings_fixture(self, tree):
         profile = tree / "profile-settings-v1" / "profile_apps"
         objects = profile / "objects"
@@ -505,6 +584,36 @@ class SettingsInputEvidenceTests(unittest.TestCase):
             self.assertEqual(
                 profile_settings_from_tree(tree).choices, ProfileSettings(1, "ja-JP", False, "automatic", "dark")
             )
+
+    def test_settings_focus_readback_defaults_legacy_off_and_requires_bool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            for record, expected in ((self.CHOICES, False), (self.focus_record("false"), False),
+                                     (self.focus_record("true"), True)):
+                snapshot.write_bytes(record)
+                choices = profile_settings_from_tree(tree).choices
+                self.assertIs(choices.notification_focus, expected)
+                self.assertTrue(choices.notifications)
+            for value in ("1", "null"):
+                with self.subTest(value=value):
+                    snapshot.write_bytes(self.focus_record(value))
+                    with self.assertRaisesRegex(DataError, "invalid Settings choice values"):
+                        profile_settings_from_tree(tree)
+
+    def test_profile_back_receipt_requires_focus_to_remain_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            snapshot = self.settings_fixture(tree)
+            snapshot.write_bytes(self.focus_record("false"))
+            off = profile_settings_from_tree(tree)
+            snapshot.write_bytes(self.focus_record("true"))
+            on = profile_settings_from_tree(tree)
+            with self.assertRaisesRegex(flow.FlowError, "Settings across reboot"):
+                flow.profile_settings_receipt(off, on, "ja")
+            with self.assertRaisesRegex(flow.FlowError, "Notification Focus to remain off"):
+                flow.profile_settings_receipt(on, on, "ja")
+            self.assertTrue(flow.profile_settings_receipt(off, off, "ja")["same_data_reboot"])
 
     def test_same_values_and_revision_do_not_accept_a_different_settings_reservation(self):
         for changed_binding in ("profile", "object"):
@@ -592,29 +701,95 @@ class SettingsInputEvidenceTests(unittest.TestCase):
         self.assertTrue(flow.is_dark_settings_frame(header + frame))
         self.assertFalse(flow.is_dark_settings_frame(b"invalid frame"))
 
-    def test_profile_scenario_uses_the_matching_input_route(self):
+    def test_profile_scenario_returns_without_toggling_notification_focus(self):
         for pointer in (False, True):
             with self.subTest(pointer=pointer):
                 guest = Mock(run=Path("fixture"))
                 guest.settle.return_value = b"frame"
-                runner = flow.Flow(Path("bundle"), Path("report"), "ja",
-                                   pointer_launch=pointer, profile_settings=True)
-                runner.exercise_profile_settings(guest)
+                with tempfile.TemporaryDirectory() as directory:
+                    runner = flow.Flow(Path("bundle"), Path(directory), "ja",
+                                       pointer_launch=pointer, profile_settings=True)
+                    runner.exercise_profile_settings(guest)
+                guest.wait_for_dark_settings.assert_not_called()
+                self.assertEqual(guest.settle.call_args, call(
+                    Path("fixture/evidence-frame.ppm"), require_stable=True,
+                    expected_frame=flow.is_dark_settings_frame,
+                ))
+                # Back is the fourth row, after Notification Focus.
                 if pointer:
                     self.assertEqual(guest.move_pointer.call_args_list,
-                                     [call(12, 166), call(12, 26), call(12, 46), call(12, 66)])
+                                     [call(12, 166), call(12, 26), call(12, 46), call(12, 86)])
                     self.assertEqual(guest.click_pointer.call_count, 4)
                     guest.keys.assert_not_called()
                 else:
                     self.assertEqual(guest.keys.call_args_list, [
                         call("down", "down", "down", "down", "ret"),
-                        call("ret"), call("down", "ret"), call("down", "ret"),
+                        call("ret"), call("down", "ret"), call("down", "down", "ret"),
                     ])
                     guest.click_pointer.assert_not_called()
                 self.assertEqual([step["screen"] for step in runner.steps], [
                     "01-settings-profile.png", "02-settings-notifications.png",
-                    "03-settings-model.png", "04-settings-profile-return.png",
+                    "03-settings-model.png", "04-settings-profile-return.ppm",
                 ])
+
+    def test_profile_back_requires_the_saved_frame_to_be_recognized(self):
+        blank = b"P6\n320 200\n255\n" + bytes(320 * 200 * 3)
+        recognized = bytearray(blank)
+        header_size = len(blank) - 320 * 200 * 3
+        for x, y, color in ((4, 100, (17, 25, 36)), (315, 4, (11, 17, 26)), (10, 88, (37, 83, 76))):
+            start = header_size + (y * 320 + x) * 3
+            recognized[start:start + 3] = bytes(color)
+        recognized = bytes(recognized)
+
+        for pointer in (False, True):
+            for final_frame in (blank, recognized):
+                with self.subTest(pointer=pointer, recognized=final_frame == recognized), \
+                     tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory)
+                    guest = Mock(run=output, last=b"model selection")
+
+                    def settle(path, **options):
+                        if path.name.startswith("04-") or path.name == "evidence-frame.ppm":
+                            frames = iter((recognized, *([final_frame] * 24)))
+
+                            def write_screen(frame_path):
+                                pixels = next(frames)
+                                frame_path.write_bytes(pixels)
+                                return pixels
+
+                            capture = Mock(last=guest.last, screen=write_screen)
+                            with patch.object(flow.time, "sleep"), \
+                                 patch.object(flow.time, "monotonic", side_effect=range(25)):
+                                return flow.Guest.settle(capture, path, **options)
+                        return b"earlier capture"
+
+                    guest.settle.side_effect = settle
+                    runner = flow.Flow(Path("bundle"), output, "en",
+                                       pointer_launch=pointer, profile_settings=True)
+                    evidence = output / "04-settings-profile-return.ppm"
+                    if final_frame == blank:
+                        with self.assertRaisesRegex(flow.FlowError, "screen did not settle"):
+                            runner.exercise_profile_settings(guest)
+                        self.assertFalse(evidence.exists())
+                        self.assertEqual(len(runner.steps), 3)
+                    else:
+                        runner.exercise_profile_settings(guest)
+                        self.assertEqual(evidence.read_bytes(), recognized)
+                        self.assertEqual(runner.steps[-1]["sha256"], flow.hashlib.sha256(recognized).hexdigest())
+                    self.assertFalse((output / "evidence-frame.ppm").exists())
+
+    def test_profile_keyboard_close_uses_a_fresh_png_baseline_before_input(self):
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"frame"
+        runner = flow.Flow(Path("bundle"), Path("report"), "en", include_home=True,
+                           profile_settings=True)
+        with patch.object(runner, "exercise_profile_settings"):
+            runner.exercise_settings(guest)
+        self.assertEqual(guest.mock_calls[-3:], [
+            call.settle(Path("fixture/pending.png"), require_stable=True, accept_unchanged=True),
+            call.keys("esc"),
+            call.settle(Path("report/02-settings-closed.png"), require_stable=True),
+        ])
 
     def test_five_app_settings_checks_theme_after_input_before_recording(self):
         for pointer in (False, True):

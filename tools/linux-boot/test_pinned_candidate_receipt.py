@@ -15,6 +15,50 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_home_search_completion_requires_the_selected_scenario_and_matching_digests(self):
+        from main_image_evidence import BUNDLE_FILES
+        from run_main_image_scenarios import HOME_PUBLIC_CHECKS
+
+        source = "1" * 40
+        pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+        build = {"source": source, "home_manifest_sha256": "b" * 64, **pins}
+        for mode, scenario, other in (("search", "home-search-setup", "home-search-control"),
+                                      ("control", "home-search-control", "home-search-setup")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as scratch:
+                directory = Path(scratch)
+                begin(directory, source, "2" * 40, 101, 1)
+                checks = dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True)
+                projected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
+                             "source": source, "passed": True, "release_accepted": False,
+                             "checks": checks, "home_manifest_sha256": "b" * 64, "kernel_sha256": "a" * 64}
+                for invalid in (
+                    {"scenario": other}, {"source": "2" * 40}, {"locale": "ja"}, {"passed": False},
+                    {"release_accepted": True}, {"kernel_sha256": "c" * 64},
+                    {"home_manifest_sha256": "c" * 64}, {"private": "raw"},
+                    {"checks": {**checks, next(iter(checks)): 1}}, {"checks": {}},
+                ):
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        complete(directory, 101, 1, "success", build, {"home-search": {**projected, **invalid}},
+                                 pins, home_search=mode)
+                with self.assertRaises(ValueError):
+                    complete(directory, 101, 1, "success", build, {"home-search": projected},
+                             pins, home_search=mode, sdk_sample=True)
+                result = complete(directory, 101, 1, "success", build, {"home-search": projected},
+                                  pins, home_search=mode)
+                self.assertEqual(result["guest_flows"], {"home-search": True})
+                self.assertEqual(result["home_search"], projected)
+                self.assertFalse(result["release_accepted"])
+
+    def test_home_search_failed_run_retains_only_incomplete_status(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            begin(directory, "1" * 40, "2" * 40, 101, 1)
+            result = complete(directory, 101, 1, "failed", {}, {"home-search": {"private": "raw"}},
+                              {}, home_search="control")
+            self.assertEqual(result["guest_flows"], {"home-search": False})
+            self.assertEqual(result["scope"], "incomplete")
+            self.assertNotIn("home_search", result)
+
     def test_terminal_completion_requires_all_four_same_data_observations(self):
         from main_image_evidence import BUNDLE_FILES
 
