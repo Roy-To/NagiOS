@@ -19,11 +19,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
+use std::num::NonZeroU64;
 
 /// The version of the app and search operations. There is no negotiation.
 pub const VERSION: u32 = 1;
 const ACTIVITY_VERSION: u32 = 2;
 const RESOURCE_OPEN_VERSION: u32 = 3;
+const LOCAL_AI_VERSION: u32 = 4;
 /// The largest frame, including its four-byte length.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// The package inventory holds no more than this.
@@ -31,6 +33,8 @@ pub const MAX_APPS: usize = 8;
 pub const MAX_APP_ID_BYTES: usize = 64;
 pub const MAX_APP_NAME_BYTES: usize = 64;
 pub const MAX_SEARCH_TEXT_BYTES: usize = 256;
+pub const MAX_LOCAL_AI_PROMPT_BYTES: usize = 1024;
+pub const MAX_LOCAL_AI_ANSWER_BYTES: usize = 16 * 1024;
 pub const MAX_ITEMS_PER_TARGET: usize = 40;
 pub const MAX_OBJECT_ID_BYTES: usize = 64;
 /// The limit of a title and of a location. See [`cut_text`].
@@ -39,6 +43,7 @@ pub const MAX_FOUND_TEXT_BYTES: usize = 256;
 /// What Home asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HomeOperation {
+    LocalAi(LocalAiOperation),
     ListApps,
     OpenApp {
         id: String,
@@ -60,6 +65,7 @@ pub enum HomeOperation {
 /// The owner's answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HomeResult {
+    LocalAi(LocalAiResult),
     Apps {
         apps: Vec<HomeApp>,
     },
@@ -80,6 +86,28 @@ pub enum HomeResult {
         /// The targets that gave no candidates, for whatever reason.
         unavailable: Vec<SearchTarget>,
     },
+}
+
+/// An attempt number correlates one Home child’s request. The owner must
+/// revalidate that child and its Session independently of this value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalAiOperation {
+    Start { prompt: String },
+    Poll { attempt: NonZeroU64 },
+    Cancel { attempt: NonZeroU64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalAiResult {
+    Accepted { attempt: NonZeroU64 },
+    Pending { attempt: NonZeroU64 },
+    Answer { attempt: NonZeroU64, text: String },
+    Failed { attempt: NonZeroU64 },
+    Cancelled { attempt: NonZeroU64 },
+    Busy,
+    Unavailable,
 }
 
 /// What a search looks through. Another target needs another version.
@@ -171,6 +199,11 @@ impl HomeApp {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum WireRequest {
+    LocalAi {
+        version: u32,
+        request_id: u64,
+        action: LocalAiOperation,
+    },
     ListApps {
         version: u32,
         request_id: u64,
@@ -206,6 +239,11 @@ enum WireRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 enum WireReply {
+    LocalAi {
+        version: u32,
+        request_id: u64,
+        answer: LocalAiResult,
+    },
     Apps {
         version: u32,
         request_id: u64,
@@ -292,6 +330,11 @@ impl HomeEnd {
         }
         let request_id = self.last_request_id.checked_add(1).ok_or_else(misuse)?;
         let frame = encode_frame(&match operation {
+            HomeOperation::LocalAi(action) => WireRequest::LocalAi {
+                version: LOCAL_AI_VERSION,
+                request_id,
+                action: action.clone(),
+            },
             HomeOperation::ListApps => WireRequest::ListApps {
                 version: VERSION,
                 request_id,
@@ -472,6 +515,11 @@ impl OwnerEnd {
         let (version, request_id) = (request_version(operation), self.last_request_id);
         let mut returned = None;
         let frame = match result {
+            HomeResult::LocalAi(answer) => encode_frame(&WireReply::LocalAi {
+                version,
+                request_id,
+                answer: answer.clone(),
+            }),
             HomeResult::Apps { apps } => encode_frame(&WireReply::Apps {
                 version,
                 request_id,
@@ -530,6 +578,31 @@ fn may_overtake(unanswered: &HomeOperation) -> io::Result<()> {
 
 fn answers(operation: &HomeOperation, result: &HomeResult) -> bool {
     match operation {
+        HomeOperation::LocalAi(action) => {
+            let HomeResult::LocalAi(answer) = result else {
+                return false;
+            };
+            match (action, answer) {
+                (_, LocalAiResult::Unavailable) => true,
+                (
+                    LocalAiOperation::Start { .. },
+                    LocalAiResult::Accepted { .. } | LocalAiResult::Busy,
+                ) => true,
+                (
+                    LocalAiOperation::Poll { attempt },
+                    LocalAiResult::Pending { attempt: returned }
+                    | LocalAiResult::Answer {
+                        attempt: returned, ..
+                    }
+                    | LocalAiResult::Failed { attempt: returned },
+                )
+                | (
+                    LocalAiOperation::Cancel { attempt },
+                    LocalAiResult::Cancelled { attempt: returned },
+                ) => attempt == returned,
+                _ => false,
+            }
+        }
         HomeOperation::ListApps => {
             matches!(
                 result,
@@ -561,6 +634,11 @@ fn answers(operation: &HomeOperation, result: &HomeResult) -> bool {
 
 fn read_request(reader: &mut impl Read) -> io::Result<(u64, HomeOperation)> {
     let (version, request_id, operation) = match read_message(reader)? {
+        WireRequest::LocalAi {
+            version,
+            request_id,
+            action,
+        } => (version, request_id, HomeOperation::LocalAi(action)),
         WireRequest::ListApps {
             version,
             request_id,
@@ -616,6 +694,11 @@ fn read_reply(
     expected_version: u32,
 ) -> io::Result<Reply> {
     let (version, request_id, result) = match read_message(reader)? {
+        WireReply::LocalAi {
+            version,
+            request_id,
+            answer,
+        } => (version, request_id, HomeResult::LocalAi(answer)),
         WireReply::Apps {
             version,
             request_id,
@@ -679,13 +762,19 @@ fn request_version(operation: &HomeOperation) -> u32 {
     match operation {
         HomeOperation::LatestActivity | HomeOperation::OpenActivity { .. } => ACTIVITY_VERSION,
         HomeOperation::OpenSearchObject { .. } => RESOURCE_OPEN_VERSION,
+        HomeOperation::LocalAi(_) => LOCAL_AI_VERSION,
         _ => VERSION,
     }
 }
 
 fn check_operation(operation: &HomeOperation) -> io::Result<()> {
     match operation {
-        HomeOperation::ListApps | HomeOperation::LatestActivity => Ok(()),
+        HomeOperation::LocalAi(LocalAiOperation::Start { prompt }) => {
+            check(is_local_ai_text(prompt, MAX_LOCAL_AI_PROMPT_BYTES))
+        }
+        HomeOperation::LocalAi(_) | HomeOperation::ListApps | HomeOperation::LatestActivity => {
+            Ok(())
+        }
         HomeOperation::OpenApp { id } => check(is_app_id(id)),
         HomeOperation::OpenActivity { event_id } => check((1..u64::MAX).contains(event_id)),
         HomeOperation::OpenSearchObject { object_id, .. } => {
@@ -701,6 +790,10 @@ fn check_operation(operation: &HomeOperation) -> io::Result<()> {
 
 fn check_result(result: &HomeResult) -> io::Result<()> {
     match result {
+        HomeResult::LocalAi(LocalAiResult::Answer { text, .. }) => {
+            check(is_local_ai_text(text, MAX_LOCAL_AI_ANSWER_BYTES))
+        }
+        HomeResult::LocalAi(_) => Ok(()),
         HomeResult::Apps { apps } => {
             let mut ids = BTreeSet::new();
             check(
@@ -733,6 +826,16 @@ fn check_result(result: &HomeResult) -> io::Result<()> {
         | HomeResult::OpenAccepted
         | HomeResult::OpenRefused => Ok(()),
     }
+}
+
+// These control characters have short JSON escapes. A valid maximum-length
+// answer therefore fits the existing 64 KiB frame even when every byte escapes.
+fn is_local_ai_text(text: &str, max: usize) -> bool {
+    text.len() <= max
+        && !text.trim().is_empty()
+        && text
+            .chars()
+            .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
 }
 
 fn is_found_item(item: &FoundItem) -> bool {
@@ -824,6 +927,9 @@ fn read_message<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
     // `Value` silently keeps the last of two equal keys.
     let shape: Value = serde_json::from_slice(&body).map_err(|_| violation())?;
     check(shape.is_object())?;
+    for name in ["action", "answer"] {
+        check(shape.get(name).is_none_or(Value::is_object))?;
+    }
     let each = |name: &str, valid: fn(&Value) -> bool| {
         let elements = shape.get(name).and_then(Value::as_array);
         check(elements.is_none_or(|elements| elements.iter().all(valid)))

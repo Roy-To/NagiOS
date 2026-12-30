@@ -9,7 +9,8 @@ public half replaces release/linux-0.1/public/ed25519.raw only for the build;
 the original file is restored afterwards.
 
 Output directory: kernel.bzImage, initramfs.cpio, system.raw,
-data-template.raw, build.json (hashes only).
+data-template.raw, build.json (hashes only). The optional E-4 mode also stages
+local-ai-model.raw for an explicitly selected development run.
 """
 
 from __future__ import annotations
@@ -28,7 +29,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from boot_acceptance import _parse_newc_records  # noqa: E402
 from build_dev_service_cpio import _entry  # noqa: E402
+from development_local_ai_bundle import IMAGE_NAME, stage as stage_local_ai_media  # noqa: E402
 from main_image_evidence import PACKAGE_LOGIN_WITNESS  # noqa: E402
+from system_verity_build_inputs import sha256_file  # noqa: E402
 from task24_release_gate import (  # noqa: E402
     EXPECTED_MARKERS, check_rustflags, validate_login_markers, validate_marker_counts,
 )
@@ -146,7 +149,12 @@ def build_executables(
     repo: Path, work: Path, public_key: Path, *, include_home: bool = False,
     notification_reboot: bool = False, home_notification_display: bool = False,
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
+    local_ai_media: bool = False,
 ) -> dict[str, Path]:
+    if local_ai_media and (not include_home or include_terminal or sdk_sample
+                           or notification_reboot or home_notification_display
+                           or package_bootstrap_interrupt):
+        raise ValueError("E-4 media requires a separate Home development run")
     if sdk_sample and (include_terminal or package_bootstrap_interrupt
                        or notification_reboot or home_notification_display):
         raise ValueError("the SDK sample requires a separate development run")
@@ -193,6 +201,8 @@ def build_executables(
     if include_home:
         features += ",linux-home-app"
         cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+    if local_ai_media:
+        cfgs.extend(("--cfg", "nagi_dev_local_ai"))
     if include_terminal:
         features += ",linux-terminal-app"
         cfgs.extend(("--cfg", "nagi_dev_terminal_input_acceptance"))
@@ -218,6 +228,8 @@ def build_executables(
         raise RuntimeError("PID 1 package bootstrap pause does not match the pinned development mode")
     if (SDK_SAMPLE_PACKAGE.encode("ascii") in elf) != sdk_sample:
         raise RuntimeError("PID 1 SDK sample installer does not match the pinned development mode")
+    if (b"NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE" in elf) != local_ai_media:
+        raise RuntimeError("PID 1 E-4 media receiver does not match the pinned development mode")
     validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
     validate_login_markers(elf, "release")
     return built
@@ -255,7 +267,19 @@ def staged_package_digests(staging, built):
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
           notification_reboot: bool = False, home_notification_display: bool = False,
           package_bootstrap_interrupt: bool = False, include_terminal: bool = False,
-          sdk_sample: bool = False) -> None:
+          sdk_sample: bool = False, local_ai_media: Path | None = None,
+          local_ai_receipt_sha256: str | None = None) -> None:
+    if (local_ai_media is None) != (local_ai_receipt_sha256 is None):
+        raise ValueError("E-4 media and its receipt SHA-256 must be supplied together")
+    if local_ai_receipt_sha256 is not None and (
+        len(local_ai_receipt_sha256) != 64
+        or any(char not in "0123456789abcdef" for char in local_ai_receipt_sha256)
+    ):
+        raise ValueError("E-4 receipt SHA-256 must be 64 lowercase hexadecimal digits")
+    if local_ai_media is not None and (not include_home or include_terminal or sdk_sample
+                                       or notification_reboot or home_notification_display
+                                       or package_bootstrap_interrupt):
+        raise ValueError("E-4 media requires a separate Home development run")
     if sdk_sample and (include_terminal or package_bootstrap_interrupt
                        or notification_reboot or home_notification_display):
         raise ValueError("the SDK sample requires a separate development run")
@@ -278,7 +302,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   notification_reboot=notification_reboot,
                                   home_notification_display=home_notification_display,
                                   package_bootstrap_interrupt=package_bootstrap_interrupt,
-                                  include_terminal=include_terminal, sdk_sample=sdk_sample)
+                                  include_terminal=include_terminal, sdk_sample=sdk_sample,
+                                  local_ai_media=local_ai_media is not None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -313,6 +338,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
              "--verified-staging", staging, "--output", work / "system-out", "--data-blocks", blocks])
         shutil.copyfile(work / "system-out/system.raw", output / "system.raw")
         metadata = (work / "system-out/system-boot-metadata.unsigned.json").read_bytes()
+        model_cpio_entries = []
+        if local_ai_media is not None and local_ai_receipt_sha256 is not None:
+            model_cpio_entries = stage_local_ai_media(
+                local_ai_media, local_ai_receipt_sha256, repo / "third_party/models.lock",
+                json.loads(metadata)["system"]["sha256"], output, signer.sign,
+            )
         metadata += signer.sign(SYSTEM_DOMAIN + metadata)
 
         data_uuid = str(uuid.uuid4())
@@ -344,7 +375,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     files += [(f"package-store/{path.name}", 0o100600, path.read_bytes())
               for path in sorted((work / "package-store").iterdir())]
     files += [("nagi-data-selection.signed", 0o100644, selection),
-              ("nagi-system-boot-metadata.signed", 0o100644, metadata), *modules]
+              ("nagi-system-boot-metadata.signed", 0o100644, metadata), *model_cpio_entries, *modules]
     devices = {"dev/console": (5, 1), "dev/null": (1, 3), "dev/ttyS0": (4, 64)}
     (output / "initramfs.cpio").write_bytes(newc(files, devices))
     shutil.copyfile(assets / "kernel.bzImage", output / "kernel.bzImage")
@@ -356,6 +387,9 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     record["source"] = run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                            text=True).stdout.strip()
     record["signing"] = "throwaway Ed25519 test key, generated and deleted in this run"
+    if model_cpio_entries:
+        record[IMAGE_NAME] = sha256_file(output / IMAGE_NAME)
+        record["local_ai_receipt_sha256"] = local_ai_receipt_sha256
     if sdk_sample:
         record["sdk_sample"] = True
         record["sdk_sample_executable_sha256"] = sha256(built[SDK_SAMPLE_PACKAGE].read_bytes())
@@ -391,6 +425,10 @@ def main() -> None:
                         help="pause the fresh package store after syncing its first staging index")
     parser.add_argument("--sdk-sample", action="store_true",
                         help="include the development-only native SDK package")
+    parser.add_argument("--local-ai-media", type=Path,
+                        help="stage the pinned E-4 media for a separate Home development run")
+    parser.add_argument("--local-ai-receipt-sha256",
+                        help="fixed SHA-256 of the E-4 media readback receipt")
     args = parser.parse_args()
     if args.package_bootstrap_interrupt and (args.include_home or args.include_terminal):
         parser.error("--package-bootstrap-interrupt requires the base image")
@@ -403,7 +441,8 @@ def main() -> None:
           include_home=args.include_home, notification_reboot=args.notification_reboot,
           home_notification_display=args.home_notification_display,
           package_bootstrap_interrupt=args.package_bootstrap_interrupt,
-          include_terminal=args.include_terminal, sdk_sample=args.sdk_sample)
+          include_terminal=args.include_terminal, sdk_sample=args.sdk_sample,
+          local_ai_media=args.local_ai_media, local_ai_receipt_sha256=args.local_ai_receipt_sha256)
 
 
 if __name__ == "__main__":

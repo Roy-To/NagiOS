@@ -5,7 +5,9 @@
 
 #[cfg(target_os = "linux")]
 fn main() {
-    use nagi_home_search::product::{run_owner_surface, run_surface, NoAppList};
+    use nagi_home_search::product::{
+        run_development_ai_surface, run_owner_surface, run_surface, NoAppList,
+    };
     use std::process::exit;
     use std::sync::Arc;
     use std::time::Instant;
@@ -19,12 +21,15 @@ fn main() {
             exit(1);
         }
     };
-    let Some(locale) = launch_locale(std::env::args_os().skip(1)) else {
+    let Some((locale, development_ai)) = launch_options(std::env::args_os().skip(1)) else {
         eprintln!("nagi-home: expected --locale en-US or ja-JP");
         exit(1);
     };
     // No permission is granted to Home in the product yet, so it claims none.
     let result = match owner {
+        Some(owner) if development_ai => {
+            run_development_ai_surface(started, stream, owner, locale, Default::default())
+        }
         Some(owner) => run_owner_surface(started, stream, owner, locale, Default::default()),
         None => run_surface(stream, locale, Arc::new(NoAppList), Default::default()),
     };
@@ -68,9 +73,9 @@ fn take_inherited_streams_at_entry() -> std::io::Result<(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn launch_locale(
+fn launch_options(
     mut arguments: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<nagi_home_search::Locale> {
+) -> Option<(nagi_home_search::Locale, bool)> {
     use nagi_home_search::Locale;
     use std::ffi::OsStr;
 
@@ -78,14 +83,19 @@ fn launch_locale(
         return None;
     }
     let code = arguments.next()?;
-    if arguments.next().is_some() {
-        return None;
-    }
-    match code.to_str()? {
-        "en-US" => Some(Locale::EnUs),
-        "ja-JP" => Some(Locale::JaJp),
-        _ => None,
-    }
+    let development_ai = match arguments.next().as_deref() {
+        None => false,
+        Some(arg) if arg == OsStr::new("--development-local-ai") && arguments.next().is_none() => {
+            true
+        }
+        Some(_) => return None,
+    };
+    let locale = match code.to_str()? {
+        "en-US" => Locale::EnUs,
+        "ja-JP" => Locale::JaJp,
+        _ => return None,
+    };
+    Some((locale, development_ai))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -96,7 +106,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{launch_locale, outcome};
+    use super::{launch_options, outcome};
     use nagi_home_search::product::SessionEnd;
     use nagi_home_search::{Locale, TypedAction};
     use std::ffi::OsString;
@@ -118,8 +128,16 @@ mod tests {
     #[test]
     fn launch_accepts_only_the_two_system_locales() {
         for (arguments, expected) in [
-            (&["--locale", "en-US"][..], Some(Locale::EnUs)),
-            (&["--locale", "ja-JP"][..], Some(Locale::JaJp)),
+            (&["--locale", "en-US"][..], Some((Locale::EnUs, false))),
+            (&["--locale", "ja-JP"][..], Some((Locale::JaJp, false))),
+            (
+                &["--locale", "en-US", "--development-local-ai"][..],
+                Some((Locale::EnUs, true)),
+            ),
+            (
+                &["--locale", "en-US", "--development-local-ai", "extra"][..],
+                None,
+            ),
             (&[][..], None),
             (&["--locale"][..], None),
             (&["--locale", "ja"][..], None),
@@ -127,7 +145,7 @@ mod tests {
             (&["--locale", "ja-JP", "extra"][..], None),
         ] {
             assert_eq!(
-                launch_locale(arguments.iter().copied().map(OsString::from)),
+                launch_options(arguments.iter().copied().map(OsString::from)),
                 expected
             );
         }
