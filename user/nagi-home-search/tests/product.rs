@@ -324,6 +324,73 @@ fn a_resource_search_distinguishes_waiting_empty_and_unavailable() {
 }
 
 #[test]
+fn a_late_resource_answer_cannot_replace_the_current_query() {
+    const KEY_X: u16 = 45;
+    const KEY_Y: u16 = 21;
+
+    let (home_owner, mut pid_one) = UnixStream::pair().unwrap();
+    pid_one.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut desktop = start_owner(home_owner);
+    let mut end = OwnerEnd::new();
+    assert_eq!(end.receive(&mut pid_one).unwrap(), HomeOperation::ListApps);
+    end.reply(
+        &mut pid_one,
+        &HomeResult::Apps {
+            apps: vec![owner_app("org.nagi.files", "Files")],
+        },
+    )
+    .unwrap();
+    desktop.frame();
+    desktop.press(TAB);
+    desktop.press(KEY_X);
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::Search {
+            text: "x".into(),
+            targets: vec![SearchTarget::Files],
+        }
+    );
+    desktop.press(KEY_Y);
+    let one_file = |object_id: &str, title: &str| HomeResult::Found {
+        items: vec![FoundItem {
+            object_id: object_id.into(),
+            kind: FoundKind::File,
+            title: title.into(),
+            title_cut: false,
+            location: String::new(),
+            location_cut: false,
+            modified_unix_seconds: None,
+            app_id: SearchTarget::Files.owner_app_id().into(),
+        }],
+        unavailable: Vec::new(),
+    };
+    end.reply(&mut pid_one, &one_file("previous-object", "Previous file"))
+        .unwrap();
+    assert_eq!(
+        end.receive(&mut pid_one)
+            .expect("the previous answer must not cancel the current search"),
+        HomeOperation::Search {
+            text: "xy".into(),
+            targets: vec![SearchTarget::Files],
+        }
+    );
+    end.reply(&mut pid_one, &one_file("current-object", "Current file"))
+        .unwrap();
+    desktop.frame();
+    desktop.press(DOWN);
+    desktop.send(ENTER, true);
+    assert_eq!(
+        end.receive(&mut pid_one).unwrap(),
+        HomeOperation::OpenSearchObject {
+            target: SearchTarget::Files,
+            object_id: "current-object".into(),
+        }
+    );
+    end.reply(&mut pid_one, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(desktop.end(), SessionEnd::Opened);
+}
+
+#[test]
 fn opening_a_listed_app_does_not_wait_for_the_resource_search_reply() {
     open_during_resource_search(false);
 }
