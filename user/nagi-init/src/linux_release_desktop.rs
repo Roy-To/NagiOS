@@ -550,7 +550,8 @@ fn run_development_sdk_sample(
         filesystem_policy,
         locale,
         None,
-        false,
+        false, // open_home_item
+        false, // development_local_ai
         TIMEOUT,
         Duration::from_millis(10),
         || session.check_live().is_err(),
