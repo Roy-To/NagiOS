@@ -266,6 +266,19 @@ class LocalAiRunTests(unittest.TestCase):
         for name, mutation in mutations.items():
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check(mutation)
+        diagnostics = {
+            "unexpected development AI lifecycle event: worker=reap_pending": mutations["reap pending"],
+            "duplicate development AI lifecycle event: owner=answer_written": mutations["duplicate"],
+            "unexpected development AI lifecycle event: unknown": [*lines, prefix + "synthetic-marker"],
+            "unexpected development AI lifecycle event: failure_stage": [
+                *lines, prefix + "failure_stage=synthetic-stage home_launch=2 attempt=1",
+            ],
+        }
+        for expected, values in diagnostics.items():
+            with self.subTest(expected=expected):
+                with self.assertRaises(ValueError) as caught:
+                    check(values)
+                self.assertEqual(str(caught.exception), expected)
         with self.assertRaises(ValueError):
             local_ai.require_lifecycle("\n".join(lines), 1, pins)  # truncated last serial record
 
