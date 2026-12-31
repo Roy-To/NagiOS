@@ -2080,7 +2080,7 @@ def require_home_search_stopped_guest(guest: Guest, observed: bytes, stage: str)
 def exercise_home_search_seeded_files(
     s: Scenario, private: Path, targets: tuple[str, str], *, control: bool = False,
 ) -> None:
-    s.record_home_search_stage("verify-files-fixtures")
+    s.record_home_search_stage("verify-seeded-files-data")
     data = private / "data.raw"
     data_identity = data.lstat()
     if not stat.S_ISREG(data_identity.st_mode):
@@ -2111,16 +2111,19 @@ def exercise_home_search_seeded_files(
         s.shot(guest, "seeded-files-" + name, "Files search on the prepared Data copy",
                expected_frame=prompt, before_publish=check_input_health)
 
+    s.record_home_search_stage("wait-seeded-files-ready")
     guest = Guest(s.bundle, private, 2)
     try:
         media = guest.boot_media(s.bundle)
         guest.wait_for(DISPLAY_READY, 120)
         verify_seeded_data()
         require_home_search_guest_health(guest.lines(), "Home search seeded Files")
+        s.record_home_search_stage("unlock-seeded-files")
         s.unlock(
             guest, "seeded-unlock",
             before_input=check_input_health,
         )
+        s.record_home_search_stage("verify-seeded-files-consent")
         for _ in range(2):
             require_home_search_input_health(guest, "Home search seeded Files Desktop")
             guest.keys("tab")
@@ -2138,6 +2141,7 @@ def exercise_home_search_seeded_files(
             and not files_search_prompt(frame)
             and not files_search_prompt(frame, allow_focused=True)
         ))
+        s.record_home_search_stage("verify-seeded-files-search")
         for number, target in enumerate(targets, 1):
             submit(target)
             observe(f"hit-{number}", lambda frame: files_search_reply(frame, glyphs, target=target))
@@ -2169,7 +2173,11 @@ HOME_SEARCH_STAGES = (
     "save-notes-fixture",
     "create-files-fixture",
     "seed-files",
-    "verify-files-fixtures",
+    "verify-seeded-files-data",
+    "wait-seeded-files-ready",
+    "unlock-seeded-files",
+    "verify-seeded-files-consent",
+    "verify-seeded-files-search",
     "open-home",
     "initial-search-results",
     "verify-standard-home",

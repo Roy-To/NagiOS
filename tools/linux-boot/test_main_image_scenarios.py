@@ -538,6 +538,40 @@ class FilesPublicResultTests(unittest.TestCase):
 
 
 class HomePublicResultTests(unittest.TestCase):
+    def test_seeded_files_reports_the_stage_where_verification_stops(self):
+        stages = (
+            ("data", "verify-seeded-files-data"),
+            ("ready", "wait-seeded-files-ready"),
+            ("unlock", "unlock-seeded-files"),
+            ("seeded-files-consent", "verify-seeded-files-consent"),
+            ("seeded-files-hit-2", "verify-seeded-files-search"),
+        )
+        for point, stage in stages:
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                scenario = scenarios.Scenario(Path("bundle"), root, "en")
+                if point != "data":
+                    (root / "data.raw").touch()
+                guest = Mock()
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
+
+                def stop_at_screen(_guest, name, _description, **_kwargs):
+                    if name == point:
+                        raise scenarios.FlowError("fixture screen did not appear")
+
+                if point == "ready":
+                    guest.wait_for.side_effect = scenarios.FlowError("fixture screen did not appear")
+                unlock_error = (scenarios.FlowError("fixture screen did not appear")
+                                if point == "unlock" else None)
+                with (patch.object(scenarios, "Guest", return_value=guest),
+                      patch.object(scenario, "unlock", side_effect=unlock_error),
+                      patch.object(scenario, "shot", side_effect=stop_at_screen),
+                      self.assertRaises((FileNotFoundError, scenarios.FlowError))):
+                    scenarios.exercise_home_search_seeded_files(scenario, root, ("folder", "file"))
+                self.assertEqual(scenario.info["Home search stage"], stage)
+                self.assertIn(stage, scenarios.HOME_SEARCH_STAGES)
+
     def test_home_open_and_initial_results_report_distinct_stages(self):
         for screen, stage in (
             ("home-open", "open-home"),
@@ -564,16 +598,16 @@ class HomePublicResultTests(unittest.TestCase):
         raw = {
             "scope": "development_guest", "scenario": scenario, "locale": "en",
             "source": SOURCE, "passed": False, "release_accepted": False,
-            "recorded": {"Home search stage": "verify-files-fixtures"},
+            "recorded": {"Home search stage": "verify-seeded-files-search"},
             "error": "/private/working-data.raw",
         }
         self.assertEqual(
-            scenarios.home_search_failure_stage(scenario, SOURCE, raw), "verify-files-fixtures",
+            scenarios.home_search_failure_stage(scenario, SOURCE, raw), "verify-seeded-files-search",
         )
         for invalid in (
             {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
             {"release_accepted": True}, {"recorded": {"Home search stage": raw["error"]}},
-            {"recorded": {"Home search stage": ["verify-files-fixtures"]}},
+            {"recorded": {"Home search stage": ["verify-seeded-files-search"]}},
         ):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(scenarios.home_search_failure_stage(
