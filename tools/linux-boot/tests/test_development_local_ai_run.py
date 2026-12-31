@@ -278,7 +278,8 @@ class LocalAiRunTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check(mutation)
         diagnostics = {
-            "missing development AI lifecycle event": mutations["reap pending"],
+            "missing development AI lifecycle event": [*lines[:2], lines[3]],
+            "development AI worker reap remained pending": mutations["reap pending"],
             "duplicate development AI lifecycle event: owner=answer_written": mutations["duplicate"],
             "unexpected development AI lifecycle event: unknown": [*lines, prefix + "synthetic-marker"],
             "unexpected development AI lifecycle event: failure_stage": [
@@ -290,6 +291,10 @@ class LocalAiRunTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     check(values)
                 self.assertEqual(str(caught.exception), expected)
+        with self.assertRaisesRegex(ValueError, "^development AI worker reap remained pending$"):
+            check([*lines[:2], pending])
+        with self.assertRaisesRegex(ValueError, "^development AI pending reap identity or sequence differs$"):
+            check([*lines[:2], pending.replace("worker_pid=13", "worker_pid=14")])
         with self.assertRaises(ValueError):
             local_ai.require_lifecycle("\n".join(lines), 1, pins)  # truncated last serial record
 

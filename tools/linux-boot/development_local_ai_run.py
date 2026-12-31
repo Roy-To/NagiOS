@@ -232,6 +232,13 @@ def require_lifecycle(serial, media_generation, worker_pins):
         if not match:
             raise ValueError("malformed development AI lifecycle event")
         observed[event] = (len(observed), match.groups())
+    pending = observed.get("worker=reap_pending")
+    started = observed.get("worker=started")
+    if pending is not None and started is not None:
+        if pending[0] <= started[0] or pending[1] != started[1][:3]:
+            raise ValueError("development AI pending reap identity or sequence differs")
+        if "worker=reaped" not in observed:
+            raise ValueError("development AI worker reap remained pending")
     if records.keys() - {"worker=reap_pending"} - observed.keys():
         raise ValueError("missing development AI lifecycle event")
     admitted_at, admitted = observed["owner=accepted"]
@@ -242,11 +249,8 @@ def require_lifecycle(serial, media_generation, worker_pins):
             or admitted != (launch, attempt) or answered != admitted
             or tuple(reaped) != (launch, attempt, pid) or int(generation) != media_generation):
         raise ValueError("development AI lifecycle identity or sequence differs")
-    pending = observed.get("worker=reap_pending")
-    if pending is not None:
-        pending_at, identity = pending
-        if not started_at < pending_at < reaped_at or identity != (launch, attempt, pid):
-            raise ValueError("development AI pending reap identity or sequence differs")
+    if pending is not None and pending[0] >= reaped_at:
+        raise ValueError("development AI pending reap identity or sequence differs")
     profile = profiles[filename]
     if worker_pins.get(profile) != digest:
         raise ValueError("the launched worker differs from its pinned CPU profile")
