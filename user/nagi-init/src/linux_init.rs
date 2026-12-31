@@ -14211,6 +14211,48 @@ mod process_lifecycle_tests {
         assert_eq!(table.active_len(), 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_worker_termination_keeps_its_record_until_the_later_wait_status() {
+        let mut table = Table::new(FakeOs {
+            children: [child(42, None)].into(),
+            hold_running_after_terminate: true,
+            ..FakeOs::default()
+        });
+        assert_eq!(
+            table.spawn(launch("worker", false), || false, Ok, no_revoke),
+            Ok(42)
+        );
+        assert_eq!(
+            table.terminate_exact(42, 42, |_, _| panic!("no wait status")),
+            Err(BackendError::TransportFailure)
+        );
+        assert!(matches!(
+            table.poll(|_, _| panic!("still no wait status")),
+            Err(BackendError::TransportFailure)
+        ));
+        assert_eq!(table.active_len(), 1);
+        assert!(table.tracks_record(&42));
+
+        let PendingChild::Running(worker) = &mut table.quarantine[0].child else {
+            panic!("expected the exact running worker in quarantine");
+        };
+        worker.raw.pending_status = Some(ServiceExitStatus {
+            exit_code: None,
+            signal: Some(9),
+        });
+        let mut revoked = Vec::new();
+        assert!(matches!(
+            table.poll(|pid, record| {
+                revoked.push((pid, *record));
+                Ok(())
+            }),
+            Ok(None)
+        ));
+        assert_eq!(revoked, [(42, 42)]);
+        assert_eq!(table.active_len(), 0);
+    }
+
     #[test]
     fn shutdown_quarantines_unreaped_child_until_poll_reaps_and_revokes() {
         let mut table = Table::new(FakeOs {

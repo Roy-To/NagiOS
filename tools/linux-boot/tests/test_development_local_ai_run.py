@@ -245,12 +245,23 @@ class LocalAiRunTests(unittest.TestCase):
         self.assertEqual(check(lines), {
             "home_launch": 2, "attempt": 1, "worker_pid": 13, "media_generation": 1,
             "worker_profile": "avx2", "worker_sha256": "6" * 64,
-            "generated_tokens": None,
+            "generated_tokens": None, "reap_was_pending": False,
         })
         self.assertEqual(check([*lines[:2], lines[2] + " generated_tokens=5", lines[3]])[
             "generated_tokens"], 5)
         self.assertEqual(check([lines[1], lines[0], *lines[2:]]), check(lines))
+        pending = lines[2].replace("worker=reaped", "worker=reap_pending")
+        delayed = check([*lines[:2], pending, lines[2] + " generated_tokens=5", lines[3]])
+        self.assertEqual(delayed, dict(check(lines), reap_was_pending=True, generated_tokens=5))
         mutations = {
+            "pending before start": [lines[0], pending, *lines[1:]],
+            "pending after reap": [*lines[:3], pending, lines[3]],
+            "pending wrong PID": [*lines[:2], pending.replace("worker_pid=13", "worker_pid=14"),
+                                  *lines[2:]],
+            "pending wrong attempt": [*lines[:2], pending.replace("attempt=1", "attempt=2"), *lines[2:]],
+            "pending wrong Home": [*lines[:2], pending.replace("home_launch=2", "home_launch=3"),
+                                   *lines[2:]],
+            "duplicate pending": [*lines[:2], pending, pending, *lines[2:]],
             "mixed Home": [*lines[:3], lines[3].replace("home_launch=2", "home_launch=3")],
             "mixed PID": [*lines[:2], lines[2].replace("worker_pid=13", "worker_pid=14"), lines[3]],
             "mixed media": [lines[0], lines[1].replace("media_generation=1", "media_generation=2"), *lines[2:]],
@@ -267,7 +278,7 @@ class LocalAiRunTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check(mutation)
         diagnostics = {
-            "unexpected development AI lifecycle event: worker=reap_pending": mutations["reap pending"],
+            "missing development AI lifecycle event": mutations["reap pending"],
             "duplicate development AI lifecycle event: owner=answer_written": mutations["duplicate"],
             "unexpected development AI lifecycle event: unknown": [*lines, prefix + "synthetic-marker"],
             "unexpected development AI lifecycle event: failure_stage": [
@@ -945,6 +956,7 @@ class LocalAiRunTests(unittest.TestCase):
         }
         cases = (
             ("complete", 5, ""),
+            ("pending-then-reaped", 5, ""),
             ("healthy-append", 5, "guest stopped"),
             ("replacement", 5, ""),
             ("truncation", 5, ""),
@@ -966,6 +978,9 @@ class LocalAiRunTests(unittest.TestCase):
                     "worker=reaped home_launch=2 attempt=1 worker_pid=13" + count_field,
                     "owner=answer_written home_launch=2 attempt=1",
                 ]
+
+                if name == "pending-then-reaped":
+                    lines.insert(2, "worker=reap_pending home_launch=2 attempt=1 worker_pid=13")
 
                 observed = ("original boot trace\n"
                             + "".join(f"NAGI_DEV_LOCAL_AI {line}\n" for line in lines)).encode()
@@ -1043,6 +1058,7 @@ class LocalAiRunTests(unittest.TestCase):
                 self.assertEqual(receipt["generated_tokens"], token_count)
                 lifecycle = receipt["recording"]["lifecycle"]
                 self.assertEqual(lifecycle["generated_tokens"], token_count)
+                self.assertEqual(lifecycle["reap_was_pending"], name == "pending-then-reaped")
                 self.assertEqual((lifecycle["home_launch"], lifecycle["attempt"], lifecycle["worker_pid"]),
                                  (2, 1, 13))
                 self.assertEqual(receipt["observations_complete"], token_count is not None)
