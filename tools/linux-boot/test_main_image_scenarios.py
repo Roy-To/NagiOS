@@ -538,6 +538,60 @@ class FilesPublicResultTests(unittest.TestCase):
 
 
 class HomePublicResultTests(unittest.TestCase):
+    def test_seeded_files_requires_the_exact_ranked_rows_and_dismisses_the_overlay(self):
+        cases = (
+            ("seeded-files-hit-1", "Top search results", ("crosscheck-dir", "crosscheck-dir/page1.txt")),
+            ("seeded-files-hit-2", "Top search results", ("crosscheck.txt",)),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "data.raw").touch()
+            scenario = scenarios.Scenario(Path("bundle"), root, "en")
+            guest = Mock()
+            guest.lines.return_value = []
+            guest.process.poll.return_value = None
+            checked = []
+
+            def render(heading, caption, rows):
+                return search_reply_frame((heading, caption), *(
+                    (heading + 12 * number, row) for number, row in enumerate(rows, 1)
+                ))
+
+            def check_screen(_guest, name, _description, *, expected_frame=None, **_kwargs):
+                for screen, caption, rows in cases:
+                    if name != screen:
+                        continue
+                    for heading in ((142, 122) if len(rows) == 2 else (154, 134)):
+                        self.assertTrue(expected_frame(render(heading, caption, rows)))
+                        self.assertFalse(expected_frame(render(heading, "Other results", rows)))
+                        if len(rows) == 2:
+                            self.assertFalse(expected_frame(render(heading, caption, rows[::-1])))
+                            self.assertFalse(expected_frame(render(heading, caption, (rows[0], "wrong.txt"))))
+                            self.assertFalse(expected_frame(render(heading + 12, caption, rows[:1])))
+                            self.assertFalse(expected_frame(render(heading - 12, caption, (*rows, "extra.txt"))))
+                        else:
+                            self.assertFalse(expected_frame(render(heading - 12, caption, (*rows, "extra.txt"))))
+                    checked.append(name)
+                if name == "seeded-files-results-dismissed":
+                    self.assertEqual(guest.keys.call_args, call("esc"))
+                    self.assertTrue(expected_frame(search_reply_frame()))
+                    self.assertFalse(expected_frame(b"invalid frame"))
+                    for second_heading, first_heading in ((142, 154), (122, 134)):
+                        self.assertFalse(expected_frame(render(second_heading, cases[0][1], cases[0][2])))
+                        self.assertFalse(expected_frame(render(first_heading, cases[1][1], cases[1][2])))
+                        self.assertFalse(expected_frame(render(first_heading + 12, "No matching files or folders", ())))
+                    checked.append(name)
+                    raise scenarios.FlowError("stop at verified dismissal")
+
+            with (patch.object(scenarios, "Guest", return_value=guest),
+                  patch.object(scenario, "unlock"),
+                  patch.object(scenario, "shot", side_effect=check_screen),
+                  self.assertRaisesRegex(scenarios.FlowError, "stop at verified dismissal")):
+                scenarios.exercise_home_search_seeded_files(scenario, root, ("crosscheck-dir", "crosscheck.txt"))
+
+            self.assertEqual(checked, ["seeded-files-hit-1", "seeded-files-hit-2",
+                                       "seeded-files-results-dismissed"])
+
     def test_seeded_files_reports_the_stage_where_verification_stops(self):
         stages = (
             ("data", "verify-seeded-files-data"),

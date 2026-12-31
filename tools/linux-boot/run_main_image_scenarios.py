@@ -556,19 +556,53 @@ def files_search_caption(
     return True
 
 
-# At 320x200, the normal pointer strip is 40px and the dedicated search
-# strip is 20px. The result heading is 12px above its only result row.
+# At 320x200 the Files overlay grows upward by 12 pixels per result.
+# These heading positions are for one result and the 40px or 20px pointer strip.
 FILES_SEARCH_LEGACY_HEADING = 134
 FILES_SEARCH_TOOLBAR_HEADING = 154
+FILES_SEARCH_ROW_HEIGHT = 12
+FILES_SEARCH_MAX_VISIBLE_ROWS = 7
+
+
+def files_search_headings(result_count: int) -> tuple[int, int]:
+    offset = (1 - result_count) * FILES_SEARCH_ROW_HEIGHT
+    return FILES_SEARCH_LEGACY_HEADING + offset, FILES_SEARCH_TOOLBAR_HEADING + offset
 
 
 def files_search_match(
     pixel: Callable[[int, int], bytes], glyphs: dict[str, tuple[int, ...]],
-    target: str, heading: int,
+    target: str, heading: int, *, additional_rows: tuple[str, ...] = (),
 ) -> bool:
-    return (
-        files_search_caption(pixel, glyphs, "Top search results", heading, full_row=True)
-        and files_search_caption(pixel, glyphs, target, heading + 12, full_row=True)
+    return files_search_caption(pixel, glyphs, "Top search results", heading, full_row=True) and all(
+        files_search_caption(
+            pixel, glyphs, row, heading + number * FILES_SEARCH_ROW_HEIGHT, full_row=True,
+        )
+        for number, row in enumerate((target, *additional_rows), 1)
+    )
+
+
+def files_search_ranked_reply(
+    frame: bytes, glyphs: dict[str, tuple[int, ...]], rows: tuple[str, ...],
+) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    return pixel is not None and any(
+        files_search_match(pixel, glyphs, rows[0], heading, additional_rows=rows[1:])
+        for heading in files_search_headings(len(rows))
+    )
+
+
+def files_search_results_dismissed(frame: bytes, glyphs: dict[str, tuple[int, ...]]) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    return pixel is not None and not (
+        any(
+            files_search_caption(pixel, glyphs, "No matching files or folders", heading, full_row=True)
+            for heading in files_search_headings(0)
+        )
+        or any(
+            files_search_caption(pixel, glyphs, "Top search results", heading, full_row=True)
+            for count in range(1, FILES_SEARCH_MAX_VISIBLE_ROWS + 1)
+            for heading in files_search_headings(count)
+        )
     )
 
 
@@ -576,22 +610,19 @@ def files_search_reply(
     frame: bytes, glyphs: dict[str, tuple[int, ...]], *, target: str | None = None,
     denied: bool = False,
 ) -> bool:
+    if target is not None:
+        return files_search_ranked_reply(frame, glyphs, (target,))
     pixel = flow.l9_surface_pixels(frame)
     if pixel is None:
         return False
-    headings = (FILES_SEARCH_LEGACY_HEADING, FILES_SEARCH_TOOLBAR_HEADING)
-    if target is not None:
-        return any(files_search_match(pixel, glyphs, target, heading) for heading in headings)
     if denied:
         # A denial dismisses results and retains the ordinary pointer strip.
         return files_search_caption(
             pixel, glyphs, "You do not have permission", FILES_SEARCH_LEGACY_HEADING + 12
         )
     return any(
-        files_search_caption(
-            pixel, glyphs, "No matching files or folders", heading + 12, full_row=True
-        )
-        for heading in headings
+        files_search_caption(pixel, glyphs, "No matching files or folders", heading, full_row=True)
+        for heading in files_search_headings(0)
     )
 
 
@@ -2080,6 +2111,10 @@ def require_home_search_stopped_guest(guest: Guest, observed: bytes, stage: str)
 def exercise_home_search_seeded_files(
     s: Scenario, private: Path, targets: tuple[str, str], *, control: bool = False,
 ) -> None:
+    from home_search_fixture import FIRST_PAGE_FILE
+
+    folder, file = targets
+    search_cases = ((folder, (folder, f"{folder}/{FIRST_PAGE_FILE}")), (file, (file,)))
     s.record_home_search_stage("verify-seeded-files-data")
     data = private / "data.raw"
     data_identity = data.lstat()
@@ -2131,7 +2166,7 @@ def exercise_home_search_seeded_files(
         require_home_search_input_health(guest, "Home search seeded Files Desktop")
         guest.keys("ret")
         s.shot(guest, "seeded-files", "Files opened on the prepared Data copy")
-        submit(targets[0])
+        submit(folder)
         observe("consent", files_search_prompt)
         press("tab")
         observe("allow", lambda frame: files_search_prompt(frame, allow_focused=True))
@@ -2142,15 +2177,12 @@ def exercise_home_search_seeded_files(
             and not files_search_prompt(frame, allow_focused=True)
         ))
         s.record_home_search_stage("verify-seeded-files-search")
-        for number, target in enumerate(targets, 1):
-            submit(target)
-            observe(f"hit-{number}", lambda frame: files_search_reply(frame, glyphs, target=target))
+        for number, (query, rows) in enumerate(search_cases, 1):
+            submit(query)
+            observe(f"hit-{number}", lambda frame, rows=rows: files_search_ranked_reply(frame, glyphs, rows))
         # Files consumes the first Escape to dismiss the search results.
         press("esc")
-        observe("results-dismissed", lambda frame: (
-            flow.l9_surface_pixels(frame) is not None
-            and not files_search_reply(frame, glyphs, target=targets[-1])
-        ))
+        observe("results-dismissed", lambda frame: files_search_results_dismissed(frame, glyphs))
         check_input_health()
         exercise_home_search_prompt_targets(s, guest, control=control)
         s.record_home_search_stage("finalize-guest")
