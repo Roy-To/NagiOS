@@ -5,7 +5,7 @@ use std::net::Shutdown;
 use std::num::NonZeroU64;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nagi_identity_session::{
     LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
@@ -26,6 +26,7 @@ mod exchange;
 
 const RELEASE_LIMIT: Duration = Duration::from_secs(3);
 const REVOKE_INTERVAL: Duration = Duration::from_millis(25);
+const REAP_OBSERVATION_LIMIT: Duration = Duration::from_millis(500);
 
 type Lifecycle = ProcessLifecycle<LinuxProcessOs, NonZeroU64, NonZeroU64>;
 
@@ -56,6 +57,7 @@ pub(super) struct LocalAiWorker {
     child: SpawnedProcessPidfd,
     stream: UnixStream,
     generated_tokens: Option<u8>,
+    reap_deadline: Option<Instant>,
 }
 
 impl LocalAiWorker {
@@ -124,6 +126,7 @@ impl LocalAiWorker {
                     child,
                     stream,
                     generated_tokens: None,
+                    reap_deadline: None,
                 })
             }
             Err(_) => {
@@ -138,7 +141,7 @@ impl LocalAiWorker {
     pub(super) fn generate(
         mut self,
         prompt: String,
-        deadline: std::time::Instant,
+        deadline: Instant,
         stop_requested: impl Fn() -> bool,
     ) -> Result<String, (nagi_local_ai_channel::Failure, &'static str)> {
         let mut checkpoint = "awaiting_worker_stage";
@@ -152,6 +155,7 @@ impl LocalAiWorker {
         )
         .map_err(|failure| (failure, checkpoint))?;
         self.generated_tokens = generated_tokens;
+        self.reap_deadline = Some(deadline.min(Instant::now() + REAP_OBSERVATION_LIMIT));
         Ok(answer)
     }
 
@@ -163,26 +167,56 @@ impl LocalAiWorker {
 impl Drop for LocalAiWorker {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Both);
-        // A failed bounded termination leaves the existing exact reap ticket
-        // registered with both the media and global worker reservation.
         let process_id = self.child.process_id();
-        let retired = self
+        match self
             .children
-            .terminate_exact(process_id, self.record, |_, _| Ok(()));
-        let state = if retired.is_ok() {
-            "reaped"
-        } else {
-            "reap_pending"
-        };
-        let log = |observation| {
+            .terminate_exact(process_id, self.record, |_, _| Ok(()))
+        {
+            Ok(()) => {}
+            Err(BackendError::TransportFailure) => {
+                super::log_pid1_stderr(format_args!(
+                    "NAGI_DEV_LOCAL_AI worker=reap_pending home_launch={} attempt={} worker_pid={process_id}",
+                    self.home_launch, self.record
+                ));
+                let Some(deadline) = self.reap_deadline else {
+                    return;
+                };
+
+                // SIGKILL can return before the wait status exists. This
+                // lifecycle owns only this request's worker; terminate_exact
+                // moved that same entry to quarantine. Poll's cleanup removes
+                // it only after collecting the exact child's wait status.
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        // The PID 1 reaper still owns the existing ticket and
+                        // retains the media and the global worker reservation.
+                        return;
+                    }
+                    if self.children.poll(|_, _| Ok(())).is_ok() && self.children.active_len() == 0
+                    {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(REVOKE_INTERVAL));
+                }
+            }
+            Err(_) => {
+                super::log_pid1_stderr(format_args!(
+                    "NAGI_DEV_LOCAL_AI failure_stage=worker_cleanup_identity home_launch={} attempt={}",
+                    self.home_launch, self.record
+                ));
+                return;
+            }
+        }
+        let log_reaped = |observation| {
             super::log_pid1_stderr(format_args!(
-                "NAGI_DEV_LOCAL_AI worker={state} home_launch={} attempt={} worker_pid={process_id}{observation}",
+                "NAGI_DEV_LOCAL_AI worker=reaped home_launch={} attempt={} worker_pid={process_id}{observation}",
                 self.home_launch, self.record
             ));
         };
-        match (retired.is_ok(), self.generated_tokens) {
-            (true, Some(tokens)) => log(format_args!(" generated_tokens={tokens}")),
-            _ => log(format_args!("")),
+        match self.generated_tokens {
+            Some(tokens) => log_reaped(format_args!(" generated_tokens={tokens}")),
+            None => log_reaped(format_args!("")),
         }
     }
 }

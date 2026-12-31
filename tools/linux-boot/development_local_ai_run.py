@@ -206,6 +206,7 @@ def require_lifecycle(serial, media_generation, worker_pins):
         "owner=accepted": request,
         "worker=started": worker + rf" media_generation={number}"
         + r" worker_file=(engine-x86_64(?:-avx2)?) worker_sha256=([0-9a-f]{64})",
+        "worker=reap_pending": worker,
         "worker=reaped": worker + r"(?: generated_tokens=([1-8]))?",
         "owner=answer_written": request,
     }
@@ -220,7 +221,7 @@ def require_lifecycle(serial, media_generation, worker_pins):
         event = line[len(prefix):].split(" ", 1)[0]
         if event not in records:
             # The failure receipt is public. Report only fixed event names.
-            known_failure_events = {"worker=reap_pending", "owner=failed", "owner=cancelled"}
+            known_failure_events = {"owner=failed", "owner=cancelled"}
             label = event if event in known_failure_events else "unknown"
             if event.startswith("failure_stage="):
                 label = "failure_stage"
@@ -231,7 +232,14 @@ def require_lifecycle(serial, media_generation, worker_pins):
         if not match:
             raise ValueError("malformed development AI lifecycle event")
         observed[event] = (len(observed), match.groups())
-    if observed.keys() != records.keys():
+    pending = observed.get("worker=reap_pending")
+    started = observed.get("worker=started")
+    if pending is not None and started is not None:
+        if pending[0] <= started[0] or pending[1] != started[1][:3]:
+            raise ValueError("development AI pending reap identity or sequence differs")
+        if "worker=reaped" not in observed:
+            raise ValueError("development AI worker reap remained pending")
+    if records.keys() - {"worker=reap_pending"} - observed.keys():
         raise ValueError("missing development AI lifecycle event")
     admitted_at, admitted = observed["owner=accepted"]
     started_at, (launch, attempt, pid, generation, filename, digest) = observed["worker=started"]
@@ -241,11 +249,14 @@ def require_lifecycle(serial, media_generation, worker_pins):
             or admitted != (launch, attempt) or answered != admitted
             or tuple(reaped) != (launch, attempt, pid) or int(generation) != media_generation):
         raise ValueError("development AI lifecycle identity or sequence differs")
+    if pending is not None and pending[0] >= reaped_at:
+        raise ValueError("development AI pending reap identity or sequence differs")
     profile = profiles[filename]
     if worker_pins.get(profile) != digest:
         raise ValueError("the launched worker differs from its pinned CPU profile")
     return {"home_launch": int(launch), "attempt": int(attempt), "worker_pid": int(pid),
             "media_generation": int(generation), "worker_profile": profile, "worker_sha256": digest,
+            "reap_was_pending": pending is not None,
             "generated_tokens": int(tokens) if tokens is not None else None}
 
 
