@@ -26,6 +26,12 @@ APPS = dict.fromkeys(("notes", "calendar", "files", "settings"), 0.1)
 
 
 class BaselineTest(unittest.TestCase):
+    def test_guest_load_marker_reports_the_allocated_memory_size(self):
+        source = Path(__file__).with_name("m28_baseline_guest.c").read_text()
+        self.assertIn("const size_t bytes = (size_t)MEMORY_MIB * 1024 * 1024;", source)
+        self.assertIn("memory_mib=%zu cpu_workers=1 io=initramfs\\n", source)
+        self.assertIn("bytes / (1024 * 1024)", source)
+
     def test_desktop_publications_require_an_exact_marker(self):
         self.assertEqual(desktop_publications([
             DESKTOP_READY,
