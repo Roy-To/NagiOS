@@ -168,6 +168,100 @@ class PointerLaunchTests(unittest.TestCase):
                 ])
 
 
+class SignOutTests(unittest.TestCase):
+    @staticmethod
+    def frame(canvas, pixels):
+        raster = bytearray(bytes(canvas) * (320 * 200))
+        for (x, y), color in pixels.items():
+            offset = 3 * (320 * y + x)
+            raster[offset:offset + 3] = bytes(color)
+        return b"P6\n320 200\n255\n" + bytes(raster)
+
+    def desktop(self, theme):
+        canvas, top_bar, accent = {
+            "light": ((243, 247, 247), (232, 239, 239), (8, 119, 110)),
+            "dark": ((17, 25, 36), (11, 17, 26), (48, 157, 145)),
+        }[theme]
+        return self.frame(canvas, {
+            (7, 6): top_bar, (312, 9): accent, (197, 32): accent,
+        })
+
+    def unlock(self, *, password_field=True):
+        pixels = {
+            (42, 35): (8, 119, 110), (250, 35): (8, 119, 110),
+            (60, 100): (255, 255, 255), (210, 150): (255, 255, 255),
+            (100, 93): (255, 255, 255),
+        }
+        if password_field:
+            pixels.update(dict.fromkeys(((60, 77), (259, 77), (60, 92)), (0, 116, 108)))
+        return self.frame((243, 247, 247), pixels)
+
+    def test_first_boot_pointer_requires_desktop_then_unlock_without_keyboard(self):
+        for locale, theme in (("en", "light"), ("ja", "dark")):
+            with self.subTest(locale=locale, theme=theme), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp)
+                runner = flow.Flow(Path("bundle"), output, locale, pointer_launch=True)
+                guest = Mock(run=output)
+                desktop, unlock = self.desktop(theme), self.unlock()
+
+                def settle(path, *, require_stable, expected_frame=None):
+                    if expected_frame is None:
+                        return b"initial desktop PNG"
+                    self.assertTrue(require_stable)
+                    self.assertEqual(path.name, "evidence-frame.ppm")
+                    before_click = guest.click_pointer.call_count == 0
+                    accepted, rejected = (desktop, unlock) if before_click else (unlock, desktop)
+                    self.assertTrue(expected_frame(accepted))
+                    self.assertFalse(expected_frame(rejected))
+                    self.assertFalse(expected_frame(self.unlock(password_field=False)))
+                    self.assertFalse(expected_frame(b"malformed PPM"))
+                    return accepted
+
+                guest.settle.side_effect = settle
+                with patch.multiple(
+                    runner, register_and_unlock=Mock(), opened_app=Mock(), exercise_notes=Mock(),
+                    exercise_calendar=Mock(), exercise_files=Mock(), exercise_settings=Mock(),
+                    reopen=Mock(),
+                ):
+                    runner.first_boot(guest)
+
+                self.assertEqual([entry[0] for entry in guest.mock_calls], [
+                    "settle", "move_pointer", "settle", "click_pointer", "settle",
+                ])
+                guest.move_pointer.assert_called_once_with(281, 10)
+                self.assertEqual((output / "02-sign-out-pointer-ready.ppm").read_bytes(), desktop)
+                self.assertEqual((output / "03-unlock-after-sign-out.ppm").read_bytes(), unlock)
+                self.assertEqual([entry["screen"] for entry in runner.steps], [
+                    "01-desktop.png", "02-sign-out-pointer-ready.ppm",
+                    "03-unlock-after-sign-out.ppm",
+                ])
+
+    def test_pointer_sign_out_fails_closed_when_either_frame_is_missing(self):
+        for clicked in (False, True):
+            with self.subTest(clicked=clicked), tempfile.TemporaryDirectory() as tmp:
+                runner = flow.Flow(Path("bundle"), Path(tmp), "en", pointer_launch=True)
+                guest = Mock(run=Path(tmp))
+                failure = flow.FlowError("screen did not settle")
+                guest.settle.side_effect = [self.desktop("dark"), failure] if clicked else [failure]
+                with self.assertRaisesRegex(flow.FlowError, "screen did not settle"):
+                    runner.sign_out(guest)
+                self.assertEqual(guest.click_pointer.call_count, int(clicked))
+                guest.keys.assert_not_called()
+                self.assertFalse(list(Path(tmp).glob("*unlock-after-sign-out*")))
+
+    def test_keyboard_sign_out_keeps_its_previous_actions(self):
+        runner = flow.Flow(Path("bundle"), Path("report"), "en")
+        guest = Mock(run=Path("fixture"))
+        guest.settle.return_value = b"frame"
+        runner.sign_out(guest)
+        self.assertEqual(guest.mock_calls, [
+            call.keys("tab"),
+            call.settle(Path("report/01-sign-out-focused.png"), require_stable=False),
+            call.keys("ret"),
+            call.settle(Path("report/02-unlock-after-sign-out.png"), require_stable=False),
+        ])
+
+
 class GuestStopTests(unittest.TestCase):
     def test_deep_run_uses_the_same_short_socket_to_launch_and_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
