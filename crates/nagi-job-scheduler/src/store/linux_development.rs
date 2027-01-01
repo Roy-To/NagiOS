@@ -810,11 +810,9 @@ fn has_unresolved_execution(inner: &StoreInner) -> bool {
     inner.records.values().any(|record| {
         matches!(
             record.state(),
-            JobState::Running
-                | JobState::CancelRequested
-                | JobState::PauseRequested
-                | JobState::Interrupted
-        )
+            JobState::Running | JobState::CancelRequested | JobState::PauseRequested
+        ) || (matches!(record.state(), JobState::Interrupted)
+            && !record.pre_execution_authorization_unavailable())
     })
 }
 
@@ -1380,6 +1378,60 @@ mod tests {
     }
 
     #[test]
+    fn pre_execution_authorization_unavailable_reopens_same_data_without_fencing() {
+        let directory = TestDirectory::new();
+        let first_clock = stable_clock("00000000-0000-0000-0000-000000000001");
+        let store = open_store(&directory, first_clock);
+        let queued = insert_one(&store, "job-auth-unavailable", "auth-unavailable-key");
+        let mut blocked = queued.clone();
+        blocked
+            .set_state(JobState::Interrupted, TimestampMillis(1_001))
+            .unwrap();
+        blocked.mark_pre_execution_authorization_unavailable();
+        store
+            .compare_and_swap(queued.id(), queued.revision(), blocked)
+            .unwrap();
+        drop(store);
+
+        let reopened = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000002"),
+        );
+        let saved = reopened.get(queued.id()).unwrap().unwrap();
+        assert_eq!(saved.state(), &JobState::Interrupted);
+        assert!(saved.pre_execution_authorization_unavailable());
+        assert!(!reopened.has_unresolved_execution().unwrap());
+    }
+
+    #[test]
+    fn ordinary_interrupted_record_still_fences_reopen() {
+        let directory = TestDirectory::new();
+        let store = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        let queued = insert_one(&store, "job-interrupted", "interrupted-key");
+        let mut interrupted = queued.clone();
+        interrupted
+            .set_state(JobState::Interrupted, TimestampMillis(1_001))
+            .unwrap();
+        store
+            .compare_and_swap(queued.id(), queued.revision(), interrupted)
+            .unwrap();
+        drop(store);
+
+        assert_eq!(
+            open_error(SnapshotJobStore::open_with_clock(
+                &directory.0,
+                stable_clock("00000000-0000-0000-0000-000000000002"),
+                DEFAULT_MAX_SNAPSHOT_BYTES,
+                FaultInjector::default(),
+            )),
+            DevelopmentOpenError::RecoveryRequired
+        );
+    }
+
+    #[test]
     fn failures_after_intent_never_publish_candidate_state_and_reopen_fences() {
         for point in [
             FaultPoint::AfterIntentDurable,
@@ -1689,6 +1741,7 @@ mod tests {
     #[derive(Default)]
     struct TestAuthority {
         denied_profile: Option<OwnerProfileRef>,
+        handler_authorization_unavailable: bool,
     }
 
     impl JobAuthorization for TestAuthority {
@@ -1724,6 +1777,9 @@ mod tests {
             owner: &JobOwner,
             _handler: &HandlerRef,
         ) -> Result<(), AuthorizationError> {
+            if self.handler_authorization_unavailable {
+                return Err(AuthorizationError::unavailable());
+            }
             if self
                 .denied_profile
                 .as_ref()
@@ -2033,6 +2089,7 @@ mod tests {
 
         let reopened = open(TestAuthority {
             denied_profile: Some(revoked_profile),
+            ..TestAuthority::default()
         });
         let mut denied = Vec::new();
         for _ in 0..3 {
@@ -2083,6 +2140,71 @@ mod tests {
         }
         assert_eq!(readback.dispatch_one().unwrap(), DispatchResult::Idle);
         assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pre_execution_authorization_unavailable_reopens_runtime_and_resumes() {
+        let directory = TestDirectory::new();
+        let worker = Arc::new(CountingHandler {
+            calls: AtomicU64::new(0),
+        });
+        let open = |authority, boot_id| {
+            let providers = Arc::new(JobProviderRegistry::new());
+            providers.register(worker.clone()).unwrap();
+            LinuxDevelopmentRuntime::open_with_components(
+                &directory.0,
+                stable_clock(boot_id),
+                Arc::new(authority),
+                Arc::new(NoopJobDiagnosticSink),
+                providers,
+                SchedulerConfig::default(),
+                false,
+            )
+            .unwrap()
+        };
+        let caller =
+            CallerRef::from_authenticated_adapter(PrincipalRef::new("user.test").unwrap(), None);
+        let request = || {
+            JobRequest::new(handler())
+                .with_idempotency_key(IdempotencyKey::new("pre-effect-reopen").unwrap())
+        };
+        let runtime = open(
+            TestAuthority {
+                handler_authorization_unavailable: true,
+                ..TestAuthority::default()
+            },
+            "00000000-0000-0000-0000-000000000001",
+        );
+        let queued = runtime
+            .enqueue_idempotent(&caller, request())
+            .unwrap()
+            .record;
+        assert!(matches!(
+            runtime.dispatch_one(),
+            Err(SchedulerError::Authorization(error))
+                if error.code() == crate::authorization::AuthorizationErrorCode::Unavailable
+        ));
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+        let interrupted = runtime.store().get(queued.id()).unwrap().unwrap();
+        assert_eq!(interrupted.state(), &JobState::Interrupted);
+        assert!(interrupted.pre_execution_authorization_unavailable());
+        assert_eq!(interrupted.attempt_count(), 0);
+        drop(runtime);
+
+        let reopened = open(
+            TestAuthority::default(),
+            "00000000-0000-0000-0000-000000000002",
+        );
+        let persisted = reopened.store().get(queued.id()).unwrap().unwrap();
+        assert_eq!(persisted.state(), &JobState::Interrupted);
+        assert!(persisted.pre_execution_authorization_unavailable());
+        let DispatchResult::Completed(completed) = reopened.dispatch_one().unwrap() else {
+            panic!("the marked pre-effect record should resume after authorization returns");
+        };
+        assert_eq!(completed.id(), queued.id());
+        assert_eq!(completed.state(), &JobState::Succeeded);
+        assert!(!completed.pre_execution_authorization_unavailable());
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -861,6 +861,12 @@ pub struct JobRecord {
     retry_at: Option<TimestampMillis>,
     cancellation_requested_at: Option<TimestampMillis>,
     stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pre_execution_authorization_unavailable: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -908,6 +914,7 @@ impl JobRecord {
             retry_at: None,
             cancellation_requested_at: None,
             stop_reason: None,
+            pre_execution_authorization_unavailable: false,
         }
     }
 
@@ -945,6 +952,13 @@ impl JobRecord {
 
     pub const fn attempt_count(&self) -> u8 {
         self.attempt_count
+    }
+
+    /// True only when a handler authorization check failed before the provider
+    /// effect started. A marked `Interrupted` record is safe to reconsider on
+    /// reopen; an unmarked interruption remains an unresolved execution.
+    pub const fn pre_execution_authorization_unavailable(&self) -> bool {
+        self.pre_execution_authorization_unavailable
     }
 
     pub fn dependencies(&self) -> &[DependencyRef] {
@@ -1020,6 +1034,11 @@ impl JobRecord {
         if self.attempt_count > MAX_ATTEMPTS {
             return Err(ConstraintError::InvalidAttemptCount);
         }
+        if self.pre_execution_authorization_unavailable
+            && !matches!(&self.state, JobState::Interrupted)
+        {
+            return Err(ConstraintError::InvalidStateTransition);
+        }
         if self.dependencies.len() > MAX_DEPENDENCIES {
             return Err(ConstraintError::TooManyDependencies);
         }
@@ -1054,7 +1073,14 @@ impl JobRecord {
         }
         self.state = state;
         self.updated_at = now;
+        if !matches!(&self.state, JobState::Interrupted) {
+            self.pre_execution_authorization_unavailable = false;
+        }
         Ok(())
+    }
+
+    pub(crate) fn mark_pre_execution_authorization_unavailable(&mut self) {
+        self.pre_execution_authorization_unavailable = true;
     }
 
     pub(crate) fn set_progress(&mut self, progress: ProgressSummary, now: TimestampMillis) {

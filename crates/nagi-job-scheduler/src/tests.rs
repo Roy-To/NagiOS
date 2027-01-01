@@ -10,6 +10,7 @@ struct TestAuthority {
     denied_actions: Mutex<HashSet<(String, JobAction)>>,
     deny_handler: AtomicBool,
     unavailable_handler: AtomicBool,
+    unavailable_handler_names: Mutex<HashSet<String>>,
     handler_authorization_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     allow_urgent: AtomicBool,
     unavailable_priority: AtomicBool,
@@ -178,13 +179,18 @@ impl JobAuthorization for TestAuthority {
     fn authorize_handler(
         &self,
         _owner: &JobOwner,
-        _handler: &HandlerRef,
+        handler: &HandlerRef,
     ) -> Result<(), AuthorizationError> {
         if let Some((entered, release)) = self.handler_authorization_gate.lock().unwrap().take() {
             entered.wait();
             release.wait();
         }
-        if self.unavailable_handler.load(Ordering::SeqCst) {
+        let unavailable_by_name = self
+            .unavailable_handler_names
+            .lock()
+            .unwrap()
+            .contains(handler.name().as_str());
+        if self.unavailable_handler.load(Ordering::SeqCst) || unavailable_by_name {
             Err(AuthorizationError::unavailable())
         } else if self.deny_handler.load(Ordering::SeqCst) {
             Err(AuthorizationError::denied())
@@ -1927,7 +1933,7 @@ fn permission_changes_before_retry_block_provider_execution() {
 }
 
 #[test]
-fn unavailable_handler_authorization_interrupts_before_execution_and_can_recover() {
+fn unavailable_handler_authorization_is_marked_pre_execution_and_can_recover() {
     let harness = harness(SchedulerConfig::default());
     let caller = caller("user.alice");
     let handler = handler_ref("unavailable-dispatch-authorization");
@@ -1948,38 +1954,107 @@ fn unavailable_handler_authorization_interrupts_before_execution_and_can_recover
             if error.code() == AuthorizationErrorCode::Unavailable
     ));
     assert_eq!(provider.call_count(), 0);
-    assert_eq!(
-        harness
-            .store
-            .get(queued.record.id())
-            .unwrap()
-            .unwrap()
-            .state(),
-        &JobState::Interrupted
-    );
+    let blocked = harness.store.get(queued.record.id()).unwrap().unwrap();
+    assert_eq!(blocked.state(), &JobState::Interrupted);
+    assert!(blocked.pre_execution_authorization_unavailable());
+    assert_eq!(blocked.attempt_count(), 0);
+    assert!(!harness.events.snapshot().iter().any(|event| {
+        event.code() == JobEventCode::Started && event.job_id() == Some(queued.record.id())
+    }));
     assert!(!harness.events.snapshot().iter().any(|event| {
         event.code() == JobEventCode::PermissionDenied && event.job_id() == Some(queued.record.id())
     }));
+
+    assert!(matches!(
+        harness.scheduler.dispatch_one(),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    assert!(harness
+        .store
+        .get(queued.record.id())
+        .unwrap()
+        .unwrap()
+        .pre_execution_authorization_unavailable());
+    assert!(harness.scheduler.recover_startup().unwrap().is_empty());
 
     harness
         .authority
         .unavailable_handler
         .store(false, Ordering::SeqCst);
     let recovered = harness.scheduler.recover_startup().unwrap();
-    assert_eq!(
-        recovered
-            .iter()
-            .find(|record| record.id() == queued.record.id())
-            .unwrap()
-            .state(),
-        &JobState::Queued
-    );
+    assert!(recovered.is_empty());
+    let blocked = harness.store.get(queued.record.id()).unwrap().unwrap();
+    assert_eq!(blocked.state(), &JobState::Interrupted);
+    assert!(blocked.pre_execution_authorization_unavailable());
     let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
         panic!("the recovered job should execute after authorization returns")
     };
     assert_eq!(completed.id(), queued.record.id());
     assert_eq!(completed.state(), &JobState::Succeeded);
     assert_eq!(provider.call_count(), 1);
+}
+
+#[test]
+fn unavailable_handler_authorization_does_not_starve_later_queued_work() {
+    let harness = harness(SchedulerConfig::default());
+    let alice = caller("user.alice");
+    let blocked_handler = handler_ref("temporarily-unavailable-first");
+    let available_handler = handler_ref("available-later");
+    let blocked_provider = register(
+        &harness,
+        TestHandler::scripted(blocked_handler.clone(), [HandlerOutcome::Succeeded]),
+    );
+    let available_provider = register(
+        &harness,
+        TestHandler::scripted(available_handler.clone(), [HandlerOutcome::Succeeded]),
+    );
+    let blocked = enqueue(&harness, &alice, &blocked_handler);
+    let available = enqueue(&harness, &alice, &available_handler);
+    harness
+        .authority
+        .unavailable_handler_names
+        .lock()
+        .unwrap()
+        .insert(blocked_handler.name().as_str().to_owned());
+
+    assert!(matches!(
+        harness.scheduler.dispatch_one(),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    assert_eq!(
+        harness
+            .store
+            .get(blocked.record.id())
+            .unwrap()
+            .unwrap()
+            .state(),
+        &JobState::Interrupted
+    );
+
+    let DispatchResult::Completed(available_completed) = harness.scheduler.dispatch_one().unwrap()
+    else {
+        panic!("later authorized work should run while the first handler is unavailable");
+    };
+    assert_eq!(available_completed.id(), available.record.id());
+    assert_eq!(available_completed.state(), &JobState::Succeeded);
+    assert_eq!(blocked_provider.call_count(), 0);
+    assert_eq!(available_provider.call_count(), 1);
+
+    harness
+        .authority
+        .unavailable_handler_names
+        .lock()
+        .unwrap()
+        .remove(blocked_handler.name().as_str());
+    let DispatchResult::Completed(blocked_completed) = harness.scheduler.dispatch_one().unwrap()
+    else {
+        panic!("the blocked handler should be retried after authorization returns");
+    };
+    assert_eq!(blocked_completed.id(), blocked.record.id());
+    assert_eq!(blocked_completed.state(), &JobState::Succeeded);
+    assert_eq!(blocked_provider.call_count(), 1);
 }
 
 #[test]
