@@ -1,11 +1,22 @@
 //! Preflight of a separately attached, read-only development Servo disk.
 
-use super::{disk_has_required_geometry, SystemMount, PRODUCT_KEY};
+use super::super::mount_flags::{verify, ST_NODEV, ST_NOEXEC, ST_NOSUID, ST_RDONLY};
+use super::{
+    disk_has_required_geometry, mount_id, open_read, Mapping, MountGuard, SystemMount, MOUNT_FLAGS,
+    PRODUCT_KEY,
+};
 use nagi_system_service_launch::{VerifiedDevelopmentServoMedia, MAX_SIGNED_SERVO_MEDIA_BYTES};
+use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::ffi::{CStr, CString};
+use std::fs::{self, File};
 use std::num::NonZeroU64;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+
+const MAPPING_NAME: &[u8] = b"nagi-development-servo";
+const MOUNT_PATH: &str = "/nagi-servo";
+const MOUNT_TARGET: &CStr = c"/nagi-servo";
 
 pub(in crate::linux_init) struct VerifiedServoDisk {
     disk: File,
@@ -45,7 +56,11 @@ impl VerifiedServoDisk {
         if !info.file_type().is_block_device() || !disk_has_required_geometry(&disk, length) {
             return Err("servo_disk_geometry_or_readonly_mismatch");
         }
-        verify_digest(&disk, length, descriptor.image_sha256())?;
+        match verify_digest(&disk, length, descriptor.image_sha256()) {
+            Ok(true) => {}
+            Ok(false) => return Err("servo_disk_digest_mismatch"),
+            Err(_) => return Err("servo_disk_read_failed"),
+        }
         Ok(Self {
             disk,
             device_number: info.rdev(),
@@ -53,8 +68,114 @@ impl VerifiedServoDisk {
         })
     }
 
-    pub(in crate::linux_init) fn into_parts(self) -> (File, u64, VerifiedDevelopmentServoMedia) {
-        (self.disk, self.device_number, self.descriptor)
+    /// Called by the boot owner before any consumer can access the mountpoint.
+    pub(in crate::linux_init) fn mount(self) -> Result<VerifiedServoWorker, &'static str> {
+        let root = open_read("/").map_err(|_| "servo_mountpoint_unavailable")?;
+        let target = open_read(MOUNT_PATH).map_err(|_| "servo_mountpoint_unavailable")?;
+        let root_id = mount_id(&root).map_err(|_| "servo_mountpoint_unavailable")?;
+        if !target
+            .metadata()
+            .is_ok_and(|info| info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0)
+            || mount_id(&target).map_err(|_| "servo_mountpoint_unavailable")? != root_id
+            || fs::read_dir(MOUNT_PATH)
+                .map_err(|_| "servo_mountpoint_unavailable")?
+                .next()
+                .is_some()
+        {
+            return Err("servo_mountpoint_not_empty_root_directory");
+        }
+
+        let parameters = self.descriptor.verity_parameters(
+            libc::major(self.device_number),
+            libc::minor(self.device_number),
+        );
+        let mapping = Mapping::activate(MAPPING_NAME, self.descriptor.sectors(), &parameters)?;
+        let device = open_read(format!("/dev/dm-{}", libc::minor(mapping.dev)))
+            .map_err(|_| "servo_mapping_unavailable")?;
+        if !device
+            .metadata()
+            .is_ok_and(|info| info.file_type().is_block_device() && info.rdev() == mapping.dev)
+        {
+            return Err("servo_mapping_device_mismatch");
+        }
+
+        let source = CString::new(format!("/proc/self/fd/{}", device.as_raw_fd()))
+            .expect("a numeric descriptor contains no NUL");
+        // SAFETY: the strings are terminated and source names the held block FD.
+        if unsafe {
+            libc::mount(
+                source.as_ptr(),
+                MOUNT_TARGET.as_ptr(),
+                c"ext4".as_ptr(),
+                MOUNT_FLAGS,
+                c"noload".as_ptr().cast(),
+            )
+        } != 0
+        {
+            return Err("servo_verity_mount_failed");
+        }
+        let guard = MountGuard(MOUNT_TARGET);
+        let mounted = open_read(MOUNT_PATH).map_err(|_| "servo_mount_unavailable")?;
+        let stat = rustix::fs::fstatfs(&mounted).map_err(|_| "servo_mount_verification_failed")?;
+        let required = ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC;
+        if mount_id(&mounted).map_err(|_| "servo_mount_verification_failed")? == root_id
+            || stat.f_type != 0xef53
+            || verify(required, stat.f_flags as u64).is_err()
+            || !mounted
+                .metadata()
+                .is_ok_and(|info| info.dev() == mapping.dev)
+        {
+            return Err("servo_mount_verification_failed");
+        }
+
+        let worker = openat2(
+            &mounted,
+            VerifiedDevelopmentServoMedia::WORKER_FILENAME,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        )
+        .map(File::from)
+        .map_err(|_| "servo_worker_unavailable")?;
+        verify_worker(
+            &worker,
+            self.descriptor.worker_size_bytes(),
+            self.descriptor.worker_sha256(),
+        )?;
+        Ok(VerifiedServoWorker {
+            worker,
+            _mount: guard,
+            _mapping: mapping,
+            _disk: self.disk,
+        })
+    }
+}
+
+pub(in crate::linux_init) struct VerifiedServoWorker {
+    // Close the worker before unmounting, removing the mapping and closing the disk.
+    worker: File,
+    _mount: MountGuard,
+    _mapping: Mapping,
+    _disk: File,
+}
+
+impl VerifiedServoWorker {
+    pub(in crate::linux_init) fn file(&self) -> &File {
+        &self.worker
+    }
+}
+
+fn verify_worker(file: &File, length: u64, expected: &str) -> Result<(), &'static str> {
+    if !file
+        .metadata()
+        .is_ok_and(|info| info.is_file() && info.len() == length && info.mode() & 0o111 != 0)
+    {
+        return Err("servo_worker_metadata_mismatch");
+    }
+    match verify_digest(file, length, expected) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("servo_worker_digest_mismatch"),
+        Err(_) => Err("servo_worker_read_failed"),
     }
 }
 
@@ -82,22 +203,18 @@ fn read_descriptor(file: &File) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn verify_digest(disk: &File, length: u64, expected: &str) -> Result<(), &'static str> {
+fn verify_digest(file: &File, length: u64, expected: &str) -> std::io::Result<bool> {
     let mut buffer = [0; 64 * 1024];
     let mut digest = Sha256::new();
     let mut offset = 0;
     while offset < length {
         let count = (length - offset).min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..count];
-        disk.read_exact_at(chunk, offset)
-            .map_err(|_| "servo_disk_read_failed")?;
+        file.read_exact_at(chunk, offset)?;
         digest.update(&*chunk);
         offset += count as u64;
     }
-    if format!("{:x}", digest.finalize()) != expected {
-        return Err("servo_disk_digest_mismatch");
-    }
-    Ok(())
+    Ok(format!("{:x}", digest.finalize()) == expected)
 }
 
 #[cfg(test)]
@@ -105,7 +222,7 @@ mod tests {
     use super::*;
     use std::fs::{remove_file, OpenOptions};
     use std::io::{Seek, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     fn fixture_file(name: &str) -> File {
         let path = std::env::temp_dir().join(format!("nagi-servo-{name}-{}", std::process::id()));
@@ -135,24 +252,48 @@ mod tests {
     }
 
     #[test]
+    fn worker_requires_executable_regular_file_exact_length_and_digest() {
+        let mut worker = fixture_file("worker");
+        worker.write_all(b"worker fixture").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"worker fixture"));
+        assert_eq!(
+            verify_worker(&worker, 14, &digest),
+            Err("servo_worker_metadata_mismatch"),
+        );
+        worker
+            .set_permissions(fs::Permissions::from_mode(0o555))
+            .unwrap();
+        assert_eq!(verify_worker(&worker, 14, &digest), Ok(()));
+        assert_eq!(worker.stream_position().unwrap(), 14);
+        assert_eq!(
+            verify_worker(&worker, 13, &digest),
+            Err("servo_worker_metadata_mismatch"),
+        );
+        worker.write_at(b"W", 0).unwrap();
+        assert_eq!(
+            verify_worker(&worker, 14, &digest),
+            Err("servo_worker_digest_mismatch"),
+        );
+    }
+
+    #[test]
     fn verifies_multiple_chunks_without_moving_the_disk_cursor() {
         let mut disk = fixture_file("disk");
         let bytes = vec![7; 128 * 1024 + 13];
         disk.write_all(&bytes).unwrap();
         let expected = format!("{:x}", Sha256::digest(&bytes));
 
-        assert_eq!(verify_digest(&disk, bytes.len() as u64, &expected), Ok(()));
+        assert!(verify_digest(&disk, bytes.len() as u64, &expected).unwrap());
         assert_eq!(disk.stream_position().unwrap(), bytes.len() as u64);
 
         disk.write_at(b"x", 64 * 1024).unwrap();
-        assert_eq!(
-            verify_digest(&disk, bytes.len() as u64, &expected),
-            Err("servo_disk_digest_mismatch"),
-        );
+        assert!(!verify_digest(&disk, bytes.len() as u64, &expected).unwrap());
         disk.set_len(64 * 1024).unwrap();
         assert_eq!(
-            verify_digest(&disk, bytes.len() as u64, &expected),
-            Err("servo_disk_read_failed"),
+            verify_digest(&disk, bytes.len() as u64, &expected)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof,
         );
     }
 }
