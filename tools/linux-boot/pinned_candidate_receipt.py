@@ -126,6 +126,8 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             scenario = HOME_SEARCH_SCENARIOS[home_search]
             expected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
                         "source": start["source"], "passed": True, "release_accepted": False}
+            if home_search == "search":
+                expected["after_relogin_media"] = ["system", "data"]
             keys = {*expected, "checks", "home_manifest_sha256", "kernel_sha256"}
             if (not verified or set(flows) != {"home-search"} or not isinstance(result, dict)
                     or set(result) != keys or any(result[key] != value for key, value in expected.items())
@@ -150,7 +152,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             from run_main_image_scenarios import ACTIVITY_PUBLIC_CHECKS, ACTIVITY_REBOOT_CHECKS
 
             keys = {"scope", "scenario", "locale", "source", "passed", "release_accepted",
-                    "checks", "boot_count", "artifacts"}
+                    "checks", "boot_count", "boot_media", "artifacts"}
             if (not verified or set(flows) != {"notes-activity"} or not isinstance(result, dict)
                     or set(result) != keys or result["scope"] != "development_guest"
                     or result["scenario"] != "notes-activity-reboot" or result["locale"] != "en"
@@ -161,6 +163,7 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                     or any(value is not True for value in result["checks"].values())):
                 raise ValueError("successful run lacks matching Notes Activity reboot evidence")
             require_fixed_guest_identity(result, identity)
+            require_boot_media(result["boot_media"])
             receipt.update(scope="development_notes_activity_reboot",
                            guest_flows={"notes-activity": True}, notes_activity=result)
         write(directory / "completed.json", receipt)

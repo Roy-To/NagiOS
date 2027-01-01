@@ -1039,15 +1039,17 @@ impl FilesystemProvider for OwnerScopedView<'_, '_> {
         )
     }
 
-    fn list_durable_directory(
+    fn list_durable_directory_page(
         &self,
         location: &Location,
         id: DurableResourceId,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
         check_active: &mut dyn FnMut() -> Result<(), FilesError>,
     ) -> Result<ListingPage, FilesError> {
         self.collect_listing_page(
             location,
-            ListingPageBuilder::new(None, ListingDirection::First, crate::DIRECTORY_PAGE_SIZE),
+            ListingPageBuilder::new(cursor, direction, crate::DIRECTORY_PAGE_SIZE),
             check_active,
             |path, visitor| {
                 self.root
@@ -2756,6 +2758,91 @@ mod tests {
                     );
                     let visible = files.list(&chosen).unwrap();
                     assert_eq!(visible[0].name.as_str(), "replacement.txt");
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_home_folder_lists_both_directions_with_one_identity() {
+        use crate::owner_channel::{dispatch_with_directory_identity, PageCursor, Reply, Request};
+        use crate::{CapabilityRight, FilesSearchProvider, DIRECTORY_PAGE_SIZE};
+
+        let chosen = Location::parse("projects").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new("projects"))?;
+                for index in 0..=DIRECTORY_PAGE_SIZE {
+                    root.create_file_new(Path::new(&format!("projects/entry-{index:03}")), b"")?;
+                }
+                Ok(())
+            },
+            |root| {
+                let grants = owner_grants(&[CapabilityRight::Enumerate, CapabilityRight::Read]);
+                with_files_service(root, grants, |files| {
+                    let id = FilesSearchProvider::default()
+                        .search_durable(files, &Location::root(), "projects", 1, &mut || Ok(()))
+                        .unwrap()
+                        .remove(0)
+                        .resource_id;
+                    let first = files
+                        .list_durable_directory(&chosen, id, || Ok(()))
+                        .unwrap();
+                    assert_eq!(first.entries.len(), DIRECTORY_PAGE_SIZE);
+                    assert!(first.has_next);
+
+                    let mut list = |after, before| {
+                        dispatch_with_directory_identity(
+                            files,
+                            Request::List {
+                                directory: chosen.as_str().to_owned(),
+                                trash: false,
+                                after,
+                                before,
+                            },
+                            Some((&chosen, id)),
+                            &mut || Ok(()),
+                        )
+                    };
+                    let tail = PageCursor::from_file_entry(first.entries.last().unwrap());
+                    let Reply::Listed {
+                        entries,
+                        has_previous: true,
+                        has_next: false,
+                    } = list(Some(tail), None)
+                    else {
+                        panic!("expected the final page");
+                    };
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].name, format!("entry-{DIRECTORY_PAGE_SIZE:03}"));
+
+                    let final_entry = entries.into_iter().next().unwrap().into_file().unwrap();
+                    let head = PageCursor::from_file_entry(&final_entry);
+                    let Reply::Listed {
+                        entries,
+                        has_previous: false,
+                        has_next: true,
+                    } = list(None, Some(head))
+                    else {
+                        panic!("expected the original first page");
+                    };
+                    let restored: Vec<_> = entries
+                        .into_iter()
+                        .map(|entry| (entry.id, entry.name, entry.parent))
+                        .collect();
+                    let original: Vec<_> = first
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            (
+                                entry.id.to_string(),
+                                entry.name.to_string(),
+                                entry.location.as_str().to_owned(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(restored, original);
                 });
             },
         );

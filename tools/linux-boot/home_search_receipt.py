@@ -119,6 +119,8 @@ def complete_pinned_pair(receipts, source, workflow_source, expected_runs):
                     "source": source, "passed": True, "release_accepted": False,
                     "checks": dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True),
                     "kernel_sha256": artifacts["kernel.bzImage"]}
+        if mode == "search":
+            expected["after_relogin_media"] = ["system", "data"]
         if (not isinstance(result, dict) or set(result) != {*expected, "home_manifest_sha256"}
                 or not matches_observations({key: result[key] for key in expected}, expected)
                 or not isinstance(result["home_manifest_sha256"], str)

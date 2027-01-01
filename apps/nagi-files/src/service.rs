@@ -382,6 +382,18 @@ where
         &mut self,
         location: &Location,
         id: DurableResourceId,
+        check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.list_durable_directory_page(location, id, None, ListingDirection::First, check_active)
+    }
+
+    /// Every page of a Home selection repeats the scope and identity checks.
+    pub(crate) fn list_durable_directory_page(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
         mut check_active: impl FnMut() -> Result<(), FilesError>,
     ) -> Result<ListingPage, FilesError> {
         self.with_operation(|service| {
@@ -391,7 +403,7 @@ where
             service.authorize(CapabilityRight::Enumerate, location)?;
             let page = service
                 .provider
-                .list_durable_directory(location, id, &mut check_active)?;
+                .list_durable_directory_page(location, id, cursor, direction, &mut check_active)?;
             check_active()?;
             Ok(page)
         })
