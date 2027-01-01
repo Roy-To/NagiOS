@@ -20,6 +20,6 @@ lock_checksum=$(sha256sum fuzz/Cargo.lock)
 CARGO_NET_OFFLINE=true cargo fuzz build -O --sanitizer address --target "$target" --target-dir "$WORK/nagi-fuzz"
 printf '%s\n' "$lock_checksum" | sha256sum --check --status
 
-for name in writer_markdown sheets_formula; do
+for name in writer_markdown sheets_formula nipc_receive; do
     install -m 755 "$WORK/nagi-fuzz/$target/release/$name" "$OUT/$name"
 done
