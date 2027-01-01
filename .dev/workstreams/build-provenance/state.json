@@ -3,12 +3,12 @@
   "schema_version": 1,
   "workstream_id": "build-provenance",
   "current_milestone": "0.2 Build Provenance / Artifact Fingerprint Foundation",
-  "current_checkpoint": "blocked-on-shared-workstream-registration",
-  "status": "BLOCKED",
+  "current_checkpoint": "shared-workstream-registration-verified-awaiting-workstream-pr-ci",
+  "status": "PARTIAL",
   "last_verified": {
-    "commit_sha": "27b7944b1551a1e3d518c139edb138017f07492c",
-    "verified_at": "2026-09-28T11:01:32Z",
-    "normal_state": "Versioned host-side fingerprint generation and comparison are implemented and pushed on codex/0.2-build-provenance at 27b7944b1551a1e3d518c139edb138017f07492c. Local fingerprint tests, CLI fixture comparisons, Clippy, formatting, state schema validation, and the registered-state verifier pass. In the local tools/nagi-bootstrap suite, 128 tests pass and one existing checkout-dependent MozJS test cannot open third_party/mozjs-sys-nagi/build.rs because this worktree has not run the dependency fetch. GitHub Actions run 36412412685 passed dependency bootstrap, format, parser checks, lint, and build; all platform-available nagi-cli library tests passed (129 on Ubuntu and 125 on Windows). Both CI host jobs then failed the same existing CLI integration test (25/26 pass): dev_status_resume_and_verify_read_the_registered_workstream rejects this dedicated branch because shared .dev/workstreams.json has no branch registration. The registry is explicitly integration-owned by this workstream specification, so the exact registration proposal is included but not applied. The target job was skipped because the host jobs failed.",
+    "commit_sha": "472e02f0279005675e3b59b08b6d7f8128fcd569",
+    "verified_at": "2027-01-01T14:24:06Z",
+    "normal_state": "Versioned host-side fingerprint generation and comparison are implemented and pushed on codex/0.2-build-provenance at 27b7944b1551a1e3d518c139edb138017f07492c. Local fingerprint tests, CLI fixture comparisons, Clippy, formatting, state schema validation, and the registered-state verifier pass. In the local tools/nagi-bootstrap suite, 128 tests pass and one existing checkout-dependent MozJS test cannot open third_party/mozjs-sys-nagi/build.rs because this worktree has not run the dependency fetch. GitHub Actions run 36412412685 passed dependency bootstrap, format, parser checks, lint, and build; all platform-available nagi-cli library tests passed (129 on Ubuntu and 125 on Windows). Both CI host jobs then failed the same existing CLI integration test (25/26 pass): dev_status_resume_and_verify_read_the_registered_workstream rejects this dedicated branch because shared .dev/workstreams.json has no branch registration. The registry is explicitly integration-owned by this workstream specification, so the exact registration proposal is included but not applied. The target job was skipped because the host jobs failed. Current main `472e02f0279005675e3b59b08b6d7f8128fcd569` contains the `build-provenance` registry row. Nagi CI run `53149492526` passed on that exact main; its Ubuntu `dev verify` step reported 32 registered workstreams and 25 state files validated, and the Windows launcher state verification also passed. The earlier run `36412412685` failure remains historical evidence for the then-unregistered branch. This does not establish a passing PR CI run for the implementation branch; no PR currently exists for `codex/0.2-build-provenance`.",
     "commands": [
       "rustup run nightly-2025-08-01 cargo fmt --manifest-path tools/nagi-bootstrap/Cargo.toml -- --check",
       "RUSTC=${HOME}/.rustup/toolchains/nightly-2025-08-01-aarch64-apple-darwin/bin/rustc RUSTDOC=${HOME}/.rustup/toolchains/nightly-2025-08-01-aarch64-apple-darwin/bin/rustdoc ${HOME}/.rustup/toolchains/nightly-2025-08-01-aarch64-apple-darwin/bin/cargo test --manifest-path tools/nagi-bootstrap/Cargo.toml --locked --offline --lib development::fingerprint::tests",
@@ -24,7 +24,9 @@
       "cargo test --workspace --exclude nagi-kernel --locked",
       "gh run view 36412412685 --json status,conclusion,headSha,jobs,url",
       "gh api --allow-escape-sequences repos/RT-NISH/NagiOS/actions/jobs/108895488319/logs",
-      "gh api --allow-escape-sequences repos/RT-NISH/NagiOS/actions/jobs/108895488410/logs"
+      "gh api --allow-escape-sequences repos/RT-NISH/NagiOS/actions/jobs/108895488410/logs",
+      "gh run view 53149492526 --repo Roy-To/NagiOS --json status,conclusion,headSha,jobs,url,workflowName,event",
+      "gh run view 53149492526 --repo Roy-To/NagiOS --job 164585260726 --log"
     ],
     "tests": [
       {
@@ -89,6 +91,13 @@
         "outcome": "FAIL",
         "exit_code": 1,
         "evidence": "Windows CI passed source bootstrap, host-compatible build, and all 125 nagi-cli library tests. Its CLI integration suite passed 25/26 tests and failed the same unregistered-branch test. Later Windows launcher and development-state checks were skipped by job failure."
+      },
+      {
+        "name": "Current-main registered workstream state verification",
+        "command": "tools/nagi-bootstrap/target/debug/nagi-bootstrap dev verify",
+        "outcome": "PASS",
+        "exit_code": 0,
+        "evidence": "Nagi CI run 53149492526 on main 472e02f0279005675e3b59b08b6d7f8128fcd569 reported: 32 registered workstreams, 25 state files validated. This verifies current-main registry/readback, not the build-provenance implementation branch."
       }
     ],
     "ci_runs": [
@@ -99,6 +108,14 @@
         "status": "COMPLETED",
         "conclusion": "failure",
         "summary": "Ubuntu and Windows format/build/lint steps and all nagi-cli library tests passed. Each host job failed one existing CLI integration test because the dedicated branch is not registered in the integration-owned .dev/workstreams.json; the target job was skipped."
+      },
+      {
+        "run_id": 53149492526,
+        "url": "https://github.com/Roy-To/NagiOS/actions/runs/53149492526",
+        "head_sha": "472e02f0279005675e3b59b08b6d7f8128fcd569",
+        "status": "COMPLETED",
+        "conclusion": "success",
+        "summary": "Current-main Nagi CI passed. Ubuntu and Windows development-state verification passed; Ubuntu reported 32 registered workstreams and 25 validated state files. This confirms registration on main, not implementation-branch PR acceptance."
       }
     ]
   },
@@ -108,35 +125,32 @@
     "activation_requirement": "Host-side provenance only; any artifact reuse or Nagi 0.2 runtime/product integration requires an explicit integration checkpoint, and runtime activation remains gated on Nagi 0.1 M30 PASS."
   },
   "blocker": {
-    "active": true,
-    "class": "ACCEPTANCE",
-    "summary": "Host CI is blocked until the dedicated branch is registered in the shared workstream registry. That registry is explicitly integration-owned, so this workstream records a proposed row instead of editing it.",
-    "reproduction_commands": [
-      "cargo test --workspace --exclude nagi-kernel --locked"
-    ],
-    "failure_log_summary": "Ubuntu and Windows each report: branch `codex/0.2-build-provenance` is not registered in `.dev/workstreams.json`; create/assign a workstream before using dev status. The failure is in dev_status_resume_and_verify_read_the_registered_workstream at tools/nagi-cli/tests/cli.rs:206; each CLI integration suite passed 25 tests and failed this one.",
+    "active": false,
+    "class": null,
+    "summary": null,
+    "reproduction_commands": [],
+    "failure_log_summary": null,
     "attempted_fixes": [
-      "Verified the unit suites and CLI fingerprint behavior independently; all fingerprint tests pass.",
-      "Added .dev/workstreams/build-provenance/registration-proposal.json with the exact integration row and ownership boundary.",
-      "Kept .dev/workstreams.json and its validator unchanged because the workstream specification assigns the registry to integration ownership."
+      "The original run 36412412685 failure was caused by the dedicated branch being absent from the shared registry; its failure is retained in last_verified history.",
+      "The exact registration proposal is now represented in main .dev/workstreams.json; current-main run 53149492526 passes registered-state verification."
     ],
     "do_not_try": [
-      "Do not modify .dev/workstreams.json or weaken the branch-registration validator in this dedicated workstream.",
+      "Do not modify .dev/workstreams.json or weaken the branch-registration validator in this dedicated workstream; the required row is already on main.",
       "Do not fetch, edit, or patch third_party source in this workstream to mask the local checkout-dependent test failure."
     ]
   },
-  "next_action": "The integration owner should apply the exact row in .dev/workstreams/build-provenance/registration-proposal.json to the shared registry and rerun host CI. No fingerprint implementation changes are indicated by the failure.",
+  "next_action": "The shared-registration blocker is resolved on main. The workstream owner must open or refresh the implementation PR against current main and obtain its own required host CI and review evidence; do not treat current-main dev verify as implementation acceptance.",
   "acceptance_criteria": [
     "Versioned compatibility fingerprint and provenance document with a deterministic SHA-256 digest.",
     "Compatibility inputs are separated from timestamp/producer provenance and artifact outputs.",
     "Source, toolchain, target, features, flags, allowlisted environment, third-party pins/patches, configuration, generated inputs, QEMU, and firmware are captured or explicitly absent.",
     "Artifact SHA-256 inventory, detailed comparison classes, and non-zero mismatch exit behavior are implemented.",
     "Secret-like values are redacted and requested missing artifacts fail closed.",
-    "Focused tests, formatting, Clippy, host-side checks, and pushed CI evidence are recorded; root host CI remains blocked until the shared workstream registration is integrated.",
+    "Focused tests, formatting, Clippy, host-side checks, and workstream-PR CI evidence are recorded; the current-main registry/readback check passes, while implementation-branch acceptance remains pending.",
     "Changes are committed and pushed on the dedicated branch with a clean final worktree and no shared integration or runtime paths modified."
   ],
   "deferred": [
-    "Registration in the shared .dev/workstreams.json is blocked on the integration owner; an exact registration proposal is included in this workstream directory.",
+    "Implementation-branch PR CI and independent review remain pending before the host foundation can be considered integrated.",
     "Artifact reuse, production CI caching, runtime/product integration, and changes to acceptance gates remain deferred pending explicit integration approval and the existing M30 gate."
   ],
   "cross_workstream_dependencies": []
