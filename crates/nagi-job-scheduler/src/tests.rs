@@ -16,6 +16,84 @@ struct TestAuthority {
     unavailable_list: AtomicBool,
 }
 
+struct BlockNthGetStore {
+    inner: Arc<InMemoryJobStore>,
+    get_gate: Mutex<Option<(usize, Arc<Barrier>, Arc<Barrier>)>>,
+}
+
+impl BlockNthGetStore {
+    fn new(inner: Arc<InMemoryJobStore>) -> Self {
+        Self {
+            inner,
+            get_gate: Mutex::new(None),
+        }
+    }
+
+    fn block_nth_get(&self, nth: usize, entered: Arc<Barrier>, release: Arc<Barrier>) {
+        assert!(nth > 0);
+        *self.get_gate.lock().unwrap() = Some((nth, entered, release));
+    }
+}
+
+impl JobStore for BlockNthGetStore {
+    fn insert(
+        &self,
+        record: JobRecord,
+        dedupe: Option<(DedupeScope, TimestampMillis)>,
+        now: TimestampMillis,
+        queue_capacity: usize,
+        record_capacity: usize,
+    ) -> Result<InsertOutcome, JobStoreError> {
+        self.inner
+            .insert(record, dedupe, now, queue_capacity, record_capacity)
+    }
+
+    fn get(&self, id: &JobId) -> Result<Option<JobRecord>, JobStoreError> {
+        let gate = {
+            let mut get_gate = self.get_gate.lock().unwrap();
+            match get_gate.as_mut() {
+                Some((remaining, _, _)) if *remaining == 1 => get_gate.take(),
+                Some((remaining, _, _)) => {
+                    *remaining -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((_, entered, release)) = gate {
+            entered.wait();
+            release.wait();
+        }
+        self.inner.get(id)
+    }
+
+    fn list(&self) -> Result<Vec<JobRecord>, JobStoreError> {
+        self.inner.list()
+    }
+
+    fn compare_and_swap(
+        &self,
+        id: &JobId,
+        expected_revision: u64,
+        replacement: JobRecord,
+    ) -> Result<JobRecord, JobStoreError> {
+        self.inner
+            .compare_and_swap(id, expected_revision, replacement)
+    }
+
+    fn claim(
+        &self,
+        id: &JobId,
+        expected_revision: u64,
+        now: TimestampMillis,
+        global_limit: usize,
+        per_owner_limit: usize,
+    ) -> Result<Option<JobRecord>, JobStoreError> {
+        self.inner
+            .claim(id, expected_revision, now, global_limit, per_owner_limit)
+    }
+}
+
 impl TestAuthority {
     fn deny_action(&self, caller: &str, action: JobAction) {
         self.denied_actions
@@ -1972,6 +2050,115 @@ fn stop_requests_during_unavailable_handler_authorization_are_settled() {
         let DispatchResult::Completed(next_record) = harness.scheduler.dispatch_one().unwrap()
         else {
             panic!("settled stop request must release its occupied slot")
+        };
+        assert_eq!(next_record.id(), next.record.id());
+        assert_eq!(next_record.state(), &JobState::Succeeded);
+        assert_eq!(next_provider.call_count(), 1);
+    }
+}
+
+#[test]
+fn stop_requests_after_unavailable_authorization_check_are_settled_on_store_reread() {
+    for pause_requested in [false, true] {
+        let config = SchedulerConfig::new(1, 1, 4).unwrap();
+        let events = Arc::new(BoundedJobEventRecorder::new(32));
+        let inner_store = Arc::new(InMemoryJobStore::new());
+        let gated_store = Arc::new(BlockNthGetStore::new(inner_store.clone()));
+        let scheduler_store: Arc<dyn JobStore> = gated_store.clone();
+        let clock = Arc::new(ManualClock::new(TimestampMillis(0)));
+        let authority = Arc::new(TestAuthority::default());
+        let providers = Arc::new(JobProviderRegistry::new());
+        let scheduler = Scheduler::new(
+            scheduler_store,
+            clock,
+            authority.clone(),
+            events.clone(),
+            providers.clone(),
+            config,
+        )
+        .unwrap();
+        let alice = caller("user.alice");
+        let handler = handler_ref(if pause_requested {
+            "pause-after-unavailable-handler-auth-check"
+        } else {
+            "cancel-after-unavailable-handler-auth-check"
+        });
+        let provider = Arc::new(
+            TestHandler::scripted(handler.clone(), [HandlerOutcome::Succeeded])
+                .with_pause(true)
+                .with_recovery(RecoveryPolicy::VerifiedCheckpoint),
+        );
+        providers.register(provider.clone()).unwrap();
+        let queued = scheduler
+            .enqueue(&alice, JobRequest::new(handler.clone()))
+            .unwrap();
+        authority.unavailable_handler.store(true, Ordering::SeqCst);
+
+        let auth_entered = Arc::new(Barrier::new(2));
+        let auth_release = Arc::new(Barrier::new(2));
+        authority.block_next_handler_authorization(auth_entered.clone(), auth_release.clone());
+        let scheduler_worker = scheduler.clone();
+        let worker = thread::spawn(move || scheduler_worker.dispatch_one());
+        auth_entered.wait();
+
+        // After authorization resumes, dispatch first observes Running, then
+        // rereads during the Interrupted CAS helper. Pause exactly at that
+        // second read so the stop request lands in the race window under test.
+        let reread_entered = Arc::new(Barrier::new(2));
+        let reread_release = Arc::new(Barrier::new(2));
+        gated_store.block_nth_get(2, reread_entered.clone(), reread_release.clone());
+        auth_release.wait();
+        reread_entered.wait();
+
+        let requested = if pause_requested {
+            scheduler.pause(&alice, queued.record.id()).unwrap()
+        } else {
+            scheduler.cancel(&alice, queued.record.id()).unwrap()
+        };
+        assert_eq!(
+            requested.state(),
+            if pause_requested {
+                &JobState::PauseRequested
+            } else {
+                &JobState::CancelRequested
+            }
+        );
+        reread_release.wait();
+
+        let result = worker.join().unwrap();
+        assert!(matches!(result, Ok(DispatchResult::Completed(_))));
+        let settled = inner_store.get(queued.record.id()).unwrap().unwrap();
+        assert_eq!(
+            settled.state(),
+            if pause_requested {
+                &JobState::Paused
+            } else {
+                &JobState::Cancelled
+            }
+        );
+        assert!(!settled.state().occupies_slot());
+        assert_eq!(provider.call_count(), 0);
+        assert!(!events.snapshot().iter().any(|event| {
+            event.code() == JobEventCode::PermissionDenied
+                && event.job_id() == Some(queued.record.id())
+        }));
+
+        authority.unavailable_handler.store(false, Ordering::SeqCst);
+        let next_handler = handler_ref(if pause_requested {
+            "dispatch-after-reread-pause-settled"
+        } else {
+            "dispatch-after-reread-cancel-settled"
+        });
+        let next_provider = Arc::new(TestHandler::scripted(
+            next_handler.clone(),
+            [HandlerOutcome::Succeeded],
+        ));
+        providers.register(next_provider.clone()).unwrap();
+        let next = scheduler
+            .enqueue(&alice, JobRequest::new(next_handler))
+            .unwrap();
+        let DispatchResult::Completed(next_record) = scheduler.dispatch_one().unwrap() else {
+            panic!("the settled stop request must release its concurrency slot")
         };
         assert_eq!(next_record.id(), next.record.id());
         assert_eq!(next_record.state(), &JobState::Succeeded);

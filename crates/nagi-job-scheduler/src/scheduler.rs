@@ -1208,7 +1208,11 @@ impl Scheduler {
                 {
                     return Ok(completion.into_dispatch_result(attempted_attempt));
                 }
-                self.interrupt_claim_before_execution(&claimed, &control)?;
+                if let Some(completion) =
+                    self.interrupt_claim_before_execution(&claimed, &control)?
+                {
+                    return Ok(completion.into_dispatch_result(attempted_attempt));
+                }
                 return Err(SchedulerError::Authorization(error));
             }
         }
@@ -1243,11 +1247,11 @@ impl Scheduler {
         &self,
         claimed: &JobRecord,
         control: &Arc<RunControl>,
-    ) -> Result<(), SchedulerError> {
+    ) -> Result<Option<CompletionResult>, SchedulerError> {
         for _ in 0..MAX_RECORD_CAS_RETRIES {
             let (mut current, claim_is_current) = self.current_active_claim(claimed, control)?;
             if !claim_is_current {
-                return Ok(());
+                return self.settle_pre_execution_stop(claimed, &current, control);
             }
             current
                 .set_state(JobState::Interrupted, claimed.updated_at())
@@ -1260,7 +1264,7 @@ impl Scheduler {
                         &saved,
                         None,
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(SchedulerError::Store(JobStoreError::Conflict)) => continue,
                 Err(error) => return Err(error),
