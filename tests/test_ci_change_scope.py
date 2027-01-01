@@ -131,6 +131,40 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertIn("test_ci_change_scope.py", CHANGE_SCOPE)
         self.assertIn("shell: bash", CHANGE_SCOPE.split("name: Classify changed files", 1)[1])
 
+    def test_m29_reproducibility_uses_an_isolated_pinned_job(self) -> None:
+        host = yaml_block(WORKFLOW, "  ubuntu-host:")
+        self.assertNotIn("expected_version", host)
+        self.assertIn("e2fsprogs openssl", host)
+
+        job = yaml_block(WORKFLOW, "  m29-system-image-reproducibility:")
+        self.assertIn("needs: change-scope", job)
+        self.assertIn("if: needs.change-scope.outputs.m29_repro == 'true'", job)
+        self.assertIn("e2fsprogs=1.47.0-2.4~exp1ubuntu4.1", job)
+        self.assertIn("expected_version='1.47.0-2.4~exp1ubuntu4.1'", job)
+        self.assertIn("dpkg-query", job)
+        self.assertIn("test_system_image_reproducibility.py", job)
+
+    def test_m29_scope_selects_reproducibility_inputs_only(self) -> None:
+        for path in (
+            "tools/linux-boot/release_system_image.py",
+            "tools/linux-boot/system_verity.py",
+            "tools/linux-boot/test_system_image_reproducibility.py",
+        ):
+            with self.subTest(path=path):
+                self.git("reset", "--hard", self.base)
+                self.write(path, "updated\n")
+                self.commit()
+                result, output = self.scope()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, "docs_only=false\nm29_repro=true\n")
+
+        self.git("reset", "--hard", self.base)
+        self.write("source.rs", "updated\n")
+        self.commit()
+        result, output = self.scope()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, "docs_only=false\nm29_repro=false\n")
+
     def test_expensive_all_branch_pushes_are_limited_to_main(self) -> None:
         workflow_dir = ROOT / ".github/workflows"
         unrestricted = []
@@ -214,7 +248,7 @@ class ChangeScopeTests(unittest.TestCase):
         # The classifier alone still sees Markdown; the unconditional guard closes the gap.
         result, output = self.scope()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, "docs_only=true\n")
+        self.assertEqual(output, "docs_only=true\nm29_repro=false\n")
         self.assertNotEqual(self.guard().returncode, 0)
 
     def test_required_document_rename_is_rejected_before_docs_skip(self) -> None:
@@ -222,7 +256,7 @@ class ChangeScopeTests(unittest.TestCase):
         self.commit()
         result, output = self.scope()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, "docs_only=true\n")
+        self.assertEqual(output, "docs_only=true\nm29_repro=false\n")
         self.assertNotEqual(self.guard().returncode, 0)
 
     def test_directory_cannot_replace_required_file(self) -> None:
@@ -239,17 +273,17 @@ class ChangeScopeTests(unittest.TestCase):
             with self.subTest(event=event):
                 result, output = self.scope(event=event)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output, "docs_only=true\n")
+                self.assertEqual(output, "docs_only=true\nm29_repro=false\n")
 
     def test_optional_docs_rename_and_delete_preserve_skip(self) -> None:
         self.git("mv", "docs/guide.md", "docs/new.md")
         self.commit()
         self.assertEqual(self.guard().returncode, 0)
-        self.assertEqual(self.scope()[1], "docs_only=true\n")
+        self.assertEqual(self.scope()[1], "docs_only=true\nm29_repro=false\n")
         (self.repo / "docs/new.md").unlink()
         self.commit()
         self.assertEqual(self.guard().returncode, 0)
-        self.assertEqual(self.scope()[1], "docs_only=true\n")
+        self.assertEqual(self.scope()[1], "docs_only=true\nm29_repro=false\n")
 
     def test_code_mixed_with_docs_runs_heavy_checks(self) -> None:
         self.write("docs/guide.md", "updated\n")
@@ -257,7 +291,7 @@ class ChangeScopeTests(unittest.TestCase):
         self.commit()
         result, output = self.scope()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, "docs_only=false\n")
+        self.assertEqual(output, "docs_only=false\nm29_repro=false\n")
 
     def test_fetch_failure_fails_without_skip_output(self) -> None:
         self.git("remote", "set-url", "origin", str(self.directory / "missing.git"))
@@ -276,7 +310,12 @@ class ChangeScopeTests(unittest.TestCase):
             with self.subTest(event=event, base=base):
                 result, output = self.scope(event=event, base=base)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output, "docs_only=false\n")
+                m29_expected = (
+                    "true"
+                    if event == "workflow_dispatch" or not base or set(base) == {"0"}
+                    else "false"
+                )
+                self.assertEqual(output, f"docs_only=false\nm29_repro={m29_expected}\n")
 
 
 if __name__ == "__main__":

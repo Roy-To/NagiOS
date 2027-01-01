@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      m29_repro: ${{ steps.scope.outputs.m29_repro }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -60,6 +61,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "m29_repro=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -69,22 +71,33 @@ jobs:
           fi
           if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "m29_repro=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git fetch --no-tags --depth=1 origin "$base"
           changed_files=$(git diff --name-only --no-renames "$base" "$HEAD_SHA")
           if [ -z "$changed_files" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "m29_repro=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           docs_only=true
+          m29_repro=false
           while IFS= read -r path; do
             if [[ ! "$path" =~ ^docs/.*\.md$ && ! "$path" =~ ^[^/]+\.md$ ]]; then
               docs_only=false
+            fi
+            case "$path" in
+              tools/linux-boot/release_system_image.py|tools/linux-boot/system_verity.py|tools/linux-boot/test_system_image_reproducibility.py)
+                m29_repro=true
+                ;;
+            esac
+            if [ "$docs_only" = false ] && [ "$m29_repro" = true ]; then
               break
             fi
           done <<< "$changed_files"
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "m29_repro=$m29_repro" >> "$GITHUB_OUTPUT"
 
   ubuntu-host:
     needs: change-scope
@@ -148,17 +161,6 @@ jobs:
           command -v mke2fs
           command -v debugfs
           python3 -B -m unittest discover -s tools/linux-boot -p 'test_system_ab_*.py' -v
-      - name: M29 System image reproducibility (Ubuntu e2fsprogs)
-        shell: bash
-        run: |
-          expected_version='1.47.0-2.4~exp1ubuntu4.1'
-          actual_version="$(dpkg-query -W -f='${Version}' e2fsprogs)"
-          test "$actual_version" = "$expected_version"
-          command -v mke2fs
-          command -v debugfs
-          command -v e2fsck
-          python3 -B -m unittest discover -s tools/linux-boot \
-            -p 'test_system_image_reproducibility.py' -v
       - name: Task24 headless acceptance harness tests
         shell: bash
         run: |
@@ -618,6 +620,30 @@ jobs:
         run: ./tests/acceptance/m0_doctor.sh
       - name: M0 launcher acceptance
         run: ./tests/acceptance/m0_launcher.sh
+  m29-system-image-reproducibility:
+    needs: change-scope
+    if: needs.change-scope.outputs.m29_repro == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y e2fsprogs=1.47.0-2.4~exp1ubuntu4.1
+      - name: Verify pinned e2fsprogs and System image reproducibility
+        shell: bash
+        run: |
+          expected_version='1.47.0-2.4~exp1ubuntu4.1'
+          actual_version="$(dpkg-query -W -f='${Version}' e2fsprogs)"
+          test "$actual_version" = "$expected_version"
+          command -v mke2fs
+          command -v debugfs
+          command -v e2fsck
+          python3 -B -m unittest discover -s tools/linux-boot \
+            -p 'test_system_image_reproducibility.py' -v
   task24-release-dev-entry-gate:
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
