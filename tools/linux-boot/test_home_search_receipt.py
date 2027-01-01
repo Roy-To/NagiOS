@@ -603,6 +603,8 @@ class PinnedHomePairTests(unittest.TestCase):
                       "source": "1" * 40, "passed": True, "release_accepted": False,
                       "checks": dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True),
                       "home_manifest_sha256": manifest, "kernel_sha256": "a" * 64}
+            if mode == "search":
+                result["after_relogin_media"] = ["system", "data"]
             receipts[mode] = complete(directory, 101 + index, 1, "success",
                                       {"source": "1" * 40, **digests, "home_manifest_sha256": manifest},
                                       {"home-search": result}, digests, home_search=mode)
@@ -649,6 +651,17 @@ class PinnedHomePairTests(unittest.TestCase):
                 control = changed["control"]
                 target = control[group] if group else control
                 target[key] = value
+                complete_pinned_pair(changed, "1" * 40, "2" * 40, self.EXPECTED_RUNS)
+        for invalid in (None, ["system"]):
+            with self.subTest(third_boot_media=invalid), self.assertRaisesRegex(
+                ValueError, "invalid pinned search Home observations",
+            ):
+                changed = copy.deepcopy(receipts)
+                result = changed["search"]["home_search"]
+                if invalid is None:
+                    del result["after_relogin_media"]
+                else:
+                    result["after_relogin_media"] = invalid
                 complete_pinned_pair(changed, "1" * 40, "2" * 40, self.EXPECTED_RUNS)
         with self.assertRaisesRegex(ValueError, "two separate pinned runs"):
             same_run = copy.deepcopy(receipts)
