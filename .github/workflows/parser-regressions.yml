@@ -8,6 +8,9 @@ on:
       - fuzz/**
       - rust-toolchain.toml
       - crates/nagi-model/**
+      - crates/nagi-nipc-v1-stream/**
+      - crates/nagi-desktop-surface-contract/**
+      - sdk/rust/**
       - user/nagi-history/**
       - crates/nagi-writer-core/**
       - crates/nagi-sheets-core/**
@@ -41,16 +44,21 @@ jobs:
         env:
           SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '120' || '10' }}
         run: |
-          # Each byte selects a bounded synthetic example. Keep all libFuzzer
-          # output and inputs off the public logs and artifact service.
+          # Writer/sheets use one-byte selectors; NIPC gets a bounded raw stream.
+          # Keep all libFuzzer output and inputs off public logs and artifacts.
           scratch=$(mktemp -d "$RUNNER_TEMP/nagi-parser-XXXXXX")
           trap 'rm -rf "$scratch"' EXIT
           cd "$scratch"
-          for target in writer_markdown sheets_formula; do
+          for target in writer_markdown sheets_formula nipc_receive; do
             binary="$GITHUB_WORKSPACE/build-out/$target"
             test -x "$binary"
+            max_len=1
+            if [[ "$target" == nipc_receive ]]; then
+              # NIPC consumes a raw frame stream after its control byte.
+              max_len=4096
+            fi
             if ! timeout --kill-after=5s "$((SECONDS_PER_TARGET + 15))s" \
-                "$binary" -max_len=1 -seed=1 -max_total_time="$SECONDS_PER_TARGET" \
+                "$binary" -max_len="$max_len" -seed=1 -max_total_time="$SECONDS_PER_TARGET" \
                 -artifact_prefix="$scratch/" > /dev/null 2>&1; then
               printf 'Synthetic format regression failed: %s\n' "$target" >&2
               exit 1
