@@ -373,3 +373,12 @@ fn delete_and_arrows_keep_their_meaning_while_reading() {
     press(&mut view, DELETE);
     assert_eq!(view.notes.len(), 1);
 }
+
+#[test]
+fn a_wide_title_character_remains_visible_after_the_caret() {
+    let title = "ab検";
+    let budget = text_advance("bbb");
+    let (caret, visible) = super::window_around(title, 2, budget);
+    assert_eq!(caret, 2);
+    assert_eq!(&title[visible], "b検");
+}

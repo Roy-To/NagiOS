@@ -2,6 +2,7 @@
 
 use crate::layout::LogicalSize;
 use crate::tokens::TypeRole;
+use core::ops::Range;
 
 /// Stable English-based localization key; displayed text is never used as identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +45,62 @@ pub fn resolve_text<R: TextResolver>(
     resolver
         .resolve(key)
         .map(|value| ResolvedText { key, value })
+}
+
+/// Keep the longest UTF-8 prefix that fits a pixel budget. The renderer supplies
+/// the nonnegative advance of each glyph.
+pub fn fit_prefix_by_advance(value: &str, mut width: i32, advance: impl Fn(char) -> i32) -> &str {
+    for (offset, character) in value.char_indices() {
+        let next = advance(character);
+        if next > width {
+            return &value[..offset];
+        }
+        width -= next;
+    }
+    value
+}
+
+/// Keep the longest UTF-8 suffix that fits, using the same advances as drawing.
+pub fn fit_suffix_by_advance(value: &str, mut width: i32, advance: impl Fn(char) -> i32) -> &str {
+    for (offset, character) in value.char_indices().rev() {
+        let next = advance(character);
+        if next > width {
+            return &value[offset + character.len_utf8()..];
+        }
+        width -= next;
+    }
+    value
+}
+
+/// Choose the visible portion of a one-line editor using its glyph advances.
+/// Return the bounded UTF-8 caret and range, giving the next glyph room if it
+/// can fit. A caret inside a UTF-8 sequence moves to the preceding boundary.
+pub fn caret_window_by_advance(
+    text: &str,
+    caret: usize,
+    width: i32,
+    advance: impl Fn(char) -> i32,
+) -> (usize, Range<usize>) {
+    let mut caret = caret.min(text.len());
+    while !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    let (before, after) = text.split_at(caret);
+    let next_advance = after.chars().next().map_or(0, &advance);
+    let ahead = if next_advance <= width {
+        after
+            .chars()
+            .map(&advance)
+            .sum::<i32>()
+            .min(width / 3)
+            .max(next_advance)
+    } else {
+        0
+    };
+    let before = fit_suffix_by_advance(before, width - ahead, &advance);
+    let room = width - before.chars().map(&advance).sum::<i32>();
+    let after = fit_prefix_by_advance(after, room, advance);
+    (caret, caret - before.len()..caret + after.len())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,6 +231,27 @@ pub fn layout_resolved_text<A: TextLayoutAdapter>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pixel_budget_keeps_utf8_boundaries_and_the_actual_glyph_advances() {
+        let advance = |c: char| if c.is_ascii() { 7 } else { 10 };
+        let sample = "a日b本";
+        for (width, prefix, suffix) in [
+            (-1, "", ""),
+            (0, "", ""),
+            (6, "", ""),
+            (7, "a", ""),
+            (16, "a", "本"),
+            (17, "a日", "b本"),
+            (24, "a日b", "b本"),
+            (27, "a日b", "日b本"),
+            (34, sample, sample),
+        ] {
+            assert_eq!(super::fit_prefix_by_advance(sample, width, advance), prefix);
+            assert_eq!(super::fit_suffix_by_advance(sample, width, advance), suffix);
+        }
+        assert_eq!(super::fit_suffix_by_advance("", 30, advance), "");
+    }
     use super::*;
     use core::cell::Cell;
 
