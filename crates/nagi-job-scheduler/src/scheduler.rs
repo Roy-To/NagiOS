@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -493,6 +493,7 @@ pub struct Scheduler {
     runtime: Arc<Mutex<RuntimeState>>,
     id_sequence: Arc<AtomicU64>,
     dispatch_lock: Arc<Mutex<()>>,
+    authorization_unavailable_ids: Arc<Mutex<Option<HashSet<JobId>>>>,
     diagnostic_dispatch: Arc<DiagnosticDispatchQueue>,
 }
 
@@ -625,6 +626,7 @@ impl Scheduler {
             runtime: Arc::new(Mutex::new(RuntimeState::default())),
             id_sequence: Arc::new(AtomicU64::new(1)),
             dispatch_lock: Arc::new(Mutex::new(())),
+            authorization_unavailable_ids: Arc::new(Mutex::new(None)),
             diagnostic_dispatch: Arc::new(DiagnosticDispatchQueue::default()),
         })
     }
@@ -1259,21 +1261,49 @@ impl Scheduler {
     fn requeue_authorization_unavailable(
         &self,
     ) -> Result<Option<AuthorizationError>, SchedulerError> {
-        let records = self.store.list().map_err(SchedulerError::Store)?;
-        let blocked = records
-            .into_iter()
-            .filter(|record| {
-                matches!(record.state(), JobState::Interrupted)
-                    && record.pre_execution_authorization_unavailable()
-            })
-            .collect::<Vec<_>>();
-        if blocked.is_empty() {
+        let mut blocked_ids = {
+            let mut tracked = self
+                .authorization_unavailable_ids
+                .lock()
+                .map_err(|_| SchedulerError::RuntimeStatePoisoned)?;
+            if tracked.is_none() {
+                let records = self.store.list().map_err(SchedulerError::Store)?;
+                *tracked = Some(
+                    records
+                        .into_iter()
+                        .filter(|record| {
+                            matches!(record.state(), JobState::Interrupted)
+                                && record.pre_execution_authorization_unavailable()
+                        })
+                        .map(|record| record.id().clone())
+                        .collect(),
+                );
+            }
+            tracked
+                .as_ref()
+                .expect("authorization-unavailable index initialized")
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        blocked_ids.sort();
+        if blocked_ids.is_empty() {
             return Ok(None);
         }
 
         let now = self.sample_time()?;
         let mut first_unavailable = None;
-        for mut record in blocked {
+        for id in blocked_ids {
+            let Some(mut record) = self.store.get(&id).map_err(SchedulerError::Store)? else {
+                self.forget_authorization_unavailable(&id)?;
+                continue;
+            };
+            if !matches!(record.state(), JobState::Interrupted)
+                || !record.pre_execution_authorization_unavailable()
+            {
+                self.forget_authorization_unavailable(&id)?;
+                continue;
+            }
             match self
                 .authorization
                 .authorize_handler(record.owner(), record.handler())
@@ -1286,12 +1316,15 @@ impl Scheduler {
                         .set_state(JobState::Queued, now)
                         .map_err(|_| SchedulerError::InvalidTransition)?;
                     match self.save_record(record) {
-                        Ok(saved) => self.emit_for_record_deferred(
-                            now,
-                            JobEventCode::StateTransition,
-                            &saved,
-                            None,
-                        ),
+                        Ok(saved) => {
+                            self.forget_authorization_unavailable(&id)?;
+                            self.emit_for_record_deferred(
+                                now,
+                                JobEventCode::StateTransition,
+                                &saved,
+                                None,
+                            );
+                        }
                         Err(SchedulerError::Store(JobStoreError::Conflict)) => {}
                         Err(error) => return Err(error),
                     }
@@ -1299,6 +1332,18 @@ impl Scheduler {
             }
         }
         Ok(first_unavailable)
+    }
+
+    fn forget_authorization_unavailable(&self, id: &JobId) -> Result<(), SchedulerError> {
+        if let Some(ids) = self
+            .authorization_unavailable_ids
+            .lock()
+            .map_err(|_| SchedulerError::RuntimeStatePoisoned)?
+            .as_mut()
+        {
+            ids.remove(id);
+        }
+        Ok(())
     }
 
     fn mark_authorization_unavailable_before_execution(
@@ -1323,6 +1368,11 @@ impl Scheduler {
                 .compare_and_swap(claimed.id(), current.revision(), replacement)
             {
                 Ok(saved) => {
+                    self.authorization_unavailable_ids
+                        .lock()
+                        .map_err(|_| SchedulerError::RuntimeStatePoisoned)?
+                        .get_or_insert_with(HashSet::new)
+                        .insert(saved.id().clone());
                     self.emit_for_record(
                         saved.updated_at(),
                         JobEventCode::StateTransition,
@@ -1405,6 +1455,19 @@ impl Scheduler {
                 .map_err(|_| SchedulerError::RuntimeStatePoisoned)?;
             (|| {
                 let records = self.store.list().map_err(SchedulerError::Store)?;
+                *self
+                    .authorization_unavailable_ids
+                    .lock()
+                    .map_err(|_| SchedulerError::RuntimeStatePoisoned)? = Some(
+                    records
+                        .iter()
+                        .filter(|record| {
+                            matches!(record.state(), JobState::Interrupted)
+                                && record.pre_execution_authorization_unavailable()
+                        })
+                        .map(|record| record.id().clone())
+                        .collect(),
+                );
                 if has_dependency_cycle(&records) {
                     return Err(SchedulerError::DependencyCycle);
                 }
