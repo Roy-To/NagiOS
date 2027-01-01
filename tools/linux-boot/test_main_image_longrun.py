@@ -139,6 +139,20 @@ class TrendEvidenceTests(unittest.TestCase):
         self.assertEqual(run.trends(), {"not judged": "cycle identities are incomplete or unordered"})
         self.assertFalse(run.checks["trend cycles are complete and ordered"])
 
+    def test_short_samples_cannot_pass_a_long_run_by_skipping_trends(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 12)
+        run.timings.extend({"cycle": cycle} for cycle in range(1, 11))
+
+        self.assertEqual(run.trends(), {"not judged": "cycle identities are incomplete or unordered"})
+        self.assertFalse(run.checks["trend cycles are complete and ordered"])
+
+    def test_complete_short_run_leaves_trends_unjudged(self):
+        run = LongRun(Path("unused"), Path("unused"), "en", 3)
+        run.timings.extend({"cycle": cycle} for cycle in range(1, 4))
+
+        self.assertEqual(run.trends(), {"not judged": "3 cycles; 11 or more are needed"})
+        self.assertTrue(run.checks["trend cycles are complete and ordered"])
+
 
 class SameBootEvidenceTests(unittest.TestCase):
     def test_optional_child_failure_requires_one_complete_receipt_before_input(self):
