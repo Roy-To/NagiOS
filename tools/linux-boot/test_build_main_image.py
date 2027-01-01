@@ -204,10 +204,12 @@ class HomeImageTests(unittest.TestCase):
                 self.assertEqual("nagi_dev_home_search_acceptance" in cargo.call_args.args[5], enabled)
         self.assertTrue(all(row[0] != "home.xapp" for row in subject.app_packages(False)))
 
-    def test_home_build_receipt_identifies_the_manifest_given_to_packaging(self):
+    def test_build_receipt_cpio_and_signers_follow_the_selected_development_mode(self):
         source = Path(__file__).resolve().parents[2]
-        for include_home, search in ((False, False), (True, False), (True, True)):
-            with self.subTest(include_home=include_home, search=search), tempfile.TemporaryDirectory() as tmp:
+        modes = ((False, False, False), (True, False, False), (True, True, False), (True, False, True))
+        for include_home, search, servo in modes:
+            with self.subTest(include_home=include_home, search=search, servo=servo), \
+                 tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 repo, work, assets, output = (root / name for name in ("repo", "work", "assets", "bundle"))
                 work.mkdir()
@@ -240,7 +242,9 @@ class HomeImageTests(unittest.TestCase):
                         stage = work / "system-out"
                         stage.mkdir()
                         (stage / "system.raw").write_bytes(b"system")
-                        (stage / "system-boot-metadata.unsigned.json").write_bytes(b"{}")
+                        (stage / "system-boot-metadata.unsigned.json").write_text(
+                            json.dumps({"system": {"sha256": subject.sha256(b"system")}})
+                        )
                     return mock.Mock(stdout="a" * 40)
 
                 def data_fixture(output, _signer, _reuse):
@@ -256,15 +260,43 @@ class HomeImageTests(unittest.TestCase):
                 built = dict.fromkeys([*(app[0] for app in packages), "init", "task24-identity-ready.elf"],
                                       executable)
                 signer = mock.Mock(public=b"p" * 32, sign=mock.Mock(return_value=b"s" * 64))
-                with (mock.patch.object(subject, "Signer", return_value=signer),
-                      mock.patch.object(subject, "build_executables", return_value=built),
+                servo_signer = mock.Mock(public=bytes(range(32)))
+                descriptor = ("nagi-development-servo-media.signed", 0o100644, b"signed fixture")
+
+                def stage_servo(medium, pin, system_digest, destination, sign):
+                    self.assertEqual((medium, pin), (root / "medium", subject.sha256(b"receipt")))
+                    self.assertEqual(system_digest, subject.sha256(b"system"))
+                    self.assertIs(sign, servo_signer.sign)
+                    (destination / subject.SERVO_IMAGE).write_bytes(b"Servo disk fixture")
+                    return [("nagi-servo", 0o40755, b""), descriptor]
+
+                with (mock.patch.object(subject, "Signer", side_effect=[signer, servo_signer]),
+                      mock.patch.object(subject, "build_executables", return_value=built) as executables,
+                      mock.patch.object(subject, "stage_servo_media", side_effect=stage_servo) as stage_disk,
                       mock.patch.object(subject, "package", side_effect=package),
                       mock.patch.object(subject, "prepare_data_fixture", side_effect=data_fixture),
                       mock.patch.object(subject, "run", side_effect=run)):
                     subject.build(repo, assets, work, output, include_home=include_home,
-                                  home_search_acceptance=search)
+                                  home_search_acceptance=search,
+                                  servo_media=root / "medium" if servo else None,
+                                  servo_receipt_sha256=subject.sha256(b"receipt") if servo else None)
 
                 record = json.loads((output / "build.json").read_text())
+                self.assertEqual(executables.call_args.kwargs["servo_public_key"],
+                                 servo_signer.public if servo else None)
+                self.assertEqual(stage_disk.call_count, int(servo))
+                self.assertEqual(servo_signer.close.call_count, int(servo))
+                _, entries = _parse_newc_records((output / "initramfs.cpio").read_bytes(),
+                                                 retain_payloads=None)
+                cpio = {name: (fields, payload) for name, fields, payload in entries}
+                if servo:
+                    self.assertEqual(record[subject.SERVO_IMAGE], subject.sha256(b"Servo disk fixture"))
+                    self.assertEqual(record["servo_receipt_sha256"], subject.sha256(b"receipt"))
+                    self.assertEqual(cpio["nagi-servo"][0][1:4], [0o40755, 0, 0])
+                    self.assertEqual(cpio[descriptor[0]][1], descriptor[2])
+                else:
+                    self.assertNotIn(subject.SERVO_IMAGE, record)
+                    self.assertNotIn(descriptor[0], cpio)
                 if include_home:
                     manifest = subject.HOME_SEARCH_MANIFEST if search else subject.HOME_APP[1]
                     self.assertEqual(packaged["home.xapp"], (source / manifest).read_bytes())
@@ -313,6 +345,63 @@ class HomeImageTests(unittest.TestCase):
                         subject.build_executables(path, path, path, include_home=True,
                                                   local_ai_media=enabled)
                     self.assertEqual("nagi_dev_local_ai" in cargo.call_args.args[5], enabled)
+
+    def test_servo_requires_a_distinct_key_and_an_exclusive_disk_slot(self):
+        path = Path("unused")
+        pin = "a" * 64
+        for options, reason in (
+            ({"servo_media": path}, "supplied together"),
+            ({"servo_media": path, "servo_receipt_sha256": "X" * 64}, "lowercase hexadecimal"),
+            ({"servo_media": path, "servo_receipt_sha256": pin, "local_ai_media": path},
+             "separate development image"),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, reason):
+                subject.build(path, path, path, path, **options)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            system_key = Path(tmp) / "system.raw"
+            system_key.write_bytes(bytes(32))
+            with self.assertRaisesRegex(ValueError, "separate Ed25519"):
+                subject.build_executables(path, path, system_key, servo_public_key=bytes(32))
+            with self.assertRaisesRegex(ValueError, "same dedicated disk slot"):
+                subject.build_executables(
+                    path, path, system_key, servo_public_key=bytes(range(32)), local_ai_media=True,
+                )
+
+    def test_servo_pid1_requires_explicit_key_and_both_linked_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            system_key = path / "system.raw"
+            system_key.write_bytes(bytes(32))
+            executable = path / "init"
+            entry = bytes(24) + bytes([1]) + bytes(7)
+            key = bytes(range(32))
+            cases = ((None, (), True),
+                     (key, subject.SERVO_MEDIA_MARKERS, True),
+                     (None, subject.SERVO_MEDIA_MARKERS, False),
+                     (key, subject.SERVO_MEDIA_MARKERS[:1], False))
+            for public, markers, allowed in cases:
+                with self.subTest(enabled=public is not None, markers=markers):
+                    executable.write_bytes(entry + b" ".join(markers))
+                    target_flags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"
+                    with (mock.patch.dict(subject.os.environ, {
+                              subject.SERVO_KEY_ENV: "ignored", target_flags: "--cfg inherited",
+                          }),
+                          mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")),
+                          mock.patch.object(subject, "cargo_build", return_value=executable) as cargo,
+                          mock.patch.object(subject, "validate_marker_counts"),
+                          mock.patch.object(subject, "validate_login_markers"),
+                          mock.patch.object(subject, "check_rustflags")):
+                        if allowed:
+                            subject.build_executables(path, path, system_key, servo_public_key=public)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "Servo media receiver"):
+                                subject.build_executables(path, path, system_key, servo_public_key=public)
+                    self.assertNotIn("nagi_dev_servo_media", cargo.call_args.args[5])
+                    self.assertEqual(cargo.call_args.args[4].get(target_flags),
+                                     "--cfg nagi_dev_servo_media" if public is not None else None)
+                    self.assertEqual(cargo.call_args.args[4].get(subject.SERVO_KEY_ENV),
+                                     key.hex() if public is not None else None)
 
     def test_home_focus_witness_requires_its_own_preflight_and_elf_marker(self):
         repo = Path(__file__).resolve().parents[2]
@@ -832,7 +921,8 @@ class KeySwapTests(unittest.TestCase):
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, home_focus_witness, package_bootstrap_interrupt,
                      include_terminal, sdk_sample, local_ai_media, home_search_acceptance,
-                     reuse_builtin_apps, reuse_boot_identity, development_ab_identity):
+                     reuse_builtin_apps, reuse_boot_identity, development_ab_identity, servo_public_key):
+                self.assertIsNone(servo_public_key)
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(reuse_boot_identity)
                 self.assertFalse(development_ab_identity)
