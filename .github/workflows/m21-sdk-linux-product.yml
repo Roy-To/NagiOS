@@ -29,6 +29,8 @@ on:
       - "tools/linux-boot/test_pinned_candidate_receipt.py"
       - "tools/nagi-bootstrap/**"
       - "tools/nagi-cli/src/**"
+      - "tools/nagi-pkg/requirements-test.txt"
+      - "tools/nagi-pkg/schema_validation/validate_fixtures.py"
       - "user/nagi-init-package-provider/**"
       - "user/nagi-package/**"
       - "user/nagi-init/**"
@@ -65,6 +67,8 @@ on:
       - "tools/linux-boot/test_pinned_candidate_receipt.py"
       - "tools/nagi-bootstrap/**"
       - "tools/nagi-cli/src/**"
+      - "tools/nagi-pkg/requirements-test.txt"
+      - "tools/nagi-pkg/schema_validation/validate_fixtures.py"
       - "user/nagi-init-package-provider/**"
       - "user/nagi-package/**"
       - "user/nagi-init/**"
@@ -94,6 +98,8 @@ jobs:
           set -euo pipefail
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          python3 -m pip install --disable-pip-version-check -r tools/nagi-pkg/requirements-test.txt
+          python3 -B tools/nagi-pkg/schema_validation/validate_fixtures.py
           python3 -B -m unittest discover -s tools/linux-boot -p test_pinned_candidate_receipt.py
           python3 -B -m unittest discover -s tools/linux-boot -p test_m21_sdk_linux_product_workflow.py
           sudo apt-get update

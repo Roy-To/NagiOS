@@ -350,6 +350,31 @@ mod tests {
     }
 
     #[test]
+    fn manifest_rejects_final_line_feed_in_route_and_payload_symbols() {
+        let mut candidate = manifest(&[EN_US]);
+        let original_intent = candidate.intents[0];
+        let route_with_line_feed = [IntentDeclaration {
+            route_id: Some("open-note\n"),
+            ..original_intent
+        }];
+        candidate.intents = &route_with_line_feed;
+        assert_eq!(
+            candidate.validate_detailed(),
+            Err(ManifestDiagnostic::InvalidRouteId(0))
+        );
+
+        let payload_with_line_feed = [IntentDeclaration {
+            payload_type: "nagi.note-reference@1\n",
+            ..original_intent
+        }];
+        candidate.intents = &payload_with_line_feed;
+        assert_eq!(
+            candidate.validate_detailed(),
+            Err(ManifestDiagnostic::InvalidPayloadType(0))
+        );
+    }
+
+    #[test]
     fn manifest_intent_and_ipc_share_the_payload_type_size_limit() {
         use crate::app_contract::{
             validate_intent, CorrelationId, Intent, IpcEnvelope, MessageKind, OrderingMetadata,
