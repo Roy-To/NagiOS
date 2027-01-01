@@ -182,11 +182,20 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
         check_data(data, "before staging")
         update.initialize(pair.a, pair.a_identity)
 
-    def witness_digest():
-        seen = subprocess.run(
-            ["debugfs", "-R", f"cat {WITNESS_PATH}", data],
-            check=True, capture_output=True, timeout=20,
-        ).stdout
+    def run_witness(command, phase, *, write=False):
+        with data.open("r+b" if write else "rb") as stream:
+            data_fd = stream.fileno()
+            if not os.path.samestat(original, os.fstat(data_fd)):
+                raise ValueError(f"Data image was replaced {phase}")
+            flags = ["-w"] if write else []
+            return subprocess.run(
+                ["debugfs", *flags, "-R", command, f"/dev/fd/{data_fd}"],
+                cwd=output if write else None, pass_fds=(data_fd,),
+                check=True, capture_output=True, timeout=20,
+            ).stdout
+
+    def witness_digest(phase):
+        seen = run_witness(f"cat {WITNESS_PATH}", phase)
         if seen != WITNESS:
             raise ValueError("synthetic Data witness differs after boot")
         return hashlib.sha256(seen).hexdigest()
@@ -211,7 +220,7 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
             }
             if pair.trial_identity is not None and plan.journal_attempt is not None:
                 record["c3_journal_attempt"] = str(plan.journal_attempt)
-            digest = witness_digest()
+            digest = witness_digest(f"before {phase} witness read")
             check_data(plan.data, f"after {phase} witness read")
             if phase != "initial-a":
                 record["synthetic_witness_sha256"] = digest
@@ -225,11 +234,9 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
     # Seed the disposable filesystem before the first guest can mount it.
     with retain_failure("seed-data-witness", "data-witness-seed-failed"):
         (output / "witness").write_bytes(WITNESS)
-        subprocess.run(
-            ["debugfs", "-w", "-R", f"write witness {WITNESS_PATH}", data],
-            cwd=output, check=True, capture_output=True, timeout=20,
-        )
-        witness_digest()
+        run_witness(f"write witness {WITNESS_PATH}", "before seeding the witness", write=True)
+        witness_digest("before reading the seeded witness")
+        check_data(data, "after seeding the witness")
     initial = boot("initial-a", "A", False)
 
     with retain_failure("stage-initial-b", "stage-update-failed"):
