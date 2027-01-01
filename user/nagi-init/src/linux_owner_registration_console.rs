@@ -631,6 +631,35 @@ impl std::fmt::Display for KeyboardEventsLost {
 
 impl std::error::Error for KeyboardEventsLost {}
 
+#[cfg(all(
+    any(nagi_release_build, test),
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime
+))]
+enum PendingKeyboardRead {
+    Empty,
+    Discarded,
+    EventsLost,
+}
+
+#[cfg(all(
+    any(nagi_release_build, test),
+    linux_task24_owner_co_location,
+    linux_task24_initial_login_runtime
+))]
+fn discard_pending_keyboard_records(
+    mut read_next: impl FnMut() -> io::Result<PendingKeyboardRead>,
+) -> io::Result<bool> {
+    let mut events_lost = false;
+    loop {
+        match read_next()? {
+            PendingKeyboardRead::Empty => return Ok(events_lost),
+            PendingKeyboardRead::Discarded => {}
+            PendingKeyboardRead::EventsLost => events_lost = true,
+        }
+    }
+}
+
 /// The reason PID 1 stopped, drawn once. It never opens the keyboard, so no
 /// input can reach it. Dropping it gives the display back to the kernel text.
 #[cfg(all(
@@ -1039,6 +1068,30 @@ impl BootOwnerConsole {
         }
     }
 
+    #[cfg(all(
+        any(nagi_release_build, test),
+        linux_task24_owner_co_location,
+        linux_task24_initial_login_runtime
+    ))]
+    pub(super) fn discard_queued_keyboard_input(&mut self) -> io::Result<bool> {
+        discard_pending_keyboard_records(|| {
+            if !self.poll_keyboard(std::time::Duration::ZERO)? {
+                return Ok(PendingKeyboardRead::Empty);
+            }
+            match self.read_key_event() {
+                Ok(_) => Ok(PendingKeyboardRead::Discarded),
+                Err(error)
+                    if error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<KeyboardEventsLost>()) =>
+                {
+                    Ok(PendingKeyboardRead::EventsLost)
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     pub(super) fn run_registration<SaveAccount, E>(
         &mut self,
         mut screen: LinuxOwnerRegistration<SaveAccount>,
@@ -1338,6 +1391,37 @@ mod tests {
     use std::collections::VecDeque;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+
+    #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
+    #[test]
+    fn queued_desktop_keyboard_input_is_discarded_before_unlock_input() {
+        let (keyboard, mut writer) = UnixStream::pair().unwrap();
+        let mut record = |event_type: u16, code: u16, value: i32| {
+            let mut bytes = [0; 24];
+            bytes[16..18].copy_from_slice(&event_type.to_le_bytes());
+            bytes[18..20].copy_from_slice(&code.to_le_bytes());
+            bytes[20..].copy_from_slice(&value.to_le_bytes());
+            writer.write_all(&bytes).unwrap();
+        };
+        record(libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_TAB, 1);
+        record(0, 3, 0); // SYN_DROPPED.
+        record(libnagi::INPUT_EVENT_KEY, libnagi::INPUT_KEY_ENTER, 1);
+        record(0, 0, 0); // SYN_REPORT.
+
+        let mut console = registration_test_console(File::from(OwnedFd::from(keyboard)));
+        assert!(console.discard_queued_keyboard_input().unwrap());
+        assert!(!console.discard_until_sync_report);
+
+        // Input arriving after the old queue drains remains available to Unlock.
+        record(libnagi::INPUT_EVENT_KEY, 30, 1);
+        assert_eq!(
+            console
+                .next_console_key_timeout(std::time::Duration::ZERO)
+                .unwrap()
+                .map(|key| key.event.code),
+            Some(30)
+        );
+    }
 
     struct ClearOutputProbe {
         blank_results: VecDeque<bool>,
