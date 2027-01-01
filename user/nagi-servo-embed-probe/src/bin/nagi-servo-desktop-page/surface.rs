@@ -2,7 +2,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 
 use nagi_desktop_surface_contract::{
-    DEVELOPMENT_SERVO_SURFACE_IDENTIFIER, SurfaceClient, SurfaceClientError,
+    SurfaceClient, SurfaceClientError, DEVELOPMENT_SERVO_SURFACE_IDENTIFIER,
 };
 
 type FixedFrame = (u16, u16, Vec<u8>);
@@ -36,8 +36,8 @@ fn surface_io_error(error: SurfaceClientError) -> io::Error {
 mod tests {
     use super::*;
     use nagi_desktop_surface_contract::{
-        DESKTOP_SURFACE_APP_ID, DEVELOPMENT_SERVO_SURFACE_APP_ID, InputSecurityMode,
-        SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
+        InputSecurityMode, SurfaceClientConfig, SurfaceInputKind, SurfaceOwnerBinding,
+        SurfaceReady, SurfaceServer, DESKTOP_SURFACE_APP_ID, DEVELOPMENT_SERVO_SURFACE_APP_ID,
     };
     use std::sync::mpsc;
     use std::time::Duration;
@@ -88,17 +88,15 @@ mod tests {
         assert_eq!(frame.pixels, [0x41; 8]);
 
         server.focus(1).unwrap();
-        assert!(
-            server
-                .dispatch_input(
-                    InputSecurityMode::Ordinary,
-                    SurfaceInputKind::Key {
-                        code: 30,
-                        pressed: true
-                    },
-                )
-                .unwrap()
-        );
+        assert!(server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 30,
+                    pressed: true
+                },
+            )
+            .unwrap());
         assert_eq!(
             done_rx.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)

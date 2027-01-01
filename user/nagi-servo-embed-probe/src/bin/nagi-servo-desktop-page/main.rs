@@ -4,7 +4,7 @@ use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use rustix::net::{AddressFamily, SocketType, getsockname, sockopt};
+use rustix::net::{getsockname, sockopt, AddressFamily, SocketType};
 
 const SURFACE_FD: libc::c_int = 3;
 

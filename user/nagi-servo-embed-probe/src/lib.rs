@@ -123,8 +123,8 @@ fn write_pam_frame(mut output: impl Write, frame: &RgbaImage) -> io::Result<()> 
 mod tests {
     use super::*;
     use nagi_network_broker_contract::{Binding, Connected, Error, Request};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     use rustls::AlertDescription;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use servo::{
         DevicePoint, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
     };

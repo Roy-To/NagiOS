@@ -4002,8 +4002,13 @@ where
             }
             #[cfg(nagi_dev_servo_media)]
             ProcessEndpointPolicy::DevelopmentServoSurface => {
-                matches!(launch.executable, ExecutablePayload::DevelopmentServo { .. })
-                    && matches!(launch.filesystem_policy, ProcessFilesystemPolicy::PrivateTmpfs)
+                matches!(
+                    launch.executable,
+                    ExecutablePayload::DevelopmentServo { .. }
+                ) && matches!(
+                    launch.filesystem_policy,
+                    ProcessFilesystemPolicy::PrivateTmpfs
+                )
             }
             _ => false,
         };
@@ -9211,7 +9216,9 @@ mod linux_x86_64_process {
         })
         .expect_err("revocation notice alone must reject handoff before exact reap");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains("termination was already requested"));
+        assert!(error
+            .to_string()
+            .contains("termination was already requested"));
 
         let error = transfer_development_servo_surface::<()>(false, None, || {
             panic!("a child without its Session cannot transfer its surface")
@@ -9251,7 +9258,12 @@ mod linux_x86_64_process {
             (false, dedicated, &[][..], &root),
             (true, ordinary, &[][..], &root),
             (true, dedicated, &["unexpected"][..], &root),
-            (true, dedicated, &[][..], &ProcessFilesystemPolicy::Inherited),
+            (
+                true,
+                dedicated,
+                &[][..],
+                &ProcessFilesystemPolicy::Inherited,
+            ),
         ] {
             assert_eq!(
                 verify_development_servo_launch(has_worker, identity, arguments, endpoint, root)
@@ -10001,7 +10013,8 @@ mod linux_x86_64_process {
                     .as_ref()
                     .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
                     .duplicate_for_authority()?;
-                if pidfd.process_id() != expected_process_id || child.process_id != expected_process_id
+                if pidfd.process_id() != expected_process_id
+                    || child.process_id != expected_process_id
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
