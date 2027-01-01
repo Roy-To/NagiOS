@@ -275,7 +275,7 @@ pub(super) fn run(
         } else {
             ShellAction::Ignored
         };
-        let action = if matches!(pointer_action, ShellAction::Launch(_)) {
+        let action = if matches!(pointer_action, ShellAction::Launch(_) | ShellAction::Logout) {
             pointer_action
         } else {
             let wait = if received_pointer {
@@ -482,7 +482,7 @@ fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> Shel
             _ => ShellAction::Ignored,
         };
         match action {
-            ShellAction::Launch(_) => return action,
+            ShellAction::Launch(_) | ShellAction::Logout => return action,
             ShellAction::Redraw => redraw = true,
             _ => {}
         }
@@ -3272,6 +3272,37 @@ mod tests {
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
+
+    #[test]
+    fn shell_pointer_report_stops_at_sign_out() {
+        use super::{pointer, shell_pointer_action};
+        use crate::desktop_shell_model::{ShellAction, ShellModel};
+        use nagi_desktop_surface_contract::SurfaceInputKind;
+        use nagi_localization::Locale;
+
+        let mut model = ShellModel::new(Locale::EnUs);
+        let press = SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 281,
+            y: 10,
+        };
+        let report = |reset| pointer::Report {
+            events: vec![press, SurfaceInputKind::PointerMotion { x: 100, y: 100 }],
+            reset,
+        };
+
+        assert_eq!(
+            shell_pointer_action(&mut model, report(true)),
+            ShellAction::Ignored
+        );
+        assert_eq!(
+            shell_pointer_action(&mut model, report(false)),
+            ShellAction::Logout
+        );
+        // The motion after Sign out must not update the closed route's pointer.
+        assert_eq!(model.pointer_motion(100, 100), ShellAction::Redraw);
+    }
 
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
     #[test]
