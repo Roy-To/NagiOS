@@ -249,6 +249,16 @@ impl LinuxIdentitySnapshotStore {
     /// state after that point therefore fails closed instead of looking like a
     /// never-used store with a reusable Session generation.
     pub fn open(directory: File) -> Result<Self, DurableStoreError> {
+        Self::open_store(directory, true)
+    }
+
+    /// Reopen a store with a durable recovery operation. A confirmed boot
+    /// cannot initialize a missing issuer or accept an unused directory.
+    pub fn reopen_recovery_store(directory: File) -> Result<Self, DurableStoreError> {
+        Self::open_store(directory, false)
+    }
+
+    fn open_store(directory: File, allow_initialization: bool) -> Result<Self, DurableStoreError> {
         let metadata = directory
             .metadata()
             .map_err(|_| DurableStoreError::Unavailable)?;
@@ -257,7 +267,11 @@ impl LinuxIdentitySnapshotStore {
         }
         let owner_uid = metadata.uid();
         let root = root_for(&directory);
-        let (mut lock, created) = open_lock(&root)?;
+        let (mut lock, created) = if allow_initialization {
+            open_lock(&root)?
+        } else {
+            (open_existing_lock(&root)?, false)
+        };
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => DurableStoreError::Locked,
             std::fs::TryLockError::Error(_) => DurableStoreError::Unavailable,
@@ -303,6 +317,9 @@ impl LinuxIdentitySnapshotStore {
             }
         };
         state.recovery_journal = journal_at_high_water(journal_high_water.as_ref(), Some(&state))?;
+        if !allow_initialization && state.recovery_journal.record.is_none() {
+            return Err(DurableStoreError::Corrupt);
+        }
         state.recovery_journal_revision = journal_high_water.as_ref().map(|row| row.revision);
         match (committed, durable_high_water) {
             (false, None)
@@ -973,15 +990,20 @@ fn open_lock(root: &std::path::Path) -> Result<(File, bool), DurableStoreError> 
         .open(root.join(LOCK_FILE))
     {
         Ok(file) => Ok((file, true)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(NOFOLLOW)
-            .open(root.join(LOCK_FILE))
-            .map(|file| (file, false))
-            .map_err(|_| DurableStoreError::Unavailable),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            open_existing_lock(root).map(|file| (file, false))
+        }
         Err(_) => Err(DurableStoreError::Unavailable),
     }
+}
+
+fn open_existing_lock(root: &std::path::Path) -> Result<File, DurableStoreError> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(NOFOLLOW)
+        .open(root.join(LOCK_FILE))
+        .map_err(|_| DurableStoreError::Unavailable)
 }
 
 fn validate_regular_private_file(file: &File, owner_uid: u32) -> Result<(), DurableStoreError> {
@@ -1498,6 +1520,44 @@ mod tests {
             reopened.begin_recovery_intent(binding),
             Err(RecoveryJournalError::Quarantined)
         );
+    }
+
+    #[test]
+    fn independent_boot_attempts_keep_their_runtime_recovery_rows() {
+        let empty = TestDirectory::new();
+        assert!(LinuxIdentitySnapshotStore::reopen_recovery_store(empty.open_directory()).is_err());
+        assert!(!empty.0.join(LOCK_FILE).exists());
+
+        let a = committed_directory();
+        let b = committed_directory();
+        let a_binding = RecoveryBinding::for_test([0x61; 32]);
+        let b_binding = RecoveryBinding::for_test([0x62; 32]);
+        let publish_runtime = |directory: &TestDirectory, binding| {
+            let mut store = LinuxIdentitySnapshotStore::open(directory.open_directory()).unwrap();
+            let permit = store.begin_recovery_intent(binding).unwrap();
+            let claim = store.claim_recovery_effect(&permit).unwrap();
+            store.commit_recovery_runtime_active(&claim).unwrap();
+            release_fixture_store(store);
+        };
+
+        assert!(LinuxIdentitySnapshotStore::reopen_recovery_store(b.open_directory()).is_err());
+        publish_runtime(&a, a_binding.clone());
+        let mut shared = LinuxIdentitySnapshotStore::open(a.open_directory()).unwrap();
+        assert_eq!(
+            shared.begin_recovery_intent(b_binding.clone()),
+            Err(RecoveryJournalError::Quarantined),
+        );
+        release_fixture_store(shared);
+
+        publish_runtime(&b, b_binding.clone());
+        for (directory, binding) in [(&a, a_binding), (&b, b_binding)] {
+            let store =
+                LinuxIdentitySnapshotStore::reopen_recovery_store(directory.open_directory())
+                    .unwrap();
+            let record = store.recovery_journal_record().unwrap().unwrap();
+            assert_eq!(record.phase, RecoveryJournalPhase::RuntimeActive);
+            assert_eq!(record.binding, binding);
+        }
     }
 
     #[test]

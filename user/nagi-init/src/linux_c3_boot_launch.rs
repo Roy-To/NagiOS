@@ -815,6 +815,25 @@ impl AuthenticatedBootService<'_> {
     }
 
     #[cfg(nagi_dev_ab_identity)]
+    fn open_development_ab_c1_store(
+        &self,
+    ) -> io::Result<nagi_identity_session::LinuxIdentitySnapshotStore> {
+        let selection = self.owner.development_ab.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing development A/B selection",
+            )
+        })?;
+        self.owner
+            ._task24_data_journal
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "missing development A/B journal")
+            })?
+            .open_development_c1_store(&selection.mode)
+    }
+
+    #[cfg(nagi_dev_ab_identity)]
     pub(super) fn report_development_ab_readback(&self) -> io::Result<()> {
         let selection = self.owner.development_ab.as_ref().ok_or_else(|| {
             io::Error::new(
