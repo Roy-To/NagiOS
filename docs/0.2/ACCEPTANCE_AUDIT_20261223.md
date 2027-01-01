@@ -299,7 +299,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M18.01 | ある | `user/nagi-history` の `delegated_revisions_are_filtered_by_actor_not_requester_or_viewer` ほか（実行: CI） | なし（Host のみ） |
 | M18.02 | ある | `committed_aborted_and_partial_transactions_have_distinct_states`（実行: 手元、CI） | なし（Host のみ） |
-| M18.03 | 一部 | `crates/nagi-wayback` の改ざん検出の試験。#1279 の `reopening_the_two_slot_archive_reads_the_latest_confirmed_activity` はファイルを使う Host fixture を開き直し、最新の確定世代と Activity を照合（[固定 Ubuntu Host、成功](https://github.com/Roy-To/NagiOS/actions/runs/51971795537)） | Linux 製品の Activity が再起動後も残ることを確かめる |
+| M18.03 | 一部 | `crates/nagi-wayback` の改ざん検出の試験。#1279 の `reopening_the_two_slot_archive_reads_the_latest_confirmed_activity` はファイルを使う Host fixture を開き直し、最新の確定世代と Activity を照合（[固定 Ubuntu Host、成功](https://github.com/Roy-To/NagiOS/actions/runs/51971795537)）。[英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53073503516/artifacts/18375016104)（固定 `82340aa9`、attempt 1）で、同じ合成 Data の2回の起動に同じ Activity イベントが残り、再起動後にその項目から編集済みの Notes を開いた。両起動の System/Data を照合し、6項目が成功した | 正式なリリース候補で、再起動後に同じ Activity 項目から同じ対象を開けることを確かめる |
 | M18.04 | ある | `user/nagi-history/src/activity.rs` の `redacts_sensitive_metadata_and_never_copies_payload_bytes`、`crates/nagi-wayback/src/tests.rs` の `sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit`（実行: CI、手元） | なし（Host のみ） |
 | M18.05 | 一部 | `checkpoint_record_references_backend_state_and_queries_by_workspace_time_and_object` | 実際の提供者で保存と復元 |
 | M18.06 | 一部 | `interrupted_in_place_restore_recovers_the_pre_attempt_workspace` | 実際の提供者での確認 |
