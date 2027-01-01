@@ -5,6 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids::{CapabilityId, PrincipalId, SessionId};
 
+const MAX_NETWORK_ORIGIN_BYTES: usize = 512;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapabilityScope {
@@ -42,7 +44,7 @@ impl CapabilityScope {
                 }
             }
             Self::NetworkOrigin { origin } => {
-                if valid_network_origin(origin, true) {
+                if origin.len() <= MAX_NETWORK_ORIGIN_BYTES && valid_network_origin(origin, true) {
                     Ok(())
                 } else {
                     Err(ScopeError::InvalidNetworkOrigin)
@@ -100,8 +102,7 @@ fn valid_network_origin(origin: &str, require_canonical_ipv6: bool) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
-    if origin.len() > 512
-        || !matches!(scheme, "http" | "https")
+    if !matches!(scheme, "http" | "https")
         || authority.is_empty()
         || authority.len() > 512
         || authority
