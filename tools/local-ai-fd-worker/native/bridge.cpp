@@ -16,6 +16,7 @@ constexpr int max_template_tokens = 64;
 constexpr int max_answer_tokens = 64;
 constexpr int context_tokens = 512;
 constexpr int invalid_request = -2;
+constexpr int output_too_large = -3;
 static_assert(max_question_tokens + max_template_tokens + max_answer_tokens <= context_tokens);
 
 // Single-turn, tool-free projection of the pinned Granite GGUF's embedded
@@ -126,13 +127,18 @@ int generate(llama_model *model, const char *prompt, int prompt_len,
     }
     int generated = 0;
     size_t answer_bytes = 0;
-    while (generated < max_answer_tokens) {
+    for (;;) {
         if (llama_process(context.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             return -1;
         }
         const llama_token token = llama_sampler_sample(sampler.get(), context.get(), -1);
         if (token == LLAMA_TOKEN_NULL || llama_vocab_is_eog(vocab, token)) {
             break;
+        }
+        // Sample once at the limit to distinguish a complete answer ending
+        // at exactly 64 tokens from an answer that would need more space.
+        if (generated == max_answer_tokens) {
+            return output_too_large;
         }
         char piece[256];
         const int bytes = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, false);

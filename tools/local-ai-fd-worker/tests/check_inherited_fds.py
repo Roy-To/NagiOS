@@ -124,8 +124,14 @@ def check_worker(worker, model, pin):
     if reserved != {"kind": "failed", "body": "invalid_request"}:
         raise ValueError("worker did not reject a reserved model token in question text")
 
+    long_answer = request(worker, model_fd, metadata.st_size,
+                          "Write the numbers from one to eighty in words, one per line.")
+    if long_answer != {"kind": "failed", "body": "output_too_large"}:
+        raise ValueError("worker did not reject an answer cut off by the token limit")
+
     return {"scope": "isolated_host", "rejected_bootstraps": rejected,
             "rejected_token_overflow": True, "rejected_reserved_token": True,
+            "rejected_truncated_answer": True,
             "answer_bytes": answer_bytes,
             "generated_tokens": generated_tokens, "model_sha256": pin["sha256"]}
 
