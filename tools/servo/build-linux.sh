@@ -2,14 +2,14 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe]" >&2
+    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe|fixed-page]" >&2
     exit 2
 }
 
 [[ $# == 2 || $# == 3 ]] || usage
 mode=${3:-shell}
 case "$mode" in
-    shell|embed-probe) ;;
+    shell|embed-probe|fixed-page) ;;
     *) usage ;;
 esac
 case "$2" in
@@ -69,7 +69,7 @@ source_dir=$(mktemp -d "$work/source.XXXXXXXX")
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 cd -- "$source_dir"
 cargo_command=(build --package servoshell --bin servoshell --no-default-features --features bundled)
-if [[ "$mode" == embed-probe ]]; then
+if [[ "$mode" != shell ]]; then
     probe="$tools_dir/../../user/nagi-servo-embed-probe"
     [[ ! -e nagi-servo-embed-probe ]]
     mkdir -p nagi-servo-embed-probe/src
@@ -100,9 +100,15 @@ if [[ "$mode" == embed-probe ]]; then
     git apply "$patch"
     rustup run "$SERVO_RUST" cargo metadata --locked --format-version 1 \
         --filter-platform "$target" > "$work/embed-metadata.json"
-    cargo_command=(test --package nagi-servo-embed-probe --package servo-net \
-        --package nagi-network-broker-contract --package nagi-servo-broker-fixture \
-        --lib --test contract --test bridge)
+    if [[ "$mode" == fixed-page ]]; then
+        mkdir -p nagi-servo-embed-probe/src/bin
+        cp -- "$probe/src/bin/nagi-servo-fixed-page.rs" nagi-servo-embed-probe/src/bin/
+        cargo_command=(build --package nagi-servo-embed-probe --bin nagi-servo-fixed-page)
+    else
+        cargo_command=(test --package nagi-servo-embed-probe --package servo-net \
+            --package nagi-network-broker-contract --package nagi-servo-broker-fixture \
+            --lib --test contract --test bridge)
+    fi
 fi
 actual_rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
 [[ "$actual_rust" == "$SERVO_RUST" ]] || { echo 'Servo Rust pin mismatch.' >&2; exit 1; }
@@ -140,6 +146,10 @@ wait "$cargo_pid" || { echo "Servo build failed. Build log: $log" >&2; exit 1; }
 if [[ "$mode" == embed-probe ]]; then
     cat "$log"
 else
+    binary=servoshell
+    if [[ "$mode" == fixed-page ]]; then
+        binary=nagi-servo-fixed-page
+    fi
     printf 'Servo %s (%s)\nBinary: %s\nBuild log: %s\n' "$SERVO_REV" "$target" \
-        "$CARGO_TARGET_DIR/$target/release/servoshell" "$log"
+        "$CARGO_TARGET_DIR/$target/release/$binary" "$log"
 fi
