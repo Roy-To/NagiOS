@@ -37,8 +37,10 @@ def verify_checkout(repo: Path, expected: str) -> None:
         raise SourceCheckoutError("development checkouts must be clean")
 
 
-def data_uuid(image: Path) -> str:
+def data_uuid(image: Path, original: os.stat_result, phase: str) -> str:
     with image.open("rb") as stream:
+        if not os.path.samestat(original, os.fstat(stream.fileno())):
+            raise ValueError(f"Data image was replaced {phase}")
         stream.seek(1024)
         header = stream.read(120)
     if len(header) != 120 or header[56:58] != b"\x53\xef":
@@ -166,9 +168,10 @@ def run_same_data(pair: SystemPair, output: Path, data: Path, original: os.stat_
         )
 
     def check_data(path, phase):
+        actual_uuid = data_uuid(path, original, phase)
         if not os.path.samestat(original, path.stat()):
             raise ValueError(f"Data image was replaced {phase}")
-        if data_uuid(path) != uuid:
+        if actual_uuid != uuid:
             raise ValueError(f"Data UUID differs from the signed selection {phase}")
 
     with retain_failure("initialize-a", "system-initialization-failed"):
