@@ -818,8 +818,12 @@ mod tests {
     #[test]
     fn pidfd_less_direct_child_cleanup_uses_the_shared_exact_reap_owner() {
         let mut reaper = Pid1ChildReaper::default();
-        let ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        let media = Arc::new(());
+        let retained = Arc::downgrade(&media);
+        let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        ticket.retain_resource(media);
         reaper.register(ticket.clone()).unwrap();
+        assert!(retained.upgrade().is_some());
         let mut kernel = FakeKernel::new([Ok(Some(45)), Ok(None)], [], [Ok(Some(status(125)))]);
 
         assert_eq!(reaper.drain(&mut kernel).unwrap(), 1);
@@ -828,6 +832,8 @@ mod tests {
             kernel.events,
             [Event::ObserveAny, Event::ReapExact(45), Event::ObserveAny]
         );
+        drop(ticket);
+        assert!(retained.upgrade().is_none());
     }
 
     #[derive(Default)]

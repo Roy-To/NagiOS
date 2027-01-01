@@ -1515,9 +1515,11 @@ enum ExecutablePayload<'a> {
     Bytes(&'a [u8]),
     #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
     #[allow(dead_code)] // Constructed when the development Session owner is connected.
-    DevelopmentServo(
-        &'a std::sync::Arc<linux_mount_prerequisites::development_servo::StagedServoExecutable>,
-    ),
+    DevelopmentServo {
+        worker:
+            &'a std::sync::Arc<linux_mount_prerequisites::development_servo::StagedServoExecutable>,
+        session: &'a std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1553,7 +1555,7 @@ impl<'a> ExecutablePayload<'a> {
         match self {
             Self::Bytes(bytes) => Some(bytes),
             #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
-            Self::DevelopmentServo(_) => None,
+            Self::DevelopmentServo { .. } => None,
         }
     }
 }
@@ -8644,7 +8646,10 @@ mod linux_x86_64_process {
         #[cfg(all(feature = "linux-home-app", linux_task24_initial_login_runtime))]
         storageless_session:
             Option<crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard>,
-        app_storage_revocation_sent: bool,
+        #[cfg(nagi_dev_servo_media)]
+        development_servo_session:
+            Option<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>>,
+        session_revocation_sent: bool,
         endpoint: Option<StdOwnedFd>,
         application_owner_channel: Option<C3ApplicationOwnerChannelHandoff>,
         fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
@@ -9164,18 +9169,24 @@ mod linux_x86_64_process {
                 );
             }
             #[cfg(nagi_dev_servo_media)]
-            let servo_worker = match &executable {
-                ExecutablePayload::DevelopmentServo(worker) => Some(*worker),
+            let servo = match executable {
+                ExecutablePayload::DevelopmentServo { worker, session } => Some((worker, session)),
                 ExecutablePayload::Bytes(_) => None,
             };
             #[cfg(nagi_dev_servo_media)]
             verify_development_servo_launch(
-                servo_worker.is_some(),
+                servo.is_some(),
                 execution_identity,
                 arguments,
                 endpoint_policy,
                 &filesystem_policy,
             )?;
+            #[cfg(nagi_dev_servo_media)]
+            if let Some((_, session)) = servo {
+                session
+                    .check_live()
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            }
 
             let local_ai = match &filesystem_policy {
                 ProcessFilesystemPolicy::LocalAiWorker(files) => Some(files),
@@ -9241,7 +9252,7 @@ mod linux_x86_64_process {
                     create_sealed_executable(&mut LinuxSealedExecutableOps, bytes),
                 )?,
                 #[cfg(nagi_dev_servo_media)]
-                ExecutablePayload::DevelopmentServo(worker) => process_prepare_stage(
+                ExecutablePayload::DevelopmentServo { worker, .. } => process_prepare_stage(
                     "process.duplicate_sealed_development_servo",
                     rustix::io::fcntl_dupfd_cloexec(worker.file(), 3)
                         .map(|fd| OwnedFd(std::os::fd::IntoRawFd::into_raw_fd(fd)))
@@ -9566,7 +9577,7 @@ mod linux_x86_64_process {
                             ticket.retain_resource(resources.clone());
                         }
                         #[cfg(nagi_dev_servo_media)]
-                        if let Some(worker) = servo_worker {
+                        if let Some((worker, _)) = servo {
                             ticket.retain_resource(worker.clone());
                         }
                         ticket
@@ -9636,7 +9647,9 @@ mod linux_x86_64_process {
                             linux_task24_initial_login_runtime
                         ))]
                         storageless_session: None,
-                        app_storage_revocation_sent: false,
+                        #[cfg(nagi_dev_servo_media)]
+                        development_servo_session: servo.map(|(_, session)| session.clone()),
+                        session_revocation_sent: false,
                         endpoint: None,
                         application_owner_channel: None,
                         fd_delegation_attestation: None,
@@ -9715,7 +9728,18 @@ mod linux_x86_64_process {
                     // a cleanup-only ticket before closing the gate so the
                     // single coordinator remains its only wait4 owner.
                     let ticket = ticket_reservation.bind_unverified(process_id);
+                    #[cfg(nagi_dev_servo_media)]
+                    let ticket = {
+                        let mut ticket = ticket;
+                        if let Some((worker, _)) = servo {
+                            ticket.retain_resource(worker.clone());
+                        }
+                        ticket
+                    };
                     let registration = reaper.register(ticket.clone());
+                    if registration.is_err() {
+                        reaper.retain_failed_ticket(ticket.clone());
+                    }
                     let termination = terminate_without_pidfd(process_id);
                     drop(gate_parent);
                     drop(gate_child);
@@ -9822,12 +9846,24 @@ mod linux_x86_64_process {
             &mut self,
             child: &mut ProcessHandle<Running, Self::Raw>,
         ) -> io::Result<SpawnedProcessPidfd> {
-            child
-                .raw
-                .spawned
-                .as_ref()
-                .ok_or_else(|| io::Error::other("running child has no clone3 pidfd"))?
-                .duplicate_for_authority()
+            let duplicate = || {
+                child
+                    .raw
+                    .spawned
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("running child has no clone3 pidfd"))?
+                    .duplicate_for_authority()
+            };
+            #[cfg(nagi_dev_servo_media)]
+            if let Some(session) = child.raw.development_servo_session.as_ref() {
+                if child.raw.session_revocation_sent {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                return session
+                    .with_live_session_effect(duplicate)
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            }
+            duplicate()
         }
 
         fn take_fd_delegation_restriction_attestation(
@@ -9863,6 +9899,13 @@ mod linux_x86_64_process {
             _registered: &RegisteredLaunch<LaunchRecord>,
             wait_budget: std::time::Duration,
         ) -> Result<std::time::Instant, ReleaseFailureReason> {
+            #[cfg(nagi_dev_servo_media)]
+            if let Some(session) = child.raw.development_servo_session.clone() {
+                // Only the nonblocking release byte is committed inside C1.
+                return session
+                    .with_live_session_effect(|| child.raw.write_release_gate(wait_budget))
+                    .map_err(|_| ReleaseFailureReason::Cancelled)?;
+            }
             child.raw.write_release_gate(wait_budget)
         }
 
@@ -9877,6 +9920,17 @@ mod linux_x86_64_process {
             ProcessHandle<Running, Self::Raw>,
             ReleaseFailure<ProcessHandle<ReleaseUncertain, Self::Raw>>,
         > {
+            #[cfg(nagi_dev_servo_media)]
+            let session = child.raw.development_servo_session.clone();
+            #[cfg(nagi_dev_servo_media)]
+            let mut cancelled_or_revoked = || {
+                cancelled()
+                    || session
+                        .as_ref()
+                        .is_some_and(|session| session.check_live().is_err())
+            };
+            #[cfg(nagi_dev_servo_media)]
+            let cancelled = &mut cancelled_or_revoked;
             match child.raw.wait_exec_ack(
                 child.process_id,
                 started,
@@ -9918,8 +9972,17 @@ mod linux_x86_64_process {
                 .is_some_and(|session| session.with_live_session_effect(|| ()).is_err());
             #[cfg(not(all(feature = "linux-home-app", linux_task24_initial_login_runtime)))]
             let storageless_session_ended = false;
-            if !child.raw.app_storage_revocation_sent
+            #[cfg(nagi_dev_servo_media)]
+            let development_servo_session_ended = child
+                .raw
+                .development_servo_session
+                .as_ref()
+                .is_some_and(|session| session.check_live().is_err());
+            #[cfg(not(nagi_dev_servo_media))]
+            let development_servo_session_ended = false;
+            if !child.raw.session_revocation_sent
                 && (storageless_session_ended
+                    || development_servo_session_ended
                     || child
                         .raw
                         .app_storage
@@ -9942,7 +10005,7 @@ mod linux_x86_64_process {
                         .is_some_and(|session| session.with_live_session_effect(|| ()).is_err()))
             {
                 self.terminate(child)?;
-                child.raw.app_storage_revocation_sent = true;
+                child.raw.session_revocation_sent = true;
             }
             let status = reap_tracked_child(&child.raw.reap)?;
             if status.is_some() {
