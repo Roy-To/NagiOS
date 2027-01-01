@@ -7,7 +7,9 @@
 use std::ops::Range;
 
 use nagi_ui::interaction::ComponentKind;
-use nagi_ui::text::{caret_window_by_advance, fit_prefix_by_advance, MessageKey};
+use nagi_ui::text::{
+    caret_window_by_advance, fit_prefix_by_advance, fit_suffix_by_advance, MessageKey,
+};
 use nagi_ui::{
     color, role_for_component, AccessibleNode, AccessibleState, ColorRole, KeyboardOperation,
     ThemeMode,
@@ -82,7 +84,7 @@ pub(crate) fn draw_local_ai(
     canvas.text(
         MARGIN + 4,
         43,
-        fitting_end(prompt, room - 8),
+        fit_suffix_by_advance(prompt, room - 8, |character| glyph(character).advance),
         ColorRole::TextPrimary,
     );
     let start = 66;
