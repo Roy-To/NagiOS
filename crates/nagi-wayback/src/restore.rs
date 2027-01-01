@@ -246,9 +246,9 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
                 });
             }
         };
-        if manifest.id != current_id {
+        if &manifest.id != snapshot_id {
             return Err(PlanBlocker::InvalidSnapshotManifest {
-                snapshot_id: current_id.clone(),
+                snapshot_id: snapshot_id.clone(),
                 reason: "manifest id does not match requested id".into(),
             });
         }
