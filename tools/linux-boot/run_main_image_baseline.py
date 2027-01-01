@@ -105,8 +105,12 @@ class WorkloadArchive:
 
 def with_workload(bundle, worker, output, extra_files=(), *, expected_cpio=None):
     output.mkdir(mode=0o700)
-    for name in ("kernel.bzImage", "system.raw", "data-template.raw"):
-        (output / name).symlink_to(bundle / name)
+    # QEMU opens the kernel and System after preflight. Pin the verified bytes
+    # into the private run bundle so a later source-path replacement cannot
+    # change what the guest actually boots.
+    for name in ("kernel.bzImage", "system.raw"):
+        shutil.copyfile(bundle / name, output / name)
+    (output / "data-template.raw").symlink_to(bundle / "data-template.raw")
     cpio = (bundle / "initramfs.cpio").read_bytes()
     if expected_cpio is not None and hashlib.sha256(cpio).hexdigest() != expected_cpio:
         raise ValueError("source initramfs changed after bundle verification")

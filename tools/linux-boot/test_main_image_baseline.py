@@ -10,7 +10,7 @@ from boot_acceptance import _parse_newc_records
 from build_main_image import newc
 from run_main_image_baseline import (
     BUNDLE_FILES, Baseline, TimedGuest, WorkloadArchive, assess, desktop_publications, load_window, run,
-    healthy_serial, verify_bundle, with_workload,
+    healthy_serial, sha256_file, verify_bundle, with_workload,
 )
 from run_main_image_flow import DESKTOP_READY, REGISTRATION_READY, FlowError
 
@@ -260,6 +260,9 @@ class BaselineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "initramfs.cpio").write_bytes(newc([("init", 0o100755, b"product")], {}))
+            (root / "kernel.bzImage").write_bytes(b"kernel")
+            (root / "system.raw").write_bytes(b"system")
+            (root / "data-template.raw").write_bytes(b"data")
             worker = root / "worker"
             worker.write_bytes(b"synthetic")
             assembled = with_workload(root, worker, root / "wrapped")
@@ -864,3 +867,39 @@ class BaselineTest(unittest.TestCase):
             (bundle / "system.raw").write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 verify_bundle(bundle, source)
+
+    def test_verified_kernel_and_system_are_pinned_against_source_path_changes(self):
+        source = "1" * 40
+        content = {
+            "kernel.bzImage": b"verified kernel",
+            "initramfs.cpio": newc([("init", 0o100755, b"product")], {}),
+            "system.raw": b"verified system",
+            "data-template.raw": b"verified data template",
+        }
+        artifacts = {name: hashlib.sha256(data).hexdigest() for name, data in content.items()}
+        artifacts["init"] = hashlib.sha256(b"product").hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            for name, data in content.items():
+                (bundle / name).write_bytes(data)
+            (bundle / "build.json").write_text(json.dumps(dict(artifacts, source=source)))
+            worker = root / "worker"
+            worker.write_bytes(b"synthetic workload")
+
+            verified = verify_bundle(bundle, source)
+            assembled = with_workload(
+                bundle, worker, root / "private-bundle", expected_cpio=verified["initramfs.cpio"],
+            )
+            self.assertEqual(assembled.workload_sha256, hashlib.sha256(worker.read_bytes()).hexdigest())
+            pinned = root / "private-bundle"
+            for name in ("kernel.bzImage", "system.raw"):
+                self.assertFalse((pinned / name).is_symlink())
+                self.assertEqual(sha256_file(pinned / name), verified[name])
+
+            (bundle / "kernel.bzImage").write_bytes(b"changed kernel after preflight")
+            (bundle / "system.raw").write_bytes(b"changed system after preflight")
+            for name in ("kernel.bzImage", "system.raw"):
+                self.assertEqual(sha256_file(pinned / name), verified[name])
