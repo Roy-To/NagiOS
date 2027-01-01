@@ -2,7 +2,7 @@
 
 ## Goal
 
-We want Nagi OS and its project materials to become usable by people with
+We want Minagi and its project materials to become usable by people with
 different abilities, input methods, languages, and assistive technologies.
 Accessibility barriers are valid bugs or improvement proposals and should be
 described without requiring someone to disclose a diagnosis or other personal
@@ -14,37 +14,34 @@ by [docs/product-decisions/OPERATING_RULES.md][operating-rules].
 
 ## Current scope and documented evidence
 
-This statement was checked against the repository documentation on 2026-11-15.
+This section was checked against the repository and the published releases on
+2027-01-02.
 
-- The current Nagi OS 0.1 Developer Preview reference target is QEMU x86-64
-  with UEFI/OVMF, q35, four virtual CPUs, and 8 GiB of RAM. Physical-PC support
-  is not a 0.1 completion requirement. This describes the documented
-  development target, not an accessibility certification.
-- The project documents ordinary GUI, keyboard, and pointer interaction as
-  important. The [M29 workstream][m29] remains `PARTIAL` and records QEMU
-  acceptance for a narrow, fixed Desktop and Settings surface: Tab focus,
-  Enter/Space activation,
-  Settings locale controls with Tab/arrow/Enter/Space/Escape input, a visible
-  focus ring, a localized selection cue, and mouse input.
-- This is not complete keyboard-only support. The M29 workstream says the rest
-  of the Desktop lacks keyboard focus support and that there is no system-wide
-  focus service or accessibility tree. Assistive-technology acceptance remains
-  unverified.
-- English and Japanese are documented as equal first-class user languages. The
-  README records a Japanese text path and a QEMU setting-selection/restart
-  check, while complete translation and accessibility acceptance remain open.
-- [DEC-042][dec-042] and [DEC-043][dec-043] confirm the product direction of a
-  Linux kernel with a Nagi-owned userland. This direction does not mean the
-  current 0.1 implementation has migrated or establish accessibility behavior
-  for a future Linux-based target. The exact UI backend and target acceptance
-  remain subject to their owning specifications and decisions.
+- The published Minagi 0.1.0 and 0.1.1 Developer Previews target x86-64 QEMU
+  with q35, four virtual CPUs and 8 GiB of RAM. QEMU boots the Linux kernel
+  directly. Physical PCs and other virtual machines are not claimed. See the
+  [0.1 guide][release-guide].
+- In those releases, you move between apps in the desktop launcher with Tab or
+  the up and down arrow keys, and open an app with Enter or Space. Apps open
+  one at a time. See the [known limitations (Japanese)][known-limitations].
+- You choose English or Japanese for the display during initial setup. The
+  releases cannot save a later language or theme change in Settings, and
+  Japanese IME input is unavailable.
+- On `main`, host tests check that Desktop and Files draw the same focus ring
+  in light and dark themes, and that representative Home and Search elements
+  expose a role and a name. An automated QEMU test of a development image moves
+  the desktop focus and opens each app with Tab and Enter only, in English and
+  Japanese. These results are recorded in the
+  [0.2 acceptance audit (Japanese)][audit] (items M07.01, M07.02, M07.04 and
+  M28.11). They are not 0.2 release acceptance, and they do not show that
+  assistive technology can read the interface.
 
 The repository has not published a complete accessibility audit. The
 following areas are unverified unless an owning acceptance document says
 otherwise: screen-reader names, roles, and announcements; keyboard-only
 navigation and focus order across the full interface; text scaling and contrast
 modes; reduced motion; captions or text alternatives for audio; and
-accessibility behavior on physical hardware or a future Linux-based target.
+accessibility behavior on physical hardware.
 Please treat unverified behavior as unknown rather than supported.
 
 ## Report a barrier
@@ -70,9 +67,9 @@ workstream ownership; a proposal is not an accepted feature until it is
 reviewed and recorded through the normal decision process.
 
 [operating-rules]: docs/product-decisions/OPERATING_RULES.md
-[m29]: docs/workstreams/NagiOS_M29_Developer_Preview_Polish_Workstream.md
-[dec-042]: docs/product-decisions/DEC-042-linux-kernel-transition.md
-[dec-043]: docs/product-decisions/DEC-043-nagi-userland-independent-os.md
+[release-guide]: docs/releases/linux-0.1-preview.en.md
+[known-limitations]: docs/developer-preview/known-limitations.md
+[audit]: docs/0.2/ACCEPTANCE_AUDIT_20261223.md
 [issue-chooser]: https://github.com/Roy-To/NagiOS/issues/new/choose
 [code-of-conduct]: CODE_OF_CONDUCT.md
 [security]: SECURITY.md

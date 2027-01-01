@@ -56,8 +56,9 @@ assignment to the directory printed on first boot, for example
 `state='./minagi-state.ACTUAL_ID'`, and omit the `cp data-template.raw …` line.
 Attach each Data copy to only one guest at a time.
 
-This preview targets x86-64 QEMU. Japanese IME input and saving Settings
-preferences are unavailable. See the [release notes and known limitations](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1)
+This preview targets x86-64 QEMU. Japanese IME input, saving Settings
+preferences, and changing the password are unavailable. See the
+[release notes and known limitations](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1)
 for the full test scope and limits.
 
 ## What you can try
@@ -69,12 +70,29 @@ for the full test scope and limits.
 
 ![Minagi 0.1.1 in QEMU, with Calendar, Notes, Settings and Files on the desktop](assets/readme/minagi-0.1.1-desktop.png)
 
-## Plans for Minagi 0.2
+## Minagi 0.2 is in development
 
-Planned work includes the Albert browser, local AI, voice, semantic search, and
-A/B boot and recovery. The [roadmap](ROADMAP.md) describes the target scope.
-The [implementation status](docs/implementation_status.md) records what has
-been tested.
+Minagi 0.2 has not been released, and no 0.2 milestone has passed release
+acceptance. The `main` branch holds 0.2 work in progress. Automated QEMU tests
+boot development images built from `main` with a throwaway test key and
+development settings, so their results are not release acceptance. The
+[0.2 acceptance audit (Japanese)](docs/0.2/ACCEPTANCE_AUDIT_20261223.md)
+checks each acceptance item against `main` and shows which items have test
+evidence and which are still open.
+
+The 0.2 release scope includes:
+
+- Wayland-based display and Japanese text input.
+- The Albert browser and the Terminal app.
+- Local AI with a Granite model, and search across apps.
+- Updated Files and Notes, Activity and Wayback, and Home and Search.
+- Installing and updating apps, and recovering from a failed update.
+
+Voice is outside the 0.2 scope. Notifications, the SDK, and the Writer, Sheets
+and Slides apps are candidates that will be decided later. An
+agent that acts across apps, personal memory, and natural-language automation
+are planned for 0.3 and are not part of 0.2. The [roadmap](ROADMAP.md)
+describes the scope of each version.
 
 ## Developing Minagi
 

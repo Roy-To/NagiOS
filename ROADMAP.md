@@ -1,9 +1,10 @@
 # Minagi Roadmap
 
 This roadmap describes target scope, not a release schedule or a claim that a
-feature is present. Acceptance results are recorded in
-[`docs/implementation_status.md`](docs/implementation_status.md) and the owning
-workstream documents.
+feature is present. Each release's notes and acceptance record describe what
+that release was tested to do. For 0.2, the
+[acceptance audit (Japanese)](docs/0.2/ACCEPTANCE_AUDIT_20261223.md) checks
+each acceptance item against `main`.
 
 Minagi is a Nagi-owned userland running on the Linux kernel
 ([DEC-123](docs/product-decisions/DEC-123-kernel-unification-and-linux-0.1.md)).
@@ -29,8 +30,15 @@ configuration. The milestone boundaries and names below are provisional (DEC-123
 | L12 | Release artifacts: QEMU image, checksums, source revision and build manifest, notices, reproducibility evidence, and documentation. | The x86-64 QEMU guide covers the split boot files and checksum verification. |
 
 The L7–L11 observations above refer to signed candidate `712d904b` in QEMU.
-They cover the tested workflows only. In 0.1.1 we plan to investigate a single
-sign-out issue that did not recur in subsequent tests.
+They cover the tested workflows only.
+
+We published the Linux 0.1 Developer Preview as
+[v0.1.0](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.0) on 2026-12-14
+and [v0.1.1](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1) on
+2026-12-16, both as GitHub pre-releases. The v0.1.1 release notes list the
+fixes, the QEMU checks, the measured startup and response times, and the
+limits carried over from 0.1. A sign-out issue seen once during 0.1 testing
+did not recur in the 0.1.1 checks. Its cause is still unknown.
 
 The 0.1 scope is intentionally narrow. A `PARTIAL` result or a host-only test
 does not satisfy guest acceptance. Performance targets follow
@@ -45,12 +53,44 @@ its `BOOT.md` instructions and the limits of the QEMU results.
 
 ## Later versions
 
-- **0.2:** Albert browser, local AI runtime, voice, semantic search, A/B boot and
-  recovery. Activation requires the Linux 0.1 Developer Preview to be published
-  (DEC-123).
-- **0.3:** Personal Agent.
-- **0.4 and later:** see the [product decisions](docs/product-decisions/README.md)
-  and their roadmaps.
+### 0.2 (in development)
+
+The [M00 approval](docs/0.2/M00_WORKSTREAM_CHECKPOINTS.md) started the 0.2
+work lanes on 2026-12-17, with `main` as the integration branch. No 0.2 release exists
+yet, and no 0.2 milestone has passed release acceptance. The release scope
+includes:
+
+- OS foundations: identity and permissions, service IPC, settings,
+  localization, a UI design system, diagnostics and test platforms.
+- Wayland-based display and Japanese text input.
+- The Albert browser and the
+  [Terminal app](docs/product-decisions/DEC-130-terminal-0.2-scope.md).
+- Local AI with a model runtime and a Granite model, and search across apps.
+- Updated Files and Notes, Activity and Wayback, and Home and Search.
+- Installing and updating apps, and recovering from a failed update.
+
+Voice is outside the 0.2 scope
+([DEC-133](docs/product-decisions/DEC-133-audio-0.2-scope.md)).
+Notifications, the SDK, and the Writer, Sheets and Slides apps are conditional
+candidates that will be decided after the earlier stages. The
+[Linux acceptance crosswalk](docs/Nagi_OS_0.2_Linux_Acceptance_Crosswalk.md)
+lists the acceptance items for each milestone.
+
+### 0.3 (planned)
+
+0.3 is planned as the Agentic System release: an agent runtime, personal
+memory and a personal profile, actions that span several apps,
+natural-language automation, and agent actions that can be undone with
+Wayback. See §28 and §40 of the
+[0.2 specification](docs/Nagi_OS_0.2_Codex_Implementation_Spec.md#28-03-boundary)
+and the [0.3 architecture roadmap](docs/product-decisions/roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md).
+None of these are 0.2 features. 0.2 only provides the public contracts that
+0.3 is planned to build on.
+
+### 0.4 and later
+
+See the [product decisions](docs/product-decisions/README.md) and their
+roadmaps.
 
 See the [staged release and acceptance decision](docs/product-decisions/DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md#1212-リリース受入基準-b案2026-11-25)
 for the relationship between release order, authorized parallel development,

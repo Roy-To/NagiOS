@@ -1,31 +1,36 @@
-# Nagi OS 0.1 Developer Preview — Release Notes
+# Minagi release notes
 
-This is a release-preparation draft for the QEMU x86-64 Developer Preview. It
-is not a release announcement or a claim that Nagi OS 0.1 is release-ready.
+Each release on [GitHub Releases](https://github.com/Roy-To/NagiOS/releases)
+has its own notes in English and Japanese, attached as `RELEASE-NOTES.en.md`
+and `RELEASE-NOTES.ja.md`. Those notes and the release's `acceptance.json`
+describe what that release was tested to do. A command, package or library in
+the source tree does not mean that a feature works in a release.
 
-## Read the acceptance state
+## Published releases
 
-The accepted scope and known limitations belong to the implementation status
-and milestone workstreams for the exact source revision being reviewed. Do not
-infer that a feature is complete from a command, package, or library existing
-in the source tree. Integrity checks in `release-manifest.json` and
-`SHA256SUMS` establish file consistency only; they do not establish guest
-acceptance.
+| Release | Published | Type | Notes |
+| --- | --- | --- | --- |
+| [v0.1.1](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.1) | 2026-12-16 | Developer Preview (pre-release) | Fixes reopening Notes data saved at the maximum size, adds sign-out diagnostics, and measures startup and response times in QEMU. |
+| [v0.1.0](https://github.com/Roy-To/NagiOS/releases/tag/v0.1.0) | 2026-12-14 | Developer Preview (pre-release) | First Linux preview: the desktop with Notes, Files, Settings and Calendar. |
 
-## Reference target
+Both releases target x86-64 QEMU. QEMU boots `kernel.bzImage` and
+`initramfs.cpio` directly, with a read-only System disk and a separate Data
+disk. There is no qcow2 image, and the package includes no QEMU or firmware.
+The [0.1 guide in English](docs/releases/linux-0.1-preview.en.md) and
+[in Japanese](docs/releases/linux-0.1-preview.ja.md) describe the package,
+and the [release verification guide](docs/developer-preview/release-verification.md)
+describes the checksum and signature checks.
 
-The intended reference machine is QEMU x86-64 with UEFI/OVMF, q35, four vCPUs,
-8 GiB RAM, and the configured 64 GiB disk. The expected image name is
-`Nagi-OS-0.1-devpreview.qcow2`. The image, guest boot, and M30 acceptance must
-be independently verified before a binary release is announced.
+## Minagi 0.2
 
-## Distribution status
+Minagi 0.2 has not been released. See the [roadmap](ROADMAP.md) for its scope
+and the [0.2 acceptance audit (Japanese)](docs/0.2/ACCEPTANCE_AUDIT_20261223.md)
+for which acceptance items have evidence on `main`.
 
-The maintainer's original Nagi OS source in [LICENSE_SCOPE.md](LICENSE_SCOPE.md)
-is licensed under [MPL-2.0](LICENSE), subject to that notice's explicit scope
-and preserved prior/third-party grants. This is not clearance for a complete
-source bundle or executable image. The embedded glyph file, media/model rights,
-upstream notices and target-specific dependency reviews remain open where
-identified in the [scope review](docs/oss/mpl-2.0-scope-review.md).
-Do not redistribute affected material or announce a binary release until the
-applicable rights, notice obligations and release acceptance are satisfied.
+## Licensing
+
+The Minagi source license applies only to the source scope in
+[LICENSE_SCOPE.md](LICENSE_SCOPE.md). Third-party components and assets keep
+their own terms. See the [third-party notices](THIRD_PARTY_NOTICES.md) and the
+[scope review](docs/oss/mpl-2.0-scope-review.md), and check the rights for any
+image or other artifact you intend to redistribute.
