@@ -171,3 +171,20 @@ fn a_title_and_a_date_are_corrected_in_the_middle_and_saved() {
     );
     assert_eq!(owner.writes, 1);
 }
+
+#[test]
+fn a_narrow_field_keeps_the_character_before_an_unfittable_glyph() {
+    let budget = text_width("b");
+    assert!(text_width("検") > budget);
+    let width = u16::try_from(EDITOR_VALUE_X + 12 + budget).unwrap();
+    let frame = draw((width, 200), &with_title("ab検", 1));
+    let (x, y) = caret(&frame).unwrap();
+    assert_eq!(x, EDITOR_VALUE_X + budget);
+    assert!(readable_at(
+        &without_caret(frame),
+        "b",
+        rgba(ColorRole::TextPrimary),
+        EDITOR_VALUE_X,
+        y + 1,
+    ));
+}
