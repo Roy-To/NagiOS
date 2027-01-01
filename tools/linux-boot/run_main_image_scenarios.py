@@ -1558,6 +1558,7 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
     if remaining != 0:
         raise DataError("Data did not reach zero free blocks")
     s.steps.append({"step": "Data filled from outside", "screen": None})
+    before_recovery: DataView
     for attempt, name, check in ((1, "with Data full", "starts with Data full"),
                                  (2, "after space was freed", "starts again after space is freed")):
         if attempt == 2:
@@ -1568,6 +1569,8 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
             s.info["Data free blocks after cleanup"] = remaining
             if remaining <= 0:
                 raise DataError("Data still has no free blocks after cleanup")
+            before_recovery = read_data(s.data)
+            repaired += before_recovery.repairs
             s.steps.append({"step": "space freed from outside", "screen": None})
         guest = s.boot()
         try:
@@ -1575,6 +1578,9 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
             if started:
                 guest.keys("ret")
                 s.shot(guest, f"notes-{attempt}", f"Notes after the start {name}")
+                if attempt == 2:
+                    s.note(guest, "after cleanup", "saved again")
+                    s.shot(guest, "notes-saved-again", "note saved after space was freed")
         finally:
             guest.stop()
         checks[check] = started
@@ -1585,6 +1591,15 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
     checks["earlier note still on Data"] = (
         kept is not None and kept.body == "kept body" and not kept.deleted)
     checks["earlier item still on Data"] = "kept-item" in view.files
+    if checks["starts again after space is freed"]:
+        saved = [(object_id, note) for object_id, note in view.notes.items()
+                 if note.title == "after cleanup"]
+        checks["saving works again after space is freed"] = (
+            not any(note.title == "after cleanup" for note in before_recovery.notes.values())
+            and len(saved) == 1
+            and all(object_id not in before_recovery.notes and note.body == "saved again"
+                    and not note.deleted for object_id, note in saved)
+        )
     s.info["e2fsck repairs"] = repaired
     checks["no file system damage"] = not repaired
     return checks

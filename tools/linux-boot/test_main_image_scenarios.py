@@ -838,7 +838,7 @@ class FilesManifestTests(unittest.TestCase):
 class ScenarioEvidenceTests(unittest.TestCase):
     def test_full_start_refuses_replacement_data_before_host_disk_operations(self):
         for replaced_after, expected_operations in enumerate((
-            (0, 0, 0), (1, 0, 0), (1, 1, 0),
+            (0, 0, 0), (1, 0, 0), (1, 1, 1),
         ), start=1):
             with (self.subTest(replaced_after=replaced_after),
                   tempfile.TemporaryDirectory() as directory):
@@ -887,7 +887,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
                         self.assertTrue(checks["starts with Data full"])
                         self.assertTrue(checks["starts again after space is freed"])
                         self.assertEqual(scenario.info["Data free blocks after cleanup"], 1)
-                        readback.assert_called_once_with(scenario.data)
+                        self.assertEqual(readback.call_args_list, [call(scenario.data)] * 2)
                     else:
                         with self.assertRaisesRegex(scenarios.DataError, error):
                             scenarios.data_full_start(scenario)
@@ -895,6 +895,31 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 self.assertEqual(scenario.boot.call_count, expected_boots)
                 self.assertEqual(scenario.try_start.call_count, expected_boots - 1)
                 self.assertEqual(scenario.boot.return_value.stop.call_count, expected_boots)
+
+    def test_full_start_requires_a_fresh_note_after_space_is_freed(self):
+        saved = Note("after cleanup", "saved again", False, 1)
+        for started, before, after, expected in (
+            (True, {}, {"new": saved}, True),
+            (True, {}, {}, False),
+            (True, {"old": saved}, {"old": saved}, False),
+            (True, {"old": Note("earlier", "kept", False, 1)}, {"old": saved}, False),
+            (True, {}, {"new": saved, "duplicate": saved}, False),
+            (False, {}, {"new": saved}, None),
+        ):
+            with self.subTest(started=started, before=before, after=after):
+                scenario = Mock(steps=[], info={})
+                first, full, recovered = Mock(), Mock(), Mock()
+                scenario.boot.side_effect = [first, full, recovered]
+                scenario.try_start.side_effect = [False, started]
+                with (patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "free_blocks", side_effect=(0, 1)),
+                      patch.object(scenarios, "read_data", side_effect=(
+                          DataView(notes=before), DataView(notes=after)))):
+                    checks = scenarios.data_full_start(scenario)
+                self.assertIs(checks.get("saving works again after space is freed"), expected)
+                recovery_save = call(recovered, "after cleanup", "saved again")
+                self.assertEqual(scenario.note.call_args_list.count(recovery_save), int(started))
 
     def test_files_move_requires_the_same_inode(self):
         source = "z-m23-source"
