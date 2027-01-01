@@ -203,6 +203,36 @@ impl Task24C3DataJournalDirectory {
         Self::open_product_scope(root, service_id, marker_bytes, trial)
     }
 
+    /// C1 and C3 must reopen together under the selected trial. The C1
+    /// account verifier still uses the account path signed for the Data root.
+    #[cfg(any(nagi_dev_ab_identity, test))]
+    pub(super) fn open_development_c1_store(
+        &self,
+        mode: &JournalMode,
+    ) -> io::Result<nagi_identity_session::LinuxIdentitySnapshotStore> {
+        use nagi_identity_session::LinuxIdentitySnapshotStore;
+
+        let root = &self
+            .product_bootstrap
+            .as_ref()
+            .ok_or_else(|| invalid_marker("development Identity attempt root is missing"))?
+            .data_root;
+        const SNAPSHOTS: &str = "c1-snapshots";
+        if *mode == JournalMode::Trial {
+            match mkdirat(root.as_fd(), SNAPSHOTS, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            root.sync_all()?;
+        }
+        let directory = root.retain_identity_snapshot_directory(Path::new(SNAPSHOTS))?;
+        let store = match mode {
+            JournalMode::Trial => LinuxIdentitySnapshotStore::open(directory),
+            JournalMode::Confirmed => LinuxIdentitySnapshotStore::reopen_recovery_store(directory),
+        };
+        store.map_err(|error| io::Error::other(format!("development C1 store rejected: {error:?}")))
+    }
+
     fn open_product_scope(
         root: SelectedDataRoot,
         service_id: &str,
@@ -1069,13 +1099,17 @@ mod tests {
     #[test]
     fn development_ab_uses_only_the_selected_journal_and_confirmation_cannot_bootstrap() {
         use super::super::linux_init_c3_system_service_owner::LinuxC3SystemServiceSlotOwner;
-        use super::super::linux_mount_prerequisites::development_ab_selection::read_for_system;
+        use super::super::linux_mount_prerequisites::development_ab_selection::{
+            read_for_system, JournalMode,
+        };
 
         let service_id = "nagi.identity.fixture.initial";
         let directory = TestDirectory::new();
         assert_eq!(unsafe { libc::geteuid() }, 0, "fixture requires PID-1 root");
         let data = product_boot_volume(&directory);
         let a = Task24C3DataJournalDirectory::open_product(&data, service_id).unwrap();
+        let (_, signed_snapshots) = data.verified_identity_paths().unwrap();
+        fs::create_dir_all(directory.path().join(signed_snapshots)).unwrap();
         let a_marker = directory
             .path()
             .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME);
@@ -1113,6 +1147,23 @@ mod tests {
         )
         .unwrap();
         b.finish_product_bootstrap_after_journal_open().unwrap();
+        assert!(b
+            .open_development_c1_store(&JournalMode::Confirmed)
+            .is_err());
+        let trial_snapshots = scope.join("c1-snapshots");
+        assert!(!trial_snapshots.exists());
+        drop(b.open_development_c1_store(&JournalMode::Trial).unwrap());
+        assert!(trial_snapshots.is_dir());
+        assert!(b
+            .open_development_c1_store(&JournalMode::Confirmed)
+            .is_err());
+        assert_eq!(
+            fs::read_dir(directory.path().join(signed_snapshots))
+                .unwrap()
+                .count(),
+            0,
+            "trial C1 must never open the shared snapshot store",
+        );
         drop(owner);
         drop(b);
 
@@ -1120,6 +1171,9 @@ mod tests {
             Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &confirmed)
                 .unwrap();
         assert!(reopened.product_first_provision_authorization().is_none());
+        assert!(reopened
+            .open_development_c1_store(&JournalMode::Confirmed)
+            .is_err());
         LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
             service_id,
             reopened.journal_path(),

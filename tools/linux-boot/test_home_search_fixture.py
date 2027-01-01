@@ -666,12 +666,10 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                 call("f8"), call("tab"), call("ret"), call("tab"),
                 call("f7"), call("tab"), call("ret"), call("tab"),
                 call("f7"), call("tab"), call("ret"), call("tab"),
-                call("esc"), call("esc"), call("tab"),
+                call("esc"), call("esc"), call("tab"), call("ret"), call("tab"),
             ])
-            self.assertEqual(guest.move_pointer.call_args_list, [call(56, 139)] * 10 + [
-                call(281, 10), call(56, 139),
-            ])
-            self.assertEqual(guest.click_pointer.call_args_list, [call()] * 12)
+            self.assertEqual(guest.move_pointer.call_args_list, [call(56, 139)] * 11)
+            self.assertEqual(guest.click_pointer.call_args_list, [call()] * 11)
             self.assertEqual(guest.type.call_args_list, [
                 call(DIRECTORY), call(DIRECTORY), call("crosscheck.txt"), *([call("crosscheck")] * 11),
             ])
@@ -696,9 +694,17 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                 "home-notes-revoked-launcher", "home-notes-revoked-reopened", "home-notes-revoked-results",
                 "home-notes-restored-consent", "home-notes-restored-confirm",
                 "home-notes-restored-launcher", "home-notes-restored-reopened", "home-notes-restored-results",
-                "home-signout-launcher", "home-signed-out",
+                "home-signout-launcher", "home-signout-focused", "home-signed-out",
                 "home-relogin-launcher", "home-relogin-reopened", "home-relogin-results",
             ])
+            signout_focused = next(args.kwargs["expected_frame"]
+                                   for args in scenario.shot.call_args_list
+                                   if args.args[1] == "home-signout-focused")
+            focus_samples = ((244, 1, (0, 116, 108)), (317, 18, (0, 116, 108)))
+            self.assertTrue(signout_focused(self.launcher_frame(focus_samples)))
+            self.assertFalse(signout_focused(self.launcher_frame()))
+            self.assertFalse(signout_focused(self.launcher_frame(focus_samples[:1])))
+            self.assertFalse(signout_focused(self.launcher_frame((*focus_samples, (91, 112, (0, 0, 0))))))
             witnesses = {args.args[1]: args.kwargs["expected_frame"]
                          for args in scenario.shot.call_args_list if args.args[1].endswith("-consent")}
             notes = self.permission_frame("Let Home search note titles?")
@@ -759,15 +765,20 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                         paint(28 + index * 7 + column, 49 + row, (25, 37, 43))
         return b"P6\n320 200\n255\n" + pixels
 
+    @staticmethod
+    def launcher_frame(additional_pixels=()):
+        pixels = bytearray(320 * 200 * 3)
+        for x, y, color in ((91, 112, (8, 119, 110)), (197, 32, (8, 119, 110)),
+                            (0, 195, (243, 247, 247)), (319, 195, (243, 247, 247)),
+                            *additional_pixels):
+            position = (y * 320 + x) * 3
+            pixels[position:position + 3] = bytes(color)
+        return b"P6\n320 200\n255\n" + pixels
+
     def test_home_search_does_not_publish_a_matching_frame_after_guest_exit(self):
         from run_main_image_scenarios import Scenario, exercise_home_search_prompt_targets
 
-        pixels = bytearray(320 * 200 * 3)
-        for x, y, color in ((91, 112, (8, 119, 110)), (197, 32, (8, 119, 110)),
-                            (0, 195, (243, 247, 247)), (319, 195, (243, 247, 247))):
-            position = (y * 320 + x) * 3
-            pixels[position:position + 3] = bytes(color)
-        frame = b"P6\n320 200\n255\n" + pixels
+        frame = self.launcher_frame()
         guest = Mock()
         guest.lines.return_value = []
         guest.process.poll.side_effect = [None, 1]
@@ -799,8 +810,8 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
             ("launcher hover", None, 1, 1, 0),
             ("opened Home frame", "home-open", None, 1, 1),
             ("sign out launcher frame", "home-signout-launcher", None, 10, 10),
-            ("sign out hover", None, 11, 11, 10),
-            ("signed out frame", "home-signed-out", None, 11, 11),
+            ("sign out focused frame", "home-signout-focused", None, 10, 10),
+            ("signed out frame", "home-signed-out", None, 10, 10),
         ):
             for reason in ("OOM", "exited"):
                 with self.subTest(stage=stage, reason=reason):
@@ -833,6 +844,8 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                     self.assertEqual(guest.move_pointer.call_count, expected_moves)
                     self.assertEqual(guest.click_pointer.call_count, expected_clicks)
                     scenario.unlock.assert_not_called()
+                    if shot_name == "home-signout-focused":
+                        self.assertEqual(guest.keys.call_args_list[-3:], [call("esc"), call("esc"), call("tab")])
                     if expected_moves < 10:
                         guest.type.assert_not_called()
 

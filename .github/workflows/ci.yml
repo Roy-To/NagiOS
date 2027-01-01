@@ -308,6 +308,7 @@ jobs:
             owner_scoped_folder_creation_assigns_durable_id_before_read_permission
             owner_scoped_search_filters_denied_matches_without_indexing_payload
             owner_scoped_home_folder_opens_only_the_verified_directory
+            owner_scoped_home_folder_lists_both_directions_with_one_identity
             owner_scoped_durable_search_does_not_substitute_a_same_name_replacement
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
             owner_scoped_restore_to_root_rechecks_the_fallback_destination

@@ -137,6 +137,17 @@ receipt from trial B leaves the durable confirmation pointing at A. A
 retry uses a different journal attempt and can never consume readiness
 from the previous boot.
 
+C1's durable recovery state must use the same attempt scope as C3. The
+development runner stops A without a guest shutdown, so C1's durable
+runtime operation can remain active. A new C3 trial journal has no
+terminal evidence for that operation. Reusing the shared C1 snapshot
+store in that trial therefore blocks a new recovery intent. Keep the
+development C1 snapshot store beneath its paired C3 attempt root. The
+trial may initialize that store, while confirmed B must reopen an
+existing store with a recovery record. Account verification still uses
+the signed Data path. This synthetic trial does not migrate product
+Identity snapshots between attempts.
+
 The implementation still needs the guest handoff and fault tests for
 interruption immediately before and after confirmation, stale attempt
 receipts, a missing or unreadable B journal, and reopening the confirmed
