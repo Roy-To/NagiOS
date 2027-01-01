@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import errno
 import os
 import secrets
 import shutil
 import stat
+import sys
 from pathlib import Path
 from typing import Iterator
 
@@ -34,8 +36,86 @@ def _supports_fd_relative_paths() -> bool:
     return all(function in os.supports_dir_fd for function in (os.open, os.rename, os.stat, os.rmdir))
 
 
-def _rename_entry(source, destination, *, src_dir_fd=None, dst_dir_fd=None) -> None:
-    os.rename(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+def _supports_noreplace_rename() -> bool:
+    libc = ctypes.CDLL(None)
+    if sys.platform == "darwin":
+        return hasattr(libc, "renameatx_np")
+    if sys.platform.startswith("linux"):
+        return hasattr(libc, "renameat2")
+    return False
+
+
+def _rename_entry_noreplace(source, destination, *, src_dir_fd, dst_dir_fd) -> None:
+    """Atomically move a directory entry only when its destination is absent."""
+    if src_dir_fd is None or dst_dir_fd is None:
+        raise OSError(errno.ENOTSUP, "atomic no-replace rename unavailable")
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        function = getattr(libc, "renameatx_np", None)
+        flag = 0x00000004  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        function = getattr(libc, "renameat2", None)
+        flag = 0x00000001  # RENAME_NOREPLACE
+    else:
+        function = None
+        flag = 0
+    if function is None:
+        raise OSError(errno.ENOTSUP, "atomic no-replace rename unavailable")
+
+    function.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    function.restype = ctypes.c_int
+    result = function(
+        src_dir_fd,
+        os.fsencode(source),
+        dst_dir_fd,
+        os.fsencode(destination),
+        flag,
+    )
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(error_number, os.strerror(error_number), os.fsdecode(destination))
+
+
+def _parent_namespace_is_protected(parent_fd: int) -> bool:
+    """Allow final name removal only where another uid cannot replace it."""
+    parent = os.fstat(parent_fd)
+    if not stat.S_ISDIR(parent.st_mode):
+        return False
+    if parent.st_mode & stat.S_ISVTX:
+        return True
+    get_effective_uid = getattr(os, "geteuid", None)
+    return (
+        get_effective_uid is not None
+        and parent.st_uid == get_effective_uid()
+        and not (parent.st_mode & 0o022)
+    )
+
+
+def _record_cleanup_diagnostic(error: BaseException, diagnostic: str) -> None:
+    """Attach a fixed, path-free CLI detail while preserving the original error."""
+    setattr(error, "_nagi_output_cleanup_diagnostic", diagnostic)
+    error.add_note(diagnostic)
+
+
+def format_output_error(error: BaseException) -> str:
+    """Format a CLI error without exposing arbitrary exception notes or full paths."""
+    diagnostic = getattr(error, "_nagi_output_cleanup_diagnostic", None)
+    if isinstance(diagnostic, str):
+        if isinstance(error, OSError):
+            reason = error.strerror or str(error)
+        elif type(error).__module__ == "subprocess" and hasattr(error, "returncode"):
+            reason = f"command failed with exit status {error.returncode}"
+        else:
+            reason = str(error)
+        return f"{reason} ({diagnostic})"
+    return str(error)
 
 
 def _restore_after_cleanup(
@@ -49,19 +129,21 @@ def _restore_after_cleanup(
             os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         try:
-            if parent_fd is None:
-                path.with_name(quarantine_name).rename(path)
-            else:
-                _rename_entry(quarantine_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            _rename_entry_noreplace(
+                quarantine_name,
+                path.name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
         except OSError as restore_error:
-            quarantine = path.with_name(quarantine_name)
-            error.add_note(f"could not restore output entry from {quarantine}: {restore_error}")
+            _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
+            error.add_note(f"could not restore output entry from quarantine: {restore_error}")
     except OSError as inspect_error:
-        quarantine = path.with_name(quarantine_name)
-        error.add_note(f"could not check output path before restoring {quarantine}: {inspect_error}")
+        _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
+        error.add_note(f"could not check output path before restoring quarantine: {inspect_error}")
     else:
-        quarantine = path.with_name(quarantine_name)
-        error.add_note(f"output path is occupied; preserved cleanup entry at {quarantine}")
+        _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
+        error.add_note("output path is occupied; cleanup entry remains quarantined")
 
 
 def _remove_open_directory_contents(directory_fd: int) -> None:
@@ -88,15 +170,16 @@ def _remove_quarantined_directory(
     owned: os.stat_result,
     error: BaseException,
 ) -> None:
-    quarantine = path.with_name(quarantine_name)
+    if parent_fd is None or not _parent_namespace_is_protected(parent_fd):
+        _record_cleanup_diagnostic(error, "partial output remains in its quarantine directory")
+        error.add_note("parent directory is shared; preserved partial output in quarantine")
+        return
     try:
-        if parent_fd is None:
-            quarantined = quarantine.lstat()
-        else:
-            quarantined = os.stat(quarantine_name, dir_fd=parent_fd, follow_symlinks=False)
+        quarantined = os.stat(quarantine_name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
     except OSError as cleanup_error:
+        _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
         error.add_note(f"could not inspect quarantined output directory: {cleanup_error}")
         _restore_after_cleanup(path, quarantine_name, parent_fd, error)
         return
@@ -120,6 +203,7 @@ def _remove_quarantined_directory(
                 return
             _remove_open_directory_contents(directory_fd)
         except OSError as cleanup_error:
+            _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
             error.add_note(f"could not remove partial output directory: {cleanup_error}")
             _restore_after_cleanup(path, quarantine_name, parent_fd, error)
             return
@@ -138,11 +222,13 @@ def _remove_quarantined_directory(
                 return
             os.rmdir(quarantine_name, dir_fd=parent_fd)
         except OSError as cleanup_error:
+            _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
             error.add_note(f"could not remove partial output directory: {cleanup_error}")
             _restore_after_cleanup(path, quarantine_name, parent_fd, error)
         return
 
-    error.add_note(f"safe fd-relative cleanup unavailable; preserved partial output at {quarantine}")
+    _record_cleanup_diagnostic(error, f"partial output preserved as {quarantine_name}")
+    error.add_note(f"safe fd-relative cleanup unavailable; preserved partial output as {quarantine_name}")
 
 
 @contextmanager
@@ -173,26 +259,35 @@ def fresh_output_directory(path: Path) -> Iterator[Path]:
             if _same_directory(current, owned):
                 quarantine_name = f".nagi-output-cleanup-{secrets.token_hex(16)}"
                 parent_fd = None
+                quarantined = False
                 try:
-                    if _supports_fd_relative_paths():
+                    if not (_supports_fd_relative_paths() and _supports_noreplace_rename()):
+                        _record_cleanup_diagnostic(error, "partial output remains at the requested destination")
+                        error.add_note("atomic no-replace cleanup unavailable; partial output remains at destination")
+                    else:
                         parent_fd = os.open(
                             path.parent,
                             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
                         )
-                        _rename_entry(
-                            path.name,
-                            quarantine_name,
-                            src_dir_fd=parent_fd,
-                            dst_dir_fd=parent_fd,
-                        )
-                    else:
-                        path.rename(path.with_name(quarantine_name))
+                        if not _parent_namespace_is_protected(parent_fd):
+                            _record_cleanup_diagnostic(error, "partial output remains at the requested destination")
+                            error.add_note("parent directory is shared; partial output remains at destination")
+                        else:
+                            _rename_entry_noreplace(
+                                path.name,
+                                quarantine_name,
+                                src_dir_fd=parent_fd,
+                                dst_dir_fd=parent_fd,
+                            )
+                            quarantined = True
                 except FileNotFoundError:
                     pass
                 except OSError as cleanup_error:
+                    _record_cleanup_diagnostic(error, "partial output remains at the requested destination")
                     error.add_note(f"could not quarantine partial output directory: {cleanup_error}")
                 else:
-                    _remove_quarantined_directory(path, quarantine_name, parent_fd, owned, error)
+                    if quarantined:
+                        _remove_quarantined_directory(path, quarantine_name, parent_fd, owned, error)
                 finally:
                     if parent_fd is not None:
                         try:

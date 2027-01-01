@@ -14,7 +14,7 @@ import tomllib
 import zipfile
 
 import release_system_image as system
-from fresh_output_directory import fresh_output_directory, require_absent
+from fresh_output_directory import format_output_error, fresh_output_directory, require_absent
 
 
 # The reviewed archive from the Ubuntu job that executed both of these ELFs.
@@ -150,7 +150,7 @@ def main():
             model_path.chmod(0o444)
             print(build(args.archive, model_path, model, output))
     except (OSError, KeyError, ValueError, system.VerityError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        parser.error(str(error))
+        parser.error(format_output_error(error))
 
 
 if __name__ == "__main__":

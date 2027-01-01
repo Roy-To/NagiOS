@@ -42,7 +42,7 @@ class E4MediaOutputTests(unittest.TestCase):
         self.archive = self.root / "workers.zip"
         self.archive.write_bytes(b"not the reviewed worker archive")
 
-    def _invoke_builder(self, output: Path) -> None:
+    def _invoke_builder(self, output: Path) -> str:
         argv = [
             "build_development_ai_media.py",
             str(self.archive),
@@ -51,10 +51,12 @@ class E4MediaOutputTests(unittest.TestCase):
             "--model",
             str(self.model),
         ]
-        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as result:
                 builder.main()
         self.assertEqual(result.exception.code, 2)
+        return stderr.getvalue()
 
     def _write_artifact(self) -> tuple[Path, str, str]:
         archive = self.root / "artifact.zip"
@@ -85,7 +87,7 @@ class E4MediaOutputTests(unittest.TestCase):
     )
     def test_failed_output_cleanup_preserves_path_replaced_after_identity_check(self) -> None:
         output = self.root / "replaced-output"
-        real_rename = output_directory._rename_entry
+        real_rename = output_directory._rename_entry_noreplace
         swapped = False
 
         def replace_then_rename(source, target, *, src_dir_fd=None, dst_dir_fd=None):
@@ -97,7 +99,7 @@ class E4MediaOutputTests(unittest.TestCase):
                 swapped = True
             return real_rename(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-        with mock.patch.object(output_directory, "_rename_entry", side_effect=replace_then_rename):
+        with mock.patch.object(output_directory, "_rename_entry_noreplace", side_effect=replace_then_rename):
             with self.assertRaisesRegex(RuntimeError, "synthetic operation failure"):
                 with builder.fresh_output_directory(output):
                     (output / "owned-output").write_text("temporary", encoding="utf-8")
@@ -106,6 +108,81 @@ class E4MediaOutputTests(unittest.TestCase):
         self.assertTrue(swapped)
         self.assertEqual((output / "replacement-marker").read_text(encoding="utf-8"), "keep me")
         self.assertFalse((output / "owned-output").exists())
+
+    @unittest.skipUnless(
+        output_directory._supports_noreplace_rename(),
+        "requires an atomic no-replace rename primitive",
+    )
+    def test_failed_output_cleanup_does_not_replace_existing_quarantine_entry(self) -> None:
+        output = self.root / "collision-output"
+        quarantine = self.root / f".nagi-output-cleanup-{'a' * 32}"
+        quarantine.mkdir()
+        quarantine_inode = quarantine.stat().st_ino
+
+        with mock.patch.object(output_directory.secrets, "token_hex", return_value="a" * 32):
+            with self.assertRaisesRegex(RuntimeError, "synthetic operation failure"):
+                with builder.fresh_output_directory(output):
+                    (output / "partial-marker").write_text("preserve", encoding="utf-8")
+                    raise RuntimeError("synthetic operation failure")
+
+        self.assertEqual(quarantine.stat().st_ino, quarantine_inode)
+        self.assertEqual(list(quarantine.iterdir()), [])
+        self.assertEqual((output / "partial-marker").read_text(encoding="utf-8"), "preserve")
+
+    @unittest.skipUnless(
+        output_directory._supports_fd_relative_paths()
+        and shutil.rmtree.avoids_symlink_attacks,
+        "requires fd-relative tree cleanup",
+    )
+    def test_failed_cleanup_preserves_partial_output_in_shared_parent(self) -> None:
+        output = self.root / "shared-parent-output"
+        os.chmod(self.root, 0o777)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "synthetic operation failure") as raised:
+                with builder.fresh_output_directory(output):
+                    (output / "partial-marker").write_text("preserve", encoding="utf-8")
+                    raise RuntimeError("synthetic operation failure")
+        finally:
+            os.chmod(self.root, 0o700)
+
+        self.assertTrue(output.is_dir())
+        self.assertEqual((output / "partial-marker").read_text(encoding="utf-8"), "preserve")
+        self.assertFalse(list(self.root.glob(".nagi-output-cleanup-*")))
+        self.assertIn("parent directory is shared", "\n".join(raised.exception.__notes__))
+
+    @unittest.skipUnless(
+        output_directory._supports_noreplace_rename()
+        and output_directory._supports_fd_relative_paths()
+        and shutil.rmtree.avoids_symlink_attacks,
+        "requires atomic no-replace rename and fd-relative tree cleanup",
+    )
+    def test_failed_cleanup_does_not_replace_entry_created_before_restore(self) -> None:
+        output = self.root / "restore-collision-output"
+        real_rename = output_directory._rename_entry_noreplace
+        replacement_inode = None
+
+        def race_restore(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+            nonlocal replacement_inode
+            if source.startswith(".nagi-output-cleanup-") and destination == output.name:
+                output.mkdir()
+                replacement_inode = output.stat().st_ino
+            return real_rename(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        def fail_cleanup(_directory_fd):
+            raise OSError("synthetic cleanup failure")
+
+        with mock.patch.object(output_directory, "_rename_entry_noreplace", side_effect=race_restore):
+            with mock.patch.object(output_directory, "_remove_open_directory_contents", side_effect=fail_cleanup):
+                with self.assertRaisesRegex(RuntimeError, "synthetic operation failure"):
+                    with builder.fresh_output_directory(output):
+                        (output / "partial-marker").write_text("preserve", encoding="utf-8")
+                        raise RuntimeError("synthetic operation failure")
+
+        self.assertIsNotNone(replacement_inode)
+        self.assertEqual(output.stat().st_ino, replacement_inode)
+        quarantines = list(self.root.glob(".nagi-output-cleanup-*"))
+        self.assertEqual(len(quarantines), 1)
+        self.assertEqual((quarantines[0] / "partial-marker").read_text(encoding="utf-8"), "preserve")
 
     @unittest.skipUnless(
         shutil.rmtree.avoids_symlink_attacks
@@ -148,14 +225,13 @@ class E4MediaOutputTests(unittest.TestCase):
                     (output / "partial-marker").write_text("keep for safe recovery", encoding="utf-8")
                     raise RuntimeError("synthetic operation failure")
 
-        self.assertFalse(output.exists())
-        quarantines = list(self.root.glob(".nagi-output-cleanup-*"))
-        self.assertEqual(len(quarantines), 1)
+        self.assertTrue(output.is_dir())
         self.assertEqual(
-            (quarantines[0] / "partial-marker").read_text(encoding="utf-8"),
+            (output / "partial-marker").read_text(encoding="utf-8"),
             "keep for safe recovery",
         )
-        self.assertIn("safe fd-relative cleanup unavailable", "\n".join(raised.exception.__notes__))
+        self.assertFalse(list(self.root.glob(".nagi-output-cleanup-*")))
+        self.assertIn("atomic no-replace cleanup unavailable", "\n".join(raised.exception.__notes__))
 
     def test_builder_keeps_a_complete_output(self) -> None:
         output = self.root / "complete-builder-output"
@@ -192,6 +268,64 @@ class E4MediaOutputTests(unittest.TestCase):
 
         self.assertTrue(output.is_symlink())
         self.assertFalse(target.exists())
+
+    def test_builder_cli_reports_when_failed_output_is_preserved(self) -> None:
+        output = self.root / "builder-output-private-path"
+
+        with mock.patch.object(output_directory, "_supports_fd_relative_paths", return_value=False):
+            message = self._invoke_builder(output)
+
+        self.assertIn("archive differs", message)
+        self.assertIn("partial output remains at the requested destination", message)
+        self.assertNotIn(str(self.root), message)
+        self.assertTrue(output.is_dir())
+
+    def test_extractor_cli_reports_when_failed_output_is_preserved(self) -> None:
+        archive, archive_sha, receipt_sha = self._write_artifact()
+        destination = self.root / "extract-output-private-path"
+        argv = [
+            "extract_development_ai_artifact.py",
+            str(archive),
+            str(destination),
+            "--archive-sha256",
+            archive_sha,
+            "--receipt-sha256",
+            receipt_sha,
+        ]
+
+        def fail_after_partial_copy(source, output, length):
+            output.write(source.read(1))
+            raise OSError("synthetic copy failure")
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(output_directory, "_supports_fd_relative_paths", return_value=False),
+            mock.patch.object(extractor.shutil, "copyfileobj", side_effect=fail_after_partial_copy),
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaises(SystemExit) as result:
+                extractor.main()
+
+        self.assertEqual(result.exception.code, 2)
+        message = stderr.getvalue()
+        self.assertIn("synthetic copy failure", message)
+        self.assertIn("partial output remains at the requested destination", message)
+        self.assertNotIn(str(self.root), message)
+        self.assertTrue(destination.is_dir())
+
+    def test_output_error_diagnostic_omits_os_path(self) -> None:
+        error = PermissionError(13, "permission denied", str(self.root / "private-output"))
+        output_directory._record_cleanup_diagnostic(
+            error,
+            "partial output preserved as .nagi-output-cleanup-0123456789abcdef0123456789abcdef",
+        )
+
+        message = output_directory.format_output_error(error)
+
+        self.assertIn("permission denied", message)
+        self.assertIn("partial output preserved as .nagi-output-cleanup-", message)
+        self.assertNotIn(str(self.root), message)
 
     def test_extractor_removes_partial_destination_after_copy_failure(self) -> None:
         archive, archive_sha, receipt_sha = self._write_artifact()

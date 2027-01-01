@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from prepare_development_model_media import MAX_METADATA, MAX_RECEIPT, is_digest
-from fresh_output_directory import fresh_output_directory
+from fresh_output_directory import format_output_error, fresh_output_directory
 
 MAX_MODEL_DISK = 3 * 1024**3
 EXPECTED = {
@@ -56,7 +56,7 @@ def main():
     try:
         extract(args.archive, args.destination, args.archive_sha256, args.receipt_sha256)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
-        parser.error(str(error))
+        parser.error(format_output_error(error))
 
 
 if __name__ == "__main__":
