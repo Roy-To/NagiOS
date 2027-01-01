@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_development_servo_media import WORKER_NAME, build
 from test_prepare import synthetic_static_elf
 from build_main_image import SERVO_MEDIA_MARKERS, newc
-from development_servo_preflight import plan
+from development_servo_preflight import SERVO_DESKTOP_MARKERS, plan
 from prepare_development_servo_media import BOOT_DESCRIPTOR, BOOT_IMAGE, BOOT_MOUNT, stage
 
 
@@ -36,7 +36,7 @@ class ServoPreflightTests(unittest.TestCase):
         for name in ("kernel.bzImage", "system.raw", "data-template.raw"):
             (cls.bundle / name).write_bytes(name.encode())
         cls.entries = [
-            ("init", 0o100755, b" ".join(SERVO_MEDIA_MARKERS)),
+            ("init", 0o100755, b" ".join((*SERVO_MEDIA_MARKERS, *SERVO_DESKTOP_MARKERS))),
             *stage(cls.medium, cls.pin, digest(b"system.raw"), cls.bundle, lambda _: bytes(64)),
         ]
         (cls.bundle / "initramfs.cpio").write_bytes(newc(cls.entries, {}))
@@ -101,6 +101,16 @@ class ServoPreflightTests(unittest.TestCase):
                 for name, mode, data in self.entries
             ]
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Servo initramfs"):
+                self.rewrite_cpio(bundle, entries)
+                plan(bundle, self.source, self.medium, self.pin)
+
+    def test_bundle_requires_both_servo_desktop_lifecycle_markers(self):
+        bundle = self.edit_bundle()
+        for missing in SERVO_DESKTOP_MARKERS:
+            desktop = tuple(marker for marker in SERVO_DESKTOP_MARKERS if marker != missing)
+            init = b" ".join((*SERVO_MEDIA_MARKERS, *desktop))
+            entries = [("init", 0o100755, init), *self.entries[1:]]
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "Servo Desktop"):
                 self.rewrite_cpio(bundle, entries)
                 plan(bundle, self.source, self.medium, self.pin)
 
