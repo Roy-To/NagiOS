@@ -1260,6 +1260,48 @@ impl fmt::Display for ConstraintError {
 
 impl std::error::Error for ConstraintError {}
 
+#[cfg(test)]
+mod progress_decode_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_job_record_rejects_invalid_progress_ranges() {
+        let owner =
+            JobOwner::from_authenticated_adapter(PrincipalRef::new("user.alice").unwrap(), None);
+        let handler = HandlerRef::new(
+            OpaqueRef::new("test-provider").unwrap(),
+            OpaqueRef::new("index").unwrap(),
+            1,
+        )
+        .unwrap();
+        let progress =
+            ProgressSummary::new(ProgressCode::new("phase").unwrap(), 1, Some(2)).unwrap();
+        let mut record = JobRecord::new(
+            JobId::new("job-progress").unwrap(),
+            owner,
+            JobRequest::new(handler),
+            TimestampMillis(0),
+        );
+        record.set_progress(progress, TimestampMillis(1));
+
+        let encoded = encode_job_record(&record).unwrap();
+        assert_eq!(decode_job_record(&encoded).unwrap(), record);
+
+        for invalid in [
+            serde_json::json!({"code": "phase", "completed": 0, "total": 0}),
+            serde_json::json!({"code": "phase", "completed": 11, "total": 10}),
+        ] {
+            let mut json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+            json["progress"] = invalid;
+            let malformed = serde_json::to_vec(&json).unwrap();
+            assert_eq!(
+                decode_job_record(&malformed),
+                Err(JobRecordCodecError::Malformed),
+            );
+        }
+    }
+}
+
 fn validate_token(value: &str, max: usize, _label: &'static str) -> Result<(), ConstraintError> {
     if value.is_empty()
         || value.len() > max
