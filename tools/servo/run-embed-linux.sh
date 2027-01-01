@@ -8,8 +8,9 @@ run_isolated() {
     user=$1
     certificates=$2
     scenario=$3
-    shift 3
-    environment=(env -u NAGI_SERVO_TEST_CA -u NAGI_SERVO_TEST_CERT -u NAGI_SERVO_TEST_KEY -u NAGI_SERVO_TEST_SCENARIO)
+    frame=$4
+    shift 4
+    environment=(env -u NAGI_SERVO_TEST_CA -u NAGI_SERVO_TEST_CERT -u NAGI_SERVO_TEST_KEY -u NAGI_SERVO_TEST_SCENARIO -u NAGI_SERVO_TEST_FRAME)
     if [[ -n "$certificates" ]]; then
         ca="$certificates/ca.pem"
         cert="$certificates/server.pem"
@@ -24,11 +25,14 @@ run_isolated() {
             NAGI_SERVO_TEST_SCENARIO="$scenario"
         )
     fi
+    if [[ -n "$frame" ]]; then
+        environment+=(NAGI_SERVO_TEST_FRAME="$frame")
+    fi
     exec runuser -u "$user" -- "${environment[@]}" LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a "$@"
 ' _ "$(id -un)" "$@"
 }
 
-run_isolated "" "" "$@"
+run_isolated "" "" "" "$@"
 if [[ ${1##*/} != nagi_servo_embed_probe-* ]]; then
     exit 0
 fi
@@ -82,5 +86,9 @@ openssl ca -config "$certificates/expired.conf" -batch -notext \
     2>>"$certificates/cert.log" || { cat "$certificates/cert.log" >&2; exit 1; }
 for scenario in trusted wrong-name untrusted expired; do
     printf 'Running Servo embed fixture over broker-supplied HTTPS (%s)\n' "$scenario"
-    run_isolated "$certificates" "$scenario" "$@"
+    frame=""
+    if [[ "$scenario" == trusted ]]; then
+        frame=${NAGI_SERVO_TEST_FRAME:-}
+    fi
+    run_isolated "$certificates" "$scenario" "$frame" "$@"
 done

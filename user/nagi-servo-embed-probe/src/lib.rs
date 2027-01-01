@@ -89,8 +89,10 @@ mod tests {
     use nagi_network_broker_contract::{Binding, Connected, Error, Request};
     use rustls::AlertDescription;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use std::fs::OpenOptions;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     const BROKER_HOST: &str = "nagi-servo-probe.invalid";
@@ -205,6 +207,17 @@ mod tests {
         )
     }
 
+    fn export_frame(path: &Path, frame: &RgbaImage) -> io::Result<()> {
+        let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let (width, height) = frame.dimensions();
+        write!(
+            output,
+            "P7\nWIDTH {width}\nHEIGHT {height}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+        )?;
+        output.write_all(frame.as_raw())?;
+        output.sync_all()
+    }
+
     #[test]
     fn verifies_the_brokered_fixture() {
         let trust_root = match std::env::var("NAGI_SERVO_TEST_CA") {
@@ -221,6 +234,11 @@ mod tests {
             trust_root.is_some(),
             scenario.is_some(),
             "HTTPS fixture scenario and trust-root path must be set together"
+        );
+        let output_path = std::env::var_os("NAGI_SERVO_TEST_FRAME");
+        assert!(
+            output_path.is_none() || scenario.as_deref() == Some("trusted"),
+            "frame export requires the trusted HTTPS fixture"
         );
         let tls = trust_root.as_ref().map(|_| {
             let cert = CertificateDer::from_pem_file(
@@ -299,5 +317,8 @@ mod tests {
             .join()
             .expect("fixture server thread")
             .expect("served over supplied TCP");
+        if let Some(path) = output_path {
+            export_frame(Path::new(&path), &frame).expect("export trusted HTTPS fixture frame");
+        }
     }
 }
