@@ -9,6 +9,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(nagi_dev_servo_media)]
+use nagi_desktop_surface_contract::DEVELOPMENT_SERVO_SURFACE_APP_ID;
 use nagi_desktop_surface_contract::{
     SurfaceClientConfig, SurfaceError, SurfaceOwnerBinding, SurfaceReady, SurfaceServer,
     SurfaceServerError, SurfaceServerIoCancelHandle, DESKTOP_SURFACE_APP_ID,
@@ -274,13 +276,14 @@ impl C2DesktopSession {
         Pidfd: C3DesktopApplicationPidfd,
     {
         #[cfg(nagi_dev_servo_media)]
-        if owner
-            .development_servo_session()
-            .is_some_and(|lease| {
-                !self.issued.matches_revalidation_handle(lease)
-                    || lease.generation() != self.revalidation.generation()
-            })
-        {
+        if !surface_launch_lease_matches(
+            owner.app_id(),
+            owner.development_servo_session(),
+            |lease| {
+                self.issued.matches_revalidation_handle(lease)
+                    && lease.generation() == self.revalidation.generation()
+            },
+        ) {
             return Err(C2DesktopAttachFailure {
                 owner,
                 pidfd,
@@ -466,6 +469,19 @@ impl C2DesktopSession {
                 })
             }
         }
+    }
+}
+
+#[cfg(nagi_dev_servo_media)]
+fn surface_launch_lease_matches(
+    app_id: AppId,
+    launch_lease: Option<&SessionLeaseRevalidationHandle>,
+    matches_desktop: impl FnOnce(&SessionLeaseRevalidationHandle) -> bool,
+) -> bool {
+    if app_id == DEVELOPMENT_SERVO_SURFACE_APP_ID {
+        launch_lease.is_some_and(matches_desktop)
+    } else {
+        launch_lease.is_none()
     }
 }
 
@@ -1082,6 +1098,21 @@ mod tests {
         };
         let server = SurfaceServer::new(desktop, binding.clone(), config, assignment()).unwrap();
         (server, binding)
+    }
+
+    #[cfg(nagi_dev_servo_media)]
+    #[test]
+    fn only_development_servo_requires_a_launch_lease_at_surface_attachment() {
+        assert!(!surface_launch_lease_matches(
+            DEVELOPMENT_SERVO_SURFACE_APP_ID,
+            None,
+            |_| panic!("an absent lease cannot be checked")
+        ));
+        assert!(surface_launch_lease_matches(
+            AppId::from_identifier(b"org.nagi.test.surface"),
+            None,
+            |_| panic!("a regular surface has no development lease")
+        ));
     }
 
     #[test]
