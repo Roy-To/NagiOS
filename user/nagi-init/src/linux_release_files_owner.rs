@@ -382,8 +382,9 @@ fn serve(
             }
             operation => {
                 #[cfg(feature = "linux-home-app")]
-                let directory_identity =
-                    home_directory.as_ref().map(|item| (&item.location, item.id));
+                let directory_identity = home_directory
+                    .as_ref()
+                    .map(|item| (&item.location, item.id));
                 #[cfg(not(feature = "linux-home-app"))]
                 let directory_identity = None;
                 wire::dispatch_with_directory_identity(
