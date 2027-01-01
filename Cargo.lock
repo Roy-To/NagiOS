@@ -629,6 +629,7 @@ dependencies = [
  "nagi-clipboard",
  "nagi-data-boot-selection",
  "nagi-history",
+ "nagi-identity-session",
  "nagi-init-package-provider",
  "nagi-init-service-call",
  "nagi-init-spawn-contract",
