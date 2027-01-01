@@ -12,10 +12,12 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 
 mod development_model_media;
+mod development_servo_media;
 mod system_metadata;
 pub use development_model_media::{
     DevelopmentModelFile, DevelopmentModelWorker, VerifiedDevelopmentModelMedia,
 };
+pub use development_servo_media::{VerifiedDevelopmentServoMedia, MAX_SIGNED_SERVO_MEDIA_BYTES};
 pub use system_metadata::{VerifiedSystemBootMetadata, MAX_SIGNED_SYSTEM_METADATA_BYTES};
 
 const SIGNATURE_DOMAIN: &[u8] = b"Nagi Linux boot system service catalog v1\0";
