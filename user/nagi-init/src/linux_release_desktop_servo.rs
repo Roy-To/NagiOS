@@ -71,9 +71,8 @@ pub(super) fn run(
         |pid| Ok(DevelopmentServoLaunchRecord(pid)),
         |pid, record, gate| {
             verify_launch_record(pid, record)?;
-            session
-                .with_live_session_effect(|| gate.commit())
-                .map_err(|_| BackendError::Revoked)?
+            // The Linux exec gate already holds the child's launch Session.
+            gate.commit()
         },
         verify_launch_record,
     ) {
@@ -157,9 +156,6 @@ fn show_fixed_frame(
         .take_surface_observer()
         .map_err(|_| BackendError::TransportFailure)?;
     observer
-        .set_read_timeout(Some(CHANNEL_TIMEOUT))
-        .map_err(|_| BackendError::TransportFailure)?;
-    observer
         .set_write_timeout(Some(CHANNEL_TIMEOUT))
         .map_err(|_| BackendError::TransportFailure)?;
     let pidfd = surface
@@ -174,31 +170,6 @@ fn show_fixed_frame(
         .focus(1)
         .map_err(|_| BackendError::ProtocolViolation)?;
 
-    let wait_started = Instant::now();
-    loop {
-        if !login_live()
-            || session.check_live().is_err()
-            || !poll_fd_is_quiet(pidfd).unwrap_or(false)
-        {
-            return Err(BackendError::Revoked);
-        }
-        if wait_started.elapsed() >= FRAME_DEADLINE {
-            return Err(BackendError::Unavailable);
-        }
-        if poll_fd_is_quiet(observer.as_raw_fd()).map_err(|_| BackendError::TransportFailure)? {
-            std::thread::sleep(POLL_INTERVAL);
-            continue;
-        }
-        if surface
-            .server_mut()
-            .receive_frame()
-            .map_err(|_| BackendError::TransportFailure)?
-            == Some(true)
-        {
-            break;
-        }
-    }
-
     let mut surface_live = || {
         application_surface_is_live(
             false,
@@ -206,6 +177,21 @@ fn show_fixed_frame(
             &observer,
         )
     };
+    let deadline = Instant::now() + FRAME_DEADLINE;
+    loop {
+        let mut still_live = || login_live() && session.check_live().is_ok() && surface_live();
+        match surface
+            .server_mut()
+            .receive_frame_until(deadline, &mut still_live)
+        {
+            Ok(Some(true)) => break,
+            Ok(_) => {}
+            Err(_) if !still_live() => return Err(BackendError::Revoked),
+            Err(_) if Instant::now() >= deadline => return Err(BackendError::Unavailable),
+            Err(_) => return Err(BackendError::TransportFailure),
+        }
+    }
+
     let frame = surface
         .server_mut()
         .presented_frame()
