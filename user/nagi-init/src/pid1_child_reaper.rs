@@ -837,6 +837,28 @@ mod tests {
     }
 
     #[test]
+    fn pidfd_less_reaper_owns_media_until_exact_reap() {
+        let mut reaper = Pid1ChildReaper::default();
+        let media = Arc::new(());
+        let retained = Arc::downgrade(&media);
+        let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        ticket.retain_resource(media);
+        reaper.register(ticket).unwrap();
+
+        let mut alive = FakeKernel::new([Ok(None)], [], []);
+        assert_eq!(reaper.drain(&mut alive).unwrap(), 0);
+        assert!(retained.upgrade().is_some());
+
+        let mut exited = FakeKernel::new([Ok(Some(45)), Ok(None)], [], [Ok(Some(status(125)))]);
+        assert_eq!(reaper.drain(&mut exited).unwrap(), 1);
+        assert_eq!(
+            exited.events,
+            [Event::ObserveAny, Event::ReapExact(45), Event::ObserveAny]
+        );
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
     fn pidfd_less_failed_registration_retains_media_with_unknown_exit() {
         let mut reaper = Pid1ChildReaper::default();
         let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
