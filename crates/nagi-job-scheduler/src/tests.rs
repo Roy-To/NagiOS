@@ -21,6 +21,7 @@ struct BlockNthGetStore {
     inner: Arc<InMemoryJobStore>,
     get_gate: Mutex<Option<(usize, Arc<Barrier>, Arc<Barrier>)>>,
     interrupted_cas_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    queued_cas_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
 }
 
 impl BlockNthGetStore {
@@ -29,6 +30,7 @@ impl BlockNthGetStore {
             inner,
             get_gate: Mutex::new(None),
             interrupted_cas_gate: Mutex::new(None),
+            queued_cas_gate: Mutex::new(None),
         }
     }
 
@@ -39,6 +41,10 @@ impl BlockNthGetStore {
 
     fn block_interrupted_cas(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
         *self.interrupted_cas_gate.lock().unwrap() = Some((entered, release));
+    }
+
+    fn block_queued_cas_after_commit(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
+        *self.queued_cas_gate.lock().unwrap() = Some((entered, release));
     }
 }
 
@@ -84,6 +90,11 @@ impl JobStore for BlockNthGetStore {
         expected_revision: u64,
         replacement: JobRecord,
     ) -> Result<JobRecord, JobStoreError> {
+        let queued_gate = if matches!(replacement.state(), JobState::Queued) {
+            self.queued_cas_gate.lock().unwrap().take()
+        } else {
+            None
+        };
         let gate = if *replacement.state() == JobState::Interrupted {
             self.interrupted_cas_gate.lock().unwrap().take()
         } else {
@@ -93,8 +104,14 @@ impl JobStore for BlockNthGetStore {
             entered.wait();
             release.wait();
         }
-        self.inner
-            .compare_and_swap(id, expected_revision, replacement)
+        let saved = self
+            .inner
+            .compare_and_swap(id, expected_revision, replacement)?;
+        if let Some((entered, release)) = queued_gate {
+            entered.wait();
+            release.wait();
+        }
+        Ok(saved)
     }
 
     fn claim(
@@ -2055,6 +2072,92 @@ fn unavailable_handler_authorization_does_not_starve_later_queued_work() {
     assert_eq!(blocked_completed.id(), blocked.record.id());
     assert_eq!(blocked_completed.state(), &JobState::Succeeded);
     assert_eq!(blocked_provider.call_count(), 1);
+}
+
+#[test]
+fn concurrent_authorization_recovery_preserves_a_newer_unavailable_marker() {
+    let config = SchedulerConfig::default();
+    let inner_store = Arc::new(InMemoryJobStore::new());
+    let store = Arc::new(BlockNthGetStore::new(inner_store));
+    let clock = Arc::new(ManualClock::new(TimestampMillis(0)));
+    let authority = Arc::new(TestAuthority::default());
+    let events = Arc::new(BoundedJobEventRecorder::new(32));
+    let providers = Arc::new(JobProviderRegistry::new());
+    let scheduler = Scheduler::new(
+        store.clone(),
+        clock,
+        authority.clone(),
+        events,
+        providers.clone(),
+        config,
+    )
+    .unwrap();
+    let owner = caller("user.alice");
+    let handler = handler_ref("authorization-marker-race");
+    let provider = Arc::new(TestHandler::scripted(
+        handler.clone(),
+        [HandlerOutcome::Succeeded],
+    ));
+    providers.register(provider.clone()).unwrap();
+    let queued = scheduler
+        .enqueue(&owner, JobRequest::new(handler))
+        .unwrap()
+        .record;
+
+    authority.unavailable_handler.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        scheduler.dispatch_one(),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    let original_marker = store.inner.get(queued.id()).unwrap().unwrap();
+    assert!(original_marker.pre_execution_authorization_unavailable());
+
+    let queued_cas_entered = Arc::new(Barrier::new(2));
+    let queued_cas_release = Arc::new(Barrier::new(2));
+    store.block_queued_cas_after_commit(queued_cas_entered.clone(), queued_cas_release.clone());
+    let auth_entered = Arc::new(Barrier::new(2));
+    let auth_release = Arc::new(Barrier::new(2));
+    authority.block_next_handler_authorization(auth_entered.clone(), auth_release.clone());
+    authority.unavailable_handler.store(false, Ordering::SeqCst);
+
+    let first_scheduler = scheduler.clone();
+    let first = thread::spawn(move || first_scheduler.dispatch_one());
+    auth_entered.wait();
+    auth_release.wait();
+    queued_cas_entered.wait();
+
+    // The first retry has committed Queued but has not yet cleared its old
+    // marker index entry. A second dispatcher claims it and records a newer
+    // pre-execution Unavailable marker before the first retry resumes.
+    authority.unavailable_handler.store(true, Ordering::SeqCst);
+    let second_scheduler = scheduler.clone();
+    let (second_tx, second_rx) = mpsc::sync_channel(1);
+    let second = thread::spawn(move || {
+        let _ = second_tx.send(second_scheduler.dispatch_one());
+    });
+    assert!(matches!(
+        second_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the competing dispatch should settle while the first CAS is paused"),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    let newer_marker = store.inner.get(queued.id()).unwrap().unwrap();
+    assert!(newer_marker.pre_execution_authorization_unavailable());
+    assert!(newer_marker.revision() > original_marker.revision());
+
+    queued_cas_release.wait();
+    assert_eq!(first.join().unwrap().unwrap(), DispatchResult::Idle);
+    second.join().unwrap();
+
+    authority.unavailable_handler.store(false, Ordering::SeqCst);
+    let DispatchResult::Completed(completed) = scheduler.dispatch_one().unwrap() else {
+        panic!("the newer marker must remain indexed and recover after authorization returns");
+    };
+    assert_eq!(completed.id(), queued.id());
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(provider.call_count(), 1);
 }
 
 #[test]
