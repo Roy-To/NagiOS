@@ -17,6 +17,45 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def make_interop_preimage(medium):
+    # Keep the geometry stable across e2fsprogs versions. The ext4 worker
+    # readback itself is covered separately by the media builder tests.
+    geometry = medium / "geometry"
+    geometry.mkdir()
+    blocks = 4096
+    with (geometry / system.IMAGE_NAME).open("w+b") as image:
+        image.truncate(blocks * system.DATA_BLOCK_SIZE)
+        metadata = system.describe_image(image, blocks, bytes(32), generate=True)
+    raw_metadata = system.encode_metadata(metadata)
+    (geometry / system.METADATA_NAME).write_bytes(raw_metadata)
+    worker = b"synthetic Servo worker for the shared fixture"
+    receipt = system.encode_metadata({
+        "scope": "unsigned_development_servo_media_candidate",
+        "signed": False,
+        "mounted": False,
+        "activated": False,
+        "image": "geometry/" + system.IMAGE_NAME,
+        "image_sha256": metadata["system"]["sha256"],
+        "image_size_bytes": metadata["system"]["size_bytes"],
+        "geometry_metadata_sha256": digest(raw_metadata),
+        "readback": {WORKER_NAME: {"sha256": digest(worker), "size_bytes": len(worker)}},
+        "verity": metadata["verity"],
+    })
+    (medium / "readback.json").write_bytes(receipt)
+    return make_preimage(medium, digest(receipt), "c" * 64, 7)
+
+
+class ServoMediaInteropTest(unittest.TestCase):
+    def test_exact_python_output_matches_the_rust_fixture(self):
+        fixture = (Path(__file__).resolve().parents[3] / "crates/nagi-system-service-launch/src"
+                   / "boot_catalog/testdata/development_servo_media.json")
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(
+                make_interop_preimage(Path(directory)),
+                b"nagi-development-servo-media-v1\0" + fixture.read_bytes(),
+            )
+
+
 @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
 class PrepareDevelopmentServoMediaTests(unittest.TestCase):
     @classmethod

@@ -161,6 +161,25 @@ mod tests {
     }
 
     #[test]
+    fn verifies_the_exact_python_preimage_payload() {
+        let payload = include_bytes!("testdata/development_servo_media.json");
+        let signer = SigningKey::from_bytes(&[85; 32]);
+        let signed = envelope(payload, b"nagi-development-servo-media-v1\0", &signer);
+        let media = VerifiedDevelopmentServoMedia::verify(
+            &signed,
+            signer.verifying_key().as_bytes(),
+            &"c".repeat(64),
+            7,
+        )
+        .unwrap();
+        assert_eq!(media.sectors(), 32768);
+        assert_eq!(
+            media.worker_size_bytes(),
+            b"synthetic Servo worker for the shared fixture".len() as u64
+        );
+    }
+
+    #[test]
     fn rejects_the_ai_domain_and_ai_key_independently() {
         let servo_signer = SigningKey::from_bytes(&[82; 32]);
         let ai_signer = SigningKey::from_bytes(&[83; 32]);
