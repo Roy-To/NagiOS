@@ -68,6 +68,7 @@ verify_archive "$archive" || { echo 'Servo source SHA-256 mismatch.' >&2; exit 1
 source_dir=$(mktemp -d "$work/source.XXXXXXXX")
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 cd -- "$source_dir"
+worker_rustc_flags=()
 cargo_command=(build --package servoshell --bin servoshell --no-default-features --features bundled)
 if [[ "$mode" != shell ]]; then
     probe="$tools_dir/../../user/nagi-servo-embed-probe"
@@ -104,6 +105,12 @@ if [[ "$mode" != shell ]]; then
         mkdir -p nagi-servo-embed-probe/src/bin
         cp -- "$probe/src/bin/nagi-servo-fixed-page.rs" nagi-servo-embed-probe/src/bin/
         cargo_command=(build --package nagi-servo-embed-probe --bin nagi-servo-fixed-page)
+        if [[ "$target" == *-musl ]]; then
+            # PID 1 stages only static ET_EXEC workers. Apply the flag to
+            # the final binary and keep the other Servo targets unchanged.
+            cargo_command[0]=rustc
+            worker_rustc_flags=(-- -C relocation-model=static -C strip=symbols)
+        fi
     else
         cargo_command=(test --package nagi-servo-embed-probe --package servo-net \
             --package nagi-network-broker-contract --package nagi-servo-broker-fixture \
@@ -127,7 +134,7 @@ stop_build() {
 trap 'stop_build; exit 130' INT TERM
 log=$(mktemp "$work/build-$target.XXXXXXXX.log")
 setsid timeout --foreground --signal=TERM --kill-after=60s 12h rustup run "$SERVO_RUST" cargo \
-    "${cargo_command[@]}" --locked --release --target "$target" >"$log" 2>&1 &
+    "${cargo_command[@]}" --locked --release --target "$target" "${worker_rustc_flags[@]}" >"$log" 2>&1 &
 cargo_pid=$!
 # Monitor the same filesystem during Cargo's build and keep the failure log.
 while kill -0 "$cargo_pid" 2>/dev/null; do

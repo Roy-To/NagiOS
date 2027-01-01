@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_development_servo_media import WORKER_NAME, build
+from test_prepare import synthetic_static_elf
 from build_main_image import SERVO_MEDIA_MARKERS, newc
 from development_servo_preflight import plan
 from prepare_development_servo_media import BOOT_DESCRIPTOR, BOOT_IMAGE, BOOT_MOUNT, stage
@@ -26,7 +27,7 @@ class ServoPreflightTests(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         cls.root = Path(temporary.name).resolve()
         worker = cls.root / WORKER_NAME
-        worker.write_bytes(b"synthetic worker")
+        worker.write_bytes(synthetic_static_elf())
         cls.medium = cls.root / "medium"
         cls.pin = build(worker, digest(worker.read_bytes()), worker.stat().st_size, 4096, cls.medium)
         cls.source = "b" * 40
