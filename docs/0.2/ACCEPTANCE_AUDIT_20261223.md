@@ -122,7 +122,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M02.02 | ある | `source_revision_change_is_classified`、`feature_target_and_toolchain_changes_have_specific_classes`（実行: CI） | なし |
 | M02.03 | ある | `requested_missing_artifact_fails_closed`、`cli.rs` の `fingerprint_binary_and_library_dispatch_fail_closed_for_missing_artifacts`（実行: CI） | なし |
 | M02.04 | ある | `secret_like_environment_values_are_never_emitted`（実行: CI） | なし |
-| M02.05 | ある | fingerprint implementation と source-owner State は既に main に採用済み。採用 commit `bc7f8384e8` と、別の PR #34 merge commit `b4f42ec9` は区別する。main `472e02f0` の [Nagi CI `53149492526`（CI2）](https://github.com/Roy-To/NagiOS/actions/runs/53149492526) で fingerprint tests と共有登録検証が成功し、Ubuntu `dev verify` は登録32件・state 25件を検証、Windows launcher も state verification 成功。元の `build-provenance/state.json` は採用時の証拠として保持され、旧 BLOCKED は登録前の履歴 | なし（Host のみ）。Host foundation の範囲。release artifact から入力への追跡は M02.06 の残り） |
+| M02.05 | ある | fingerprint implementation と source-owner State は既に main に採用済み。採用 commit `bc7f8384e8` と、別の PR #34 merge commit `b4f42ec9` は区別する。main `472e02f0` の [Nagi CI `53149492526`（CI2）](https://github.com/Roy-To/NagiOS/actions/runs/53149492526) で fingerprint tests と共有登録検証が成功し、Ubuntu `dev verify` は登録32件・state 25件を検証、Windows launcher も state verification 成功。元の `build-provenance/state.json` は採用時の証拠として保持され、旧 BLOCKED は登録前の履歴 | なし（Host のみ）。Host foundation の範囲。release artifact から入力への追跡は M02.06 の残り。 |
 | M02.06 | 一部 | `release-kernel-provenance.yml`（カーネルの来歴証明） | カーネル以外（rootfs、アプリ、パッチ）を含め、公開物から入力まで辿る |
 
 ### M03 ライセンス / SBOM / リリース準拠
