@@ -21,9 +21,11 @@ from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, Flow
 
 
 def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+    record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
     return (b"\x01\x02---\nnagi-notes-version: 3\nobject-id: 019d\n"
-            + f'title: "{title}"\nrevision: {number}\n---\n'.encode()
-            + b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n")
+            + f'title: "{title}"\nrevision: {number}\ndeleted: false\n'
+              f'body-byte-length: {len(record_body)}\n---\n'.encode()
+            + record_body)
 
 
 def profile_record(object_id: int, number: int, title: str, body: bytes,
@@ -147,6 +149,29 @@ integrity body
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0][1].title, 'quote "here"')
         self.assertEqual(notes[0][1].body, body.decode().rstrip("\n"))
+
+    def test_legacy_notes_use_record_lengths_and_decode_title_escapes(self) -> None:
+        body = ("first line\n---\nnagi-notes-version: 3\nobject-id: 019e\n"
+                'title: "fake record"\nrevision: 0\ndeleted: false\n'
+                "body-byte-length: 0\n---\nlast line")
+        stored = revision(1, body, title=r'quote \"here\" \\ path')
+        notes = parse_notes(stored)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0][1].title, 'quote "here" \\ path')
+        self.assertEqual(notes[0][1].body, body)
+
+    def test_legacy_notes_reject_a_truncated_declared_body(self) -> None:
+        with self.assertRaisesRegex(DataError, "truncated legacy Notes body"):
+            parse_notes(revision(1, NOTE_BODY)[:-2])
+
+    def test_front_matter_like_note_body_does_not_change_revision_order(self) -> None:
+        body = (EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
+                'object-id: 019e\ntitle: "fake record"\nrevision: 0\n'
+                "deleted: false\nbody-byte-length: 0\n---\n")
+        stored = revision(1, body)
+        newest = newest_note_revision(stored)
+        self.assertEqual(newest, stored[2:])
+        self.assertIn(EDITED_BODY.encode(), newest)
 
     def test_invalid_profile_metadata_or_encoding_cannot_count_as_saved(self) -> None:
         prefix = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1)

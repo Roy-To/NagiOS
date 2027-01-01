@@ -25,7 +25,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Callable
 
-NOTES_HEADER = re.compile(rb"---\nnagi-notes-version: \d+\n(.*?)\n---\n", re.S)
+NOTES_HEADER = re.compile(
+    rb"---\nnagi-notes-version: (?P<version>\d+)\n(?P<metadata>.*?)\n---\n", re.S
+)
 PROFILE_NOTES_MAGIC = b"NAGI-PROFILE-NOTES\0\x01"
 SNAPSHOT_MAGIC = b"NAGSNP01"
 MAX_PROFILE_NOTES_BYTES = 64 * 1024 * 1024
@@ -372,6 +374,83 @@ def _decode_note_title(title: bytes) -> str:
     return re.sub(rb'\\(["\\nrt])', lambda match: escapes[match[1]], title[1:-1]).decode()
 
 
+def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
+    """Read raw Markdown Notes revisions, respecting each declared body length.
+
+    V1 did not store a body length, so its record ends at the next front-matter
+    header. V2/V3 records carry a byte length; advancing by that length keeps
+    front-matter-like note text inside the body.
+    """
+    records = []
+    offset = 0
+    while match := NOTES_HEADER.search(payload, offset):
+        try:
+            version = match.group("version").decode("ascii")
+            metadata = match.group("metadata").decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise DataError("invalid UTF-8 in legacy Notes metadata") from error
+        if version not in {"1", "2", "3"}:
+            raise DataError("unsupported legacy Notes version")
+        fields: dict[str, str] = {}
+        for line in metadata.splitlines():
+            key, separator, value = line.partition(": ")
+            if separator:
+                if key in fields:
+                    raise DataError("duplicate legacy Notes metadata")
+                fields[key] = value
+
+        body_start = match.end()
+        length_text = fields.get("body-byte-length")
+        if version == "1" and length_text is not None:
+            raise DataError("invalid legacy Notes v1 body length")
+        if version != "1" and length_text is None:
+            raise DataError("missing legacy Notes body length")
+        if length_text is None:
+            next_match = NOTES_HEADER.search(payload, body_start)
+            body_end = next_match.start() if next_match else len(payload)
+        else:
+            if not re.fullmatch(r"(?:0|[1-9][0-9]{0,7})", length_text):
+                raise DataError("invalid legacy Notes body length")
+            body_length = int(length_text)
+            if body_length > MAX_NOTE_BYTES:
+                raise DataError("legacy Notes body exceeds its size limit")
+            body_end = body_start + body_length
+            if body_end > len(payload):
+                raise DataError("truncated legacy Notes body")
+
+        body_bytes = payload[body_start:body_end]
+        try:
+            body = body_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise DataError("invalid UTF-8 in legacy Notes body") from error
+        required = ("object-id", "title", "revision", "deleted")
+        if any(name not in fields for name in required):
+            raise DataError("missing legacy Notes metadata")
+        try:
+            revision = int(fields["revision"])
+        except ValueError as error:
+            raise DataError("invalid legacy Notes revision") from error
+        if revision < 1:
+            raise DataError("invalid legacy Notes revision")
+        if fields["deleted"] not in {"true", "false"}:
+            raise DataError("invalid legacy Notes deleted flag")
+        title = fields["title"]
+        if title.startswith('"') and title.endswith('"'):
+            try:
+                title = _decode_note_title(title.encode("utf-8"))
+            except (UnicodeDecodeError, IndexError) as error:
+                raise DataError("invalid legacy Notes title") from error
+        record = payload[match.start():body_end]
+        records.append((fields["object-id"], Note(
+            title=title, body=BLOCK_ID.sub("", body).strip("\n"),
+            deleted=fields["deleted"] == "true", revision=revision,
+        ), record))
+        if len(records) > MAX_NOTE_REVISIONS:
+            raise DataError("too many legacy Notes revisions")
+        offset = body_end
+    return records
+
+
 def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
     """Every revision record in a Notes object file, oldest first."""
     history = _profile_note_history(payload)
@@ -383,21 +462,7 @@ def parse_notes(payload: bytes) -> list[tuple[str, Note]]:
             revision=revision,
             stored_record_sha256=digest,
         )) for object_id, revision, fields, body, digest in history]
-
-    records = []
-    for match in NOTES_HEADER.finditer(payload):
-        fields = dict(line.split(": ", 1) for line in match.group(1).decode().splitlines()
-                      if ": " in line)
-        length = int(fields["body-byte-length"])
-        body = payload[match.end():match.end() + length].decode()
-        title = fields["title"]
-        if title.startswith('"') and title.endswith('"'):
-            title = title[1:-1]
-        records.append((fields["object-id"], Note(
-            title=title, body=BLOCK_ID.sub("", body).strip("\n"),
-            deleted=fields["deleted"] == "true", revision=int(fields["revision"]),
-        )))
-    return records
+    return [(object_id, note) for object_id, note, _ in legacy_note_records(payload)]
 
 
 @contextmanager

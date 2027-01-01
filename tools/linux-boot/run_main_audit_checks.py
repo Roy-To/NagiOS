@@ -24,13 +24,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from main_image_data import DataError, calendar_titles, profile_note_records
+from main_image_data import DataError, calendar_titles, legacy_note_records, profile_note_records
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -42,23 +41,24 @@ LOCALE_TAGS = {"en": b"en-US", "ja": b"ja-JP"}
 # Only these paths leave the Data disk; account records stay inside it.
 DATA_PATHS = ("profile-notes-v1", "profile-calendar-v1", "profile-files-v1",
               "accounts/system-locale.v1")
-REVISION_SPLIT = re.compile(rb"---\nnagi-notes-version: ")
 
 
 def newest_note_revision(store: bytes) -> bytes:
     """Return the newest revision record of a Notes object file.
 
-    Each saved revision starts with a front matter block that opens with
-    "---\\nnagi-notes-version: ". Records are appended, so the last one is the
-    newest; its revision number is checked too.
+    The shared reader uses the stored byte length, so front matter text inside
+    a note body cannot add fake revisions or change the selected record.
     """
-    parts = REVISION_SPLIT.split(store)
-    if len(parts) < 2:
+    try:
+        records = legacy_note_records(store)
+    except DataError as error:
+        raise FlowError(str(error)) from error
+    if not records:
         raise FlowError("no Notes revision record found on the Data disk")
-    numbers = [int(match) for match in re.findall(rb"\nrevision: (\d+)\n", store)]
+    numbers = [note.revision for _, note, _ in records]
     if not numbers or numbers != sorted(numbers):
         raise FlowError(f"Notes revisions are missing or out of order: {numbers}")
-    return parts[-1]
+    return records[-1][2]
 
 
 def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
