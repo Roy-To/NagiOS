@@ -10,6 +10,7 @@ struct TestAuthority {
     denied_actions: Mutex<HashSet<(String, JobAction)>>,
     deny_handler: AtomicBool,
     unavailable_handler: AtomicBool,
+    handler_authorization_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     allow_urgent: AtomicBool,
     unavailable_priority: AtomicBool,
     unavailable_list: AtomicBool,
@@ -28,6 +29,10 @@ impl TestAuthority {
             .lock()
             .unwrap()
             .remove(&(caller.to_owned(), action));
+    }
+
+    fn block_next_handler_authorization(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
+        *self.handler_authorization_gate.lock().unwrap() = Some((entered, release));
     }
 }
 
@@ -82,6 +87,10 @@ impl JobAuthorization for TestAuthority {
         _owner: &JobOwner,
         _handler: &HandlerRef,
     ) -> Result<(), AuthorizationError> {
+        if let Some((entered, release)) = self.handler_authorization_gate.lock().unwrap().take() {
+            entered.wait();
+            release.wait();
+        }
         if self.unavailable_handler.load(Ordering::SeqCst) {
             Err(AuthorizationError::unavailable())
         } else if self.deny_handler.load(Ordering::SeqCst) {
@@ -1878,6 +1887,96 @@ fn unavailable_handler_authorization_interrupts_before_execution_and_can_recover
     assert_eq!(completed.id(), queued.record.id());
     assert_eq!(completed.state(), &JobState::Succeeded);
     assert_eq!(provider.call_count(), 1);
+}
+
+#[test]
+fn stop_requests_during_unavailable_handler_authorization_are_settled() {
+    for pause_requested in [false, true] {
+        let harness = harness(SchedulerConfig::new(1, 1, 4).unwrap());
+        let alice = caller("user.alice");
+        let handler = handler_ref(if pause_requested {
+            "pause-during-unavailable-handler-authorization"
+        } else {
+            "cancel-during-unavailable-handler-authorization"
+        });
+        let provider = register(
+            &harness,
+            TestHandler::scripted(handler.clone(), [HandlerOutcome::Succeeded])
+                .with_pause(true)
+                .with_recovery(RecoveryPolicy::VerifiedCheckpoint),
+        );
+        let queued = enqueue(&harness, &alice, &handler);
+        harness
+            .authority
+            .unavailable_handler
+            .store(true, Ordering::SeqCst);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        harness
+            .authority
+            .block_next_handler_authorization(entered.clone(), release.clone());
+
+        let scheduler = harness.scheduler.clone();
+        let worker = thread::spawn(move || scheduler.dispatch_one());
+        entered.wait();
+        let requested = if pause_requested {
+            harness.scheduler.pause(&alice, queued.record.id()).unwrap()
+        } else {
+            harness
+                .scheduler
+                .cancel(&alice, queued.record.id())
+                .unwrap()
+        };
+        assert_eq!(
+            requested.state(),
+            if pause_requested {
+                &JobState::PauseRequested
+            } else {
+                &JobState::CancelRequested
+            }
+        );
+        release.wait();
+
+        let result = worker.join().unwrap();
+        assert!(matches!(result, Ok(DispatchResult::Completed(_))));
+        let settled = harness.store.get(queued.record.id()).unwrap().unwrap();
+        assert_eq!(
+            settled.state(),
+            if pause_requested {
+                &JobState::Paused
+            } else {
+                &JobState::Cancelled
+            }
+        );
+        assert!(!settled.state().occupies_slot());
+        assert_eq!(provider.call_count(), 0);
+        assert!(!harness.events.snapshot().iter().any(|event| {
+            event.code() == JobEventCode::PermissionDenied
+                && event.job_id() == Some(queued.record.id())
+        }));
+
+        harness
+            .authority
+            .unavailable_handler
+            .store(false, Ordering::SeqCst);
+        let next_handler = handler_ref(if pause_requested {
+            "dispatch-after-unavailable-pause-settled"
+        } else {
+            "dispatch-after-unavailable-cancel-settled"
+        });
+        let next_provider = register(
+            &harness,
+            TestHandler::scripted(next_handler.clone(), [HandlerOutcome::Succeeded]),
+        );
+        let next = enqueue(&harness, &alice, &next_handler);
+        let DispatchResult::Completed(next_record) = harness.scheduler.dispatch_one().unwrap()
+        else {
+            panic!("settled stop request must release its occupied slot")
+        };
+        assert_eq!(next_record.id(), next.record.id());
+        assert_eq!(next_record.state(), &JobState::Succeeded);
+        assert_eq!(next_provider.call_count(), 1);
+    }
 }
 
 #[test]

@@ -1202,6 +1202,12 @@ impl Scheduler {
                 return Ok(completion.into_dispatch_result(attempted_attempt));
             }
             Err(error) => {
+                let (current, _) = self.current_active_claim(&claimed, &control)?;
+                if let Some(completion) =
+                    self.settle_pre_execution_stop(&claimed, &current, &control)?
+                {
+                    return Ok(completion.into_dispatch_result(attempted_attempt));
+                }
                 self.interrupt_claim_before_execution(&claimed, &control)?;
                 return Err(SchedulerError::Authorization(error));
             }
