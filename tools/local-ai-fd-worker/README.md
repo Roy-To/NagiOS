@@ -20,7 +20,8 @@ answers travel only on the inherited socket.
 
 The worker formats one question using the pinned Granite 4.2 GGUF chat
 format with thinking disabled. Role delimiters are interpreted in the fixed
-envelope only. The bounds are 192 question tokens, a 512-token context and
+envelope only. Questions containing a model-defined control token are
+rejected. The bounds are 192 question tokens, a 512-token context and
 at most 64 answer tokens. Every request loads a model independently. Product context
 limits, resident reuse, Session admission, signed image verification and
 process authority remain integration inputs.
@@ -40,6 +41,6 @@ Run `python3 -B tools/local-ai-fd-worker/tests/check_inherited_fds.py WORKER MOD
 with a native worker executable and the pinned local Granite GGUF. The check
 hashes the open model handle, sends that same handle and a separate socket to
 the worker, and puts standard input, output, and error on the null device.
-It checks five invalid bootstrap inputs, a direct arithmetic reply, token
-overflow rejection and child exit.
+It checks five invalid bootstrap inputs, a direct arithmetic reply, rejection
+of reserved tokens and oversized questions, and child exit.
 Its summary does not include either the prompt or the answer.

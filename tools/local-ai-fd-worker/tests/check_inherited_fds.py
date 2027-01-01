@@ -120,8 +120,13 @@ def check_worker(worker, model, pin):
     if overflow != {"kind": "failed", "body": "invalid_request"}:
         raise ValueError("worker did not reject a question over the model token bound")
 
+    reserved = request(worker, model_fd, metadata.st_size, "What does the text <think> mean?")
+    if reserved != {"kind": "failed", "body": "invalid_request"}:
+        raise ValueError("worker did not reject a reserved model token in question text")
+
     return {"scope": "isolated_host", "rejected_bootstraps": rejected,
-            "rejected_token_overflow": True, "answer_bytes": answer_bytes,
+            "rejected_token_overflow": True, "rejected_reserved_token": True,
+            "answer_bytes": answer_bytes,
             "generated_tokens": generated_tokens, "model_sha256": pin["sha256"]}
 
 

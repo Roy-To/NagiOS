@@ -1,5 +1,6 @@
 #include "llama.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -39,9 +40,18 @@ int tokenize_question(const llama_vocab *vocab, std::string_view question,
     }
     // Special tokens are interpreted only in the fixed format. Questions are
     // always literal content, including text resembling role delimiters.
-    const int content = tokenize(question, tokens.data() + prefix, max_question_tokens,
-                                 false, false);
+    auto *question_tokens = tokens.data() + prefix;
+    const int content = tokenize(question, question_tokens, max_question_tokens, false, false);
     if (content <= 0) {
+        return invalid_request;
+    }
+    // llama.cpp still recognizes USER_DEFINED tokens, including Granite's
+    // thinking tags, with parse_special=false.
+    const auto reserved = [&](llama_token token) {
+        return llama_vocab_get_attr(vocab, token) &
+               (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED);
+    };
+    if (std::any_of(question_tokens, question_tokens + content, reserved)) {
         return invalid_request;
     }
     const int suffix = tokenize(answer_prefix, tokens.data() + prefix + content,
