@@ -6269,6 +6269,157 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sigill_in_one_service_slot_preserves_a_peer_service_slot() {
+        let crashed_service_id = "system.fixture.m28-peer-isolation-crashed";
+        let peer_service_id = "system.fixture.m28-peer-isolation-live";
+        let crashed_directory = JournalDirectory::new();
+        let peer_directory = JournalDirectory::new();
+        let crashed_journal_path = crashed_directory.journal_path();
+        let peer_journal_path = peer_directory.journal_path();
+        let crashed_owner = LinuxC3SystemServiceSlotOwner::create_with_journal(
+            crashed_service_id,
+            &crashed_journal_path,
+        )
+        .unwrap();
+        let _crashed_shutdown = OwnerShutdownGuard(&crashed_owner);
+        let peer_owner =
+            LinuxC3SystemServiceSlotOwner::create_with_journal(peer_service_id, &peer_journal_path)
+                .unwrap();
+        let _peer_shutdown = OwnerShutdownGuard(&peer_owner);
+        let crashed_journal = owner_journal(&crashed_owner);
+        let peer_journal = owner_journal(&peer_owner);
+
+        let crashed_generation = crashed_owner.reserve_launch_generation().unwrap();
+        let peer_generation = peer_owner.reserve_launch_generation().unwrap();
+        let crashed_image = namespace_root_sigill_probe_elf();
+        let crashed_scope = FixtureScope::new_with_image(
+            crashed_service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            crashed_generation,
+            &crashed_image,
+        );
+        let peer_scope = FixtureScope::new(
+            peer_service_id,
+            1,
+            RecoveryLifecycleTransition::Initial,
+            peer_generation,
+        );
+
+        launch_image(&crashed_owner, &crashed_scope, &crashed_image).unwrap();
+        launch(&peer_owner, &peer_scope);
+        let crashed_proof = issue(&crashed_owner, &crashed_scope);
+        let peer_proof = issue(&peer_owner, &peer_scope);
+        assert!(crashed_proof.is_live().unwrap());
+        assert!(peer_proof.is_live().unwrap());
+        assert_eq!(peer_owner.active_child_count().unwrap(), 1);
+        confirm_isolated_endpoint(&peer_proof);
+        let peer_journal_while_live = std::fs::read(&peer_journal_path).unwrap();
+
+        allow_probe_to_exit(&crashed_proof);
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        let crashed_event = loop {
+            if let Some(event) = crashed_owner.poll().unwrap() {
+                break event;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "the crashed service child did not produce an exact reap"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(
+            crashed_event,
+            LifecycleEvent::ServiceExited {
+                service,
+                status: ServiceExitStatus {
+                    exit_code: None,
+                    signal: Some(4),
+                },
+                required: true,
+            } if service == crashed_service_id
+        ));
+        assert!(!crashed_proof.is_live().unwrap());
+
+        let crashed_terminal = match crashed_journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.service_id(), crashed_service_id);
+                assert_eq!(row.c3_launch_generation(), crashed_generation.get());
+                assert_eq!(row.scope_binding_digest(), &crashed_scope.binding);
+                assert_eq!(row.state(), C3SlotState::ClearedAndAbsent);
+                (row.durable_revision(), row.operation_id())
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("crashed service terminal row was not read back")
+            }
+        };
+
+        let peer_effects = AtomicUsize::new(0);
+        assert_eq!(
+            peer_proof
+                .with_live_authority_effect(|| peer_effects.fetch_add(1, Ordering::SeqCst))
+                .unwrap(),
+            0
+        );
+        assert_eq!(peer_effects.load(Ordering::SeqCst), 1);
+        assert!(peer_owner.poll().unwrap().is_none());
+        assert!(peer_proof.is_live().unwrap());
+        assert_eq!(peer_owner.active_child_count().unwrap(), 1);
+        assert_eq!(
+            std::fs::read(&peer_journal_path).unwrap(),
+            peer_journal_while_live,
+            "reaping one service slot must not append to its peer journal"
+        );
+        match peer_journal.readback() {
+            C3SlotJournalReadback::Committed(row) => {
+                assert_eq!(row.service_id(), peer_service_id);
+                assert_eq!(row.c3_launch_generation(), peer_generation.get());
+                assert_eq!(row.scope_binding_digest(), &peer_scope.binding);
+                assert_eq!(row.state(), C3SlotState::Live);
+            }
+            C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                panic!("the live peer service journal changed during another slot's reap")
+            }
+        }
+
+        allow_probe_to_exit(&peer_proof);
+        let peer_deadline = Instant::now() + Duration::from_secs(5);
+        let peer_event = loop {
+            if let Some(event) = peer_owner.poll().unwrap() {
+                break event;
+            }
+            assert!(
+                Instant::now() < peer_deadline,
+                "the peer service child did not produce an exact reap"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(
+            peer_event,
+            LifecycleEvent::ServiceExited {
+                service,
+                status: ServiceExitStatus {
+                    exit_code: Some(0),
+                    signal: None,
+                },
+                required: true,
+            } if service == peer_service_id
+        ));
+        assert_eq!(
+            match crashed_journal.readback() {
+                C3SlotJournalReadback::Committed(row) => {
+                    (row.durable_revision(), row.operation_id())
+                }
+                C3SlotJournalReadback::Empty | C3SlotJournalReadback::Unknown => {
+                    panic!("crashed service terminal row disappeared")
+                }
+            },
+            crashed_terminal,
+            "reaping the peer must not mutate the crashed service terminal row"
+        );
+    }
+
     #[cfg(all(linux_dev_ws10, not(nagi_release_build)))]
     #[test]
     fn ws10_stop_reaps_the_exact_owned_identity_child() {
