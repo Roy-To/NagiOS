@@ -102,10 +102,27 @@ jobs:
           fi
           python3 -B tools/servo/fixture_frame.py "$NAGI_SERVO_TEST_FRAME"
           printf 'path=%s\n' "$NAGI_SERVO_TEST_FRAME" >> "$GITHUB_OUTPUT"
-      - name: Upload the validated Servo HTTPS fixture frame
+      - name: Verify the real Servo frame under the Albert chrome
+        id: albert-preview
         if: steps.embedded-frame.outputs.path != ''
+        shell: bash
+        env:
+          SERVO_FRAME: ${{ steps.embedded-frame.outputs.path }}
+          CARGO_BUILD_JOBS: 2
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly-2025-08-01 --profile minimal
+          preview="$(dirname "$SERVO_FRAME")/albert-trusted-https.ppm"
+          cargo +nightly-2025-08-01 run --locked -p nagi-albert-linux-tests \
+            --bin albert-linux-preview -- --servo-frame "$SERVO_FRAME" > "$preview"
+          python3 -B tools/servo/fixture_frame.py "$SERVO_FRAME" --albert-preview "$preview"
+          printf 'path=%s\n' "$preview" >> "$GITHUB_OUTPUT"
+      - name: Upload the validated Servo HTTPS fixture and Albert preview
+        if: steps.albert-preview.outputs.path != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: servo-trusted-https-fixture-frame
-          path: ${{ steps.embedded-frame.outputs.path }}
+          path: |
+            ${{ steps.embedded-frame.outputs.path }}
+            ${{ steps.albert-preview.outputs.path }}
           if-no-files-found: error
