@@ -1191,14 +1191,20 @@ impl Scheduler {
             });
         }
 
-        if self
+        match self
             .authorization
             .authorize_handler(claimed.owner(), claimed.handler())
-            .is_err()
         {
-            let completion =
-                self.complete_authorization_denied_with_clock_retention(claimed, &control, false)?;
-            return Ok(completion.into_dispatch_result(attempted_attempt));
+            Ok(()) => {}
+            Err(error) if error.code() == AuthorizationErrorCode::Denied => {
+                let completion = self
+                    .complete_authorization_denied_with_clock_retention(claimed, &control, false)?;
+                return Ok(completion.into_dispatch_result(attempted_attempt));
+            }
+            Err(error) => {
+                self.interrupt_claim_before_execution(&claimed, &control)?;
+                return Err(SchedulerError::Authorization(error));
+            }
         }
 
         if self.sample_time().is_err() {
@@ -1225,6 +1231,36 @@ impl Scheduler {
         .unwrap_or(HandlerOutcome::Failed(JobFailureCode::Permanent));
         let completion = self.complete_with_clock_retention(claimed, outcome, &control, true)?;
         Ok(completion.into_dispatch_result(attempted_attempt))
+    }
+
+    fn interrupt_claim_before_execution(
+        &self,
+        claimed: &JobRecord,
+        control: &Arc<RunControl>,
+    ) -> Result<(), SchedulerError> {
+        for _ in 0..MAX_RECORD_CAS_RETRIES {
+            let (mut current, claim_is_current) = self.current_active_claim(claimed, control)?;
+            if !claim_is_current {
+                return Ok(());
+            }
+            current
+                .set_state(JobState::Interrupted, claimed.updated_at())
+                .map_err(|_| SchedulerError::InvalidTransition)?;
+            match self.save_record(current) {
+                Ok(saved) => {
+                    self.emit_for_record(
+                        claimed.updated_at(),
+                        JobEventCode::StateTransition,
+                        &saved,
+                        None,
+                    );
+                    return Ok(());
+                }
+                Err(SchedulerError::Store(JobStoreError::Conflict)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(SchedulerError::Store(JobStoreError::Conflict))
     }
 
     fn settle_pre_execution_stop(

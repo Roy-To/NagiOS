@@ -1825,6 +1825,62 @@ fn permission_changes_before_retry_block_provider_execution() {
 }
 
 #[test]
+fn unavailable_handler_authorization_interrupts_before_execution_and_can_recover() {
+    let harness = harness(SchedulerConfig::default());
+    let caller = caller("user.alice");
+    let handler = handler_ref("unavailable-dispatch-authorization");
+    let provider = register(
+        &harness,
+        TestHandler::scripted(handler.clone(), [HandlerOutcome::Succeeded])
+            .with_recovery(RecoveryPolicy::Idempotent),
+    );
+    let queued = enqueue(&harness, &caller, &handler);
+    harness
+        .authority
+        .unavailable_handler
+        .store(true, Ordering::SeqCst);
+
+    assert!(matches!(
+        harness.scheduler.dispatch_one(),
+        Err(SchedulerError::Authorization(error))
+            if error.code() == AuthorizationErrorCode::Unavailable
+    ));
+    assert_eq!(provider.call_count(), 0);
+    assert_eq!(
+        harness
+            .store
+            .get(queued.record.id())
+            .unwrap()
+            .unwrap()
+            .state(),
+        &JobState::Interrupted
+    );
+    assert!(!harness.events.snapshot().iter().any(|event| {
+        event.code() == JobEventCode::PermissionDenied && event.job_id() == Some(queued.record.id())
+    }));
+
+    harness
+        .authority
+        .unavailable_handler
+        .store(false, Ordering::SeqCst);
+    let recovered = harness.scheduler.recover_startup().unwrap();
+    assert_eq!(
+        recovered
+            .iter()
+            .find(|record| record.id() == queued.record.id())
+            .unwrap()
+            .state(),
+        &JobState::Queued
+    );
+    let DispatchResult::Completed(completed) = harness.scheduler.dispatch_one().unwrap() else {
+        panic!("the recovered job should execute after authorization returns")
+    };
+    assert_eq!(completed.id(), queued.record.id());
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(provider.call_count(), 1);
+}
+
+#[test]
 fn owner_inspect_cancel_and_list_authorization_are_separate() {
     let harness = harness(SchedulerConfig::default());
     let alice = caller("user.alice");
