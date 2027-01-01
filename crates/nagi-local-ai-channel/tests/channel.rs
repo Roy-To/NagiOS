@@ -17,9 +17,9 @@ fn measured_answer_binds_the_count_and_text_to_one_bounded_terminal() {
         })
     };
     let mut wire = Vec::new();
-    write_frame(&mut wire, 7, &answer(5)).unwrap();
-    assert_eq!(read_frame(&mut &wire[..]).unwrap(), Some((7, answer(5))));
-    for invalid in [0, 9] {
+    write_frame(&mut wire, 7, &answer(64)).unwrap();
+    assert_eq!(read_frame(&mut &wire[..]).unwrap(), Some((7, answer(64))));
+    for invalid in [0, 65] {
         let mut rejected = Vec::new();
         assert!(matches!(
             write_frame(&mut rejected, 7, &answer(invalid)),

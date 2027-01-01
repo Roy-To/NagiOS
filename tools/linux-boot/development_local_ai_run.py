@@ -207,7 +207,7 @@ def require_lifecycle(serial, media_generation, worker_pins):
         "worker=started": worker + rf" media_generation={number}"
         + r" worker_file=(engine-x86_64(?:-avx2)?) worker_sha256=([0-9a-f]{64})",
         "worker=reap_pending": worker,
-        "worker=reaped": worker + r"(?: generated_tokens=([1-8]))?",
+        "worker=reaped": worker + r"(?: generated_tokens=([1-9]|[1-5][0-9]|6[0-4]))?",
         "owner=answer_written": request,
     }
     observed = {}

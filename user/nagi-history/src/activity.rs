@@ -3,6 +3,7 @@
 //! Activity records describe operations and references only. Arbitrary payloads,
 //! document contents, credentials, and model reasoning are never retained here.
 
+use crate::wayback::MAX_RESTORE_ITEMS;
 use crate::{ActivityContext, ObjectId, WorkspaceId};
 pub use nagi_model::TransactionId;
 
@@ -296,22 +297,22 @@ impl MetadataEntry {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ObjectRefs {
-    values: [Option<ObjectId>; MAX_ACTIVITY_OBJECTS],
+struct ObjectRefs<const N: usize> {
+    values: [Option<ObjectId>; N],
     length: u8,
 }
 
-impl ObjectRefs {
+impl<const N: usize> ObjectRefs<N> {
     const EMPTY: Self = Self {
-        values: [None; MAX_ACTIVITY_OBJECTS],
+        values: [None; N],
         length: 0,
     };
 
-    fn push(&mut self, value: ObjectId) -> Result<(), ActivityError> {
+    fn push(&mut self, value: ObjectId, limit: usize) -> Result<(), ActivityError> {
         if self.contains(value) {
             return Ok(());
         }
-        if self.length as usize == MAX_ACTIVITY_OBJECTS {
+        if self.length as usize >= limit {
             return Err(ActivityError::TooManyObjects);
         }
         self.values[self.length as usize] = Some(value);
@@ -319,7 +320,7 @@ impl ObjectRefs {
         Ok(())
     }
 
-    fn contains(self, value: ObjectId) -> bool {
+    fn contains(&self, value: ObjectId) -> bool {
         self.values[..self.length as usize].contains(&Some(value))
     }
 
@@ -339,8 +340,8 @@ pub struct ActivityDraft {
     result: EventResult,
     reversibility: Reversibility,
     provenance: Provenance,
-    targets: ObjectRefs,
-    sources: ObjectRefs,
+    targets: ObjectRefs<MAX_RESTORE_ITEMS>,
+    sources: ObjectRefs<MAX_ACTIVITY_OBJECTS>,
     action_group_id: Option<ActionGroupId>,
     transaction_id: Option<TransactionId>,
     correlation_id: Option<CorrelationId>,
@@ -411,12 +412,17 @@ impl ActivityDraft {
     }
 
     pub fn with_target(mut self, object: ObjectId) -> Result<Self, ActivityError> {
-        self.targets.push(object)?;
+        // A completed restore represents every object in the same restore plan.
+        let limit = match self.action {
+            ActionKind::RestoreApplied => MAX_RESTORE_ITEMS,
+            _ => MAX_ACTIVITY_OBJECTS,
+        };
+        self.targets.push(object, limit)?;
         Ok(self)
     }
 
     pub fn with_source(mut self, object: ObjectId) -> Result<Self, ActivityError> {
-        self.sources.push(object)?;
+        self.sources.push(object, MAX_ACTIVITY_OBJECTS)?;
         Ok(self)
     }
 
@@ -558,8 +564,8 @@ pub struct ActivityEvent {
     result: EventResult,
     reversibility: Reversibility,
     provenance: Provenance,
-    targets: ObjectRefs,
-    sources: ObjectRefs,
+    targets: ObjectRefs<MAX_RESTORE_ITEMS>,
+    sources: ObjectRefs<MAX_ACTIVITY_OBJECTS>,
     action_group_id: Option<ActionGroupId>,
     transaction_id: Option<TransactionId>,
     correlation_id: Option<CorrelationId>,
@@ -1263,6 +1269,33 @@ mod tests {
             requested_by: USER,
             originating_intent: IntentId(22),
             delegated_authority: AuthorityRef(33),
+        }
+    }
+
+    #[test]
+    fn only_completed_restores_can_index_more_than_four_targets() {
+        for (action, limit) in [
+            (ActionKind::RestoreApplied, MAX_RESTORE_ITEMS),
+            (ActionKind::RestoreFailed, MAX_ACTIVITY_OBJECTS),
+            (ActionKind::RestorePlanned, MAX_ACTIVITY_OBJECTS),
+        ] {
+            let mut event = draft(1, USER, action);
+            for id in 1..=limit as u64 {
+                event = event.with_target(ObjectId(id)).unwrap();
+            }
+            assert_eq!(
+                event.with_target(ObjectId(limit as u64 + 1)),
+                Err(ActivityError::TooManyObjects)
+            );
+            assert_eq!(event.with_target(ObjectId(1)), Ok(event));
+
+            for id in 1..=MAX_ACTIVITY_OBJECTS as u64 {
+                event = event.with_source(ObjectId(id)).unwrap();
+            }
+            assert_eq!(
+                event.with_source(ObjectId(MAX_ACTIVITY_OBJECTS as u64 + 1)),
+                Err(ActivityError::TooManyObjects)
+            );
         }
     }
 

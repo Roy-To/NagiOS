@@ -7,6 +7,9 @@ use std::{
 
 use nagi_local_ai_channel::{Failure, MAX_ANSWER_BYTES, MAX_MEASURED_TOKENS};
 
+const NATIVE_INVALID_REQUEST: c_int = -2;
+const NATIVE_OUTPUT_TOO_LARGE: c_int = -3;
+
 pub struct Answer {
     pub text: String,
     pub generated_tokens: u8,
@@ -60,6 +63,12 @@ pub fn infer(
     };
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
+    }
+    if tokens == NATIVE_INVALID_REQUEST {
+        return Err(Failure::InvalidRequest);
+    }
+    if tokens == NATIVE_OUTPUT_TOO_LARGE {
+        return Err(Failure::OutputTooLarge);
     }
     let generated_tokens = u8::try_from(tokens).map_err(|_| Failure::EngineExited)?;
     if !(1..=MAX_MEASURED_TOKENS).contains(&generated_tokens)

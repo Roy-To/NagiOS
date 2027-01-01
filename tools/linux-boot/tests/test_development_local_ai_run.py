@@ -249,6 +249,8 @@ class LocalAiRunTests(unittest.TestCase):
         })
         self.assertEqual(check([*lines[:2], lines[2] + " generated_tokens=5", lines[3]])[
             "generated_tokens"], 5)
+        self.assertEqual(check([*lines[:2], lines[2] + " generated_tokens=64", lines[3]])[
+            "generated_tokens"], 64)
         self.assertEqual(check([lines[1], lines[0], *lines[2:]]), check(lines))
         pending = lines[2].replace("worker=reaped", "worker=reap_pending")
         delayed = check([*lines[:2], pending, lines[2] + " generated_tokens=5", lines[3]])
@@ -267,7 +269,7 @@ class LocalAiRunTests(unittest.TestCase):
             "mixed media": [lines[0], lines[1].replace("media_generation=1", "media_generation=2"), *lines[2:]],
             "wrong worker profile": [lines[0], lines[1].replace("-avx2", ""), *lines[2:]],
             "wrong worker digest": [lines[0], lines[1].replace("6" * 64, "5" * 64), *lines[2:]],
-            "wrong token count": [*lines[:2], lines[2] + " generated_tokens=9", lines[3]],
+            "wrong token count": [*lines[:2], lines[2] + " generated_tokens=65", lines[3]],
             "unreaped count": [*lines[:2], lines[2].replace("reaped", "reap_pending")
                                + " generated_tokens=5", lines[3]],
             "reap pending": [*lines[:2], lines[2].replace("reaped", "reap_pending"), lines[3]],
