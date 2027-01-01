@@ -359,9 +359,36 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, ModelError> {
 }
 
 /// Decode `elements` little-endian f32 values starting at `offset`.
+/// Returns an empty vector when the requested byte range overflows or exceeds
+/// the supplied buffer.
 pub fn read_f32s(bytes: &[u8], offset: usize, elements: usize) -> Vec<f32> {
-    bytes[offset..offset + elements * 4]
-        .chunks_exact(4)
+    let Some(byte_len) = elements.checked_mul(4) else {
+        return Vec::new();
+    };
+    let Some(end) = offset.checked_add(byte_len) else {
+        return Vec::new();
+    };
+    let Some(raw) = bytes.get(offset..end) else {
+        return Vec::new();
+    };
+    raw.chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_f32s;
+
+    #[test]
+    fn read_f32s_rejects_unrepresentable_or_out_of_range_slices_without_panicking() {
+        assert!(read_f32s(&[0; 4], usize::MAX, 1).is_empty());
+        assert!(read_f32s(&[], 0, usize::MAX).is_empty());
+        assert!(read_f32s(&[0; 3], 0, 1).is_empty());
+    }
+
+    #[test]
+    fn read_f32s_decodes_an_in_bounds_value() {
+        assert_eq!(read_f32s(&[0, 0, 128, 63], 0, 1), [1.0]);
+    }
 }

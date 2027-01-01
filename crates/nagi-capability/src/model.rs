@@ -100,7 +100,8 @@ fn valid_network_origin(origin: &str, require_canonical_ipv6: bool) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
-    if !matches!(scheme, "http" | "https")
+    if origin.len() > 512
+        || !matches!(scheme, "http" | "https")
         || authority.is_empty()
         || authority.len() > 512
         || authority
@@ -525,6 +526,15 @@ mod tests {
                 "accepted non-canonical origin {origin}"
             );
         }
+    }
+
+    #[test]
+    fn network_scope_rejects_origin_over_schema_length_limit() {
+        let origin = format!("https://{}", "a".repeat(505));
+        assert_eq!(origin.len(), 513);
+        assert!(CapabilityScope::NetworkOrigin { origin }
+            .validate()
+            .is_err());
     }
 
     #[test]
