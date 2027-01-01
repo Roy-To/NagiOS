@@ -48,22 +48,52 @@ class M21SdkLinuxProductWorkflowTests(unittest.TestCase):
     def test_boot_dependencies_trigger_pr_and_main_push(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         expected = {
+            "tools/linux-boot/build_main_image.py",
             "tools/linux-boot/boot_acceptance.py",
             "tools/linux-boot/build_dev_service_cpio.py",
+            "tools/linux-boot/main_image_evidence.py",
             "tools/linux-boot/main_image_data.py",
+            "tools/linux-boot/package_inventory_observation.py",
+            "tools/linux-boot/pinned_candidate_receipt.py",
             "tools/linux-boot/prepare.py",
             "tools/linux-boot/release_system_image.py",
+            "tools/linux-boot/run_main_image_flow.py",
             "tools/linux-boot/run_qemu_child.py",
+            "tools/linux-boot/run_sdk_sample.py",
             "tools/linux-boot/task24_recovery_serials.py",
             "tools/linux-boot/task24_release_gate.py",
             "tools/linux-boot/task24_rfb_automatic.py",
             "tools/linux-boot/task24_rfb_input.py",
+            "tools/linux-boot/test_m21_sdk_linux_product_workflow.py",
             "tools/linux-boot/test_pinned_candidate_receipt.py",
         }
         for event in ("pull_request", "push"):
             with self.subTest(event=event):
                 self.assertEqual(expected - event_paths(source, event), set())
 
+    def test_manifest_schema_validation_and_its_pinned_dependency_trigger_pr_and_main_push(
+        self,
+    ):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        expected = {
+            "tools/nagi-pkg/requirements-test.txt",
+            "tools/nagi-pkg/schema_validation/validate_fixtures.py",
+        }
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertTrue(expected <= event_paths(source, event))
+
+    def test_manifest_schema_validation_runs_in_the_linux_product_workflow(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "python3 -m pip install --disable-pip-version-check -r "
+            "tools/nagi-pkg/requirements-test.txt",
+            source,
+        )
+        self.assertIn(
+            "python3 -B tools/nagi-pkg/schema_validation/validate_fixtures.py",
+            source,
+        )
 
     def test_bootstrap_fetch_inputs_trigger_pr_and_main_push(self):
         source = WORKFLOW.read_text(encoding="utf-8")
