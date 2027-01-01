@@ -65,6 +65,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
             "Home opened the matching Files preview and the folder first page": True,
             "Home visibly retained only the other provider's rows after each revocation": True,
             "Home no longer displayed either fixture provider after signing out and back in": True,
+            "After reboot, Home showed neither fixture provider until separate new grants restored both": True,
         })
         scenario.register.assert_called_once_with(guest, before_input=ANY)
         scenario.unlock.assert_called_once_with(guest, "unlock", before_input=ANY)
@@ -478,7 +479,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                             media = "Home search setup media"
                         else:
                             exercise = partial(exercise_home_search_seeded_files,
-                                               scenario, root, (DIRECTORY, "crosscheck.txt"))
+                                               scenario, root, (DIRECTORY, "crosscheck.txt"), control=True)
                             media = "Home search seeded Files media"
                         if error is None:
                             exercise()
@@ -623,6 +624,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                         self.assertNotIn("Home search seeded Files media", scenario.info)
 
     def test_seeded_files_uses_regular_consent_and_checks_each_exact_result(self):
+        from home_search_fixture import QUERY
         from run_main_image_scenarios import exercise_home_search_seeded_files
 
         with tempfile.TemporaryDirectory() as scratch:
@@ -634,15 +636,31 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
             with (patch("run_main_image_scenarios.Guest") as make_guest,
                   patch("home_search_destinations.select_fixture_destination",
                         return_value=("a" * 64, "b" * 64)) as destination):
-                guest = make_guest.return_value
-                guest.boot_media.return_value = ["system", "data"]
-                guest.process.returncode = 0
-                guest.process.poll.return_value = None
-                guest.lines.return_value = []
-                guest.serial.read_bytes.return_value = OBSERVED_SERIAL
+                guest, rebooted = Mock(run=private), Mock(run=private)
+
+                def launch(_bundle, _directory, boot_number):
+                    if boot_number == 2:
+                        return guest
+                    guest.stop.assert_called_once_with()
+                    self.assertEqual(boot_number, 3)
+                    return rebooted
+
+                make_guest.side_effect = launch
+                for boot in (guest, rebooted):
+                    boot.boot_media.return_value = ["system", "data"]
+                    boot.process.returncode = 0
+                    boot.process.poll.return_value = None
+                    boot.lines.return_value = []
+                    boot.serial.read_bytes.return_value = OBSERVED_SERIAL
                 exercise_home_search_seeded_files(scenario, private, (DIRECTORY, "crosscheck.txt"))
 
-            make_guest.assert_called_once_with(scenario.bundle, private, 2)
+            self.assertEqual(make_guest.call_args_list, [
+                call(scenario.bundle, private, 2), call(scenario.bundle, private, 3),
+            ])
+            guest.stop.assert_called_once_with()
+            rebooted.stop.assert_called_once_with()
+            self.assertEqual(rebooted.type.call_args_list, [call(QUERY)] * 3)
+            self.assertEqual(scenario.info["Home search after relogin reboot media"], ["system", "data"])
             self.assertEqual(destination.call_args_list, [
                 call(guest, root / "01-home-note-selection.ppm", root / "02-home-note-destination.ppm", "en", "note"),
                 call(guest, root / "03-home-file-selection.ppm", root / "04-home-file-destination.ppm", "en", "file_preview"),
@@ -651,6 +669,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
             self.assertEqual([step["sha256"] for step in scenario.steps], ["a" * 64, "b" * 64] * 3)
             self.assertEqual(scenario.unlock.call_args_list, [
                 call(guest, "seeded-unlock", before_input=ANY), call(guest, "home-relogin-unlock", before_input=ANY),
+                call(rebooted, "home-after-reboot-unlock", before_input=ANY),
             ])
             self.assertEqual(scenario.info["Home search seeded Files media"], ["system", "data"])
             self.assertEqual(guest.keys.call_args_list, [
@@ -696,6 +715,11 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                 "home-notes-restored-launcher", "home-notes-restored-reopened", "home-notes-restored-results",
                 "home-signout-launcher", "home-signout-focused", "home-signed-out",
                 "home-relogin-launcher", "home-relogin-reopened", "home-relogin-results",
+                "reboot-home-launcher", "reboot-home-open", "reboot-home-initial-results",
+                "reboot-home-notes-requested", "reboot-home-notes-confirm", "reboot-home-notes-launcher",
+                "reboot-home-notes-reopened", "reboot-home-notes-results",
+                "reboot-home-files-requested", "reboot-home-files-confirm", "reboot-home-files-launcher",
+                "reboot-home-files-reopened", "reboot-home-files-results",
             ])
             signout_focused = next(args.kwargs["expected_frame"]
                                    for args in scenario.shot.call_args_list

@@ -1881,7 +1881,9 @@ def notes_activity_reboot(s: Scenario) -> dict[str, bool]:
     return notes_activity(s, reboot=True)
 
 
-def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: bool = False) -> None:
+def exercise_home_search_prompt_targets(
+    s: Scenario, guest: Guest, *, control: bool = False, after_reboot: bool = False,
+) -> None:
     from home_search_destinations import notes_document_visible, select_fixture_destination
     from home_search_fixture import QUERY, SECOND_PROFILE_QUERY
     from home_search_frames import (
@@ -1896,6 +1898,8 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
     type_text = guard_guest_input(guest.type, check_input_health)
 
     def capture(name: str, description: str, *, expected_frame: Callable[[bytes], bool]) -> None:
+        if after_reboot:
+            name = f"reboot-{name}"
         s.shot(guest, name, description, expected_frame=expected_frame,
                before_publish=lambda: require_home_search_input_health(guest, name))
 
@@ -1945,10 +1949,12 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
     def notes_visible(frame: bytes) -> bool:
         return search_state_visible(frame, s.locale, "notes_enabled")
 
-    s.record_home_search_stage("open-home")
-    keys("esc")
+    if not after_reboot:
+        s.record_home_search_stage("open-home")
+        keys("esc")
     open_home("home-launcher", "home-open")
-    s.record_home_search_stage("initial-search-results")
+    if not after_reboot:
+        s.record_home_search_stage("initial-search-results")
     search_home("initial", "initial")
     if control:
         s.record_home_search_stage("verify-standard-home")
@@ -1990,18 +1996,20 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         capture("home-control-notes-open", "Notes displayed the saved fixture title and body",
                expected_frame=lambda frame: notes_document_visible(frame, s.locale))
         return
-    s.record_home_search_stage("verify-consent")
+    if not after_reboot:
+        s.record_home_search_stage("verify-consent")
     for key, provider, caption, cancelled, phase in (
         ("f7", "notes", "Let Home search note titles?", home_visible, "notes_enabled"),
         ("f8", "files", "Let Home search file names?", notes_visible, "both_enabled"),
     ):
-        keys(key)
-        capture_permission(f"home-{provider}-consent", caption)
-        keys("tab")
-        capture_permission(f"home-{provider}-allow", caption, confirm_focused=True)
-        keys("esc")
-        capture(f"home-{provider}-cancelled", f"Returned to Home after cancelling {provider} consent",
-               expected_frame=cancelled)
+        if not after_reboot:
+            keys(key)
+            capture_permission(f"home-{provider}-consent", caption)
+            keys("tab")
+            capture_permission(f"home-{provider}-allow", caption, confirm_focused=True)
+            keys("esc")
+            capture(f"home-{provider}-cancelled", f"Returned to Home after cancelling {provider} consent",
+                   expected_frame=cancelled)
 
         keys(key)
         capture_permission(f"home-{provider}-requested", caption)
@@ -2012,6 +2020,9 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         # launcher to repaint so the next click cannot go to the old surface.
         open_home(f"home-{provider}-launcher", f"home-{provider}-reopened")
         search_home(provider, phase)
+
+    if after_reboot:
+        return
 
     s.record_home_search_stage("open-destinations")
     for stage, role, observation in (
@@ -2198,6 +2209,36 @@ def exercise_home_search_seeded_files(
     require_home_search_stopped_guest(guest, observed, "Home search seeded Files")
     verify_seeded_data()
     s.info["Home search seeded Files media"] = media
+    if control:
+        return
+
+    s.record_home_search_stage("reboot-after-relogin")
+    rebooted = Guest(s.bundle, private, 3)
+    stage = "Home search after relogin reboot"
+
+    def check_reboot_input_health() -> None:
+        require_home_search_input_health(rebooted, stage)
+
+    try:
+        rebooted_media = rebooted.boot_media(s.bundle)
+        if rebooted_media != media:
+            raise FlowError(f"{stage} did not reuse the pinned media")
+        rebooted.wait_for(DISPLAY_READY, 120)
+        verify_seeded_data()
+        require_home_search_guest_health(rebooted.lines(), stage)
+        s.unlock(rebooted, "home-after-reboot-unlock", before_input=check_reboot_input_health)
+        s.record_home_search_stage("verify-search-after-reboot")
+        exercise_home_search_prompt_targets(s, rebooted, after_reboot=True)
+        observed = observe_home_search_serial_before_stop(rebooted, stage)
+    finally:
+        rebooted.stop()
+        for name in ("serial-boot3.log", "qemu-boot3.log"):
+            log = private / name
+            if log.is_file():
+                shutil.move(log, s.run / name)
+    require_home_search_stopped_guest(rebooted, observed, stage)
+    verify_seeded_data()
+    s.info["Home search after relogin reboot media"] = rebooted_media
 
 
 HOME_SEARCH_STAGES = (
@@ -2221,6 +2262,8 @@ HOME_SEARCH_STAGES = (
     "relogin-unlock",
     "relogin-search-results",
     "finalize-guest",
+    "reboot-after-relogin",
+    "verify-search-after-reboot",
 )
 
 HOME_SETUP_CHECKS = (
@@ -2236,6 +2279,7 @@ HOME_PUBLIC_CHECKS = {
         "Home opened the matching Files preview and the folder first page",
         "Home visibly retained only the other provider's rows after each revocation",
         "Home no longer displayed either fixture provider after signing out and back in",
+        "After reboot, Home showed neither fixture provider until separate new grants restored both",
     ),
     "home-search-control": HOME_SETUP_CHECKS + (
         "Standard Home displayed no fixture rows or consent dialog after either shortcut",
