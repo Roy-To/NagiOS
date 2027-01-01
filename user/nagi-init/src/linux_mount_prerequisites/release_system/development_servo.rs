@@ -6,7 +6,10 @@ use super::{
     PRODUCT_KEY,
 };
 use nagi_system_service_launch::{VerifiedDevelopmentServoMedia, MAX_SIGNED_SERVO_MEDIA_BYTES};
-use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+use rustix::fs::{
+    fchmod, fcntl_add_seals, fcntl_get_seals, memfd_create, openat2, MemfdFlags, Mode, OFlags,
+    ResolveFlags, SealFlags,
+};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
@@ -17,6 +20,12 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 const MAPPING_NAME: &[u8] = b"nagi-development-servo";
 const MOUNT_PATH: &str = "/nagi-servo";
 const MOUNT_TARGET: &CStr = c"/nagi-servo";
+const CHUNK_BYTES: usize = 64 * 1024;
+const EXECUTABLE_SEALS: SealFlags = SealFlags::WRITE
+    .union(SealFlags::SHRINK)
+    .union(SealFlags::GROW)
+    .union(SealFlags::EXEC)
+    .union(SealFlags::SEAL);
 
 pub(in crate::linux_init) struct VerifiedServoDisk {
     disk: File,
@@ -147,6 +156,7 @@ impl VerifiedServoDisk {
             _mount: guard,
             _mapping: mapping,
             _disk: self.disk,
+            descriptor: self.descriptor,
         })
     }
 }
@@ -157,12 +167,81 @@ pub(in crate::linux_init) struct VerifiedServoWorker {
     _mount: MountGuard,
     _mapping: Mapping,
     _disk: File,
+    descriptor: VerifiedDevelopmentServoMedia,
 }
 
 impl VerifiedServoWorker {
-    pub(in crate::linux_init) fn file(&self) -> &File {
-        &self.worker
+    /// Use the launch owner's shmem budget. The source mount stays noexec.
+    pub(in crate::linux_init) fn stage(
+        self,
+        max_executable_bytes: NonZeroU64,
+    ) -> Result<StagedServoExecutable, &'static str> {
+        let file = stage_executable(
+            &self.worker,
+            self.descriptor.worker_size_bytes(),
+            self.descriptor.worker_sha256(),
+            max_executable_bytes,
+        )?;
+        Ok(StagedServoExecutable { file, _media: self })
     }
+}
+
+pub(in crate::linux_init) struct StagedServoExecutable {
+    file: File,
+    // Keep authenticated source and mount ownership through exact child reap.
+    _media: VerifiedServoWorker,
+}
+
+impl StagedServoExecutable {
+    pub(in crate::linux_init) fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+fn stage_executable(
+    source: &File,
+    length: u64,
+    expected: &str,
+    max_executable_bytes: NonZeroU64,
+) -> Result<File, &'static str> {
+    if !(1..=max_executable_bytes.get()).contains(&length) {
+        return Err("servo_worker_exceeds_staging_budget");
+    }
+    let executable = memfd_create(
+        c"nagi-development-servo-executable",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::EXEC,
+    )
+    .map(File::from)
+    .map_err(|_| "servo_worker_staging_unavailable")?;
+
+    copy_worker(source, &executable, length)?;
+    fchmod(&executable, Mode::from_raw_mode(0o555))
+        .map_err(|_| "servo_worker_staging_mode_failed")?;
+    fcntl_add_seals(&executable, EXECUTABLE_SEALS).map_err(|_| "servo_worker_sealing_failed")?;
+    let seals = fcntl_get_seals(&executable).map_err(|_| "servo_worker_sealing_failed")?;
+    if !seals.contains(EXECUTABLE_SEALS) {
+        return Err("servo_worker_sealing_failed");
+    }
+    // Verify the sealed file itself, then hand off that same descriptor.
+    verify_worker(&executable, length, expected)?;
+    Ok(executable)
+}
+
+fn copy_worker(source: &File, destination: &File, length: u64) -> Result<(), &'static str> {
+    let mut buffer = [0; CHUNK_BYTES];
+    let mut offset = 0;
+    while offset < length {
+        let count = (length - offset).min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..count];
+        source
+            .read_exact_at(chunk, offset)
+            .map_err(|_| "servo_worker_read_failed")?;
+        destination
+            .write_all_at(chunk, offset)
+            .map_err(|_| "servo_worker_staging_write_failed")?;
+        offset += count as u64;
+    }
+    Ok(())
 }
 
 fn verify_worker(file: &File, length: u64, expected: &str) -> Result<(), &'static str> {
@@ -204,7 +283,7 @@ fn read_descriptor(file: &File) -> Result<Vec<u8>, &'static str> {
 }
 
 fn verify_digest(file: &File, length: u64, expected: &str) -> std::io::Result<bool> {
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = [0; CHUNK_BYTES];
     let mut digest = Sha256::new();
     let mut offset = 0;
     while offset < length {
@@ -249,6 +328,59 @@ mod tests {
         file.set_len((MAX_SIGNED_SERVO_MEDIA_BYTES + 1) as u64)
             .unwrap();
         assert_eq!(read_descriptor(&file), Err("servo_descriptor_rejected"));
+    }
+
+    #[test]
+    fn staging_copy_is_bounded_and_preserves_source_cursor() {
+        let data: Vec<u8> = (0..CHUNK_BYTES * 2 + 13)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut source = fixture_file("stage-source");
+        source.write_all(&data).unwrap();
+        let destination = fixture_file("stage-destination");
+        let length = data.len() as u64;
+        let digest = format!("{:x}", Sha256::digest(&data));
+        copy_worker(&source, &destination, length).unwrap();
+        assert_eq!(destination.metadata().unwrap().len(), length);
+        assert!(verify_digest(&destination, length, &digest).unwrap());
+        assert_eq!(source.stream_position().unwrap(), length);
+        assert_eq!(
+            copy_worker(&source, &destination, length + 1),
+            Err("servo_worker_read_failed"),
+        );
+        assert_eq!(
+            stage_executable(
+                &source,
+                length,
+                &digest,
+                NonZeroU64::new(length - 1).unwrap()
+            )
+            .unwrap_err(),
+            "servo_worker_exceeds_staging_budget",
+        );
+    }
+
+    #[test]
+    fn kernel_seals_protect_the_verified_executable() {
+        let mut source = fixture_file("seal-source");
+        source.write_all(b"worker fixture").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"worker fixture"));
+        let budget = NonZeroU64::new(14).unwrap();
+        let executable = stage_executable(&source, 14, &digest, budget).unwrap();
+        assert!(fcntl_get_seals(&executable)
+            .unwrap()
+            .contains(EXECUTABLE_SEALS));
+        assert!(executable.write_at(b"W", 0).is_err());
+        assert!(executable.set_len(13).is_err());
+        assert!(executable.set_len(15).is_err());
+        assert!(fchmod(&executable, Mode::from_raw_mode(0o444)).is_err());
+
+        source.write_at(b"W", 0).unwrap();
+        assert_eq!(
+            stage_executable(&source, 14, &digest, budget).unwrap_err(),
+            "servo_worker_digest_mismatch",
+        );
+        assert!(verify_worker(&executable, 14, &digest).is_ok());
     }
 
     #[test]
