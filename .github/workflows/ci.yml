@@ -142,6 +142,7 @@ jobs:
           python3 -m unittest discover -s tools/linux-boot -p 'test_live_serial.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_run_dev_image.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_calendar_l10_acceptance.py' -v
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_e4_media_output.py' -v
       - name: Linux System A/B acceptance helper tests (host-only)
         run: |
           command -v openssl

@@ -14,6 +14,7 @@ import tomllib
 import zipfile
 
 import release_system_image as system
+from fresh_output_directory import fresh_output_directory, require_absent
 
 
 # The reviewed archive from the Ubuntu job that executed both of these ELFs.
@@ -83,40 +84,48 @@ def readback(image, temporary, payloads, debugfs):
 
 
 def build(archive, model_path, model, output, *, mke2fs="mke2fs", debugfs="debugfs"):
-    output.mkdir(mode=0o700)
-    geometry = output / "geometry"
-    model_pin = {key: model[key] for key in ("sha256", "size_bytes")}
-    if identity(model_path) != model_pin:
-        raise ValueError("model differs from models.lock")
-    with tempfile.TemporaryDirectory(prefix=".e4-stage-", dir=output) as name:
-        temporary = Path(name)
-        staging = temporary / "staging"
-        staging.mkdir(mode=0o700)
-        stage_workers(archive, staging)
-        (staging / "model.gguf").hardlink_to(model_path)
-        system.create_image(staging, geometry, DATA_BLOCKS, mke2fs)
-        image_path = geometry / system.IMAGE_NAME
-        actual = readback(image_path, temporary, {**WORKERS, "model.gguf": model_pin}, debugfs)
-    metadata = (geometry / system.METADATA_NAME).read_bytes()
-    description = json.loads(metadata)
-    receipt = {
-        "scope": "unsigned_development_e4_media_candidate",
-        "signed": False,
-        "mounted": False,
-        "activated": False,
-        "image": "geometry/system.raw",
-        "image_sha256": description["system"]["sha256"],
-        "image_size_bytes": description["system"]["size_bytes"],
-        "geometry_metadata_sha256": hashlib.sha256(metadata).hexdigest(),
-        "model_lock_key": MODEL_LOCK_KEY,
-        "readback": actual,
-        "verity": description["verity"],
-        "worker_ci": WORKER_CI,
-    }
-    raw = system.encode_metadata(receipt)
-    with (output / "readback.json").open("xb") as stream:
-        stream.write(raw)
-    return hashlib.sha256(raw).hexdigest()
+    with fresh_output_directory(output) as output:
+        geometry = output / "geometry"
+        model_pin = {key: model[key] for key in ("sha256", "size_bytes")}
+        if identity(model_path) != model_pin:
+            raise ValueError("model differs from models.lock")
+        with tempfile.TemporaryDirectory(prefix=".e4-stage-", dir=output) as name:
+            temporary = Path(name)
+            staging = temporary / "staging"
+            staging.mkdir(mode=0o700)
+            stage_workers(archive, staging)
+            (staging / "model.gguf").hardlink_to(model_path)
+            system.create_image(staging, geometry, DATA_BLOCKS, mke2fs)
+            image_path = geometry / system.IMAGE_NAME
+            actual = readback(image_path, temporary, {**WORKERS, "model.gguf": model_pin}, debugfs)
+        metadata = (geometry / system.METADATA_NAME).read_bytes()
+        description = json.loads(metadata)
+        receipt = {
+            "scope": "unsigned_development_e4_media_candidate",
+            "signed": False,
+            "mounted": False,
+            "activated": False,
+            "image": "geometry/system.raw",
+            "image_sha256": description["system"]["sha256"],
+            "image_size_bytes": description["system"]["size_bytes"],
+            "geometry_metadata_sha256": hashlib.sha256(metadata).hexdigest(),
+            "model_lock_key": MODEL_LOCK_KEY,
+            "readback": actual,
+            "verity": description["verity"],
+            "worker_ci": WORKER_CI,
+        }
+        raw = system.encode_metadata(receipt)
+        with (output / "readback.json").open("xb") as stream:
+            stream.write(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+
+def output_path(path):
+    """Resolve the parent without following an existing final path symlink."""
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        raise ValueError("output must name a new directory")
+    return path.parent.resolve() / path.name
 
 
 def main():
@@ -127,17 +136,19 @@ def main():
     parser.add_argument("--model", type=Path, help="Use a previously downloaded model after checking its lock")
     args = parser.parse_args()
     try:
+        output = output_path(args.output)
+        require_absent(output)
         with args.models_lock.open("rb") as lock:
             model = tomllib.load(lock)["models"][MODEL_LOCK_KEY]
         if args.model is not None:
-            print(build(args.archive, args.model, model, args.output.resolve()))
+            print(build(args.archive, args.model, model, output))
             return
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "llama"))
         benchmark = importlib.import_module("measure-granite")
-        with tempfile.TemporaryDirectory(prefix=".e4-model-", dir=args.output.parent) as cache:
+        with tempfile.TemporaryDirectory(prefix=".e4-model-", dir=output.parent) as cache:
             model_path = benchmark.fetch_model(Path(cache), model)
             model_path.chmod(0o444)
-            print(build(args.archive, model_path, model, args.output.resolve()))
+            print(build(args.archive, model_path, model, output))
     except (OSError, KeyError, ValueError, system.VerityError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
