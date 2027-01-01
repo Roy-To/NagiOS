@@ -90,6 +90,14 @@ struct ReceivedInput {
     received_at: Instant,
 }
 
+#[cfg(test)]
+fn received_input_at_send(event: SurfaceInputEvent) -> ReceivedInput {
+    ReceivedInput {
+        event,
+        received_at: Instant::now(),
+    }
+}
+
 type InputMessage = io::Result<Option<ReceivedInput>>;
 
 /// Runs the product-only Notes surface over the C3-inherited Desktop channel.
@@ -4282,9 +4290,14 @@ mod tests {
         let mut view = NotesProductView::with_store(Locale::EnUs, store.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
         sender
-            .send(Ok(Some(key(INPUT_KEY_TAB, true).into())))
+            .send(Ok(Some(super::received_input_at_send(key(
+                INPUT_KEY_TAB,
+                true,
+            )))))
             .unwrap();
-        sender.send(Ok(Some(key(30, true).into()))).unwrap();
+        sender
+            .send(Ok(Some(super::received_input_at_send(key(30, true)))))
+            .unwrap();
         let mut sender = Some(sender);
         let start = std::time::Instant::now();
         super::drive_surface(&mut view, &receiver, std::time::Instant::now, |view| {
@@ -4350,9 +4363,14 @@ mod tests {
         let mut view = NotesProductView::with_store(Locale::EnUs, channel.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
         sender
-            .send(Ok(Some(key(INPUT_KEY_TAB, true).into())))
+            .send(Ok(Some(super::received_input_at_send(key(
+                INPUT_KEY_TAB,
+                true,
+            )))))
             .unwrap();
-        sender.send(Ok(Some(key(30, true).into()))).unwrap();
+        sender
+            .send(Ok(Some(super::received_input_at_send(key(30, true)))))
+            .unwrap();
         // Close the input even when a regression leaves drive_surface waiting
         // for a key with no autosave deadline.
         let (finished, watchdog) = std::sync::mpsc::channel();
