@@ -3300,6 +3300,8 @@ mod tests {
             shell_pointer_action(&mut model, report(false)),
             ShellAction::Logout
         );
+        // The motion after Sign out must not update the closed route's pointer.
+        assert_eq!(model.pointer_motion(100, 100), ShellAction::Redraw);
     }
 
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
