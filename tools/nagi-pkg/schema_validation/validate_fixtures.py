@@ -52,6 +52,13 @@ def main() -> None:
     if not validator.is_valid(maximum_payload_type):
         raise SystemExit("FAIL schema rejects a 128-byte payload type accepted by the SDK")
 
+    for field in ("routeId", "payloadType"):
+        line_ending = copy.deepcopy(example)
+        line_ending["intents"][0][field] += "\n"
+        errors = list(validator.iter_errors(line_ending))
+        if not errors or any(tuple(error.path) != ("intents", 0, field) for error in errors):
+            raise SystemExit(f"FAIL schema did not reject a final LF in intents[0].{field}")
+
     line_endings = ("\n", "\r", "\r\n", "\u0085", "\u2028", "\u2029")
     for version in ("1.2.3", "1.2.3-rc.1+build.07"):
         version_document = copy.deepcopy(example)

@@ -71,7 +71,7 @@
   "$defs": {
     "appId": { "type": "string", "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?![\\s\\S])" },
     "localeTag": { "type": "string", "pattern": "^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$" },
-    "symbol": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+    "symbol": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9][a-z0-9._-]*(?![\\s\\S])" },
     "capabilityId": { "type": "string", "maxLength": 128, "pattern": "^[a-z][a-z0-9-]*(?:\\.[a-z][a-z0-9-]*)+$" },
     "resourceUri": {
       "type": "string",
@@ -126,7 +126,7 @@
       "properties": {
         "id": { "$ref": "#/$defs/symbol" },
         "version": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "payloadType": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9][a-z0-9._-]{0,127}@[0-9]+$" },
+        "payloadType": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9][a-z0-9._-]{0,127}@[0-9]+(?![\\s\\S])" },
         "routeId": {
           "allOf": [
             { "$ref": "#/$defs/symbol" },
