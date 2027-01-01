@@ -374,19 +374,23 @@ class MeasurementRunTest(unittest.TestCase):
             original["init"] = hashlib.sha256(b"product").hexdigest()
             entries = [("init", 0o100755, b"wrapper"),
                        ("nagi-m28-product-init", 0o100755, b"product"),
-                       ("nagi-m28-ai-completion", 0o100755, b"completion")]
+                       ("nagi-m28-ai-completion", 0o100755, b"completion"),
+                       ("release", 0o100644, b"build information")]
             archive = root / "initramfs.cpio"
-            archive.write_bytes(newc(entries, {}))
+            expected_archive = newc(entries, {})
+            archive.write_bytes(expected_archive)
+            expected_digest = hashlib.sha256(expected_archive).hexdigest()
             self.assertIn("initramfs.cpio", verify_test_bundle(
                 root, original, hashlib.sha256(b"wrapper").hexdigest(),
-                hashlib.sha256(b"completion").hexdigest()))
+                hashlib.sha256(b"completion").hexdigest(), derived_archive_sha=expected_digest))
             for index, (name, mode, _) in enumerate(entries):
                 tampered = list(entries)
                 tampered[index] = (name, mode, b"other executable")
                 archive.write_bytes(newc(tampered, {}))
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     verify_test_bundle(root, original, hashlib.sha256(b"wrapper").hexdigest(),
-                                       hashlib.sha256(b"completion").hexdigest())
+                                       hashlib.sha256(b"completion").hexdigest(),
+                                       derived_archive_sha=expected_digest)
 
     @unittest.skipUnless(shutil.which("mke2fs"), "requires e2fsprogs")
     def test_prepare_never_launches_and_keeps_original_boot_artifacts(self):
