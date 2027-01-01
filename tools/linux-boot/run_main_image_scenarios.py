@@ -1939,12 +1939,13 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
         s.shot(guest, name, description, expected_frame=expected_frame,
                before_publish=lambda: require_home_search_input_health(guest, name))
 
-    def launcher_visible(frame: bytes) -> bool:
+    def launcher_visible(frame: bytes, *, signout_focused: bool = False) -> bool:
         pixel = flow.l9_surface_pixels(frame)
         # Sample the Home and Notes title bars and the surrounding Desktop canvas.
         return pixel is not None and (
             pixel(91, 112) == pixel(197, 32) == bytes((8, 119, 110))
             and pixel(0, 195) == pixel(319, 195) == bytes((243, 247, 247))
+            and (not signout_focused or pixel(244, 1) == pixel(317, 18) == bytes((0, 116, 108)))
         )
 
     def home_visible(frame: bytes) -> bool:
@@ -2100,10 +2101,10 @@ def exercise_home_search_prompt_targets(s: Scenario, guest: Guest, *, control: b
     keys("esc")
     capture("home-signout-launcher", "Returned to Desktop before signing out",
            expected_frame=launcher_visible)
-    guest.move_pointer(281, 10)  # Existing Desktop Sign out control.
-    guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=launcher_visible)
-    require_home_search_input_health(guest, "Home search Sign out launcher")
-    guest.click_pointer()
+    keys("tab")  # Desktop focus advances from Home to Sign out.
+    capture("home-signout-focused", "Desktop Sign out has keyboard focus",
+           expected_frame=lambda frame: launcher_visible(frame, signout_focused=True))
+    keys("ret")
     capture("home-signed-out", "Sign out returned to Unlock", expected_frame=is_unlock_screen)
     s.record_home_search_stage("relogin-unlock")
     s.unlock(
