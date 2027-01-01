@@ -1,10 +1,9 @@
 //! Preflight of a separately attached, read-only development Servo disk.
 
 use super::super::mount_flags::{verify, ST_NODEV, ST_NOEXEC, ST_NOSUID, ST_RDONLY};
-use super::{
-    disk_has_required_geometry, mount_id, open_read, Mapping, MountGuard, SystemMount, MOUNT_FLAGS,
-    PRODUCT_KEY,
-};
+use super::{disk_has_required_geometry, mount_id, open_read, Mapping, MountGuard, MOUNT_FLAGS};
+#[cfg(nagi_dev_servo_media)]
+use super::{SystemMount, PRODUCT_KEY};
 use nagi_system_service_launch::{VerifiedDevelopmentServoMedia, MAX_SIGNED_SERVO_MEDIA_BYTES};
 use rustix::fs::{
     fchmod, fcntl_add_seals, fcntl_get_seals, memfd_create, openat2, MemfdFlags, Mode, OFlags,
@@ -21,6 +20,17 @@ const MAPPING_NAME: &[u8] = b"nagi-development-servo";
 const MOUNT_PATH: &str = "/nagi-servo";
 const MOUNT_TARGET: &CStr = c"/nagi-servo";
 const CHUNK_BYTES: usize = 64 * 1024;
+// The dedicated Servo development boot uses the third read-only virtio disk.
+// The build excludes the E-4 mode, which uses that slot for its own medium.
+#[cfg(nagi_dev_servo_media)]
+const SERVO_DISK: &str = "/dev/vdc";
+#[cfg(nagi_dev_servo_media)]
+const SIGNED_DESCRIPTOR: &str = "/nagi-development-servo-media.signed";
+#[cfg(nagi_dev_servo_media)]
+const SELECTED_GENERATION: u64 = 1;
+#[cfg(nagi_dev_servo_media)]
+const MAX_IMAGE_BYTES: u64 = 384 * 1024 * 1024;
+
 const EXECUTABLE_SEALS: SealFlags = SealFlags::WRITE
     .union(SealFlags::SHRINK)
     .union(SealFlags::GROW)
@@ -34,57 +44,40 @@ pub(in crate::linux_init) struct VerifiedServoDisk {
 }
 
 impl VerifiedServoDisk {
-    /// The development boot owner supplies the selected media and bounds.
-    /// This key comes only from the development PID 1 build.
+    /// Prepare the fixed medium only after the running System is authenticated.
     #[cfg(nagi_dev_servo_media)]
-    pub(in crate::linux_init) fn verify_from_boot(
+    pub(in crate::linux_init) fn mount_from_boot(
         system: &SystemMount,
-        selected_generation: NonZeroU64,
-        max_image_bytes: NonZeroU64,
-        signed_descriptor: File,
-        disk: File,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<VerifiedServoWorker, &'static str> {
         let servo_key = include_bytes!(concat!(
             env!("OUT_DIR"),
             "/linux-development-servo-public-key"
         ));
-        Self::verify(
-            system,
-            servo_key,
-            selected_generation,
-            max_image_bytes,
-            signed_descriptor,
-            disk,
-        )
-    }
-
-    /// The development boot owner supplies the selected disk, descriptor,
-    /// independently trusted Servo key, generation, and the disk budget.
-    /// The authenticated disk remains open for the eventual mapping owner.
-    fn verify(
-        system: &SystemMount,
-        servo_key: &[u8; 32],
-        selected_generation: NonZeroU64,
-        max_image_bytes: NonZeroU64,
-        signed_descriptor: File,
-        disk: File,
-    ) -> Result<Self, &'static str> {
         if servo_key == PRODUCT_KEY {
             return Err("servo_descriptor_requires_separate_key");
         }
-        let bytes = read_descriptor(&signed_descriptor)?;
+        let descriptor =
+            open_read(SIGNED_DESCRIPTOR).map_err(|_| "servo_descriptor_unavailable")?;
+        let bytes = read_descriptor(&descriptor)?;
         let descriptor = VerifiedDevelopmentServoMedia::verify(
             &bytes,
             servo_key,
             system.metadata.image_sha256(),
-            selected_generation.get(),
+            SELECTED_GENERATION,
         )
         .map_err(|_| "servo_descriptor_rejected")?;
-
-        let length = descriptor.image_size_bytes();
-        if length > max_image_bytes.get() {
+        if descriptor.image_size_bytes() > MAX_IMAGE_BYTES {
             return Err("servo_disk_exceeds_boot_budget");
         }
+        let disk = open_read(SERVO_DISK).map_err(|_| "servo_disk_unavailable")?;
+        Self::verify_disk(disk, descriptor)?.mount()
+    }
+
+    fn verify_disk(
+        disk: File,
+        descriptor: VerifiedDevelopmentServoMedia,
+    ) -> Result<Self, &'static str> {
+        let length = descriptor.image_size_bytes();
         let info = disk.metadata().map_err(|_| "servo_disk_unavailable")?;
         if !info.file_type().is_block_device() || !disk_has_required_geometry(&disk, length) {
             return Err("servo_disk_geometry_or_readonly_mismatch");

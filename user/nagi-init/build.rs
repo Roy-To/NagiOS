@@ -958,6 +958,11 @@ fn stage_servo_development_key(out_dir: &std::path::Path) {
         return;
     }
 
+    assert!(
+        env::var_os("CARGO_CFG_NAGI_DEV_LOCAL_AI").is_none(),
+        "Servo media and local AI media require separate development builds"
+    );
+
     let hex = env::var(INPUT).expect("development Servo build requires its public key");
     assert!(
         hex.len() == 64
