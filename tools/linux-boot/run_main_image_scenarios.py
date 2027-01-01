@@ -2412,14 +2412,14 @@ POINTER_SIGN_OUT_MEDIA = ("system", "data")
 
 def pointer_sign_out(s: Scenario) -> dict[str, bool]:
     witness = flow.Flow(s.bundle, s.output, s.locale, pointer_launch=True)
-    witness.password = s.password
     witness.steps = s.steps
     guest = s.boot()
     try:
         media = guest.boot_media(s.bundle)
         if media != list(POINTER_SIGN_OUT_MEDIA):
             raise FlowError("expected System and Data for pointer Sign out")
-        witness.register_and_unlock(guest)
+        s.register(guest)
+        s.unlock(guest, "unlock")
         witness.sign_out(guest)
     finally:
         clean_stop = guest.stop()

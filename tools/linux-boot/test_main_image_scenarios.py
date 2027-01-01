@@ -74,9 +74,10 @@ class PointerSignOutScenarioTests(unittest.TestCase):
         build.assert_called_once_with(
             scenario.bundle, scenario.output, scenario.locale, pointer_launch=True,
         )
-        self.assertEqual(witness.method_calls, [call.register_and_unlock(guest), call.sign_out(guest)])
+        scenario.register.assert_called_once_with(guest)
+        scenario.unlock.assert_called_once_with(guest, "unlock")
+        witness.sign_out.assert_called_once_with(guest)
         self.assertIs(witness.steps, scenario.steps)
-        self.assertEqual(witness.password, scenario.password)
         guest.stop.assert_called_once_with()
         self.assertEqual(result, {"Pointer Sign out returned to Unlock": True})
 
@@ -105,7 +106,8 @@ class PointerSignOutScenarioTests(unittest.TestCase):
                 patch.object(scenarios.sys, "argv", args),
                 patch.object(scenarios, "evidence", return_value=IDENTITY),
                 patch.object(scenarios, "Guest", return_value=guest) as boot,
-                patch.object(scenarios.flow.Flow, "register_and_unlock"),
+                patch.object(scenarios.Scenario, "register"),
+                patch.object(scenarios.Scenario, "unlock"),
                 patch.object(scenarios.flow.Flow, "sign_out"),
                 self.assertRaises(SystemExit) as done,
             ):
