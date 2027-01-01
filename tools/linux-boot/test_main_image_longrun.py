@@ -1307,6 +1307,40 @@ class LongRunBootTests(unittest.TestCase):
             self.assertIn("Data copy", result["error"])
             self.assertFalse((output / "run/data.raw").exists())
 
+    def test_successful_load_receipt_keeps_the_exact_verified_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            source = "3" * 40
+            contents = {
+                "kernel.bzImage": b"fixed kernel",
+                "initramfs.cpio": newc([("init", 0o100755, b"fixed init")], {}),
+                "system.raw": b"fixed system",
+                "data-template.raw": b"fixed data template",
+            }
+            for name, content in contents.items():
+                (bundle / name).write_bytes(content)
+            digests = {name: hashlib.sha256(content).hexdigest()
+                       for name, content in dict(contents, init=b"fixed init").items()}
+            (bundle / "build.json").write_text(json.dumps(dict(digests, source=source)))
+
+            output = root / "report"
+            run = LongRun(bundle, output, "ja", 1)
+            run.cycle = Mock()
+            run.sizes_part = Mock()
+            run.trends = Mock(return_value={"synthetic": "trend result"})
+            run.timings.append({"cycle": 1, "signed out": True})
+
+            result = run.run(source)
+
+            run.cycle.assert_called_once_with(1)
+            self.assertIs(result["passed"], True)
+            self.assertEqual(result["source"], source)
+            self.assertEqual(result["artifacts"], digests)
+            self.assertEqual(result["trends"], {"synthetic": "trend result"})
+            self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
     def test_failure_receipt_filters_the_login_value_and_preserves_the_failure(self):
         for detail_contains_login, scrub_detects_login in (
             (True, False), (False, True),
