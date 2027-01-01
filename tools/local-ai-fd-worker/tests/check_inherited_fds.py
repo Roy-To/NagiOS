@@ -65,6 +65,32 @@ def check_refusals(worker, inherited_socket, model, model_bytes):
     return len(refused)
 
 
+def request(worker, model_fd, model_bytes, prompt):
+    peer, writer = socket.socketpair()
+    with peer, writer:
+        peer.settimeout(TIMEOUT_SECONDS)
+        socket_fd = writer.fileno()
+        with launch(worker, (socket_fd, model_fd, model_bytes),
+                    (socket_fd, model_fd)) as child:
+            writer.close()
+            payload = json.dumps({
+                "version": 1, "id": 1,
+                "message": {"kind": "client", "body": {
+                    "kind": "start", "body": prompt,
+                }},
+            }).encode()
+            peer.sendall(struct.pack(">I", len(payload)) + payload)
+            if read_reply(peer) != {"kind": "stage", "body": "loading_model"}:
+                raise ValueError("worker did not start loading the verified model")
+            terminal = read_reply(peer)
+            if terminal["kind"] != "terminal":
+                raise ValueError("worker did not return a terminal reply")
+            peer.shutdown(socket.SHUT_WR)
+            if peer.recv(1) or child.wait(timeout=5) != 0:
+                raise ValueError("worker emitted extra bytes or exited unsuccessfully")
+            return terminal["body"]
+
+
 def check_worker(worker, model, pin):
     metadata = os.fstat(model.fileno())
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != pin["size_bytes"]:
@@ -72,41 +98,31 @@ def check_worker(worker, model, pin):
     if hashlib.file_digest(model, "sha256").hexdigest() != pin["sha256"]:
         raise ValueError("opened model does not match the pinned digest")
     model.seek(0)
+    model_fd = model.fileno()
 
     peer, writer = socket.socketpair()
     with peer, writer:
-        peer.settimeout(TIMEOUT_SECONDS)
-        socket_fd, model_fd = writer.fileno(), model.fileno()
-        rejected = check_refusals(worker, socket_fd, model_fd, metadata.st_size)
-        with launch(worker, (socket_fd, model_fd, metadata.st_size),
-                    (socket_fd, model_fd)) as child:
-            writer.close()
-            payload = json.dumps({
-                "version": 1, "id": 1,
-                "message": {"kind": "client", "body": {
-                    "kind": "start", "body": "Two plus two equals",
-                }},
-            }).encode()
-            peer.sendall(struct.pack(">I", len(payload)) + payload)
-            if read_reply(peer) != {"kind": "stage", "body": "loading_model"}:
-                raise ValueError("worker did not start loading the verified model")
-            terminal = read_reply(peer)
-            if terminal["kind"] != "terminal" or terminal["body"]["kind"] != "measured_answer":
-                raise ValueError("worker did not answer the synthetic prompt with a measured count")
-            observation = terminal["body"]["body"]
-            generated_tokens = observation["generated_tokens"]
-            if type(generated_tokens) is not int or not 1 <= generated_tokens <= 8:
-                raise ValueError("worker returned an invalid measured count")
-            answer_bytes = len(observation["text"].encode())
-            if not 0 < answer_bytes <= 16 * 1024:
-                raise ValueError("worker sent an empty or oversized response")
-            peer.shutdown(socket.SHUT_WR)
-            if peer.recv(1) or child.wait(timeout=5) != 0:
-                raise ValueError("worker emitted extra bytes or exited unsuccessfully")
+        rejected = check_refusals(worker, writer.fileno(), model_fd, metadata.st_size)
+
+    prompt = "What is 7 plus 5? Give only the number."
+    terminal = request(worker, model_fd, metadata.st_size, prompt)
+    if terminal["kind"] != "measured_answer":
+        raise ValueError("worker did not answer the synthetic prompt with a measured count")
+    observation = terminal["body"]
+    generated_tokens = observation["generated_tokens"]
+    if type(generated_tokens) is not int or not 1 <= generated_tokens <= 64:
+        raise ValueError("worker returned an invalid measured count")
+    if observation["text"].strip() != "12":
+        raise ValueError("worker did not return the direct arithmetic answer")
+    answer_bytes = len(observation["text"].encode())
+
+    overflow = request(worker, model_fd, metadata.st_size, " test" * 193)
+    if overflow != {"kind": "failed", "body": "invalid_request"}:
+        raise ValueError("worker did not reject a question over the model token bound")
 
     return {"scope": "isolated_host", "rejected_bootstraps": rejected,
-            "answer_bytes": answer_bytes, "generated_tokens": generated_tokens,
-            "model_sha256": pin["sha256"]}
+            "rejected_token_overflow": True, "answer_bytes": answer_bytes,
+            "generated_tokens": generated_tokens, "model_sha256": pin["sha256"]}
 
 
 def main():
