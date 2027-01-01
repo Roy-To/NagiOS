@@ -85,16 +85,9 @@ const MAX_KEYS_PER_FRAME: usize = 32;
 
 struct ReceivedInput {
     event: SurfaceInputEvent,
+    // Must be stamped when the reader finishes receiving the event, before
+    // it can wait in the bounded queue behind a later frame presentation.
     received_at: Instant,
-}
-
-impl From<SurfaceInputEvent> for ReceivedInput {
-    fn from(event: SurfaceInputEvent) -> Self {
-        Self {
-            event,
-            received_at: Instant::now(),
-        }
-    }
 }
 
 type InputMessage = io::Result<Option<ReceivedInput>>;
