@@ -126,8 +126,13 @@
       "properties": {
         "id": { "$ref": "#/$defs/symbol" },
         "version": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "payloadType": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,127}@[0-9]+$" },
-        "routeId": { "$ref": "#/$defs/symbol" }
+        "payloadType": { "type": "string", "maxLength": 128, "pattern": "^[a-z0-9][a-z0-9._-]{0,127}@[0-9]+$" },
+        "routeId": {
+          "allOf": [
+            { "$ref": "#/$defs/symbol" },
+            { "not": { "pattern": "\\.\\." } }
+          ]
+        }
       }
     },
     "capabilityRequest": {

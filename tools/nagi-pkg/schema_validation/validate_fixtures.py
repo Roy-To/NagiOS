@@ -42,6 +42,16 @@ def main() -> None:
     if not validator.is_valid(repeated_hyphens):
         raise SystemExit("FAIL schema rejects internal hyphens accepted by the SDK identity contract")
 
+    maximum_route = copy.deepcopy(example)
+    maximum_route["intents"][0]["routeId"] = "a" * 128
+    if not validator.is_valid(maximum_route):
+        raise SystemExit("FAIL schema rejects a 128-byte route ID accepted by the SDK")
+
+    maximum_payload_type = copy.deepcopy(example)
+    maximum_payload_type["intents"][0]["payloadType"] = "a" * 125 + "@10"
+    if not validator.is_valid(maximum_payload_type):
+        raise SystemExit("FAIL schema rejects a 128-byte payload type accepted by the SDK")
+
     line_endings = ("\n", "\r", "\r\n", "\u0085", "\u2028", "\u2029")
     for version in ("1.2.3", "1.2.3-rc.1+build.07"):
         version_document = copy.deepcopy(example)
@@ -128,6 +138,12 @@ def main() -> None:
     malformed_version = copy.deepcopy(example)
     malformed_version["version"] = "1.0.0-01"
     invalid_documents.append(malformed_version)
+    malformed_route = copy.deepcopy(example)
+    malformed_route["intents"][0]["routeId"] = "notes..open"
+    invalid_documents.append(malformed_route)
+    oversized_payload_type = copy.deepcopy(example)
+    oversized_payload_type["intents"][0]["payloadType"] = "a" * 126 + "@10"
+    invalid_documents.append(oversized_payload_type)
     missing_japanese_name = copy.deepcopy(example)
     del missing_japanese_name["displayName"]["ja-JP"]
     invalid_documents.append(missing_japanese_name)
