@@ -337,7 +337,9 @@ class BaselineTest(unittest.TestCase):
         }
         artifacts = {name: hashlib.sha256(data).hexdigest() for name, data in content.items()}
         artifacts["init"] = hashlib.sha256(b"product").hexdigest()
-        for changed in ("kernel.bzImage", "system.raw", "initramfs.cpio", "assembled"):
+        for changed in (
+            "kernel.bzImage", "system.raw", "data-template.raw", "initramfs.cpio", "assembled",
+        ):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 for name, data in content.items():
