@@ -151,7 +151,7 @@ class TrendEvidenceTests(unittest.TestCase):
         run.timings.extend({"cycle": cycle} for cycle in range(1, 4))
 
         self.assertEqual(run.trends(), {"not judged": "3 cycles; 11 or more are needed"})
-        self.assertTrue(run.checks["trend cycles are complete and ordered"])
+        self.assertEqual(run.checks, {})
 
 
 class SameBootEvidenceTests(unittest.TestCase):
