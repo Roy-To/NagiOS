@@ -3,13 +3,13 @@ import tempfile
 import unittest
 from itertools import product
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from main_image_data import DataError
 from notification_snapshot_receipt import (
     EXT4_MAGIC_OFFSET, EXT4_SUPERBLOCK_OFFSET, EXT4_UUID_OFFSET, pin_notification_data,
 )
-from run_main_image_flow import DISPLAY_READY, REGISTRATION_READY, FlowError
+from run_main_image_flow import DISPLAY_READY, REGISTRATION_READY, Flow, FlowError, Guest
 from run_notification_reboot import MARKER, run, wait_for_witness, witness
 
 
@@ -146,6 +146,72 @@ class GuestWitnessTests(unittest.TestCase):
                     self.assertEqual(guest_class.call_count, replaced_in_boot)
                     self.assertEqual(guest.stop.call_count, replaced_in_boot)
 
+    def test_replaced_data_during_screen_wait_prevents_next_key(self):
+        magic = EXT4_SUPERBLOCK_OFFSET + EXT4_MAGIC_OFFSET
+        filesystem_uuid = EXT4_SUPERBLOCK_OFFSET + EXT4_UUID_OFFSET
+        template = bytearray(filesystem_uuid + 16)
+        template[magic:magic + 2] = bytes.fromhex("53ef")
+        template[filesystem_uuid:] = bytes(range(1, 17))
+        digest = "a" * 64
+        for target_boot, target_screen in ((1, "language"), (1, "unlock"), (2, "unlock"), (3, "unlock")):
+            with self.subTest(boot=target_boot, screen=target_screen), tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory)
+                bundle = scratch / "bundle"
+                bundle.mkdir()
+                (bundle / "data-template.raw").write_bytes(template)
+                (bundle / "build.json").write_text('{"notification_reboot": true}')
+                sent_after_wait = []
+                changed = False
+
+                def shot(_flow, guest, name, _description):
+                    nonlocal changed
+                    if (guest.boot, name) == (target_boot, target_screen):
+                        data = scratch / "data.raw"
+                        data.rename(scratch / "original-data.raw")
+                        data.write_bytes(template)
+                        changed = True
+
+                def send_key(_socket, command, *_args, **_kwargs):
+                    if changed:
+                        sent_after_wait.append(command)
+
+                def witness_for_boot(guest, phase, _timeout):
+                    serial = f"{MARKER} phase={phase} id_sha256={digest}\n".encode()
+                    guest.serial.write_bytes(serial)
+                    return digest, serial
+
+                def readback(data, _digest, *, boot):
+                    data.verify()
+                    return boot
+
+                with (
+                    patch("run_notification_reboot.input_acceptance_preflight", return_value={
+                        "artifacts": {"data-template.raw": hashlib.sha256(template).hexdigest()},
+                    }),
+                    patch.object(Guest, "launch_argv", return_value=["fixture", "-qmp", "unused"]),
+                    patch("run_main_image_flow.subprocess.Popen") as launch,
+                    patch.object(Guest, "boot_media", return_value=["system", "data"]),
+                    patch.object(Guest, "wait_for"),
+                    patch.object(Guest, "pause"),
+                    patch.object(Guest, "stop", return_value=True) as stop,
+                    patch.object(Flow, "shot", autospec=True, side_effect=shot),
+                    patch("run_main_image_flow.qmp_command", side_effect=send_key),
+                    patch("run_main_image_flow.time.sleep"),
+                    patch("run_notification_reboot.wait_for_witness", side_effect=witness_for_boot) as wait,
+                    patch("run_notification_reboot.observe_development_boot", side_effect=readback) as observe,
+                    patch("run_notification_reboot.verify_development_reboot"),
+                ):
+                    launch.return_value.returncode = 0
+                    with self.assertRaisesRegex(DataError, "notification Data image identity changed"):
+                        run(bundle, scratch, "fixture", verify_dismissal=True)
+
+                self.assertTrue(changed)
+                self.assertEqual(sent_after_wait, [])
+                self.assertEqual(wait.call_count, target_boot - 1)
+                self.assertEqual(observe.call_count, target_boot - 1)
+                self.assertEqual(launch.call_count, target_boot)
+                self.assertEqual(stop.call_count, target_boot)
+
     def test_pinned_data_must_match_the_template_before_first_boot(self):
         magic = EXT4_SUPERBLOCK_OFFSET + EXT4_MAGIC_OFFSET
         filesystem_uuid = EXT4_SUPERBLOCK_OFFSET + EXT4_UUID_OFFSET
@@ -257,7 +323,7 @@ class GuestWitnessTests(unittest.TestCase):
                 with self.assertRaisesRegex(DataError, "second boot did not save"):
                     run(bundle, scratch, "fixture", verify_dismissal=True)
                 self.assertEqual(guest_class.call_args_list,
-                                 [call(bundle, scratch, 1), call(bundle, scratch, 2)])
+                                 [call(bundle, scratch, boot, before_key=ANY) for boot in (1, 2)])
                 self.assertEqual(guest.stop.call_count, 2)
                 reboot.assert_called_once_with(1, 2)
                 dismissal.assert_not_called()
@@ -348,7 +414,7 @@ class GuestWitnessTests(unittest.TestCase):
                         self.assertEqual(caught.exception.__notes__, [
                             "initial_boot: guest cleanup also failed: serial copy failed during stop",
                         ])
-                    guest_class.assert_called_once_with(bundle, scratch, 1)
+                    guest_class.assert_called_once_with(bundle, scratch, 1, before_key=ANY)
                     guest.stop.assert_called_once()
                     observe.assert_not_called()
 
@@ -432,7 +498,7 @@ class GuestWitnessTests(unittest.TestCase):
 
                 with self.assertRaisesRegex(DataError, "expected one notification phase witness"):
                     run(bundle, scratch, "fixture", verify_dismissal=True)
-                guest_class.assert_called_once_with(bundle, scratch, 1)
+                guest_class.assert_called_once_with(bundle, scratch, 1, before_key=ANY)
                 guest.stop.assert_called_once()
                 observe.assert_not_called()
 
@@ -474,7 +540,7 @@ class GuestWitnessTests(unittest.TestCase):
                     with self.assertRaises(DataError) as raised:
                         run(bundle, scratch, "fixture", verify_dismissal=True)
                     observe.assert_not_called()
-                    guest_class.assert_called_once_with(bundle, scratch, 1)
+                    guest_class.assert_called_once_with(bundle, scratch, 1, before_key=ANY)
                     guest.stop.assert_called_once()
                     self.assertIn(error, str(raised.exception))
 
@@ -519,7 +585,7 @@ class GuestWitnessTests(unittest.TestCase):
                     scratch = Path(directory)
                     result = run(bundle, scratch, "fixture", verify_dismissal=verify)
                     self.assertEqual(guest_class.call_args_list,
-                                     [call(bundle, scratch, boot) for boot in range(1, count + 1)])
+                                     [call(bundle, scratch, boot, before_key=data.verify) for boot in range(1, count + 1)])
                     self.assertEqual(observe.call_args_list,
                                      [call(data, digest, boot=boot) for boot in range(1, count + 1)])
                     self.assertEqual(live_wait.call_args_list,
