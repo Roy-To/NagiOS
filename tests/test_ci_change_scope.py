@@ -146,6 +146,7 @@ class ChangeScopeTests(unittest.TestCase):
 
     def test_m29_scope_selects_reproducibility_inputs_only(self) -> None:
         for path in (
+            ".github/workflows/ci.yml",
             "tools/linux-boot/release_system_image.py",
             "tools/linux-boot/system_verity.py",
             "tools/linux-boot/test_system_image_reproducibility.py",

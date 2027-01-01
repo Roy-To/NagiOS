@@ -88,7 +88,7 @@ jobs:
               docs_only=false
             fi
             case "$path" in
-              tools/linux-boot/release_system_image.py|tools/linux-boot/system_verity.py|tools/linux-boot/test_system_image_reproducibility.py)
+              .github/workflows/ci.yml|tools/linux-boot/release_system_image.py|tools/linux-boot/system_verity.py|tools/linux-boot/test_system_image_reproducibility.py)
                 m29_repro=true
                 ;;
             esac
