@@ -411,8 +411,26 @@ impl ActivityDraft {
         })
     }
 
+    /// Validate a draft before accepting it as a newly appended Activity record.
+    ///
+    /// This write-boundary check is separate from [`ActivityDraft::into_event`],
+    /// which also materializes previously persisted records during readback.
+    /// Activity sink implementations must run this check before storing a new
+    /// record and leave their state unchanged when it fails.
+    pub fn validate_for_append(self) -> Result<Self, ActivityError> {
+        let draft = self.validate()?;
+        if draft.action == ActionKind::RestoreApplied
+            && draft.result != EventResult::Succeeded
+            && draft.targets.length as usize > MAX_ACTIVITY_OBJECTS
+        {
+            return Err(ActivityError::TooManyObjects);
+        }
+        Ok(draft)
+    }
+
     pub fn with_target(mut self, object: ObjectId) -> Result<Self, ActivityError> {
-        // A completed restore represents every object in the same restore plan.
+        // The result may be set after targets, so new-record validation enforces
+        // the completed-restore limit after the full draft is assembled.
         let limit = match self.action {
             ActionKind::RestoreApplied => MAX_RESTORE_ITEMS,
             _ => MAX_ACTIVITY_OBJECTS,
@@ -700,6 +718,8 @@ pub trait ActivitySink {
         count == 0 || (count == 1 && self.can_append())
     }
 
+    /// Append a new record after validating it with `ActivityDraft::validate_for_append`.
+    /// Implementations must preserve their state when validation fails.
     fn append(&mut self, draft: ActivityDraft) -> Result<EventId, ActivityError>;
 }
 
@@ -759,6 +779,7 @@ impl ActivityLedger {
             return Err(ActivityError::Capacity);
         }
         let id = EventId(self.next_event_id);
+        let draft = draft.validate_for_append()?;
         let event = draft.into_event(id)?;
         self.events[self.length] = Some(event);
         self.length += 1;
@@ -1296,6 +1317,49 @@ mod tests {
                 event.with_source(ObjectId(MAX_ACTIVITY_OBJECTS as u64 + 1)),
                 Err(ActivityError::TooManyObjects)
             );
+        }
+    }
+
+    #[test]
+    fn incomplete_restore_with_extended_targets_is_rejected_before_append() {
+        for target_count in [MAX_ACTIVITY_OBJECTS + 1, MAX_RESTORE_ITEMS] {
+            for result in [
+                EventResult::Pending,
+                EventResult::Failed(FailureCode::Other(1)),
+                EventResult::Partial {
+                    succeeded: (target_count - 1) as u8,
+                    failed: 1,
+                },
+            ] {
+                let mut candidate =
+                    ActivityDraft::new(time(1), USER, CONTEXT, ActionKind::RestoreApplied)
+                        .with_result(result);
+                for id in 1..=target_count as u64 {
+                    candidate = candidate.with_target(ObjectId(id)).unwrap();
+                }
+
+                // Existing durable rows must remain readable even when they predate
+                // the new-record append rule.
+                let decoded = candidate.into_event(EventId::new(77).unwrap()).unwrap();
+                assert_eq!(decoded.result(), result);
+                assert_eq!(decoded.targets().count(), target_count);
+
+                let mut ledger = ActivityLedger::new();
+                assert_eq!(
+                    ledger.append(candidate),
+                    Err(ActivityError::TooManyObjects),
+                    "{result:?} with {target_count} restore targets",
+                );
+                assert_eq!(
+                    ledger.len(),
+                    0,
+                    "rejected restore must not mutate the ledger"
+                );
+                let next = ledger
+                    .append(draft(2, USER, ActionKind::ObjectChanged))
+                    .unwrap();
+                assert_eq!(next.get(), 1, "rejection must not consume an event ID");
+            }
         }
     }
 
