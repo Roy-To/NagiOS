@@ -5134,6 +5134,17 @@ mod tests {
         stream.write_all(b"Q").unwrap();
     }
 
+    fn release_probe_after_marker_consumed(
+        proof: &nagi_system_principal_contract::SystemServiceEndpointOwnerProof,
+    ) {
+        let endpoint = proof.endpoint().unwrap().try_clone_to_owned().unwrap();
+        let mut stream = UnixStream::from(endpoint);
+        // `confirm_isolated_endpoint` already consumed the child's only
+        // preparation marker. Read only the control reply here so the child
+        // can leave its blocking read and be reaped normally.
+        stream.write_all(b"Q").unwrap();
+    }
+
     fn allow_probe_to_exit_with_exit_marker(
         proof: &SystemServiceEndpointOwnerProof,
         expected_generation_marker: &[u8; 8],
@@ -6383,7 +6394,8 @@ mod tests {
             }
         }
 
-        allow_probe_to_exit(&peer_proof);
+        assert!(peer_proof.is_live().unwrap());
+        release_probe_after_marker_consumed(&peer_proof);
         let peer_deadline = Instant::now() + Duration::from_secs(5);
         let peer_event = loop {
             if let Some(event) = peer_owner.poll().unwrap() {
