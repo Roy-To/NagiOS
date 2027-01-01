@@ -15,7 +15,8 @@ mod preflight;
 pub use boot_catalog::{
     BootCatalogError, BootReadyRoute, DevelopmentModelFile, DevelopmentModelWorker,
     VerifiedBootCatalog, VerifiedBootReadyPlan, VerifiedDevelopmentModelMedia,
-    VerifiedSystemBootMetadata, MAX_SIGNED_BOOT_CATALOG_BYTES, MAX_SIGNED_SYSTEM_METADATA_BYTES,
+    VerifiedDevelopmentServoMedia, VerifiedSystemBootMetadata, MAX_SIGNED_BOOT_CATALOG_BYTES,
+    MAX_SIGNED_SERVO_MEDIA_BYTES, MAX_SIGNED_SYSTEM_METADATA_BYTES,
 };
 pub use descriptor::{
     validate_descriptor_json, ArtifactPreflightRequest, DescriptorError, GenerationTransition,

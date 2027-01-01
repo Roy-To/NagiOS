@@ -1,0 +1,27 @@
+{
+  "architecture": "x86_64",
+  "generation": 7,
+  "image": {
+    "data_sha256": "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e",
+    "sha256": "be05b64d534dd2923ec5d9b12079443a6e6cb766b0dfb5ee04198ffcad11b255",
+    "size_bytes": 16912384
+  },
+  "runtime_abi": 1,
+  "schema": "nagi-development-servo-media-v1",
+  "system_image_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "verity": {
+    "algorithm": "sha256",
+    "data_block_size": 4096,
+    "format_version": 1,
+    "hash_block_size": 4096,
+    "hash_start_block": 4096,
+    "num_data_blocks": 4096,
+    "root_digest": "8a3f66ab48c6809c479dc0057ed82b376265e17ddf2c5a363a6f5deff60af67c",
+    "salt": "0000000000000000000000000000000000000000000000000000000000000000",
+    "tree_blocks": 33
+  },
+  "worker": {
+    "sha256": "181e6a8d08159b7f39f717b36671abdc9dc4e5d6e9dbf65f82057bedf2fc0a66",
+    "size_bytes": 45
+  }
+}
