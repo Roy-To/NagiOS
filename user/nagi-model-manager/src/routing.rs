@@ -397,17 +397,16 @@ impl ModelRegistry {
             ManualOverrideFailure::ContextTooSmall
         } else if !resources_fit(&entry.manifest, request.resources) {
             ManualOverrideFailure::ResourceBudget
-        } else if !request.target_architecture.is_empty()
-            && !entry.manifest.compatibility.architectures.is_empty()
-            && !entry
-                .manifest
-                .compatibility
-                .architectures
-                .iter()
-                .any(|arch| arch == request.target_architecture)
+        } else if !request_capability
+            || (!request.target_architecture.is_empty()
+                && !entry.manifest.compatibility.architectures.is_empty()
+                && !entry
+                    .manifest
+                    .compatibility
+                    .architectures
+                    .iter()
+                    .any(|arch| arch == request.target_architecture))
         {
-            ManualOverrideFailure::ArchitectureMismatch
-        } else if !request_capability {
             ManualOverrideFailure::ArchitectureMismatch
         } else if request.offline_only && entry.manifest.execution != ExecutionScope::Local {
             ManualOverrideFailure::OfflineOnly
