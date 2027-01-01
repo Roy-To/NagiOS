@@ -155,16 +155,20 @@ class ChangeScopeTests(unittest.TestCase):
                 self.git("reset", "--hard", self.base)
                 self.write(path, "updated\n")
                 self.commit()
-                result, output = self.scope()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output, "docs_only=false\nm29_repro=true\n")
+                for event in ("pull_request", "push"):
+                    with self.subTest(path=path, event=event):
+                        result, output = self.scope(event=event)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(output, "docs_only=false\nm29_repro=true\n")
 
         self.git("reset", "--hard", self.base)
         self.write("source.rs", "updated\n")
         self.commit()
-        result, output = self.scope()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, "docs_only=false\nm29_repro=false\n")
+        for event in ("pull_request", "push"):
+            with self.subTest(path="source.rs", event=event):
+                result, output = self.scope(event=event)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, "docs_only=false\nm29_repro=false\n")
 
     def test_expensive_all_branch_pushes_are_limited_to_main(self) -> None:
         workflow_dir = ROOT / ".github/workflows"
