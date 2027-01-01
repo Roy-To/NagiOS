@@ -86,7 +86,8 @@ The 0.2 release scope includes:
 - The Albert browser and the Terminal app.
 - Local AI with a Granite model, and search across apps.
 - Updated Files and Notes, Activity and Wayback, and Home and Search.
-- Installing and updating apps, and recovering from a failed update.
+- Installing apps, recovering an interrupted install, and rolling back a
+  failed switch to a new app version.
 
 Voice is outside the 0.2 scope. Notifications, the SDK, and the Writer, Sheets
 and Slides apps are candidates that will be decided later. An

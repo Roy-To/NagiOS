@@ -67,7 +67,8 @@ includes:
   [Terminal app](docs/product-decisions/DEC-130-terminal-0.2-scope.md).
 - Local AI with a model runtime and a Granite model, and search across apps.
 - Updated Files and Notes, Activity and Wayback, and Home and Search.
-- Installing and updating apps, and recovering from a failed update.
+- Installing apps, recovering an interrupted install, and rolling back a
+  failed switch to a new app version.
 
 Voice is outside the 0.2 scope
 ([DEC-133](docs/product-decisions/DEC-133-audio-0.2-scope.md)).
@@ -84,8 +85,8 @@ natural-language automation, and agent actions that can be undone with
 Wayback. See §28 and §40 of the
 [0.2 specification](docs/Nagi_OS_0.2_Codex_Implementation_Spec.md#28-03-boundary)
 and the [0.3 architecture roadmap](docs/product-decisions/roadmaps/Nagi_OS_0.3_Architecture_Roadmap_Revised.md).
-None of these are 0.2 features. 0.2 only provides the public contracts that
-0.3 is planned to build on.
+None of these are 0.2 features. For them, 0.2 provides stable public contracts
+so that 0.3 can call the same actions that people and apps use.
 
 ### 0.4 and later
 

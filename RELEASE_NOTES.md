@@ -4,7 +4,9 @@ Each release on [GitHub Releases](https://github.com/Roy-To/NagiOS/releases)
 has its own notes in English and Japanese, attached as `RELEASE-NOTES.en.md`
 and `RELEASE-NOTES.ja.md`. Those notes and the release's `acceptance.json`
 describe what that release was tested to do. A command, package or library in
-the source tree does not mean that a feature works in a release.
+the source tree does not mean that a feature works in a release. `SHA256SUMS`
+and the signature checks show that the files are consistent. They do not show
+that a feature passed acceptance in the guest.
 
 ## Published releases
 
@@ -31,6 +33,10 @@ for which acceptance items have evidence on `main`.
 
 The Minagi source license applies only to the source scope in
 [LICENSE_SCOPE.md](LICENSE_SCOPE.md). Third-party components and assets keep
-their own terms. See the [third-party notices](THIRD_PARTY_NOTICES.md) and the
-[scope review](docs/oss/mpl-2.0-scope-review.md), and check the rights for any
-image or other artifact you intend to redistribute.
+their own terms. The rights review is not complete. The
+[scope review](docs/oss/mpl-2.0-scope-review.md#limitations-and-open-items)
+lists items that are still open, including the origin and permission of the
+embedded glyph file, the rights and notices for logos, screenshots, media and
+model artifacts, and the exact obligations of release dependencies. Do not treat
+these items as cleared. See the [third-party notices](THIRD_PARTY_NOTICES.md),
+and check the rights for any image or other artifact before you redistribute it.

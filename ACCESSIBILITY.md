@@ -21,9 +21,11 @@ This section was checked against the repository and the published releases on
   with q35, four virtual CPUs and 8 GiB of RAM. QEMU boots the Linux kernel
   directly. Physical PCs and other virtual machines are not claimed. See the
   [0.1 guide][release-guide].
-- In those releases, you move between apps in the desktop launcher with Tab or
-  the up and down arrow keys, and open an app with Enter or Space. Apps open
-  one at a time. See the [known limitations (Japanese)][known-limitations].
+- In the product code of v0.1.0 (build source `712d904b`), the desktop launcher
+  moves between apps with Tab or the up and down arrow keys and opens an app
+  with Enter or Space ([launcher code][launcher]). Apps open one at a time. The
+  [known limitations (Japanese)][known-limitations] describe the same controls
+  from the product code. Neither was measured on the release image.
 - You choose English or Japanese for the display during initial setup. The
   releases cannot save a later language or theme change in Settings, and
   Japanese IME input is unavailable.
@@ -69,6 +71,7 @@ reviewed and recorded through the normal decision process.
 [operating-rules]: docs/product-decisions/OPERATING_RULES.md
 [release-guide]: docs/releases/linux-0.1-preview.en.md
 [known-limitations]: docs/developer-preview/known-limitations.md
+[launcher]: https://github.com/Roy-To/NagiOS/blob/712d904b12cf95da424331487779d1fa15979eea/user/nagi-init/src/desktop_shell_model.rs
 [audit]: docs/0.2/ACCEPTANCE_AUDIT_20261223.md
 [issue-chooser]: https://github.com/Roy-To/NagiOS/issues/new/choose
 [code-of-conduct]: CODE_OF_CONDUCT.md
