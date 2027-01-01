@@ -214,6 +214,9 @@ compile_error!(
     "nagi_dev_sdk_sample is only for the Linux development image with the release Desktop"
 );
 
+#[cfg(all(nagi_dev_optional_child_failure, not(nagi_dev_sdk_sample)))]
+compile_error!("nagi_dev_optional_child_failure requires the development SDK sample");
+
 const EX_USAGE: u8 = 64;
 const EX_SOFTWARE: u8 = 70;
 const EX_IOERR: u8 = 74;

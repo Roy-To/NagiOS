@@ -90,6 +90,21 @@ def guard_guest_input(
     return guarded_send
 
 
+def guard_guest_text(
+    guest: Guest, before_key: Callable[[], None] | None,
+) -> Callable[[str], None]:
+    if before_key is None:
+        return guest.type
+
+    keys = guard_guest_input(guest.keys, before_key)
+
+    def type_text(text: str) -> None:
+        for char in text:
+            keys(flow.qcode(char))
+
+    return type_text
+
+
 class Scenario:
     def __init__(self, bundle: Path, output: Path, locale: str, *, run: Path | None = None) -> None:
         self.bundle, self.output, self.locale = bundle, output, locale
@@ -218,7 +233,7 @@ class Scenario:
     def note(self, guest: Guest, title: str, body: str, first: bool = False, *,
              before_input: Callable[[], None] | None = None) -> None:
         keys = guard_guest_input(guest.keys, before_input)
-        type_text = guard_guest_input(guest.type, before_input)
+        type_text = guard_guest_text(guest, before_input)
         keys("ret" if first else "n")
         guest.pause()
         type_text(title)

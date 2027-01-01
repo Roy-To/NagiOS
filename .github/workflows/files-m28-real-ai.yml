@@ -2,9 +2,11 @@ name: Files M28 real AI four-app measurement
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     # Shared boot helpers also support ordinary development checks without a model.
     # Only changes to the dedicated measurement harness should start this job.
     paths:
+      - '.github/workflows/files-m28-real-ai.yml'
       - 'tools/linux-boot/m28_real_ai*'
       - 'tools/linux-boot/run_m28_real_ai.py'
       - 'tools/linux-boot/test_*m28*'
@@ -18,7 +20,10 @@ concurrency:
 
 jobs:
   measurement:
-    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'files-m28-measurement-approved')
     name: Build and measure the isolated real-AI test image
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -105,8 +110,61 @@ jobs:
           with Path(os.environ["GITHUB_ENV"]).open("a") as env:
               env.write(f"M28_MODEL={model}\n")
           PY
-      - name: Measure the ordinary four-app flow during real generation
+      - name: Prepare and pin the shared measurement inputs without booting
+        id: preflight
         run: |
           python3 -B tools/linux-boot/run_m28_real_ai.py "$RUNNER_TEMP/bundle" \
             "$RUNNER_TEMP/m28-real-ai" "$M28_COMPLETION" "$M28_MODEL" \
-            "$RUNNER_TEMP/measurement" --expected-source "$M28_EXPECTED_SOURCE"
+            "$RUNNER_TEMP/preflight" --expected-source "$M28_EXPECTED_SOURCE" --prepare-only
+          receipt="$RUNNER_TEMP/preflight/result.json"
+          digest="$(sha256sum "$receipt")"
+          printf 'receipt_sha256=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Retain the fixed no-start receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: files-m28-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preflight/result.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Measure the ordinary four-app flow during real generation
+        # Apply this label only after approving both starts for this fixed head.
+        if: github.event.action == 'labeled' && github.event.label.name == 'files-m28-measurement-approved' && github.run_attempt == 1
+        env:
+          M28_PREFLIGHT_SHA256: ${{ steps.preflight.outputs.receipt_sha256 }}
+        run: |
+          python3 -B tools/linux-boot/run_m28_real_ai.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/m28-real-ai" "$M28_COMPLETION" "$M28_MODEL" \
+            "$RUNNER_TEMP/measurement" --expected-source "$M28_EXPECTED_SOURCE" \
+            --reuse-preflight "$RUNNER_TEMP/preflight/result.json" \
+            --reuse-preflight-sha256 "$M28_PREFLIGHT_SHA256"
+      - name: Measure the same four-app flow with the attached model unused
+        if: github.event.action == 'labeled' && github.event.label.name == 'files-m28-measurement-approved' && github.run_attempt == 1
+        env:
+          M28_PREFLIGHT_SHA256: ${{ steps.preflight.outputs.receipt_sha256 }}
+        run: |
+          python3 -B tools/linux-boot/run_m28_real_ai.py "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/m28-real-ai" "$M28_COMPLETION" "$M28_MODEL" \
+            "$RUNNER_TEMP/control" --expected-source "$M28_EXPECTED_SOURCE" \
+            --reuse-preflight "$RUNNER_TEMP/preflight/result.json" \
+            --reuse-preflight-sha256 "$M28_PREFLIGHT_SHA256" --no-model-control
+      - name: Compare the two fixed measurement receipts
+        id: comparison
+        if: github.event.action == 'labeled' && github.event.label.name == 'files-m28-measurement-approved' && github.run_attempt == 1
+        env:
+          M28_PREFLIGHT_SHA256: ${{ steps.preflight.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/linux-boot/m28_real_ai_evidence.py "$RUNNER_TEMP/preflight/result.json" \
+            "$RUNNER_TEMP/measurement/result.json" "$RUNNER_TEMP/control/result.json" \
+            --preflight-sha256 "$M28_PREFLIGHT_SHA256" | tee "$RUNNER_TEMP/m28-comparison.json"
+      - name: Retain both verified receipts and their comparison
+        if: steps.comparison.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: files-m28-measurement-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/measurement/result.json
+            ${{ runner.temp }}/control/result.json
+            ${{ runner.temp }}/m28-comparison.json
+          if-no-files-found: error
+          retention-days: 14

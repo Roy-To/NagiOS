@@ -515,6 +515,11 @@ fn run_development_sdk_sample(
     const ID: &str = "com.example.hello-nagi";
     const CAPABILITY: &[u8] = b"apps.discover";
     const TIMEOUT: Duration = Duration::from_secs(3);
+    const EXIT_CODE: u8 = if cfg!(nagi_dev_optional_child_failure) {
+        29
+    } else {
+        0
+    };
     let placement = LaunchPlacement {
         app_session_id: nagi_model::AppSessionId(1),
         node_id: nagi_model::NodeId(1),
@@ -597,7 +602,7 @@ fn run_development_sdk_sample(
                     return Err(BackendError::IdentityRejected);
                 }
                 stream
-                    .write_all(&[0])
+                    .write_all(&[EXIT_CODE])
                     .map_err(|_| BackendError::TransportFailure)
             })
             .map_err(|_| BackendError::Revoked)??;
@@ -629,7 +634,7 @@ fn run_development_sdk_sample(
     outcome?;
     if exit.exit_status()
         != (ServiceExitStatus {
-            exit_code: Some(0),
+            exit_code: Some(i32::from(EXIT_CODE)),
             signal: None,
         })
         || crate::supervisor::check_grant(app_id, placement.app_session_id, CAPABILITY)
@@ -637,17 +642,28 @@ fn run_development_sdk_sample(
     {
         return Err(BackendError::IdentityRejected);
     }
+    #[cfg(nagi_dev_optional_child_failure)]
+    {
+        session.check_live().map_err(|_| BackendError::Revoked)?;
+        super::log_pid1_stderr(format_args!(
+            "nagi-init: development optional child exact reap exit=29"
+        ));
+        Ok(())
+    }
 
-    let executable: String = snapshot
-        .executable_sha256()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    super::log_pid1_stderr(format_args!(
+    #[cfg(not(nagi_dev_optional_child_failure))]
+    {
+        let executable: String = snapshot
+            .executable_sha256()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        super::log_pid1_stderr(format_args!(
         "nagi-init: development SDK sample exact reap generation={} executable_sha256={} no_undeclared_grant=true retired=true",
         snapshot.generation(), executable
     ));
-    Ok(())
+        Ok(())
+    }
 }
 
 fn check_desktop_liveness(

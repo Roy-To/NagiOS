@@ -151,6 +151,33 @@ class SdkSampleImageTests(unittest.TestCase):
                         self.assertEqual(sample.call_count, int(enabled))
                         self.assertEqual("nagi_dev_sdk_sample" in cargo.call_args.args[5], enabled)
 
+    def test_optional_child_failure_requires_the_development_sdk_sample(self):
+        repo = Path("unused")
+        with self.assertRaisesRegex(ValueError, "requires the development SDK sample"):
+            subject.build_executables(repo, repo, repo, optional_child_failure=True)
+
+    def test_optional_child_failure_requires_a_matching_pid1_marker(self):
+        repo = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            elf = work / "fixture.elf"
+            sdk_elf = b"\0" * 24 + b"\1" + b"\0" * 7 + subject.SDK_SAMPLE_PACKAGE.encode("ascii")
+            options = {"sdk_sample": True, "optional_child_failure": True}
+            with mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")), \
+                 mock.patch.object(subject, "cargo_build", return_value=elf) as cargo, \
+                 mock.patch.object(subject, "build_sdk_sample", return_value=elf), \
+                 mock.patch.object(subject, "check_rustflags"), \
+                 mock.patch.object(subject, "validate_marker_counts"), \
+                 mock.patch.object(subject, "validate_login_markers"):
+                elf.write_bytes(sdk_elf)
+                with self.assertRaisesRegex(RuntimeError, "optional child failure does not match"):
+                    subject.build_executables(repo, work, work / "public", **options)
+                elf.write_bytes(sdk_elf + b"nagi-init: development optional child exact reap exit=29")
+                subject.build_executables(repo, work, work / "public", **options)
+                self.assertIn("nagi_dev_optional_child_failure", cargo.call_args.args[5])
+                with self.assertRaisesRegex(RuntimeError, "optional child failure does not match"):
+                    subject.build_executables(repo, work, work / "public", sdk_sample=True)
+
     def test_sdk_sample_requires_a_separate_development_run(self):
         repo = Path(__file__).resolve().parents[2]
         for mode in ("package_bootstrap_interrupt", "notification_reboot",
@@ -831,13 +858,14 @@ class KeySwapTests(unittest.TestCase):
 
             def fail(_repo, _work, public, *, include_home, notification_reboot,
                      home_notification_display, home_focus_witness, package_bootstrap_interrupt,
-                     include_terminal, sdk_sample, local_ai_media, home_search_acceptance,
+                     include_terminal, sdk_sample, optional_child_failure, local_ai_media, home_search_acceptance,
                      reuse_builtin_apps, reuse_boot_identity, development_ab_identity):
                 self.assertFalse(reuse_builtin_apps)
                 self.assertFalse(reuse_boot_identity)
                 self.assertFalse(development_ab_identity)
                 self.assertFalse(include_terminal)
                 self.assertFalse(sdk_sample)
+                self.assertFalse(optional_child_failure)
                 self.assertFalse(include_home)
                 self.assertFalse(notification_reboot)
                 self.assertFalse(home_notification_display)
