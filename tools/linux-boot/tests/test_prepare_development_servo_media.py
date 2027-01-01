@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_development_servo_media import WORKER_NAME, build
+import prepare_development_servo_media as servo
 from prepare_development_servo_media import make_preimage
 import release_system_image as system
 
@@ -83,6 +84,36 @@ class PrepareDevelopmentServoMediaTests(unittest.TestCase):
         self.assertEqual(record["worker"]["sha256"], self.worker_digest)
         self.assertEqual(record["image"]["sha256"], receipt["image_sha256"])
         self.assertEqual(record["verity"], receipt["verity"])
+
+    def test_stages_pinned_disk_and_signs_the_exact_descriptor_preimage(self):
+        signed_inputs = []
+        signature = bytes(range(64))
+
+        def sign(message):
+            signed_inputs.append(message)
+            return signature
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory)
+            entries = servo.stage(self.medium, self.pin, self.system_digest, destination, sign)
+            expected = make_preimage(self.medium, self.pin, self.system_digest, 1)
+            self.assertEqual(signed_inputs, [expected])
+            self.assertEqual(entries, [
+                ("nagi-servo", 0o40755, b""),
+                ("nagi-development-servo-media.signed", 0o100644,
+                 expected[len(servo.DOMAIN):] + signature),
+            ])
+            source = self.medium / "geometry" / system.IMAGE_NAME
+            disk = destination / "servo-development.raw"
+            self.assertEqual(digest(disk.read_bytes()), digest(source.read_bytes()))
+            self.assertEqual(disk.stat().st_mode & 0o777, 0o444)
+
+    def test_signer_failure_leaves_no_published_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory)
+            with self.assertRaisesRegex(ValueError, "raw Ed25519 signature"):
+                servo.stage(self.medium, self.pin, self.system_digest, destination, lambda _: b"")
+            self.assertEqual(list(destination.iterdir()), [])
 
     def test_rejects_an_ai_receipt_even_with_a_matching_pin(self):
         with tempfile.TemporaryDirectory() as directory:
