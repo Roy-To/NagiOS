@@ -22,6 +22,11 @@ use nagi_sdk::AppId;
 
 pub const DESKTOP_SURFACE_APP_ID: AppId = AppId::from_identifier(b"org.nagi.desktop");
 
+/// Routing identifier for the development-only local Servo page.
+pub const DEVELOPMENT_SERVO_SURFACE_IDENTIFIER: &[u8] = b"org.nagi.dev.servo";
+pub const DEVELOPMENT_SERVO_SURFACE_APP_ID: AppId =
+    AppId::from_identifier(DEVELOPMENT_SERVO_SURFACE_IDENTIFIER);
+
 pub const MAX_SURFACE_WIDTH: u16 = 1024;
 pub const MAX_SURFACE_HEIGHT: u16 = 768;
 pub const BYTES_PER_PIXEL: usize = 4;

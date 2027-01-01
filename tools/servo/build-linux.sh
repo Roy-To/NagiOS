@@ -2,14 +2,14 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe|fixed-page]" >&2
+    echo "usage: $0 WORK_DIR x86_64-unknown-linux-musl|x86_64-unknown-linux-gnu [embed-probe|fixed-page|desktop-page]" >&2
     exit 2
 }
 
 [[ $# == 2 || $# == 3 ]] || usage
 mode=${3:-shell}
 case "$mode" in
-    shell|embed-probe|fixed-page) ;;
+    shell|embed-probe|fixed-page|desktop-page) ;;
     *) usage ;;
 esac
 case "$2" in
@@ -76,6 +76,8 @@ if [[ "$mode" != shell ]]; then
     mkdir -p nagi-servo-embed-probe/src
     cp -- "$probe/Cargo.toml" nagi-servo-embed-probe/
     cp -- "$probe/src/lib.rs" nagi-servo-embed-probe/src/
+    mkdir -p nagi-servo-embed-probe/src/bin
+    cp -R -- "$probe/src/bin/nagi-servo-desktop-page" nagi-servo-embed-probe/src/bin/
     git apply --check "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
     git apply "$tools_dir/patches/0001-register-nagi-embed-probe.patch"
     patch="$tools_dir/patches/0002-use-embedder-connected-tcp.patch"
@@ -99,12 +101,32 @@ if [[ "$mode" != shell ]]; then
     patch="$tools_dir/patches/0004-probe-embedder-tcp-refusal.patch"
     git apply --check "$patch"
     git apply "$patch"
+    nagi_root="$tools_dir/../.."
+    for crate in nagi-desktop-surface-contract nagi-nipc-v1-stream nagi-model; do
+        mkdir -p "crates/$crate"
+        sed '/^\[workspace\]$/,$d' "$nagi_root/crates/$crate/Cargo.toml" > "crates/$crate/Cargo.toml"
+        cp -R -- "$nagi_root/crates/$crate/src" "crates/$crate/"
+    done
+    mkdir -p sdk/rust
+    cp -- "$nagi_root/sdk/rust/Cargo.toml" sdk/rust/
+    cp -R -- "$nagi_root/sdk/rust/src" sdk/rust/
+    patch="$tools_dir/patches/0005-register-desktop-surface-contract.patch"
+    git apply --check "$patch"
+    git apply "$patch"
     rustup run "$SERVO_RUST" cargo metadata --locked --format-version 1 \
         --filter-platform "$target" > "$work/embed-metadata.json"
-    if [[ "$mode" == fixed-page ]]; then
+    if [[ "$mode" == fixed-page || "$mode" == desktop-page ]]; then
         mkdir -p nagi-servo-embed-probe/src/bin
-        cp -- "$probe/src/bin/nagi-servo-fixed-page.rs" nagi-servo-embed-probe/src/bin/
-        cargo_command=(build --package nagi-servo-embed-probe --bin nagi-servo-fixed-page)
+        probe_features=()
+        if [[ "$mode" == desktop-page ]]; then
+            binary=nagi-servo-desktop-page
+            probe_features=(--features desktop-page)
+        else
+            binary=nagi-servo-fixed-page
+            cp -- "$probe/src/bin/$binary.rs" nagi-servo-embed-probe/src/bin/
+        fi
+        cargo_command=(build --package nagi-servo-embed-probe --bin "$binary")
+        cargo_command+=("${probe_features[@]}")
         if [[ "$target" == *-musl ]]; then
             # PID 1 stages only static ET_EXEC workers. Apply the flag to
             # the final binary and keep the other Servo targets unchanged.
@@ -153,9 +175,8 @@ wait "$cargo_pid" || { echo "Servo build failed. Build log: $log" >&2; exit 1; }
 if [[ "$mode" == embed-probe ]]; then
     cat "$log"
 else
-    binary=servoshell
-    if [[ "$mode" == fixed-page ]]; then
-        binary=nagi-servo-fixed-page
+    if [[ "$mode" == shell ]]; then
+        binary=servoshell
     fi
     printf 'Servo %s (%s)\nBinary: %s\nBuild log: %s\n' "$SERVO_REV" "$target" \
         "$CARGO_TARGET_DIR/$target/release/$binary" "$log"

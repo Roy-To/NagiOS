@@ -85,14 +85,23 @@ fn capture_frame(fixture: &Fixture) -> Result<RgbaImage, String> {
 
 /// Render the built-in offline page and write one RGBA PAM frame.
 pub fn write_fixed_page_frame(output: impl Write) -> Result<(), Box<dyn std::error::Error>> {
+    let frame = capture_fixed_page()?;
+    write_pam_frame(output, &frame)?;
+    Ok(())
+}
+
+/// Render the same fixed offline page for the development Desktop worker.
+pub fn capture_fixed_page() -> Result<RgbaImage, Box<dyn std::error::Error>> {
     servo::set_embedder_tcp_provider(std::sync::Arc::new(|_, _| {
         Err(io::Error::from(io::ErrorKind::PermissionDenied))
     }))
     .map_err(|_| "could not install the offline Servo connection provider")?;
     let fixture = load_fixture(Url::parse(FIXTURE)?, None)?;
     let frame = capture_frame(&fixture)?;
-    write_pam_frame(output, &frame)?;
-    Ok(())
+    if frame.dimensions() != (WIDTH, HEIGHT) {
+        return Err("unexpected Servo fixture dimensions".into());
+    }
+    Ok(frame)
 }
 
 fn write_pam_frame(mut output: impl Write, frame: &RgbaImage) -> io::Result<()> {
