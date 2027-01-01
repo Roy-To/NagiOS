@@ -17,6 +17,7 @@ use libnagi::{
     INPUT_KEY_SPACE, INPUT_KEY_TAB, INPUT_KEY_UP,
 };
 use nagi_localization::text;
+use nagi_ui::text::fit_prefix_by_advance;
 use nagi_ui::{ColorRole, TypeRole};
 
 pub(crate) const PRODUCT_SETTINGS_WIDTH: i32 = libnagi::SURFACE_WIDTH as i32;
@@ -434,16 +435,7 @@ fn fit_one_line(value: &str, maximum: i32) -> String {
     }
     let ellipsis = "...";
     let budget = (maximum - display_width(ellipsis)).max(0);
-    let mut fitted = String::new();
-    let mut width = 0;
-    for character in value.chars() {
-        let next = character_width(character);
-        if width + next > budget {
-            break;
-        }
-        fitted.push(character);
-        width += next;
-    }
+    let mut fitted = fit_prefix_by_advance(value, budget, character_width).to_owned();
     fitted.push_str(ellipsis);
     fitted
 }
