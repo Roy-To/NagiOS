@@ -42,6 +42,14 @@ pub(super) enum Edit {
 }
 
 impl Question {
+    /// A fixed question for the Japanese development boot when no IME is available.
+    pub(super) fn japanese_example() -> Self {
+        Self {
+            prompt: "2たす3はいくつですか？".to_owned(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn edit(&mut self, press: Press) -> Edit {
         match (&mut self.state, press) {
             (State::Ready, Press::Navigation(KeyCode::Escape)) => return Edit::Close,
