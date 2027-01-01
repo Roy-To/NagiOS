@@ -131,7 +131,7 @@ def require_unpublished_bootstrap_index(data):
 
 def read_installed_inventory(data, system, public_key, receipt_tool, *,
                              include_home=False, require_bootstrap_recovery=False,
-                             include_sdk_sample=False):
+                             include_sdk_sample=False, expected_data_identity=None):
     """Use the normal signed-store reader on extracted Data, for fixed built-ins."""
     with public_key.open("rb") as stream:
         key = stream.read(33)
@@ -139,7 +139,9 @@ def read_installed_inventory(data, system, public_key, receipt_tool, *,
         raise DataError("expected the current development run's raw public key")
     key_digest = hashlib.sha256(key).hexdigest()
     inventory = {}
-    with read_data_tree(data, validate_image=require_guest_package_store) as (tree, _, fixed):
+    with read_data_tree(
+        data, validate_image=require_guest_package_store, expected_identity=expected_data_identity,
+    ) as (tree, _, fixed):
         if fixed:
             raise DataError("package inventory requires Data without filesystem repairs")
         store = tree / "package-store"
