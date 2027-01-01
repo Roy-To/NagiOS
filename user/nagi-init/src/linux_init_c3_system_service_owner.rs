@@ -5140,7 +5140,7 @@ mod tests {
         let endpoint = proof.endpoint().unwrap().try_clone_to_owned().unwrap();
         let mut stream = UnixStream::from(endpoint);
         // `confirm_isolated_endpoint` already consumed the child's only
-        // preparation marker. Read only the control reply here so the child
+        // preparation marker. Send only the control request here so the child
         // can leave its blocking read and be reaped normally.
         stream.write_all(b"Q").unwrap();
     }
