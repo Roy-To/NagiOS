@@ -58,6 +58,90 @@ def delete_confirmation_frame(target, *, approve=False):
     return b"P6\n320 200\n255\n" + pixels
 
 
+class PointerSignOutScenarioTests(unittest.TestCase):
+    def test_one_guest_reaches_unlock_using_the_existing_pointer_witness(self):
+        scenario = Mock()
+        scenario.steps = []
+        scenario.info = {}
+        guest = scenario.boot.return_value
+        guest.boot_media.return_value = ["system", "data"]
+        guest.stop.return_value = True
+        witness = Mock()
+        with patch.object(scenarios.flow, "Flow", return_value=witness) as build:
+            result = scenarios.SCENARIOS["pointer-sign-out"](scenario)
+        scenario.boot.assert_called_once_with()
+        guest.boot_media.assert_called_once_with(scenario.bundle)
+        build.assert_called_once_with(
+            scenario.bundle, scenario.output, scenario.locale, pointer_launch=True,
+        )
+        self.assertEqual(witness.method_calls, [call.register_and_unlock(guest), call.sign_out(guest)])
+        self.assertIs(witness.steps, scenario.steps)
+        self.assertEqual(witness.password, scenario.password)
+        guest.stop.assert_called_once_with()
+        self.assertEqual(result, {"Pointer Sign out returned to Unlock": True})
+
+    def test_wrong_media_or_unclean_shutdown_cannot_complete(self):
+        for media, clean in ((["system"], True), (["system", "data"], False)):
+            with self.subTest(media=media, clean=clean):
+                scenario = Mock()
+                guest = scenario.boot.return_value
+                guest.boot_media.return_value = media
+                guest.stop.return_value = clean
+                with patch.object(scenarios.flow, "Flow"), self.assertRaises(scenarios.FlowError):
+                    scenarios.SCENARIOS["pointer-sign-out"](scenario)
+                guest.stop.assert_called_once_with()
+
+    def test_cli_writes_a_fixed_receipt_after_one_simulated_boot(self):
+        guest = Mock()
+        guest.boot_media.return_value = ["system", "data"]
+        guest.stop.return_value = True
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            output = bundle / "report"
+            (bundle / "data-template.raw").write_bytes(FIXTURE)
+            args = ["scenario", str(bundle), str(output), "--scenario", "pointer-sign-out",
+                    "--locale", "en", "--source", SOURCE]
+            with (
+                patch.object(scenarios.sys, "argv", args),
+                patch.object(scenarios, "evidence", return_value=IDENTITY),
+                patch.object(scenarios, "Guest", return_value=guest) as boot,
+                patch.object(scenarios.flow.Flow, "register_and_unlock"),
+                patch.object(scenarios.flow.Flow, "sign_out"),
+                self.assertRaises(SystemExit) as done,
+            ):
+                scenarios.main()
+            self.assertEqual(done.exception.code, 0)
+            boot.assert_called_once()
+            report = json.loads((output / "public-result.json").read_text())
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["source"], SOURCE)
+            self.assertEqual(report["boot_count"], 1)
+            self.assertFalse(report["release_accepted"])
+            self.assertEqual(set(report), {
+                "scope", "scenario", "source", "release_accepted", "passed", "checks",
+                "locale", "boot_count", "boot_media",
+            })
+
+    def test_public_receipt_requires_one_boot_and_matching_locale(self):
+        raw = {
+            "scope": "development_guest", "scenario": "pointer-sign-out", "source": SOURCE,
+            "locale": "ja", "passed": True, "release_accepted": False, "boot_count": 1,
+            "boot_media": ["system", "data"],
+            "checks": {"Pointer Sign out returned to Unlock": True}, "steps": ["private screen"],
+        }
+        report = scenarios.pointer_sign_out_public_result(SOURCE, "ja", raw)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["boot_count"], 1)
+        self.assertNotIn("steps", report)
+        for invalid in ({"boot_count": 2}, {"boot_count": True}, {"boot_media": ["data"]},
+                        {"locale": "en"}, {"source": "2" * 40}, {"error": "private error"}):
+            with self.subTest(invalid=invalid):
+                result = scenarios.pointer_sign_out_public_result(SOURCE, "ja", raw | invalid)
+                self.assertFalse(result["passed"])
+                self.assertNotIn("boot_count", result)
+                self.assertNotIn("error", result)
+
+
 class FilesDeleteConfirmationTests(unittest.TestCase):
     def test_modal_uses_desktop_primary_glyph_before_fallback(self):
         glyphs = scenarios.desktop_ascii_glyphs()
