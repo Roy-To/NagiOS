@@ -10,7 +10,9 @@ the original file is restored afterwards.
 
 Output directory: kernel.bzImage, initramfs.cpio, system.raw,
 data-template.raw, build.json (hashes only). The optional E-4 mode also stages
-local-ai-model.raw for an explicitly selected development run.
+local-ai-model.raw for an explicitly selected development run. The separate
+Servo mode stages servo-development.raw and signs its descriptor with a
+dedicated throwaway key.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from boot_acceptance import _parse_newc_records  # noqa: E402
 from build_dev_service_cpio import _entry  # noqa: E402
 from development_local_ai_bundle import IMAGE_NAME, stage as stage_local_ai_media  # noqa: E402
 from main_image_evidence import FOCUS_PAINT_MARKER, PACKAGE_LOGIN_WITNESS  # noqa: E402
+from prepare_development_servo_media import BOOT_IMAGE as SERVO_IMAGE, stage as stage_servo_media  # noqa: E402
 from system_verity_build_inputs import sha256_file  # noqa: E402
 from task24_release_gate import (  # noqa: E402
     EXPECTED_MARKERS, check_rustflags, validate_login_markers, validate_marker_counts,
@@ -75,6 +78,8 @@ SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
 SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
 KEY_FILE = Path("release/linux-0.1/public/ed25519.raw")
 DATA_TEMPLATE_BYTES = 128 * 1024 * 1024
+SERVO_KEY_ENV = "NAGI_LINUX_DEVELOPMENT_SERVO_PUBLIC_KEY_HEX"
+SERVO_MEDIA_MARKERS = (b"NAGI_DEV_SERVO_MEDIA_VERIFIED", b"NAGI_DEV_SERVO_MEDIA_UNAVAILABLE")
 
 
 def run(argv, **kwargs) -> subprocess.CompletedProcess:
@@ -157,8 +162,13 @@ def build_executables(
     package_bootstrap_interrupt: bool = False, include_terminal: bool = False, sdk_sample: bool = False,
     local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
-    development_ab_identity: bool = False,
+    development_ab_identity: bool = False, servo_public_key: bytes | None = None,
 ) -> dict[str, Path]:
+    if servo_public_key is not None:
+        if local_ai_media:
+            raise ValueError("Servo and E-4 use the same dedicated disk slot")
+        if len(servo_public_key) != 32 or servo_public_key == public_key.read_bytes():
+            raise ValueError("Servo requires a separate Ed25519 public key")
     if home_search_acceptance and (not include_home or include_terminal or sdk_sample
                                    or notification_reboot or home_notification_display
                                    or package_bootstrap_interrupt or local_ai_media or reuse_builtin_apps
@@ -216,6 +226,7 @@ def build_executables(
     # requires a clean tree and therefore cannot run with the swapped key.
     pid1 = dict(base, NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY=str(public_key))
     pid1.pop("NAGI_LINUX_DEV_LOGIN_PACKAGE_SHA256", None)
+    pid1.pop(SERVO_KEY_ENV, None)
     check_rustflags(repo, pid1)  # also refuses rustflags in Cargo config files
     cfgs = [arg for cfg in PID1_CFGS for arg in ("--cfg", cfg)]
     features = PID1_FEATURES
@@ -228,6 +239,9 @@ def build_executables(
         cfgs.extend(("--cfg", "nagi_dev_home_search_acceptance"))
     if local_ai_media:
         cfgs.extend(("--cfg", "nagi_dev_local_ai"))
+    if servo_public_key is not None:
+        cfgs.extend(("--cfg", "nagi_dev_servo_media"))
+        pid1[SERVO_KEY_ENV] = servo_public_key.hex()
     if include_terminal:
         features += ",linux-terminal-app"
         cfgs.extend(("--cfg", "nagi_dev_terminal_input_acceptance"))
@@ -260,6 +274,8 @@ def build_executables(
         raise RuntimeError("PID 1 SDK sample installer does not match the pinned development mode")
     if (b"NAGI_DEV_LOCAL_AI_MEDIA_UNAVAILABLE" in elf) != local_ai_media:
         raise RuntimeError("PID 1 E-4 media receiver does not match the pinned development mode")
+    if any((marker in elf) != (servo_public_key is not None) for marker in SERVO_MEDIA_MARKERS):
+        raise RuntimeError("PID 1 Servo media receiver does not match the pinned development mode")
     validate_marker_counts({marker: elf.count(marker.encode()) for marker in EXPECTED_MARKERS}, "release")
     validate_login_markers(elf, "release")
     return built
@@ -344,7 +360,23 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           data_fixture: DataFixture | None = None,
           shared_apps: dict[str, BuiltinAppFixture] | None = None,
           shared_identity: BootIdentityFixture | None = None,
-          trial_identity_generation: int | None = None) -> DataFixture:
+          trial_identity_generation: int | None = None,
+          servo_media: Path | None = None, servo_receipt_sha256: str | None = None) -> DataFixture:
+    if (servo_media is None) != (servo_receipt_sha256 is None):
+        raise ValueError("Servo media and its receipt SHA-256 must be supplied together")
+    if servo_receipt_sha256 is not None and (
+        len(servo_receipt_sha256) != 64
+        or any(char not in "0123456789abcdef" for char in servo_receipt_sha256)
+    ):
+        raise ValueError("Servo receipt SHA-256 must be 64 lowercase hexadecimal digits")
+    if servo_media is not None and (
+        local_ai_media is not None or shared_signer is not None or include_terminal or sdk_sample
+        or notification_reboot or home_notification_display or package_bootstrap_interrupt
+        or home_search_acceptance or shared_apps is not None or shared_identity is not None
+        or data_fixture is not None or trial_identity_generation is not None
+    ):
+        raise ValueError("Servo media requires a separate development image")
+
     if trial_identity_generation is not None and (
         shared_signer is None or data_fixture is None or shared_apps is None
         or shared_identity is not None or notification_reboot or home_notification_display
@@ -396,7 +428,10 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     original_key = key_path.read_bytes()
     signer = shared_signer if shared_signer is not None else Signer()
     home_manifest_sha256 = None
+    servo_signer = None
     try:
+        if servo_media is not None:
+            servo_signer = Signer()
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
         public.write_bytes(signer.public)
@@ -410,7 +445,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                   home_search_acceptance=home_search_acceptance,
                                   reuse_builtin_apps=shared_apps is not None,
                                   reuse_boot_identity=shared_identity is not None,
-                                  development_ab_identity=trial_identity_generation is not None)
+                                  development_ab_identity=trial_identity_generation is not None,
+                                  servo_public_key=servo_signer.public if servo_signer else None)
         tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
@@ -475,6 +511,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                 local_ai_media, local_ai_receipt_sha256, repo / "third_party/models.lock",
                 json.loads(metadata)["system"]["sha256"], output, signer.sign,
             )
+        servo_cpio_entries = []
+        if servo_signer is not None:
+            servo_cpio_entries = stage_servo_media(
+                servo_media, servo_receipt_sha256, json.loads(metadata)["system"]["sha256"],
+                output, servo_signer.sign,
+            )
         metadata += signer.sign(SYSTEM_DOMAIN + metadata)
 
         data = prepare_data_fixture(output / "data-template.raw", signer, data_fixture)
@@ -482,8 +524,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         try:
             key_path.write_bytes(original_key)
         finally:
-            if shared_signer is None:
-                signer.close()
+            try:
+                if servo_signer is not None:
+                    servo_signer.close()
+            finally:
+                if shared_signer is None:
+                    signer.close()
 
     _, records = _parse_newc_records((assets / "initramfs.cpio").read_bytes(),
                                      retain_payloads=None)
@@ -498,7 +544,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     files += [(f"package-store/{path.name}", 0o100600, path.read_bytes())
               for path in sorted((work / "package-store").iterdir())]
     files += [("nagi-data-selection.signed", 0o100644, data.signed_selection),
-              ("nagi-system-boot-metadata.signed", 0o100644, metadata), *model_cpio_entries, *modules]
+              ("nagi-system-boot-metadata.signed", 0o100644, metadata),
+              *model_cpio_entries, *servo_cpio_entries, *modules]
     devices = {"dev/console": (5, 1), "dev/null": (1, 3), "dev/ttyS0": (4, 64)}
     (output / "initramfs.cpio").write_bytes(newc(files, devices))
     shutil.copyfile(assets / "kernel.bzImage", output / "kernel.bzImage")
@@ -515,6 +562,9 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
     if model_cpio_entries:
         record[IMAGE_NAME] = sha256_file(output / IMAGE_NAME)
         record["local_ai_receipt_sha256"] = local_ai_receipt_sha256
+    if servo_cpio_entries:
+        record[SERVO_IMAGE] = sha256_file(output / SERVO_IMAGE)
+        record["servo_receipt_sha256"] = servo_receipt_sha256
     if sdk_sample:
         record["sdk_sample"] = True
         record["sdk_sample_executable_sha256"] = sha256(built[SDK_SAMPLE_PACKAGE].read_bytes())
@@ -561,6 +611,10 @@ def main() -> None:
                         help="stage the pinned E-4 media for a separate Home development run")
     parser.add_argument("--local-ai-receipt-sha256",
                         help="fixed SHA-256 of the E-4 media readback receipt")
+    parser.add_argument("--servo-media", type=Path,
+                        help="stage the pinned Servo media for a separate development image")
+    parser.add_argument("--servo-receipt-sha256",
+                        help="fixed SHA-256 of the Servo media readback receipt")
     args = parser.parse_args()
     if args.package_bootstrap_interrupt and (args.include_home or args.include_terminal):
         parser.error("--package-bootstrap-interrupt requires the base image")
@@ -578,7 +632,8 @@ def main() -> None:
           package_bootstrap_interrupt=args.package_bootstrap_interrupt,
           include_terminal=args.include_terminal, sdk_sample=args.sdk_sample,
           local_ai_media=args.local_ai_media, local_ai_receipt_sha256=args.local_ai_receipt_sha256,
-          home_search_acceptance=args.home_search_acceptance)
+          home_search_acceptance=args.home_search_acceptance,
+          servo_media=args.servo_media, servo_receipt_sha256=args.servo_receipt_sha256)
 
 
 if __name__ == "__main__":
