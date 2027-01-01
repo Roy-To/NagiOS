@@ -381,7 +381,10 @@ mod tests {
         let y = LOGOUT_BUTTON.y as u16;
         assert_eq!(model.pointer_button(1, false, x, y), ShellAction::Ignored);
         assert_eq!(model.pointer_button(2, true, x, y), ShellAction::Ignored);
-        assert_eq!(model.pointer_button(1, true, x - 1, y), ShellAction::Ignored);
+        assert_eq!(
+            model.pointer_button(1, true, x - 1, y),
+            ShellAction::Ignored
+        );
         assert_eq!(model.pointer_button(1, true, x, y), ShellAction::Logout);
     }
 
