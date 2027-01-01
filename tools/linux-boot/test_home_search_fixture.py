@@ -623,6 +623,30 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
                         search.assert_not_called()
                         self.assertNotIn("Home search seeded Files media", scenario.info)
 
+    def test_third_boot_requires_qmp_quit_acknowledgment_even_after_exit_zero(self):
+        from run_main_image_scenarios import exercise_home_search_seeded_files
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "data.raw").touch()
+            scenario = Mock(run=root, info={})
+            seeded, rebooted = Mock(), Mock()
+            for boot in (seeded, rebooted):
+                boot.boot_media.return_value = ["system", "data"]
+                boot.process.returncode = 0
+                boot.process.poll.return_value = None
+                boot.lines.return_value = []
+                boot.serial.read_bytes.return_value = OBSERVED_SERIAL
+            rebooted.stop.return_value = False
+            with (
+                patch("run_main_image_scenarios.Guest", side_effect=[seeded, rebooted]),
+                patch("run_main_image_scenarios.exercise_home_search_prompt_targets"),
+            ):
+                with self.assertRaisesRegex(FlowError, "did not acknowledge QMP quit"):
+                    exercise_home_search_seeded_files(scenario, root, (DIRECTORY, "crosscheck.txt"))
+            rebooted.stop.assert_called_once_with()
+            self.assertNotIn("Home search after relogin reboot media", scenario.info)
+
     def test_seeded_files_uses_regular_consent_and_checks_each_exact_result(self):
         from home_search_fixture import QUERY
         from run_main_image_scenarios import exercise_home_search_seeded_files
@@ -647,6 +671,7 @@ class HomeSearchSetupScenarioTest(unittest.TestCase):
 
                 make_guest.side_effect = launch
                 for boot in (guest, rebooted):
+                    boot.stop.return_value = True
                     boot.boot_media.return_value = ["system", "data"]
                     boot.process.returncode = 0
                     boot.process.poll.return_value = None

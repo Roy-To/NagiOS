@@ -2270,12 +2270,15 @@ def exercise_home_search_seeded_files(
         s.record_home_search_stage("verify-search-after-reboot")
         exercise_home_search_prompt_targets(s, rebooted, after_reboot=True)
         observed = observe_home_search_serial_before_stop(rebooted, stage)
+        s.record_home_search_stage("finalize-relogin-reboot")
     finally:
-        rebooted.stop()
+        clean_stop = rebooted.stop()
         for name in ("serial-boot3.log", "qemu-boot3.log"):
             log = private / name
             if log.is_file():
                 shutil.move(log, s.run / name)
+    if not clean_stop:
+        raise FlowError(f"{stage} did not acknowledge QMP quit and exit cleanly")
     require_home_search_stopped_guest(rebooted, observed, stage)
     verify_seeded_data()
     s.info["Home search after relogin reboot media"] = rebooted_media
@@ -2304,6 +2307,7 @@ HOME_SEARCH_STAGES = (
     "finalize-guest",
     "reboot-after-relogin",
     "verify-search-after-reboot",
+    "finalize-relogin-reboot",
 )
 
 HOME_SETUP_CHECKS = (
@@ -2661,6 +2665,11 @@ def home_public_result(scenario: str, expected_source: str, result: dict) -> dic
     public["passed"] = (public["passed"] and result.get("locale") == "en"
                         and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                                 for value in (manifest, kernel)))
+    if scenario == "home-search-setup":
+        media = recorded.get("Home search after relogin reboot media") if isinstance(recorded, dict) else None
+        public["passed"] = public["passed"] and media == ["system", "data"]
+        if public["passed"]:
+            public["after_relogin_media"] = media
     if public["passed"]:
         public.update(home_manifest_sha256=manifest, kernel_sha256=kernel)
     return public

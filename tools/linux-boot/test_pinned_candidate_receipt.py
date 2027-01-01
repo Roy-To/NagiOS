@@ -238,7 +238,17 @@ class PinnedReceiptTests(unittest.TestCase):
                 projected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
                              "source": source, "passed": True, "release_accepted": False,
                              "checks": checks, "home_manifest_sha256": "b" * 64, "kernel_sha256": "a" * 64}
+                media = ["system", "data"]
+                if mode == "search":
+                    with self.assertRaisesRegex(ValueError, "lacks matching Home search evidence"):
+                        complete(directory, 101, 1, "success", build, {"home-search": projected},
+                                 pins, home_search=mode)
+                    projected["after_relogin_media"] = media
+                    invalid_media = {"after_relogin_media": ["system"]}
+                else:
+                    invalid_media = {"after_relogin_media": media}
                 for invalid in (
+                    invalid_media,
                     {"scenario": other}, {"source": "2" * 40}, {"locale": "ja"}, {"passed": False},
                     {"release_accepted": True}, {"kernel_sha256": "c" * 64},
                     {"home_manifest_sha256": "c" * 64}, {"private": "raw"},
