@@ -126,6 +126,8 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
             scenario = HOME_SEARCH_SCENARIOS[home_search]
             expected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
                         "source": start["source"], "passed": True, "release_accepted": False}
+            if home_search == "search":
+                expected["after_relogin_media"] = ["system", "data"]
             keys = {*expected, "checks", "home_manifest_sha256", "kernel_sha256"}
             if (not verified or set(flows) != {"home-search"} or not isinstance(result, dict)
                     or set(result) != keys or any(result[key] != value for key, value in expected.items())
