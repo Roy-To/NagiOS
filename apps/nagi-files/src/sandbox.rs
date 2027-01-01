@@ -268,15 +268,23 @@ impl SandboxProvider {
             next: usize,
         }
 
-        let metadata = match parent.symlink_metadata(name) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(map_io_error(error)),
-        };
-        self.ensure_path_mount(parent, name, &metadata)?;
-        if metadata.file_type().is_symlink() || metadata.is_file() {
-            parent.remove_file(name).map_err(map_io_error)
-        } else if metadata.is_dir() {
+        let mut removed = false;
+        let result = (|| -> Result<(), FilesError> {
+            let metadata = match parent.symlink_metadata(name) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(map_io_error(error)),
+            };
+            self.ensure_path_mount(parent, name, &metadata)?;
+            if metadata.file_type().is_symlink() || metadata.is_file() {
+                parent.remove_file(name).map_err(map_io_error)?;
+                removed = true;
+                return Ok(());
+            }
+            if !metadata.is_dir() {
+                return Err(FilesError::new(FilesErrorKind::UnsupportedEntry));
+            }
+
             let directory = open_directory_relative(parent, name)?;
             self.ensure_dir_mount(&directory)?;
             let mut children = Vec::new();
@@ -299,6 +307,7 @@ impl SandboxProvider {
                 if frame.next == frame.children.len() {
                     let frame = pending.pop().expect("checked non-empty");
                     frame.directory.remove_open_dir().map_err(map_io_error)?;
+                    removed = true;
                     continue;
                 }
                 let index = pending.len() - 1;
@@ -315,6 +324,13 @@ impl SandboxProvider {
                         .directory
                         .remove_file(&child_name)
                         .map_err(map_io_error)?;
+                    removed = true;
+                    #[cfg(test)]
+                    if save_crash_tests::FAIL_REMOVE_TREE_AFTER_FIRST
+                        .with(|fault| fault.replace(false))
+                    {
+                        return Err(FilesError::new(FilesErrorKind::ProviderFailure));
+                    }
                     continue;
                 }
                 if !metadata.is_dir() {
@@ -339,9 +355,14 @@ impl SandboxProvider {
                 });
             }
             Ok(())
-        } else {
-            Err(FilesError::new(FilesErrorKind::UnsupportedEntry))
-        }
+        })();
+        result.map_err(|error| {
+            if removed {
+                FilesError::new(FilesErrorKind::PartialFailure)
+            } else {
+                error
+            }
+        })
     }
 
     fn copy_file_tree(
@@ -1406,7 +1427,8 @@ impl FilesystemProvider for SandboxProvider {
             .as_ref()
             .ok_or_else(|| FilesError::new(FilesErrorKind::ProviderUnavailable))?;
         self.validate_tree_mounts(trash_dir, &item.trash_name)?;
-        self.remove_tree(trash_dir, &item.trash_name)?;
+        self.remove_tree(trash_dir, &item.trash_name)
+            .map_err(|error| error.at(item.entry.original_location.clone()))?;
         let mut next = self.trash.clone();
         next.remove(index);
         self.trash = next;
@@ -1528,6 +1550,7 @@ mod save_crash_tests {
             const { RefCell::new(None) };
         pub(super) static FAIL_DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
         pub(super) static FAIL_ENTRY_READBACK: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FAIL_REMOVE_TREE_AFTER_FIRST: Cell<bool> = const { Cell::new(false) };
         pub(super) static WRITE_READBACK: RefCell<Option<Box<dyn FnOnce()>>> =
             const { RefCell::new(None) };
         pub(super) static INTERRUPT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
@@ -1774,6 +1797,72 @@ mod save_crash_tests {
             .confirm_permanent_delete(keep_confirmation, Actor::User)
             .unwrap();
         assert!(service.provider().list_trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn partial_folder_permanent_delete_reports_partial_failure() {
+        use crate::{Actor, CapabilityGrant, CapabilityRight, CapabilitySet, FilesService};
+
+        let temp = TempSandbox::new();
+        let folder = Location::parse("folder").unwrap();
+        let folder_path = temp.path().join(folder.as_str());
+        fs::create_dir(&folder_path).unwrap();
+        fs::write(folder_path.join("body.txt"), b"body").unwrap();
+        let provider = SandboxProvider::new(temp.path()).unwrap();
+        let grants = CapabilitySet::from_grants(
+            [CapabilityRight::Delete, CapabilityRight::PermanentDelete]
+                .map(|right| CapabilityGrant::allow(Location::root(), right)),
+        );
+        let mut service = FilesService::new(provider, grants);
+        let folder_entry = service.provider().metadata(&folder).unwrap();
+        let (folder_trash, _) = service.trash(&folder_entry, Actor::User).unwrap();
+        let used = service.request_permanent_delete(folder_trash.id).unwrap();
+        let stale = service.request_permanent_delete(folder_trash.id).unwrap();
+        let stored = service
+            .provider()
+            .trash
+            .iter()
+            .find(|item| item.entry.id == folder_trash.id)
+            .unwrap();
+        let payload = temp
+            .path()
+            .join(INTERNAL_DIR)
+            .join(TRASH_DIR)
+            .join(&stored.trash_name);
+
+        FAIL_REMOVE_TREE_AFTER_FIRST.with(|fault| fault.set(true));
+        let result = service.confirm_permanent_delete(used, Actor::User);
+        let injection_not_consumed =
+            FAIL_REMOVE_TREE_AFTER_FIRST.with(|fault| fault.replace(false));
+        assert!(
+            !injection_not_consumed,
+            "injected failure did not run: {result:?}"
+        );
+        let error = result.unwrap_err();
+
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(folder));
+        assert!(payload.is_dir());
+        assert!(!payload.join("body.txt").exists());
+        assert_eq!(service.provider().list_trash().unwrap(), vec![folder_trash]);
+        assert_eq!(
+            service
+                .confirm_permanent_delete(stale, Actor::User)
+                .unwrap_err()
+                .kind,
+            FilesErrorKind::InvalidConfirmation,
+        );
+    }
+
+    #[test]
+    fn restore_readback_failure_reports_partial_failure_at_target() {
+        let target = Location::parse("restored.txt").unwrap();
+        let failure = FilesError::new(FilesErrorKind::ProviderFailure).at(target.clone());
+
+        let error = restore_readback(Err(failure), &target).unwrap_err();
+
+        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+        assert_eq!(error.location, Some(target));
     }
 
     #[test]
@@ -2766,6 +2855,14 @@ fn map_io_error(error: std::io::Error) -> FilesError {
         _ => FilesErrorKind::ProviderFailure,
     };
     FilesError::new(kind)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn restore_readback(
+    result: Result<FileEntry, FilesError>,
+    target: &Location,
+) -> Result<FileEntry, FilesError> {
+    result.map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target.clone()))
 }
 
 fn system_time_seconds(time: SystemTime) -> i64 {
