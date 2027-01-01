@@ -909,10 +909,19 @@ impl Session {
     }
 
     fn apply_to_home(&mut self, press: Press) -> Option<SessionEnd> {
-        if self.development_ai && matches!(press, Press::Text('q' | 'Q')) {
-            self.question = Some(local_ai::Question::default());
-            self.draw_due = true;
-            return None;
+        if self.development_ai {
+            let question = match press {
+                Press::Text('q' | 'Q') => Some(local_ai::Question::default()),
+                Press::Text('j' | 'J') if self.locale == Locale::JaJp => {
+                    Some(local_ai::Question::japanese_example())
+                }
+                _ => None,
+            };
+            if let Some(question) = question {
+                self.question = Some(question);
+                self.draw_due = true;
+                return None;
+            }
         }
         let Press::Navigation(key) = press else {
             return None;
@@ -1055,6 +1064,42 @@ fn resource_provider(target: SearchTarget) -> (SearchCategory, ProviderId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn japanese_development_home_opens_the_fixed_question_without_submitting() {
+        let mut session = Session::new(
+            (320, 200),
+            Locale::JaJp,
+            Arc::new(RegistrySnapshot::new(Vec::new()).unwrap()),
+            None,
+            CapabilityContext::default(),
+        );
+        assert_eq!(session.apply_to_home(Press::Text('j')), None);
+        assert!(session.question.is_none());
+
+        session.development_ai = true;
+        session.locale = Locale::EnUs;
+        assert_eq!(session.apply_to_home(Press::Text('j')), None);
+        assert!(session.question.is_none());
+
+        session.locale = Locale::JaJp;
+        assert_eq!(session.apply_to_home(Press::Text('q')), None);
+        let enter = Press::Navigation(KeyCode::Enter);
+        assert!(matches!(
+            session.question.as_mut().unwrap().edit(enter),
+            local_ai::Edit::Keep
+        ));
+        session.question = None;
+
+        assert_eq!(session.apply_to_home(Press::Text('j')), None);
+        let question = session.question.as_mut().unwrap();
+        assert!(question.follow_up().is_none());
+        assert!(matches!(
+            question.edit(enter),
+            local_ai::Edit::Send(LocalAiOperation::Start { prompt })
+                if prompt == "2たす3はいくつですか？"
+        ));
+    }
 
     #[test]
     fn development_home_sends_a_typed_question_and_draws_the_owner_answer() {
