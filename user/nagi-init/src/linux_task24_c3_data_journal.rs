@@ -1099,7 +1099,9 @@ mod tests {
     #[test]
     fn development_ab_uses_only_the_selected_journal_and_confirmation_cannot_bootstrap() {
         use super::super::linux_init_c3_system_service_owner::LinuxC3SystemServiceSlotOwner;
-        use super::super::linux_mount_prerequisites::development_ab_selection::read_for_system;
+        use super::super::linux_mount_prerequisites::development_ab_selection::{
+            read_for_system, JournalMode,
+        };
 
         let service_id = "nagi.identity.fixture.initial";
         let directory = TestDirectory::new();
