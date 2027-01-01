@@ -349,7 +349,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M22.01 | 一部 | `tests/first-party-integration`（Files・Notes・Search・Activity・Wayback） | 重複したローカル型が残っていないかの点検 |
 | M22.02 | ある | `tests/first-party-integration`（35 件）（実行: HS） | なし |
-| M22.03 | 一部 | [#1449](https://github.com/Roy-To/NagiOS/pull/1449) のHomeとActivityの製品接続を、[英語の開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52437058789/artifacts/18110401730)（固定 `45dde13f`、attempt 1）で確認。保存済みの編集対象とActivityの対象が一致し、HomeのActivityから比較用と異なる編集済みNotes画面を開いた。固定 `18ffeeac` の関連Hostも9件成功。B5 の開発ゲストでも Home を含む5アプリの入力を確認 | 製品LinuxでFiles/Notes横断検索とWaybackの実アダプタを接続して検証する |
+| M22.03 | 一部 | [#1449](https://github.com/Roy-To/NagiOS/pull/1449) のHomeとActivityの製品接続を、[英語の開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52437058789/artifacts/18110401730)（固定 `45dde13f`、attempt 1）で確認。保存済みの編集対象とActivityの対象が一致し、HomeのActivityから比較用と異なる編集済みNotes画面を開いた。固定 `18ffeeac` の関連Hostも9件成功。B5 の開発ゲストでも Home を含む5アプリの入力を確認。[英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53071170962/artifacts/18374295892)（固定 `6aa042e8`、attempt 1）で、同じ検索語から Files と Notes の対象を表示し、選んだノート・ファイル・フォルダーを開いた。 | 製品Linuxで横断検索とWaybackの実アダプタを検証する |
 | M22.04 | 一部 | `notes_feed_search_activity_and_wayback_with_canonical_ids`、`open_follows_the_file_identity_after_a_rename` | target で ID の一致を通しで確かめる |
 | M22.05 | 一部 | `agent_files_mutation_fails_closed_without_delegation_provenance`。製品収録の5アプリの manifest を `shipped_first_party_manifests_declare_only_explicit_authority` で照合。Files の宣言は `search.query` と `files.search` の2件のみで、`test_files_manifest_grants_only_the_two_search_capabilities` でも確認（Host）。Settings は `product_identity_is_fixed_and_manifest_has_no_broad_grants` も確認 | target で、各アプリの実効権限が宣言内に収まり、宣言外の操作を拒否することを確かめる |
 
@@ -398,11 +398,11 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M26.01 | 一部 | 製品 Home が Desktop owner の登録簿から許可済みアプリを受け取ることを固定 Ubuntu Host で確認。固定 `9a680610` の[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、英日・キーボードとポインターの4通りで、登録済み Notes を同一 Data 再起動後に Home Search から開いた | 複数の登録アプリの一覧と導入・起動可否の変化を製品 Linux で確認する |
 | M26.02 | ある | 起動不可と登録・権限による起動制限を既存Host試験で確認。[#1471取込後の固定Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52439743417/job/162219669347)（`a20b6e39`）で、Desktop ownerが起動を拒否すると理由を表示し、明示Enterの後だけ次の型付き起動要求を送り、受理後に初めて起動成功とすることを確認 | なし（Host のみ）。開発ゲストの登録済みNotes起動はM26.07を参照 |
-| M26.03 | 一部 | 製品 Home は登録アプリと選択可能な Notes の Activity を既存 owner に照会する。実装済みの owner では、一般の検索依頼に対して対象の提供者は利用不可となる。Host の統合環境は `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` を確認 | Linux target で Files と Notes の提供者を照会し、実データを検索する |
+| M26.03 | 一部 | [英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53071170962/artifacts/18374295892)（固定 `6aa042e8`、attempt 1）で、合成 Data の Files と Notes を同じ検索語で照会した。同意前は対象行なし、個別同意後に両方の結果を表示し、各取消し後は他方だけを表示した。サインアウト後に同じ Profile で再ログインすると両方の対象行が消えた。Host は `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` を確認。 | 再ログイン後に同じ Data をもう一度起動した場合と、製品Linuxでの横断検索を確認する |
 | M26.04 | 一部 | `home_drops_workspace_and_continuation_metadata_without_visibility_rights` | target での確認 |
 | M26.05 | ある | `a_slow_older_search_does_not_replace_the_newer_rows`（実行: HS） | なし（Host のみ） |
 | M26.06 | ある（Host のみ） | `user/nagi-home-search` の `home_lexical_search_works_when_the_ai_provider_is_disabled` が、AI provider の Unavailable を問題として記録しつつ、Home の字句検索結果を返す。基盤側の同じ対照は M19.06（#1181。実行: L） | なし（Host のみ） |
-| M26.07 | 一部 | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427863814)で Home の選択から Desktop owner へ型付き `OpenApp` が届くことを確認。[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、同一 Data 再起動後に英日・両入力で登録済み Notes を Home Search から開いた | Files/Notes のリソース選択から型付き `OpenObject` が製品 Linux に届くことを確認する |
+| M26.07 | 一部 | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427863814)で Home の選択から Desktop owner へ型付き `OpenApp` が届くことを確認。[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、同一 Data 再起動後に英日・両入力で登録済み Notes を Home Search から開いた。[英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53071170962/artifacts/18374295892)（固定 `6aa042e8`、attempt 1）で、リソース選択から一致する Notes の表題と本文、Files のプレビュー、フォルダー初ページをそれぞれ表示した。 | Files/Notes のリソース選択と型付き `OpenObject` の配送を製品Linuxで確認する |
 
 ### M27 Albert / Terminal / 中核体験
 
