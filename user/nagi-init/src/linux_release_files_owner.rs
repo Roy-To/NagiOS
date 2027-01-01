@@ -177,7 +177,7 @@ pub(super) struct HomeSelection {
 #[cfg(feature = "linux-home-app")]
 fn open_home_item<P: FilesystemProvider, A: CapabilityAuthorizer>(
     service: &mut FilesService<P, A>,
-    item: HomeSelection,
+    item: &HomeSelection,
     check_active: impl FnMut() -> Result<(), FilesError>,
 ) -> Option<Reply> {
     use nagi_files::EntryKind;
@@ -251,6 +251,8 @@ fn serve(
         last_attempt: None,
     };
     let mut index_hints: Option<BTreeMap<Location, DurableResourceId>> = None;
+    #[cfg(feature = "linux-home-app")]
+    let mut home_directory: Option<HomeSelection> = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -297,16 +299,20 @@ fn serve(
             #[cfg(feature = "linux-home-app")]
             Request::OpenHomeItem => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
-                selection
-                    .and_then(|item| {
-                        open_home_item(&mut service, item, || {
-                            if Instant::now() >= deadline || check_listing().is_err() {
-                                return Err(FilesError::new(FilesErrorKind::Cancelled));
-                            }
-                            Ok(())
-                        })
-                    })
-                    .unwrap_or(Reply::Rejected)
+                let Some(item) = selection else {
+                    return Reply::Rejected;
+                };
+                let reply = open_home_item(&mut service, &item, || {
+                    if Instant::now() >= deadline || check_listing().is_err() {
+                        return Err(FilesError::new(FilesErrorKind::Cancelled));
+                    }
+                    Ok(())
+                })
+                .unwrap_or(Reply::Rejected);
+                if matches!(reply, Reply::HomeFolderOpened { .. }) {
+                    home_directory = Some(item);
+                }
+                reply
             }
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
@@ -374,7 +380,19 @@ fn serve(
                     _ => reply,
                 }
             }
-            operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
+            operation => {
+                #[cfg(feature = "linux-home-app")]
+                let directory_identity =
+                    home_directory.as_ref().map(|item| (&item.location, item.id));
+                #[cfg(not(feature = "linux-home-app"))]
+                let directory_identity = None;
+                wire::dispatch_with_directory_identity(
+                    &mut service,
+                    operation,
+                    directory_identity,
+                    &mut check_listing,
+                )
+            }
         })?;
         index_refresh.note_mutation(&reply);
         let search_results = matches!(&reply, Reply::SearchResults { .. });
