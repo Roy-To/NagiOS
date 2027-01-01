@@ -148,6 +148,17 @@ jobs:
           command -v mke2fs
           command -v debugfs
           python3 -B -m unittest discover -s tools/linux-boot -p 'test_system_ab_*.py' -v
+      - name: M29 System image reproducibility (Ubuntu e2fsprogs)
+        shell: bash
+        run: |
+          expected_version='1.47.0-2.4~exp1ubuntu4.1'
+          actual_version="$(dpkg-query -W -f='${Version}' e2fsprogs)"
+          test "$actual_version" = "$expected_version"
+          command -v mke2fs
+          command -v debugfs
+          command -v e2fsck
+          python3 -B -m unittest discover -s tools/linux-boot \
+            -p 'test_system_image_reproducibility.py' -v
       - name: Task24 headless acceptance harness tests
         shell: bash
         run: |
