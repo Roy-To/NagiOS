@@ -85,7 +85,7 @@ def run(bundle: Path, scratch: Path, source: str, *, verify_dismissal: bool = Fa
         media = {}
         for boot, (label, phase) in enumerate(phases.items(), start=1):
             data.verify()
-            guest = Guest(bundle, scratch, boot)
+            guest = Guest(bundle, scratch, boot, before_key=data.verify)
             try:
                 media[label] = guest.boot_media(bundle)
                 data.verify()

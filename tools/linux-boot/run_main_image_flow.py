@@ -145,8 +145,10 @@ def query_block_devices(socket_path: Path, timeout: float = 15) -> object:
 class Guest:
     """One QEMU boot with keyboard and relative pointer input."""
 
-    def __init__(self, bundle: Path, run: Path, boot: int) -> None:
+    def __init__(self, bundle: Path, run: Path, boot: int, *,
+                 before_key: Callable[[], None] | None = None) -> None:
         self.run, self.boot = run, boot
+        self.before_key = before_key
         self.serial = run / "serial.log"
         self.serial.unlink(missing_ok=True)
         self.socket = run / "qmp.sock"
@@ -226,6 +228,8 @@ class Guest:
     def keys(self, *names: str) -> None:
         for name in names:
             keys = [{"type": "qcode", "data": part} for part in name.split("+")]
+            if self.before_key is not None:
+                self.before_key()
             qmp_command(self.socket, "send-key", 5, arguments={"keys": keys, "hold-time": 60})
             time.sleep(0.15)
 
