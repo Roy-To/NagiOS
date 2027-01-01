@@ -19,25 +19,28 @@ CPIO_MOUNT = "nagi-model"
 GENERATION = 1
 
 
-def stage_verified_image(source: Path, destination: Path, length: int, digest: str) -> None:
+def stage_verified_image(
+    source: Path, destination: Path, length: int, digest: str, *,
+    input_description: str = "development model disk",
+) -> None:
     """Hash the exact copied bytes and publish only an authenticated-length copy."""
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as media:
         info = os.fstat(media.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size != length:
-            raise ValueError("development model disk is not a regular file of the pinned size")
+            raise ValueError(f"{input_description} is not a regular file of the pinned size")
         sha = hashlib.sha256()
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".model-copy-") as staging:
             remaining = length
             while remaining:
                 chunk = media.read(min(1024 * 1024, remaining))
                 if not chunk:
-                    raise ValueError("development model disk became shorter during copy")
+                    raise ValueError(f"{input_description} became shorter during copy")
                 staging.write(chunk)
                 sha.update(chunk)
                 remaining -= len(chunk)
             if media.read(1) or sha.hexdigest() != digest:
-                raise ValueError("development model disk SHA-256 differs from the pinned image")
+                raise ValueError(f"{input_description} SHA-256 differs from the pinned image")
             staging.flush()
             os.fchmod(staging.fileno(), 0o444)
             os.fsync(staging.fileno())
