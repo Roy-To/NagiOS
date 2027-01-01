@@ -1,4 +1,4 @@
-# 0.2 受入対応表の全体点検（2026-12-23、12-24・12-26・12-29 に見直し。2027-01-02 は M02.05 のみ追補）
+# 0.2 受入対応表の全体点検（2026-12-23、12-24・12-26・12-29 に見直し。2027-01-02 は M02.05・M09.05 を追補）
 
 状態: 点検メモ。マイルストーンの PASS を決めるものではありません。
 
@@ -198,7 +198,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M09.02 | 一部 | `crates/nagi-abi` の `bootstrap_channel_syscall_numbers_and_layout_are_stable`（独自カーネル時代の ABI） | Linux 版の公開 ABI / IDL の版と差分を公開する |
 | M09.03 | 一部 | `crates/nagi-capability` の権限の試験（Host） | Linux 上で権限の弱化をリリースを止める試験として走らせる |
 | M09.04 | ある（Host のみ） | `tests/test_kernel_policy_boundary.py` が downstream patch 空、patch ファイル・patch コマンドなし、`CONFIG_NAGI_*` なし、fragment/full config 一致、required symbol 一致を検証し、検出器の負の対照と実ピン木 `tools/linux-boot/kernel-pins/linux-6.18.65` の清潔さを2/2で確かめる（実行: H） | なし（Host のみ） |
-| M09.05 | 一部 | `qemu-release-smoke.yml`（x86-64、v0.1.1 の資産）。`qemu-main-boot.yml`（#1099）が毎日 `main` のイメージを x86-64 の QEMU で起動している（B2） | 製品版の構成の PID 1 のイメージで同じ確認を続ける（今の起動試験の PID 1 は開発用の設定付き、5章） |
+| M09.05 | 一部 | `qemu-release-smoke.yml`（x86-64、v0.1.1 の資産）。`qemu-main-boot.yml` は `build_main_image.py` で PID 1 を `--release` ビルドする。`linux_dev_*` cfg 名も指定するが、`nagi-init/build.rs` が非 debug profile で `nagi_release_build` を設定し、開発専用コードは `not(nagi_release_build)` 条件下に限られる。直近の成功 run [53056933272](https://github.com/Roy-To/NagiOS/actions/runs/53056933272) は `fb180bc9` の記録で、照合対象 main `472e02f0` の起動証拠ではない | 照合対象 main `472e02f0` の QEMU 起動結果を確認する。workflow の設定や古い run から現 main の起動成功を推定しない |
 
 ### M10 システムサービスの IPC 契約
 
