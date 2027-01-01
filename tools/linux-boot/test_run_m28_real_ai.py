@@ -2,7 +2,6 @@
 import hashlib
 from itertools import count, cycle
 import json
-import secrets
 import shutil
 import tempfile
 import time
@@ -85,7 +84,7 @@ class MeasurementRunTest(unittest.TestCase):
                     "run_m28_real_ai.MeasurementGuest") as guest, patch(
                     "run_m28_real_ai.saved_text"), patch("run_m28_real_ai.assess") as real, patch(
                     "run_m28_real_ai.assess_control", return_value={"passed": True}) as control:
-                flow.return_value.password = secrets.token_hex(12)
+                flow.return_value.password = "fixture text"
                 guest.return_value.boot_media.return_value = ["system", "data", "model"]
                 guest.return_value.process.returncode = 0
                 guest.return_value.stop.return_value = True
