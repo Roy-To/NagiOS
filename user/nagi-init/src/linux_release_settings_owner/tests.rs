@@ -263,6 +263,7 @@ fn a_child_saves_and_reads_back_its_settings() {
 
 #[test]
 fn applied_owner_writes_reach_the_profile_subscriber_in_order() {
+    use super::super::saved_settings::refresh_subscriber;
     use crate::settings_store::preferences::ProfileSettingsWatch;
     use codec::ProfileChoiceUpdate;
     use nagi_settings_watch_contract::{Changes, Language, ModelPreference, Settings, Update};
@@ -272,7 +273,13 @@ fn applied_owner_writes_reach_the_profile_subscriber_in_order() {
     let (mut watch, _) =
         ProfileSettingsWatch::open(scope.clone(), NonZeroU64::new(1).unwrap(), Locale::EnUs)
             .unwrap();
-    let mut cursor = watch.snapshot().unwrap().cursor;
+    let mut subscriber = refresh_subscriber(&mut watch, None).unwrap();
+    let mut expected_settings = Settings {
+        language: Language::EnUs,
+        notifications: false,
+        model: ModelPreference::Automatic,
+    };
+    assert_eq!(subscriber.settings, expected_settings);
     let mut worker = serve_scope(&scope);
     let mut previous = None;
 
@@ -300,16 +307,29 @@ fn applied_owner_writes_reach_the_profile_subscriber_in_order() {
         let commits = worker.committed.try_iter().collect::<Vec<_>>();
         assert_eq!(commits.len(), 1);
         watch.refresh_confirmed(&commits).unwrap();
-        let Changes::Events(events) = watch.changes_since(cursor).unwrap() else {
+        let Changes::Events(events) = watch.changes_since(subscriber.cursor).unwrap() else {
             panic!("the subscriber must receive one incremental update");
         };
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].update, update);
-        cursor = watch.snapshot().unwrap().cursor;
+        match update {
+            Update::Language(value) => expected_settings.language = value,
+            Update::Notifications(value) => expected_settings.notifications = value,
+            Update::Model(value) => expected_settings.model = value,
+        }
+        subscriber = refresh_subscriber(&mut watch, Some(subscriber)).unwrap();
+        assert_eq!(subscriber.cursor, events[0].cursor);
+        assert_eq!(subscriber.settings, expected_settings);
+        assert_eq!(
+            refresh_subscriber(&mut watch, Some(subscriber)).unwrap(),
+            subscriber,
+            "another poll must not advance the subscriber"
+        );
         previous = Some(bytes);
     }
 
     let saved = watch.snapshot().unwrap();
+    assert_eq!(subscriber, saved);
     assert_eq!(
         saved.settings,
         Settings {
@@ -333,7 +353,10 @@ fn applied_owner_writes_reach_the_profile_subscriber_in_order() {
 
     let (mut reopened, _) =
         ProfileSettingsWatch::open(scope, NonZeroU64::new(2).unwrap(), Locale::EnUs).unwrap();
-    assert_eq!(reopened.snapshot().unwrap().settings, saved.settings);
+    let restarted_subscriber = refresh_subscriber(&mut reopened, Some(subscriber)).unwrap();
+    assert_ne!(restarted_subscriber.cursor, subscriber.cursor);
+    assert_eq!(restarted_subscriber.settings, saved.settings);
+    assert_eq!(restarted_subscriber, reopened.snapshot().unwrap());
 }
 
 #[test]

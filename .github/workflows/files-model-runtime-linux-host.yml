@@ -30,6 +30,8 @@ jobs:
             receipts::tests::synthetic_durable_commit_and_new_manager_reopen_rehash_actual_bytes
             service::tests::dropping_the_service_unloads_once_and_unload_is_idempotent
             service::tests::construction_and_selection_do_not_open_or_load_a_model
+            service::tests::ordinary_requests_use_their_actual_text_and_reuse_one_resident_session
+            service::tests::reload_after_unload_requires_a_new_read_of_the_model_artifact
             runtime::tests::exposes_backend_health_and_resource_reporting_and_handles_unavailable_backend
           )
           for selector in "${selectors[@]}"; do

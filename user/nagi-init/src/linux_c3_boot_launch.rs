@@ -2,6 +2,8 @@
 
 #[cfg(linux_boot_identity_runtime)]
 use super::linux_init_c3_slot_journal::{C3DurableNormalExitReceipt, PriorBootClear};
+#[cfg(nagi_dev_ab_identity)]
+use super::linux_mount_prerequisites::development_ab_selection::JournalSelection;
 use super::linux_task24_c3_data_journal::Task24C3DataJournalDirectory;
 use super::{
     linux_boot_package_inputs::LinuxBootArtifactPreflight,
@@ -68,6 +70,8 @@ pub(super) struct LinuxBootServiceOwner {
     boot_reservation: super::linux_service_lifecycle_log::BootLaunchReservation,
     #[cfg(not(linux_dev_preview_smoke))]
     _task24_data_journal: Option<Task24C3DataJournalDirectory>,
+    #[cfg(nagi_dev_ab_identity)]
+    development_ab: Option<JournalSelection>,
     // Capture the prior boot's proof while the journal still describes that
     // boot. The current reservation may make the latest-row API unavailable.
     #[cfg(linux_boot_identity_runtime)]
@@ -148,6 +152,7 @@ impl LinuxBootServiceOwner {
         catalog: &VerifiedBootCatalog,
         task24_data_root: Option<&SelectedDataRoot>,
         product_data: Option<&BootVolumeInput>,
+        #[cfg(nagi_dev_ab_identity)] development_ab: Option<&JournalSelection>,
     ) -> io::Result<Self> {
         let metadata = catalog.descriptor().launch_metadata();
         let selected_data_root =
@@ -163,10 +168,23 @@ impl LinuxBootServiceOwner {
             ));
         }
         let task24_data_journal = match (selected_data_root, product_data) {
-            (Some(_), Some(data)) => Some(Task24C3DataJournalDirectory::open_product(
-                data,
-                metadata.service_id().as_str(),
-            )?),
+            (Some(_), Some(data)) => {
+                let service_id = metadata.service_id().as_str();
+                #[cfg(nagi_dev_ab_identity)]
+                let journal = Task24C3DataJournalDirectory::open_development_ab(
+                    data,
+                    service_id,
+                    development_ab.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "missing development A/B selection",
+                        )
+                    })?,
+                )?;
+                #[cfg(not(nagi_dev_ab_identity))]
+                let journal = Task24C3DataJournalDirectory::open_product(data, service_id)?;
+                Some(journal)
+            }
             (Some(root), None) => Some(Task24C3DataJournalDirectory::open(
                 root,
                 metadata.service_id().as_str(),
@@ -243,6 +261,8 @@ impl LinuxBootServiceOwner {
             boot_reservation: Default::default(),
             #[cfg(not(linux_dev_preview_smoke))]
             _task24_data_journal: task24_data_journal,
+            #[cfg(nagi_dev_ab_identity)]
+            development_ab: development_ab.cloned(),
             #[cfg(linux_boot_identity_runtime)]
             validate_previous_identity_terminal,
             #[cfg(linux_boot_identity_runtime)]
@@ -794,6 +814,50 @@ impl AuthenticatedBootService<'_> {
             .map_err(|error| io::Error::other(format!("live boot mapping rejected: {error:?}")))?
     }
 
+    #[cfg(nagi_dev_ab_identity)]
+    fn open_development_ab_c1_store(
+        &self,
+    ) -> io::Result<nagi_identity_session::LinuxIdentitySnapshotStore> {
+        let selection = self.owner.development_ab.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing development A/B selection",
+            )
+        })?;
+        self.owner
+            ._task24_data_journal
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "missing development A/B journal")
+            })?
+            .open_development_c1_store(&selection.mode)
+    }
+
+    #[cfg(nagi_dev_ab_identity)]
+    pub(super) fn report_development_ab_readback(&self) -> io::Result<()> {
+        let selection = self.owner.development_ab.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "development C3 readback requires the selected journal",
+            )
+        })?;
+        let data = self.verified_identity_data.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "development C3 readback requires verified Data",
+            )
+        })?;
+        let filesystem_uuid = data.verified_filesystem_uuid()?;
+        self.owner
+            .c3
+            .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)?;
+        super::log_pid1_stderr(format_args!(
+            "{}",
+            selection.durable_readback_message(filesystem_uuid)
+        ));
+        Ok(())
+    }
+
     pub(super) fn retire(mut self) -> io::Result<()> {
         finish_without_c1(
             &mut self.owner,
@@ -857,6 +921,8 @@ pub(super) fn authenticate_boot_service<'package>(
         package,
         task24_data_root,
         None,
+        #[cfg(nagi_dev_ab_identity)]
+        None,
         #[cfg(feature = "system-service-readiness")]
         identity_listener,
     )
@@ -869,12 +935,19 @@ fn authenticate_boot_service_inner<'package>(
     package: VerifiedServicePackageBinding<'package>,
     task24_data_root: Option<&SelectedDataRoot>,
     product_data: Option<&BootVolumeInput>,
+    #[cfg(nagi_dev_ab_identity)] development_ab: Option<&JournalSelection>,
     #[cfg(feature = "system-service-readiness")] identity_listener: Option<
         IdentityListenerHandoff<'_>,
     >,
 ) -> io::Result<AuthenticatedBootService<'package>> {
-    let mut owner =
-        LinuxBootServiceOwner::new(package_store, catalog, task24_data_root, product_data)?;
+    let mut owner = LinuxBootServiceOwner::new(
+        package_store,
+        catalog,
+        task24_data_root,
+        product_data,
+        #[cfg(nagi_dev_ab_identity)]
+        development_ab,
+    )?;
     super::log_pid1_stderr(format_args!(
         "nagi-init: C3 boot slot journal opened backing={}",
         if catalog.descriptor().package_id() == TASK24_IDENTITY_PACKAGE_ID
@@ -949,6 +1022,7 @@ pub(super) fn authenticate_verified_identity_boot_service<'package>(
     report: &ArtifactPreflightReport,
     package: VerifiedServicePackageBinding<'package>,
     data: &BootVolumeInput,
+    #[cfg(nagi_dev_ab_identity)] development_ab: &JournalSelection,
     identity_listener: IdentityListenerHandoff<'_>,
 ) -> io::Result<AuthenticatedBootService<'package>> {
     if catalog.descriptor().package_id() != TASK24_IDENTITY_PACKAGE_ID {
@@ -969,6 +1043,8 @@ pub(super) fn authenticate_verified_identity_boot_service<'package>(
         package,
         Some(&selected_data_root),
         Some(data),
+        #[cfg(nagi_dev_ab_identity)]
+        Some(development_ab),
         Some(identity_listener),
     )?;
     authenticated.verified_identity_data = Some(retained_data);

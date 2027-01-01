@@ -56,6 +56,12 @@ impl Screen {
         }
     }
 
+    /// Use the Desktop's exact assignment even below the standalone minimum.
+    #[cfg(all(unix, feature = "linux-product-entry"))]
+    pub(crate) fn for_surface(width: u16, height: u16) -> Self {
+        Self { width, height }
+    }
+
     pub fn width(&self) -> u16 {
         self.width
     }
@@ -65,17 +71,17 @@ impl Screen {
     }
 
     pub fn columns(&self) -> usize {
-        (usize::from(self.width) - 2 * MARGIN) / CELL_WIDTH
+        usize::from(self.width).saturating_sub(2 * MARGIN) / CELL_WIDTH
     }
 
     pub fn rows(&self) -> usize {
-        (usize::from(self.height) - 2 * MARGIN) / CELL_HEIGHT
+        usize::from(self.height).saturating_sub(2 * MARGIN) / CELL_HEIGHT
     }
 
     /// Tells `terminal` how many rows fit above the prompt and how wide they
     /// are, so Page Up/Down move by the rows drawn here.
     pub fn fit(&self, terminal: &mut Terminal) {
-        terminal.fit_view(self.rows() - 1, self.columns());
+        terminal.fit_view(self.rows().saturating_sub(1), self.columns());
     }
 
     /// Cells taken by `text`: one per ASCII character, two otherwise.
@@ -88,13 +94,17 @@ impl Screen {
     /// Page Up and Page Down count rows of another width.
     pub fn layout(&self, terminal: &Terminal) -> Vec<ScreenRow> {
         let columns = self.columns();
+        let rows = self.rows();
+        if columns == 0 || rows == 0 {
+            return Vec::new();
+        }
         debug_assert!(
             terminal
                 .view_columns()
                 .is_none_or(|fitted| fitted == columns),
             "call Screen::fit after the screen size changes"
         );
-        let room = self.rows() - 1;
+        let room = rows - 1;
         let offset = terminal.scrollback().offset();
         let mut rows = self.scrolled_rows(terminal, columns, room, offset);
         if rows.len() < room && offset > 0 {

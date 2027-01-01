@@ -27,7 +27,8 @@ pub(super) mod data_mount_owner;
 #[path = "release_data.rs"]
 mod release_data;
 pub(crate) use release_data::VerifiedDataRoot;
-#[cfg(any(nagi_release_build, test))]
+#[cfg(any(nagi_dev_ab_identity, test))]
+pub(super) mod development_ab_selection;
 #[cfg_attr(not(nagi_release_build), allow(dead_code))]
 mod release_system;
 #[cfg(nagi_release_build)]
@@ -36,6 +37,10 @@ pub(super) use release_data::{
     mount_verified_selection as mount_release_data, report_failure as report_data_failure,
     ReleaseDataMountOwner,
 };
+#[cfg(any(nagi_dev_local_ai, test))]
+pub(super) use release_system::development_model;
+#[cfg(all(nagi_dev_servo_media, nagi_release_build, not(linux_dev_preview_smoke)))]
+pub(super) use release_system::development_servo;
 #[cfg(nagi_release_build)]
 pub(super) use release_system::{
     report_failure as report_system_failure, verify_and_mount as mount_release_system,

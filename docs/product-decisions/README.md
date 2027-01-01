@@ -316,6 +316,7 @@ ChatGPT・Codexとの会話で仕様が決まったら、`CONFIRMED`か`PROVISIO
 | DEC-130 | [Terminal 0.2 の範囲と権限の境界](DEC-130-terminal-0.2-scope.md) | CONFIRMED（0.2必須、組み込みコマンドのみ、利用者ファイルに触れない、入力履歴を保存しない、NIPC v1から開始、日本語入力は共通の入力経路のあと、表示名Terminal、設計書の案の採用、保存領域のための保存形式の追加）／PROVISIONAL（0.2より後の範囲・Wayland移行時期） | 2026-12-23 |
 | DEC-131 | [AlbertのWebフォーム操作代行と購入・決済の本人操作](DEC-131-albert-web-form-delegation.md) | CONFIRMED（0.2はB、Cは0.3以降、購入・決済の最終操作は本人のみ）／PROVISIONAL（実装・UI・受入詳細） | 2026-12-28 |
 | DEC-132 | [隔離環境でのスクリプト実行と再利用](DEC-132-isolated-script-execution.md) | CONFIRMED（0.2はOS連携型B、個人用ツールの保存・Homeとアプリ一覧からの起動・アイコン提案と変更・お気に入り登録・検索・並べ替え、0.3〜0.4はC）／PROVISIONAL（UI・実装詳細） | 2026-12-28 |
+| DEC-133 | [0.2 の音声機能と受入の範囲](DEC-133-audio-0.2-scope.md) | CONFIRMED（0.2 の音声機能と M28.03 は対象外） | 2026-12-29 |
 
 
 端末間連携の接続方針（2026-11-16追加）:

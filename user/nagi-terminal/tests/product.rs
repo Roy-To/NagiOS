@@ -164,6 +164,68 @@ fn product_draws_on_the_assigned_surface_and_ends_on_exit() {
 }
 
 #[test]
+fn product_stays_live_and_draws_inside_a_small_assigned_surface() {
+    let temp = TempRoot::new();
+    let area = temp.path("area");
+    std::fs::create_dir(&area).unwrap();
+    for (width, height, has_glyph_row) in [(1, 1, false), (1, 200, false), (32, 20, true)] {
+        let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+        desktop_stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let ready = SurfaceReady {
+            surface_id: 8,
+            surface_generation: 1,
+            max_width: width,
+            max_height: height,
+        };
+        let owner = SurfaceOwnerBinding::new("terminal-small-surface", 43, 3, 8, 1).unwrap();
+        let config = SurfaceClientConfig {
+            app_id: AppId::from_identifier(APP_IDENTIFIER),
+            desktop_id: DESKTOP_SURFACE_APP_ID,
+            correlation_id: ready.correlation_id(),
+        };
+        let mut server = SurfaceServer::new(desktop_stream, owner, config, ready).unwrap();
+        server.initialize().unwrap();
+        server.focus(1).unwrap();
+        let root = area.clone();
+        let app =
+            std::thread::spawn(move || run_surface_with_workspace(app_stream, Locale::EnUs, &root));
+
+        let check_frame = |server: &mut SurfaceServer| {
+            loop {
+                match server.receive_frame().unwrap() {
+                    Some(true) => break,
+                    Some(false) => {}
+                    None => panic!("Terminal closed before drawing at {width}×{height}"),
+                }
+            }
+            let frame = server.presented_frame().unwrap();
+            assert_eq!((frame.width, frame.height), (width, height));
+            let contains_ink = frame
+                .pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel == nagi_terminal::screen::FOREGROUND);
+            assert_eq!(contains_ink, has_glyph_row);
+        };
+
+        check_frame(&mut server);
+        assert!(server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: EXIT[0],
+                    pressed: true
+                },
+            )
+            .unwrap());
+        check_frame(&mut server);
+        drop(server);
+        assert_eq!(app.join().unwrap().unwrap(), RunEnd::InputClosed);
+    }
+}
+
+#[test]
 fn product_stops_with_code_zero_when_the_desktop_closes_the_surface() {
     let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
     let ready = SurfaceReady {
@@ -272,10 +334,22 @@ fn with_the_area_workspace_commands_act_inside_it() {
 
 #[test]
 fn product_entry_writes_typed_files_into_the_area() {
+    assert_product_entry_writes_typed_file(false);
+}
+
+#[test]
+fn product_entry_releases_a_lost_shift_before_typing_after_focus_returns() {
+    assert_product_entry_writes_typed_file(true);
+}
+
+fn assert_product_entry_writes_typed_file(returned_focus: bool) {
     let temp = TempRoot::new();
     let area = temp.path("area");
     std::fs::create_dir(&area).unwrap();
     let (app_stream, desktop_stream) = UnixStream::pair().unwrap();
+    desktop_stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
     let ready = SurfaceReady {
         surface_id: 7,
         surface_generation: 1,
@@ -295,6 +369,29 @@ fn product_entry_writes_typed_files_into_the_area() {
     let app =
         std::thread::spawn(move || run_surface_with_workspace(app_stream, Locale::EnUs, &root));
     while server.receive_frame().unwrap() != Some(true) {}
+    if returned_focus {
+        const LEFT_SHIFT: u16 = 42;
+        assert!(server
+            .dispatch_input(InputSecurityMode::Ordinary, key(LEFT_SHIFT))
+            .unwrap());
+        server.blur(2).unwrap();
+        assert!(!server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: LEFT_SHIFT,
+                    pressed: false,
+                },
+            )
+            .unwrap());
+        server.focus(3).unwrap();
+        assert!(server
+            .dispatch_input(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::PointerMotion { x: 12, y: 14 },
+            )
+            .unwrap());
+    }
     let typed: Vec<u16> = TOUCH_A
         .into_iter()
         .chain([ENTER])
@@ -321,10 +418,15 @@ fn product_entry_writes_typed_files_into_the_area() {
         if n + 1 < typed.len() {
             while server.receive_frame().unwrap() != Some(true) {}
         }
+        if n == TOUCH_A.len() {
+            assert!(
+                area.join("a").is_file(),
+                "the lowercase command did not run"
+            );
+        }
     }
     let end = app.join().unwrap().unwrap();
     assert_eq!(end, RunEnd::Exited { code: 0 });
-    assert!(area.join("a").is_file());
     assert_eq!(area.read_dir().unwrap().count(), 1);
 }
 

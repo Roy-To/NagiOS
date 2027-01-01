@@ -455,6 +455,34 @@ fn every_assigned_size_draws_a_frame() {
 }
 
 #[test]
+fn narrow_details_keep_whole_glyphs_out_of_the_right_gutter() {
+    let event = event("会議 Topic", "Room", &words("Description", 26));
+    for locale in LOCALES {
+        for confirm in [false, true] {
+            for width in [20, 28, 34, 52] {
+                for height in [45, 200] {
+                    for scroll in [0, usize::MAX] {
+                        let view = draw_at((width, height), locale, &event, confirm, scroll);
+                        let frame = view.frame;
+                        let background = Some(rgba(ColorRole::Canvas));
+                        // The scroll bar stops four pixels short of the right edge.
+                        for x in i32::from(width) - 4..i32::from(width) {
+                            for y in 0..i32::from(height) {
+                                assert_eq!(
+                                    pixel(&frame, x, y),
+                                    background,
+                                    "{locale:?} confirm={confirm} {width}x{height} scroll={scroll}: right gutter at ({x}, {y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn screen_metadata_matches_the_drawn_heading_and_keys() {
     let event = event("Plan", "Room", "");
     for locale in LOCALES {

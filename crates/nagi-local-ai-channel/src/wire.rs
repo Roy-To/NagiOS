@@ -6,6 +6,7 @@ pub const VERSION: u8 = 1;
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
 pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 16 * 1024;
+pub const MAX_MEASURED_TOKENS: u8 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -49,6 +50,7 @@ pub enum Stage {
 )]
 pub enum Terminal {
     Answer(String),
+    MeasuredAnswer { text: String, generated_tokens: u8 },
     Failed(Failure),
 }
 
@@ -98,6 +100,15 @@ fn validate(id: u64, message: &Message) -> Result<(), FrameError> {
     let oversized = match message {
         Message::Client(Client::Start(prompt)) => prompt.len() > MAX_PROMPT_BYTES,
         Message::Terminal(Terminal::Answer(answer)) => answer.len() > MAX_ANSWER_BYTES,
+        Message::Terminal(Terminal::MeasuredAnswer {
+            text,
+            generated_tokens,
+        }) => {
+            if !(1..=MAX_MEASURED_TOKENS).contains(generated_tokens) {
+                return Err(FrameError::Invalid);
+            }
+            text.len() > MAX_ANSWER_BYTES
+        }
         _ => false,
     };
     if oversized {

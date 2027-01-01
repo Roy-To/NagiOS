@@ -141,9 +141,11 @@ fn an_installed_package_is_shown_but_never_opened() {
 fn a_first_party_app_is_found_by_its_name_in_either_language() {
     let host = Host::new();
     for (locale, text, title) in [
-        (Locale::JaJp, "notes", "ノート"),
-        (Locale::JaJp, "ノート", "ノート"),
+        (Locale::JaJp, "notes", "メモ"),
+        (Locale::JaJp, "メモ", "メモ"),
+        (Locale::JaJp, "ノート", "メモ"),
         (Locale::EnUs, "ノート", "Notes"),
+        (Locale::EnUs, "メモ", "Notes"),
         (Locale::EnUs, "notes", "Notes"),
     ] {
         assert_eq!(host.titles(text, locale)[0], title, "{locale:?} {text}");

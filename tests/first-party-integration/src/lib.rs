@@ -276,12 +276,11 @@ impl HostHistory {
         Ok(state
             .activity
             .query_visible(
-                ActivityQuery::default(),
+                ActivityQuery::default().transaction(TransactionId(transaction_id)),
                 PREVIEW_USER,
                 &PreviewActivityPolicy,
             )
-            .find(|event| event.transaction_id() == Some(TransactionId(transaction_id)))
-            .and_then(ActivityEvent::checkpoint_before))
+            .find_map(ActivityEvent::checkpoint_before))
     }
 
     fn record_note_event(&self, event: NotesActivityEvent) -> Result<(), String> {
@@ -524,7 +523,7 @@ impl HostHistory {
         for snapshot in snapshots {
             resolved.push((snapshot, resolver.resolve(snapshot.resource_id)?));
         }
-        let timestamp = system_timestamp()?;
+        let timestamp = files_checkpoint_timestamp()?;
         let context = preview_context(FILES_SERVICE_APP_ID, None);
         let transaction = TransactionId(request.transaction_id.0);
         let mut state = self
@@ -1583,13 +1582,15 @@ fn notes_timestamp(milliseconds: u64) -> Result<Timestamp, String> {
         .map_err(|error| format!("invalid Notes Activity timestamp: {error:?}"))
 }
 
-fn system_timestamp() -> Result<Timestamp, String> {
+fn files_checkpoint_timestamp() -> Result<Timestamp, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("host preview clock precedes Unix epoch: {error}"))?;
     let seconds = i64::try_from(now.as_secs())
         .map_err(|_| "host preview timestamp is outside the Activity range".to_owned())?;
-    Timestamp::new(seconds, now.subsec_nanos())
+    // Files Activity records whole seconds. Keep the pre-operation
+    // checkpoint at the same precision to avoid reversing their order.
+    Timestamp::new(seconds, 0)
         .map_err(|error| format!("invalid host preview timestamp: {error:?}"))
 }
 

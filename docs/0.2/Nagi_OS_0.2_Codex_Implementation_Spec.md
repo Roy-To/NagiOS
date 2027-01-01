@@ -2175,7 +2175,6 @@ Search
 Notification service
 Background jobs
 Granite available
-Audio playback
 ```
 
 ### Deliver
@@ -2193,7 +2192,7 @@ Audio playback
 
 - no kernel OOM under reference load;
 - desktop remains interactive;
-- no sustained audio failure caused by background/platform work;
+- audio continuity under background/platform load (M28.03) is outside the 0.2 scope ([DEC-133](../product-decisions/DEC-133-audio-0.2-scope.md));
 - model runtime does not monopolize the machine;
 - no major handle/memory leak;
 - denied capabilities remain denied across restart;
@@ -2754,7 +2753,7 @@ Optimize after obtaining representative measurements.
 Priorities:
 
 1. UI/input responsiveness;
-2. audio continuity;
+2. audio continuity in future releases that provide audio;
 3. foreground app responsiveness;
 4. storage correctness;
 5. networking;
@@ -2779,7 +2778,7 @@ Under pressure, prefer:
 5. unload inactive model providers;
 6. shrink model context if safe;
 7. suspend background apps;
-8. preserve shell/Files/foreground app/audio as long as possible.
+8. preserve shell/Files/foreground apps as long as possible, along with audio in releases that provide it.
 
 Model availability is not more important than basic OS usability.
 

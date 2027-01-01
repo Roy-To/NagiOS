@@ -93,6 +93,55 @@ class ReleaseSystemImageTests(unittest.TestCase):
                 )
                 self.assertEqual(result.stdout, (staging / "example").read_bytes())
 
+    @unittest.skipUnless(shutil.which("mke2fs"), "mke2fs is required")
+    def test_recreates_unsigned_image_and_metadata_from_fixed_ext4_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            staging.mkdir()
+            (staging / "example").write_bytes(b"fixed System replay fixture\n")
+
+            original = root / "original"
+            create_image(staging, original, MIN_DATA_BLOCKS, "mke2fs")
+            metadata = (original / METADATA_NAME).read_bytes()
+            verity = json.loads(metadata)["verity"]
+            blocks = verity["num_data_blocks"]
+            with (original / IMAGE_NAME).open("rb") as source:
+                ext4 = source.read(blocks * DATA_BLOCK_SIZE)
+
+            replay = root / "replayed-system.raw"
+            with replay.open("x+b") as stream:
+                stream.write(ext4)
+                stream.flush()
+                record = describe_image(stream, blocks, bytes.fromhex(verity["salt"]), generate=True)
+
+            self.assertEqual(encode_metadata(record), metadata)
+            self.assertEqual(replay.read_bytes(), (original / IMAGE_NAME).read_bytes())
+            verify_image(replay, metadata)
+
+    @unittest.skipUnless(shutil.which("mke2fs"), "mke2fs is required")
+    def test_two_system_slots_each_require_their_own_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            staging.mkdir()
+            a, b = root / "a", root / "b"
+            (staging / "version").write_text("confirmed A\n", encoding="utf-8")
+            create_image(staging, a, MIN_DATA_BLOCKS, "mke2fs")
+            (staging / "version").write_text("candidate B\n", encoding="utf-8")
+            create_image(staging, b, MIN_DATA_BLOCKS, "mke2fs")
+
+            metadata_a = (a / METADATA_NAME).read_bytes()
+            metadata_b = (b / METADATA_NAME).read_bytes()
+            for image, correct, wrong in (
+                (a / IMAGE_NAME, metadata_a, metadata_b),
+                (b / IMAGE_NAME, metadata_b, metadata_a),
+            ):
+                with self.subTest(slot=image.parent.name):
+                    verify_image(image, correct)
+                    with self.assertRaises(VerityError):
+                        verify_image(image, wrong)
+
     def test_cleans_up_after_formatter_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

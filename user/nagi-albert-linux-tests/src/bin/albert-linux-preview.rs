@@ -1,6 +1,6 @@
 //! Linux Host entry for Albert with fixed, network-free page images.
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use nagi_albert::browser_state::{BrowserState, NavigationEventResult};
 use nagi_albert::chrome_surface::{place_page, render_chrome, PAGE_TOP};
@@ -18,6 +18,10 @@ use panels::{Panel, PanelState};
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 200;
 const STRIDE: usize = WIDTH as usize * 4;
+const SERVO_FRAME_HEADER: &[u8] =
+    b"P7\nWIDTH 64\nHEIGHT 32\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+const SERVO_ROW_BYTES: usize = 64 * 4;
+const SERVO_FRAME_BYTES: usize = SERVO_ROW_BYTES * 32;
 #[cfg(test)]
 const PAGE_BYTES_START: usize = PAGE_TOP as usize * STRIDE;
 #[allow(dead_code)]
@@ -384,9 +388,12 @@ impl Preview {
     }
 
     fn frame(&self) -> Result<Vec<u8>, String> {
+        self.frame_with_page(&self.page())
+    }
+
+    fn frame_with_page(&self, page: &[u8]) -> Result<Vec<u8>, String> {
         let mut frame = vec![0; HEIGHT as usize * STRIDE];
-        let page = self.page();
-        place_page(&mut frame, WIDTH, HEIGHT, STRIDE, &page, HEIGHT - PAGE_TOP)
+        place_page(&mut frame, WIDTH, HEIGHT, STRIDE, page, HEIGHT - PAGE_TOP)
             .and_then(|_| render_chrome(&mut frame, WIDTH, HEIGHT, STRIDE, &ui::view(&self.state)))
             .map_err(|e| format!("{e:?}"))?;
         if let Some(panel) = &self.panel {
@@ -461,15 +468,50 @@ impl Preview {
     }
 }
 
+fn servo_fixture_page(frame: impl Read) -> io::Result<Vec<u8>> {
+    let expected = SERVO_FRAME_HEADER.len() + SERVO_FRAME_BYTES;
+    let mut bytes = Vec::with_capacity(expected + 1);
+    frame.take((expected + 1) as u64).read_to_end(&mut bytes)?;
+    let pixels = bytes
+        .strip_prefix(SERVO_FRAME_HEADER)
+        .filter(|pixels| pixels.len() == SERVO_FRAME_BYTES)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Servo fixture PAM"))?;
+
+    let mut page = [255; 4].repeat((HEIGHT - PAGE_TOP) as usize * WIDTH as usize);
+    for (source, row) in pixels
+        .chunks_exact(SERVO_ROW_BYTES)
+        .zip(page.chunks_exact_mut(STRIDE))
+    {
+        row[..SERVO_ROW_BYTES].copy_from_slice(source);
+    }
+    Ok(page)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut preview = Preview::new();
-    for line in io::stdin().lock().lines() {
-        let line = line?;
-        if !line.trim().is_empty() {
-            preview.command(&line).map_err(io::Error::other)?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let frame = match args.as_slice() {
+        [] => {
+            for line in io::stdin().lock().lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    preview.command(&line).map_err(io::Error::other)?;
+                }
+            }
+            preview.frame().map_err(io::Error::other)?
         }
-    }
-    let frame = preview.frame().map_err(io::Error::other)?;
+        [flag, path] if flag == "--servo-frame" => {
+            let page = servo_fixture_page(std::fs::File::open(path)?)?;
+            preview.frame_with_page(&page).map_err(io::Error::other)?
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --servo-frame PATH or input on stdin",
+            )
+            .into());
+        }
+    };
     let mut output = io::stdout().lock();
     write!(output, "P6\n{WIDTH} {HEIGHT}\n255\n")?;
     for pixel in frame.chunks_exact(4) {
@@ -481,6 +523,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servo_fixture_rows_are_placed_under_chrome_without_scaling() {
+        let mut pam = SERVO_FRAME_HEADER.to_vec();
+        pam.extend([17, 35, 51, 255].repeat(SERVO_FRAME_BYTES / 4));
+        pam[SERVO_FRAME_HEADER.len() + SERVO_ROW_BYTES..][..4].copy_from_slice(&[51, 35, 17, 255]);
+        let page = servo_fixture_page(pam.as_slice()).unwrap();
+        let frame = Preview::new().frame_with_page(&page).unwrap();
+        assert_eq!(&frame[PAGE_BYTES_START..][..4], &[17, 35, 51, 255]);
+        assert_eq!(&frame[PAGE_BYTES_START + STRIDE..][..4], &[51, 35, 17, 255]);
+        assert_eq!(&frame[PAGE_BYTES_START + SERVO_ROW_BYTES..][..4], &[255; 4]);
+        assert_ne!(&frame[..4], &[17, 35, 51, 255]);
+
+        assert!(servo_fixture_page(&pam[..pam.len() - 1]).is_err());
+        pam.push(0);
+        assert!(servo_fixture_page(pam.as_slice()).is_err());
+        pam.pop();
+        pam[1] = b'6';
+        assert!(servo_fixture_page(pam.as_slice()).is_err());
+    }
 
     #[test]
     fn preview_footer_labels_are_available_in_the_shared_catalog() {

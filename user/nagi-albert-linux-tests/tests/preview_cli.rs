@@ -214,6 +214,65 @@ request https://example.test/will-be-abandoned\n";
 }
 
 #[test]
+fn keyboard_and_pointer_reach_the_same_page_after_link_back_and_tab_switch() {
+    let start = "language ja-JP\naddress https://example.test/en\n";
+    let link_y = nagi_albert::chrome_surface::PAGE_TOP + 10;
+    let keyboard_link = format!("{start}key 28\n");
+    let pointer_link = format!("{start}click 20 {link_y}\n");
+    let english = render_preview(start);
+    let japanese = render_preview("language ja-JP\naddress https://example.test/ja\n");
+    let page = 100 * RGB_STRIDE..160 * RGB_STRIDE;
+    assert!(
+        english[page.clone()] != japanese[page.clone()],
+        "the English and Japanese page controls must differ"
+    );
+
+    let linked = render_preview(&keyboard_link);
+    assert!(
+        linked[page.clone()] == japanese[page.clone()],
+        "the link must open the Japanese page"
+    );
+    assert!(
+        linked == render_preview(&pointer_link),
+        "link activation rendered different frames"
+    );
+
+    let keyboard_back = format!("{keyboard_link}key ctrl 105\n");
+    let pointer_back = format!("{pointer_link}click 12 30\n");
+    let returned = render_preview(&keyboard_back);
+    assert!(
+        returned[page.clone()] == english[page.clone()],
+        "Back must restore the English page"
+    );
+    assert!(
+        returned == render_preview(&pointer_back),
+        "Back rendered different frames"
+    );
+
+    let keyboard_other_tab = format!("{keyboard_back}key ctrl 20\n");
+    let pointer_other_tab = format!("{pointer_back}click {} 10\n", WIDTH - 2);
+    let other_tab = render_preview(&keyboard_other_tab);
+    assert!(
+        other_tab[page.clone()] != english[page.clone()],
+        "a new tab must show different content"
+    );
+    assert!(
+        other_tab == render_preview(&pointer_other_tab),
+        "opening a tab rendered different frames"
+    );
+
+    let selected = render_preview(&format!("{keyboard_other_tab}key ctrl 15\n"));
+    assert!(
+        selected[page.clone()] == english[page],
+        "switching tabs must restore the English page"
+    );
+    assert!(
+        selected == render_preview(&format!("{pointer_other_tab}click 8 10\n")),
+        "switching tabs rendered different frames"
+    );
+}
+
+#[test]
 fn pointer_forward_restores_the_next_page_and_retires_a_pending_request() {
     let before = "\
 address https://example.test/en\n\

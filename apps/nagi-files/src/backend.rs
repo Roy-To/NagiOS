@@ -251,6 +251,19 @@ pub trait FilesystemProvider {
         check_active()?;
         Ok(page)
     }
+    /// Return a bounded page from the opened directory with this durable
+    /// identity. Providers without durable identities fail closed.
+    fn list_durable_directory_page(
+        &self,
+        location: &Location,
+        _id: DurableResourceId,
+        _cursor: Option<&ListingCursor>,
+        _direction: ListingDirection,
+        _check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError>;
     /// Observe current metadata and its durable identity in the same owner
     /// operation. Preview providers cannot substitute a transient identity.
@@ -258,6 +271,33 @@ pub trait FilesystemProvider {
         &self,
         location: &Location,
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+    /// Observe a previously listed entry without assigning an identity to
+    /// an unrelated replacement. Unsupported providers fail closed.
+    fn observe_current_durable_resource(
+        &self,
+        location: &Location,
+        _expected: ResourceId,
+    ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
+    /// Read an existing owner identity for the previously enumerated entry.
+    /// Providers without such an identity cannot supply cross-app results.
+    fn existing_current_durable_resource(
+        &self,
+        location: &Location,
+        _expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
+    fn verify_durable_resource(
+        &self,
+        location: &Location,
+        _id: DurableResourceId,
+    ) -> Result<FileEntry, FilesError> {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
     }
     fn verify_resource(
@@ -274,6 +314,15 @@ pub trait FilesystemProvider {
     /// Read at most `max_bytes`; providers must detect one byte beyond the
     /// limit and return `FileTooLarge` without buffering the complete file.
     fn read_file(&self, location: &Location, max_bytes: usize) -> Result<Vec<u8>, FilesError>;
+    /// Read bytes from the same opened file whose durable identity matched.
+    fn read_file_for_durable_resource(
+        &self,
+        location: &Location,
+        _id: DurableResourceId,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
     /// Read bytes for the specified resource. Concurrent filesystem providers
     /// bind the expected identity to the open file before reading its body.
     fn read_file_for_resource(

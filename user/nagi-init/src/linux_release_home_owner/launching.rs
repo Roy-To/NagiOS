@@ -7,7 +7,7 @@ use super::super::ApplicationChildState;
 use super::choice::{Choice, Destination, ExitWait};
 
 /// Answers Home's question, if there is one. `true` once a choice is held.
-pub(crate) fn answer_question<App: Copy>(
+pub(crate) fn answer_question<App: Clone>(
     choice: &Choice<App>,
     check: impl FnOnce(&Destination) -> Option<App>,
 ) -> bool {
@@ -23,7 +23,7 @@ pub(crate) fn answer_question<App: Copy>(
 /// if this takes longer than the check may take, Home is told "refused" and can
 /// ask again. `None` ends the turns: a choice is held, so Home gets no new frame
 /// and no more keys, or `show_frame` returned `false`.
-pub(crate) fn take_turn<App: Copy, Sent>(
+pub(crate) fn take_turn<App: Clone, Sent>(
     choice: &Choice<App>,
     mut check: impl FnMut(&Destination) -> Option<App>,
     show_frame: impl FnOnce() -> bool,
@@ -47,7 +47,7 @@ pub(crate) fn take_turn<App: Copy, Sent>(
 ///
 /// `live` covers the Session and the login. `idle` waits a moment and throws
 /// the keys away; `false` means that the input failed.
-pub(crate) fn wait_for_exit<App: Copy>(
+pub(crate) fn wait_for_exit<App: Clone>(
     choice: &Choice<App>,
     mut live: impl FnMut() -> bool,
     mut child: impl FnMut() -> ApplicationChildState,

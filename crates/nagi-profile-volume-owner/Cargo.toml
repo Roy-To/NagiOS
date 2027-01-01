@@ -5,12 +5,13 @@ edition = "2021"
 publish = false
 
 [dependencies]
+nagi-capability = { path = "../nagi-capability", version = "=0.2.0" }
 nagi-model = { path = "../nagi-model" }
 nagi-persistence-contract = { path = "../nagi-persistence-contract", version = "=0.1.0" }
 nagi-service-contract = { path = "../nagi-service-contract", version = "=0.1.0" }
-rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs", "rand"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "rand"] }
 
 [dev-dependencies]
 nagi-app-context-contract = { path = "../nagi-app-context-contract" }
 nagi-notification-core = { path = "../nagi-notification-core", features = ["snapshot-json"] }
-rustix = { version = "=1.1.4", default-features = false, features = ["process"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["process"] }

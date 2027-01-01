@@ -52,6 +52,15 @@ impl Fixture {
         grant: impl Fn(&[u8]) -> GrantCheck + Send + Sync + 'static,
         prepare: impl FnOnce(&UnixStream),
     ) -> Self {
+        Self::with_lookup(apps, grant, prepare, None)
+    }
+
+    fn with_lookup(
+        apps: Option<Vec<HomeApp>>,
+        grant: impl Fn(&[u8]) -> GrantCheck + Send + Sync + 'static,
+        prepare: impl FnOnce(&UnixStream),
+        resource_lookup: Option<Arc<ResourceLookup>>,
+    ) -> Self {
         let (home, socket) = UnixStream::pair().unwrap();
         home.set_read_timeout(Some(5 * SECOND)).unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -66,12 +75,24 @@ impl Fixture {
             grant: Box::new(grant),
             choice: Arc::clone(&choice),
             session: FakeSession(Arc::clone(&session)),
+            resource_lookup,
+            #[cfg(feature = "linux-files-app")]
+            files_search: None,
+            #[cfg(feature = "linux-notes-app")]
+            notes_search: None,
             #[cfg(feature = "linux-notes-app")]
             activity: None,
         };
         let (ended, answering): (Sender<io::Result<()>>, _) = channel();
         thread::spawn(move || {
-            let result = serve(&owner, &socket, quiet.as_raw_fd(), &AtomicBool::new(false));
+            let result = serve(
+                &owner,
+                &socket,
+                quiet.as_raw_fd(),
+                &AtomicBool::new(false),
+                #[cfg(nagi_dev_local_ai)]
+                None,
+            );
             owner.choice.answering_ended();
             let _ = ended.send(result);
         });
@@ -149,6 +170,49 @@ fn home_without_activity_owner_keeps_normal_app_discovery() {
         fixture.call(HomeOperation::ListApps),
         HomeResult::Apps { apps: apps() },
     );
+}
+
+#[test]
+fn home_search_choices_are_independent_and_start_denied_each_session() {
+    let session = consent::SearchConsent::default();
+    let next_session = consent::SearchConsent::default();
+    assert!(!session.allows(SearchTarget::Files));
+    assert!(!session.allows(SearchTarget::Notes));
+    session.set(SearchTarget::Notes, true);
+    assert!(session.allows(SearchTarget::Notes));
+    assert!(!session.allows(SearchTarget::Files));
+    session.set(SearchTarget::Files, true);
+    session.set(SearchTarget::Notes, false);
+    assert!(session.allows(SearchTarget::Files));
+    assert!(!session.allows(SearchTarget::Notes));
+
+    assert!(!next_session.allows(SearchTarget::Files));
+    assert!(!next_session.allows(SearchTarget::Notes));
+}
+
+#[test]
+fn a_signed_home_search_declaration_does_not_supply_provider_consent() {
+    let home = AppId::from_identifier(HOME.as_bytes());
+    let wrong_app = AppId::from_identifier(b"org.nagi.notes");
+    for state in [
+        GrantCheck::NotLive,
+        GrantCheck::NotDeclared,
+        GrantCheck::Denied,
+    ] {
+        assert!(!grants::may_request_resource_search(home, state));
+    }
+    for state in [GrantCheck::Granted, GrantCheck::ConsentRequired] {
+        assert!(grants::may_request_resource_search(home, state));
+    }
+    assert!(!grants::may_request_resource_search(
+        wrong_app,
+        GrantCheck::Granted
+    ));
+    assert!(!grants::permitted(
+        home,
+        grants::RESOURCE_SEARCH,
+        GrantCheck::ConsentRequired
+    ));
 }
 
 // Permission (ADR 0076).
@@ -457,6 +521,11 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
         grant: Box::new(|_| GrantCheck::ConsentRequired),
         choice: Arc::new(Choice::<Shell>::new()),
         session: FakeSession(Arc::new(AtomicBool::new(true))),
+        resource_lookup: None,
+        #[cfg(feature = "linux-files-app")]
+        files_search: None,
+        #[cfg(feature = "linux-notes-app")]
+        notes_search: None,
         #[cfg(feature = "linux-notes-app")]
         activity: None,
     };
@@ -477,6 +546,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
                 &socket,
                 child_fd.as_raw_fd().unwrap(),
                 &AtomicBool::new(false),
+                #[cfg(nagi_dev_local_ai)]
+                None,
             );
             owner.choice.answering_ended();
             result
@@ -508,6 +579,206 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
             .answer(number, Some(Shell::Notes), Instant::now());
         assert_eq!(owner.choice.take(Some(0)), None);
     });
+}
+
+static MOCK_RESOURCE_SEARCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn a_slow_provider_leaves_the_completed_provider_available() {
+    use nagi_home_owner_channel::FoundKind;
+    let _serial = MOCK_RESOURCE_SEARCH.lock().unwrap();
+    for (slow, fast, kind) in [
+        (SearchTarget::Files, SearchTarget::Notes, FoundKind::Note),
+        (SearchTarget::Notes, SearchTarget::Files, FoundKind::File),
+    ] {
+        let (release, release_rx) = channel();
+        let (cancelled, cancelled_rx) = channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let row = FoundItem {
+            object_id: "completed".into(),
+            title: "Completed resource".into(),
+            title_cut: false,
+            kind,
+            location: String::new(),
+            location_cut: false,
+            modified_unix_seconds: None,
+            app_id: fast.owner_app_id().into(),
+        };
+        let completed = row.clone();
+        let lookup: Arc<ResourceLookup> = Arc::new(move |_, target, cancel| {
+            if target == slow {
+                let _ = release_rx.lock().unwrap().recv();
+                let _ = cancelled.send(cancel.load(Ordering::Acquire));
+                return ResourceResult::unavailable(&[slow]);
+            }
+            ResourceResult {
+                items: vec![completed.clone()],
+                ..ResourceResult::unavailable(&[])
+            }
+        });
+        let mut fixture = Fixture::with_lookup(
+            Some(apps()),
+            |_| GrantCheck::ConsentRequired,
+            |_| {},
+            Some(lookup),
+        );
+        fixture.send(HomeOperation::Search {
+            text: "completed".into(),
+            targets: vec![SearchTarget::Files, SearchTarget::Notes],
+        });
+        let reply = fixture.receive().unwrap();
+        release.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(5 * SECOND).unwrap());
+        assert_eq!(
+            reply,
+            Some(HomeResult::Found {
+                items: vec![row],
+                unavailable: vec![slow]
+            })
+        );
+        wait_for_resource_slot(slow);
+    }
+}
+
+#[test]
+fn home_app_open_stays_available_during_or_after_a_resource_lookup() {
+    let _serial = MOCK_RESOURCE_SEARCH.lock().unwrap();
+    check_open_with_blocked_resource_lookup(true);
+    check_open_with_blocked_resource_lookup(false);
+}
+
+fn check_open_with_blocked_resource_lookup(overtake: bool) {
+    let (started, started_rx) = channel();
+    let (release, release_rx) = channel();
+    let (cancelled, cancelled_rx) = channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let lookup: Arc<ResourceLookup> = Arc::new(move |_, target, cancel| {
+        started.send(()).unwrap();
+        let _ = release_rx.lock().unwrap().recv();
+        let _ = cancelled.send(cancel.load(Ordering::Acquire));
+        ResourceResult::unavailable(&[target])
+    });
+    let mut fixture = Fixture::with_lookup(
+        Some(apps()),
+        |_| GrantCheck::ConsentRequired,
+        |_| {},
+        Some(lookup),
+    );
+    fixture.send(HomeOperation::Search {
+        text: "report".into(),
+        targets: vec![SearchTarget::Files],
+    });
+    started_rx.recv_timeout(5 * SECOND).unwrap();
+    if !overtake {
+        assert_eq!(
+            fixture.receive().unwrap(),
+            Some(HomeResult::Found {
+                items: Vec::new(),
+                unavailable: vec![SearchTarget::Files],
+            }),
+        );
+    }
+    fixture.send(open("org.nagi.files"));
+    if overtake {
+        assert_eq!(fixture.receive().unwrap(), None);
+    }
+    let (number, destination) = fixture.question();
+    assert_eq!(destination, Destination::App("org.nagi.files".into()));
+    fixture
+        .choice
+        .answer(number, Some(Shell::Files), Instant::now());
+    assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenAccepted));
+    assert!(fixture.answering_result().is_ok());
+    assert_eq!(fixture.choice.take(Some(0)), Some(Shell::Files));
+    release.send(()).unwrap();
+    assert!(cancelled_rx.recv_timeout(5 * SECOND).unwrap());
+    wait_for_resource_slot(SearchTarget::Files);
+}
+
+fn wait_for_resource_slot(target: SearchTarget) {
+    let started = Instant::now();
+    while search_slot(target).load(Ordering::Acquire) {
+        assert!(started.elapsed() < SECOND);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn a_rejected_provider_result_does_not_break_app_open() {
+    use nagi_home_owner_channel::FoundKind;
+
+    let mut wire = Vec::new();
+    let search = HomeOperation::Search {
+        text: "report".into(),
+        targets: vec![SearchTarget::Files],
+    };
+    let mut home = HomeEnd::new();
+    let mut owner = OwnerEnd::new();
+    home.send(&mut wire, &search).unwrap();
+    assert_eq!(owner.receive(&mut wire.as_slice()).unwrap(), search);
+
+    wire.clear();
+    let wrong_source = HomeResult::Found {
+        items: vec![FoundItem {
+            object_id: "other-source".into(),
+            kind: FoundKind::Note,
+            title: "Not requested".into(),
+            title_cut: false,
+            location: String::new(),
+            location_cut: false,
+            modified_unix_seconds: None,
+            app_id: SearchTarget::Notes.owner_app_id().into(),
+        }],
+        unavailable: Vec::new(),
+    };
+    reply_resource_search(&mut owner, &mut wire, &wrong_source, &[SearchTarget::Files]).unwrap();
+    assert_eq!(
+        home.receive(&mut wire.as_slice()).unwrap(),
+        Some(HomeResult::Found {
+            items: Vec::new(),
+            unavailable: vec![SearchTarget::Files],
+        }),
+    );
+
+    wire.clear();
+    let app = open("org.nagi.files");
+    home.send(&mut wire, &app).unwrap();
+    assert_eq!(owner.receive(&mut wire.as_slice()).unwrap(), app);
+    wire.clear();
+    owner.reply(&mut wire, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(
+        home.receive(&mut wire.as_slice()).unwrap(),
+        Some(HomeResult::OpenAccepted),
+    );
+}
+
+#[test]
+fn missing_local_ai_leaves_files_available_on_the_same_home_channel() {
+    use nagi_home_owner_channel::LocalAiOperation;
+
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.call(HomeOperation::LocalAi(LocalAiOperation::Start {
+            prompt: "test question".into(),
+        })),
+        HomeResult::LocalAi(LocalAiResult::Unavailable),
+    );
+    assert!(fixture.choice.question().is_none());
+    assert_eq!(
+        fixture.call(HomeOperation::ListApps),
+        HomeResult::Apps { apps: apps() },
+    );
+
+    fixture.send(open("org.nagi.files"));
+    let (number, destination) = fixture.question();
+    assert_eq!(destination, Destination::App("org.nagi.files".into()));
+    fixture
+        .choice
+        .answer(number, Some(Shell::Files), Instant::now());
+    assert_eq!(fixture.receive().unwrap(), Some(HomeResult::OpenAccepted));
+    assert!(fixture.answering_result().is_ok());
+    assert_eq!(fixture.choice.take(Some(0)), Some(Shell::Files));
+    assert_eq!(fixture.choice.take(Some(0)), None);
 }
 
 // Opening an app.

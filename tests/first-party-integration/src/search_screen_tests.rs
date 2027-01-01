@@ -124,8 +124,7 @@ fn one_query_finds_a_file_and_a_note_and_opens_the_selected_one() {
     search(&host, &mut screen, "旅行");
     let frame = screen.frame();
     assert!(frame.issues.is_empty(), "{:?}", frame.issues);
-    for (title, category) in [("旅行 plan", "ノート"), ("旅行 tickets.txt", "ファイル")]
-    {
+    for (title, category) in [("旅行 plan", "メモ"), ("旅行 tickets.txt", "ファイル")] {
         let row = frame.rows.iter().find(|row| row.title == title).unwrap();
         assert_eq!(row.category_label, category);
         assert!(row.can_open);
@@ -148,6 +147,221 @@ fn one_query_finds_a_file_and_a_note_and_opens_the_selected_one() {
         }
         _ => panic!("the selected file must open"),
     }
+}
+
+#[test]
+fn provider_results_cross_the_owner_channel_and_open_uses_current_permission() {
+    use nagi_home_owner_channel::{
+        FoundItem, FoundKind, HomeEnd, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
+    };
+
+    let host = IntegratedHost::new().unwrap();
+    seed_note(&host, "旅行 notes");
+    seed_file(&host, "旅行 tickets.txt", b"tickets");
+
+    let mut home = HomeEnd::new();
+    let mut owner = OwnerEnd::new();
+    let search = HomeOperation::Search {
+        text: "旅行".into(),
+        targets: vec![SearchTarget::Files, SearchTarget::Notes],
+    };
+    let mut request = Vec::new();
+    home.send(&mut request, &search).unwrap();
+    let HomeOperation::Search { text, targets } = owner.receive(&mut request.as_slice()).unwrap()
+    else {
+        panic!("expected one search request")
+    };
+    let mut items = Vec::new();
+    let mut visible_actions = Vec::new();
+    for result in host.search(text, Locale::JaJp).unwrap().results {
+        let kind = match result.category {
+            SearchCategory::Files => FoundKind::File,
+            SearchCategory::Notes => FoundKind::Note,
+            _ => continue,
+        };
+        let target = kind.target();
+        assert!(targets.contains(&target));
+        let action = result.action.unwrap();
+        let TypedAction::OpenObject { object_id, .. } = action else {
+            panic!("expected the provider's object action");
+        };
+        let object_id = format!("{:016x}", object_id.0);
+        items.push(FoundItem {
+            object_id: object_id.clone(),
+            kind,
+            title: result.title,
+            title_cut: false,
+            location: result.subtitle.unwrap_or_default(),
+            location_cut: false,
+            modified_unix_seconds: None,
+            app_id: target.owner_app_id().into(),
+        });
+        visible_actions.push((target, object_id, action));
+    }
+    let mut reply = Vec::new();
+    owner
+        .reply(
+            &mut reply,
+            &HomeResult::Found {
+                items,
+                unavailable: Vec::new(),
+            },
+        )
+        .unwrap();
+    let Some(HomeResult::Found { items, unavailable }) =
+        home.receive(&mut reply.as_slice()).unwrap()
+    else {
+        panic!("expected provider results")
+    };
+    assert!(unavailable.is_empty());
+    assert_eq!(items.len(), 2);
+
+    for (title, target) in [
+        ("旅行 notes", SearchTarget::Notes),
+        ("旅行 tickets.txt", SearchTarget::Files),
+    ] {
+        let row = items.iter().find(|row| row.title == title).unwrap();
+        let open = HomeOperation::OpenSearchObject {
+            target,
+            object_id: row.object_id.clone(),
+        };
+        request.clear();
+        home.send(&mut request, &open).unwrap();
+        assert_eq!(owner.receive(&mut request.as_slice()).unwrap(), open);
+        let (returned_target, returned_id) = owner.returned_resource_selection().unwrap();
+        let (_, _, action) = visible_actions
+            .iter()
+            .find(|(target, id, _)| *target == returned_target && id == returned_id)
+            .unwrap();
+        reply.clear();
+        let outcome = match target {
+            SearchTarget::Notes => {
+                // The permission changed after the search result was shown.
+                assert_eq!(
+                    host.open(action, &CapabilityContext::default()).err(),
+                    Some(OpenObjectError::PermissionDenied)
+                );
+                HomeResult::OpenRefused
+            }
+            SearchTarget::Files => {
+                let Ok(OpenedObject::File { contents, .. }) =
+                    host.open(action, &host_preview_capabilities())
+                else {
+                    panic!("the selected file must open")
+                };
+                assert_eq!(contents, b"tickets");
+                HomeResult::OpenAccepted
+            }
+        };
+        owner.reply(&mut reply, &outcome).unwrap();
+        assert_eq!(home.receive(&mut reply.as_slice()).unwrap(), Some(outcome));
+    }
+}
+
+#[test]
+fn a_revoked_notes_lookup_does_not_hide_the_files_result_on_the_owner_channel() {
+    use nagi_home_owner_channel::{
+        FoundItem, FoundKind, HomeEnd, HomeOperation, HomeResult, OwnerEnd, SearchTarget,
+    };
+
+    let host = IntegratedHost::new().unwrap();
+    seed_file(&host, "旅行 tickets.txt", b"tickets");
+    let note_id = seed_note(&host, "旅行 notes");
+    let mut home = HomeEnd::new();
+    let mut owner = OwnerEnd::new();
+    let operation = HomeOperation::Search {
+        text: "旅行".into(),
+        targets: vec![SearchTarget::Files, SearchTarget::Notes],
+    };
+    let mut request = Vec::new();
+    home.send(&mut request, &operation).unwrap();
+    let HomeOperation::Search { text, .. } = owner.receive(&mut request.as_slice()).unwrap() else {
+        panic!("expected a search request");
+    };
+
+    let notes = nagi_notes::NotesSearchProvider::new(Arc::clone(&host.note_store));
+    let allowed_notes = notes
+        .search_titles_for_home(&text, nagi_home_owner_channel::MAX_ITEMS_PER_TARGET, || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(allowed_notes.len(), 1);
+    assert_eq!(allowed_notes[0].object_id, note_id);
+
+    let mut allowed = true;
+    let notes =
+        notes.search_titles_for_home(&text, nagi_home_owner_channel::MAX_ITEMS_PER_TARGET, || {
+            if std::mem::take(&mut allowed) {
+                Ok(())
+            } else {
+                Err(nagi_notes::StoreError::SessionGateRejected)
+            }
+        });
+    assert!(matches!(
+        notes,
+        Err(nagi_notes::StoreError::SessionGateRejected)
+    ));
+
+    let file = nagi_files::FilesSearchProvider::default()
+        .search(
+            &mut *host.files.lock().unwrap(),
+            &Location::root(),
+            &text,
+            1,
+        )
+        .unwrap()
+        .pop()
+        .expect("the Files owner can still find its own match");
+    let object_id = host.files_objects.resolve(file.resource_id).unwrap();
+    let action = TypedAction::OpenObject {
+        object_id,
+        app_id: AppId::from_identifier(SearchTarget::Files.owner_app_id().as_bytes()),
+    };
+    let item = FoundItem {
+        object_id: format!("{:016x}", object_id.0),
+        kind: FoundKind::File,
+        title: file.title,
+        title_cut: false,
+        location: file.location.to_string(),
+        location_cut: false,
+        modified_unix_seconds: None,
+        app_id: SearchTarget::Files.owner_app_id().into(),
+    };
+    let expected = HomeResult::Found {
+        items: vec![item.clone()],
+        unavailable: vec![SearchTarget::Notes],
+    };
+    let mut reply = Vec::new();
+    owner.reply(&mut reply, &expected).unwrap();
+    let Some(found @ HomeResult::Found { .. }) = home.receive(&mut reply.as_slice()).unwrap()
+    else {
+        panic!("expected the file and an unavailable Notes target");
+    };
+    assert_eq!(found, expected);
+
+    let operation = HomeOperation::OpenSearchObject {
+        target: SearchTarget::Files,
+        object_id: item.object_id.clone(),
+    };
+    request.clear();
+    home.send(&mut request, &operation).unwrap();
+    assert_eq!(owner.receive(&mut request.as_slice()).unwrap(), operation);
+    assert_eq!(
+        owner.returned_resource_selection(),
+        Some((SearchTarget::Files, item.object_id.as_str())),
+    );
+    let OpenedObject::File { contents, .. } =
+        host.open(&action, &host_preview_capabilities()).unwrap()
+    else {
+        panic!("expected the selected file");
+    };
+    assert_eq!(contents, b"tickets");
+    reply.clear();
+    owner.reply(&mut reply, &HomeResult::OpenAccepted).unwrap();
+    assert_eq!(
+        home.receive(&mut reply.as_slice()).unwrap(),
+        Some(HomeResult::OpenAccepted),
+    );
 }
 
 #[test]

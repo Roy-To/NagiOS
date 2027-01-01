@@ -46,7 +46,7 @@ pub use sandbox::SandboxProvider;
 pub use sandbox::{
     BorrowedFilesRootScope, C1SessionBoundFilesRootScope, OwnerScopedSandboxProvider,
 };
-pub use search::{FilesSearchProvider, SearchRecord};
+pub use search::{DurableSearchRecord, FilesSearchProvider, SearchRecord};
 pub use service::{
     ActivityEvent, ActivityOutcome, ActivitySink, CheckpointHook, CheckpointSnapshot, FilesService,
     HookStatus, NoopActivitySink, NoopCheckpointHook, OperationOutcome, OperationResult,
@@ -57,7 +57,10 @@ pub use surface_adapter::{
     FilesRgba8Canvas, FilesSurfaceAdapter, FilesSurfaceFramePresenter, FilesSurfaceInputReader,
 };
 #[cfg(unix)]
-pub use surface_session::{run_brokered_files_surface_session, run_files_surface_session};
+pub use surface_session::{
+    run_brokered_files_surface_session, run_files_surface_session,
+    run_home_selected_files_surface_session,
+};
 pub use ui::{
     render_three_pane, ContextPublisher, FilesApp, FilesLayout, FilesViewState, InspectorTab,
     LocationItem, SidebarItem, ViewLoadState,

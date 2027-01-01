@@ -29,7 +29,7 @@ nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-cont
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "=0.2.189", optional = true }
-rustix = { version = "=1.1.4", features = ["net"], optional = true }
+rustix = { version = "=1.1.6", features = ["net"], optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 nagi-sdk = { path = "../../sdk/rust" }

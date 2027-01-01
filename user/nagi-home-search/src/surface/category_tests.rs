@@ -379,6 +379,28 @@ fn choosing_a_category_never_takes_the_strip_away() {
 }
 
 #[test]
+fn a_row_without_a_readable_title_also_hides_its_detail() {
+    for detail in ["Apps", "アプリ"] {
+        let row = ListRow {
+            title: "カレンダー",
+            detail: detail.into(),
+            enabled: true,
+            selected: true,
+        };
+        let width = 10 + width_of("...");
+        let mut narrow = Canvas::new((width + 2 * MARGIN) as u16, ROW_HEIGHT as u16);
+        let unchanged = narrow.rgba8.clone();
+        assert!(!draw_row(&mut narrow, &row, 0, width));
+        assert!(narrow.rgba8 == unchanged, "orphaned detail: {detail}");
+
+        let width = 10 + width_of(row.title).max(width_of(detail));
+        let mut wide = Canvas::new((width + 2 * MARGIN) as u16, ROW_HEIGHT as u16);
+        assert!(draw_row(&mut wide, &row, 0, width));
+        assert!(wide.rgba8.iter().any(|pixel| *pixel != 0), "{detail}");
+    }
+}
+
+#[test]
 fn a_search_result_without_a_readable_title_does_not_draw_a_focus_outline() {
     let screen = answered(
         Locale::JaJp,

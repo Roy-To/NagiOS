@@ -1,0 +1,64 @@
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -94,4 +94,61 @@
+     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+         Ok(()).into()
++    }
++}
++
++#[cfg(test)]
++mod embedder_tcp_tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn rejected_and_exhausted_provider_never_dial_directly() {
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        listener.set_nonblocking(true).unwrap();
++        let address = listener.local_addr().unwrap();
++        let supplied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let client = std::net::TcpStream::connect(supplied.local_addr().unwrap()).unwrap();
++        let (_server, _) = supplied.accept().unwrap();
++        let stream = std::sync::Mutex::new(Some(client));
++
++        let provider = Arc::new(move |host: &str, port: u16| {
++            if (host, port) != ("127.0.0.1", address.port()) {
++                return Err(io::Error::new(
++                    io::ErrorKind::PermissionDenied,
++                    "fixture denied destination",
++                ));
++            }
++            stream
++                .lock()
++                .unwrap()
++                .take()
++                .ok_or_else(|| io::Error::other("fixture stream exhausted"))
++        });
++        assert!(set_embedder_tcp_provider(provider).is_ok());
++
++        // Both URI spellings reach the same local listener if the connector
++        // falls back to the system dialer. Only the exact spelling has a stream.
++        let denied = format!("http://localhost:{}/", address.port())
++            .parse::<Destination>()
++            .unwrap();
++        let allowed = format!("http://{address}/").parse::<Destination>().unwrap();
++        let mut connector = ServoHttpConnector {
++            inner: HyperHttpConnector::new(),
++        };
++        assert!(matches!(
++            connector.call(denied).await,
++            Err(ConnectionError::HttpError(error)) if error == "fixture denied destination"
++        ));
++        let connected = connector.call(allowed.clone()).await.unwrap();
++        assert_eq!(
++            connected.inner().peer_addr().unwrap(),
++            supplied.local_addr().unwrap()
++        );
++        assert!(matches!(
++            connector.call(allowed).await,
++            Err(ConnectionError::HttpError(error)) if error == "fixture stream exhausted"
++        ));
++        assert!(
++            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
++        );
+     }
+ }

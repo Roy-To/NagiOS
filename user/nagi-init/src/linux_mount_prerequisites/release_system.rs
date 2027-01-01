@@ -3,7 +3,7 @@
 use nagi_system_service_launch::{
     BootCatalogError, VerifiedSystemBootMetadata, MAX_SIGNED_SYSTEM_METADATA_BYTES,
 };
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -16,6 +16,13 @@ const SYSTEM_DISK: &str = "/dev/vda";
 const MOUNT_PATH: &str = "/system";
 const DEVICE_MAPPER_CONTROL: &str = "/dev/mapper/control";
 const DEVICE_MAPPER_NAME: &[u8] = b"nagi-release-system";
+
+#[cfg(any(nagi_dev_local_ai, test))]
+#[cfg_attr(not(nagi_dev_local_ai), allow(dead_code))]
+pub(in crate::linux_init) mod development_model;
+#[cfg(any(nagi_dev_servo_media, test))]
+#[allow(dead_code)]
+pub(in crate::linux_init) mod development_servo;
 const PRODUCT_KEY: &[u8; 32] = include_bytes!("../../../../release/linux-0.1/public/ed25519.raw");
 
 const DM_DEV_CREATE: u32 = 3;
@@ -48,9 +55,9 @@ struct DmIoctl {
 }
 
 impl DmIoctl {
-    fn new() -> Self {
+    fn new(device_name: &[u8]) -> Self {
         let mut name = [0; 128];
-        name[..DEVICE_MAPPER_NAME.len()].copy_from_slice(DEVICE_MAPPER_NAME);
+        name[..device_name.len()].copy_from_slice(device_name);
         Self {
             version: [4, 0, 0],
             data_size: size_of::<Self>() as u32,
@@ -104,10 +111,7 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn activate(
-        metadata: &VerifiedSystemBootMetadata,
-        disk_number: u64,
-    ) -> Result<Self, &'static str> {
+    fn activate(name: &'static [u8], sectors: u64, parameters: &str) -> Result<Self, &'static str> {
         let control = OpenOptions::new()
             .read(true)
             .write(true)
@@ -120,9 +124,7 @@ impl Mapping {
         {
             return Err("device_mapper_control_unavailable");
         }
-        let parameters =
-            metadata.verity_parameters(libc::major(disk_number), libc::minor(disk_number));
-        let mut create = DmIoctl::new();
+        let mut create = DmIoctl::new(name);
         dm_ioctl(&control, DM_DEV_CREATE, &mut create)
             .map_err(|_| "device_mapper_create_failed")?;
         let mapping = Self {
@@ -134,7 +136,7 @@ impl Mapping {
             header: mapping.request(),
             target: DmTarget {
                 sector_start: 0,
-                length: metadata.sectors(),
+                length: sectors,
                 status: 0,
                 next: (size_of::<DmTarget>() + parameters.len() + 1).next_multiple_of(8) as u32,
                 target_type: *b"verity\0\0\0\0\0\0\0\0\0\0",
@@ -166,9 +168,8 @@ impl Mapping {
     }
 
     fn request(&self) -> DmIoctl {
-        let mut request = DmIoctl::new();
         // Lookup by the device number returned by the create ioctl.
-        request.name.fill(0);
+        let mut request = DmIoctl::new(b"");
         request.dev = self.dev;
         request
     }
@@ -180,12 +181,12 @@ impl Drop for Mapping {
     }
 }
 
-struct MountGuard;
+struct MountGuard(&'static CStr);
 
 impl Drop for MountGuard {
     fn drop(&mut self) {
         // SAFETY: the fixed path is NUL-terminated and we own this mount.
-        unsafe { libc::umount2(c"/system".as_ptr(), libc::UMOUNT_NOFOLLOW) };
+        unsafe { libc::umount2(self.0.as_ptr(), libc::UMOUNT_NOFOLLOW) };
     }
 }
 
@@ -194,11 +195,28 @@ pub(in crate::linux_init) struct SystemMount {
     root: File,
     _mount: MountGuard,
     _mapping: Mapping,
+    #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, nagi_dev_servo_media, test))]
+    metadata: VerifiedSystemBootMetadata,
 }
 
 impl SystemMount {
     pub(in crate::linux_init) fn try_clone_root(&self) -> io::Result<File> {
         self.root.try_clone()
+    }
+
+    #[cfg(nagi_dev_ab_identity)]
+    pub(in crate::linux_init) fn read_development_ab_selection(
+        &self,
+    ) -> Result<super::development_ab_selection::JournalSelection, &'static str> {
+        let file = open_read("/nagi-development-ab-selection")
+            .map_err(|_| "development_ab_selection_unavailable")?;
+        if !file.metadata().is_ok_and(|info| {
+            info.is_file() && info.uid() == 0 && info.mode() & 0o7777 == 0o400 && info.nlink() == 1
+        }) {
+            return Err("development_ab_selection_unavailable");
+        }
+        super::development_ab_selection::read_for_system(file, self.metadata.image_sha256())
+            .map_err(|_| "development_ab_selection_invalid")
     }
 }
 
@@ -251,17 +269,20 @@ fn system_disk(metadata: &VerifiedSystemBootMetadata) -> Result<File, &'static s
     {
         return Err("system_disk_unavailable");
     }
-    let mut read_only: libc::c_int = 0;
-    let mut size = 0u64;
-    // SAFETY: BLKROGET and BLKGETSIZE64 write a C int and a 64-bit size, respectively.
-    if unsafe { libc::ioctl(disk.as_raw_fd(), BLKROGET, &mut read_only) } != 0
-        || unsafe { libc::ioctl(disk.as_raw_fd(), BLKGETSIZE64, &mut size) } != 0
-        || read_only != 1
-        || size != metadata.image_size_bytes()
-    {
+    if !disk_has_required_geometry(&disk, metadata.image_size_bytes()) {
         return Err("system_disk_geometry_or_readonly_mismatch");
     }
     Ok(disk)
+}
+
+fn disk_has_required_geometry(disk: &File, expected_size: u64) -> bool {
+    let mut read_only: libc::c_int = 0;
+    let mut size = 0u64;
+    // SAFETY: BLKROGET and BLKGETSIZE64 write a C int and a 64-bit size, respectively.
+    (unsafe { libc::ioctl(disk.as_raw_fd(), BLKROGET, &mut read_only) }) == 0
+        && unsafe { libc::ioctl(disk.as_raw_fd(), BLKGETSIZE64, &mut size) } == 0
+        && read_only == 1
+        && size == expected_size
 }
 
 pub(in crate::linux_init) fn verify_and_mount(
@@ -292,7 +313,8 @@ pub(in crate::linux_init) fn verify_and_mount(
         .metadata()
         .map_err(|_| "system_disk_unavailable")?
         .rdev();
-    let mapping = Mapping::activate(&metadata, disk_number)?;
+    let parameters = metadata.verity_parameters(libc::major(disk_number), libc::minor(disk_number));
+    let mapping = Mapping::activate(DEVICE_MAPPER_NAME, metadata.sectors(), &parameters)?;
     let device = open_read(format!("/dev/dm-{}", libc::minor(mapping.dev)))
         .map_err(|_| "system_mapping_unavailable")?;
     if !device
@@ -317,7 +339,7 @@ pub(in crate::linux_init) fn verify_and_mount(
     {
         return Err("system_verity_mount_failed");
     }
-    let guard = MountGuard;
+    let guard = MountGuard(c"/system");
     let mounted = open_read(MOUNT_PATH).map_err(|_| "system_mount_unavailable")?;
     let fs = rustix::fs::fstatfs(&mounted).map_err(|_| "system_mount_verification_failed")?;
     let required = super::mount_flags::ST_RDONLY
@@ -337,6 +359,8 @@ pub(in crate::linux_init) fn verify_and_mount(
         root: mounted,
         _mount: guard,
         _mapping: mapping,
+        #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, nagi_dev_servo_media, test))]
+        metadata,
     })
 }
 

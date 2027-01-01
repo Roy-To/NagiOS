@@ -30,6 +30,13 @@ pub struct SearchHit {
     pub tags: Vec<String>,
 }
 
+/// The only note fields the Home owner needs to present a title match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HomeNoteTitle {
+    pub object_id: ObjectId,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SearchError {
     Store(StoreError),
@@ -75,6 +82,56 @@ impl NotesSearchProvider {
             store: None,
             app: Some(app),
         }
+    }
+
+    /// Searches only the summaries of the Notes owner's own profile.
+    /// The owner supplies its live Session and provider-consent check. A
+    /// failed check discards the whole result, including its size.
+    pub fn search_titles_for_home(
+        &self,
+        query: &str,
+        limit: usize,
+        mut check_permission: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<Vec<HomeNoteTitle>, StoreError> {
+        check_permission()?;
+        let query = normalize_search_text(query);
+        let terms: Vec<_> = query.split_whitespace().collect();
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let summaries = self.list_notes().map_err(|error| match error {
+            SearchError::Store(error) => error,
+            SearchError::App(_) => StoreError::Unavailable,
+        })?;
+        let mut matches: Vec<_> = summaries
+            .into_iter()
+            .filter(|note| !note.deleted)
+            .filter_map(|note| {
+                let title = normalize_search_text(&note.title);
+                terms
+                    .iter()
+                    .all(|term| title.contains(term))
+                    .then_some((title == query, note))
+            })
+            .collect();
+        // Home can only rank the candidates that survive this provider's limit.
+        matches.sort_by_key(|(exact, note)| {
+            (
+                std::cmp::Reverse(*exact),
+                std::cmp::Reverse(note.updated_at),
+                note.id.0,
+            )
+        });
+        let matches = matches
+            .into_iter()
+            .take(limit)
+            .map(|(_, note)| HomeNoteTitle {
+                object_id: note.id,
+                title: note.title,
+            })
+            .collect();
+        check_permission()?;
+        Ok(matches)
     }
 
     fn list_notes(&self) -> Result<Vec<NoteSummary>, SearchError> {

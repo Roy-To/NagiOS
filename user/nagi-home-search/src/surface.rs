@@ -52,6 +52,66 @@ pub struct SearchImage {
     pub shows_selection: bool,
 }
 
+#[cfg(all(unix, feature = "linux-product-entry"))]
+pub(crate) fn draw_local_ai(
+    (width, height): (u16, u16),
+    title: &str,
+    label: &str,
+    prompt: &str,
+    body: &str,
+    keys: &str,
+    first_line: &mut usize,
+) -> SearchImage {
+    let mut canvas = Canvas::new(width, height);
+    let (w, h) = (i32::from(width), i32::from(height));
+    let room = w - 2 * MARGIN;
+    canvas.fill(0, 0, w, h, ColorRole::Canvas);
+    canvas.text(
+        MARGIN,
+        7,
+        fitting_start(title, room),
+        ColorRole::TextPrimary,
+    );
+    canvas.text(
+        MARGIN,
+        24,
+        fitting_start(label, room),
+        ColorRole::TextSecondary,
+    );
+    canvas.frame(MARGIN, 38, room, 19, ColorRole::TextSecondary);
+    canvas.text(
+        MARGIN + 4,
+        43,
+        fitting_end(prompt, room - 8),
+        ColorRole::TextPrimary,
+    );
+    let start = 66;
+    let bottom = h - 24;
+    let lines: Vec<_> = body.lines().flat_map(|line| wrap(line, room)).collect();
+    let visible_lines = ((bottom - start) / LINE_PITCH).max(1) as usize;
+    *first_line = (*first_line).min(lines.len().saturating_sub(visible_lines));
+    draw_lines(
+        &mut canvas,
+        &lines[*first_line..],
+        start,
+        bottom,
+        room,
+        ColorRole::TextPrimary,
+    );
+    canvas.text(
+        MARGIN,
+        h - 17,
+        fitting_start(keys, room),
+        ColorRole::TextSecondary,
+    );
+    SearchImage {
+        width,
+        height,
+        rgba8: canvas.rgba8,
+        shows_selection: false,
+    }
+}
+
 /// The text field. Up and Down move the selection in the list below it without
 /// taking its focus. The name is a key of this crate's catalog.
 pub fn field_node(frame: &SearchFrame) -> AccessibleNode {
@@ -186,7 +246,12 @@ pub(crate) fn draw_with_targets(
     let mut y = field_y + FIELD_HEIGHT + 4;
     for line in &status {
         if y + GLYPH_HEIGHT <= bottom {
-            canvas.text(MARGIN, y, line, ColorRole::TextSecondary);
+            canvas.text(
+                MARGIN,
+                y,
+                fitting_start(line, text_width),
+                ColorRole::TextSecondary,
+            );
             y += LINE_PITCH;
         }
     }
@@ -519,8 +584,10 @@ fn row_text_width(width: i32) -> i32 {
 
 fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     let (x, room) = (MARGIN + 5, row_text_width(width));
-    let title = visible_title(row.title, room);
-    if row.selected && title.is_some() {
+    let Some(title) = visible_title(row.title, room) else {
+        return false;
+    };
+    if row.selected {
         canvas.fill(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Surface);
         canvas.frame(MARGIN, y, width, ROW_HEIGHT - 1, ColorRole::Focus);
     }
@@ -529,12 +596,10 @@ fn draw_row(canvas: &mut Canvas, row: &ListRow, y: i32, width: i32) -> bool {
     } else {
         ColorRole::TextSecondary
     };
-    if let Some(title) = &title {
-        canvas.text(x, y + 3, title, title_role);
-    }
+    canvas.text(x, y + 3, &title, title_role);
     let detail = shortened(&row.detail, room);
     canvas.text(x, y + 14, &detail, ColorRole::TextSecondary);
-    title.is_some()
+    true
 }
 
 /// Break text at spaces, or anywhere in text without them.

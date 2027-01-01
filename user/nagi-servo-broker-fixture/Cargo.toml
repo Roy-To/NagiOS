@@ -1,0 +1,10 @@
+[package]
+name = "nagi-servo-broker-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nagi-network-broker-contract = { path = "../../crates/nagi-network-broker-contract" }
+
+[workspace]

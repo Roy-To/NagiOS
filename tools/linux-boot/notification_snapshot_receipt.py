@@ -14,11 +14,13 @@ import os
 import re
 import stat
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO
 
 from main_image_data import DataError, SNAPSHOT_HEADER, SNAPSHOT_MAGIC, read_data_tree
+from main_image_evidence import FOCUS_PAINT_MARKER
 
 
 EXT4_SUPERBLOCK_OFFSET = 1024
@@ -62,6 +64,7 @@ class _Observation:
     generation: int
     state: tuple[str, str]
     stable_fields: str
+    other_ready_ids: frozenset[bytes] = frozenset()
 
 
 def _identity(path: Path, kind) -> tuple[int, int]:
@@ -110,11 +113,24 @@ class PinnedNotificationData:
                 raise DataError("notification Data image identity changed")
 
 
+    @contextmanager
+    def read_stopped_tree(self):
+        """Read a copy from the verified Data file after its guest has stopped."""
+        self.verify()
+        expected_identity = os.fstat(self._stream.fileno())
+        with read_data_tree(self.image, expected_identity=expected_identity) as result:
+            yield result
+        self.verify()
+
 @contextmanager
-def pin_notification_data(image: Path):
+def pin_notification_data(image: Path, *, expected_template_sha256: str | None = None):
     """Hold the original image open across boot and reboot so its inode cannot be recycled."""
     with _open_image(image) as stream:
         pinned = PinnedNotificationData(image, stream)
+        if expected_template_sha256 is not None:
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected_template_sha256:
+                raise DataError("notification Data copy differs from the verified template")
         pinned.verify()
         yield pinned
         pinned.verify()
@@ -164,8 +180,7 @@ def observe(data: PinnedNotificationData, scope: NotificationScope, notification
     if type(notification_id) is not bytes or len(notification_id) != 16 or not any(notification_id):
         raise DataError("invalid notification fixture ID")
     reservation = scope.reservation()
-    data.verify()
-    with read_data_tree(data.image) as (tree, _, repairs):
+    with data.read_stopped_tree() as (tree, _, repairs):
         if repairs:
             raise DataError("notification Data readback requires an undamaged filesystem")
         namespace = tree / "profile-notifications-v1"
@@ -177,7 +192,6 @@ def observe(data: PinnedNotificationData, scope: NotificationScope, notification
             raise DataError("notification Profile or object reservation differs")
         revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
 
-    data.verify()
     return _record_observation(data, scope, notification_id, revision, generation, records)
 
 
@@ -207,38 +221,106 @@ _RESERVATION = re.compile(
 )
 
 
-def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboot: bool) -> _Observation:
-    """Join the private guest witness with the only synthetic Profile reservation."""
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise DataError("invalid notification guest witness")
-    data.verify()
-    with read_data_tree(data.image) as (tree, _, repairs):
+def _development_snapshots(data: PinnedNotificationData, count: int):
+    with data.read_stopped_tree() as (tree, _, repairs):
         if repairs:
             raise DataError("notification Data readback requires an undamaged filesystem")
         namespace = tree / "profile-notifications-v1"
         _identity(namespace, stat.S_ISDIR)
-        children = iter(namespace.iterdir())
-        owner = next(children, None)
-        if owner is None or next(children, None) is not None:
-            raise DataError("expected one synthetic notification Profile")
-        objects = owner / "objects"
-        for directory in (owner, objects):
-            _identity(directory, stat.S_ISDIR)
-        reservation = _RESERVATION.fullmatch(_read_regular(owner / "reservation.v1", 512))
-        if reservation is None:
-            raise DataError("invalid synthetic notification reservation")
-        user, profile, principal, object_id = reservation.groups()
-        scope = NotificationScope(int(user, 16), profile.decode("ascii"),
-                                  principal.decode("ascii"), int(object_id, 16))
-        if scope.profile != owner.name or scope.reservation() != reservation[0]:
-            raise DataError("synthetic notification reservation differs")
-        revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
+        owners = list(islice(namespace.iterdir(), count + 1))
+        if len(owners) != count:
+            raise DataError("expected one synthetic notification Profile" if count == 1
+                            else "expected two synthetic notification Profiles")
+        snapshots = {}
+        for owner in owners:
+            objects = owner / "objects"
+            for directory in (owner, objects):
+                _identity(directory, stat.S_ISDIR)
+            reservation = _RESERVATION.fullmatch(_read_regular(owner / "reservation.v1", 512))
+            if reservation is None:
+                raise DataError("invalid synthetic notification reservation")
+            user, profile, principal, object_id = reservation.groups()
+            scope = NotificationScope(int(user, 16), profile.decode("ascii"),
+                                      principal.decode("ascii"), int(object_id, 16))
+            if scope.profile != owner.name or scope.reservation() != reservation[0]:
+                raise DataError("synthetic notification reservation differs")
+            revision, generation, records = _payload(objects / f"snapshot-{scope.object_id:016x}")
+            snapshots[(user, profile, principal)] = scope, revision, generation, records
 
-    data.verify()
-    if len(records) != (2 if reboot else 1):
+    return snapshots
+
+
+MAX_FOCUS_SERIAL_WINDOW = 1024 * 1024
+
+
+def read_focus_paint(serial: Path, offset: int) -> str | None:
+    """Read the sole committed notification identity observed in this capture window."""
+    with serial.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size < offset:
+            raise DataError("Home Focus serial window was truncated")
+        stream.seek(offset)
+        window = stream.read(MAX_FOCUS_SERIAL_WINDOW + 1)
+    if len(window) > MAX_FOCUS_SERIAL_WINDOW:
+        raise DataError("Home Focus serial window exceeds its bound")
+    witnesses = set()
+    for line in window.splitlines(keepends=True):
+        if FOCUS_PAINT_MARKER not in line:
+            continue
+        digest = re.fullmatch(re.escape(FOCUS_PAINT_MARKER) + rb"([a-f0-9]{64})\r?\n", line)
+        if digest is None:
+            raise DataError("malformed committed Home Focus witness")
+        witnesses.add(digest[1])
+    if len(witnesses) > 1:
+        raise DataError("more than one notification was committed in a Home Focus capture")
+    return next(iter(witnesses)).decode("ascii") if witnesses else None
+
+
+def redact_focus_paint(serial: bytes) -> bytes:
+    return b"".join(line for line in serial.splitlines(keepends=True) if FOCUS_PAINT_MARKER not in line)
+
+
+def require_focus_notices(
+    data: PinnedNotificationData, witnesses: dict[tuple[bytes, ...], str],
+) -> None:
+    """Join each painted readiness notice to its Settings owner on the same stopped Data."""
+    count = len(witnesses)
+    if count not in (1, 2) or len(set(witnesses.values())) != count:
+        raise DataError("expected distinct Home Focus notice witnesses for one or two Profiles")
+    if any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in witnesses.values()):
+        raise DataError("invalid Home Focus notice witness")
+    snapshots = _development_snapshots(data, count)
+    if snapshots.keys() != witnesses.keys():
+        raise DataError("Home Focus Settings and notification owners differ")
+    for owner, digest in witnesses.items():
+        _, _, _, records = snapshots[owner]
+        _require_active_focus_notice(records, digest)
+
+
+def _require_active_focus_notice(records: list[dict], digest: str) -> None:
+    if len(records) != 1 or not isinstance(records[0], dict) or set(records[0]) != RECORD_FIELDS:
+        raise DataError("expected one Home Focus readiness notification")
+    row = records[0]
+    value = row["id"]
+    if (type(value) is not list or len(value) != 16
+            or not all(type(byte) is int and 0 <= byte <= 255 for byte in value)
+            or not any(value) or hashlib.sha256(bytes(value)).hexdigest() != digest):
+        raise DataError("the saved Home Focus notice differs from the committed notice")
+    if (row["source_identity"] != "nagi.identity" or row["source_reference"] != "nagi.identity"
+            or row["source_kind"] != "system_service" or row["lifecycle"] != "active"
+            or row["read_state"] != "unread" or row["delivery"] != "immediate"
+            or row["expires_at"] is not None):
+        raise DataError("unexpected saved Home Focus readiness state")
+
+
+def observe_development_boot(data: PinnedNotificationData, digest: str, *, boot: int) -> _Observation:
+    """Join the private guest witness with the only synthetic Profile reservation."""
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise DataError("invalid notification guest witness")
+    ((scope, revision, generation, records),) = _development_snapshots(data, 1).values()
+    if len(records) != boot:
         raise DataError("unexpected number of Identity readiness notifications")
     matching = []
-    other = []
+    other_ready_ids = set()
     ids = set()
     for row in records:
         if (not isinstance(row, dict) or set(row) != RECORD_FIELDS
@@ -255,19 +337,29 @@ def observe_development_boot(data: PinnedNotificationData, digest: str, *, reboo
         ids.add(notice)
         if hashlib.sha256(notice).hexdigest() == digest:
             matching.append(notice)
-        else:
-            other.append((row["lifecycle"], row["read_state"]))
-    if (len(matching) != 1 or other != ([("active", "unread")] if reboot else [])):
+        elif (row["lifecycle"], row["read_state"]) == ("active", "unread"):
+            other_ready_ids.add(notice)
+    if len(matching) != 1 or len(other_ready_ids) != boot - 1:
         raise DataError("the readiness notification records do not match the witness")
-    return _record_observation(data, scope, matching[0], revision, generation, records)
+    observation = _record_observation(data, scope, matching[0], revision, generation, records)
+    if boot == 1 and observation.state != ("active", "read"):
+        raise DataError("the initial boot must leave the notification active and read")
+    return replace(observation, other_ready_ids=frozenset(other_ready_ids))
+
+
+def _same_owner(before: _Observation, after: _Observation) -> bool:
+    return (
+        after.data_pin is before.data_pin
+        and after.scope == before.scope
+        and after.notification_id == before.notification_id
+        and after.stable_fields == before.stable_fields
+    )
 
 
 def verify_development_reboot(before: _Observation, after: _Observation) -> dict:
     """Verify the same notice and two expected writes on the second authenticated boot."""
     before.data_pin.verify()
-    if (after.data_pin is not before.data_pin or after.scope != before.scope
-            or after.notification_id != before.notification_id
-            or after.stable_fields != before.stable_fields):
+    if not _same_owner(before, after):
         raise DataError("notification did not come from the same Data, Profile and reservation")
     # On boot two, READY publishes a new unread notice and the probe then
     # queries and dismisses the matching old read notice.
@@ -277,19 +369,25 @@ def verify_development_reboot(before: _Observation, after: _Observation) -> dict
     return {"same_owner": True, "read_after_reboot": True, "dismissal_saved": True}
 
 
+def verify_dismissal_reboot(first: _Observation, second: _Observation, third: _Observation) -> dict:
+    """Require a third boot that retained the original dismissal without another mutation."""
+    observed = verify_development_reboot(first, second)
+    if not _same_owner(second, third):
+        raise DataError("notification did not come from the same Data, Profile and reservation")
+    # The third boot reads the prior dismissal. Only its new READY notice is written.
+    if (third.state != second.state or third.revision != second.revision + 1
+            or third.generation != second.generation + 1
+            or not second.other_ready_ids < third.other_ready_ids
+            or len(third.other_ready_ids) != len(second.other_ready_ids) + 1):
+        raise DataError("unexpected dismissal readback or READY write after reboot")
+    return {**observed, "dismissed_after_reboot": True}
+
+
 def verify_reboot(before: _Observation, reopened: _Observation, dismissed: _Observation) -> dict:
     """Return publishable observations only after checking private identity and state."""
     before.data_pin.verify()
 
-    def same_owner(other: _Observation) -> bool:
-        return (
-            other.data_pin is before.data_pin
-            and other.scope == before.scope
-            and other.notification_id == before.notification_id
-            and other.stable_fields == before.stable_fields
-        )
-
-    if not all(map(same_owner, (reopened, dismissed))):
+    if not (_same_owner(before, reopened) and _same_owner(before, dismissed)):
         raise DataError("notification did not come from the same Data, Profile and reservation")
     if (before.state != ("active", "read") or reopened.state != before.state
             or (reopened.revision, reopened.generation) != (before.revision, before.generation)

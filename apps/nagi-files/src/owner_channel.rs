@@ -5,7 +5,10 @@ use std::io::{self, Read, Write};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 mod dispatch;
-pub use dispatch::{dispatch, dispatch_search, dispatch_with_check};
+pub use dispatch::{
+    dispatch, dispatch_search, dispatch_search_with_index_hints, dispatch_with_check,
+    dispatch_with_directory_identity,
+};
 
 use crate::{
     EntryAvailability, EntryKind, FileEntry, FileName, ListingCursor, Location, ResourceId,
@@ -19,6 +22,9 @@ pub const MAX_REPLY: usize = 5 * 1024 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Consume the exact one-shot handoff on this child connection. There is
+    /// deliberately no client-supplied path or ID.
+    OpenHomeItem,
     List {
         directory: String,
         trash: bool,
@@ -79,6 +85,15 @@ pub struct Reference {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    HomeFileOpened {
+        name: String,
+        contents: Vec<u8>,
+    },
+    HomeFolderOpened {
+        directory: String,
+        entries: Vec<Entry>,
+        has_next: bool,
+    },
     Listed {
         entries: Vec<Entry>,
         has_previous: bool,

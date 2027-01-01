@@ -151,7 +151,7 @@ pub fn run_surface_with_workspace(
 ) -> Result<RunEnd, SurfaceClientError> {
     let (client, ready) = SurfaceClient::from_inherited_stream(stream, APP_IDENTIFIER)?;
     let (mut frames, mut input, _cancel) = client.into_split()?;
-    let mut screen = Screen::new(ready.max_width, ready.max_height);
+    let mut screen = Screen::for_surface(ready.max_width, ready.max_height);
     let mut terminal = start_terminal(locale, root);
     let mut translator = InputTranslator::new();
     let mut queued = VecDeque::new();

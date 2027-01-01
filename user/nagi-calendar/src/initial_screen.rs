@@ -670,13 +670,13 @@ pub(super) fn event_editor_view(
 
     // Lay out from the bottom: hint, then a line kept free for the error, then
     // the fields in what remains, so none of them can cover another.
-    let hint_lines = wrap_hint(
-        text(locale, "calendar.edit_text_hint"),
-        i32::from(width) - 16,
-    );
+    let hint_width = i32::from(width) - 16;
+    let mut hint_lines = wrap_hint(text(locale, "calendar.edit_text_hint"), hint_width);
+    // An individual shortcut can still be wider than the available line.
+    hint_lines.retain(|line| text_width(line) <= hint_width);
     let line_pitch = GLYPH_HEIGHT + 2;
     let bottom = i32::from(height);
-    let hint_y = bottom - 14 - (hint_lines.len() as i32 - 1) * line_pitch;
+    let hint_y = bottom - 14 - hint_lines.len().saturating_sub(1) as i32 * line_pitch;
     let error_above_hint = hint_y - GLYPH_HEIGHT - 4;
     let error_at_bottom = bottom - 14;
     let bottom_without_hint = if error.is_some() {
@@ -687,15 +687,16 @@ pub(super) fn event_editor_view(
     // The Desktop may assign any nonzero size. Where one field does not fit,
     // leave out the hint, then the title, then the error.
     let field_fits = |top: i32, limit: i32| top + EDITOR_BOX_HEIGHT <= limit;
-    let (show_title, show_hint, error_y, fields_bottom) = if field_fits(20, error_above_hint - 2) {
-        (true, true, Some(error_above_hint), error_above_hint - 2)
-    } else if field_fits(20, bottom_without_hint) {
-        (true, false, Some(error_at_bottom), bottom_without_hint)
-    } else if field_fits(0, bottom_without_hint) {
-        (false, false, Some(error_at_bottom), bottom_without_hint)
-    } else {
-        (false, false, None, bottom)
-    };
+    let (show_title, show_hint, error_y, fields_bottom) =
+        if !hint_lines.is_empty() && field_fits(20, error_above_hint - 2) {
+            (true, true, Some(error_above_hint), error_above_hint - 2)
+        } else if field_fits(20, bottom_without_hint) {
+            (true, false, Some(error_at_bottom), bottom_without_hint)
+        } else if field_fits(0, bottom_without_hint) {
+            (false, false, Some(error_at_bottom), bottom_without_hint)
+        } else {
+            (false, false, None, bottom)
+        };
     if error == Some(EditorError::DiscardAsked) {
         let question = text(locale, EditorError::DiscardAsked.message().as_str());
         let beside_field = error_y.is_some() && 12 + text_width(question) <= i32::from(width);
@@ -719,7 +720,8 @@ pub(super) fn event_editor_view(
         }
     }
     if show_title {
-        canvas.text(8, 8, text(locale, title), rgba(ColorRole::TextPrimary));
+        let title = fitting_start(text(locale, title), i32::from(width) - 16);
+        canvas.text(8, 8, title, rgba(ColorRole::TextPrimary));
     }
 
     let form = editor_form(editor, error);
@@ -738,7 +740,9 @@ pub(super) fn event_editor_view(
     let first = (editor.focused() + 1).saturating_sub(visible);
 
     let box_width = i32::from(width).saturating_sub(16);
-    let value_width = 8 + box_width - 4 - EDITOR_VALUE_X;
+    let field_right = 8 + box_width - 4;
+    let label_width = field_right.min(EDITOR_VALUE_X) - 12;
+    let value_width = field_right - EDITOR_VALUE_X;
     let mut pointer_fields = Vec::new();
     for (row, (field, value)) in form
         .fields
@@ -767,16 +771,17 @@ pub(super) fn event_editor_view(
             );
         }
         let label = text(locale, field.control.name.as_str());
+        let shown_label = fitting_start(label, label_width);
         if error != Some(EditorError::DiscardAsked)
             && box_y + EDITOR_BOX_HEIGHT <= fields_bottom
-            && text_width(label) + 4 <= box_width
+            && shown_label == label
         {
             pointer_fields.push((
                 first + row,
                 AgendaCanvasRect::new(8, box_y, box_width, EDITOR_BOX_HEIGHT),
             ));
         }
-        canvas.text(12, box_y + 6, label, rgba(ColorRole::TextSecondary));
+        canvas.text(12, box_y + 6, shown_label, rgba(ColorRole::TextSecondary));
         // Keep the place where typing goes in view while focused, with some of
         // the text after it.
         let shown = if focused {
@@ -809,13 +814,15 @@ pub(super) fn event_editor_view(
             rgba(ColorRole::TextPrimary),
         );
     }
-    if let (Some(error), Some(error_y)) = (&form.error, error_y) {
-        canvas.text(
-            12,
-            error_y,
-            text(locale, error.name.as_str()),
-            rgba(ColorRole::TextSecondary),
-        );
+    if let (Some(alert), Some(error_y)) = (&form.error, error_y) {
+        let message = text(locale, alert.name.as_str());
+        // The discard question already has its own full-text layout.
+        let message = if error == Some(EditorError::DiscardAsked) {
+            message
+        } else {
+            fitting_start(message, i32::from(width) - 24)
+        };
+        canvas.text(12, error_y, message, rgba(ColorRole::TextSecondary));
     }
     for (line, hint) in hint_lines.iter().enumerate().filter(|_| show_hint) {
         canvas.text(
@@ -1023,7 +1030,7 @@ pub(super) fn event_detail(
         canvas.text(
             8,
             8,
-            text(locale, screen.name.as_str()),
+            fitting_start(text(locale, screen.name.as_str()), hint_width),
             rgba(ColorRole::TextPrimary),
         );
     }
@@ -1048,11 +1055,13 @@ pub(super) fn event_detail(
         for (row, line) in lines.iter().take(1 + extra).enumerate() {
             let readable = if row == extra && lines.len() > 1 + extra {
                 let start = fitting_start(line, body_width - text_width("..."));
-                canvas.text(12, y, &format!("{start}..."), rgba(role));
+                let abbreviated = format!("{start}...");
+                canvas.text(12, y, fitting_start(&abbreviated, body_width), rgba(role));
                 start
             } else {
-                canvas.text(12, y, line, rgba(role));
-                fitting_start(line, body_width)
+                let readable = fitting_start(line, body_width);
+                canvas.text(12, y, readable, rgba(role));
+                readable
             };
             names_event |= index == 0 && !readable.trim().is_empty();
             y += line_pitch;
@@ -1064,7 +1073,7 @@ pub(super) fn event_detail(
             canvas.text(
                 8,
                 hint_y + row as i32 * line_pitch,
-                line,
+                fitting_start(line, hint_width),
                 rgba(ColorRole::TextSecondary),
             );
         }
@@ -1102,6 +1111,8 @@ fn scrolled_detail(
     scroll: usize,
 ) -> usize {
     let (width, height) = (i32::from(canvas.width), i32::from(canvas.height));
+    let hint_width = width - 16;
+    let body_width = width - 24;
     // Each line with its color and the space above it.
     let rows: Vec<(&str, ColorRole, i32)> = blocks
         .iter()
@@ -1158,7 +1169,7 @@ fn scrolled_detail(
     // Place the hint below at least one line, without its margins if needed.
     let with_hint = |scrolls: bool| {
         let screen = detail_screen(DetailMode::Read, scrolls);
-        let hint = detail_hint_lines(&screen, locale, width - 16);
+        let hint = detail_hint_lines(&screen, locale, hint_width);
         let hint_height = hint.len() as i32 * DETAIL_LINE_PITCH;
         let (hint_y, bottom) = [
             (height - hint_height - 7, height - hint_height - 10),
@@ -1183,18 +1194,18 @@ fn scrolled_detail(
     };
 
     if layout.show_name {
-        let name = text(locale, layout.screen.name.as_str());
+        let name = fitting_start(text(locale, layout.screen.name.as_str()), hint_width);
         canvas.text(8, 8, name, rgba(ColorRole::TextPrimary));
     }
     let first = scroll.min(layout.max_scroll);
     for (y, value, role) in placed(first, layout.top, layout.bottom) {
-        canvas.text(12, y, value, rgba(role));
+        canvas.text(12, y, fitting_start(value, body_width), rgba(role));
     }
     for (row, line) in layout.hint.iter().enumerate() {
         canvas.text(
             8,
             layout.hint_y + row as i32 * DETAIL_LINE_PITCH,
-            line,
+            fitting_start(line, hint_width),
             rgba(ColorRole::TextSecondary),
         );
     }

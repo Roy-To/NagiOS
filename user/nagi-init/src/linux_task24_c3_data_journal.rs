@@ -1,6 +1,8 @@
 //! Task24-only adapter from the verified development Data root to C3's
 //! service-scoped durable journal path.
 
+#[cfg(any(nagi_dev_ab_identity, test))]
+use super::linux_mount_prerequisites::development_ab_selection::{JournalMode, JournalSelection};
 use crate::profile_volume_notes_owner::{BootVolumeInput, SelectedDataRoot};
 use crate::task24_c3_journal_bootstrap_contract::{
     c3_first_provision_marker_bytes, has_only_known_data_journal_entries,
@@ -146,9 +148,122 @@ impl Task24C3DataJournalDirectory {
         let filesystem_uuid = data.verified_filesystem_uuid()?.to_owned();
         let marker_bytes = product_data_journal_bootstrap_bytes(service_id, &filesystem_uuid)
             .ok_or_else(|| invalid_marker("verified product Data bootstrap identity is invalid"))?;
-        let root = data.selected_data_root()?;
-        let (directory, state, allow_genesis) =
-            open_or_begin_product_bootstrap(&root, service_id, &marker_bytes)?;
+        Self::open_product_scope(data.selected_data_root()?, service_id, marker_bytes, true)
+    }
+
+    /// Reuse the owner and marker protocol inside a private development attempt directory.
+    #[cfg(any(nagi_dev_ab_identity, test))]
+    pub(super) fn open_development_ab(
+        data: &BootVolumeInput,
+        service_id: &str,
+        selection: &JournalSelection,
+    ) -> io::Result<Self> {
+        let (accounts, snapshots) = data.verified_identity_paths()?;
+        let name = selection.directory_name();
+        let path = Path::new(&name);
+        if !identity_paths_avoid_data_journal(accounts, snapshots)
+            || accounts.starts_with(path)
+            || snapshots.starts_with(path)
+        {
+            return Err(invalid_marker(
+                "verified C1 path overlaps the C3 trial reservation",
+            ));
+        }
+        let mut marker_bytes =
+            product_data_journal_bootstrap_bytes(service_id, data.verified_filesystem_uuid()?)
+                .ok_or_else(|| invalid_marker("invalid development C3 bootstrap identity"))?;
+        marker_bytes.extend_from_slice(name.as_bytes());
+        marker_bytes.push(b'\n');
+        let trial = selection.mode == JournalMode::Trial;
+        let data_root = data.selected_data_root()?;
+        if trial {
+            match mkdirat(data_root.as_fd(), name.as_str(), Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            data_root.sync_all()?;
+        }
+        let attempt_root = data_root.retain_identity_snapshot_directory(path)?;
+        if attempt_root.metadata()?.mode() & 0o7777 != 0o700 {
+            return Err(invalid_marker(
+                "development C3 attempt directory must be private mode 0700",
+            ));
+        }
+        let root = SelectedDataRoot::from_selected_volume(attempt_root)?;
+        let root_fd = root.as_fd();
+        if trial
+            && path_exists_at(root_fd, DATA_JOURNAL_DIRECTORY)?
+            && !path_exists_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME)?
+            && !path_exists_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME)?
+        {
+            return Err(invalid_marker(
+                "development C3 journal is missing its attempt marker",
+            ));
+        }
+        Self::open_product_scope(root, service_id, marker_bytes, trial)
+    }
+
+    /// C1 and C3 must reopen together under the selected trial. The C1
+    /// account verifier still uses the account path signed for the Data root.
+    #[cfg(any(nagi_dev_ab_identity, test))]
+    pub(super) fn open_development_c1_store(
+        &self,
+        mode: &JournalMode,
+    ) -> io::Result<nagi_identity_session::LinuxIdentitySnapshotStore> {
+        use nagi_identity_session::LinuxIdentitySnapshotStore;
+
+        let root = &self
+            .product_bootstrap
+            .as_ref()
+            .ok_or_else(|| invalid_marker("development Identity attempt root is missing"))?
+            .data_root;
+        const SNAPSHOTS: &str = "c1-snapshots";
+        if *mode == JournalMode::Trial {
+            match mkdirat(root.as_fd(), SNAPSHOTS, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            root.sync_all()?;
+        }
+        let directory = root.retain_identity_snapshot_directory(Path::new(SNAPSHOTS))?;
+        let store = match mode {
+            JournalMode::Trial => LinuxIdentitySnapshotStore::open(directory),
+            JournalMode::Confirmed => LinuxIdentitySnapshotStore::reopen_recovery_store(directory),
+        };
+        store.map_err(|error| io::Error::other(format!("development C1 store rejected: {error:?}")))
+    }
+
+    fn open_product_scope(
+        root: SelectedDataRoot,
+        service_id: &str,
+        marker_bytes: Vec<u8>,
+        allow_bootstrap: bool,
+    ) -> io::Result<Self> {
+        let (directory, state, allow_genesis) = if allow_bootstrap {
+            open_or_begin_product_bootstrap(&root, service_id, &marker_bytes)?
+        } else {
+            let root_fd = root.as_fd();
+            let marker =
+                open_private_marker_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME)?
+                    .ok_or_else(|| {
+                        invalid_marker("confirmed development C3 bootstrap marker is missing")
+                    })?;
+            if read_bounded(&marker, marker_bytes.len())? != marker_bytes
+                || path_exists_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME)?
+                || path_exists_at(root_fd, PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_STAGING_NAME)?
+                || path_exists_at(
+                    root_fd,
+                    PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_STAGING_NAME,
+                )?
+            {
+                return Err(invalid_marker(
+                    "confirmed development C3 bootstrap marker is invalid",
+                ));
+            }
+            let directory = open_product_journal_directory(&root)?;
+            validate_product_journal_entries(&directory, false, true)?;
+            (directory, ProductBootstrapState::Initialized, false)
+        };
         let journal_path = PathBuf::from(format!(
             "/proc/self/fd/{}/{}",
             directory.as_raw_fd(),
@@ -979,6 +1094,129 @@ mod tests {
             .latest_durable_normal_exit_scope_snapshot()
             .expect("read reopened genesis history")
             .is_none());
+    }
+
+    #[test]
+    fn development_ab_uses_only_the_selected_journal_and_confirmation_cannot_bootstrap() {
+        use super::super::linux_init_c3_system_service_owner::LinuxC3SystemServiceSlotOwner;
+        use super::super::linux_mount_prerequisites::development_ab_selection::{
+            read_for_system, JournalMode,
+        };
+
+        let service_id = "nagi.identity.fixture.initial";
+        let directory = TestDirectory::new();
+        assert_eq!(unsafe { libc::geteuid() }, 0, "fixture requires PID-1 root");
+        let data = product_boot_volume(&directory);
+        let a = Task24C3DataJournalDirectory::open_product(&data, service_id).unwrap();
+        let (_, signed_snapshots) = data.verified_identity_paths().unwrap();
+        fs::create_dir_all(directory.path().join(signed_snapshots)).unwrap();
+        let a_marker = directory
+            .path()
+            .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME);
+        let a_marker_before = fs::read(&a_marker).unwrap();
+
+        let digest = "a".repeat(64);
+        let select = |mode, attempt| {
+            let descriptor = format!(
+                "nagi-development-ab 1\nsystem-sha256={digest}\njournal-attempt={attempt}\nmode={mode}\n"
+            );
+            read_for_system(descriptor.as_bytes(), &digest).unwrap()
+        };
+        let attempt = "d938c13a-620d-4bf3-9871-56c4c1fa377d";
+        let trial = select("trial", attempt);
+        let confirmed = select("confirmed", attempt);
+        let foreign = select("confirmed", "e938c13a-620d-4bf3-9871-56c4c1fa377d");
+        let scope = directory.path().join(trial.directory_name());
+        assert!(
+            Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &confirmed)
+                .is_err()
+        );
+        assert!(!scope.exists());
+
+        let b =
+            Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &trial).unwrap();
+        assert_ne!(a.journal_path(), b.journal_path());
+        assert!(
+            Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &confirmed)
+                .is_err()
+        );
+        let owner = LinuxC3SystemServiceSlotOwner::new_with_product_first_provision(
+            service_id,
+            b.journal_path(),
+            b.product_first_provision_authorization().unwrap(),
+        )
+        .unwrap();
+        b.finish_product_bootstrap_after_journal_open().unwrap();
+        assert!(b
+            .open_development_c1_store(&JournalMode::Confirmed)
+            .is_err());
+        let trial_snapshots = scope.join("c1-snapshots");
+        assert!(!trial_snapshots.exists());
+        drop(b.open_development_c1_store(&JournalMode::Trial).unwrap());
+        assert!(trial_snapshots.is_dir());
+        assert!(b
+            .open_development_c1_store(&JournalMode::Confirmed)
+            .is_err());
+        assert_eq!(
+            fs::read_dir(directory.path().join(signed_snapshots))
+                .unwrap()
+                .count(),
+            0,
+            "trial C1 must never open the shared snapshot store",
+        );
+        drop(owner);
+        drop(b);
+
+        let reopened =
+            Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &confirmed)
+                .unwrap();
+        assert!(reopened.product_first_provision_authorization().is_none());
+        assert!(reopened
+            .open_development_c1_store(&JournalMode::Confirmed)
+            .is_err());
+        LinuxC3SystemServiceSlotOwner::new_with_product_journal_open(
+            service_id,
+            reopened.journal_path(),
+            reopened.product_journal_open_authorization().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            Task24C3DataJournalDirectory::open_development_ab(&data, service_id, &foreign).is_err()
+        );
+        let foreign_scope = directory.path().join(foreign.directory_name());
+        assert!(!foreign_scope.exists());
+
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&foreign_scope)
+            .unwrap();
+        let foreign_journal = foreign_scope.join(DATA_JOURNAL_DIRECTORY);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&foreign_journal)
+            .unwrap();
+        for name in [DATA_JOURNAL_FILE, DATA_JOURNAL_LOCK_FILE] {
+            fs::copy(
+                scope.join(DATA_JOURNAL_DIRECTORY).join(name),
+                foreign_journal.join(name),
+            )
+            .unwrap();
+        }
+        let foreign_trial = select("trial", "e938c13a-620d-4bf3-9871-56c4c1fa377d");
+        assert!(Task24C3DataJournalDirectory::open_development_ab(
+            &data,
+            service_id,
+            &foreign_trial
+        )
+        .is_err());
+        assert!(!foreign_scope
+            .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_PENDING_NAME)
+            .exists());
+        assert!(!foreign_scope
+            .join(PRODUCT_DATA_JOURNAL_BOOTSTRAP_COMPLETE_NAME)
+            .exists());
+        assert_eq!(fs::read(a_marker).unwrap(), a_marker_before);
     }
 
     #[cfg(target_os = "linux")]

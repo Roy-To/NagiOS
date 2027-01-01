@@ -244,6 +244,25 @@ where
         })
     }
 
+    #[cfg(all(linux_task24_owner_co_location, feature = "desktop-login"))]
+    pub(super) fn request_permission_policy(
+        &mut self,
+        lease: SessionLease,
+        owners: &mut crate::profile_volume_notes_owner::AppStorageOwners,
+        admission: &C1SystemServiceRuntimeAdmission<'_>,
+    ) -> Result<
+        crate::profile_volume_notes_owner::AuthorizedPermissionPolicy,
+        crate::profile_volume_notes_owner::ProfileVolumeNotesOwnerError,
+    > {
+        self.with_attached_profile_session(lease, admission, |issued, identity, revalidation| {
+            owners.issue_permission_policy_for_attached_session(
+                issued.caller(),
+                &identity,
+                revalidation,
+            )
+        })
+    }
+
     #[cfg(feature = "linux-notification-owner")]
     #[allow(dead_code)]
     pub(super) fn request_notification_snapshot(

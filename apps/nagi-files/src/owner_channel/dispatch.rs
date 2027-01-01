@@ -1,7 +1,8 @@
 use super::{parse_id, Entry, PageCursor, Reference, Reply, Request};
 use crate::{
-    Actor, CapabilityAuthorizer, FileEntry, FileName, FilesError, FilesErrorKind,
-    FilesSearchProvider, FilesService, FilesystemProvider, ListingDirection, Location, OperationKind,
+    Actor, CapabilityAuthorizer, DurableResourceId, FileEntry, FileName, FilesError,
+    FilesErrorKind, FilesSearchProvider, FilesService, FilesystemProvider, ListingDirection,
+    Location, OperationKind,
 };
 use std::io;
 
@@ -21,9 +22,21 @@ pub fn dispatch_with_check<P: FilesystemProvider, A: CapabilityAuthorizer>(
     request: Request,
     check_active: &mut dyn FnMut() -> io::Result<()>,
 ) -> Reply {
+    dispatch_with_directory_identity(service, request, None, check_active)
+}
+
+/// Keep listings for the Home selection tied to the Files owner's identity.
+/// The binding comes from the owner, independent of the client request.
+pub fn dispatch_with_directory_identity<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+    directory_identity: Option<(&Location, DurableResourceId)>,
+    check_active: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
     let mut check_files =
         || check_active().map_err(|_| crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
-    dispatch_checked(service, request, &mut check_files).unwrap_or(Reply::Rejected)
+    dispatch_checked(service, request, directory_identity, &mut check_files)
+        .unwrap_or(Reply::Rejected)
 }
 
 /// Search is dispatched separately so callers must supply a live grant check
@@ -33,16 +46,28 @@ pub fn dispatch_search<P: FilesystemProvider, A: CapabilityAuthorizer>(
     query: &str,
     check_grants: &mut dyn FnMut() -> io::Result<()>,
 ) -> Reply {
+    dispatch_search_with_index_hints(service, query, &|_| None, check_grants)
+}
+
+/// Use verified owner IDs only as metadata lookup hints. The live traversal
+/// still determines the complete result, including new or moved entries.
+pub fn dispatch_search_with_index_hints<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    query: &str,
+    index_hint: &dyn Fn(&Location) -> Option<DurableResourceId>,
+    check_grants: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
     let mut check =
         || check_grants().map_err(|_| FilesError::new(FilesErrorKind::ProviderUnavailable));
-    if query.len() > super::MAX_SEARCH_QUERY_BYTES || check().is_err() {
+    if query.len() > super::MAX_SEARCH_QUERY_BYTES || query.trim().is_empty() || check().is_err() {
         return Reply::Rejected;
     }
-    let Ok(records) = FilesSearchProvider::default().search_cancellable(
+    let Ok(records) = FilesSearchProvider::default().search_with_index_hints(
         service,
         &Location::root(),
         query,
         crate::backend::DIRECTORY_PAGE_SIZE,
+        index_hint,
         &mut check,
     ) else {
         return Reply::Rejected;
@@ -69,10 +94,12 @@ pub fn dispatch_search<P: FilesystemProvider, A: CapabilityAuthorizer>(
 fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
     service: &mut FilesService<P, A>,
     request: Request,
+    directory_identity: Option<(&Location, DurableResourceId)>,
     check_active: &mut dyn FnMut() -> Result<(), crate::FilesError>,
 ) -> Option<Reply> {
     let actor = Actor::App;
     Some(match request {
+        Request::OpenHomeItem => Reply::Rejected,
         Request::List {
             directory,
             trash: false,
@@ -80,14 +107,25 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
             before,
         } => {
             let (cursor, direction) = listing_position(after, before)?;
-            let page = service
-                .list_page_cancellable(
-                    &Location::parse(&directory).ok()?,
+            let directory = Location::parse(&directory).ok()?;
+            let page = match directory_identity {
+                Some((selected, id)) if *selected == directory => {
+                    service.list_durable_directory_page(
+                        &directory,
+                        id,
+                        cursor.as_ref(),
+                        direction,
+                        check_active,
+                    )
+                }
+                _ => service.list_page_cancellable(
+                    &directory,
                     cursor.as_ref(),
                     direction,
                     check_active,
-                )
-                .ok()?;
+                ),
+            }
+            .ok()?;
             Reply::Listed {
                 entries: page.entries.into_iter().map(Entry::from).collect(),
                 has_previous: page.has_previous,
@@ -318,6 +356,41 @@ mod tests {
     }
 
     #[test]
+    fn bound_directory_list_requires_durable_identity_support() {
+        let selected = Location::parse("projects").unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider.insert_folder(&selected).unwrap();
+        provider
+            .insert_file(&Location::parse("projects/plan.txt").unwrap(), b"")
+            .unwrap();
+        let grants = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let mut files = FilesService::new(provider, grants);
+        let list = || Request::List {
+            directory: selected.as_str().to_owned(),
+            trash: false,
+            after: Some(PageCursor {
+                folder: false,
+                name: "agenda.txt".into(),
+            }),
+            before: None,
+        };
+
+        assert!(matches!(dispatch(&mut files, list()), Reply::Listed { .. }));
+        assert!(matches!(
+            dispatch_with_directory_identity(
+                &mut files,
+                list(),
+                Some((&selected, DurableResourceId(1))),
+                &mut || Ok(()),
+            ),
+            Reply::Rejected
+        ));
+    }
+
+    #[test]
     fn search_requires_a_live_grant_and_omits_denied_matches_in_a_wide_directory() {
         let mut provider = InMemoryProvider::new();
         for index in 0..crate::backend::DIRECTORY_PAGE_SIZE {
@@ -363,6 +436,31 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, entry.id.to_string());
         assert_eq!(entries[0].name, "visible-report");
+
+        let hint = DurableResourceId::from_owner_id("00000000000000000000000000000051").unwrap();
+        let Reply::SearchResults { entries } = dispatch_search_with_index_hints(
+            &mut files,
+            query,
+            &|_| Some(hint),
+            &mut || Ok(()),
+        ) else {
+            panic!("the live search must recover from an unsupported index hint");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, entry.id.to_string());
+        assert_eq!(entries[0].name, "visible-report");
+    }
+
+    #[test]
+    fn blank_search_is_rejected_before_consent_is_requested() {
+        let mut files =
+            FilesService::new(InMemoryProvider::new(), CapabilitySet::from_grants([]));
+        for query in ["", "  ", "　", "\t　\n"] {
+            let reply = dispatch_search(&mut files, query, &mut || {
+                panic!("a blank search must not reach the consent callback")
+            });
+            assert!(matches!(reply, Reply::Rejected));
+        }
     }
 
     #[test]

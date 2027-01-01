@@ -23,6 +23,8 @@ const EXIT_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in super::super) enum Destination {
     App(String),
+    #[cfg(feature = "linux-files-app")]
+    FilesItem(super::super::files_owner::HomeSelection),
     #[cfg(feature = "linux-notes-app")]
     Note(ObjectId),
 }
@@ -80,7 +82,7 @@ pub(crate) struct Choice<App> {
     changed: Condvar,
 }
 
-impl<App: Copy> Choice<App> {
+impl<App: Clone> Choice<App> {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new((0, State::Idle)),
@@ -151,15 +153,15 @@ impl<App: Copy> Choice<App> {
     /// leaves nothing to send.
     pub(crate) fn begin_delivery(&self, now: Instant, answer_limit: Duration) -> bool {
         let mut state = self.lock();
-        let State::Approved { app, at } = state.1 else {
+        let State::Approved { app, at } = &state.1 else {
             return false;
         };
-        if now >= at + BEGIN_LIMIT {
+        if now >= *at + BEGIN_LIMIT {
             state.1 = State::Dropped;
             return false;
         }
         state.1 = State::Delivering {
-            app,
+            app: app.clone(),
             deadline: now + answer_limit + DELIVERY_GRACE,
         };
         true
@@ -169,9 +171,12 @@ impl<App: Copy> Choice<App> {
     /// or the last deadline can still make the choice unusable.
     pub(crate) fn answer_written(&self, written: Instant) {
         let mut state = self.lock();
-        if let State::Delivering { app, deadline } = state.1 {
-            state.1 = if written < deadline {
-                State::Accepted { app, written }
+        if let State::Delivering { app, deadline } = &state.1 {
+            state.1 = if written < *deadline {
+                State::Accepted {
+                    app: app.clone(),
+                    written,
+                }
             } else {
                 State::Dropped
             };

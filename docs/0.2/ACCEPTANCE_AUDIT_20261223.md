@@ -21,6 +21,8 @@
 | ない | 実装も試験も見つからない。 |
 | 推測 | 判定に自信がない。読んだ範囲での見立てで、確認が要る。 |
 
+「対象外」は決定で 0.2 の受入範囲から外れた項目です。「ある」の件数には含めません。
+
 「試験ファイルがある」と「試験を実行して通った」は分けて書きます。「ある」の行には、根拠の試験と実行記録（2章の記号、例: [CI]）か、承認の文書（M00.04）を書きます。「一部」「ない」の行の「根拠」は試験ファイルの場所を示すもので、実行の記号がない限り、実行して通ったことを意味しません。
 
 ### 前提として押さえておくこと
@@ -63,8 +65,9 @@
 | 判定 | 項目数 |
 | --- | --- |
 | ある | 76 |
-| 一部 | 104 |
-| ない | 23 |
+| 一部 | 108 |
+| ない | 18 |
+| 対象外 | 1 |
 | 合計 | 203 |
 
 「推測」と書いた項目は 8 件で、上の数に含まれます。「ある」のうち 38 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
@@ -225,7 +228,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M12.01 | ある | `user/nagi-package`、`user/nagi-init-package-provider` の `parses_real_package_bytes_and_rejects_duplicate_or_missing_manifest_fields`（実行: CI） | なし |
 | M12.02 | ある（Host のみ） | `tools/nagi-pkg/tests/manifest_diagnostics.rs` の `one_public_manifest_entry_rejects_invalid_id_version_and_capability` が同じ公開 manifest の不正 ID・版・capability を拒否し、`tools/nagi-installer/tests/metadata_contract.rs` の `sdk_adapter_preserves_the_manifest_rejection_reason` が SDK 投影でも拒否理由を保つ。7/7、14/14（実行: H） | なし（Host のみ） |
 | M12.03 | ある | `rejects_duplicate_single_fields_duplicate_surfaces_and_missing_fields`、`tools/nagi-installer` の `duplicate_capabilities_in_prior_and_target_are_rejected_before_recovery_writes`（実行: CI） | なし |
-| M12.04 | 一部 | #1257 の Host 結合試験は公開 SDK 型を導入側へ渡し、同じ署名済み世代から Home の一覧と起動参照を取得する。#1396 は SDK・CLI・Installer の版成分を同じ u64 範囲にそろえ、範囲外を同じ理由で拒否する。実 main `434912cc` と同じ対象ソースで SDK 68件・Package Provider 15件が成功 | 現製品は XAPP v1 の署名済み投影を使用する。言語別表示・intent・状態互換性など、投影にない項目には同じ署名済み世代に結び付いた信頼済みの SDK manifest 入力が必要。Installer・Home・Supervisor への変換と全入口の拒否理由を確認する |
+| M12.04 | 一部 | #1257 の Host 結合試験は公開 SDK 型を導入側へ渡し、同じ署名済み世代から Home の一覧と起動参照を取得する。#1396 は SDK・CLI・Installer の版成分を同じ u64 範囲にそろえ、範囲外を同じ理由で拒否する。実 main `434912cc` と同じ対象ソースで SDK 68件・Package Provider 15件が成功 | 0.2 の製品経路は XAPP v1 の署名済み投影を使用する。投影外の項目は [0.2 の既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md#known-limits-of-the-development-evidence) として確定。#1477 では同じ不正 SDK manifest を SDK・Installer・Package Provider が同じ理由で拒否し、再読込後も未登録であることを Ubuntu Host で確認した。製品での全 SDK 項目の伝達は 0.2 対象外 |
 | M12.05 | ない | `user/nagi-package/src/lib.rs` の `accepts_v01_xapp_without_rewriting_the_signed_bytes` と `rejects_an_unknown_xapp_format_even_when_signed_by_the_fixture_key` が、0.1.1 の XAPP v1 を書き換えずに受け入れ、未知形式を拒否する Host 対照（3/3、実行: H）。ただし 0.1 形式から 0.2 への移行そのものではない | 案: 0.2 でも XAPP v1 を維持し、形式移行は設けない。製品のパッケージ受入は別途確認する |
 
 ### M13 App Supervisor と背景ジョブ
@@ -296,7 +299,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M18.01 | ある | `user/nagi-history` の `delegated_revisions_are_filtered_by_actor_not_requester_or_viewer` ほか（実行: CI） | なし（Host のみ） |
 | M18.02 | ある | `committed_aborted_and_partial_transactions_have_distinct_states`（実行: 手元、CI） | なし（Host のみ） |
-| M18.03 | 一部 | `crates/nagi-wayback` の改ざん検出の試験。#1279 の `reopening_the_two_slot_archive_reads_the_latest_confirmed_activity` はファイルを使う Host fixture を開き直し、最新の確定世代と Activity を照合（[固定 Ubuntu Host、成功](https://github.com/Roy-To/NagiOS/actions/runs/51971795537)） | Linux 製品の Activity が再起動後も残ることを確かめる |
+| M18.03 | 一部 | `crates/nagi-wayback` の改ざん検出の試験。#1279 の `reopening_the_two_slot_archive_reads_the_latest_confirmed_activity` はファイルを使う Host fixture を開き直し、最新の確定世代と Activity を照合（[固定 Ubuntu Host、成功](https://github.com/Roy-To/NagiOS/actions/runs/51971795537)）。[英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53073503516/artifacts/18375016104)（固定 `82340aa9`、attempt 1）で、同じ合成 Data の2回の起動に同じ Activity イベントが残り、再起動後にその項目から編集済みの Notes を開いた。両起動の System/Data を照合し、6項目が成功した | 正式なリリース候補で、再起動後に同じ Activity 項目から同じ対象を開けることを確かめる |
 | M18.04 | ある | `user/nagi-history/src/activity.rs` の `redacts_sensitive_metadata_and_never_copies_payload_bytes`、`crates/nagi-wayback/src/tests.rs` の `sensitive_metadata_cannot_store_raw_values_and_payload_state_is_explicit`（実行: CI、手元） | なし（Host のみ） |
 | M18.05 | 一部 | `checkpoint_record_references_backend_state_and_queries_by_workspace_time_and_object` | 実際の提供者で保存と復元 |
 | M18.06 | 一部 | `interrupted_in_place_restore_recovers_the_pre_attempt_workspace` | 実際の提供者での確認 |
@@ -334,11 +337,11 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
 | M21.01 | 一部 | Ubuntu Host で checkout 外の Cargo プロジェクトが公開 Rust SDK だけを直接依存にしてネイティブの見本をビルド。[#1458 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52422746263)（`f3ea2481`） では公開手順の外部実行と、独立した作業領域から生成した NAPP・XAPP のバイト一致も確認 | 0.2 で配布する SDK の固定版でも外部ビルドを確認する |
-| M21.02 | ない | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700)（`75597435`） で、試験鍵で署名した公開 SDK サンプルを使用。不正な署名を拒否し、在庫を再オープンして未導入を確認。正規導入後は Package Provider から読み戻した署名済みパッケージと同じ実行バイトを Host Installer から別プロセスで起動 | 署名つきパッケージを Linux 製品の経路で検証・導入し、監督による起動を確認する |
-| M21.03 | ない（推測） | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700)（`75597435`） で、署名済みの起動宣言に対し、宣言と同意がある権限は許可、未宣言は拒否、終了後の旧セッションの許可は失効と Host の `LaunchRegistry` が判断 | 製品の起動と IPC を通じ、見本アプリが受け取る実効権限と拒否時に処理が実行されないことを確認する |
+| M21.02 | 一部 | [#1461 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427872700) では不正署名を拒否し、在庫を再オープンして未導入を確認。[固定 main `d33cc2cf` の Linux 開発イメージ](https://github.com/Roy-To/NagiOS/actions/runs/52789269248) では、署名済み見本を導入し、監督から起動して終了を確認した。同じ実行ファイルと導入世代を、停止後の Data から読み戻した | 正式配布候補のパッケージ導入・監督起動を確認する |
+| M21.03 | 一部 | [#1591 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52797226231) で、未宣言権限の拒否、一回許可の終了時失効、次回起動での同意の取り直し、同意要求を閉じた後の再要求を確認。[Linux 開発起動票](https://github.com/Roy-To/NagiOS/actions/runs/52789269248/artifacts/18256069478) は実子起動中の未宣言権限拒否と終了後の起動登録の消滅を記録 | 製品の同意画面と IPC を通じ、宣言済みの権限が同意後にだけ使え、拒否時は操作が実行されないことを確認する |
 | M21.04 | ある | `sdk/rust` の `manifest_contract_rejects_incompatible_sdk_major_version`（実行: CI） | なし |
 | M21.05 | ある（Host のみ） | [#1458 の固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52422746263)（`f3ea2481`） で `sdk/tests/check_application.py` が生成物3点のバイト一致を検査。外部 C・Rust の共通 `application@1` fixture、Rust の IPC エラーのコードとローカライズキーを含む4件を確認。実行時の workflow は `a7b5ae40` の main に同じ内容で取込済み | なし（Host のみ） |
-| M21.06 | ない | 同じ Ubuntu Host で、見本が intent の未宣言を拒否し、明示した宣言で受理し、異なる版を拒否することを確認 | 製品の IPC で intent を配送し、宣言がある場合とない場合をそれぞれ確認する |
+| M21.06 | 一部（Host のみ） | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52797226231) で、公開 SDK の見本が宣言済み intent を受理し、未宣言なら起動時の引数に渡さないことを確認。0.2 の署名済み XAPP v1 では intent 宣言が未投影で、製品の intent 配送は未対応 | 製品の intent 配送は [0.2 の既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) に記載 |
 
 ### M22 一人称アプリの共通枠組み
 
@@ -346,7 +349,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M22.01 | 一部 | `tests/first-party-integration`（Files・Notes・Search・Activity・Wayback） | 重複したローカル型が残っていないかの点検 |
 | M22.02 | ある | `tests/first-party-integration`（35 件）（実行: HS） | なし |
-| M22.03 | 一部 | [#1449](https://github.com/Roy-To/NagiOS/pull/1449) のHomeとActivityの製品接続を、[英語の開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52437058789/artifacts/18110401730)（固定 `45dde13f`、attempt 1）で確認。保存済みの編集対象とActivityの対象が一致し、HomeのActivityから比較用と異なる編集済みNotes画面を開いた。固定 `18ffeeac` の関連Hostも9件成功。B5 の開発ゲストでも Home を含む5アプリの入力を確認 | 製品LinuxでFiles/Notes横断検索とWaybackの実アダプタを接続して検証する |
+| M22.03 | 一部 | [#1449](https://github.com/Roy-To/NagiOS/pull/1449) のHomeとActivityの製品接続を、[英語の開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52437058789/artifacts/18110401730)（固定 `45dde13f`、attempt 1）で確認。保存済みの編集対象とActivityの対象が一致し、HomeのActivityから比較用と異なる編集済みNotes画面を開いた。固定 `18ffeeac` の関連Hostも9件成功。B5 の開発ゲストでも Home を含む5アプリの入力を確認。[英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53071170962/artifacts/18374295892)（固定 `6aa042e8`、attempt 1）で、同じ検索語から Files と Notes の対象を表示し、選んだノート・ファイル・フォルダーを開いた。 | 製品Linuxで横断検索とWaybackの実アダプタを検証する |
 | M22.04 | 一部 | `notes_feed_search_activity_and_wayback_with_canonical_ids`、`open_follows_the_file_identity_after_a_rename` | target で ID の一致を通しで確かめる |
 | M22.05 | 一部 | `agent_files_mutation_fails_closed_without_delegation_provenance`。製品収録の5アプリの manifest を `shipped_first_party_manifests_declare_only_explicit_authority` で照合。Files の宣言は `search.query` と `files.search` の2件のみで、`test_files_manifest_grants_only_the_two_search_capabilities` でも確認（Host）。Settings は `product_identity_is_fixed_and_manifest_has_no_broad_grants` も確認 | target で、各アプリの実効権限が宣言内に収まり、宣言外の操作を拒否することを確かめる |
 
@@ -381,7 +384,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M25.01 | ある（Host のみ） | `user/nagi-history` の `activity_view_distinguishes_the_four_required_actor_kinds` が、USER / AGENT / AUTOMATION / SYSTEM に英語・日本語の異なる表示を与える（#1182。実行: L） | なし（Host のみ） |
 | M25.02 | 一部 | `failed_files_operation_is_recorded_as_failure_without_success_wording` | target のアプリでの確認 |
-| M25.03 | ない | target で Activity から資源を開いた記録がない | target での確認 |
+| M25.03 | 一部 | [英語の開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52437058789/artifacts/18110401730)（固定 `45dde13f`、attempt 1）で、Home の Activity から保存済みの編集対象と同じ Notes を開き、対照画面と区別した（4項目成功）。[別の英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53073503516/artifacts/18375016104)（固定 `82340aa9`、attempt 1）で、再起動後にも同じ Activity 項目から編集済み Notes を開いた | 正式なリリース候補で Activity から対象の資源を開けることを確かめる |
 | M25.04 | 一部 | `confirmed_conditional_undo_forwards_each_declared_inverse_exactly_once` | target のアプリでの確認 |
 | M25.05 | 一部 | `action_affordances_never_offer_undo_for_failed_or_irreversible_events` | target のアプリでの確認 |
 | M25.06 | 一部 | Wayback の復元試験（Host） | target で文書を復元する |
@@ -395,11 +398,11 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M26.01 | 一部 | 製品 Home が Desktop owner の登録簿から許可済みアプリを受け取ることを固定 Ubuntu Host で確認。固定 `9a680610` の[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、英日・キーボードとポインターの4通りで、登録済み Notes を同一 Data 再起動後に Home Search から開いた | 複数の登録アプリの一覧と導入・起動可否の変化を製品 Linux で確認する |
 | M26.02 | ある | 起動不可と登録・権限による起動制限を既存Host試験で確認。[#1471取込後の固定Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52439743417/job/162219669347)（`a20b6e39`）で、Desktop ownerが起動を拒否すると理由を表示し、明示Enterの後だけ次の型付き起動要求を送り、受理後に初めて起動成功とすることを確認 | なし（Host のみ）。開発ゲストの登録済みNotes起動はM26.07を参照 |
-| M26.03 | 一部 | 製品 Home は登録アプリと選択可能な Notes の Activity を既存 owner に照会する。実装済みの owner では、一般の検索依頼に対して対象の提供者は利用不可となる。Host の統合環境は `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` を確認 | Linux target で Files と Notes の提供者を照会し、実データを検索する |
+| M26.03 | 一部 | [英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53071170962/artifacts/18374295892)（固定 `6aa042e8`、attempt 1）で、合成 Data の Files と Notes を同じ検索語で照会した。同意前は対象行なし、個別同意後に両方の結果を表示し、各取消し後は他方だけを表示した。サインアウト後に同じ Profile で再ログインすると両方の対象行が消えた。Host は `one_query_finds_a_file_and_a_note_and_opens_the_selected_one` を確認。 [第3起動の英語開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53085051586/artifacts/18378923891)（固定 `2a16c779`、attempt 1）では、停止した合成 Data の複製で検索と再ログインを行い、その複製を再起動した。第3起動の System/Data と10項目を確認し、再起動直後は両方の結果が出ず、Notes と Files で別々に再同意すると両方の結果が戻った。 | 製品Linuxでの横断検索を確認する |
 | M26.04 | 一部 | `home_drops_workspace_and_continuation_metadata_without_visibility_rights` | target での確認 |
 | M26.05 | ある | `a_slow_older_search_does_not_replace_the_newer_rows`（実行: HS） | なし（Host のみ） |
 | M26.06 | ある（Host のみ） | `user/nagi-home-search` の `home_lexical_search_works_when_the_ai_provider_is_disabled` が、AI provider の Unavailable を問題として記録しつつ、Home の字句検索結果を返す。基盤側の同じ対照は M19.06（#1181。実行: L） | なし（Host のみ） |
-| M26.07 | 一部 | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427863814)で Home の選択から Desktop owner へ型付き `OpenApp` が届くことを確認。[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、同一 Data 再起動後に英日・両入力で登録済み Notes を Home Search から開いた | Files/Notes のリソース選択から型付き `OpenObject` が製品 Linux に届くことを確認する |
+| M26.07 | 一部 | [固定 Ubuntu Host](https://github.com/Roy-To/NagiOS/actions/runs/52427863814)で Home の選択から Desktop owner へ型付き `OpenApp` が届くことを確認。[開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/52430550134/artifacts/18107556548)では、同一 Data 再起動後に英日・両入力で登録済み Notes を Home Search から開いた。[英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53071170962/artifacts/18374295892)（固定 `6aa042e8`、attempt 1）で、リソース選択から一致する Notes の表題と本文、Files のプレビュー、フォルダー初ページをそれぞれ表示した。 | Files/Notes のリソース選択と型付き `OpenObject` の配送を製品Linuxで確認する |
 
 ### M27 Albert / Terminal / 中核体験
 
@@ -418,8 +421,8 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M28.01 | ない | 基準負荷での試験がない | 基準負荷（4 vCPU / 8 GiB）での OOM 試験 |
 | M28.02 | ない | 基準負荷での試験がない。長時間の試験（B3）は負荷をかけずに開く時間を測っただけで、Notes を開く時間が 30 回で約2倍に伸びた（#1141） | 負荷中の操作性の測定 |
-| M28.03 | ない | 同上 | 音声の途切れの測定 |
-| M28.04 | ない | 同上 | モデル実行が機械を独占しないことの測定 |
+| M28.03 | 対象外 | 0.2 の対象外（[DEC-133](../product-decisions/DEC-133-audio-0.2-scope.md)） | — |
+| M28.04 | ない | 基準負荷での試験がない | モデル実行が機械を独占しないことの測定 |
 | M28.05 | 一部 | 長時間の試験（B3）で、保存と再起動を 30 回くり返しても、QEMU のメモリ（ホストから見た使用量）の増え方は 1.4% 以下だった（#1141 の表）。この試験は回ごとに QEMU を止めて新しいプロセスで起動し直して測るため、示すのは「Data の中身が増えても、起動ごとのメモリがほとんど増えない」ことだけで、1回の起動の中のメモリやハンドルの漏れの証拠ではない | 1回の長い起動の中でのメモリとハンドルの測定。基準負荷での測定 |
 | M28.06 | 一部 | `crates/nagi-capability` の `committed_revoke_and_explicit_deny_survive_failed_checks_and_reload` に加え、`committed_revoke_and_explicit_deny_survive_a_fresh_host_process` が、revoke と明示 deny を別の Host プロセスへ書き渡して復元後も拒否することを確かめる（#1188。実行: L） | 再起動をまたいだ拒否を target で確かめる |
 | M28.07 | ない | 同上 | 1サービスのクラッシュで他が壊れないことの注入試験 |
@@ -433,7 +436,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 
 | 項目 | 判定 | 根拠 | 残りの作業 |
 | --- | --- | --- | --- |
-| M29.01 | 一部 | 固定 `0ad27496` の `nagi-pkg` と固定 `3363b5ff` の `nagi-init` を Linux x86-64 musl 向けにクロスビルド。同じ絶対パスに順に作った独立 clean checkout と別々の空 Cargo target では、各 ELF が全バイト一致。異なる絶対パスでは差が残った | Linux 製品の固定入力から未署名の出力一式を再現する |
+| M29.01 | 一部 | 固定 `0ad27496` の `nagi-pkg` と固定 `3363b5ff` の `nagi-init` を Linux x86-64 musl 向けにクロスビルド。同じ絶対パスに順に作った独立 clean checkout と別々の空 Cargo target では、各 ELF が全バイト一致。異なる絶対パスでは差が残った。後続の通常 Ubuntu ビルドでは、[main `901a90b2`](https://github.com/Roy-To/NagiOS/actions/runs/52841970477/artifacts/18277669176) と[main `ba2fa32e`](https://github.com/Roy-To/NagiOS/actions/runs/52844171583/artifacts/18278648272) の別々の空 Cargo target で静的な PID 1 ELF をビルドし、5,427,424 バイトと SHA-256 `f066e48511e1d5dd2b17ef82a86e9a7ee23c81491b75aed1683958230a2155ee` が一致。いずれも起動準備の ELF 検査に通り、開発用マーカーは 0 件 | Linux 製品の固定入力から未署名の出力一式を再現する |
 | M29.02 | ある | [Package と SDK の契約版表](PACKAGE_SDK_CONTRACT_VERSIONS.md) に独立した公開契約18件の版と互換条件を記載。固定 `01f33d32` の版表・来歴の Host 検査30件成功 | なし（文書） |
 | M29.03 | ある | [0.2 の参照環境と既知の制限](REFERENCE_ENVIRONMENTS_AND_LIMITATIONS.md) に既存の開発結果と、正式受入に必要な追加証拠を記載（#1401） | なし（文書） |
 | M29.04 | 一部 | 同じ2つの実 ELF に対応する Cargo 依存を独立ビルドの記録で照合し、`tools/legal` で SPDX と NOTICE の候補を各2回生成。CLI は31、PID 1は107の依存名と版の組を含み、それぞれ同一バイト。2つの候補に含まれるレジストリアーカイブは重複を除いて53件で、固定 lock の checksum と一致。固定アーカイブの宣言のうち既存SPDX構文検査を通ったCLI 25件、PID 1 50件を候補に記載し、審査状態とライセンス結論（`NOASSERTION`）を保持。同じ53アーカイブ内のライセンス・通知の参照ファイル123点を実バイトで照合。リンクしたツールチェーンの入力も別台帳で照合。固定 `f94fe25a` の Homeを含む開発構成のアプリ5本、Login、Identity、PID 1の計8 ELFも、実ビルドと依存を照合してSPDXとNOTICEの候補を各2回生成。8 ELFに対応する59アーカイブ（重複除外）を各ビルドの固定 lock と照合し、全アーカイブのライセンス・通知の参照ファイル138点のSHA-256を記録。固定アーカイブの宣言のうち既存SPDX構文検査を通った56件を候補へ反映し、ライセンス結論は全件 `NOASSERTION` のまま | 固定リリース全体の同梱物を照合し、ライセンスの未判定を解消する |

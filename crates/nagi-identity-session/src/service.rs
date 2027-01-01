@@ -14791,6 +14791,71 @@ mod durable_store_failure_tests {
     }
 
     #[test]
+    fn local_ai_queue_inserts_the_exact_lease_and_refuses_starts_after_logout() {
+        use crate::{LocalAiAdmissionError, LocalAiRequestSession};
+        use std::sync::{mpsc::sync_channel, Arc};
+
+        let directory = DurableTestDirectory::new();
+        let caller = TestCaller::new("local-ai-queue");
+        let mut issuer = service(&directory, TestClock::at(100));
+        issuer.recover(&caller).unwrap();
+        let (user, profile) = issuer
+            .create_local_user(
+                &caller,
+                LocalUserMetadata::new("AI test owner").unwrap(),
+                ProfileMetadata::new("Home", Some("en-US".into())).unwrap(),
+            )
+            .unwrap();
+        let session = issuer
+            .login_local(
+                &caller,
+                user,
+                profile,
+                None,
+                IdempotencyKey::new("local-ai-queue").unwrap(),
+            )
+            .unwrap();
+        let context = issuer.interactive_session(&caller).unwrap();
+        let original = Arc::new(context.revalidation_handle().unwrap());
+        let different_handle = Arc::new(context.revalidation_handle().unwrap());
+        drop(context);
+
+        let (sender, receiver) = sync_channel(1);
+        assert!(LocalAiRequestSession::admit_request(&original, |binding| {
+            sender.try_send(binding)
+        })
+        .is_ok());
+        assert!(matches!(
+            LocalAiRequestSession::admit_request(&original, |binding| sender.try_send(binding)),
+            Err(LocalAiAdmissionError::Broker(
+                std::sync::mpsc::TrySendError::Full(_)
+            ))
+        ));
+
+        let binding = receiver.try_recv().unwrap();
+        let (start, started) = sync_channel(1);
+        assert_eq!(
+            binding.admit_spawn(&different_handle, || start.try_send(())),
+            Err(LocalAiAdmissionError::Session(ResolutionError::Denied))
+        );
+        assert!(started.try_recv().is_err());
+        assert_eq!(
+            issuer.end_session(&caller, &session),
+            Ok(EndSessionResult::Ended)
+        );
+        assert!(matches!(
+            binding.admit_spawn(&original, || start.try_send(())),
+            Err(LocalAiAdmissionError::Session(_))
+        ));
+        assert!(matches!(
+            LocalAiRequestSession::admit_request(&original, |binding| sender.try_send(binding)),
+            Err(LocalAiAdmissionError::Session(_))
+        ));
+        assert!(started.try_recv().is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn issuer_shutdown_drains_multiple_live_effects_before_durable_recovery() {
         let directory = DurableTestDirectory::new();
         let callers = [
@@ -15514,9 +15579,8 @@ mod durable_store_failure_tests {
             .any(|session| matches!(session.lifecycle, SessionLifecycle::Active)));
     }
 
-    /// A start can be cancelled before its terminal write reached Data, or after
-    /// it did with the result unknown. A later boot then asks again for the same
-    /// operation, and it must end exactly once (#1119).
+    /// Retry the same prior-boot closure after an uncertain write on either
+    /// side of the rename. Only the durable readback decides what to resume.
     #[cfg(all(feature = "system-service-recovery-contract", target_arch = "x86_64"))]
     #[test]
     fn a_prior_boot_terminal_is_settled_once_across_cancelled_starts() {
@@ -15546,46 +15610,81 @@ mod durable_store_failure_tests {
             ),
         };
 
-        // Launch 48 was cancelled before C1 wrote anything, so 49 finds the
-        // operation active. 49 is cancelled after the write, so 50 finds it
-        // settled and must get the same answer.
-        for generation in [49, 50] {
+        use nagi_system_service_recovery_contract::RecoveryClientError;
+
+        for (generation, fault, expected_phase) in [
+            (
+                48,
+                DurableStoreFault::PartialWrite,
+                old_record.phase.clone(),
+            ),
+            (49, DurableStoreFault::AfterRename, settled.clone()),
+        ] {
             let principal = verified_test_principal(generation);
             let scope = TestRecoveryScope::new(generation, &principal);
             let store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
             let (mut identity, _events) =
                 crate::c1_linux_boot_identity_service_from_store(store, &principal);
+            identity.store.set_fault_for_test(fault);
             let mut gate = ConfirmedPriorLaunchC3GateFixture::prior_boot_clear(
                 &scope,
                 &previous_scope,
                 [0x11; 16],
                 [generation as u8; 16],
             );
-            let _receipt = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
+            let result = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
                 &mut identity,
                 &principal,
             )
-            .reconcile_previous_boot_terminal(&scope, &mut gate)
-            .unwrap();
+            .reconcile_previous_boot_terminal(&scope, &mut gate);
+            assert_eq!(result, Err(RecoveryClientError::OutcomeUnknown));
+            assert!(!identity.issuer.alive.load(Ordering::Acquire));
             assert_eq!(gate.callbacks, 1);
-            assert_eq!(
-                gate.observed_claim.unwrap().operation_id().get(),
-                old_record.operation_id.get()
-            );
+            let claim = gate.observed_claim.unwrap();
+            assert_eq!(claim.operation_id().get(), old_record.operation_id.get());
+            assert_eq!(claim.binding_digest(), old_record.binding.digest_bytes());
             drop(identity);
-            let record = LinuxIdentitySnapshotStore::open(directory.open())
-                .unwrap()
-                .recovery_journal_record()
-                .unwrap()
-                .unwrap();
+            let reopened = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+            let record = reopened.recovery_journal_record().unwrap().unwrap();
             assert_eq!(record.operation_id, old_record.operation_id);
             assert_eq!(record.binding, old_record.binding);
-            assert_eq!(record.phase, settled, "launch {generation}");
+            assert_eq!(record.phase, expected_phase, "launch {generation}");
+            assert_eq!(
+                reopened.recovery_quarantined().unwrap(),
+                generation == 48,
+                "launch {generation}"
+            );
         }
 
         let principal = verified_test_principal(50);
         let scope = TestRecoveryScope::new(50, &principal);
         let store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+        let (mut identity, _events) =
+            crate::c1_linux_boot_identity_service_from_store(store, &principal);
+        let mut gate = ConfirmedPriorLaunchC3GateFixture::prior_boot_clear(
+            &scope,
+            &previous_scope,
+            [0x11; 16],
+            [50; 16],
+        );
+        let mut adapter = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
+            &mut identity,
+            &principal,
+        );
+        let receipt = adapter
+            .reconcile_previous_boot_terminal(&scope, &mut gate)
+            .unwrap();
+        adapter
+            .consume_previous_launch_terminal_receipt(receipt)
+            .unwrap();
+        drop(identity);
+
+        let store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+        let record = store.recovery_journal_record().unwrap().unwrap();
+        assert_eq!(record.operation_id, old_record.operation_id);
+        assert_eq!(record.binding, old_record.binding);
+        assert_eq!(record.phase, settled);
+        assert!(!store.recovery_quarantined().unwrap());
         let (mut identity, _events) =
             crate::c1_linux_boot_identity_service_from_store(store, &principal);
         let _handoff = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
@@ -15596,7 +15695,7 @@ mod durable_store_failure_tests {
         .unwrap();
         let record = identity.store.recovery_journal_record().unwrap().unwrap();
         assert_eq!(record.phase, RecoveryJournalPhase::RuntimeActive);
-        assert_ne!(record.operation_id, old_record.operation_id);
+        assert!(record.operation_id.get() > old_record.operation_id.get());
     }
 
     #[cfg(all(feature = "system-service-recovery-contract", target_arch = "x86_64"))]

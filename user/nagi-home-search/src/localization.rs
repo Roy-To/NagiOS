@@ -51,6 +51,10 @@ impl LocalizationCatalog {
 
 pub const MESSAGE_KEYS: &[&str] = &[
     "ask.title",
+    "ask.key_open",
+    "ask.key_edit",
+    "ask.key_stop",
+    "ask.busy",
     "ask.question",
     "ask.sample",
     "ask.use_sample",
@@ -171,6 +175,10 @@ pub const MESSAGE_KEYS: &[&str] = &[
 fn english(key: &str) -> Option<&'static str> {
     Some(match key {
         "ask.title" => "Ask Home",
+        "ask.key_open" => "Q Ask AI",
+        "ask.key_edit" => "Enter ask · ↑↓ read · Esc back",
+        "ask.key_stop" => "Esc stop",
+        "ask.busy" => "AI is already answering.",
         "ask.question" => "Your question",
         "ask.sample" => "What can Home help with?",
         "ask.use_sample" => "Use example question",
@@ -293,6 +301,10 @@ fn english(key: &str) -> Option<&'static str> {
 fn japanese(key: &str) -> Option<&'static str> {
     Some(match key {
         "ask.title" => "Home に質問",
+        "ask.key_open" => "Q AI に質問",
+        "ask.key_edit" => "Enter 送信 · ↑↓ 読む · Esc 戻る",
+        "ask.key_stop" => "Esc 停止",
+        "ask.busy" => "AI は回答中です。",
         "ask.question" => "質問",
         "ask.sample" => "Home では何ができますか？",
         "ask.use_sample" => "例の質問を使う",
@@ -310,7 +322,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "ask.answer" => "回答例：Home でアプリを開き、ファイルやメモを検索できます。",
         "home.title" => "ホーム",
         "home.subtitle" => "前回の作業を続けましょう。",
-        "home.search_placeholder" => "アプリ、ファイル、ノート、履歴、アクションを検索",
+        "home.search_placeholder" => "アプリ、ファイル、メモ、履歴、アクションを検索",
         "home.workspace_section" => "現在のワークスペース",
         "home.continue_section" => "続きから",
         "home.apps_section" => "アプリ",
@@ -355,7 +367,7 @@ fn japanese(key: &str) -> Option<&'static str> {
         "search.match_workspace" => "このワークスペースに関連",
         "search.category.apps" => "アプリ",
         "search.category.files" => "ファイル",
-        "search.category.notes" => "ノート",
+        "search.category.notes" => "メモ",
         "search.category.activity" => "アクティビティ",
         "search.category.actions" => "アクション",
         "search.category.workspaces" => "ワークスペース",
@@ -392,8 +404,8 @@ fn japanese(key: &str) -> Option<&'static str> {
         "app.albert.description" => "このプレビューでは Nagi ブラウザーを起動できません。",
         "app.files" => "ファイル",
         "app.files.description" => "Nagi のリソースを参照・整理します。",
-        "app.notes" => "ノート",
-        "app.notes.description" => "ノートを記録し、他の作業と関連付けます。",
+        "app.notes" => "メモ",
+        "app.notes.description" => "メモを記録し、他の作業と関連付けます。",
         "app.settings" => "設定",
         "app.calendar" => "カレンダー",
         "app.terminal" => "Terminal",
@@ -446,6 +458,30 @@ mod tests {
             assert_eq!(catalog.resolve(key, Locale::EnUs), english);
             assert_eq!(catalog.resolve(key, Locale::JaJp), japanese);
         }
+    }
+
+    #[test]
+    fn japanese_home_and_search_use_the_desktop_notes_name() {
+        let catalog = LocalizationCatalog;
+        for (key, expected) in [
+            ("app.notes", "メモ"),
+            (
+                "app.notes.description",
+                "メモを記録し、他の作業と関連付けます。",
+            ),
+            ("search.category.notes", "メモ"),
+            (
+                "home.search_placeholder",
+                "アプリ、ファイル、メモ、履歴、アクションを検索",
+            ),
+        ] {
+            assert_eq!(catalog.resolve(key, Locale::JaJp), expected, "{key}");
+        }
+        assert_eq!(catalog.resolve("app.notes", Locale::EnUs), "Notes");
+        assert_eq!(
+            catalog.resolve("search.category.notes", Locale::EnUs),
+            "Notes"
+        );
     }
 
     #[test]
