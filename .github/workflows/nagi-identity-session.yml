@@ -44,6 +44,7 @@ jobs:
         run: |
           c1_tests=(
             service::durable_store_failure_tests::prior_boot_clear_ends_initial_session_and_recovers_after_power_loss
+            service::durable_store_failure_tests::a_prior_boot_terminal_is_settled_once_across_cancelled_starts
             service::durable_store_failure_tests::previous_launch_terminal_receipt_recovers_pre_session_login_rejection
             service::durable_store_failure_tests::runtime_revocation_stays_revoked_after_logout_retry_and_reopen
             service::durable_store_failure_tests::unknown_previous_boot_terminal_result_preserves_c1_quarantine
