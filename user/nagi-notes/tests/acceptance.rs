@@ -884,6 +884,40 @@ fn search_provider_emits_note_and_block_metadata_without_owning_an_index() {
 }
 
 #[test]
+fn home_title_search_keeps_an_older_exact_japanese_match_within_the_result_limit() {
+    let store = Arc::new(InMemoryNoteStore::new());
+    let app = make_app(
+        store.clone(),
+        Arc::new(RecordingActivity::default()),
+        Duration::from_secs(30),
+    );
+    let exact = app.create_note("にほんご").unwrap();
+    exact.flush().unwrap();
+    let exact_id = exact.note().id;
+    drop(exact);
+
+    let limit = 40;
+    for number in 0..limit {
+        let title = if number % 2 == 0 {
+            format!("にほんごの{number}")
+        } else {
+            format!("おにほんご{number}")
+        };
+        app.create_note(&title).unwrap().flush().unwrap();
+    }
+
+    let provider = NotesSearchProvider::new(store);
+    let rows = provider
+        .search_titles_for_home("　にほんご　", limit, || Ok(()))
+        .unwrap();
+    assert_eq!(rows.len(), limit);
+    assert_eq!(rows[0].object_id, exact_id);
+    assert_eq!(rows[0].title, "にほんご");
+    assert_eq!(rows[1].title, "おにほんご39");
+    assert_eq!(rows[2].title, "にほんごの38");
+}
+
+#[test]
 fn home_title_search_returns_no_rows_after_permission_changes() {
     let store = Arc::new(InMemoryNoteStore::new());
     let app = make_app(
