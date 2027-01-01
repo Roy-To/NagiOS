@@ -45,13 +45,11 @@ pub(super) struct HomeNotesActivity {
 impl HomeNotesActivity {
     pub(super) fn new(
         snapshot: AuthorizedProfileSnapshot,
-        notes: AuthorizedNotesAttachment,
+        notes: Arc<AuthorizedNotesAttachment>,
     ) -> Self {
         Self {
             activity: std::sync::Mutex::new(snapshot),
-            notes: ProfileNotesObjectStore::new(C1NotesObjectAccess {
-                attachment: Arc::new(notes),
-            }),
+            notes: ProfileNotesObjectStore::new(C1NotesObjectAccess { attachment: notes }),
         }
     }
 
@@ -94,6 +92,42 @@ impl HomeNotesActivity {
 
     fn has_live_note(&self, target: ObjectId) -> Result<bool, ()> {
         load_live_note(&self.notes, target).map_err(|_| ())
+    }
+}
+
+#[cfg(feature = "linux-home-app")]
+pub(super) struct HomeNotesSearch {
+    attachment: Arc<AuthorizedNotesAttachment>,
+    provider: nagi_notes::NotesSearchProvider,
+}
+
+#[cfg(feature = "linux-home-app")]
+impl HomeNotesSearch {
+    pub(super) fn new(attachment: Arc<AuthorizedNotesAttachment>) -> Self {
+        let store = ProfileNotesObjectStore::new(C1NotesObjectAccess {
+            attachment: Arc::clone(&attachment),
+        });
+        Self {
+            attachment,
+            provider: nagi_notes::NotesSearchProvider::new(Arc::new(store)),
+        }
+    }
+
+    pub(super) fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        permitted: impl Fn() -> bool,
+    ) -> Result<Vec<nagi_notes::HomeNoteTitle>, StoreError> {
+        self.provider.search_titles_for_home(query, limit, || {
+            permitted()
+                .then_some(())
+                .ok_or(StoreError::SessionGateRejected)
+        })
+    }
+
+    pub(super) fn open(&self, id: ObjectId, permitted: impl Fn() -> bool) -> Option<ObjectId> {
+        (permitted() && has_live_note(&self.attachment, id) && permitted()).then_some(id)
     }
 }
 

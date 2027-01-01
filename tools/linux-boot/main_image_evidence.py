@@ -8,6 +8,7 @@ from boot_acceptance import _init_from_newc
 
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
 PACKAGE_LOGIN_WITNESS = "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN"
+FOCUS_PAINT_MARKER = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256="
 INPUT_ACCEPTANCE_APPS = ("calendar", "files", "home", "notes", "settings")
 INPUT_ACCEPTANCE_PACKAGES = tuple(f"{app}.xapp" for app in INPUT_ACCEPTANCE_APPS)
 REQUIRED_CRITERIA = frozenset(
@@ -86,7 +87,7 @@ def require_identity_lifecycle_report(report, *, paired):
                 raise ValueError("unexpected Identity lifecycle observation")
 
 
-def evidence(bundle, expected_source):
+def evidence(bundle, expected_source, *, home_focus_cycle=False):
     build = json.loads((bundle / "build.json").read_text())
     if not isinstance(build, dict):
         raise ValueError("bundle manifest must be a JSON object")
@@ -102,6 +103,15 @@ def evidence(bundle, expected_source):
     if (has_login_witness != (build.get("package_login_witness") is True)
             or (has_login_witness and build.get("package_bootstrap_interrupt") is not True)):
         raise ValueError("bundle Login witness does not match the package bootstrap mode")
+    has_focus_witness = FOCUS_PAINT_MARKER in init
+    if has_focus_witness != (build.get("home_focus_witness") is True):
+        raise ValueError("bundle Home Focus witness does not match the pinned init")
+    if has_focus_witness and (build.get("home_notification_display") is not True
+                              or build.get("terminal_input") is True
+                              or build.get("notification_reboot") is True):
+        raise ValueError("bundle Home Focus witness requires the Home notification five-app mode")
+    if has_focus_witness != home_focus_cycle:
+        raise ValueError("Home Focus cycle and development witness must be enabled together")
     for name, actual in artifacts.items():
         if build.get(name) != actual:
             raise ValueError(f"bundle digest mismatch: {name}")
@@ -123,9 +133,9 @@ def system_app_packages(bundle):
     }
 
 
-def input_acceptance_preflight(bundle, expected_source):
+def input_acceptance_preflight(bundle, expected_source, *, home_focus_cycle=False):
     """Check the fixed bundle contains the five app files before any guest boot."""
-    identity = evidence(bundle, expected_source)
+    identity = evidence(bundle, expected_source, home_focus_cycle=home_focus_cycle)
     present = system_app_packages(bundle)
     missing = [name for name in INPUT_ACCEPTANCE_PACKAGES if name not in present]
     if missing:

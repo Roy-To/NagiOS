@@ -1933,12 +1933,15 @@ pub fn execute_restore<C: CheckpointWriteStore>(
     }
     match plan.mode {
         RestoreMode::InPlace => {
-            for (index, item) in plan.items().enumerate() {
-                if index < crate::activity::MAX_ACTIVITY_OBJECTS {
-                    event = event
-                        .with_target(item.object_id)
-                        .map_err(RestoreError::Activity)?;
-                }
+            let target_limit = if result == EventResult::Succeeded {
+                MAX_RESTORE_ITEMS
+            } else {
+                crate::activity::MAX_ACTIVITY_OBJECTS
+            };
+            for item in plan.items().take(target_limit) {
+                event = event
+                    .with_target(item.object_id)
+                    .map_err(RestoreError::Activity)?;
             }
         }
         RestoreMode::AsCopy => {
@@ -4915,6 +4918,70 @@ pub mod sandbox {
             assert_eq!(rollback.result(), EventResult::Succeeded);
             assert_eq!(sandbox.current_revision(ObjectId(9)), Some(RevisionId(2)));
             assert_eq!(sandbox.object_bytes(ObjectId(9)), Some(b"after".as_slice()));
+        }
+
+        #[test]
+        fn in_place_restore_indexes_all_eight_targets_in_one_activity_event() {
+            let ids: [ObjectId; MAX_RESTORE_ITEMS] =
+                core::array::from_fn(|index| ObjectId(index as u64 + 1));
+            let mut sandbox = InMemoryRestoreSandbox::new();
+            let mut checkpoints = CheckpointStore::new();
+            let mut activity = ActivityLedger::new();
+            for id in ids {
+                sandbox
+                    .register_object(id, RevisionId(1), b"saved")
+                    .unwrap();
+            }
+            let checkpoint = add_checkpoint(
+                &mut sandbox,
+                &mut checkpoints,
+                &mut activity,
+                &ids,
+                false,
+                1,
+            );
+            for id in ids {
+                sandbox
+                    .update_object(id, RevisionId(2), b"current")
+                    .unwrap();
+            }
+            let plan = build_plan(
+                checkpoints.get(checkpoint).unwrap(),
+                &mut activity,
+                RestoreMode::InPlace,
+                &ids,
+                &ids.map(|id| CurrentObjectRevision::new(id, RevisionId(2))),
+            );
+            let preview = plan.plan_event_id();
+            let outcome = execute_restore(
+                plan.confirm(USER, true).unwrap(),
+                time(13),
+                &AllowRestore,
+                &mut checkpoints,
+                &mut sandbox,
+                &mut activity,
+            )
+            .unwrap();
+
+            assert_eq!(outcome.result(), EventResult::Succeeded);
+            let event = activity.get(outcome.event_id()).unwrap();
+            assert_eq!(event.action(), ActionKind::RestoreApplied);
+            assert_eq!(event.causal_parent(), Some(CausalParent(preview)));
+            assert_eq!(event.checkpoint_after(), Some(checkpoint));
+            assert!(
+                event.targets().eq(ids),
+                "expected all eight restore targets"
+            );
+            for id in ids {
+                assert_eq!(sandbox.object_bytes(id), Some(b"saved".as_slice()));
+                let query = crate::activity::ActivityQuery::default()
+                    .action(ActionKind::RestoreApplied)
+                    .target(id);
+                assert!(activity
+                    .query(query)
+                    .map(|entry| entry.id())
+                    .eq([event.id()]));
+            }
         }
 
         #[test]

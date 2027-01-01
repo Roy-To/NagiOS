@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from main_image_evidence import (
-    BUNDLE_FILES, evidence, input_acceptance_preflight, require_boot_media, require_fixed_guest_identity,
+    BUNDLE_FILES, INPUT_ROUTES, evidence, input_acceptance_preflight, require_boot_media, require_fixed_guest_identity,
     require_guest_check,
     require_identity_lifecycle_report, require_input_acceptance, require_paired_boot_media,
     require_profile_settings,
@@ -16,6 +16,7 @@ from package_inventory_observation import SDK_SAMPLE_PACKAGE, require_inventory_
 ARTIFACTS = {*BUNDLE_FILES, "init"}
 OUTCOMES = ("success", "failed")
 COMMIT_ID = re.compile("[0-9a-f]{40}")
+HOME_SEARCH_SCENARIOS = {"search": "home-search-setup", "control": "home-search-control"}
 
 
 def read(path):
@@ -46,8 +47,39 @@ def package_digests(observation):
 def complete(directory, run, attempt, outcome, build, flows, pins, *,
              include_home=False, package_inventory=False, bootstrap_recovery=False,
              profile_settings=False, notification_reboot=False, home_notification_display=False,
+             home_focus_cycle=False, home_focus_locale=None,
              package_bootstrap_interrupt=False,
-             home_registry_open=False, terminal_input=False, sdk_sample=False):
+             home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None,
+             notification_dismissal_reboot=False, activity_reboot_only=False, pointer_sign_out=False):
+    if pointer_sign_out and (home_search is not None or any((
+            activity_reboot_only, include_home, package_inventory, bootstrap_recovery, profile_settings,
+            notification_reboot, home_notification_display, home_focus_cycle, home_focus_locale,
+            package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
+            notification_dismissal_reboot,
+    ))):
+        raise ValueError("pointer Sign out requires its dedicated development run")
+    if activity_reboot_only and (home_search is not None or any((
+            include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
+            home_notification_display, home_focus_cycle, home_focus_locale, package_bootstrap_interrupt,
+            home_registry_open, terminal_input, sdk_sample, notification_dismissal_reboot,
+    ))):
+        raise ValueError("Notes Activity reboot requires its dedicated development run")
+    if home_focus_cycle and not home_notification_display:
+        raise ValueError("Home Focus cycle requires Home notification display")
+    locales = {"en", "ja"}
+    if home_focus_locale is not None:
+        if not home_focus_cycle or home_focus_locale not in locales:
+            raise ValueError("Home Focus locale requires the Focus cycle and en or ja")
+        if package_inventory or bootstrap_recovery:
+            raise ValueError("single-locale Home Focus cannot include package inventory or recovery")
+        locales = {home_focus_locale}
+    if notification_dismissal_reboot and not notification_reboot:
+        raise ValueError("dismissal readback requires the notification reboot mode")
+    if home_search is not None and (home_search not in HOME_SEARCH_SCENARIOS or any((
+            include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
+            home_notification_display, package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
+    ))):
+        raise ValueError("Home search requires its dedicated development run")
     if terminal_input and any((include_home, package_inventory, bootstrap_recovery,
                                profile_settings, notification_reboot, home_notification_display,
                                package_bootstrap_interrupt, home_registry_open, sdk_sample)):
@@ -87,7 +119,83 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                 for name, value in pins.items())
     )
     success = outcome == "success"
+    if success and home_focus_cycle != (build.get("home_focus_witness") is True):
+        raise ValueError("receipt mode does not match the pinned Home Focus witness")
     identity = {"source": start["source"], "artifacts": pins}
+    if pointer_sign_out:
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {}, "guest_flows": dict.fromkeys(("en", "ja"), False),
+                   "release_accepted": False}
+        if success:
+            from run_main_image_scenarios import pointer_sign_out_public_result
+
+            if not verified or set(flows) != locales:
+                raise ValueError("successful run lacks matching pointer Sign out evidence")
+            reports = {}
+            for locale, result in sorted(flows.items()):
+                if not isinstance(result, dict):
+                    raise ValueError("successful run lacks matching pointer Sign out evidence")
+                public = pointer_sign_out_public_result(start["source"], locale, result)
+                if public["passed"] is not True or public != result:
+                    raise ValueError("successful run lacks matching pointer Sign out evidence")
+                reports[locale] = public
+            receipt.update(scope="development_pointer_sign_out", guest_flows=dict.fromkeys(reports, True),
+                           pointer_sign_out=reports, boot_count=sum(report["boot_count"] for report in reports.values()))
+        write(directory / "completed.json", receipt)
+        return receipt
+    if home_search is not None:
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {}, "guest_flows": {"home-search": False},
+                   "release_accepted": False}
+        if success:
+            from run_main_image_scenarios import HOME_PUBLIC_CHECKS
+
+            result = flows.get("home-search")
+            scenario = HOME_SEARCH_SCENARIOS[home_search]
+            expected = {"scope": "development_guest", "scenario": scenario, "locale": "en",
+                        "source": start["source"], "passed": True, "release_accepted": False}
+            if home_search == "search":
+                expected["after_relogin_media"] = ["system", "data"]
+            keys = {*expected, "checks", "home_manifest_sha256", "kernel_sha256"}
+            if (not verified or set(flows) != {"home-search"} or not isinstance(result, dict)
+                    or set(result) != keys or any(result[key] != value for key, value in expected.items())
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or not isinstance(result["checks"], dict)
+                    or set(result["checks"]) != set(HOME_PUBLIC_CHECKS[scenario])
+                    or any(value is not True for value in result["checks"].values())
+                    or not isinstance(result["home_manifest_sha256"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", result["home_manifest_sha256"])
+                    or result["home_manifest_sha256"] != build.get("home_manifest_sha256")
+                    or result["kernel_sha256"] != pins["kernel.bzImage"]):
+                raise ValueError("successful run lacks matching Home search evidence")
+            receipt.update(scope="development_home_search", guest_flows={"home-search": True}, home_search=result)
+        write(directory / "completed.json", receipt)
+        return receipt
+    if activity_reboot_only:
+        result = flows.get("notes-activity")
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {}, "guest_flows": {"notes-activity": False},
+                   "release_accepted": False}
+        if success:
+            from run_main_image_scenarios import ACTIVITY_PUBLIC_CHECKS, ACTIVITY_REBOOT_CHECKS
+
+            keys = {"scope", "scenario", "locale", "source", "passed", "release_accepted",
+                    "checks", "boot_count", "boot_media", "artifacts"}
+            if (not verified or set(flows) != {"notes-activity"} or not isinstance(result, dict)
+                    or set(result) != keys or result["scope"] != "development_guest"
+                    or result["scenario"] != "notes-activity-reboot" or result["locale"] != "en"
+                    or result["passed"] is not True or result["release_accepted"] is not False
+                    or type(result["boot_count"]) is not int or result["boot_count"] != 2
+                    or not isinstance(result["checks"], dict)
+                    or set(result["checks"]) != set(ACTIVITY_PUBLIC_CHECKS + ACTIVITY_REBOOT_CHECKS)
+                    or any(value is not True for value in result["checks"].values())):
+                raise ValueError("successful run lacks matching Notes Activity reboot evidence")
+            require_fixed_guest_identity(result, identity)
+            require_boot_media(result["boot_media"])
+            receipt.update(scope="development_notes_activity_reboot",
+                           guest_flows={"notes-activity": True}, notes_activity=result)
+        write(directory / "completed.json", receipt)
+        return receipt
     if terminal_input:
         scope = "development_terminal_input"
         result = flows.get("terminal")
@@ -192,30 +300,42 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                    "guest_flows": {"notification": False}, "release_accepted": False}
         if success:
             flags = {"same_owner", "read_after_reboot", "dismissal_saved"}
+            scope = "development_notification_reboot"
+            if notification_dismissal_reboot:
+                flags.add("dismissed_after_reboot")
+                scope = "development_notification_dismissal_reboot"
             expected = {"scope", "passed", "release_accepted", "source", "artifacts", "boot_media", *flags}
             if (not verified or build.get("notification_reboot") is not True
                     or set(flows) != {"notification"} or not isinstance(result, dict)
-                    or set(result) != expected or result["scope"] != "development_notification_reboot"
+                    or set(result) != expected or result["scope"] != scope
                     or result["passed"] is not True or result["release_accepted"] is not False
                     or any(result[flag] is not True for flag in flags)):
                 raise ValueError("successful run lacks matching notification reboot evidence")
             require_fixed_guest_identity(result, identity)
-            require_boot_media(result["boot_media"])
-            receipt.update(scope=result["scope"], guest_flows={"notification": True},
-                           boot_media=result["boot_media"],
+            media = result["boot_media"]
+            if notification_dismissal_reboot:
+                if not isinstance(media, dict) or media.get("dismissal_reboot") != ["system", "data"]:
+                    raise ValueError("expected System and Data boot media on the dismissal reboot")
+                require_boot_media({boot: disks for boot, disks in media.items() if boot != "dismissal_reboot"})
+            else:
+                require_boot_media(media)
+            receipt.update(scope=scope, guest_flows={"notification": True},
+                           boot_media=media,
                            notification_reboot={flag: result[flag] for flag in sorted(flags)})
         write(directory / "completed.json", receipt)
         return receipt
-    if success and (not verified or set(flows) != {"en", "ja"}):
+    if success and (not verified or set(flows) != locales):
         raise ValueError("successful run lacks matching bundle or guest evidence")
 
     require_flow = require_input_acceptance if include_home else require_guest_check
     scope = "development_guest_input" if include_home else "development_guest"
     outcomes = dict.fromkeys(flows, False)
+    if home_focus_locale is not None:
+        outcomes = {home_focus_locale: False}
     if verified:
         for locale, result in flows.items():
             try:
-                if locale not in ("en", "ja") or not isinstance(result, dict) or result.get("locale") != locale:
+                if locale not in locales or not isinstance(result, dict) or result.get("locale") != locale:
                     raise ValueError(f"guest evidence locale mismatch: {locale}")
                 require_flow(result, identity)
                 outcomes[locale] = True
@@ -226,6 +346,10 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                "scope": scope if success else "incomplete",
                "artifacts": pins if verified else {}, "guest_flows": outcomes,
                "release_accepted": False}
+    if home_focus_locale is not None:
+        receipt["home_focus_locale"] = home_focus_locale
+        if success:
+            receipt["scope"] = "development_home_focus_locale"
     if include_home and success:
         receipt["input_observations"] = {locale: result["criteria"] for locale, result in flows.items()}
         reports = {locale: result.get("boot_media") for locale, result in flows.items()}
@@ -285,6 +409,15 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
                or any(value is not True for value in report.values()) for report in observations.values()):
             raise ValueError("expected Home notification display for each locale and input route")
         receipt["home_notification_display"] = observations
+    if success and home_focus_cycle:
+        observations = {}
+        for locale, result in flows.items():
+            report = result.get("home_focus_cycle")
+            if (not isinstance(report, dict) or set(report) != set(INPUT_ROUTES)
+                    or any(value is not True for value in report.values())):
+                raise ValueError("expected Home Focus cycle for each locale and input route")
+            observations[locale] = dict.fromkeys(INPUT_ROUTES, True)
+        receipt["home_focus_cycle"] = observations
     if success and home_registry_open:
         observations = {locale: result.get("home_registry_open") for locale, result in flows.items()}
         if any(not isinstance(report, dict) or set(report) != {"keyboard", "pointer"}
@@ -312,14 +445,21 @@ def main():
     finish.add_argument("--package-bootstrap-recovery", action="store_true")
     finish.add_argument("--profile-settings", action="store_true")
     finish.add_argument("--notification-reboot", action="store_true")
+    finish.add_argument("--notification-dismissal-reboot", action="store_true")
     finish.add_argument("--home-notification-display", action="store_true")
+    finish.add_argument("--home-focus-cycle", action="store_true")
+    finish.add_argument("--home-focus-locale", choices=("en", "ja"))
     finish.add_argument("--package-bootstrap-interrupt", action="store_true")
     finish.add_argument("--home-registry-open", action="store_true")
     finish.add_argument("--sdk-sample", action="store_true")
     finish.add_argument("--terminal-input", action="store_true")
+    finish.add_argument("--home-search", choices=HOME_SEARCH_SCENARIOS)
+    finish.add_argument("--activity-reboot-only", action="store_true")
+    finish.add_argument("--pointer-sign-out", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
+    verify.add_argument("--home-focus-cycle", action="store_true")
     for command in (start, finish):
         command.add_argument("run", type=int)
         command.add_argument("attempt", type=int)
@@ -328,15 +468,17 @@ def main():
     if args.command == "begin":
         begin(args.directory, args.candidate, args.workflow, args.run, args.attempt)
     elif args.command == "verify":
-        print(json.dumps(evidence(args.bundle, args.candidate), sort_keys=True))
+        print(json.dumps(evidence(args.bundle, args.candidate, home_focus_cycle=args.home_focus_cycle),
+                         sort_keys=True))
     else:
         build = {}
         pins = {}
         if args.outcome == "success":
             build = read(args.bundle / "build.json")
             candidate = read(args.directory / "started.json")["source"]
-            verify_bundle = input_acceptance_preflight if args.include_home else evidence
-            pins = verify_bundle(args.bundle, candidate)["artifacts"]
+            verify_bundle = (input_acceptance_preflight
+                             if args.include_home or args.activity_reboot_only else evidence)
+            pins = verify_bundle(args.bundle, candidate, home_focus_cycle=args.home_focus_cycle)["artifacts"]
         flows = {}
         routes = ("en", "ja")
         if args.notification_reboot:
@@ -347,8 +489,14 @@ def main():
             routes = ("sdk-sample",)
         if args.terminal_input:
             routes = ("terminal",)
+        if args.home_search:
+            routes = ("home-search",)
+        if args.activity_reboot_only:
+            routes = ("notes-activity",)
         for locale in routes:
-            result = args.flows / locale / "result.json"
+            public = args.home_search or args.activity_reboot_only or args.pointer_sign_out
+            name = "public-result.json" if public else "result.json"
+            result = args.flows / locale / name
             try:
                 flows[locale] = read(result)
             except FileNotFoundError:
@@ -362,10 +510,13 @@ def main():
                  package_inventory=args.package_inventory,
                  bootstrap_recovery=args.package_bootstrap_recovery,
                  profile_settings=args.profile_settings, notification_reboot=args.notification_reboot,
+                 notification_dismissal_reboot=args.notification_dismissal_reboot,
                  home_notification_display=args.home_notification_display,
+                 home_focus_cycle=args.home_focus_cycle, home_focus_locale=args.home_focus_locale,
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
-                 sdk_sample=args.sdk_sample)
+                 sdk_sample=args.sdk_sample, home_search=args.home_search,
+                 activity_reboot_only=args.activity_reboot_only, pointer_sign_out=args.pointer_sign_out)
         print("Wrote pinned candidate completion receipt.")
 
 

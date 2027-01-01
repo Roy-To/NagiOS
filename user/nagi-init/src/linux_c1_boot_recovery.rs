@@ -130,10 +130,22 @@ impl<'package> AuthenticatedBootService<'package> {
                         "C3 authenticated boot did not retain its verified Identity Data root",
                     ))
                 })?;
-                let (accounts, snapshots) = data
-                    .verified_identity_paths()
-                    .map_err(BootIdentityRecoveryError::Data)?;
-                self.recover_selected_identity_data_inner(catalog, data, snapshots, accounts)
+                let open = || {
+                    #[cfg(nagi_dev_ab_identity)]
+                    {
+                        let (accounts, _) = data.verified_identity_paths()?;
+                        let verifier = data
+                            .selected_data_root()?
+                            .prepare_account_verifier(accounts)?;
+                        Ok((self.open_development_ab_c1_store()?, verifier))
+                    }
+                    #[cfg(not(nagi_dev_ab_identity))]
+                    {
+                        let (accounts, snapshots) = data.verified_identity_paths()?;
+                        open_boot_identity(data, snapshots, accounts)
+                    }
+                };
+                self.recover_selected_identity_data_inner(catalog, data, open)
             },
         )
     }
@@ -146,15 +158,16 @@ impl<'package> AuthenticatedBootService<'package> {
         snapshot_path: &Path,
         account_path: &Path,
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
-        self.recover_selected_identity_data_inner(catalog, data, snapshot_path, account_path)
+        self.recover_selected_identity_data_inner(catalog, data, || {
+            open_boot_identity(data, snapshot_path, account_path)
+        })
     }
 
     fn recover_selected_identity_data_inner<'boot>(
         &'boot self,
         catalog: &VerifiedRecoveryBootCatalog,
         data: &'boot BootVolumeInput,
-        snapshot_path: &Path,
-        account_path: &Path,
+        open: impl Fn() -> io::Result<(LinuxIdentitySnapshotStore, LinuxAccountVerifier)>,
     ) -> Result<SelectedBootIdentityRuntime<'boot, 'package>, BootIdentityRecoveryError> {
         let principal = seal_boot_service_principal(self, catalog)
             .map_err(BootIdentityRecoveryError::Principal)?;
@@ -162,10 +175,7 @@ impl<'package> AuthenticatedBootService<'package> {
             self.lifecycle.previous_identity_terminal.as_ref(),
             self.lifecycle.slot.c3_launch_generation(),
             self.recovery_scope(),
-            || {
-                open_boot_identity(data, snapshot_path, account_path)
-                    .map_err(BootIdentityRecoveryError::Data)
-            },
+            || open().map_err(BootIdentityRecoveryError::Data),
         )?;
         let (mut identity, mut event_reader) =
             c1_linux_boot_identity_service_from_store(store, &principal);
@@ -179,8 +189,7 @@ impl<'package> AuthenticatedBootService<'package> {
                     drop(identity);
                     drop(event_reader);
                     let (retry_store, retry_verifier) =
-                        open_boot_identity(data, snapshot_path, account_path)
-                            .map_err(BootIdentityRecoveryError::Data)?;
+                        open().map_err(BootIdentityRecoveryError::Data)?;
                     verifier = retry_verifier;
                     let (retry_identity, retry_event_reader) =
                         c1_linux_boot_identity_service_from_store(retry_store, &principal);
@@ -205,8 +214,7 @@ impl<'package> AuthenticatedBootService<'package> {
             drop(identity);
             drop(event_reader);
             let (reopened_store, reopened_verifier) =
-                open_boot_identity(data, snapshot_path, account_path)
-                    .map_err(BootIdentityRecoveryError::Data)?;
+                open().map_err(BootIdentityRecoveryError::Data)?;
             verifier = reopened_verifier;
             let (reopened_identity, reopened_event_reader) =
                 c1_linux_boot_identity_service_from_store(reopened_store, &principal);

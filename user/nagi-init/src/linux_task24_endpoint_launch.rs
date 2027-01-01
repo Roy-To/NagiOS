@@ -199,10 +199,23 @@ const RELEASE_SYSTEM_PACKAGES: &[(&str, &[u8])] = &[
         "calendar.xapp",
         include_bytes!("../manifests/org.nagi.calendar.manifest"),
     ),
-    #[cfg(all(nagi_dev_home_input_acceptance, feature = "linux-home-app"))]
+    #[cfg(all(
+        nagi_dev_home_input_acceptance,
+        not(nagi_dev_home_search_acceptance),
+        feature = "linux-home-app"
+    ))]
     (
         "home.xapp",
         include_bytes!("../manifests/org.nagi.home.manifest"),
+    ),
+    #[cfg(all(
+        nagi_dev_home_input_acceptance,
+        nagi_dev_home_search_acceptance,
+        feature = "linux-home-app"
+    ))]
+    (
+        "home.xapp",
+        include_bytes!("../manifests/org.nagi.home.search-dev.manifest"),
     ),
     #[cfg(nagi_dev_sdk_sample)]
     (
@@ -945,6 +958,9 @@ pub(super) fn run_release_login(
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut crate::profile_volume_notes_owner::AppStorageOwners,
     startup_stop: &mut Option<super::linux_startup_stop::StartupStop>,
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
+        &std::sync::Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
 ) -> Result<(), BackendError> {
     use super::linux_owner_registration_console::{
         task24_input::RequestRoute, BootOwnerConsole, UnlockInputOutcome,
@@ -1133,6 +1149,8 @@ pub(super) fn run_release_login(
                         package.owner,
                         blobs,
                         storage,
+                        #[cfg(nagi_dev_local_ai)]
+                        development_model_mount,
                         #[cfg(feature = "linux-notification-owner")]
                         notifications.as_ref(),
                         locale,
@@ -1171,7 +1189,14 @@ pub(super) fn run_release_login(
                                     .is_ok();
                             next_display_retry = Instant::now() + Duration::from_millis(250);
                         }
-                        poll_login_cleanup(&mut lifecycle, &owners)
+                        let login = poll_login_cleanup(&mut lifecycle, &owners);
+                        #[cfg(nagi_dev_local_ai)]
+                        if login == LoginCleanupPoll::Complete
+                            && !super::linux_x86_64_process::poll_local_ai_retired()
+                        {
+                            return LoginCleanupPoll::Pending;
+                        }
+                        login
                     }),
                     LoginCleanupWait::Complete
                 );

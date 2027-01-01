@@ -11,8 +11,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CHECKPOINT_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_CONFIRMATIONS: usize = 1024;
 
+pub(crate) enum SearchEntryReadMode<'a> {
+    Metadata(Option<DurableResourceId>),
+    ExistingIdentity {
+        root: &'a Location,
+        expected: ResourceId,
+    },
+}
+
 type SearchEntryRead<'a> =
-    dyn Fn(&Location, Option<DurableResourceId>) -> Result<FileEntry, FilesError> + 'a;
+    dyn Fn(&Location, SearchEntryReadMode<'_>) -> Result<Option<FileEntry>, FilesError> + 'a;
 
 struct CopyControl<'a> {
     cancellation: &'a CancellationToken,
@@ -235,7 +243,8 @@ where
     }
 
     /// Visits a directory under Enumerate authority. The callback can repeat
-    /// the ordinary Read check for an entry without acquiring another scope.
+    /// the ordinary Read check or read an existing durable ID without
+    /// acquiring another scope.
     pub(crate) fn visit_search_entries(
         &mut self,
         location: &Location,
@@ -245,8 +254,20 @@ where
             service.ensure_available()?;
             service.authorize(CapabilityRight::Enumerate, location)?;
             service.provider.visit_entries(location, &mut |entry| {
-                visit(entry, &|child, hint| {
-                    service.metadata_with_index_hint(child, hint)
+                visit(entry, &|child, mode| match mode {
+                    SearchEntryReadMode::Metadata(hint) => {
+                        service.metadata_with_index_hint(child, hint).map(Some)
+                    }
+                    SearchEntryReadMode::ExistingIdentity { root, expected } => {
+                        service.authorize_search_path(root, child)?;
+                        let entry = service
+                            .provider
+                            .existing_current_durable_resource(child, expected)?;
+                        if entry.as_ref().is_some_and(|(entry, _)| entry.kind == EntryKind::Folder) {
+                            service.authorize(CapabilityRight::Enumerate, child)?;
+                        }
+                        Ok(entry.map(|(entry, _)| entry))
+                    }
                 })
             })
         })
@@ -311,6 +332,21 @@ where
         })
     }
 
+    pub(crate) fn existing_current_durable_resource(
+        &mut self,
+        start: &Location,
+        location: &Location,
+        expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
+        self.with_operation(|service| {
+            service.ensure_available()?;
+            service.authorize_search_path(start, location)?;
+            service
+                .provider
+                .existing_current_durable_resource(location, expected)
+        })
+    }
+
     /// Recheck Read authority and compare an existing durable identity. An
     /// unrelated entry at the supplied location cannot receive an ID here.
     pub fn verify_durable_resource(
@@ -337,6 +373,39 @@ where
             service.ensure_available()?;
             service.authorize_search_path(&Location::root(), location)?;
             service.provider.verify_durable_resource(location, id)
+        })
+    }
+
+    /// Open the first page of an already authorized selection without
+    /// substituting a different directory at the same location.
+    pub fn list_durable_directory(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+        check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.list_durable_directory_page(location, id, None, ListingDirection::First, check_active)
+    }
+
+    /// Every page of a Home selection repeats the scope and identity checks.
+    pub(crate) fn list_durable_directory_page(
+        &mut self,
+        location: &Location,
+        id: DurableResourceId,
+        cursor: Option<&ListingCursor>,
+        direction: ListingDirection,
+        mut check_active: impl FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        self.with_operation(|service| {
+            check_active()?;
+            service.ensure_available()?;
+            service.authorize_search_path(&Location::root(), location)?;
+            service.authorize(CapabilityRight::Enumerate, location)?;
+            let page = service
+                .provider
+                .list_durable_directory_page(location, id, cursor, direction, &mut check_active)?;
+            check_active()?;
+            Ok(page)
         })
     }
 
@@ -818,7 +887,9 @@ where
             .map(|tag| tag.as_str().to_owned())
             .collect::<Vec<_>>();
         normalized.sort();
-        normalized.dedup();
+        if normalized.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(FilesError::new(FilesErrorKind::InvalidName));
+        }
         let mut intent = OperationIntent::new(OperationKind::SetTags, actor);
         intent.source = Some(location.clone());
         intent.affected.push(source.id);

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_prepare import synthetic_static_elf
 from task24_release_gate import (
     EXPECTED_MARKERS,
     DEVELOPMENT_LOGIN_MARKERS,
@@ -14,6 +15,7 @@ from task24_release_gate import (
     GateError,
     check_rustflags,
     cleanup_isolated_target,
+    describe_init_elf,
     prepare_build_paths,
     validate_artifacts,
     validate_marker_counts,
@@ -110,6 +112,33 @@ class Task24ReleaseGateTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(GateError):
                 validate_profile(profile)
 
+    def test_elf_receipt_separates_executable_type_from_prepare_contract(self) -> None:
+        static = synthetic_static_elf()
+        pie = static[:16] + b"\x03\x00" + static[18:]
+        for data, elf_type, accepted in (
+            (static, 2, True),
+            (pie, 3, False),
+            (synthetic_static_elf(dynamic=True), 2, False),
+        ):
+            with self.subTest(elf_type=elf_type, accepted=accepted):
+                self.assertEqual(describe_init_elf(data), {
+                    "type": elf_type,
+                    "prepare_static_elf_accepted": accepted,
+                })
+
+    def test_elf_receipt_preserves_existing_x86_64_elf_check(self) -> None:
+        for data in (b"not an ELF", synthetic_static_elf("aarch64")):
+            with self.subTest(size=len(data)), self.assertRaisesRegex(GateError, "little-endian x86_64 ELF"):
+                describe_init_elf(data)
+
+    def test_release_requires_a_prepare_compatible_init(self) -> None:
+        static = synthetic_static_elf()
+        self.assertTrue(describe_init_elf(static, require_static=True)["prepare_static_elf_accepted"])
+        pie = static[:16] + b"\x03\x00" + static[18:]
+        for data in (pie, synthetic_static_elf(dynamic=True)):
+            with self.subTest(elf_type=data[16]), self.assertRaisesRegex(GateError, "release PID 1"):
+                describe_init_elf(data, require_static=True)
+
     def test_release_profile_checks_every_linked_artifact(self) -> None:
         target = self.root / "isolated"
         target.mkdir()
@@ -133,6 +162,20 @@ class Task24ReleaseGateTests(unittest.TestCase):
         reports[0]["profile"]["opt_level"] = "2"  # type: ignore[index]
         with self.assertRaisesRegex(GateError, "linked release artifact"):
             validate_artifacts(reports, "release", "x86_64-unknown-linux-musl", target)
+
+    def test_linked_artifact_receipt_is_independent_of_cargo_report_order(self) -> None:
+        target = self.root / "isolated"
+        target.mkdir()
+        reports = self.valid_reports(target)
+        target_triple = "x86_64-unknown-linux-musl"
+        _, first_summary, _ = validate_artifacts(reports, "release", target_triple, target)
+        _, second_summary, _ = validate_artifacts(list(reversed(reports)), "release", target_triple, target)
+
+        self.assertEqual(first_summary, second_summary)
+        self.assertEqual(
+            [profile["target"] for profile in first_summary["linked_artifact_profiles"]],
+            ["nagi-init", "serde"],
+        )
 
     def test_artifact_metadata_fails_closed_for_test_profile_and_fresh(self) -> None:
         target = self.root / "isolated"

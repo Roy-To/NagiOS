@@ -47,15 +47,22 @@ use std::time::{Duration, Instant};
 #[cfg(all(linux_dev_terminal_session_end, not(feature = "linux-terminal-app")))]
 compile_error!("linux_dev_terminal_session_end requires linux-terminal-app");
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ApplicationLaunch {
     app: AppId,
     note: Option<nagi_model::ObjectId>,
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    files_item: Option<files_owner::HomeSelection>,
 }
 
 impl ApplicationLaunch {
     fn app(app: AppId) -> Self {
-        Self { app, note: None }
+        Self {
+            app,
+            note: None,
+            #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+            files_item: None,
+        }
     }
 }
 
@@ -187,6 +194,9 @@ pub(super) fn run(
     packages: &PackageServiceSessionOwner<'_>,
     blobs: &dyn InstalledPackageBlobStore,
     storage: &mut AppStorageOwners,
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
+        &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
     #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
     locale: nagi_localization::Locale,
     #[cfg(feature = "linux-files-app")]
@@ -200,7 +210,14 @@ pub(super) fn run(
     let desktop = authority
         .desktop_session(login_lease)
         .map_err(|_| BackendError::IdentityRejected)?;
+    #[cfg(all(nagi_dev_local_ai, not(feature = "linux-home-app")))]
+    let _ = development_model_mount;
     let mut model = ShellModel::new(locale);
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
+    let home_search_consent = Arc::new(home_owner::consent::SearchConsent::default());
     #[cfg(feature = "linux-settings-surface")]
     let mut settings = saved_settings::SessionSettings::new(locale);
     #[cfg(feature = "linux-settings-surface")]
@@ -258,7 +275,7 @@ pub(super) fn run(
         } else {
             ShellAction::Ignored
         };
-        let action = if matches!(pointer_action, ShellAction::Launch(_)) {
+        let action = if matches!(pointer_action, ShellAction::Launch(_) | ShellAction::Logout) {
             pointer_action
         } else {
             let wait = if received_pointer {
@@ -338,6 +355,13 @@ pub(super) fn run(
                             settings.publisher(),
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
+                            #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+                            development_model_mount,
+                            #[cfg(all(
+                                feature = "linux-home-app",
+                                any(feature = "linux-notes-app", feature = "linux-files-app")
+                            ))]
+                            Arc::clone(&home_search_consent),
                             #[cfg(feature = "linux-files-app")]
                             login_child,
                             || {
@@ -458,7 +482,7 @@ fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> Shel
             _ => ShellAction::Ignored,
         };
         match action {
-            ShellAction::Launch(_) => return action,
+            ShellAction::Launch(_) | ShellAction::Logout => return action,
             ShellAction::Redraw => redraw = true,
             _ => {}
         }
@@ -526,6 +550,8 @@ fn run_development_sdk_sample(
         filesystem_policy,
         locale,
         None,
+        false, // open_home_item
+        false, // development_local_ai
         TIMEOUT,
         Duration::from_millis(10),
         || session.check_live().is_err(),
@@ -659,6 +685,14 @@ fn launch(
         ConfirmedSettingsCommit,
     >,
     #[cfg(feature = "linux-home-app")] home_notifications: Option<&dyn HomeNotificationSource>,
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))] development_model_mount: Option<
+        &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
+    >,
+    #[cfg(all(
+        feature = "linux-home-app",
+        any(feature = "linux-notes-app", feature = "linux-files-app")
+    ))]
+    home_search_consent: Arc<home_owner::consent::SearchConsent>,
     #[cfg(feature = "linux-files-app")]
     login_child: &super::linux_task24_endpoint_launch::RetainedLoginChild,
     mut login_live: impl FnMut() -> bool,
@@ -690,10 +724,26 @@ fn launch(
     let mut notes_attachment = None;
     #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
     let mut home_activity = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-notes-app"))]
+    let mut home_notes = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    let mut home_files = None;
     #[cfg(feature = "linux-calendar-app")]
     let mut calendar_snapshot = None;
     #[cfg(feature = "linux-settings-surface")]
     let mut settings_snapshot = None;
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    let home_selection = requested.files_item;
+    #[cfg(not(all(feature = "linux-home-app", feature = "linux-files-app")))]
+    let home_selection: Option<()> = None;
+    let open_home_item = home_selection.is_some();
+    #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
+    if open_home_item
+        && (app != AppId::Files
+            || !home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files))
+    {
+        return Err(BackendError::Revoked.into());
+    }
     let filesystem_policy = match app {
         AppId::Files => {
             #[cfg(feature = "linux-files-app")]
@@ -832,21 +882,27 @@ fn launch(
         }
         #[cfg(feature = "linux-home-app")]
         AppId::Home => {
+            #[cfg(feature = "linux-files-app")]
+            if home_search_consent.allows(nagi_home_owner_channel::SearchTarget::Files) {
+                home_files = authority.request_files_root(login_lease, storage).ok();
+            }
             #[cfg(feature = "linux-notes-app")]
             {
-                home_activity = authority
-                    .request_profile_snapshot(
-                        login_lease,
-                        storage,
-                        crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
-                    )
-                    .ok()
-                    .and_then(|snapshot| {
-                        let (notes, _, _) = authority
-                            .request_notes_attachment(login_lease, storage)
-                            .ok()?;
-                        Some(notes_owner::HomeNotesActivity::new(snapshot, notes))
-                    });
+                if let Ok((notes, _, _)) = authority.request_notes_attachment(login_lease, storage)
+                {
+                    let notes = Arc::new(notes);
+                    home_activity = authority
+                        .request_profile_snapshot(
+                            login_lease,
+                            storage,
+                            crate::profile_volume_notes_owner::ProfileSnapshotKind::Activity,
+                        )
+                        .ok()
+                        .map(|snapshot| {
+                            notes_owner::HomeNotesActivity::new(snapshot, Arc::clone(&notes))
+                        });
+                    home_notes = Some(notes_owner::HomeNotesSearch::new(notes));
+                }
             }
             let session = authority
                 .desktop_session_revalidation(login_lease)
@@ -868,6 +924,10 @@ fn launch(
     worker_session
         .check_live()
         .map_err(|_| BackendError::Revoked)?;
+    #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
+    let development_local_ai = app == AppId::Home && development_model_mount.is_some();
+    #[cfg(not(all(nagi_dev_local_ai, feature = "linux-home-app")))]
+    let development_local_ai = false;
     let handoff = spawn_with_supervisor(
         children,
         &package_security,
@@ -884,6 +944,8 @@ fn launch(
         filesystem_policy,
         locale,
         requested.note,
+        open_home_item,
+        development_local_ai,
         Duration::from_secs(3),
         Duration::from_millis(10),
         || !login_live(),
@@ -1055,7 +1117,15 @@ fn launch(
         Some((root, channel, child, record)) => {
             let consent = Arc::new(files_owner::SearchConsent::new(record));
             files_consent = Some(Arc::clone(&consent));
-            match files_owner::start(root, channel, child, consent, files_delete_tx) {
+            match files_owner::start(
+                root,
+                channel,
+                child,
+                consent,
+                files_delete_tx,
+                #[cfg(feature = "linux-home-app")]
+                home_selection,
+            ) {
                 Ok(broker) => Some(broker),
                 Err(root) => {
                     let mut display_cleared = clear_surface_view(console).is_ok();
@@ -1200,8 +1270,16 @@ fn launch(
                 Arc::clone(&worker_session),
                 channel.into_stream(),
                 child,
+                #[cfg(nagi_dev_local_ai)]
+                development_model_mount.cloned(),
                 #[cfg(feature = "linux-notes-app")]
                 home_activity,
+                #[cfg(feature = "linux-notes-app")]
+                home_notes,
+                #[cfg(feature = "linux-files-app")]
+                home_files,
+                #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+                Arc::clone(&home_search_consent),
             ) {
                 Ok(broker) => (Some(broker), None),
                 Err(owner) => {
@@ -1267,7 +1345,7 @@ fn launch(
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     #[cfg(feature = "linux-files-app")]
-    let files_consent_session = Arc::clone(&worker_session);
+    let confirmation_session = Arc::clone(&worker_session);
     let worker = match worker::start_with_input(server, |start| {
         std::thread::Builder::new()
             .name("nagi-app-surface".into())
@@ -1367,6 +1445,12 @@ fn launch(
     let mut key_input = worker::AppKeyInput::default();
     let mut pointer_pending = VecDeque::new();
     let mut close_deadline = None;
+    #[cfg(all(
+        feature = "linux-home-app",
+        feature = "linux-notes-app",
+        feature = "linux-files-app"
+    ))]
+    let mut pending_home_search_permission = None;
     let mut keyboard_sync_losses = 0u64;
     #[cfg(feature = "linux-home-app")]
     let mut notice = HomeNotification::default();
@@ -1498,13 +1582,30 @@ fn launch(
             |destination| {
                 use home_owner::choice::Destination;
 
-                let (id, note) = match destination {
-                    Destination::App(id) => (id.as_str(), None),
+                let id = match destination {
+                    Destination::App(id) => id.as_str(),
                     #[cfg(feature = "linux-notes-app")]
-                    Destination::Note(target) => ("org.nagi.notes", Some(*target)),
+                    Destination::Note(_) => "org.nagi.notes",
+                    #[cfg(feature = "linux-files-app")]
+                    Destination::FilesItem(_) => "org.nagi.files",
                 };
-                let app = openable(id, home_record.as_ref()?, &package_security, home_manifest?)?;
-                Some(ApplicationLaunch { app, note })
+                let record = home_record.as_ref()?;
+                #[cfg(feature = "linux-files-app")]
+                if matches!(destination, Destination::FilesItem(_))
+                    && !home_owner::grants::launch_may_request_resource_search(record)
+                {
+                    return None;
+                }
+                let app = openable(id, record, &package_security, home_manifest?)?;
+                let mut requested = ApplicationLaunch::app(app);
+                match destination {
+                    Destination::App(_) => {}
+                    #[cfg(feature = "linux-notes-app")]
+                    Destination::Note(target) => requested.note = Some(*target),
+                    #[cfg(feature = "linux-files-app")]
+                    Destination::FilesItem(target) => requested.files_item = Some(target.clone()),
+                }
+                Some(requested)
             },
             show_frame,
             || key_input.flush_with(|key| send_app_key(&input_tx, key)),
@@ -1538,7 +1639,7 @@ fn launch(
                     desktop,
                     locale,
                     pointer,
-                    &files_consent_session,
+                    &confirmation_session,
                     FilesConfirmation::Delete(&label),
                     prompt.deadline,
                     &mut owner_live,
@@ -1572,7 +1673,7 @@ fn launch(
                     desktop,
                     locale,
                     pointer,
-                    &files_consent_session,
+                    &confirmation_session,
                     FilesConfirmation::Search,
                     Instant::now() + Duration::from_secs(30),
                     &mut owner_live,
@@ -1588,7 +1689,7 @@ fn launch(
                 if !allow
                     || !login_live()
                     || consent
-                        .allow_once(&files_consent_session, login_child, &mut surface_live)
+                        .allow_once(&confirmation_session, login_child, &mut surface_live)
                         .is_err()
                 {
                     consent.dismiss();
@@ -1642,6 +1743,12 @@ fn launch(
         // A frame can take longer to paint than several keys take to type.
         // Read everything that queued up meanwhile, or the kernel's bounded
         // buffer overflows and drops it.
+        #[cfg(all(
+            feature = "linux-home-app",
+            feature = "linux-notes-app",
+            feature = "linux-files-app"
+        ))]
+        let mut home_search_prompt = None;
         let batch = key_input.read_batch(
             Duration::from_millis(10),
             |key| escape_closes_application(app, key.code, i32::from(key.pressed)),
@@ -1655,6 +1762,30 @@ fn launch(
                     {
                         worker::KeyRecord::Quiet
                     }
+                    #[cfg(all(
+                        feature = "linux-home-app",
+                        feature = "linux-notes-app",
+                        feature = "linux-files-app"
+                    ))]
+                    DesktopInput::Key(event)
+                        if app == AppId::Home
+                            && matches!(
+                                event.code,
+                                HOME_NOTES_PERMISSION_KEY | HOME_FILES_PERMISSION_KEY
+                            ) =>
+                    {
+                        home_search_prompt = home_search_permission_key(
+                            app,
+                            displayed_frame.is_some(),
+                            event.code,
+                            event.value,
+                        );
+                        if home_search_prompt.is_some() {
+                            worker::KeyRecord::Quiet
+                        } else {
+                            worker::KeyRecord::Other
+                        }
+                    }
                     DesktopInput::Key(event) => app_key_record(
                         app,
                         displayed_frame.is_some(),
@@ -1667,6 +1798,62 @@ fn launch(
                 })
             },
         );
+        #[cfg(all(
+            feature = "linux-home-app",
+            feature = "linux-notes-app",
+            feature = "linux-files-app"
+        ))]
+        if let Some(target) = home_search_prompt {
+            let revoking = home_search_consent.allows(target);
+            if let (Some(frame), Some(record)) = (&displayed_frame, &home_record) {
+                use home_owner::grants::launch_may_request_resource_search;
+
+                if revoking || launch_may_request_resource_search(record) {
+                    let mut owner_live = || login_live() && surface_live();
+                    let decision = observe_files_confirmation(
+                        console,
+                        desktop,
+                        locale,
+                        pointer,
+                        &confirmation_session,
+                        FilesConfirmation::HomeSearch { target, revoking },
+                        Instant::now() + Duration::from_secs(30),
+                        &mut owner_live,
+                    );
+                    key_input.reset_after_sync_loss();
+                    reset_pointer_route(pointer);
+                    match decision {
+                        Ok(true)
+                            if login_live()
+                                && surface_live()
+                                && confirmation_session.check_live().is_ok()
+                                && (revoking || launch_may_request_resource_search(record)) =>
+                        {
+                            // Stop deliveries immediately. The decision itself is recorded
+                            // only after the old broker and displayed surface are gone.
+                            pending_home_search_permission = Some((target, !revoking));
+                            home_choice.cancel();
+                            if let Some(broker) = &home_broker {
+                                broker.stop();
+                            }
+                            break;
+                        }
+                        Ok(_)
+                            if present_frame(
+                                console,
+                                desktop,
+                                frame,
+                                &mut login_live,
+                                &mut surface_live,
+                                home_notifications.map(|source| (&notice, source)),
+                            )
+                            .is_ok() => {}
+                        _ => break,
+                    }
+                }
+            }
+            continue;
+        }
         match batch {
             worker::KeyBatchEnd::Close | worker::KeyBatchEnd::Failed => {
                 close_deadline = Some(Instant::now() + APP_CLOSE_INPUT_DRAIN);
@@ -1813,25 +2000,47 @@ fn launch(
             ),
         );
     }
-    let retired = retire_app(
-        console,
-        &mut display_cleared,
-        children,
-        reaper,
-        server,
-        files_broker,
-        notes_broker,
-        calendar_broker,
-        settings_broker,
-        home_broker,
-    );
-    if !display_cleared {
-        display_cleared = clear_surface_view(console).is_ok();
+    let finish_retirement = || -> Result<_, AppLaunchError> {
+        let retired = retire_app(
+            console,
+            &mut display_cleared,
+            children,
+            reaper,
+            server,
+            files_broker,
+            notes_broker,
+            calendar_broker,
+            settings_broker,
+            home_broker,
+        );
+        if !display_cleared {
+            display_cleared = clear_surface_view(console).is_ok();
+        }
+        if !display_cleared {
+            return Err(AppLaunchError::DisplayUnavailable);
+        }
+        Ok(retired?)
+    };
+    #[cfg(all(
+        feature = "linux-home-app",
+        feature = "linux-notes-app",
+        feature = "linux-files-app"
+    ))]
+    if let Some((target, allow)) = pending_home_search_permission {
+        home_search_consent.change_after_retirement(
+            target,
+            allow,
+            || -> Result<(), AppLaunchError> {
+                finish_retirement()?;
+                if !login_live() || confirmation_session.check_live().is_err() {
+                    return Err(BackendError::Revoked.into());
+                }
+                Ok(())
+            },
+        )?;
+        return Ok(None);
     }
-    if !display_cleared {
-        return Err(AppLaunchError::DisplayUnavailable);
-    }
-    let exit_status = retired?;
+    let exit_status = finish_retirement()?;
     // Home may close its screen with a key still unread, which the surface
     // worker reports as an error. How Home exited decides instead.
     #[cfg(feature = "linux-home-app")]
@@ -1964,6 +2173,43 @@ fn application_surface_is_live(
         Ok(result == 0 && descriptor.revents == 0)
     })
     .unwrap_or(false)
+}
+
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+const HOME_NOTES_PERMISSION_KEY: u16 = 65; // Linux evdev KEY_F7.
+
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+const HOME_FILES_PERMISSION_KEY: u16 = 66; // Linux evdev KEY_F8.
+
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+fn home_search_permission_key(
+    app: AppId,
+    displayed: bool,
+    code: u16,
+    value: i32,
+) -> Option<nagi_home_owner_channel::SearchTarget> {
+    use nagi_home_owner_channel::SearchTarget;
+
+    if app != AppId::Home || !displayed || value != 1 {
+        return None;
+    }
+    match code {
+        HOME_NOTES_PERMISSION_KEY => Some(SearchTarget::Notes),
+        HOME_FILES_PERMISSION_KEY => Some(SearchTarget::Files),
+        _ => None,
+    }
 }
 
 fn app_key_record(app: AppId, displayed: bool, key: worker::AppKey) -> worker::KeyRecord {
@@ -2545,8 +2791,9 @@ fn present_frame(
         &dyn HomeNotificationSource,
     )>,
 ) -> Result<(), BackendError> {
+    let mut _painted_notice = None;
     console.prepare_session_frame(|painter| {
-        paint_application_frame(
+        _painted_notice = paint_application_frame(
             painter,
             frame,
             #[cfg(feature = "linux-home-app")]
@@ -2556,7 +2803,17 @@ fn present_frame(
     // Both the login owner and app surface must remain live before staging
     // and again immediately before the Bochs pan/unblank effect.
     let mut owners_live = || login_live() && surface_live();
-    commit_session_frame(console, desktop, &mut owners_live)
+    commit_session_frame(console, desktop, &mut owners_live)?;
+    #[cfg(all(nagi_dev_home_focus_witness, feature = "linux-home-app"))]
+    if let Some(id) = _painted_notice {
+        use sha2::{Digest, Sha256};
+
+        super::log_pid1_stderr(format_args!(
+            "NAGI_DEV_HOME_FOCUS_PAINT id_sha256={:x}",
+            Sha256::digest(id),
+        ));
+    }
+    Ok(())
 }
 
 fn paint_application_frame(
@@ -2566,7 +2823,7 @@ fn paint_application_frame(
         &HomeNotification,
         &dyn HomeNotificationSource,
     )>,
-) {
+) -> Option<[u8; 16]> {
     let width = usize::from(frame.width);
     painter.fill(
         crate::ui::Rect::new(
@@ -2586,13 +2843,16 @@ fn paint_application_frame(
     }
     #[cfg(feature = "linux-home-app")]
     if let Some((notice, source)) = notice {
-        notice.paint(
-            painter,
-            libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
-            libnagi::SURFACE_WIDTH as u16,
-            source.monotonic_now(),
-        );
+        return notice
+            .paint(
+                painter,
+                libnagi::SURFACE_HEIGHT as u16 - STRIP_HEIGHT,
+                libnagi::SURFACE_WIDTH as u16,
+                source.monotonic_now(),
+            )
+            .map(|id| *id.as_bytes());
     }
+    None
 }
 
 #[cfg(feature = "linux-files-app")]
@@ -2603,6 +2863,15 @@ const FILES_SEARCH_ALLOW: crate::ui::Rect = crate::ui::Rect::new(156, 105, 116, 
 #[cfg(feature = "linux-files-app")]
 enum FilesConfirmation<'a> {
     Search,
+    #[cfg(all(
+        feature = "linux-home-app",
+        feature = "linux-notes-app",
+        feature = "linux-files-app"
+    ))]
+    HomeSearch {
+        target: nagi_home_owner_channel::SearchTarget,
+        revoking: bool,
+    },
     Delete(&'a str),
 }
 
@@ -2624,6 +2893,18 @@ impl FilesConfirmation<'_> {
         match (self, choice) {
             (Self::Search, Choice::Deny) => FILES_SEARCH_DENY,
             (Self::Search, Choice::Confirm) => FILES_SEARCH_ALLOW,
+            #[cfg(all(
+                feature = "linux-home-app",
+                feature = "linux-notes-app",
+                feature = "linux-files-app"
+            ))]
+            (Self::HomeSearch { .. }, Choice::Deny) => FILES_SEARCH_DENY,
+            #[cfg(all(
+                feature = "linux-home-app",
+                feature = "linux-notes-app",
+                feature = "linux-files-app"
+            ))]
+            (Self::HomeSearch { .. }, Choice::Confirm) => FILES_SEARCH_ALLOW,
             (Self::Delete(_), Choice::Deny) => Rect::new(28, 163, 116, 24),
             (Self::Delete(_), Choice::Confirm) => Rect::new(156, 163, 116, 24),
             (_, Choice::Previous | Choice::Next) => unreachable!("single-page confirmation"),
@@ -2683,6 +2964,12 @@ fn observe_files_confirmation(
     }
     let rows = match confirmation {
         FilesConfirmation::Search => Vec::new(),
+        #[cfg(all(
+            feature = "linux-home-app",
+            feature = "linux-notes-app",
+            feature = "linux-files-app"
+        ))]
+        FilesConfirmation::HomeSearch { .. } => Vec::new(),
         FilesConfirmation::Delete(label) => {
             if label.chars().any(char::is_control) {
                 return Ok(false);
@@ -2815,6 +3102,31 @@ fn admit_files_confirmation_input(
     })
 }
 
+#[cfg(all(
+    feature = "linux-home-app",
+    feature = "linux-notes-app",
+    feature = "linux-files-app"
+))]
+fn home_search_permission_lines(
+    target: nagi_home_owner_channel::SearchTarget,
+    revoking: bool,
+) -> [(i32, Option<&'static str>); 4] {
+    use nagi_home_owner_channel::SearchTarget;
+
+    let prompt = match (target, revoking) {
+        (SearchTarget::Files, false) => "consent.home_files.allow_prompt",
+        (SearchTarget::Files, true) => "consent.home_files.revoke_prompt",
+        (SearchTarget::Notes, false) => "consent.home_notes.allow_prompt",
+        (SearchTarget::Notes, true) => "consent.home_notes.revoke_prompt",
+    };
+    [
+        (29, Some("consent.dialog.title")),
+        (49, Some(prompt)),
+        (65, (!revoking).then_some("consent.home_notes.duration")),
+        (81, Some("consent.home_notes.reopen")),
+    ]
+}
+
 #[cfg(feature = "linux-files-app")]
 #[allow(clippy::too_many_arguments)]
 fn render_files_confirmation(
@@ -2864,6 +3176,25 @@ fn render_files_confirmation(
                 }
                 nagi_localization::text(locale, "consent.dialog.allow_once")
             }
+            #[cfg(all(
+                feature = "linux-home-app",
+                feature = "linux-notes-app",
+                feature = "linux-files-app"
+            ))]
+            FilesConfirmation::HomeSearch { target, revoking } => {
+                for (y, key) in home_search_permission_lines(*target, *revoking) {
+                    if let Some(key) = key {
+                        let line = nagi_localization::text(locale, key);
+                        painter.text(28, y, line.as_bytes(), pixel(ColorRole::TextPrimary));
+                    }
+                }
+                let label = if *revoking {
+                    "consent.home_notes.revoke"
+                } else {
+                    "consent.dialog.allow_once"
+                };
+                nagi_localization::text(locale, label)
+            }
             FilesConfirmation::Delete(_) => {
                 let caption = files_label(
                     "files.confirm.permanent_delete",
@@ -2895,6 +3226,14 @@ fn render_files_confirmation(
         for &choice in pages.choices() {
             let bounds = confirmation.button(choice, pages.progress().is_some());
             let label = match choice {
+                #[cfg(all(
+                    feature = "linux-home-app",
+                    feature = "linux-notes-app",
+                    feature = "linux-files-app"
+                ))]
+                Choice::Deny if matches!(confirmation, FilesConfirmation::HomeSearch { .. }) => {
+                    nagi_localization::text(locale, "consent.home_notes.cancel")
+                }
                 Choice::Deny => nagi_localization::text(locale, "consent.dialog.deny"),
                 Choice::Confirm => confirm_label,
                 Choice::Previous => files_label("files.pointer.previous_page", "Prev"),
@@ -2933,6 +3272,37 @@ mod tests {
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
+
+    #[test]
+    fn shell_pointer_report_stops_at_sign_out() {
+        use super::{pointer, shell_pointer_action};
+        use crate::desktop_shell_model::{ShellAction, ShellModel};
+        use nagi_desktop_surface_contract::SurfaceInputKind;
+        use nagi_localization::Locale;
+
+        let mut model = ShellModel::new(Locale::EnUs);
+        let press = SurfaceInputKind::PointerButton {
+            button: 1,
+            pressed: true,
+            x: 281,
+            y: 10,
+        };
+        let report = |reset| pointer::Report {
+            events: vec![press, SurfaceInputKind::PointerMotion { x: 100, y: 100 }],
+            reset,
+        };
+
+        assert_eq!(
+            shell_pointer_action(&mut model, report(true)),
+            ShellAction::Ignored
+        );
+        assert_eq!(
+            shell_pointer_action(&mut model, report(false)),
+            ShellAction::Logout
+        );
+        // The motion after Sign out must not update the closed route's pointer.
+        assert_eq!(model.pointer_motion(100, 100), ShellAction::Redraw);
+    }
 
     #[cfg(all(feature = "linux-home-app", feature = "linux-files-app"))]
     #[test]
@@ -3259,10 +3629,13 @@ mod tests {
         let locale = presentation_locale(Locale::EnUs);
         let start = Instant::now();
         assert!(notice.poll(&owner, &locale, start));
-        paint_application_frame(
-            &mut Painter::new(&mut pixels),
-            &frame,
-            Some((&notice, &owner)),
+        assert_eq!(
+            paint_application_frame(
+                &mut Painter::new(&mut pixels),
+                &frame,
+                Some((&notice, &owner)),
+            ),
+            Some([1; 16])
         );
         let strip_start = width * child_height;
         assert!(pixels[strip_start..].iter().any(|pixel| *pixel != 0));
@@ -3270,15 +3643,100 @@ mod tests {
         owner.0.set(false);
         assert!(notice.poll(&owner, &locale, start + Duration::from_secs(1)));
         // Reuse both the cached child frame and the previously painted buffer.
-        paint_application_frame(
-            &mut Painter::new(&mut pixels),
-            &frame,
-            Some((&notice, &owner)),
+        assert_eq!(
+            paint_application_frame(
+                &mut Painter::new(&mut pixels),
+                &frame,
+                Some((&notice, &owner)),
+            ),
+            None
         );
         assert!(pixels[..strip_start]
             .iter()
             .all(|pixel| *pixel == u32::from_le_bytes(child_pixel)));
         assert!(pixels[strip_start..].iter().all(|pixel| *pixel == 0));
+    }
+
+    #[cfg(all(
+        feature = "linux-home-app",
+        feature = "linux-notes-app",
+        feature = "linux-files-app"
+    ))]
+    #[test]
+    fn notes_permission_shortcut_belongs_to_desktop_after_home_first_paint() {
+        use super::{
+            home_search_permission_key, HOME_FILES_PERMISSION_KEY, HOME_NOTES_PERMISSION_KEY,
+        };
+        use nagi_home_owner_channel::SearchTarget;
+
+        for (key, target) in [
+            (HOME_NOTES_PERMISSION_KEY, SearchTarget::Notes),
+            (HOME_FILES_PERMISSION_KEY, SearchTarget::Files),
+        ] {
+            assert_eq!(
+                home_search_permission_key(AppId::Home, true, key, 1),
+                Some(target)
+            );
+            assert_eq!(home_search_permission_key(AppId::Home, false, key, 1), None);
+            assert_eq!(home_search_permission_key(AppId::Notes, true, key, 1), None);
+            assert_eq!(home_search_permission_key(AppId::Home, true, key, 0), None);
+            assert_eq!(home_search_permission_key(AppId::Home, true, key, 2), None);
+        }
+        assert_eq!(
+            home_search_permission_key(AppId::Home, true, libnagi::INPUT_KEY_ENTER, 1),
+            None
+        );
+    }
+
+    #[cfg(all(
+        feature = "linux-home-app",
+        feature = "linux-notes-app",
+        feature = "linux-files-app"
+    ))]
+    #[test]
+    fn home_notes_permission_labels_fit_and_have_complete_glyphs() {
+        use super::{home_search_permission_lines, FILES_SEARCH_DENY};
+        use nagi_home_owner_channel::SearchTarget;
+        use nagi_localization::{text, Locale};
+
+        let mut labels = vec![
+            ("consent.home_notes.cancel", 104),
+            ("consent.home_notes.revoke", 104),
+            ("consent.dialog.allow_once", 104),
+        ];
+        for (target, revoking) in [SearchTarget::Files, SearchTarget::Notes]
+            .into_iter()
+            .flat_map(|target| [false, true].map(|revoking| (target, revoking)))
+        {
+            let mut previous_row = None;
+            for (y, key) in home_search_permission_lines(target, revoking) {
+                let Some(key) = key else { continue };
+                if let Some(previous) = previous_row {
+                    assert!(y - previous >= 12);
+                }
+                assert!(y + 12 <= FILES_SEARCH_DENY.y);
+                previous_row = Some(y);
+                labels.push((key, 264));
+            }
+        }
+
+        for locale in [Locale::EnUs, Locale::JaJp] {
+            for &(key, available_width) in &labels {
+                let label = text(locale, key);
+                assert!(
+                    label.chars().all(crate::font::has_glyph),
+                    "{locale:?} {key}"
+                );
+                assert!(
+                    label
+                        .chars()
+                        .map(crate::font::advance_for_char)
+                        .sum::<i32>()
+                        <= available_width,
+                    "{locale:?} {key}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "linux-home-app")]

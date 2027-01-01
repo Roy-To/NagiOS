@@ -115,7 +115,7 @@ impl SessionSettings {
 }
 
 #[cfg(any(test, feature = "linux-home-app"))]
-fn refresh_subscriber<S: crate::settings_store::preferences::SettingsSnapshotScope>(
+pub(super) fn refresh_subscriber<S: crate::settings_store::preferences::SettingsSnapshotScope>(
     watch: &mut ProfileSettingsWatch<S>,
     previous: Option<Snapshot>,
 ) -> Result<Snapshot, PreferencesError> {

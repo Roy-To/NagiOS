@@ -9,6 +9,34 @@ const WORK: Duration = Duration::from_secs(5);
 const SEND: Duration = Duration::from_secs(2);
 
 #[test]
+fn measured_answer_binds_the_count_and_text_to_one_bounded_terminal() {
+    let answer = |generated_tokens| {
+        Message::Terminal(Terminal::MeasuredAnswer {
+            text: "答え".into(),
+            generated_tokens,
+        })
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, 7, &answer(64)).unwrap();
+    assert_eq!(read_frame(&mut &wire[..]).unwrap(), Some((7, answer(64))));
+    for invalid in [0, 65] {
+        let mut rejected = Vec::new();
+        assert!(matches!(
+            write_frame(&mut rejected, 7, &answer(invalid)),
+            Err(FrameError::Invalid)
+        ));
+        assert!(rejected.is_empty());
+        let raw = serde_json::json!({"version": VERSION, "id": 7, "message": answer(invalid)});
+        let payload = serde_json::to_vec(&raw).unwrap();
+        let invalid_wire = [&(payload.len() as u32).to_be_bytes()[..], &payload].concat();
+        assert!(matches!(
+            read_frame(&mut &invalid_wire[..]),
+            Err(FrameError::Invalid)
+        ));
+    }
+}
+
+#[test]
 fn bounded_frame_round_trips_and_eof_is_distinct_from_truncation() {
     let mut wire = Vec::new();
     write_frame(

@@ -2,12 +2,17 @@ name: Nagi CI
 
 on:
   push:
+    branches: [main]
     paths-ignore:
       - '.dev/workstreams/**/state.json'
   pull_request:
     paths-ignore:
       - '.dev/workstreams/**/state.json'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 permissions:
   contents: read
@@ -19,6 +24,8 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Regression tests for change scope and required files
         run: python3 -m unittest discover -s tests -p 'test_ci_change_scope.py' -v
       - name: Verify required repository files
@@ -83,16 +90,18 @@ jobs:
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
     concurrency:
-      group: nagi-ci-ubuntu-host-${{ github.ref }}
-      cancel-in-progress: true
+      group: nagi-ci-ubuntu-host-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Install supported host dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y acl clang clang-19 lld lld-19 lsof qemu-system-x86 ovmf cmake meson ninja-build python3
+          sudo apt-get install --no-install-recommends -y acl clang clang-19 lld lld-19 lsof qemu-system-x86 ovmf cmake meson ninja-build python3 e2fsprogs openssl
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 190
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 190
           sudo update-alternatives --install /usr/bin/lld lld /usr/bin/lld-19 190
@@ -133,6 +142,12 @@ jobs:
           python3 -m unittest discover -s tools/linux-boot -p 'test_live_serial.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_run_dev_image.py' -v
           python3 -m unittest discover -s tools/linux-boot -p 'test_calendar_l10_acceptance.py' -v
+      - name: Linux System A/B acceptance helper tests (host-only)
+        run: |
+          command -v openssl
+          command -v mke2fs
+          command -v debugfs
+          python3 -B -m unittest discover -s tools/linux-boot -p 'test_system_ab_*.py' -v
       - name: Task24 headless acceptance harness tests
         shell: bash
         run: |
@@ -158,7 +173,7 @@ jobs:
           # These exact cases require real clone3, root-owned markers, or privileged mounts.
           # The next required step runs every listed case in a diskless guest.
           mapfile -t guest_only < <(python3 -c 'import json; from pathlib import Path; print(*json.loads(Path("tools/linux-boot/live_pid1_ci_tests.json").read_text()), sep=chr(10))')
-          test "${#guest_only[@]}" -eq 34
+          test "${#guest_only[@]}" -eq 35
           host_args=(--exact)
           for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
           # The dedicated root verifier step below runs these exact cases.
@@ -192,7 +207,8 @@ jobs:
           rust_lld="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
           test -x "$rust_lld"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$rust_lld"
-          cargo +nightly-2025-08-01 test -p nagi-init --locked --target x86_64-unknown-linux-musl --no-run --message-format=json > "$inputs/test-build.jsonl"
+          # Keep debug info out of the guest test ELF so it fits the 64 MiB validator cap.
+          CARGO_PROFILE_TEST_DEBUG=0 cargo +nightly-2025-08-01 test -p nagi-init --locked --target x86_64-unknown-linux-musl --no-run --message-format=json > "$inputs/test-build.jsonl"
           test_elf=$(python3 -c 'import json,sys; xs=[r["executable"] for r in map(json.loads,sys.stdin) if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("target",{}).get("name")=="nagi-init" and r.get("profile",{}).get("test") is True]; assert len(xs)==1; print(xs[0])' < "$inputs/test-build.jsonl")
           rustc +nightly-2025-08-01 --edition 2021 --target x86_64-unknown-linux-musl -C linker="$rust_lld" -o "$inputs/init" tools/linux-boot/live_pid1_ci_init.rs
           # Read the preinstalled runner kernel, but never run the Rust
@@ -276,7 +292,7 @@ jobs:
             --locked --offline
       - name: Files host and Linux session consumer contracts
         run: |
-          cargo test --manifest-path apps/nagi-files/Cargo.toml --locked
+          cargo test --manifest-path apps/nagi-files/Cargo.toml --locked --features linux-product
           cargo check --manifest-path tools/nagi-files-c1-session-consumer/Cargo.toml --locked \
             --target x86_64-unknown-linux-musl --features c1-issued-session
           CODEC_CANDIDATE_TMP=$(mktemp -d "$RUNNER_TEMP/nagi-notes-codec.XXXXXX")
@@ -295,6 +311,8 @@ jobs:
             owner_scoped_duplicate_and_move_preserve_content_and_the_copy_identity
             owner_scoped_folder_creation_assigns_durable_id_before_read_permission
             owner_scoped_search_filters_denied_matches_without_indexing_payload
+            owner_scoped_home_folder_opens_only_the_verified_directory
+            owner_scoped_home_folder_lists_both_directions_with_one_identity
             owner_scoped_durable_search_does_not_substitute_a_same_name_replacement
             owner_scoped_confirmed_delete_records_irreversible_activity_without_a_checkpoint
             owner_scoped_restore_to_root_rechecks_the_fallback_destination
@@ -496,6 +514,7 @@ jobs:
             files_root::tests::files_search_index_lock_is_shared_across_independent_owner_views
             files_root::tests::durable_entry_id_rejects_non_file_and_non_directory_entries
             files_root::tests::durable_entry_id_rejects_replacement_of_the_checked_entry
+            files_root::tests::verified_durable_directory_visits_the_open_directory_after_rename
             linux_data::files_entry_id_rejects_unknown_version_zero_and_wrong_length
           )
           owner_root_log="$owner_test_dir/root-test.log"
@@ -595,6 +614,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain and Linux musl target
         run: |
           rustup toolchain install nightly-2025-08-01 --profile minimal
@@ -673,8 +694,22 @@ jobs:
             linux_init::linux_release_desktop::notes_owner::tests::notes_commit_distinguishes_dispatch_and_reply_outcomes \
             linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests \
             linux_init::linux_release_desktop::tests::installed_apps_lists_only_current_startable_packages \
+            linux_init::linux_release_desktop::tests::shell_pointer_report_stops_at_sign_out \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::home_startup_keys_are_discarded_before_the_worker_can_receive_them \
+            linux_init::linux_release_desktop::home_owner::tests::a_slow_provider_leaves_the_completed_provider_available \
+            linux_init::linux_release_desktop::home_owner::tests::home_app_open_stays_available_during_or_after_a_resource_lookup \
+            linux_init::linux_release_desktop::home_owner::tests::a_rejected_provider_result_does_not_break_app_open \
+            linux_init::linux_release_desktop::home_owner::tests::missing_local_ai_leaves_files_available_on_the_same_home_channel \
+            linux_init::linux_release_desktop::home_owner::tests::home_search_choices_are_independent_and_start_denied_each_session \
+            linux_init::linux_release_desktop::home_owner::consent::tests::an_in_flight_home_reply_finishes_before_the_permission_changes \
+            linux_init::linux_release_desktop::home_owner::tests::a_signed_home_search_declaration_does_not_supply_provider_consent \
+            linux_init::linux_release_desktop::home_owner::notes_search::tests::a_revoked_notes_provider_leaves_no_rows_and_preserves_files \
+            linux_init::linux_release_desktop::home_owner::files_search::tests::files_projection_uses_a_new_opaque_token_for_each_reply \
+            linux_init::tests::activity_launch_arguments_are_only_available_for_notes \
+            linux_init::linux_release_desktop::home_owner::notes_search::tests::only_the_notes_title_and_opaque_id_are_projected \
+            linux_init::linux_release_desktop::tests::notes_permission_shortcut_belongs_to_desktop_after_home_first_paint \
+            linux_init::linux_release_desktop::tests::home_notes_permission_labels_fit_and_have_complete_glyphs \
             linux_init::linux_release_desktop::tests::escape_reaches_app_surfaces_that_handle_their_own_close \
             linux_init::linux_release_desktop::saved_settings::tests::home_settings_subscriber_replaces_all_three_values_at_the_same_storage_revision \
             settings_store::preferences::tests::the_profile_watch_publishes_only_authorized_committed_values \
@@ -734,12 +769,14 @@ jobs:
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
     concurrency:
-      group: nagi-ci-windows-launcher-${{ github.ref }}
-      cancel-in-progress: true
+      group: nagi-ci-windows-launcher-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
     timeout-minutes: 30
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         shell: pwsh
         run: |

@@ -167,15 +167,67 @@ impl FilesBrokerAuthorizer {
     }
 }
 
+#[cfg(feature = "linux-home-app")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct HomeSelection {
+    pub(super) location: Location,
+    pub(super) id: DurableResourceId,
+}
+
+#[cfg(feature = "linux-home-app")]
+fn open_home_item<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    item: &HomeSelection,
+    check_active: impl FnMut() -> Result<(), FilesError>,
+) -> Option<Reply> {
+    use nagi_files::EntryKind;
+
+    // Recheck the path and durable ID in the Files owner's scope. The
+    // consuming operation matches the ID again on the descriptor it uses.
+    let entry = service
+        .resolve_durable_search_hit(&item.location, item.id)
+        .ok()?;
+    match entry.kind {
+        EntryKind::File => {
+            let contents = service.read_durable_file(&item.location, item.id).ok()?;
+            Some(Reply::HomeFileOpened {
+                name: entry.name.to_string(),
+                contents,
+            })
+        }
+        EntryKind::Folder => {
+            let page = service
+                .list_durable_directory(&item.location, item.id, check_active)
+                .ok()?;
+            Some(Reply::HomeFolderOpened {
+                directory: item.location.as_str().to_owned(),
+                entries: page.entries.into_iter().map(wire::Entry::from).collect(),
+                has_next: page.has_next,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn start(
     root: AuthorizedFilesRoot,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
     consent: Arc<SearchConsent>,
     delete_prompts: mpsc::SyncSender<DeletePrompt>,
+    #[cfg(feature = "linux-home-app")] home_selection: Option<HomeSelection>,
 ) -> Result<FilesBroker, Arc<AuthorizedFilesRoot>> {
     FilesBroker::start(root, channel, move |root, channel, stopped| {
-        let _ = serve(root, channel, &child, stopped, &consent, &delete_prompts);
+        let _ = serve(
+            root,
+            channel,
+            &child,
+            stopped,
+            &consent,
+            &delete_prompts,
+            #[cfg(feature = "linux-home-app")]
+            home_selection,
+        );
     })
 }
 
@@ -186,6 +238,7 @@ fn serve(
     stopped: &AtomicBool,
     consent: &SearchConsent,
     delete_prompts: &mpsc::SyncSender<DeletePrompt>,
+    #[cfg(feature = "linux-home-app")] mut home_selection: Option<HomeSelection>,
 ) -> io::Result<()> {
     let session = root.broker_session_guard();
     let authorizer = FilesBrokerAuthorizer::default();
@@ -198,6 +251,8 @@ fn serve(
         last_attempt: None,
     };
     let mut index_hints: Option<BTreeMap<Location, DurableResourceId>> = None;
+    #[cfg(feature = "linux-home-app")]
+    let mut home_directory: Option<HomeSelection> = None;
     let check_child = || {
         if stopped.load(Ordering::Acquire) {
             return Err(revoked());
@@ -238,7 +293,27 @@ fn serve(
             Ok(())
         };
         let mut searchable_query = false;
+        #[cfg(feature = "linux-home-app")]
+        let selection = home_selection.take();
         let reply = wire::complete_request(request, check_child, |request| match request {
+            #[cfg(feature = "linux-home-app")]
+            Request::OpenHomeItem => {
+                let deadline = Instant::now() + TRANSFER_BUDGET;
+                let Some(item) = selection else {
+                    return Reply::Rejected;
+                };
+                let reply = open_home_item(&mut service, &item, || {
+                    if Instant::now() >= deadline || check_listing().is_err() {
+                        return Err(FilesError::new(FilesErrorKind::Cancelled));
+                    }
+                    Ok(())
+                })
+                .unwrap_or(Reply::Rejected);
+                if matches!(reply, Reply::HomeFolderOpened { .. }) {
+                    home_directory = Some(item);
+                }
+                reply
+            }
             Request::Search { query } => {
                 let deadline = Instant::now() + TRANSFER_BUDGET;
                 searchable_query = query.len() <= wire::MAX_SEARCH_QUERY_BYTES
@@ -305,7 +380,20 @@ fn serve(
                     _ => reply,
                 }
             }
-            operation => wire::dispatch_with_check(&mut service, operation, &mut check_listing),
+            operation => {
+                #[cfg(feature = "linux-home-app")]
+                let directory_identity = home_directory
+                    .as_ref()
+                    .map(|item| (&item.location, item.id));
+                #[cfg(not(feature = "linux-home-app"))]
+                let directory_identity = None;
+                wire::dispatch_with_directory_identity(
+                    &mut service,
+                    operation,
+                    directory_identity,
+                    &mut check_listing,
+                )
+            }
         })?;
         index_refresh.note_mutation(&reply);
         let search_results = matches!(&reply, Reply::SearchResults { .. });

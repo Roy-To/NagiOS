@@ -3,7 +3,7 @@
 //! Home may ask for the apps it can show and for one of them to be opened. This
 //! worker answers the first from a copy made when Home was started. For the
 //! second, the launch thread checks the app and holds the choice; this worker
-//! only tells Home. Searching is not available yet.
+//! only tells Home. Resource searches use an independently bounded worker.
 //!
 //! The design is `docs/architecture/home-launch-0.2-design.md`.
 
@@ -11,17 +11,21 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use libnagi::launch::{GrantCheck, LaunchRecord};
-use nagi_home_owner_channel::{HomeApp, HomeOperation, HomeResult, OwnerEnd};
+use nagi_home_owner_channel::{
+    FoundItem, HomeApp, HomeOperation, HomeResult, LocalAiResult, OwnerEnd, SearchTarget,
+};
 use nagi_identity_session::SessionLeaseRevalidationHandle;
 use nagi_init_spawn_contract::SpawnedProcessPidfd;
 use nagi_model::AppId;
 
 #[path = "linux_release_home_owner/choice.rs"]
 pub(super) mod choice;
+#[path = "linux_release_home_owner/consent.rs"]
+pub(super) mod consent;
 #[path = "linux_release_home_owner/grants.rs"]
 pub(super) mod grants;
 #[path = "linux_release_home_owner/launching.rs"]
@@ -29,6 +33,19 @@ pub(super) mod launching;
 #[cfg(test)]
 #[path = "linux_release_home_owner/tests.rs"]
 mod tests;
+
+#[cfg(nagi_dev_local_ai)]
+use crate::linux_init::linux_local_ai_request::Requests;
+#[cfg(nagi_dev_local_ai)]
+use crate::linux_init::linux_mount_prerequisites::development_model::DevelopmentModelMount;
+
+#[cfg(feature = "linux-notes-app")]
+#[path = "linux_release_home_owner/notes_search.rs"]
+mod notes_search;
+
+#[cfg(feature = "linux-files-app")]
+#[path = "linux_release_home_owner/files_search.rs"]
+mod files_search;
 
 use choice::{Choice, Destination, Verdict};
 
@@ -40,6 +57,109 @@ const CHECK_LIMIT: Duration = Duration::from_secs(1);
 /// From the request, or from the end of that check, until the answer is written.
 /// Home waits longer than both together.
 const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+const RESOURCE_SEARCH_LIMIT: Duration = Duration::from_secs(2);
+
+// A provider stuck on I/O occupies only its own slot. Another launch can
+// continue to use the other provider without creating more stuck workers.
+fn search_slot(target: SearchTarget) -> &'static AtomicBool {
+    static FILES: AtomicBool = AtomicBool::new(false);
+    static NOTES: AtomicBool = AtomicBool::new(false);
+    match target {
+        SearchTarget::Files => &FILES,
+        SearchTarget::Notes => &NOTES,
+    }
+}
+
+/// An owner-provided lookup using its current Session authorization.
+type ResourceLookup = dyn Fn(&str, SearchTarget, &AtomicBool) -> ResourceResult + Send + Sync;
+
+struct ResourceResult {
+    items: Vec<FoundItem>,
+    unavailable: Vec<SearchTarget>,
+    #[cfg(feature = "linux-files-app")]
+    files: Vec<nagi_files::DurableSearchRecord>,
+}
+
+impl ResourceResult {
+    fn unavailable(targets: &[SearchTarget]) -> Self {
+        Self {
+            items: Vec::new(),
+            unavailable: targets.to_vec(),
+            #[cfg(feature = "linux-files-app")]
+            files: Vec::new(),
+        }
+    }
+
+    fn add_provider(&mut self, target: SearchTarget, mut provider: Self) {
+        if provider.unavailable.contains(&target) {
+            return;
+        }
+        self.unavailable.retain(|requested| *requested != target);
+        self.items.append(&mut provider.items);
+        #[cfg(feature = "linux-files-app")]
+        self.files.append(&mut provider.files);
+    }
+
+    #[cfg(not(feature = "linux-files-app"))]
+    fn reply(self) -> HomeResult {
+        HomeResult::Found {
+            items: self.items,
+            unavailable: self.unavailable,
+        }
+    }
+}
+
+struct SearchJob {
+    target: SearchTarget,
+    result: mpsc::Receiver<ResourceResult>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SearchJob {
+    fn start(lookup: Arc<ResourceLookup>, text: String, target: SearchTarget) -> Option<Self> {
+        let busy = search_slot(target);
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+
+        struct SearchSlot(&'static AtomicBool);
+        impl Drop for SearchSlot {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        let slot = SearchSlot(busy);
+        let (sender, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        std::thread::Builder::new()
+            .name("nagi-home-resource-search".into())
+            .spawn(move || {
+                let _slot = slot;
+                let response = lookup(&text, target, &cancel);
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = sender.send(response);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            target,
+            result,
+            cancelled,
+        })
+    }
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+enum ResourceOutcome {
+    Results(ResourceResult),
+    Overtaken(HomeOperation),
+}
 
 /// Never listed: Home itself, and the login screen.
 const NOT_LISTED: [&str; 2] = ["org.nagi.home", "org.nagi.login"];
@@ -55,19 +175,79 @@ pub(super) struct HomeOwner<App, Session> {
     grant: Box<dyn Fn(&[u8]) -> GrantCheck + Send + Sync>,
     choice: Arc<Choice<App>>,
     session: Session,
+    resource_lookup: Option<Arc<ResourceLookup>>,
+    #[cfg(feature = "linux-files-app")]
+    files_search: Option<Arc<files_search::FilesSearch>>,
+    #[cfg(feature = "linux-notes-app")]
+    notes_search: Option<Arc<notes_search::NotesSearch>>,
     #[cfg(feature = "linux-notes-app")]
     activity: Option<super::notes_owner::HomeNotesActivity>,
 }
 
-pub(super) fn start<App: Copy + Send + 'static>(
+pub(super) fn start<App: Clone + Send + 'static>(
     apps: Option<Vec<HomeApp>>,
     record: LaunchRecord,
     choice: Arc<Choice<App>>,
     session: Arc<SessionLeaseRevalidationHandle>,
     channel: UnixStream,
     child: SpawnedProcessPidfd,
+    #[cfg(nagi_dev_local_ai)] development_model_mount: Option<Arc<DevelopmentModelMount>>,
     #[cfg(feature = "linux-notes-app")] activity: Option<super::notes_owner::HomeNotesActivity>,
+    #[cfg(feature = "linux-notes-app")] notes: Option<super::notes_owner::HomeNotesSearch>,
+    #[cfg(feature = "linux-files-app")] files: Option<
+        crate::profile_volume_notes_owner::AuthorizedFilesRoot,
+    >,
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))] consent: Arc<
+        consent::SearchConsent,
+    >,
 ) -> Result<HomeBroker<App>, Arc<HomeOwner<App, Arc<SessionLeaseRevalidationHandle>>>> {
+    #[cfg(feature = "linux-notes-app")]
+    let notes_search = notes.map(|notes| {
+        Arc::new(notes_search::NotesSearch::new(
+            notes,
+            record,
+            Arc::clone(&session),
+            Arc::clone(&consent),
+        ))
+    });
+    #[cfg(feature = "linux-files-app")]
+    let files_search = files.map(|files| {
+        Arc::new(files_search::FilesSearch::new(
+            files,
+            record,
+            Arc::clone(&session),
+            Arc::clone(&consent),
+        ))
+    });
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+    let resource_lookup: Option<Arc<ResourceLookup>> = {
+        #[cfg(feature = "linux-notes-app")]
+        let notes = notes_search.clone();
+        #[cfg(feature = "linux-files-app")]
+        let files = files_search.clone();
+        Some(Arc::new(move |text, target, cancelled| {
+            let mut result = ResourceResult::unavailable(&[target]);
+            match target {
+                #[cfg(feature = "linux-notes-app")]
+                SearchTarget::Notes => {
+                    if let Some(notes) = &notes {
+                        notes.lookup(text, cancelled, &mut result);
+                    }
+                }
+                #[cfg(feature = "linux-files-app")]
+                SearchTarget::Files => {
+                    if let Some(files) = &files {
+                        files.lookup(text, cancelled, &mut result);
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+            result
+        }))
+    };
+    #[cfg(not(any(feature = "linux-notes-app", feature = "linux-files-app")))]
+    let resource_lookup = None;
     HomeBroker::start(
         HomeOwner {
             apps,
@@ -77,14 +257,30 @@ pub(super) fn start<App: Copy + Send + 'static>(
             }),
             choice,
             session,
+            resource_lookup,
+            #[cfg(feature = "linux-files-app")]
+            files_search,
+            #[cfg(feature = "linux-notes-app")]
+            notes_search,
             #[cfg(feature = "linux-notes-app")]
             activity,
         },
         channel,
         move |owner, socket, stopped| {
-            let _ = child
-                .as_raw_fd()
-                .and_then(|child_fd| serve(owner, socket, child_fd, stopped));
+            #[cfg(nagi_dev_local_ai)]
+            let mut requests = development_model_mount.and_then(|mount| {
+                Requests::start(Arc::clone(&owner.session), mount, record.app_session_id.0)
+            });
+            let _ = child.as_raw_fd().and_then(|child_fd| {
+                serve(
+                    owner,
+                    socket,
+                    child_fd,
+                    stopped,
+                    #[cfg(nagi_dev_local_ai)]
+                    requests.as_mut(),
+                )
+            });
             // However the answering ended, a choice that Home was not told
             // about is gone.
             owner.choice.answering_ended();
@@ -106,11 +302,12 @@ pub(super) fn listed_apps<'a>(
         .collect()
 }
 
-fn serve<App: Copy, Session: LiveSession>(
+fn serve<App: Clone, Session: LiveSession>(
     owner: &HomeOwner<App, Session>,
     socket: &UnixStream,
     child_fd: i32,
     stopped: &AtomicBool,
+    #[cfg(nagi_dev_local_ai)] mut requests: Option<&mut Requests>,
 ) -> io::Result<()> {
     let mut io = OwnerIo {
         socket,
@@ -123,17 +320,41 @@ fn serve<App: Copy, Session: LiveSession>(
     let mut end = OwnerEnd::new();
     #[cfg(feature = "linux-notes-app")]
     let mut displayed = None;
+    #[cfg(feature = "linux-files-app")]
+    let mut files_selection = files_search::Selection::default();
+    let mut overtaking = None;
     loop {
         io.check_owner()?;
-        if !io.poll_socket(libc::POLLIN, POLL_SLICE)? {
-            continue;
-        }
-        io.deadline = Instant::now() + REQUEST_LIMIT;
-        io.next_may_come = true;
-        let operation = end.receive(&mut io)?;
+        let operation = if let Some(operation) = overtaking.take() {
+            operation
+        } else {
+            if !io.poll_socket(libc::POLLIN, POLL_SLICE)? {
+                continue;
+            }
+            io.deadline = Instant::now() + REQUEST_LIMIT;
+            io.next_may_come = true;
+            end.receive(&mut io)?
+        };
         io.next_may_come = matches!(operation, HomeOperation::Search { .. });
         io.deadline = Instant::now() + ANSWER_LIMIT;
         let result = match operation {
+            HomeOperation::LocalAi(action) => {
+                #[cfg(nagi_dev_local_ai)]
+                if let Some(requests) = requests.as_deref_mut() {
+                    let result = requests.handle(action, || {
+                        io.check_child()?;
+                        io.check_order()
+                    })?;
+                    let reply = HomeResult::LocalAi(result);
+                    end.reply(&mut io, &reply)?;
+                    if let HomeResult::LocalAi(result) = &reply {
+                        requests.reply_written(result);
+                    }
+                    continue;
+                }
+                let _ = action;
+                HomeResult::LocalAi(LocalAiResult::Unavailable)
+            }
             HomeOperation::ListApps => owner.list(),
             HomeOperation::OpenApp { id } => {
                 if owner.reply_to_open(&mut io, &mut end, Some(Destination::App(id)))? {
@@ -175,18 +396,143 @@ fn serve<App: Copy, Session: LiveSession>(
                     HomeResult::OpenRefused
                 }
             }
-            // No resource provider has issued a visible selection on this channel yet.
-            HomeOperation::OpenSearchObject { .. } => HomeResult::OpenRefused,
-            HomeOperation::Search { targets, .. } => HomeResult::Found {
-                items: Vec::new(),
-                unavailable: targets,
-            },
+            HomeOperation::OpenSearchObject { .. } => {
+                let destination =
+                    end.returned_resource_selection()
+                        .and_then(|(target, id)| match target {
+                            #[cfg(feature = "linux-notes-app")]
+                            SearchTarget::Notes => {
+                                owner.notes_search.as_ref()?.open(id).map(Destination::Note)
+                            }
+                            #[cfg(feature = "linux-files-app")]
+                            SearchTarget::Files => {
+                                let row = files_selection.take(id)?;
+                                owner
+                                    .files_search
+                                    .as_ref()?
+                                    .open(row)
+                                    .map(Destination::FilesItem)
+                            }
+                            #[allow(unreachable_patterns)]
+                            _ => None,
+                        });
+                if owner.reply_to_open(&mut io, &mut end, destination)? {
+                    return Ok(());
+                }
+                continue;
+            }
+            HomeOperation::Search { text, targets } => {
+                #[cfg(feature = "linux-files-app")]
+                files_selection.start()?;
+                match lookup_resources(
+                    owner.resource_lookup.as_ref(),
+                    text,
+                    &targets,
+                    &mut io,
+                    &mut end,
+                )? {
+                    ResourceOutcome::Results(mut result) => {
+                        #[cfg(feature = "linux-notes-app")]
+                        if let Some(notes) = owner
+                            .notes_search
+                            .as_ref()
+                            .filter(|_| targets.contains(&SearchTarget::Notes))
+                        {
+                            notes.check_reply(&mut result);
+                        }
+                        #[cfg(feature = "linux-files-app")]
+                        if let Some(files) = owner
+                            .files_search
+                            .as_ref()
+                            .filter(|_| targets.contains(&SearchTarget::Files))
+                        {
+                            files.check_reply(&mut result);
+                        }
+                        #[cfg(feature = "linux-files-app")]
+                        let result = files_selection.reply(result);
+                        #[cfg(not(feature = "linux-files-app"))]
+                        let result = result.reply();
+                        reply_resource_search(&mut end, &mut io, &result, &targets)?;
+                    }
+                    ResourceOutcome::Overtaken(operation) => overtaking = Some(operation),
+                }
+                continue;
+            }
         };
         end.reply(&mut io, &result)?;
     }
 }
 
-impl<App: Copy, Session: LiveSession> HomeOwner<App, Session> {
+fn unavailable_resource_search(targets: &[SearchTarget]) -> HomeResult {
+    HomeResult::Found {
+        items: Vec::new(),
+        unavailable: targets.to_vec(),
+    }
+}
+
+fn reply_resource_search(
+    end: &mut OwnerEnd,
+    writer: &mut impl Write,
+    result: &HomeResult,
+    targets: &[SearchTarget],
+) -> io::Result<()> {
+    match end.reply(writer, result) {
+        // OwnerEnd rejected the provider's result without writing. Keep the
+        // channel usable and report only that the requested sources failed.
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            end.reply(writer, &unavailable_resource_search(targets))
+        }
+        outcome => outcome,
+    }
+}
+
+fn lookup_resources<Session: LiveSession>(
+    lookup: Option<&Arc<ResourceLookup>>,
+    text: String,
+    targets: &[SearchTarget],
+    io: &mut OwnerIo<'_, Session>,
+    end: &mut OwnerEnd,
+) -> io::Result<ResourceOutcome> {
+    let mut result = ResourceResult::unavailable(targets);
+    let Some(lookup) = lookup else {
+        return Ok(ResourceOutcome::Results(result));
+    };
+    let mut jobs: Vec<_> = targets
+        .iter()
+        .filter_map(|&target| SearchJob::start(Arc::clone(lookup), text.clone(), target))
+        .collect();
+    let until = Instant::now() + RESOURCE_SEARCH_LIMIT;
+    while !jobs.is_empty() {
+        io.check_owner()?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if io.poll_socket(libc::POLLIN, POLL_SLICE.min(remaining))? {
+            drop(jobs);
+            io.deadline = Instant::now() + REQUEST_LIMIT;
+            let next = end.receive(io)?;
+            io.deadline = Instant::now() + ANSWER_LIMIT;
+            end.supersede(io)?;
+            return Ok(ResourceOutcome::Overtaken(next));
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        jobs.retain(|job| match job.result.try_recv() {
+            Ok(provider) => {
+                result.add_provider(job.target, provider);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => false,
+            Err(mpsc::TryRecvError::Empty) => true,
+        });
+    }
+    io.deadline = Instant::now() + ANSWER_LIMIT;
+    Ok(ResourceOutcome::Results(result))
+}
+
+impl<App: Clone, Session: LiveSession> HomeOwner<App, Session> {
     /// Home learns only that it was refused; the reason stays in PID 1's log.
     fn permits(&self, capability: &[u8]) -> bool {
         let check = (self.grant)(capability);

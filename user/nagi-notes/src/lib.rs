@@ -38,7 +38,9 @@ pub use domain::{
 pub use identity::{HostObjectIdSource, ObjectIdSource};
 pub use localization::{Locale, Localizer};
 pub use markdown::{export_markdown, import_markdown, MarkdownError, StoredNoteError};
-pub use search::{NotesSearchProvider, SearchError, SearchHit, SearchProvider, SearchRecord};
+pub use search::{
+    HomeNoteTitle, NotesSearchProvider, SearchError, SearchHit, SearchProvider, SearchRecord,
+};
 pub use session::{Clock, NoteSession, SaveError, SaveStatus, SessionError, SystemClock};
 pub use store::{
     empty_profile_notes_object, HostPreviewStore, InMemoryNoteStore, NoteSessionEffectGate,

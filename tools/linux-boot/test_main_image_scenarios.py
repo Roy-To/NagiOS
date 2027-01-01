@@ -58,6 +58,92 @@ def delete_confirmation_frame(target, *, approve=False):
     return b"P6\n320 200\n255\n" + pixels
 
 
+class PointerSignOutScenarioTests(unittest.TestCase):
+    def test_one_guest_reaches_unlock_using_the_existing_pointer_witness(self):
+        scenario = Mock()
+        scenario.steps = []
+        scenario.info = {}
+        guest = scenario.boot.return_value
+        guest.boot_media.return_value = ["system", "data"]
+        guest.stop.return_value = True
+        witness = Mock()
+        with patch.object(scenarios.flow, "Flow", return_value=witness) as build:
+            result = scenarios.SCENARIOS["pointer-sign-out"](scenario)
+        scenario.boot.assert_called_once_with()
+        guest.boot_media.assert_called_once_with(scenario.bundle)
+        build.assert_called_once_with(
+            scenario.bundle, scenario.output, scenario.locale, pointer_launch=True,
+        )
+        scenario.register.assert_called_once_with(guest)
+        scenario.unlock.assert_called_once_with(guest, "unlock")
+        witness.sign_out.assert_called_once_with(guest)
+        self.assertIs(witness.steps, scenario.steps)
+        guest.stop.assert_called_once_with()
+        self.assertEqual(result, {"Pointer Sign out returned to Unlock": True})
+
+    def test_wrong_media_or_unclean_shutdown_cannot_complete(self):
+        for media, clean in ((["system"], True), (["system", "data"], False)):
+            with self.subTest(media=media, clean=clean):
+                scenario = Mock()
+                guest = scenario.boot.return_value
+                guest.boot_media.return_value = media
+                guest.stop.return_value = clean
+                with patch.object(scenarios.flow, "Flow"), self.assertRaises(scenarios.FlowError):
+                    scenarios.SCENARIOS["pointer-sign-out"](scenario)
+                guest.stop.assert_called_once_with()
+
+    def test_cli_writes_a_fixed_receipt_after_one_simulated_boot(self):
+        guest = Mock()
+        guest.boot_media.return_value = ["system", "data"]
+        guest.stop.return_value = True
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            output = bundle / "report"
+            (bundle / "data-template.raw").write_bytes(FIXTURE)
+            args = ["scenario", str(bundle), str(output), "--scenario", "pointer-sign-out",
+                    "--locale", "en", "--source", SOURCE]
+            with (
+                patch.object(scenarios.sys, "argv", args),
+                patch.object(scenarios, "evidence", return_value=IDENTITY),
+                patch.object(scenarios, "Guest", return_value=guest) as boot,
+                patch.object(scenarios.Scenario, "register"),
+                patch.object(scenarios.Scenario, "unlock"),
+                patch.object(scenarios.flow.Flow, "sign_out"),
+                self.assertRaises(SystemExit) as done,
+            ):
+                scenarios.main()
+            self.assertEqual(done.exception.code, 0)
+            boot.assert_called_once()
+            report = json.loads((output / "public-result.json").read_text())
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["source"], SOURCE)
+            self.assertEqual(report["boot_count"], 1)
+            self.assertFalse(report["release_accepted"])
+            self.assertEqual(set(report), {
+                "scope", "scenario", "source", "release_accepted", "passed", "checks",
+                "locale", "boot_count", "boot_media",
+            })
+
+    def test_public_receipt_requires_one_boot_and_matching_locale(self):
+        raw = {
+            "scope": "development_guest", "scenario": "pointer-sign-out", "source": SOURCE,
+            "locale": "ja", "passed": True, "release_accepted": False, "boot_count": 1,
+            "boot_media": ["system", "data"],
+            "checks": {"Pointer Sign out returned to Unlock": True}, "steps": ["private screen"],
+        }
+        report = scenarios.pointer_sign_out_public_result(SOURCE, "ja", raw)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["boot_count"], 1)
+        self.assertNotIn("steps", report)
+        for invalid in ({"boot_count": 2}, {"boot_count": True}, {"boot_media": ["data"]},
+                        {"locale": "en"}, {"source": "2" * 40}, {"error": "private error"}):
+            with self.subTest(invalid=invalid):
+                result = scenarios.pointer_sign_out_public_result(SOURCE, "ja", raw | invalid)
+                self.assertFalse(result["passed"])
+                self.assertNotIn("boot_count", result)
+                self.assertNotIn("error", result)
+
+
 class FilesDeleteConfirmationTests(unittest.TestCase):
     def test_modal_uses_desktop_primary_glyph_before_fallback(self):
         glyphs = scenarios.desktop_ascii_glyphs()
@@ -169,12 +255,15 @@ class FilesSearchConsentTests(unittest.TestCase):
 
         def save_capture(path, *, expected_frame, accept_unchanged):
             self.assertTrue(accept_unchanged and expected_frame(frame))
+            self.assertFalse(path.is_relative_to(output))
+            self.assertFalse((output / "01-confirm.ppm").exists())
             path.write_bytes(frame)
             return frame
 
         guest.settle.side_effect = save_capture
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
+            output = Path(directory) / "evidence"
+            output.mkdir()
             scenario = scenarios.Scenario(output, output, "en")
             self.assertEqual(
                 scenario.shot(guest, "confirm", "Confirmation",
@@ -194,7 +283,8 @@ class FilesSearchConsentTests(unittest.TestCase):
         for frames, should_match in (([old_focus] * 4 + [new_focus] * 4, True),
                                      ([old_focus] * 8, False)):
             with self.subTest(should_match=should_match), tempfile.TemporaryDirectory() as directory:
-                output = Path(directory)
+                output = Path(directory) / "evidence"
+                output.mkdir()
                 scenario = scenarios.Scenario(output, output, "en")
                 guest = object.__new__(scenarios.Guest)
                 guest.last = old_focus
@@ -227,6 +317,8 @@ class FilesSearchConsentTests(unittest.TestCase):
                             scenario.shot(guest, "allow-focused", "Confirmation", expected_frame=goal)
                         self.assertEqual(elapsed, 20)
                         self.assertEqual(scenario.steps, [])
+                        self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual(list(Path(directory).iterdir()), [output])
 
     def test_distinguishes_search_prompt_and_focus_from_other_frames(self):
         deny = search_prompt_frame()
@@ -529,6 +621,206 @@ class FilesPublicResultTests(unittest.TestCase):
         self.assertIsNone(public["source"])
         self.assertFalse(public["release_accepted"])
         self.assertNotIn("private-fixture", json.dumps(public))
+
+
+class HomePublicResultTests(unittest.TestCase):
+    def test_seeded_files_requires_the_exact_ranked_rows_and_dismisses_the_overlay(self):
+        cases = (
+            ("seeded-files-hit-1", "Top search results", ("crosscheck-dir", "crosscheck-dir/page1.txt")),
+            ("seeded-files-hit-2", "Top search results", ("crosscheck.txt",)),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "data.raw").touch()
+            scenario = scenarios.Scenario(Path("bundle"), root, "en")
+            guest = Mock()
+            guest.lines.return_value = []
+            guest.process.poll.return_value = None
+            checked = []
+
+            def render(heading, caption, rows):
+                return search_reply_frame((heading, caption), *(
+                    (heading + 12 * number, row) for number, row in enumerate(rows, 1)
+                ))
+
+            def check_screen(_guest, name, _description, *, expected_frame=None, **_kwargs):
+                for screen, caption, rows in cases:
+                    if name != screen:
+                        continue
+                    for heading in ((142, 122) if len(rows) == 2 else (154, 134)):
+                        self.assertTrue(expected_frame(render(heading, caption, rows)))
+                        self.assertFalse(expected_frame(render(heading, "Other results", rows)))
+                        if len(rows) == 2:
+                            self.assertFalse(expected_frame(render(heading, caption, rows[::-1])))
+                            self.assertFalse(expected_frame(render(heading, caption, (rows[0], "wrong.txt"))))
+                            self.assertFalse(expected_frame(render(heading + 12, caption, rows[:1])))
+                            self.assertFalse(expected_frame(render(heading - 12, caption, (*rows, "extra.txt"))))
+                        else:
+                            self.assertFalse(expected_frame(render(heading - 12, caption, (*rows, "extra.txt"))))
+                    checked.append(name)
+                if name == "seeded-files-results-dismissed":
+                    self.assertEqual(guest.keys.call_args, call("esc"))
+                    self.assertTrue(expected_frame(search_reply_frame()))
+                    self.assertFalse(expected_frame(b"invalid frame"))
+                    for second_heading, first_heading in ((142, 154), (122, 134)):
+                        self.assertFalse(expected_frame(render(second_heading, cases[0][1], cases[0][2])))
+                        self.assertFalse(expected_frame(render(first_heading, cases[1][1], cases[1][2])))
+                        self.assertFalse(expected_frame(render(first_heading + 12, "No matching files or folders", ())))
+                    checked.append(name)
+                    raise scenarios.FlowError("stop at verified dismissal")
+
+            with (patch.object(scenarios, "Guest", return_value=guest),
+                  patch.object(scenario, "unlock"),
+                  patch.object(scenario, "shot", side_effect=check_screen),
+                  self.assertRaisesRegex(scenarios.FlowError, "stop at verified dismissal")):
+                scenarios.exercise_home_search_seeded_files(scenario, root, ("crosscheck-dir", "crosscheck.txt"))
+
+            self.assertEqual(checked, ["seeded-files-hit-1", "seeded-files-hit-2",
+                                       "seeded-files-results-dismissed"])
+
+    def test_seeded_files_reports_the_stage_where_verification_stops(self):
+        stages = (
+            ("data", "verify-seeded-files-data"),
+            ("ready", "wait-seeded-files-ready"),
+            ("unlock", "unlock-seeded-files"),
+            ("seeded-files-consent", "verify-seeded-files-consent"),
+            ("seeded-files-hit-2", "verify-seeded-files-search"),
+        )
+        for point, stage in stages:
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                scenario = scenarios.Scenario(Path("bundle"), root, "en")
+                if point != "data":
+                    (root / "data.raw").touch()
+                guest = Mock()
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
+
+                def stop_at_screen(_guest, name, _description, **_kwargs):
+                    if name == point:
+                        raise scenarios.FlowError("fixture screen did not appear")
+
+                if point == "ready":
+                    guest.wait_for.side_effect = scenarios.FlowError("fixture screen did not appear")
+                unlock_error = (scenarios.FlowError("fixture screen did not appear")
+                                if point == "unlock" else None)
+                with (patch.object(scenarios, "Guest", return_value=guest),
+                      patch.object(scenario, "unlock", side_effect=unlock_error),
+                      patch.object(scenario, "shot", side_effect=stop_at_screen),
+                      self.assertRaises((FileNotFoundError, scenarios.FlowError))):
+                    scenarios.exercise_home_search_seeded_files(scenario, root, ("folder", "file"))
+                self.assertEqual(scenario.info["Home search stage"], stage)
+                self.assertIn(stage, scenarios.HOME_SEARCH_STAGES)
+
+    def test_home_open_and_initial_results_report_distinct_stages(self):
+        for screen, stage in (
+            ("home-open", "open-home"),
+            ("home-initial-results", "initial-search-results"),
+        ):
+            with self.subTest(screen=screen):
+                scenario = scenarios.Scenario(Path("bundle"), Path("output"), "en")
+                guest = Mock()
+                guest.run = Path("run")
+                guest.lines.return_value = []
+                guest.process.poll.return_value = None
+
+                def stop_at_screen(_guest, name, _description, **_kwargs):
+                    if name == screen:
+                        raise scenarios.FlowError("fixture screen did not appear")
+
+                with (patch.object(scenario, "shot", side_effect=stop_at_screen),
+                      self.assertRaisesRegex(scenarios.FlowError, "fixture screen did not appear")):
+                    scenarios.exercise_home_search_prompt_targets(scenario, guest)
+                self.assertEqual(scenario.info["Home search stage"], stage)
+
+    def test_failure_progress_uses_only_fixed_stages_from_the_matching_run(self):
+        scenario = "home-search-setup"
+        raw = {
+            "scope": "development_guest", "scenario": scenario, "locale": "en",
+            "source": SOURCE, "passed": False, "release_accepted": False,
+            "recorded": {"Home search stage": "verify-seeded-files-search"},
+            "error": "/private/working-data.raw",
+        }
+        self.assertEqual(
+            scenarios.home_search_failure_stage(scenario, SOURCE, raw), "verify-seeded-files-search",
+        )
+        for invalid in (
+            {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
+            {"release_accepted": True}, {"recorded": {"Home search stage": raw["error"]}},
+            {"recorded": {"Home search stage": ["verify-seeded-files-search"]}},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(scenarios.home_search_failure_stage(
+                    scenario, SOURCE, {**raw, **invalid},
+                ))
+        self.assertNotIn("working-data.raw", json.dumps(scenarios.home_public_result(scenario, SOURCE, raw)))
+
+    def test_cli_reports_the_fixed_stage_and_keeps_failure_exit_status(self):
+        scenario = "home-search-setup"
+        raw = {
+            "scope": "development_guest", "scenario": scenario, "locale": "en",
+            "source": SOURCE, "passed": False, "release_accepted": False,
+            "recorded": {"Home search stage": "verify-consent"},
+            "error": "/private/working-data.raw",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            argv = ["scenarios", directory, str(output), "--scenario", scenario,
+                    "--locale", "en", "--source", SOURCE, "--home-public-result"]
+            log = io.StringIO()
+            with (patch("sys.argv", argv), patch.object(scenarios, "run_scenario", return_value=raw),
+                  contextlib.redirect_stdout(log), self.assertRaises(SystemExit) as error):
+                scenarios.main()
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn("Last stage entered: verify-consent.", log.getvalue())
+            self.assertNotIn("working-data.raw", log.getvalue())
+            receipt = json.loads((output / "public-result.json").read_text())
+            self.assertFalse(receipt["passed"])
+            self.assertNotIn("recorded", receipt)
+
+    def test_only_fixed_checks_and_image_identity_are_projected(self):
+        for scenario, names in scenarios.HOME_PUBLIC_CHECKS.items():
+            with self.subTest(scenario=scenario):
+                raw = {
+                    "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
+                    "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
+                    "recorded": {"Home search manifest sha256": "a" * 64, "private": "/tmp/fixture.raw",
+                                 "Home search after relogin reboot media": ["system", "data"]},
+                    "artifacts": {"kernel.bzImage": "b" * 64, "system.raw": "c" * 64},
+                    "steps": [{"screen": "private-screen.ppm"}],
+                }
+                public = scenarios.home_public_result(scenario, SOURCE, raw)
+                expected = {
+                    "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
+                    "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
+                    "home_manifest_sha256": "a" * 64, "kernel_sha256": "b" * 64,
+                }
+                if scenario == "home-search-setup":
+                    expected["after_relogin_media"] = ["system", "data"]
+                self.assertEqual(public, expected)
+                if scenario == "home-search-setup":
+                    for recorded in (
+                        {"Home search manifest sha256": "a" * 64},
+                        {**raw["recorded"], "Home search after relogin reboot media": ["system"]},
+                    ):
+                        with self.subTest(recorded=recorded):
+                            failed = scenarios.home_public_result(scenario, SOURCE, {**raw, "recorded": recorded})
+                            self.assertFalse(failed["passed"])
+                            self.assertNotIn("after_relogin_media", failed)
+                for invalid in (
+                    {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
+                    {"release_accepted": True}, {"error": "/tmp/fixture.raw"},
+                    {"checks": {**raw["checks"], names[0]: 1}},
+                    {"checks": {**raw["checks"], "private": True}}, {"artifacts": {}},
+                    {"recorded": {"Home search manifest sha256": "/tmp/fixture.raw"}},
+                ):
+                    with self.subTest(invalid=invalid):
+                        failed = scenarios.home_public_result(scenario, SOURCE, {**raw, **invalid})
+                        self.assertFalse(failed["passed"])
+                        self.assertNotIn("home_manifest_sha256", failed)
+                        self.assertNotIn("kernel_sha256", failed)
+                        self.assertNotIn("fixture.raw", json.dumps(failed))
+                        self.assertNotIn("private-screen", json.dumps(failed))
 
 
 class FilesManifestTests(unittest.TestCase):

@@ -22,9 +22,21 @@ pub fn dispatch_with_check<P: FilesystemProvider, A: CapabilityAuthorizer>(
     request: Request,
     check_active: &mut dyn FnMut() -> io::Result<()>,
 ) -> Reply {
+    dispatch_with_directory_identity(service, request, None, check_active)
+}
+
+/// Keep listings for the Home selection tied to the Files owner's identity.
+/// The binding comes from the owner, independent of the client request.
+pub fn dispatch_with_directory_identity<P: FilesystemProvider, A: CapabilityAuthorizer>(
+    service: &mut FilesService<P, A>,
+    request: Request,
+    directory_identity: Option<(&Location, DurableResourceId)>,
+    check_active: &mut dyn FnMut() -> io::Result<()>,
+) -> Reply {
     let mut check_files =
         || check_active().map_err(|_| crate::FilesError::new(FilesErrorKind::ProviderUnavailable));
-    dispatch_checked(service, request, &mut check_files).unwrap_or(Reply::Rejected)
+    dispatch_checked(service, request, directory_identity, &mut check_files)
+        .unwrap_or(Reply::Rejected)
 }
 
 /// Search is dispatched separately so callers must supply a live grant check
@@ -82,10 +94,12 @@ pub fn dispatch_search_with_index_hints<P: FilesystemProvider, A: CapabilityAuth
 fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
     service: &mut FilesService<P, A>,
     request: Request,
+    directory_identity: Option<(&Location, DurableResourceId)>,
     check_active: &mut dyn FnMut() -> Result<(), crate::FilesError>,
 ) -> Option<Reply> {
     let actor = Actor::App;
     Some(match request {
+        Request::OpenHomeItem => Reply::Rejected,
         Request::List {
             directory,
             trash: false,
@@ -93,14 +107,25 @@ fn dispatch_checked<P: FilesystemProvider, A: CapabilityAuthorizer>(
             before,
         } => {
             let (cursor, direction) = listing_position(after, before)?;
-            let page = service
-                .list_page_cancellable(
-                    &Location::parse(&directory).ok()?,
+            let directory = Location::parse(&directory).ok()?;
+            let page = match directory_identity {
+                Some((selected, id)) if *selected == directory => {
+                    service.list_durable_directory_page(
+                        &directory,
+                        id,
+                        cursor.as_ref(),
+                        direction,
+                        check_active,
+                    )
+                }
+                _ => service.list_page_cancellable(
+                    &directory,
                     cursor.as_ref(),
                     direction,
                     check_active,
-                )
-                .ok()?;
+                ),
+            }
+            .ok()?;
             Reply::Listed {
                 entries: page.entries.into_iter().map(Entry::from).collect(),
                 has_previous: page.has_previous,
@@ -328,6 +353,41 @@ mod tests {
             location: path.into(),
             id: entry.id.clone(),
         }
+    }
+
+    #[test]
+    fn bound_directory_list_requires_durable_identity_support() {
+        let selected = Location::parse("projects").unwrap();
+        let mut provider = InMemoryProvider::new();
+        provider.insert_folder(&selected).unwrap();
+        provider
+            .insert_file(&Location::parse("projects/plan.txt").unwrap(), b"")
+            .unwrap();
+        let grants = CapabilitySet::from_grants([CapabilityGrant::allow(
+            Location::root(),
+            CapabilityRight::Enumerate,
+        )]);
+        let mut files = FilesService::new(provider, grants);
+        let list = || Request::List {
+            directory: selected.as_str().to_owned(),
+            trash: false,
+            after: Some(PageCursor {
+                folder: false,
+                name: "agenda.txt".into(),
+            }),
+            before: None,
+        };
+
+        assert!(matches!(dispatch(&mut files, list()), Reply::Listed { .. }));
+        assert!(matches!(
+            dispatch_with_directory_identity(
+                &mut files,
+                list(),
+                Some((&selected, DurableResourceId(1))),
+                &mut || Ok(()),
+            ),
+            Reply::Rejected
+        ));
     }
 
     #[test]

@@ -64,6 +64,7 @@ jobs:
       fail-fast: false
       matrix:
         manifest:
+          - crates/nagi-home-owner-channel/Cargo.toml
           - user/nagi-home-search/Cargo.toml
           - tests/first-party-integration/Cargo.toml
     steps:

@@ -251,6 +251,19 @@ pub trait FilesystemProvider {
         check_active()?;
         Ok(page)
     }
+    /// Return a bounded page from the opened directory with this durable
+    /// identity. Providers without durable identities fail closed.
+    fn list_durable_directory_page(
+        &self,
+        location: &Location,
+        _id: DurableResourceId,
+        _cursor: Option<&ListingCursor>,
+        _direction: ListingDirection,
+        _check_active: &mut dyn FnMut() -> Result<(), FilesError>,
+    ) -> Result<ListingPage, FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
     fn metadata(&self, location: &Location) -> Result<FileEntry, FilesError>;
     /// Observe current metadata and its durable identity in the same owner
     /// operation. Preview providers cannot substitute a transient identity.
@@ -267,6 +280,16 @@ pub trait FilesystemProvider {
         location: &Location,
         _expected: ResourceId,
     ) -> Result<(FileEntry, DurableResourceId), FilesError> {
+        Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
+    }
+
+    /// Read an existing owner identity for the previously enumerated entry.
+    /// Providers without such an identity cannot supply cross-app results.
+    fn existing_current_durable_resource(
+        &self,
+        location: &Location,
+        _expected: ResourceId,
+    ) -> Result<Option<(FileEntry, DurableResourceId)>, FilesError> {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
     }
 

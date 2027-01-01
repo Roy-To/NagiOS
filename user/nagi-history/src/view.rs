@@ -1002,16 +1002,9 @@ fn append_ids_inline(
     output: &mut [u8],
     mut offset: usize,
 ) -> Result<usize, ViewError> {
-    let ids: [Option<ObjectId>; 4] = {
-        let mut values = [None; 4];
-        for (index, id) in ids.take(values.len()).enumerate() {
-            values[index] = Some(id);
-        }
-        values
-    };
     offset = append_localized(locale, en_label, ja_label, output, offset)?;
     let mut first = true;
-    for id in ids.iter().filter_map(|id| *id) {
+    for id in ids {
         if !first {
             offset = append_text(output, offset, b",").map_err(ViewError::from)?;
         }
@@ -1320,6 +1313,68 @@ mod tests {
         assert!(detail.contains("トランザクション: 9"));
         assert!(detail.contains("アプリ: 1 | セッション: 2 | ノード: 3 | デバイス: 5"));
         assert!(detail.contains("操作グループ: 10"));
+    }
+
+    #[test]
+    fn activity_views_render_all_eight_restore_targets() {
+        let mut ledger = ActivityLedger::new();
+        let mut draft = ActivityDraft::new(
+            time(1),
+            USER,
+            CONTEXT,
+            crate::activity::ActionKind::RestoreApplied,
+        )
+        .with_result(EventResult::Succeeded);
+        for id in 1..=8 {
+            draft = draft.with_target(ObjectId(id)).unwrap();
+        }
+        let id = ledger.append(draft).unwrap();
+
+        for (locale, detail_label, timeline_label) in [
+            (UserLocale::EnUs, "Targets: ", "Objects: "),
+            (UserLocale::JaJp, "対象: ", "対象: "),
+        ] {
+            let mut output = [0; 1024];
+            let length = render_event_detail(
+                &ledger,
+                id,
+                USER,
+                &Visible,
+                &EpochTimeFormatter,
+                locale,
+                &mut output,
+            )
+            .unwrap();
+            let detail = core::str::from_utf8(&output[..length]).unwrap();
+            assert!(
+                detail
+                    .lines()
+                    .any(|line| { line.strip_prefix(detail_label) == Some("1,2,3,4,5,6,7,8") }),
+                "{detail}"
+            );
+
+            let length = render_timeline(
+                &ledger,
+                ActivityQuery::default(),
+                USER,
+                &Visible,
+                &EpochTimeFormatter,
+                locale,
+                &mut output,
+            )
+            .unwrap();
+            let timeline = core::str::from_utf8(&output[..length]).unwrap();
+            assert_eq!(
+                timeline
+                    .trim_end_matches('\n')
+                    .rsplit(" | ")
+                    .next()
+                    .unwrap()
+                    .strip_prefix(timeline_label),
+                Some("1,2,3,4,5,6,7,8"),
+                "{timeline}"
+            );
+        }
     }
 
     #[test]

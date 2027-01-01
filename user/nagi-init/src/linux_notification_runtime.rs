@@ -188,6 +188,22 @@ impl DesktopNotificationOwner {
                 }
                 ("marked-read", published)
             }
+            [a, b]
+                if a.read_state == ReadState::Unread
+                    && b.read_state == ReadState::Unread
+                    && (a.id == published || b.id == published) =>
+            {
+                // READY is the only write on this boot. Reopen the prior
+                // dismissal through the live authenticated Desktop query.
+                let dismissed = query(None, LifecycleState::Dismissed)?;
+                let [original] = dismissed.as_slice() else {
+                    return Err(NotificationError::CorruptState);
+                };
+                if original.read_state != ReadState::Read {
+                    return Err(NotificationError::CorruptState);
+                }
+                ("verified-dismissed", original.id)
+            }
             [a, b] => {
                 let (current, original) = if a.id == published { (a, b) } else { (b, a) };
                 if current.id != published

@@ -9,7 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [dev-dependencies]
 nagi-package = { path = "../../user/nagi-package" }
