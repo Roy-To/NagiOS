@@ -1550,13 +1550,24 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
         sign_out(s, guest, 2, "signed-out")
     finally:
         guest.stop()
+    s.verify_data_identity()
     fillers, repaired = fill_data(s.data)
-    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.verify_data_identity()
+    remaining = free_blocks(s.data)
+    s.info["Data free blocks after filling"] = remaining
+    if remaining != 0:
+        raise DataError("Data did not reach zero free blocks")
     s.steps.append({"step": "Data filled from outside", "screen": None})
     for attempt, name, check in ((1, "with Data full", "starts with Data full"),
                                  (2, "after space was freed", "starts again after space is freed")):
         if attempt == 2:
+            s.verify_data_identity()
             repaired += free_space(s.data, fillers)
+            s.verify_data_identity()
+            remaining = free_blocks(s.data)
+            s.info["Data free blocks after cleanup"] = remaining
+            if remaining <= 0:
+                raise DataError("Data still has no free blocks after cleanup")
             s.steps.append({"step": "space freed from outside", "screen": None})
         guest = s.boot()
         try:
@@ -1567,6 +1578,7 @@ def data_full_start(s: Scenario) -> dict[str, bool]:
         finally:
             guest.stop()
         checks[check] = started
+    s.verify_data_identity()
     view = read_data(s.data)
     repaired += view.repairs
     kept = view.note("kept note")
