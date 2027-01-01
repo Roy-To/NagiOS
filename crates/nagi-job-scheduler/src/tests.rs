@@ -5,6 +5,8 @@ use std::thread;
 
 use super::*;
 
+type NthGetGate = (usize, Arc<Barrier>, Arc<Barrier>);
+
 #[derive(Default)]
 struct TestAuthority {
     denied_actions: Mutex<HashSet<(String, JobAction)>>,
@@ -21,7 +23,7 @@ struct TestAuthority {
 struct BlockNthGetStore {
     inner: Arc<InMemoryJobStore>,
     list_calls: AtomicUsize,
-    get_gate: Mutex<Option<(usize, Arc<Barrier>, Arc<Barrier>)>>,
+    get_gate: Mutex<Option<NthGetGate>>,
     interrupted_cas_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     queued_cas_channel_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }

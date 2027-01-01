@@ -1355,6 +1355,19 @@ impl fmt::Display for ConstraintError {
 
 impl std::error::Error for ConstraintError {}
 
+fn validate_token(value: &str, max: usize, _label: &'static str) -> Result<(), ConstraintError> {
+    if value.is_empty()
+        || value.len() > max
+        || !value.as_bytes()[0].is_ascii_alphanumeric()
+        || value.as_bytes().iter().any(|byte| {
+            !(byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'-'))
+        })
+    {
+        return Err(ConstraintError::InvalidIdentifier);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod progress_decode_tests {
     use super::*;
@@ -1422,17 +1435,4 @@ mod progress_decode_tests {
             );
         }
     }
-}
-
-fn validate_token(value: &str, max: usize, _label: &'static str) -> Result<(), ConstraintError> {
-    if value.is_empty()
-        || value.len() > max
-        || !value.as_bytes()[0].is_ascii_alphanumeric()
-        || value.as_bytes().iter().any(|byte| {
-            !(byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'-'))
-        })
-    {
-        return Err(ConstraintError::InvalidIdentifier);
-    }
-    Ok(())
 }
