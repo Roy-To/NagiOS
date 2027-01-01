@@ -2595,6 +2595,13 @@ impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
     fn launch_record(&self) -> &LaunchRecord {
         linux_x86_64_process::SealedC3ApplicationProcessIdentity::launch_record(self)
     }
+
+    #[cfg(nagi_dev_servo_media)]
+    fn development_servo_session(
+        &self,
+    ) -> Option<&nagi_identity_session::SessionLeaseRevalidationHandle> {
+        linux_x86_64_process::SealedC3ApplicationProcessIdentity::development_servo_session(self)
+    }
 }
 
 #[cfg(all(
@@ -4751,6 +4758,9 @@ mod linux_x86_64_process {
         process_generation: NonZeroU64,
         launch_record: LaunchRecord,
         exact_reap_signal: SealedC3ApplicationSurfaceReapSignal,
+        #[cfg(nagi_dev_servo_media)]
+        development_servo_session:
+            Option<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>>,
     }
 
     impl<LaunchRecord> SealedC3ApplicationProcessIdentity<LaunchRecord> {
@@ -4764,6 +4774,17 @@ mod linux_x86_64_process {
 
         pub(super) fn launch_record(&self) -> &LaunchRecord {
             &self.launch_record
+        }
+
+        #[cfg(all(
+            nagi_dev_servo_media,
+            feature = "desktop-login",
+            not(linux_dev_preview_smoke)
+        ))]
+        pub(super) fn development_servo_session(
+            &self,
+        ) -> Option<&nagi_identity_session::SessionLeaseRevalidationHandle> {
+            self.development_servo_session.as_deref()
         }
 
         pub(super) fn is_same_reap_signal(
@@ -4801,6 +4822,8 @@ mod linux_x86_64_process {
                 process_generation,
                 launch_record,
                 exact_reap_signal,
+                #[cfg(nagi_dev_servo_media)]
+                development_servo_session: None,
             }
         }
     }
@@ -4881,6 +4904,9 @@ mod linux_x86_64_process {
         pidfd: SpawnedProcessPidfd,
         endpoint: StdOwnedFd,
         owner_channel: Option<SealedC3ApplicationOwnerChannelHandoff>,
+        #[cfg(nagi_dev_servo_media)]
+        development_servo_session:
+            Option<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>>,
     }
 
     impl SealedC3ApplicationSurfaceResources {
@@ -4897,6 +4923,8 @@ mod linux_x86_64_process {
                     process_generation,
                     launch_record,
                     exact_reap_signal,
+                    #[cfg(nagi_dev_servo_media)]
+                    development_servo_session: self.development_servo_session,
                 },
                 pidfd: self.pidfd,
                 stream: std::os::unix::net::UnixStream::from(self.endpoint),
@@ -4951,6 +4979,8 @@ mod linux_x86_64_process {
                 process_generation,
                 launch_record,
                 exact_reap_signal,
+                #[cfg(nagi_dev_servo_media)]
+                development_servo_session: None,
             },
             pidfd,
             stream,
@@ -9102,6 +9132,47 @@ mod linux_x86_64_process {
         Ok(())
     }
 
+    #[cfg(nagi_dev_servo_media)]
+    fn transfer_development_servo_surface<T>(
+        session_revocation_sent: bool,
+        session: Option<&nagi_identity_session::SessionLeaseRevalidationHandle>,
+        transfer: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        if session_revocation_sent {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "development Servo termination was already requested for Session revocation",
+            ));
+        }
+        let session = session.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "development Servo surface lost its launch Session",
+            )
+        })?;
+        session
+            .with_live_session_effect(transfer)
+            .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_refuses_transfer_after_revocation_before_reap() {
+        let error = transfer_development_servo_surface::<()>(true, None, || {
+            panic!("a child with termination pending cannot transfer its surface")
+        })
+        .expect_err("revocation notice alone must reject handoff before exact reap");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("termination was already requested"));
+
+        let error = transfer_development_servo_surface::<()>(false, None, || {
+            panic!("a child without its Session cannot transfer its surface")
+        })
+        .expect_err("missing launch Session must reject handoff");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("lost its launch Session"));
+    }
+
     #[cfg(all(test, nagi_dev_servo_media))]
     #[test]
     fn development_servo_identity_cannot_prepare_package_bytes() {
@@ -9860,29 +9931,57 @@ mod linux_x86_64_process {
                     "app surface channel was already transferred or is unavailable",
                 ));
             }
-            let pidfd = child
-                .raw
-                .spawned
-                .as_ref()
-                .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
-                .duplicate_for_authority()?;
-            if pidfd.process_id() != expected_process_id || child.process_id != expected_process_id
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "surface channel pidfd does not match the exact live child",
-                ));
+            #[cfg(nagi_dev_servo_media)]
+            let is_development_servo =
+                child.raw.endpoint_policy == ProcessEndpointPolicy::DevelopmentServoSurface;
+            #[cfg(nagi_dev_servo_media)]
+            let development_servo_session = if is_development_servo {
+                if child.raw.application_owner_channel.is_some() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                child.raw.development_servo_session.clone()
+            } else {
+                None
+            };
+            #[cfg(nagi_dev_servo_media)]
+            let session_revocation_sent = child.raw.session_revocation_sent;
+
+            let mut transfer = || {
+                let pidfd = child
+                    .raw
+                    .spawned
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
+                    .duplicate_for_authority()?;
+                if pidfd.process_id() != expected_process_id || child.process_id != expected_process_id
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "surface channel pidfd does not match the exact live child",
+                    ));
+                }
+                let endpoint = child
+                    .raw
+                    .endpoint
+                    .take()
+                    .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
+                Ok(C3ApplicationSurfaceResources {
+                    pidfd,
+                    endpoint,
+                    owner_channel: child.raw.application_owner_channel.take(),
+                    #[cfg(nagi_dev_servo_media)]
+                    development_servo_session: development_servo_session.clone(),
+                })
+            };
+            #[cfg(nagi_dev_servo_media)]
+            if is_development_servo {
+                return transfer_development_servo_surface(
+                    session_revocation_sent,
+                    development_servo_session.as_deref(),
+                    transfer,
+                );
             }
-            let endpoint = child
-                .raw
-                .endpoint
-                .take()
-                .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
-            Ok(C3ApplicationSurfaceResources {
-                pidfd,
-                endpoint,
-                owner_channel: child.raw.application_owner_channel.take(),
-            })
+            transfer()
         }
 
         fn duplicate_pidfd_for_prepared(

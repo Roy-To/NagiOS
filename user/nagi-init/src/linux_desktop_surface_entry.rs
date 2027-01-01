@@ -32,6 +32,10 @@ pub(crate) trait C3DesktopApplicationIdentity {
     fn process_generation(&self) -> NonZeroU64;
     fn app_id(&self) -> AppId;
     fn launch_record(&self) -> &Self::LaunchRecord;
+
+    /// A development worker is bound to the exact lease used at launch.
+    #[cfg(nagi_dev_servo_media)]
+    fn development_servo_session(&self) -> Option<&SessionLeaseRevalidationHandle>;
 }
 
 /// Typed field view over C3's private exact-reap receipt. C2 performs the
@@ -180,6 +184,8 @@ pub(crate) enum C2DesktopSessionError {
 
 #[derive(Debug)]
 pub(crate) enum C2DesktopAttachError {
+    #[cfg(nagi_dev_servo_media)]
+    C1BindingMismatch,
     SessionRevoked,
     PidfdMismatch,
     ApplicationOwnerChannelAppIdMismatch,
@@ -267,6 +273,22 @@ impl C2DesktopSession {
         Owner: C3DesktopApplicationIdentity,
         Pidfd: C3DesktopApplicationPidfd,
     {
+        #[cfg(nagi_dev_servo_media)]
+        if owner
+            .development_servo_session()
+            .is_some_and(|lease| {
+                !self.issued.matches_revalidation_handle(lease)
+                    || lease.generation() != self.revalidation.generation()
+            })
+        {
+            return Err(C2DesktopAttachFailure {
+                owner,
+                pidfd,
+                stream,
+                error: C2DesktopAttachError::C1BindingMismatch,
+            });
+        }
+
         let assignment = match self.assignments.issue(max_width, max_height) {
             Ok(assignment) => assignment,
             Err(error) => {
@@ -995,6 +1017,11 @@ mod tests {
 
         fn launch_record(&self) -> &Self::LaunchRecord {
             &self.launch_record
+        }
+
+        #[cfg(nagi_dev_servo_media)]
+        fn development_servo_session(&self) -> Option<&SessionLeaseRevalidationHandle> {
+            None
         }
     }
 
