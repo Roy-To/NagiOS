@@ -25,6 +25,8 @@ static mut TAMPERED_PACKAGE: [u8; nagi_package::MAX_PACKAGE_BYTES] =
 // Keep in sync with `user/nagi-isolated-app/src/bin/faulting_app.rs`.
 const FAULT_PROTOCOL_ID: u16 = 0x4643;
 const OPCODE_LAUNCH_FAULT: u16 = 1;
+const OPCODE_PROBE_ALIVE: u16 = 2;
+const OPCODE_ALIVE: u16 = 3;
 /// Page fault, invalid opcode, and general protection, in that order.
 const FAULT_KINDS: [(u8, u64); 3] = [(1, 14), (2, 6), (3, 13)];
 const FAULT_PLACEMENT: LaunchPlacement = LaunchPlacement {
@@ -231,6 +233,28 @@ fn raise_fault(launched: &supervisor::Launched, kind: u8) -> bool {
     channel_send(launched.endpoint, &request)
 }
 
+/// Prove that a live sibling can still complete an ordinary IPC round trip
+/// after another isolated process faults. A registry entry alone does not
+/// establish that the surviving child is responsive.
+fn probe_sibling_alive(launched: &supervisor::Launched) -> bool {
+    let request =
+        ChannelSendRequest::new(FAULT_PROTOCOL_ID, PROTOCOL_VERSION, 0, OPCODE_PROBE_ALIVE);
+    if !channel_send(launched.endpoint, &request) {
+        return false;
+    }
+    let mut response = ChannelReceiveResult::default();
+    channel_receive(launched.endpoint, &mut response).is_some_and(|_| {
+        response.protocol_id == FAULT_PROTOCOL_ID
+            && response.version == PROTOCOL_VERSION
+            && response.opcode == OPCODE_ALIVE
+            && response.flags == 0
+            && response.request_id == 0
+            && response.payload_len == 0
+            && response.transfer_count == 0
+            && response.sender_process_id == launched.record.process_id
+    })
+}
+
 fn reaped_with_fault(launched: supervisor::Launched, vector: u64) -> bool {
     let process_id = launched.record.process_id;
     supervisor::reap(launched).is_some_and(|status| {
@@ -283,9 +307,10 @@ fn fault_containment() -> bool {
     if !raise_fault(&first, page_kind) || !reaped_with_fault(first, page_vector) {
         return fail(b"first concurrent fault");
     }
-    if supervisor::resolve(second_id).is_none() {
+    if supervisor::resolve(second_id) != Some(second.record) || !probe_sibling_alive(&second) {
         return fail(b"sibling did not survive a fault");
     }
+    console_write(b"Nagi isolated process sibling remained responsive after fault PASS\r\n");
     if !raise_fault(&second, opcode_kind) || !reaped_with_fault(second, opcode_vector) {
         return fail(b"second concurrent fault");
     }

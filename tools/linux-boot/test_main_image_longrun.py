@@ -8,11 +8,19 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from build_main_image import newc
-from run_main_image_flow import DESKTOP_READY, DISPLAY_READY, FlowError, Guest, qcode
+from run_main_image_flow import DESKTOP_READY, DISPLAY_READY, FlowError, Guest, qcode, qemu_argv
 from run_main_image_longrun import LOGIN_COMMITTED, LOGIN_REVOKED, LongRun, descriptor_counts, first_change, wait_timed
 
 
 class TrendEvidenceTests(unittest.TestCase):
+    def test_baseline_load_runner_uses_exactly_four_vcpus_and_eight_gib(self):
+        argv = qemu_argv(Path("/bundle"))
+        self.assertEqual(argv.count("-smp"), 1)
+        self.assertEqual(argv[argv.index("-smp") + 1], "4")
+        self.assertEqual(argv.count("-m"), 1)
+        self.assertEqual(argv[argv.index("-m") + 1], "8192")
+        self.assertEqual(argv[argv.index("-machine") + 1], "q35")
+
     def test_serial_readiness_must_be_observed_within_the_original_deadline(self):
         for marker in (DISPLAY_READY, DESKTOP_READY):
             for observed in (219.75, 220, 220.25):
