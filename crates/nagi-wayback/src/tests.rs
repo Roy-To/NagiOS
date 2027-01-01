@@ -24,6 +24,21 @@ impl SnapshotStore for CountingSnapshotMap {
     }
 }
 
+struct MismatchedSnapshotStore {
+    requested: SnapshotId,
+    returned: SnapshotManifest,
+}
+
+impl SnapshotStore for MismatchedSnapshotStore {
+    fn get_manifest(&self, id: &SnapshotId) -> Result<Option<SnapshotManifest>, StoreError> {
+        if id == &self.requested {
+            Ok(Some(self.returned.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 fn actor(kind: ActorKind) -> ActorMetadata {
     ActorMetadata {
         kind,
@@ -573,6 +588,45 @@ fn missing_or_incompatible_snapshot_never_produces_an_executable_plan() {
         .blockers
         .iter()
         .any(|reason| matches!(reason, PlanBlocker::CompatibilityMismatch { .. })));
+}
+
+#[test]
+fn snapshot_store_returning_a_different_manifest_id_is_rejected() {
+    let mut ledger = ledger();
+    let transaction_id = ledger
+        .start_transaction(transaction("mismatched-snapshot-tx", 1))
+        .unwrap();
+    let requested_id = SnapshotId::new("requested-snapshot").unwrap();
+    let returned_id = SnapshotId::new("different-snapshot").unwrap();
+    let boundary = ledger.current_boundary().unwrap();
+    let mut draft = entry(
+        "mismatched-snapshot-entry",
+        2,
+        Some("mismatched-snapshot-tx"),
+        Reversibility::SnapshotRequired {
+            snapshot_id: Some(requested_id.clone()),
+        },
+    );
+    draft.snapshot_refs.push(requested_id.clone());
+    ledger.append_entry(draft).unwrap();
+    ledger.commit_transaction(&transaction_id, 3).unwrap();
+
+    let snapshots = MismatchedSnapshotStore {
+        requested: requested_id.clone(),
+        returned: snapshot("different-snapshot", scope_for_note(), boundary),
+    };
+    let plan = ledger
+        .plan_transaction_restore(&transaction_id, &snapshots, Some("state-v1"))
+        .unwrap();
+
+    assert!(!plan.executable);
+    assert!(plan.steps.is_empty());
+    assert!(plan.blockers.iter().any(|blocker| matches!(
+        blocker,
+        PlanBlocker::InvalidSnapshotManifest { snapshot_id, reason }
+            if snapshot_id == &requested_id && reason.contains("does not match requested id")
+    )));
+    assert!(!plan.required_snapshots.contains(&returned_id));
 }
 
 #[test]
