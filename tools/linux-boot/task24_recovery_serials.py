@@ -13,7 +13,9 @@ import json
 import re
 from pathlib import Path
 
-MAX_SERIAL_BYTES = 4 * 1024 * 1024
+MAX_CLI_SERIAL_BYTES = 4 * 1024 * 1024
+MAX_SERIAL_BYTES = MAX_CLI_SERIAL_BYTES  # Preserve the existing CLI-limit name.
+MAX_VALIDATED_SERIAL_BYTES = 16 * 1024 * 1024
 
 
 class SerialInputError(ValueError):
@@ -92,14 +94,18 @@ NOTE_PATTERNS = {
 
 
 def _complete_lines(serial: str, phase: str) -> list[str]:
-    if len(serial) > MAX_SERIAL_BYTES:
-        raise SerialInputError(f"{phase} serial input exceeds {MAX_SERIAL_BYTES} bytes")
+    if len(serial) > MAX_VALIDATED_SERIAL_BYTES:
+        raise SerialInputError(
+            f"{phase} serial input exceeds {MAX_VALIDATED_SERIAL_BYTES} bytes"
+        )
     try:
         serial_bytes = serial.encode("utf-8")
     except UnicodeEncodeError:
         raise SerialInputError(f"{phase} serial input is not valid UTF-8") from None
-    if len(serial_bytes) > MAX_SERIAL_BYTES:
-        raise SerialInputError(f"{phase} serial input exceeds {MAX_SERIAL_BYTES} bytes")
+    if len(serial_bytes) > MAX_VALIDATED_SERIAL_BYTES:
+        raise SerialInputError(
+            f"{phase} serial input exceeds {MAX_VALIDATED_SERIAL_BYTES} bytes"
+        )
     if not serial.endswith(("\n", "\r")):
         raise ValueError(f"{phase} serial ends with a partial line")
     lines = serial.splitlines()
@@ -110,9 +116,9 @@ def _complete_lines(serial: str, phase: str) -> list[str]:
 
 def _read_serial_file(path: Path) -> str:
     with path.open("rb") as stream:
-        data = stream.read(MAX_SERIAL_BYTES + 1)
-    if len(data) > MAX_SERIAL_BYTES:
-        raise SerialInputError(f"serial input exceeds {MAX_SERIAL_BYTES} bytes")
+        data = stream.read(MAX_CLI_SERIAL_BYTES + 1)
+    if len(data) > MAX_CLI_SERIAL_BYTES:
+        raise SerialInputError(f"serial input exceeds {MAX_CLI_SERIAL_BYTES} bytes")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:

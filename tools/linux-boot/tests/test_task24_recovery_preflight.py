@@ -119,7 +119,7 @@ class Task24RecoveryPreflightTests(unittest.TestCase):
         save, read = make_save_read_pair()
         read_bytes = read.encode("utf-8")
         save_bytes = save.encode("utf-8")
-        max_bytes = serials.MAX_SERIAL_BYTES
+        max_bytes = serials.MAX_CLI_SERIAL_BYTES
 
         def invoke_cli(raw_save: bytes) -> tuple[int, str, str]:
             with tempfile.TemporaryDirectory() as temporary:
@@ -163,10 +163,19 @@ class Task24RecoveryPreflightTests(unittest.TestCase):
         self.assertEqual(rejected, 2)
         self.assertIn("serial input is not valid UTF-8", error)
 
+    def test_shared_validator_keeps_interactive_runner_sixteen_mib_limit(self) -> None:
+        save, read = make_save_read_pair()
+        save += "synthetic-diagnostic-padding=" + "x" * (5 * 1024 * 1024) + "\n"
+        self.assertGreater(len(save.encode("utf-8")), 5 * 1024 * 1024)
+        self.assertEqual(
+            serials.validate_save_read(save, read),
+            {"object": "0000000000000001", "revision": 2, "ready_count": 1},
+        )
         with self.assertRaisesRegex(
-            serials.SerialInputError, f"save serial input exceeds {max_bytes} bytes"
+            serials.SerialInputError,
+            f"save serial input exceeds {serials.MAX_VALIDATED_SERIAL_BYTES} bytes",
         ):
-            serials.validate_save_read(save + "é" * (max_bytes // 2), read)
+            serials._complete_lines("x" * (16 * 1024 * 1024 + 1) + "\n", "save")
 
     def test_provision_marker_requires_one_exact_success_line(self) -> None:
         marker = (
