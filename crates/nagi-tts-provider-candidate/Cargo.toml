@@ -14,5 +14,5 @@ jbonsai = { version = "=0.4.2", default-features = true }
 jpreprocess = { version = "=0.15.0", default-features = false, features = ["tokenizer"] }
 jlabel = "=0.1.10"
 lindera-dictionary = { version = "=3.0.7", default-features = false }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"

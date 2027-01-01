@@ -9,7 +9,7 @@ nagi-local-ai-channel = { path = "../../crates/nagi-local-ai-channel" }
 nagi-model = { path = "../../crates/nagi-model" }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs"] }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 
 [workspace]
 resolver = "2"
