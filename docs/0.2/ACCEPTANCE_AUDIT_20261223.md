@@ -71,7 +71,7 @@
 | 対象外 | 1 |
 | 合計 | 203 |
 
-「推測」と書いた項目は 8 件で、上の数に含まれます。「ある」のうち 39 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表では「なし（Host のみ）」と書いています）。
+「推測」と書いた項目は 8 件で、上の数に含まれます。「ある」のうち 39 件は、項目の文面が target を求めていないと判断し、Host の試験だけで「ある」としたものです（表の「残りの作業」に「なし（Host のみ）」と書いた行）。
 
 12/24 の版から、12/26 の固定 `main` で実行できる Host 上の条件がそろった8項目を「ある」に上げました。M06.05、M17.02、M17.03、M17.05、M19.06、M24.06、M25.01、M26.06です。`1c31c59` 以降の PR では、M05.03、M05.04、M09.04、M12.02、M15.08、M17.04、M20.01、M20.04、M23.04の9項目を追加で「ある」にしました。M11.05は版付き変更通知の単体契約と試験が入ったため「一部」、M12.05は0.1.1の XAPP v1 互換対照はあるが0.1形式からの移行がないため「ない」のままです。AI・Home・Settingsの製品接続、target での再起動、負荷、実機描画を求める行は、Host 試験が増えても「一部」のままです。
 
@@ -122,7 +122,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M02.02 | ある | `source_revision_change_is_classified`、`feature_target_and_toolchain_changes_have_specific_classes`（実行: CI） | なし |
 | M02.03 | ある | `requested_missing_artifact_fails_closed`、`cli.rs` の `fingerprint_binary_and_library_dispatch_fail_closed_for_missing_artifacts`（実行: CI） | なし |
 | M02.04 | ある | `secret_like_environment_values_are_never_emitted`（実行: CI） | なし |
-| M02.05 | ある | fingerprint implementation と source-owner State は既に main に採用済み。採用 commit `bc7f8384e8` と、別の PR #34 merge commit `b4f42ec9` は区別する。main `472e02f0` の [Nagi CI `53149492526`（CI2）](https://github.com/Roy-To/NagiOS/actions/runs/53149492526) で fingerprint tests と共有登録検証が成功し、Ubuntu `dev verify` は登録32件・state 25件を検証、Windows launcher も state verification 成功。元の `build-provenance/state.json` は採用時の証拠として保持され、旧 BLOCKED は登録前の履歴 | なし（Host foundation の範囲。release artifact から入力への追跡は M02.06 の残り） |
+| M02.05 | ある | fingerprint implementation と source-owner State は既に main に採用済み。採用 commit `bc7f8384e8` と、別の PR #34 merge commit `b4f42ec9` は区別する。main `472e02f0` の [Nagi CI `53149492526`（CI2）](https://github.com/Roy-To/NagiOS/actions/runs/53149492526) で fingerprint tests と共有登録検証が成功し、Ubuntu `dev verify` は登録32件・state 25件を検証、Windows launcher も state verification 成功。元の `build-provenance/state.json` は採用時の証拠として保持され、旧 BLOCKED は登録前の履歴 | なし（Host のみ。Host foundation の範囲。release artifact から入力への追跡は M02.06 の残り） |
 | M02.06 | 一部 | `release-kernel-provenance.yml`（カーネルの来歴証明） | カーネル以外（rootfs、アプリ、パッチ）を含め、公開物から入力まで辿る |
 
 ### M03 ライセンス / SBOM / リリース準拠
