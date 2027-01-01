@@ -292,7 +292,7 @@ impl ModelRegistry {
             .entries()
             .iter()
             .filter_map(|entry| {
-                if !selection_matches(entry, request) {
+                if !self.selection_matches(entry, request) {
                     return None;
                 }
                 let health = providers.health(&entry.manifest.provider.provider_id)?;
@@ -350,14 +350,70 @@ impl ModelRegistry {
         if !health.is_usable() {
             return Err(ManualOverrideFailure::ProviderUnavailable);
         }
-        if !selection_matches(entry, request) {
-            return Err(selection_failure(entry, request));
+        if !self.selection_matches(entry, request) {
+            return Err(self.selection_failure(entry, request));
         }
         Ok(RouteCandidate {
             model_id: entry.manifest.model_id.clone(),
             provider_id: provider_id.clone(),
             health,
         })
+    }
+
+    fn selection_matches(&self, entry: &crate::ModelEntry, request: &SelectionRequest<'_>) -> bool {
+        entry.is_selectable()
+            && self.supports_requested_capability(entry, request)
+            && request
+                .role
+                .is_none_or(|role| entry.manifest.has_role(role))
+            && entry.manifest.context.max_input_tokens >= request.minimum_context_tokens
+            && resources_fit(&entry.manifest, request.resources)
+            && (request.target_architecture.is_empty()
+                || entry.manifest.compatibility.architectures.is_empty()
+                || entry
+                    .manifest
+                    .compatibility
+                    .architectures
+                    .iter()
+                    .any(|arch| arch == request.target_architecture))
+            && (!request.offline_only || entry.manifest.execution == ExecutionScope::Local)
+    }
+
+    fn selection_failure(
+        &self,
+        entry: &crate::ModelEntry,
+        request: &SelectionRequest<'_>,
+    ) -> ManualOverrideFailure {
+        let cached_capability = entry.supported_capabilities.contains(request.capability);
+        let request_capability = self.supports_requested_capability(entry, request);
+        if !cached_capability && !request_capability {
+            ManualOverrideFailure::CapabilityMismatch
+        } else if request
+            .role
+            .is_some_and(|role: &RoleId| !entry.manifest.has_role(role))
+        {
+            ManualOverrideFailure::RoleMismatch
+        } else if entry.manifest.context.max_input_tokens < request.minimum_context_tokens {
+            ManualOverrideFailure::ContextTooSmall
+        } else if !resources_fit(&entry.manifest, request.resources) {
+            ManualOverrideFailure::ResourceBudget
+        } else if !request.target_architecture.is_empty()
+            && !entry.manifest.compatibility.architectures.is_empty()
+            && !entry
+                .manifest
+                .compatibility
+                .architectures
+                .iter()
+                .any(|arch| arch == request.target_architecture)
+        {
+            ManualOverrideFailure::ArchitectureMismatch
+        } else if !request_capability {
+            ManualOverrideFailure::ArchitectureMismatch
+        } else if request.offline_only && entry.manifest.execution != ExecutionScope::Local {
+            ManualOverrideFailure::OfflineOnly
+        } else {
+            ManualOverrideFailure::ModelNotSelectable
+        }
     }
 }
 
@@ -379,57 +435,6 @@ fn selected_path(route: RouteKind) -> SelectedRoutePath {
     match route {
         RouteKind::Generative => SelectedRoutePath::Generative,
         RouteKind::Decision => SelectedRoutePath::Decision,
-    }
-}
-
-fn selection_matches(entry: &crate::ModelEntry, request: &SelectionRequest<'_>) -> bool {
-    entry.is_selectable()
-        && entry.supported_capabilities.contains(request.capability)
-        && request
-            .role
-            .is_none_or(|role| entry.manifest.has_role(role))
-        && entry.manifest.context.max_input_tokens >= request.minimum_context_tokens
-        && resources_fit(&entry.manifest, request.resources)
-        && (request.target_architecture.is_empty()
-            || entry.manifest.compatibility.architectures.is_empty()
-            || entry
-                .manifest
-                .compatibility
-                .architectures
-                .iter()
-                .any(|arch| arch == request.target_architecture))
-        && (!request.offline_only || entry.manifest.execution == ExecutionScope::Local)
-}
-
-fn selection_failure(
-    entry: &crate::ModelEntry,
-    request: &SelectionRequest<'_>,
-) -> ManualOverrideFailure {
-    if !entry.supported_capabilities.contains(request.capability) {
-        ManualOverrideFailure::CapabilityMismatch
-    } else if request
-        .role
-        .is_some_and(|role: &RoleId| !entry.manifest.has_role(role))
-    {
-        ManualOverrideFailure::RoleMismatch
-    } else if entry.manifest.context.max_input_tokens < request.minimum_context_tokens {
-        ManualOverrideFailure::ContextTooSmall
-    } else if !resources_fit(&entry.manifest, request.resources) {
-        ManualOverrideFailure::ResourceBudget
-    } else if !request.target_architecture.is_empty()
-        && !entry.manifest.compatibility.architectures.is_empty()
-        && !entry
-            .manifest
-            .compatibility
-            .architectures
-            .iter()
-            .any(|arch| arch == request.target_architecture)
-    {
-        ManualOverrideFailure::ArchitectureMismatch
-    } else if request.offline_only && entry.manifest.execution != ExecutionScope::Local {
-        ManualOverrideFailure::OfflineOnly
-    } else {
-        ManualOverrideFailure::ModelNotSelectable
     }
 }
 
@@ -498,6 +503,49 @@ mod tests {
         registry
     }
 
+    fn model_registry_with_cross_arch_capabilities() -> (ModelRegistry, ModelId, ProviderId) {
+        let mut manifest = ModelManifest::parse_json(
+            include_str!("../tests/fixtures/granite-4.2-3b.json").as_bytes(),
+        )
+        .unwrap();
+        manifest.artifact.size_bytes = Some(1);
+        manifest.artifact.integrity = Some(IntegrityMetadata {
+            algorithm: "sha256".to_string(),
+            digest: "a".repeat(64),
+        });
+        let generated = CapabilityId::new("text.generate").unwrap();
+        let embedding = CapabilityId::new("embedding").unwrap();
+        let arm_backend_id = BackendId::new("llama_cpp_arm").unwrap();
+        manifest.capabilities.push(embedding.clone());
+        manifest.supported_backends.push(arm_backend_id.clone());
+        manifest
+            .compatibility
+            .architectures
+            .push("aarch64".to_string());
+
+        let mut x86_backend = backend();
+        x86_backend.capabilities = vec![generated];
+        let mut arm_backend = backend();
+        arm_backend.backend_id = arm_backend_id;
+        arm_backend.architectures = vec!["aarch64".to_string()];
+        arm_backend.capabilities = vec![embedding];
+
+        let model_id = manifest.model_id.clone();
+        let provider_id = manifest.provider.provider_id.clone();
+        let mut registry = ModelRegistry::new();
+        assert_eq!(
+            registry.discover(
+                manifest,
+                &PresentArtifact,
+                &[x86_backend, arm_backend],
+                budget(),
+                "x86_64"
+            ),
+            Ok(AvailabilityState::Available)
+        );
+        (registry, model_id, provider_id)
+    }
+
     fn backend() -> BackendDescriptor {
         BackendDescriptor {
             backend_id: BackendId::new("llama_cpp").unwrap(),
@@ -518,6 +566,62 @@ mod tests {
                 RuntimeClassId::new("system_one").unwrap(),
             ],
         }
+    }
+
+    #[test]
+    fn routing_uses_backend_capabilities_for_the_requested_architecture() {
+        let (registry, model_id, provider_id) = model_registry_with_cross_arch_capabilities();
+        let mut providers = ProviderAvailabilityRegistry::new();
+        providers.set(provider_id, ProviderHealth::Available);
+        let embedding = CapabilityId::new("embedding").unwrap();
+        let mut arm_request = selection(&embedding, None);
+        arm_request.target_architecture = "aarch64";
+
+        let automatic = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: arm_request.clone(),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        let ModelRouteResolution::Selected(plan) = registry.route(&automatic).unwrap() else {
+            panic!("the aarch64 backend supports the requested embedding capability");
+        };
+        assert_eq!(plan.selected.model_id, model_id);
+
+        let manual = ModelRouteRequest {
+            manual_override: Some(&model_id),
+            ..automatic
+        };
+        assert!(matches!(
+            registry.route(&manual),
+            Ok(ModelRouteResolution::Selected(_))
+        ));
+
+        let generated = CapabilityId::new("text.generate").unwrap();
+        let mut unsupported_arm_request = selection(&generated, None);
+        unsupported_arm_request.target_architecture = "aarch64";
+        let unsupported = ModelRouteRequest {
+            route: RouteKind::Generative,
+            selection: unsupported_arm_request.clone(),
+            provider_availability: &providers,
+            manual_override: None,
+            generative_fallback: None,
+        };
+        assert_eq!(
+            registry.route(&unsupported).unwrap(),
+            ModelRouteResolution::Fallback(SafeRouteFallback::DeterministicOrManual)
+        );
+        let manual_unsupported = ModelRouteRequest {
+            manual_override: Some(&model_id),
+            ..unsupported
+        };
+        assert_eq!(
+            registry.route(&manual_unsupported),
+            Err(RoutingError::ManualOverrideUnavailable(
+                ManualOverrideFailure::ArchitectureMismatch
+            ))
+        );
     }
 
     fn budget() -> ResourceBudget {
