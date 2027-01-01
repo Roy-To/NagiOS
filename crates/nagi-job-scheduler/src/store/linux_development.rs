@@ -7,7 +7,8 @@ use super::{
 use crate::authorization::{CallerRef, JobAuthorization};
 use crate::diagnostics::JobDiagnosticSink;
 use crate::model::{
-    decode_job_record, encode_job_record, JobId, JobRecord, JobRequest, JobState, TimestampMillis,
+    decode_persisted_job_record, encode_job_record, JobId, JobRecord, JobRequest, JobState,
+    TimestampMillis,
 };
 use crate::scheduler::{
     ClockUnavailable, DispatchResult, EnqueueResult, FallibleClock, JobProviderRegistry, Scheduler,
@@ -750,10 +751,11 @@ fn memory_from_payload(payload: &SnapshotPayload) -> Result<StoreInner, Developm
     let mut inner = StoreInner::default();
     let mut previous_id: Option<JobId> = None;
     for encoded in &payload.records {
-        let record =
-            decode_job_record(encoded.as_bytes()).map_err(|_| DevelopmentOpenError::Corrupt)?;
-        if encode_job_record(&record).map_err(|_| DevelopmentOpenError::Corrupt)?
-            != encoded.as_bytes()
+        let (record, dropped_legacy_progress) = decode_persisted_job_record(encoded.as_bytes())
+            .map_err(|_| DevelopmentOpenError::Corrupt)?;
+        if !dropped_legacy_progress
+            && encode_job_record(&record).map_err(|_| DevelopmentOpenError::Corrupt)?
+                != encoded.as_bytes()
         {
             return Err(DevelopmentOpenError::Corrupt);
         }
@@ -1030,10 +1032,10 @@ mod tests {
     use crate::authorization::{
         AuthorizationError, CallerRef, JobAction, JobOwner, OwnerProfileRef, PrincipalRef,
     };
-    use crate::diagnostics::NoopJobDiagnosticSink;
+    use crate::diagnostics::{NoopJobDiagnosticSink, ProgressSummary};
     use crate::model::{
-        DependencyFailurePolicy, DependencyRef, HandlerRef, IdempotencyKey, JobFailureCode,
-        OpaqueRef, RecoveryPolicy,
+        decode_job_record, DependencyFailurePolicy, DependencyRef, HandlerRef, IdempotencyKey,
+        JobFailureCode, OpaqueRef, ProgressCode, RecoveryPolicy,
     };
     use crate::scheduler::{HandlerContext, HandlerOutcome, JobHandler};
     use std::collections::VecDeque;
@@ -1234,6 +1236,81 @@ mod tests {
             .unwrap();
         assert_eq!(duplicate, InsertOutcome::Existing(first));
         assert_eq!(reopened.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_migrates_legacy_invalid_progress_and_preserves_other_records() {
+        let directory = TestDirectory::new();
+        let store = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        let legacy = insert_one(&store, "job-legacy-progress", "legacy-progress");
+        let healthy = insert_one(&store, "job-valid-progress", "valid-progress");
+        let mut healthy_with_progress = healthy.clone();
+        healthy_with_progress.set_progress(
+            ProgressSummary::new(ProgressCode::new("phase").unwrap(), 2, Some(3)).unwrap(),
+            TimestampMillis(1_001),
+        );
+        let healthy = store
+            .compare_and_swap(healthy.id(), healthy.revision(), healthy_with_progress)
+            .unwrap();
+        drop(store);
+
+        let snapshot_path = directory.0.join(SNAPSHOT_NAME);
+        let snapshot_bytes = fs::read(&snapshot_path).unwrap();
+        let mut envelope: SnapshotEnvelope = serde_json::from_slice(&snapshot_bytes).unwrap();
+        let legacy_index = envelope
+            .payload
+            .records
+            .iter()
+            .position(|encoded| {
+                serde_json::from_str::<serde_json::Value>(encoded).unwrap()["id"]
+                    == legacy.id().as_str()
+            })
+            .unwrap();
+        let old_record = &envelope.payload.records[legacy_index];
+        let old_encoded_progress = old_record.replace(
+            "\"progress\":null",
+            "\"progress\":{\"code\":\"phase\",\"completed\":11,\"total\":10}",
+        );
+        assert_ne!(old_encoded_progress, *old_record);
+        envelope.payload.records[legacy_index] = old_encoded_progress;
+        fs::write(&snapshot_path, encode_snapshot(&envelope.payload).unwrap()).unwrap();
+
+        let reopened = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        let restored_legacy = reopened.get(legacy.id()).unwrap().unwrap();
+        assert_eq!(restored_legacy.progress(), None);
+        assert_eq!(restored_legacy.owner(), legacy.owner());
+        assert_eq!(restored_legacy.state(), legacy.state());
+        assert_eq!(restored_legacy.attempt_count(), legacy.attempt_count());
+        assert_eq!(reopened.get(healthy.id()).unwrap(), Some(healthy.clone()));
+
+        let resaved = reopened
+            .compare_and_swap(legacy.id(), restored_legacy.revision(), restored_legacy)
+            .unwrap();
+        drop(reopened);
+        let persisted: SnapshotEnvelope =
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+        let persisted_legacy = persisted
+            .payload
+            .records
+            .iter()
+            .map(|encoded| decode_job_record(encoded.as_bytes()).unwrap())
+            .find(|record| record.id() == resaved.id())
+            .unwrap();
+        assert_eq!(persisted_legacy.progress(), None);
+        assert_eq!(persisted_legacy.revision(), resaved.revision());
+
+        let reopened_again = open_store(
+            &directory,
+            stable_clock("00000000-0000-0000-0000-000000000001"),
+        );
+        assert_eq!(reopened_again.get(legacy.id()).unwrap(), Some(resaved));
+        assert_eq!(reopened_again.get(healthy.id()).unwrap(), Some(healthy));
     }
 
     #[test]
