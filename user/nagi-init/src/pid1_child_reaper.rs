@@ -836,6 +836,22 @@ mod tests {
         assert!(retained.upgrade().is_none());
     }
 
+    #[test]
+    fn pidfd_less_failed_registration_retains_media_with_unknown_exit() {
+        let mut reaper = Pid1ChildReaper::default();
+        let mut ticket = reaper.reserve_ticket().unwrap().bind_unverified(45);
+        reaper.register(ReapTicket::new(45, 9045).unwrap()).unwrap();
+        let media = Arc::new(());
+        let retained = Arc::downgrade(&media);
+        ticket.retain_resource(media);
+
+        assert!(reaper.register(ticket.clone()).is_err());
+        reaper.retain_failed_ticket(ticket.clone());
+        assert!(ticket.exit_status().is_err());
+        drop(ticket);
+        assert!(retained.upgrade().is_some());
+    }
+
     #[derive(Default)]
     struct SharedWaitState {
         reaped: bool,
