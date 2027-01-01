@@ -18,22 +18,22 @@ import release_system_image as system
 
 # The reviewed archive from the Ubuntu job that executed both of these ELFs.
 WORKER_CI = {
-    "artifact": 18375657117,
+    "artifact": 18391750401,
     "attempt": 1,
-    "job": 164348984667,
-    "pr_head": "7735535a36399f092ce762ecef69e3eed35d1547",
-    "run": 53073073277,
-    "source": "e8ba40b4d335ecb47086cc29114e3e67a5629c8e",
-    "archive_sha256": "5ea8b9725303a6cd1837baf0c3a71679938623c512b1c5ccebb5eadd17e1d36c",
+    "job": 164464928323,
+    "pr_head": "dc872daccc8ab7fa0515563c11bb8f18538b5bc6",
+    "run": 53111074576,
+    "source": "cc508408f6524279d4a27b5400bcf3e451de4b21",
+    "archive_sha256": "e9865b27da9096594e9d4e0800a7d62828f6b90f0acb8f5f49cbb59aac40d0a5",
 }
 WORKERS = {
     "engine-x86_64": {
-        "sha256": "861e2897786680d78c6d48ff15d173e72821bcabb4ea1c0c2f9d1cdc74429f62",
-        "size_bytes": 5872208,
+        "sha256": "6d74af9fe56850e2ba47752064f0531b0c74ee905f405e651893c6672d86b87e",
+        "size_bytes": 5872144,
     },
     "engine-x86_64-avx2": {
-        "sha256": "f647fa886fbbd90d6966310444e496918171677762b7d343fc1fae5eb5910600",
-        "size_bytes": 6204048,
+        "sha256": "eb6dc17ed018b4c967897951b5a2c0b6fafcf25d4700f4073d215324228fd356",
+        "size_bytes": 6203984,
     },
 }
 MODEL_LOCK_KEY = "granite_4_2_3b"
