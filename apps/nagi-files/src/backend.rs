@@ -251,12 +251,14 @@ pub trait FilesystemProvider {
         check_active()?;
         Ok(page)
     }
-    /// Return the first page from the opened directory with this durable
+    /// Return a bounded page from the opened directory with this durable
     /// identity. Providers without durable identities fail closed.
-    fn list_durable_directory(
+    fn list_durable_directory_page(
         &self,
         location: &Location,
         _id: DurableResourceId,
+        _cursor: Option<&ListingCursor>,
+        _direction: ListingDirection,
         _check_active: &mut dyn FnMut() -> Result<(), FilesError>,
     ) -> Result<ListingPage, FilesError> {
         Err(FilesError::new(crate::FilesErrorKind::ProviderUnavailable).at(location.clone()))
