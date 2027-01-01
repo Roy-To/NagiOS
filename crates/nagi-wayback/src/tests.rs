@@ -677,6 +677,75 @@ fn snapshot_parent_dependencies_are_resolved_in_base_before_child_order() {
 }
 
 #[test]
+fn deep_snapshot_parent_chain_is_resolved_without_recursive_stack_growth() {
+    const CHAIN_LENGTH: usize = 4096;
+
+    let mut ledger = ledger();
+    let transaction_id = ledger
+        .start_transaction(transaction("deep-snapshot-chain-tx", 1))
+        .unwrap();
+    let boundary = ledger.current_boundary().unwrap();
+    let scope = scope_for_note();
+    let mut snapshots = SnapshotMap::default();
+    let mut parent_snapshot = None;
+    let mut first_id = None;
+    let mut last_id = None;
+
+    for index in 0..CHAIN_LENGTH {
+        let id = SnapshotId::new(format!("deep-snapshot-{index:05}")).unwrap();
+        let manifest = SnapshotManifest {
+            parent_snapshot,
+            ..snapshot(id.as_str(), scope.clone(), boundary.clone())
+        };
+        if first_id.is_none() {
+            first_id = Some(id.clone());
+        }
+        parent_snapshot = Some(id.clone());
+        last_id = Some(id.clone());
+        snapshots.0.insert(id, manifest);
+    }
+
+    let target_snapshot = last_id.unwrap();
+    let mut draft = entry(
+        "deep-snapshot-chain-entry",
+        2,
+        Some("deep-snapshot-chain-tx"),
+        Reversibility::SnapshotRequired {
+            snapshot_id: Some(target_snapshot.clone()),
+        },
+    );
+    draft.snapshot_refs.push(target_snapshot.clone());
+    ledger.append_entry(draft).unwrap();
+    ledger.commit_transaction(&transaction_id, 3).unwrap();
+
+    std::thread::Builder::new()
+        .name("deep-snapshot-chain".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let plan = ledger
+                .plan_transaction_restore(&transaction_id, &snapshots, Some("state-v1"))
+                .unwrap();
+            assert!(plan.executable);
+            assert!(plan.blockers.is_empty());
+            assert_eq!(plan.required_snapshots.len(), CHAIN_LENGTH);
+            assert_eq!(plan.steps.len(), CHAIN_LENGTH);
+            assert!(matches!(
+                &plan.steps[0],
+                RestoreStep::SnapshotRestore { snapshot_id, .. }
+                    if Some(snapshot_id) == first_id.as_ref()
+            ));
+            assert!(matches!(
+                plan.steps.last(),
+                Some(RestoreStep::SnapshotRestore { snapshot_id, .. })
+                    if snapshot_id == &target_snapshot
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn snapshot_parent_must_match_the_child_document_scope() {
     let mut ledger = ledger();
     let transaction_id = ledger
