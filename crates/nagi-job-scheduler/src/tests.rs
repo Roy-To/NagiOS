@@ -12,6 +12,7 @@ struct TestAuthority {
     unavailable_handler: AtomicBool,
     unavailable_handler_names: Mutex<HashSet<String>>,
     handler_authorization_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    handler_authorization_channel_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     allow_urgent: AtomicBool,
     unavailable_priority: AtomicBool,
     unavailable_list: AtomicBool,
@@ -21,7 +22,7 @@ struct BlockNthGetStore {
     inner: Arc<InMemoryJobStore>,
     get_gate: Mutex<Option<(usize, Arc<Barrier>, Arc<Barrier>)>>,
     interrupted_cas_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
-    queued_cas_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    queued_cas_channel_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl BlockNthGetStore {
@@ -30,7 +31,7 @@ impl BlockNthGetStore {
             inner,
             get_gate: Mutex::new(None),
             interrupted_cas_gate: Mutex::new(None),
-            queued_cas_gate: Mutex::new(None),
+            queued_cas_channel_gate: Mutex::new(None),
         }
     }
 
@@ -43,8 +44,12 @@ impl BlockNthGetStore {
         *self.interrupted_cas_gate.lock().unwrap() = Some((entered, release));
     }
 
-    fn block_queued_cas_after_commit(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
-        *self.queued_cas_gate.lock().unwrap() = Some((entered, release));
+    fn block_queued_cas_after_commit_with_channels(
+        &self,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    ) {
+        *self.queued_cas_channel_gate.lock().unwrap() = Some((entered, release));
     }
 }
 
@@ -90,13 +95,13 @@ impl JobStore for BlockNthGetStore {
         expected_revision: u64,
         replacement: JobRecord,
     ) -> Result<JobRecord, JobStoreError> {
-        let queued_gate = if matches!(replacement.state(), JobState::Queued) {
-            self.queued_cas_gate.lock().unwrap().take()
+        let gate = if *replacement.state() == JobState::Interrupted {
+            self.interrupted_cas_gate.lock().unwrap().take()
         } else {
             None
         };
-        let gate = if *replacement.state() == JobState::Interrupted {
-            self.interrupted_cas_gate.lock().unwrap().take()
+        let channel_gate = if matches!(replacement.state(), JobState::Queued) {
+            self.queued_cas_channel_gate.lock().unwrap().take()
         } else {
             None
         };
@@ -107,9 +112,11 @@ impl JobStore for BlockNthGetStore {
         let saved = self
             .inner
             .compare_and_swap(id, expected_revision, replacement)?;
-        if let Some((entered, release)) = queued_gate {
-            entered.wait();
-            release.wait();
+        if let Some((entered, release)) = channel_gate {
+            entered.send(()).map_err(|_| JobStoreError::Unavailable)?;
+            release
+                .recv_timeout(HANDLER_WAIT_LIMIT)
+                .map_err(|_| JobStoreError::Unavailable)?;
         }
         Ok(saved)
     }
@@ -144,6 +151,14 @@ impl TestAuthority {
 
     fn block_next_handler_authorization(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
         *self.handler_authorization_gate.lock().unwrap() = Some((entered, release));
+    }
+
+    fn block_next_handler_authorization_with_channels(
+        &self,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    ) {
+        *self.handler_authorization_channel_gate.lock().unwrap() = Some((entered, release));
     }
 }
 
@@ -202,6 +217,19 @@ impl JobAuthorization for TestAuthority {
             entered.wait();
             release.wait();
         }
+        let channel_gate = self
+            .handler_authorization_channel_gate
+            .lock()
+            .unwrap()
+            .take();
+        if let Some((entered, release)) = channel_gate {
+            entered
+                .send(())
+                .map_err(|_| AuthorizationError::unavailable())?;
+            release
+                .recv_timeout(HANDLER_WAIT_LIMIT)
+                .map_err(|_| AuthorizationError::unavailable())?;
+        }
         let unavailable_by_name = self
             .unavailable_handler_names
             .lock()
@@ -218,6 +246,13 @@ impl JobAuthorization for TestAuthority {
 }
 
 const HANDLER_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn wait_for_gate_signal(
+    receiver: &mpsc::Receiver<()>,
+    timeout: std::time::Duration,
+) -> Result<(), mpsc::RecvTimeoutError> {
+    receiver.recv_timeout(timeout)
+}
 
 enum HandlerMode {
     Script(Mutex<VecDeque<HandlerOutcome>>),
@@ -2113,19 +2148,23 @@ fn concurrent_authorization_recovery_preserves_a_newer_unavailable_marker() {
     let original_marker = store.inner.get(queued.id()).unwrap().unwrap();
     assert!(original_marker.pre_execution_authorization_unavailable());
 
-    let queued_cas_entered = Arc::new(Barrier::new(2));
-    let queued_cas_release = Arc::new(Barrier::new(2));
-    store.block_queued_cas_after_commit(queued_cas_entered.clone(), queued_cas_release.clone());
-    let auth_entered = Arc::new(Barrier::new(2));
-    let auth_release = Arc::new(Barrier::new(2));
-    authority.block_next_handler_authorization(auth_entered.clone(), auth_release.clone());
+    let (queued_cas_entered_tx, queued_cas_entered_rx) = mpsc::channel();
+    let (queued_cas_release_tx, queued_cas_release_rx) = mpsc::channel();
+    store.block_queued_cas_after_commit_with_channels(queued_cas_entered_tx, queued_cas_release_rx);
+    let (auth_entered_tx, auth_entered_rx) = mpsc::channel();
+    let (auth_release_tx, auth_release_rx) = mpsc::channel();
+    authority.block_next_handler_authorization_with_channels(auth_entered_tx, auth_release_rx);
     authority.unavailable_handler.store(false, Ordering::SeqCst);
 
     let first_scheduler = scheduler.clone();
     let first = thread::spawn(move || first_scheduler.dispatch_one());
-    auth_entered.wait();
-    auth_release.wait();
-    queued_cas_entered.wait();
+    wait_for_gate_signal(&auth_entered_rx, HANDLER_WAIT_LIMIT)
+        .expect("the first dispatcher should reach handler authorization");
+    auth_release_tx
+        .send(())
+        .expect("the first dispatcher should still be waiting at authorization");
+    wait_for_gate_signal(&queued_cas_entered_rx, HANDLER_WAIT_LIMIT)
+        .expect("the first dispatcher should commit Queued before pausing");
 
     // The first retry has committed Queued but has not yet cleared its old
     // marker index entry. A second dispatcher claims it and records a newer
@@ -2147,7 +2186,9 @@ fn concurrent_authorization_recovery_preserves_a_newer_unavailable_marker() {
     assert!(newer_marker.pre_execution_authorization_unavailable());
     assert!(newer_marker.revision() > original_marker.revision());
 
-    queued_cas_release.wait();
+    queued_cas_release_tx
+        .send(())
+        .expect("the first dispatcher should still be waiting after the Queued CAS");
     assert_eq!(first.join().unwrap().unwrap(), DispatchResult::Idle);
     second.join().unwrap();
 
@@ -2158,6 +2199,26 @@ fn concurrent_authorization_recovery_preserves_a_newer_unavailable_marker() {
     assert_eq!(completed.id(), queued.id());
     assert_eq!(completed.state(), &JobState::Succeeded);
     assert_eq!(provider.call_count(), 1);
+}
+
+#[test]
+fn authorization_recovery_gate_times_out_if_dispatch_exits_before_reaching_it() {
+    let (_entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        finished_tx.send(()).unwrap();
+        // Model a dispatch that exits before taking or signaling its gate.
+    });
+
+    finished_rx
+        .recv_timeout(HANDLER_WAIT_LIMIT)
+        .expect("the simulated dispatch should exit promptly");
+    worker.join().unwrap();
+
+    assert!(matches!(
+        wait_for_gate_signal(&entered_rx, std::time::Duration::from_millis(10)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
 }
 
 #[test]
