@@ -35,6 +35,7 @@ class PinnedReceiptTests(unittest.TestCase):
                 "scope": "development_guest", "scenario": "notes-activity-reboot",
                 "locale": "en", "passed": True, "release_accepted": False,
                 "source": source, "artifacts": pins, "boot_count": 2,
+                "boot_media": BOOT_MEDIA["keyboard"],
                 "checks": dict.fromkeys((
                     "Activity target matches the saved edited Notes object",
                     "edited and comparison Notes screens differ",
@@ -49,9 +50,11 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(projected, result)
             legacy = activity_public_result("notes-activity-reboot", source, "en", raw)
             self.assertEqual(legacy, {key: value for key, value in result.items()
-                                      if key not in ("artifacts", "boot_count")})
+                                      if key not in ("artifacts", "boot_count", "boot_media")})
             for change in (
                 {"boot_count": 3}, {"boot_count": 2.0}, {"checks": None},
+                {"boot_media": None}, {"boot_media": {"initial_boot": ["system", "data"]}},
+                {"boot_media": {**BOOT_MEDIA["keyboard"], "same_data_reboot": ["system"]}},
                 {"locale": "ja"}, {"artifacts": {**pins, "private": "synthetic fixture"}},
                 {"artifacts": {**pins, "init": "not a digest"}},
             ):
@@ -64,12 +67,14 @@ class PinnedReceiptTests(unittest.TestCase):
             flags = {"activity_reboot_only": True}
             for invalid in (
                 {},
+                {"notes-activity": {key: value for key, value in result.items() if key != "boot_media"}},
                 {"en": result},
                 {"notes-activity": result, "en": result},
                 *({"notes-activity": {**result, **change}} for change in (
                     {"locale": "ja"}, {"scenario": "notes-activity"}, {"source": "3" * 40},
                     {"boot_count": 1}, {"boot_count": 3}, {"boot_count": 2.0},
                     {"artifacts": {**pins, "init": "b" * 64}},
+                    {"boot_media": None}, {"boot_media": {**BOOT_MEDIA["keyboard"], "same_data_reboot": ["system"]}},
                     {"checks": {}}, {"checks": dict.fromkeys(result["checks"], 1)},
                     {"checks": {**result["checks"], "unexpected": True}},
                     {"passed": 1}, {"release_accepted": 0}, {"private_marker": "synthetic"},

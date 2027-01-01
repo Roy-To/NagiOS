@@ -63,9 +63,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from activity_notes_readback import (
-    check_saved_activity, notes_activity_observations, read_stopped_activity_reference,
-)
+from activity_notes_readback import notes_activity_observations, read_stopped_activity
 from files_trash_readback import FilesTrashReadback, compare_files_deletion, read_files_trash
 from main_image_data import DataError, DataView, read_data, read_data_tree, read_files_inodes, repairs
 from main_image_evidence import BUNDLE_FILES, evidence, require_boot_media
@@ -145,9 +143,13 @@ class Scenario:
         self.steps.append(capture)
         return image
 
-    def register(self, guest: Guest, *, before_input: Callable[[], None] | None = None) -> None:
+    def register(
+        self, guest: Guest, *, before_input: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> None:
         guest.wait_for(REGISTRATION_READY, 120)
-        self.shot(guest, "language", "language selection")
+        capture_checks = {"before_publish": before_publish} if before_publish is not None else {}
+        self.shot(guest, "language", "language selection", **capture_checks)
         keys = guard_guest_input(guest.keys, before_input)
         type_text = guard_guest_input(guest.type, before_input)
         if self.locale == "ja":
@@ -162,31 +164,41 @@ class Scenario:
         keys("ret")
         guest.pause()
 
-    def unlock(self, guest: Guest, name: str, *, before_input: Callable[[], None] | None = None) -> None:
-        self.shot(guest, name, "Unlock")
+    def unlock(
+        self, guest: Guest, name: str, *, before_input: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> None:
+        capture_checks = {"before_publish": before_publish} if before_publish is not None else {}
+        self.shot(guest, name, "Unlock", **capture_checks)
         guard_guest_input(guest.type, before_input)(self.password)
         guard_guest_input(guest.keys, before_input)("ret")
         guest.wait_for(DESKTOP_READY, 120)
-        self.shot(guest, f"{name}-desktop", "Desktop")
+        self.shot(guest, f"{name}-desktop", "Desktop", **capture_checks)
 
-    def try_start(self, guest: Guest, name: str, what: str) -> bool:
+    def try_start(
+        self, guest: Guest, name: str, what: str, *,
+        before_input: Callable[[], None] | None = None,
+        before_publish: Callable[[], None] | None = None,
+    ) -> bool:
         """True when this boot reaches the Desktop after Unlock.
 
         Otherwise the reason and the screen are recorded and False is
         returned, so the scenario can still check what is on Data.
         """
+        capture_checks = {"before_publish": before_publish} if before_publish is not None else {}
+        input_checks = {"before_input": before_input} if before_input is not None else {}
         try:
             guest.wait_for(DISPLAY_READY, 120)
             shown = [line for line in guest.lines() if DISPLAY_READY in line]
             if not shown[-1].rstrip().endswith("result=ok"):
                 raise FlowError(f"the display did not start: {shown[-1].strip()}")
-            self.unlock(guest, name)
+            self.unlock(guest, name, **input_checks, **capture_checks)
             return True
         except FlowError as error:
             self.info[f"start {what}"] = str(error)
             time.sleep(5)
             try:
-                self.shot(guest, f"{name}-not-started", f"start {what}: no Desktop")
+                self.shot(guest, f"{name}-not-started", f"start {what}: no Desktop", **capture_checks)
             except (OSError, RuntimeError, TimeoutError):
                 pass  # QEMU itself has stopped; the serial log tells why
             return False
@@ -1783,18 +1795,35 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     original = "original body"
     edited_body = "edited activity body"
     comparison_title = "Comparison note"
+    media = {}
+    startup_checks = {
+        "before_input": s.verify_data_identity, "before_publish": s.verify_data_identity,
+    } if reboot else {}
     guest = s.boot()
 
     def stable(name: str, description: str) -> bytes:
         filename = f"{len(s.steps) + 1:02d}-{name}.png"
-        image = guest.settle(s.output / filename, require_stable=True)
+        capture = s.output / filename
+        if reboot:
+            s.verify_data_identity()
+            with tempfile.TemporaryDirectory(prefix="minagi-activity-", dir=s.output.resolve().parent) as scratch:
+                pending = Path(scratch) / filename
+                image = guest.settle(pending, require_stable=True)
+                s.verify_data_identity()
+                pending.replace(capture)
+        else:
+            image = guest.settle(capture, require_stable=True)
         s.steps.append({"step": description, "screen": filename,
                         "sha256": hashlib.sha256(image).hexdigest()})
         return image
 
     def open_from_activity() -> tuple[bytes, bytes]:
+        if reboot:
+            s.verify_data_identity()
         guest.move_pointer(*flow.DESKTOP_TILES["home"])
         guest.settle(guest.run / "pending.png", require_stable=True, accept_unchanged=True)
+        if reboot:
+            s.verify_data_identity()
         guest.click_pointer()
         stable("activity-home", "Opened Home")
         guest.keys("tab")
@@ -1812,8 +1841,10 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         s.verify_data_identity()
 
     try:
-        s.register(guest)
-        s.unlock(guest, "unlock-activity")
+        if reboot:
+            media["initial_boot"] = guest.boot_media(s.bundle)
+        s.register(guest, **startup_checks)
+        s.unlock(guest, "unlock-activity", **startup_checks)
         guest.keys("ret")
         stable("notes-initial", "Opened Notes")
         s.note(guest, title, original, first=True)
@@ -1842,23 +1873,28 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
     if reboot:
         require_stopped_data("Activity initial boot", clean_stop)
 
+    before, saved_notes_match = read_stopped_activity(
+        s.data, title, edited_body, comparison_title,
+        expected_identity=s.data_identity if reboot else None,
+    )
     checks = notes_activity_observations(
         edited_note=edited, comparison_note=comparison, search_before_selection=search,
         opened_from_activity=opened,
-        saved_reference_matches=check_saved_activity(s.data, title, edited_body, comparison_title),
+        saved_reference_matches=saved_notes_match,
     )
-
 
     if not reboot:
         return checks
 
     if not all(checks.values()):
         raise FlowError("the first boot did not establish the Activity target")
-    before = read_stopped_activity_reference(s.data)
 
     guest = s.boot()
     try:
-        if not s.try_start(guest, "unlock-activity-reboot", "after the Activity edit"):
+        media["same_data_reboot"] = guest.boot_media(s.bundle)
+        if not s.try_start(
+            guest, "unlock-activity-reboot", "after the Activity edit", **startup_checks,
+        ):
             raise FlowError("the second boot did not reach the Desktop")
         search, reopened = open_from_activity()
         if guest.process.poll() is not None:
@@ -1867,11 +1903,15 @@ def notes_activity(s: Scenario, *, reboot: bool = False) -> dict[str, bool]:
         clean_stop = guest.stop()
     require_stopped_data("Activity second boot", clean_stop)
 
-    after = read_stopped_activity_reference(s.data)
+    require_boot_media(media)
+    after, retained_notes_match = read_stopped_activity(
+        s.data, title, edited_body, comparison_title, expected_identity=s.data_identity,
+    )
+    s.info["Activity reboot boot media"] = media
     checks.update({
         "same reserved Activity event persists across two boots": before == after,
         "retained Activity opens the edited Notes screen after reboot": (
-            reopened == edited and reopened not in (comparison, search)
+            retained_notes_match and reopened == edited and reopened not in (comparison, search)
         ),
     })
     return checks
@@ -2373,6 +2413,7 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
         result["checks"] = checks
         if name == "notes-activity-reboot":
             result["boot_count"] = s.boots
+            result["boot_media"] = s.info.pop("Activity reboot boot media")
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
         result["passed"] = all(checks.values())
@@ -2454,8 +2495,14 @@ def activity_public_result(scenario, expected_source, locale, result, *, pinned_
             and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
                     for value in artifacts.values())
         )
+        media = result.get("boot_media")
         if fields["passed"]:
-            fields.update(boot_count=boots, artifacts=artifacts)
+            try:
+                require_boot_media(media)
+            except ValueError:
+                fields["passed"] = False
+            else:
+                fields.update(boot_count=boots, artifacts=artifacts, boot_media=media)
     return fields
 
 
