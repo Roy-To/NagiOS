@@ -432,11 +432,14 @@ def record_home(guest, flow, output, *, answer_timeout=180, timings=None):
     _, footer_y = home_footer_point(guest.ppm_frame())
     height = footer_y + 10
     require_healthy_home_guest(guest, "before opening the Home question form")
-    guest.keys("q")
-    wait_home_capture(guest, lambda frame: question_form_matches(
-        frame, lambda _, body: body == EMPTY_BODY, question_required=False,
-    ))
-    guest.type(SYNTHETIC_QUESTION)
+    if flow.locale == "ja":
+        guest.keys("j")
+    else:
+        guest.keys("q")
+        wait_home_capture(guest, lambda frame: question_form_matches(
+            frame, lambda _, body: body == EMPTY_BODY, question_required=False,
+        ))
+        guest.type(SYNTHETIC_QUESTION)
     question = wait_home_capture(guest, lambda frame: question_form_matches(
         frame, lambda _, body: body == EMPTY_BODY,
     ))
@@ -536,12 +539,13 @@ def write_recording_receipt(output, result):
         receipt.replace(output / receipt.name)
 
 
-def run_recording(bundle, output, identity):
+def run_recording(bundle, output, identity, *, question_locale="en"):
     """Capture evidence from a fresh Data copy; the workflow owns launch approval."""
     require_actions_dispatch(identity["source"], os.environ)
     output.mkdir(mode=0o700)
     result = {
         **identity, "scope": "development_guest", "observations_complete": False,
+        "question_locale": question_locale,
         "generated_tokens": None, "formal_e4_accepted": False,
         "guest_started": False, "accelerator": "kvm", "cpu": "host",
     }
@@ -557,7 +561,7 @@ def run_recording(bundle, output, identity):
         "model_load_ms": None, "first_token_ms": None, "answer_written_observed_ms": None,
     }
     result["timings_ms"] = timings
-    flow = Flow(bundle, output, "en", pointer_launch=True, include_home=True,
+    flow = Flow(bundle, output, question_locale, pointer_launch=True, include_home=True,
                 source=identity["source"])
     data = output / "data.raw"
     try:
@@ -626,6 +630,8 @@ def main():
     parser.add_argument("--media-receipt", type=Path, required=True)
     parser.add_argument("--media-receipt-sha256", required=True)
     parser.add_argument("--models-lock", type=Path, required=True)
+    parser.add_argument("--question-locale", choices=("en", "ja"), default="en",
+                        help="development Home locale and its fixed question")
     recording = parser.add_mutually_exclusive_group()
     recording.add_argument("--inspect-recording", type=Path,
                            help="read existing serial and four Home screenshots without starting QEMU")
@@ -639,8 +645,11 @@ def main():
         development_argv(bundle)
         if args.inspect_recording is not None:
             result["recording"] = inspect_recording(args.inspect_recording, result)
-        if args.run_recording is not None:
-            result = run_recording(bundle, args.run_recording.resolve(), result)
+        elif args.run_recording is not None:
+            result = run_recording(bundle, args.run_recording.resolve(), result,
+                                   question_locale=args.question_locale)
+        else:
+            result["question_locale"] = args.question_locale
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))
