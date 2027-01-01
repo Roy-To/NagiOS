@@ -500,6 +500,7 @@ class LocalAiRunTests(unittest.TestCase):
         failed = "NAGI_DEV_LOCAL_AI owner=failed home_launch=2 attempt=1\n"
         phase = "NAGI_DEV_LOCAL_AI failure_stage=worker_descriptors home_launch=2 attempt=1\n"
         exited = phase.replace("worker_descriptors", "worker_exited")
+        cleanup_identity = phase.replace("worker_descriptors", "worker_cleanup_identity")
         cases = (
             (phase + accepted + failed, "worker_descriptors", None),
             (accepted + phase.replace("attempt=1", "attempt=2") + failed, "unknown", None),
@@ -509,6 +510,11 @@ class LocalAiRunTests(unittest.TestCase):
             (phase + failed, "unknown", None),
             (accepted + exited.rstrip("\n") + " worker_checkpoint=generating\n" + failed,
              "worker_exited", "generating"),
+            (accepted + cleanup_identity + failed, "worker_cleanup_identity", None),
+            (accepted + exited.rstrip("\n") + " worker_checkpoint=loading_model\n"
+             + cleanup_identity + failed, "worker_cleanup_identity", None),
+            (accepted + cleanup_identity + exited + failed, "unknown", None),
+            (accepted + exited + cleanup_identity + cleanup_identity + failed, "unknown", None),
             (accepted + phase.replace("worker_descriptors", "media_revalidation_deadline") + failed,
              "media_revalidation_deadline", None),
             (accepted + phase.replace("worker_descriptors", "worker_launch_deadline") + failed,
@@ -935,6 +941,37 @@ class LocalAiRunTests(unittest.TestCase):
                     self.assertEqual(result["qemu_returncode"], returncode)
                 self.assertEqual(result["guest_cleanup_error_type"], "OSError")
                 self.assertEqual(json.loads((output / "result.json").read_text()), result)
+
+    def test_secret_scrub_discards_stale_request_failure_diagnostics(self):
+        identity = self.check()
+        env = {
+            "GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": identity["source"],
+        }
+        output = self.bundle / "secret-scrubbed-failure"
+        with patch.dict(local_ai.os.environ, env, clear=True), patch.object(
+            local_ai, "DevelopmentGuest",
+        ) as guest, patch.object(
+            local_ai, "query_block_devices",
+        ), patch.object(
+            local_ai, "require_boot_disks", return_value=["system", "data", "model"],
+        ), patch.object(
+            local_ai, "record_home",
+            side_effect=local_ai.HomeRequestFailed("worker_exited", "loading_model"),
+        ), patch.object(
+            local_ai, "scrub_secret", return_value=["serial.log"],
+        ) as scrub:
+            guest.return_value.process.returncode = 0
+            result = local_ai.run_recording(self.bundle, output, identity)
+
+        scrub.assert_called_once()
+        self.assertFalse(result["observations_complete"])
+        self.assertIsNone(result["generated_tokens"])
+        self.assertNotIn("recording", result)
+        self.assertNotIn("request_failure_stage", result)
+        self.assertNotIn("last_worker_checkpoint", result)
+        self.assertEqual(json.loads((output / "result.json").read_text()), result)
 
     def test_recording_rejects_same_bytes_on_a_different_data_inode(self):
         identity = self.check()

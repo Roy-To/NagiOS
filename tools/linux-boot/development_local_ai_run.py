@@ -55,7 +55,8 @@ FAILURE_STAGES = frozenset({
     "answer_validation", "completion_disconnected", "media_revalidation", "media_revalidation_deadline",
     "model_loading", "model_memory", "request_deadline", "session_revalidation",
     "worker_descriptors", "worker_executable", "worker_exchange", "worker_exchange_deadline",
-    "worker_exited", "worker_identity", "worker_launch", "worker_launch_deadline", "worker_request",
+    "worker_cleanup_identity", "worker_exited", "worker_identity", "worker_launch",
+    "worker_launch_deadline", "worker_request",
 })
 
 WORKER_CHECKPOINTS = frozenset({"awaiting_worker_stage", "checking_model", "loading_model", "generating"})
@@ -342,7 +343,12 @@ def home_request_failure(serial, terminal):
         marker for marker in HOME_FAILURE.finditer(serial, 0, terminal.start())
         if marker.groups()[1:3] == request
     ]
-    if len(markers) != 1 or markers[0].group(1) not in FAILURE_STAGES:
+    stages = [marker.group(1) for marker in markers]
+    if stages == ["worker_exited", "worker_cleanup_identity"]:
+        markers = [markers[-1]]
+    elif len(markers) != 1:
+        return HomeRequestFailed("unknown")
+    if markers[0].group(1) not in FAILURE_STAGES:
         return HomeRequestFailed("unknown")
     stage, _, _, worker_checkpoint = markers[0].groups()
     if stage not in {"worker_exited", "worker_exchange_deadline"} or worker_checkpoint not in WORKER_CHECKPOINTS:
@@ -618,6 +624,8 @@ def run_recording(bundle, output, identity, *, question_locale="en"):
             result["observations_complete"] = False
             result["generated_tokens"] = None
             result.pop("recording", None)
+            result.pop("request_failure_stage", None)
+            result.pop("last_worker_checkpoint", None)
             result["error"] = "the synthetic sign-in password was found in the recording"
         write_recording_receipt(output, result)
     return result
