@@ -99,19 +99,33 @@ impl NotesSearchProvider {
         if terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut summaries = self.list_notes().map_err(|error| match error {
+        let summaries = self.list_notes().map_err(|error| match error {
             SearchError::Store(error) => error,
             SearchError::App(_) => StoreError::Unavailable,
         })?;
-        summaries.sort_by_key(|note| (std::cmp::Reverse(note.updated_at), note.id.0));
-        let matches = summaries
+        let mut matches: Vec<_> = summaries
             .into_iter()
-            .filter(|note| {
+            .filter(|note| !note.deleted)
+            .filter_map(|note| {
                 let title = normalize_search_text(&note.title);
-                !note.deleted && terms.iter().all(|term| title.contains(term))
+                terms
+                    .iter()
+                    .all(|term| title.contains(term))
+                    .then_some((title == query, note))
             })
+            .collect();
+        // Home can only rank the candidates that survive this provider's limit.
+        matches.sort_by_key(|(exact, note)| {
+            (
+                std::cmp::Reverse(*exact),
+                std::cmp::Reverse(note.updated_at),
+                note.id.0,
+            )
+        });
+        let matches = matches
+            .into_iter()
             .take(limit)
-            .map(|note| HomeNoteTitle {
+            .map(|(_, note)| HomeNoteTitle {
                 object_id: note.id,
                 title: note.title,
             })

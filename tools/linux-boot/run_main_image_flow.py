@@ -43,7 +43,7 @@ from package_inventory_observation import (
     read_installed_inventory, require_inventory_readback, seed_bootstrap_residue,
 )
 from run_qemu_child import QmpConnection, qmp_command
-from task24_rfb_automatic import l9_surface_pixels
+from task24_rfb_automatic import is_unlock_screen, l9_surface_pixels
 
 REGISTRATION_READY = "NAGI_LINUX_OWNER_REGISTRATION_WAITING_FOR_INPUT"
 DESKTOP_READY = "nagi-init: release Desktop initial frame committed"
@@ -54,6 +54,7 @@ DESKTOP_TILES = {"notes": (160, 59), "calendar": (56, 59), "files": (160, 139),
                  "settings": (264, 59), "home": (56, 139)}
 # Close controls in the Calendar and Files bottom rows at 320 × 200.
 POINTER_CLOSE = {"calendar": (274, 190), "files": (290, 190)}
+DESKTOP_SIGN_OUT = (281, 10)  # Center of the release Desktop Sign out button.
 NOTES_POINTER_CLOSE = {"en": (225, 55), "ja": (195, 55)}
 HOME_FOOTER_BORDER = bytes((207, 219, 220))  # Home uses the light UI palette.
 # Desktop may reserve 24 pixels below the Home child for notifications.
@@ -81,6 +82,37 @@ FOLDER = "trip-ideas"
 QCODES = {" ": "spc", "-": "minus", ".": "dot", ",": "comma", "/": "slash",
           "'": "apostrophe", ";": "semicolon", ":": "shift+semicolon", "!": "shift+1",
           "?": "shift+slash", "(": "shift+9", ")": "shift+0"}
+
+
+def is_desktop_sign_out_frame(frame: bytes) -> bool:
+    pixel = l9_surface_pixels(frame)
+    if pixel is None:
+        return False
+    # Sample Canvas, SurfaceSunken and Accent from Desktop chrome. The two
+    # Accent pixels sit clear of the localized Sign out and Notes labels.
+    palettes = (
+        (bytes((243, 247, 247)), bytes((232, 239, 239)), bytes((8, 119, 110))),
+        (bytes((17, 25, 36)), bytes((11, 17, 26)), bytes((48, 157, 145))),
+    )
+    return any(
+        pixel(0, 195) == pixel(319, 195) == canvas
+        and pixel(7, 6) == top_bar
+        and pixel(312, 9) == pixel(197, 32) == accent
+        for canvas, top_bar, accent in palettes
+    )
+
+
+def is_signed_out_unlock_frame(frame: bytes) -> bool:
+    if not is_unlock_screen(frame):
+        return False
+    pixel = l9_surface_pixels(frame)
+    # After the account name, Unlock has one focused 200×16 password field.
+    # Check its border and the blank row below it to distinguish registration.
+    focus = bytes((0, 116, 108))
+    return (
+        pixel(60, 77) == pixel(259, 77) == pixel(60, 92) == focus
+        and pixel(100, 93) == bytes((255, 255, 255))
+    )
 
 
 def qcode(char: str) -> str:
@@ -708,6 +740,18 @@ class Flow:
             self.exercise_home(guest)
         if self.home_focus_cycle:
             self.exercise_home_focus_cycle(guest)
+        self.sign_out(guest)
+
+    def sign_out(self, guest: Guest) -> None:
+        if self.pointer_launch:
+            guest.move_pointer(*DESKTOP_SIGN_OUT)
+            self.shot(guest, "sign-out-pointer-ready", "Desktop before pointer sign-out",
+                      expected_ppm=is_desktop_sign_out_frame)
+            guest.click_pointer()
+            self.shot(guest, "unlock-after-sign-out", "Unlock after pointer sign-out",
+                      expected_ppm=is_signed_out_unlock_frame)
+            return
+
         guest.keys("tab")
         self.shot(guest, "sign-out-focused", "Sign out focused")
         guest.keys("ret")

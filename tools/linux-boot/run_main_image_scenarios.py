@@ -7,6 +7,7 @@ key presses, keeps a PNG of every stage and then reads the Data image itself
 on-disk text is what the user typed.
 
 Scenarios:
+  pointer-sign-out  register and verify Desktop mouse Sign out in one boot.
   home-search-setup  save Home inputs and observe ordinary Files and Home searches.
   notes-activity  open an edited note from Home and verify its stored target.
   notes-activity-reboot  reopen the saved Activity target after booting the same Data.
@@ -2405,6 +2406,29 @@ def home_search_control(s: Scenario) -> dict[str, bool]:
     return home_search_setup(s, control=True)
 
 
+POINTER_SIGN_OUT_CHECK = "Pointer Sign out returned to Unlock"
+POINTER_SIGN_OUT_MEDIA = ("system", "data")
+
+
+def pointer_sign_out(s: Scenario) -> dict[str, bool]:
+    witness = flow.Flow(s.bundle, s.output, s.locale, pointer_launch=True)
+    witness.steps = s.steps
+    guest = s.boot()
+    try:
+        media = guest.boot_media(s.bundle)
+        if media != list(POINTER_SIGN_OUT_MEDIA):
+            raise FlowError("expected System and Data for pointer Sign out")
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        witness.sign_out(guest)
+    finally:
+        clean_stop = guest.stop()
+    if not clean_stop:
+        raise FlowError("pointer Sign out guest did not acknowledge QMP quit and exit cleanly")
+    s.info["Pointer Sign out boot media"] = media
+    return {POINTER_SIGN_OUT_CHECK: True}
+
+
 # Checks that fail today because of a known product bug. The run still
 # reports them as failed; it exits 0 only if nothing else failed, so the
 # daily job notices any new failure. When they start to pass, it says so.
@@ -2425,6 +2449,7 @@ KNOWN_FAILURES: dict[str, tuple[str, set[str]]] = {
 INTERMITTENT = {"fast-typing"}
 
 SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
+    "pointer-sign-out": pointer_sign_out,
     "home-search-setup": home_search_setup,
     "home-search-control": home_search_control,
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
@@ -2462,6 +2487,9 @@ def run_scenario(name: str, bundle: Path, output: Path, locale: str, expected_so
         if name == "notes-activity-reboot":
             result["boot_count"] = s.boots
             result["boot_media"] = s.info.pop("Activity reboot boot media")
+        if name == "pointer-sign-out":
+            result["boot_count"] = s.boots
+            result["boot_media"] = s.info.pop("Pointer Sign out boot media")
         if not checks or any(type(passed) is not bool for passed in checks.values()):
             raise FlowError("scenario evidence is empty or contains non-boolean observations")
         result["passed"] = all(checks.values())
@@ -2602,6 +2630,20 @@ def fixed_public_result(scenario: str, expected_source: str, result: dict, names
     }
 
 
+def pointer_sign_out_public_result(expected_source: str, locale: str, result: dict) -> dict:
+    public = fixed_public_result("pointer-sign-out", expected_source, result, (POINTER_SIGN_OUT_CHECK,))
+    boots = result.get("boot_count")
+    media = result.get("boot_media")
+    public["locale"] = locale
+    public["passed"] = (
+        public["passed"] and locale in ("en", "ja") and result.get("locale") == locale
+        and type(boots) is int and boots == 1 and media == list(POINTER_SIGN_OUT_MEDIA)
+    )
+    if public["passed"]:
+        public.update(boot_count=boots, boot_media=media)
+    return public
+
+
 def files_public_result(scenario: str, expected_source: str, result: dict) -> dict:
     public = fixed_public_result(scenario, expected_source, result, FILES_PUBLIC_CHECKS[scenario])
     source_matches = public["source"] is not None
@@ -2707,6 +2749,10 @@ def main() -> None:
     result = run_scenario(
         args.scenario, args.bundle.resolve(), args.output.resolve(), args.locale, expected_source,
     )
+    if args.scenario == "pointer-sign-out":
+        public = pointer_sign_out_public_result(expected_source, args.locale, result)
+        (args.output / "public-result.json").write_text(json.dumps(public, indent=2) + "\n")
+        sys.exit(0 if public["passed"] else 1)
     if args.files_public_result or args.home_public_result:
         project = home_public_result if args.home_public_result else files_public_result
         public = project(args.scenario, expected_source, result)

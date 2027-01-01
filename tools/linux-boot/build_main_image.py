@@ -240,7 +240,9 @@ def build_executables(
     if local_ai_media:
         cfgs.extend(("--cfg", "nagi_dev_local_ai"))
     if servo_public_key is not None:
-        cfgs.extend(("--cfg", "nagi_dev_servo_media"))
+        # Cargo's trailing rustc arguments reach only the final crate; the
+        # target flags also expose this cfg to the PID 1 build script.
+        pid1["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"] = "--cfg nagi_dev_servo_media"
         pid1[SERVO_KEY_ENV] = servo_public_key.hex()
     if include_terminal:
         features += ",linux-terminal-app"

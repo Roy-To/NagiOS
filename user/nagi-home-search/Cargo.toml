@@ -31,7 +31,7 @@ nagi-history = { path = "../nagi-history" }
 nagi-package = { path = "../nagi-package" }
 nagi-ui = { path = "../nagi-ui" }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [target.'cfg(unix)'.dependencies]
 nagi-desktop-surface-contract = { path = "../../crates/nagi-desktop-surface-contract", optional = true }
@@ -39,7 +39,7 @@ nagi-home-owner-channel = { path = "../../crates/nagi-home-owner-channel", optio
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "=0.2.189", optional = true }
-rustix = { version = "=1.1.4", features = ["net"], optional = true }
+rustix = { version = "=1.1.6", features = ["net"], optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 nagi-sdk = { path = "../../sdk/rust" }

@@ -698,6 +698,7 @@ class LocalAiRunTests(unittest.TestCase):
                 guest.serial = self.bundle / "serial.log"
                 guest.serial.write_text("")
                 guest.socket = self.bundle / "qmp.sock"
+                guest.before_key = None
                 sent = []
 
                 def send_key(socket, command, timeout, *, arguments):
