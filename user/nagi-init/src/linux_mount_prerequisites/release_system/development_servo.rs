@@ -34,10 +34,34 @@ pub(in crate::linux_init) struct VerifiedServoDisk {
 }
 
 impl VerifiedServoDisk {
+    /// The development boot owner supplies the selected media and bounds.
+    /// This key comes only from the development PID 1 build.
+    #[cfg(nagi_dev_servo_media)]
+    pub(in crate::linux_init) fn verify_from_boot(
+        system: &SystemMount,
+        selected_generation: NonZeroU64,
+        max_image_bytes: NonZeroU64,
+        signed_descriptor: File,
+        disk: File,
+    ) -> Result<Self, &'static str> {
+        let servo_key = include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/linux-development-servo-public-key"
+        ));
+        Self::verify(
+            system,
+            servo_key,
+            selected_generation,
+            max_image_bytes,
+            signed_descriptor,
+            disk,
+        )
+    }
+
     /// The development boot owner supplies the selected disk, descriptor,
     /// independently trusted Servo key, generation, and the disk budget.
     /// The authenticated disk remains open for the eventual mapping owner.
-    pub(in crate::linux_init) fn verify(
+    fn verify(
         system: &SystemMount,
         servo_key: &[u8; 32],
         selected_generation: NonZeroU64,

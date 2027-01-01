@@ -119,6 +119,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NAGI_CXX_HEADERS");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        stage_servo_development_key(&out_dir);
         println!("cargo:rerun-if-env-changed=NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY");
         let public_key = env::var_os("NAGI_LINUX_BOOT_CATALOG_PUBLIC_KEY")
             .map(|path| {
@@ -948,6 +949,35 @@ fn validate_package_file(path: &std::path::Path) {
         .unwrap_or_else(|error| panic!("read bounded XAPP {}: {error}", path.display()));
     PackageView::parse(&bytes)
         .unwrap_or_else(|error| panic!("invalid XAPP {}: {error:?}", path.display()));
+}
+
+fn stage_servo_development_key(out_dir: &std::path::Path) {
+    const INPUT: &str = "NAGI_LINUX_DEVELOPMENT_SERVO_PUBLIC_KEY_HEX";
+    println!("cargo:rerun-if-env-changed={INPUT}");
+    if env::var_os("CARGO_CFG_NAGI_DEV_SERVO_MEDIA").is_none() {
+        return;
+    }
+
+    let hex = env::var(INPUT).expect("development Servo build requires its public key");
+    assert!(
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "expected 32 raw Servo public key bytes in lowercase hexadecimal"
+    );
+    let mut key = [0_u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+            .expect("Servo key hex already validated");
+    }
+    let system_key = include_bytes!("../../release/linux-0.1/public/ed25519.raw");
+    assert!(
+        &key != system_key,
+        "Servo development key must differ from the System key"
+    );
+    fs::write(out_dir.join("linux-development-servo-public-key"), key)
+        .expect("stage separate Servo public key");
 }
 
 fn read_bounded_file(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
