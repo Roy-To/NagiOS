@@ -224,6 +224,9 @@ impl ShellModel {
             return ShellAction::Ignored;
         }
         let point = (i32::from(x), i32::from(y));
+        if LOGOUT_BUTTON.contains(point.0, point.1) {
+            return ShellAction::Logout;
+        }
         if let Some((app, _)) = visible_routes()
             .into_iter()
             .find(|(_, rect)| rect.contains(point.0, point.1))
@@ -368,6 +371,18 @@ mod tests {
         for (locale, title) in [(Locale::EnUs, "Home"), (Locale::JaJp, "ホーム")] {
             assert_eq!(nagi_localization::text(locale, "desktop.home.title"), title);
         }
+    }
+
+    #[cfg(nagi_release_build)]
+    #[test]
+    fn sign_out_activates_on_a_primary_press_inside_its_button() {
+        let mut model = ShellModel::new(Locale::EnUs);
+        let x = LOGOUT_BUTTON.x as u16;
+        let y = LOGOUT_BUTTON.y as u16;
+        assert_eq!(model.pointer_button(1, false, x, y), ShellAction::Ignored);
+        assert_eq!(model.pointer_button(2, true, x, y), ShellAction::Ignored);
+        assert_eq!(model.pointer_button(1, true, x - 1, y), ShellAction::Ignored);
+        assert_eq!(model.pointer_button(1, true, x, y), ShellAction::Logout);
     }
 
     #[test]

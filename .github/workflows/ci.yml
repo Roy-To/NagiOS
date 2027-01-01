@@ -687,6 +687,7 @@ jobs:
             linux_init::linux_release_desktop::notes_owner::tests::notes_commit_distinguishes_dispatch_and_reply_outcomes \
             linux_init::linux_release_desktop::calendar_owner::tests::a_half_closed_child_cannot_dispatch_buffered_owner_requests \
             linux_init::linux_release_desktop::tests::installed_apps_lists_only_current_startable_packages \
+            linux_init::linux_release_desktop::tests::shell_pointer_report_stops_at_sign_out \
             linux_init::c3_application_owner_channel_tests::surface_only_parts_returns_typed_error_and_retains_fd4_and_exact_owner \
             linux_init::linux_release_desktop::tests::home_startup_keys_are_discarded_before_the_worker_can_receive_them \
             linux_init::linux_release_desktop::home_owner::tests::a_slow_provider_leaves_the_completed_provider_available \
