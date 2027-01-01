@@ -139,6 +139,24 @@ class E4MediaOutputTests(unittest.TestCase):
         self.assertEqual((output / "replacement-marker").read_text(encoding="utf-8"), "keep me")
         self.assertFalse((output / "owned-output").exists())
 
+    def test_failed_output_cleanup_preserves_partial_directory_without_fd_support(self) -> None:
+        output = self.root / "unsupported-output"
+
+        with mock.patch.object(output_directory, "_supports_fd_relative_paths", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "synthetic operation failure") as raised:
+                with builder.fresh_output_directory(output):
+                    (output / "partial-marker").write_text("keep for safe recovery", encoding="utf-8")
+                    raise RuntimeError("synthetic operation failure")
+
+        self.assertFalse(output.exists())
+        quarantines = list(self.root.glob(".nagi-output-cleanup-*"))
+        self.assertEqual(len(quarantines), 1)
+        self.assertEqual(
+            (quarantines[0] / "partial-marker").read_text(encoding="utf-8"),
+            "keep for safe recovery",
+        )
+        self.assertIn("safe fd-relative cleanup unavailable", "\n".join(raised.exception.__notes__))
+
     def test_builder_keeps_a_complete_output(self) -> None:
         output = self.root / "complete-builder-output"
 

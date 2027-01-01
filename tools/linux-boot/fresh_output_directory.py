@@ -142,11 +142,7 @@ def _remove_quarantined_directory(
             _restore_after_cleanup(path, quarantine_name, parent_fd, error)
         return
 
-    try:
-        shutil.rmtree(quarantine)
-    except OSError as cleanup_error:
-        error.add_note(f"could not remove partial output directory: {cleanup_error}")
-        _restore_after_cleanup(path, quarantine_name, parent_fd, error)
+    error.add_note(f"safe fd-relative cleanup unavailable; preserved partial output at {quarantine}")
 
 
 @contextmanager
