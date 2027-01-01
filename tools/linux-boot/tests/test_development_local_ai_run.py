@@ -150,7 +150,8 @@ class LocalAiRunTests(unittest.TestCase):
         ), patch.object(local_ai, "DevelopmentGuest") as guest, patch.object(
             local_ai.shutil, "copyfile",
         ) as copy:
-            result = local_ai.run_recording(self.bundle, output, identity)
+            result = local_ai.run_recording(self.bundle, output, identity, question_locale="ja")
+        self.assertEqual(result["question_locale"], "ja")
         guest.assert_not_called()
         copy.assert_not_called()
         self.assertEqual(result["no_start_reason"], "kvm_unavailable")
@@ -384,6 +385,35 @@ class LocalAiRunTests(unittest.TestCase):
                             ("reply", reply), ("reply-stable", reply)):
             self.assertEqual((self.bundle / f"{name}.ppm").read_bytes(), frame)
             self.assertEqual(observed_frames[f"{name}.ppm"], hashlib.sha256(frame).hexdigest())
+
+    def test_japanese_operator_opens_the_fixed_visible_question_and_submits_once(self):
+        guest, flow = Mock(), Mock()
+        flow.locale = "ja"
+        guest.process.poll.return_value = None
+        guest.serial = self.bundle / "serial.log"
+        guest.serial.write_text("guest opened Home\n")
+        guest.lines.side_effect = lambda: guest.serial.read_text().splitlines()
+
+        def key(name):
+            if name == "ret":
+                guest.serial.write_text(
+                    "guest opened Home\nNAGI_DEV_LOCAL_AI owner=answer_written "
+                    "home_launch=2 attempt=1\n"
+                )
+
+        guest.keys.side_effect = key
+        question = home_capture()
+        reply = home_capture(body_x=17)
+        guest.ppm_frame.side_effect = [
+            b"ordinary Home", question, home_capture(body_x=15, control_x=10), reply, reply,
+        ]
+        with patch.object(local_ai, "home_footer_point", return_value=(156, 190)), patch.object(
+            local_ai.time, "sleep",
+        ):
+            local_ai.record_home(guest, flow, self.bundle)
+        self.assertEqual([entry.args for entry in guest.keys.call_args_list], [("j",), ("ret",)])
+        guest.type.assert_not_called()
+        self.assertEqual((self.bundle / "question.ppm").read_bytes(), question)
 
     def test_operator_rejects_a_home_answer_already_in_serial_before_submission(self):
         guest, flow = Mock(), Mock()

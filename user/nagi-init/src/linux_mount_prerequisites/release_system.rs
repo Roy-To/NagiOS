@@ -20,6 +20,9 @@ const DEVICE_MAPPER_NAME: &[u8] = b"nagi-release-system";
 #[cfg(any(nagi_dev_local_ai, test))]
 #[cfg_attr(not(nagi_dev_local_ai), allow(dead_code))]
 pub(in crate::linux_init) mod development_model;
+#[cfg(any(nagi_dev_servo_media, test))]
+#[allow(dead_code)]
+pub(in crate::linux_init) mod development_servo;
 const PRODUCT_KEY: &[u8; 32] = include_bytes!("../../../../release/linux-0.1/public/ed25519.raw");
 
 const DM_DEV_CREATE: u32 = 3;
@@ -192,7 +195,7 @@ pub(in crate::linux_init) struct SystemMount {
     root: File,
     _mount: MountGuard,
     _mapping: Mapping,
-    #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, test))]
+    #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, nagi_dev_servo_media, test))]
     metadata: VerifiedSystemBootMetadata,
 }
 
@@ -356,7 +359,7 @@ pub(in crate::linux_init) fn verify_and_mount(
         root: mounted,
         _mount: guard,
         _mapping: mapping,
-        #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, test))]
+        #[cfg(any(nagi_dev_local_ai, nagi_dev_ab_identity, nagi_dev_servo_media, test))]
         metadata,
     })
 }

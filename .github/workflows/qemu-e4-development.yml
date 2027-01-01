@@ -7,6 +7,13 @@ on:
         description: Reviewed 40-character commit at the main tip
         required: true
         type: string
+      question_locale:
+        description: Locale and fixed question used by development Home
+        default: en
+        type: choice
+        options:
+          - en
+          - ja
       start_guest:
         description: Use the single approved development guest start
         default: false
@@ -32,6 +39,7 @@ jobs:
     env:
       CANDIDATE: ${{ inputs.candidate }}
       START_GUEST: ${{ inputs.start_guest }}
+      QUESTION_LOCALE: ${{ inputs.question_locale }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -39,6 +47,7 @@ jobs:
       - name: Verify reviewed dispatch and main commit
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$QUESTION_LOCALE" == en || "$QUESTION_LOCALE" == ja ]]
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$CANDIDATE" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
@@ -105,6 +114,7 @@ jobs:
           python3 -B tools/linux-boot/development_local_ai_run.py "$RUNNER_TEMP/e4-bundle" \
             --source "$CANDIDATE" --models-lock third_party/models.lock \
             --media-receipt "$RUNNER_TEMP/e4-media" --media-receipt-sha256 "$MEDIA_RECEIPT_SHA256" \
+            --question-locale "$QUESTION_LOCALE" \
             > "$RUNNER_TEMP/e4-receipt/preflight.json"
       - name: Record the single approved KVM development boot
         if: inputs.start_guest
@@ -113,6 +123,7 @@ jobs:
           python3 -B tools/linux-boot/development_local_ai_run.py "$RUNNER_TEMP/e4-bundle" \
             --source "$CANDIDATE" --models-lock third_party/models.lock \
             --media-receipt "$RUNNER_TEMP/e4-media" --media-receipt-sha256 "$MEDIA_RECEIPT_SHA256" \
+            --question-locale "$QUESTION_LOCALE" \
             --run-recording "$RUNNER_TEMP/e4-observations"
       - name: Retain the preflight and sanitized observation receipt
         if: ${{ !cancelled() }}

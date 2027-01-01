@@ -39,6 +39,8 @@ pub(super) use release_data::{
 };
 #[cfg(any(nagi_dev_local_ai, test))]
 pub(super) use release_system::development_model;
+#[cfg(all(nagi_dev_servo_media, nagi_release_build, not(linux_dev_preview_smoke)))]
+pub(super) use release_system::development_servo;
 #[cfg(nagi_release_build)]
 pub(super) use release_system::{
     report_failure as report_system_failure, verify_and_mount as mount_release_system,

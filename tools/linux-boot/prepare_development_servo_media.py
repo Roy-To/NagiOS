@@ -2,6 +2,7 @@
 """Emit the unsigned B-8 signing preimage from a pinned Servo development medium."""
 
 import argparse
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,19 @@ import stat
 import sys
 
 from build_development_servo_media import WORKER_NAME
+from development_local_ai_bundle import stage_verified_image
 from prepare_development_model_media import MAX_METADATA, MAX_RECEIPT, digest, is_digest, read_bounded
 import release_system_image as system
 
 
 SCHEMA = "nagi-development-servo-media-v1"
 DOMAIN = SCHEMA.encode("ascii") + b"\0"
+BOOT_IMAGE = "servo-development.raw"
+BOOT_DESCRIPTOR = "nagi-development-servo-media.signed"
+BOOT_MOUNT = "nagi-servo"
+BOOT_GENERATION = 1
+# Same upper bound as the development PID 1 media receiver.
+BOOT_MAX_IMAGE_BYTES = 384 * 1024 * 1024
 
 
 def make_preimage(medium: Path, receipt_sha256: str, system_sha256: str, generation: int) -> bytes:
@@ -87,6 +95,27 @@ def make_preimage(medium: Path, receipt_sha256: str, system_sha256: str, generat
         "worker": worker,
     })
     return DOMAIN + canonical
+
+
+
+def stage(
+    medium: Path, receipt_sha256: str, running_system_sha256: str,
+    destination: Path, sign_servo: Callable[[bytes], bytes],
+) -> list[tuple[str, int, bytes]]:
+    """Stage the authenticated-size Servo disk and return its initramfs entries."""
+    preimage = make_preimage(medium, receipt_sha256, running_system_sha256, BOOT_GENERATION)
+    payload = preimage[len(DOMAIN):]
+    image = json.loads(payload)["image"]
+    if image["size_bytes"] > BOOT_MAX_IMAGE_BYTES:
+        raise ValueError("development Servo disk exceeds the boot receiver limit")
+    signature = sign_servo(preimage)
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        raise ValueError("development Servo signer did not provide a raw Ed25519 signature")
+    stage_verified_image(
+        medium / "geometry" / system.IMAGE_NAME, destination / BOOT_IMAGE,
+        image["size_bytes"], image["sha256"], input_description="development Servo disk",
+    )
+    return [(BOOT_MOUNT, 0o40755, b""), (BOOT_DESCRIPTOR, 0o100644, payload + signature)]
 
 
 def main() -> None:

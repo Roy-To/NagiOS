@@ -734,6 +734,27 @@ pub(crate) fn run() -> ExitCode {
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
+        nagi_dev_servo_media,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    let _development_servo_media =
+        match linux_mount_prerequisites::development_servo::VerifiedServoDisk::mount_from_boot(
+            &_system_mount,
+        ) {
+            Ok(media) => {
+                pid1_log!("NAGI_DEV_SERVO_MEDIA_VERIFIED");
+                Some(media)
+            }
+            Err(reason) => {
+                pid1_log!("NAGI_DEV_SERVO_MEDIA_UNAVAILABLE reason={reason}");
+                None
+            }
+        };
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
         linux_boot_identity_runtime,
         linux_task24_initial_login_runtime,
         feature = "system-service-readiness",
