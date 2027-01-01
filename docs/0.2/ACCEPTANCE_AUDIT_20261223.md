@@ -1,4 +1,4 @@
-# 0.2 受入対応表の全体点検（2026-12-23、12-24・12-26・12-29 に見直し）
+# 0.2 受入対応表の全体点検（2026-12-23、12-24・12-26・12-29 に見直し。2027-01-02 は M02.05 のみ追補）
 
 状態: 点検メモ。マイルストーンの PASS を決めるものではありません。
 
@@ -121,7 +121,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | M02.02 | ある | `source_revision_change_is_classified`、`feature_target_and_toolchain_changes_have_specific_classes`（実行: CI） | なし |
 | M02.03 | ある | `requested_missing_artifact_fails_closed`、`cli.rs` の `fingerprint_binary_and_library_dispatch_fail_closed_for_missing_artifacts`（実行: CI） | なし |
 | M02.04 | ある | `secret_like_environment_values_are_never_emitted`（実行: CI） | なし |
-| M02.05 | 一部 | `.github/workflows/0.2-host-integration.yml` に指紋の手順。`build-provenance/state.json` は BLOCKED のまま | 状態ファイルを今の実態に合わせ、共有 CI が登録を認識することを確かめる |
+| M02.05 | ある | fingerprint implementation と source-owner State は adoption commit `bc7f8384e8` で main に採用済み（PR #34）。main `472e02f0` の Nagi CI `53149492526` で fingerprint tests と共有登録検証が成功し、Ubuntu `dev verify` は登録32件・state 25件を検証、Windows launcher も state verification 成功。元の `build-provenance/state.json` は採用時の証拠として保持され、旧 BLOCKED は登録前の履歴 | なし（Host foundation の範囲。release artifact から入力への追跡は M02.06 の残り） |
 | M02.06 | 一部 | `release-kernel-provenance.yml`（カーネルの来歴証明） | カーネル以外（rootfs、アプリ、パッチ）を含め、公開物から入力まで辿る |
 
 ### M03 ライセンス / SBOM / リリース準拠
