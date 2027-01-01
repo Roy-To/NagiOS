@@ -118,7 +118,11 @@ impl C3DesktopApplicationOwnerChannel for super::C3ApplicationOwnerChannelHandof
     feature = "desktop-login",
     not(linux_dev_preview_smoke)
 ))]
-impl c3_handoff_sealed::Handoff for super::C3ApplicationSurfaceHandoff<super::LaunchRecord> {}
+impl<Record> c3_handoff_sealed::Handoff for super::C3ApplicationSurfaceHandoff<Record> where
+    super::C3ApplicationProcessIdentity<Record>:
+        C3DesktopApplicationIdentity<LaunchRecord = Record>
+{
+}
 
 #[cfg(all(
     target_os = "linux",
@@ -126,8 +130,12 @@ impl c3_handoff_sealed::Handoff for super::C3ApplicationSurfaceHandoff<super::La
     feature = "desktop-login",
     not(linux_dev_preview_smoke)
 ))]
-impl C3DesktopApplicationHandoff for super::C3ApplicationSurfaceHandoff<super::LaunchRecord> {
-    type Owner = super::C3ApplicationProcessIdentity<super::LaunchRecord>;
+impl<Record> C3DesktopApplicationHandoff for super::C3ApplicationSurfaceHandoff<Record>
+where
+    super::C3ApplicationProcessIdentity<Record>:
+        C3DesktopApplicationIdentity<LaunchRecord = Record>,
+{
+    type Owner = super::C3ApplicationProcessIdentity<Record>;
     type Pidfd = nagi_init_spawn_contract::SpawnedProcessPidfd;
     type OwnerChannel = super::C3ApplicationOwnerChannelHandoff;
 

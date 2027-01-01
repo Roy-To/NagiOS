@@ -735,19 +735,21 @@ pub(crate) fn run() -> ExitCode {
         nagi_release_build,
         not(linux_dev_preview_smoke)
     ))]
-    let _development_servo_media =
-        match linux_mount_prerequisites::development_servo::VerifiedServoDisk::mount_from_boot(
-            &_system_mount,
-        ) {
-            Ok(media) => {
-                pid1_log!("NAGI_DEV_SERVO_MEDIA_VERIFIED");
-                Some(media)
-            }
-            Err(reason) => {
-                pid1_log!("NAGI_DEV_SERVO_MEDIA_UNAVAILABLE reason={reason}");
-                None
-            }
-        };
+    {
+        backend.development_servo_media =
+            match linux_mount_prerequisites::development_servo::VerifiedServoDisk::mount_from_boot(
+                &_system_mount,
+            ) {
+                Ok(media) => {
+                    pid1_log!("NAGI_DEV_SERVO_MEDIA_VERIFIED");
+                    Some(std::sync::Arc::new(media))
+                }
+                Err(reason) => {
+                    pid1_log!("NAGI_DEV_SERVO_MEDIA_UNAVAILABLE reason={reason}");
+                    None
+                }
+            };
+    }
 
     #[cfg(all(
         target_os = "linux",
@@ -2608,10 +2610,56 @@ impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
     target_os = "linux",
     target_arch = "x86_64",
     feature = "desktop-login",
+    nagi_dev_servo_media,
     not(linux_dev_preview_smoke)
 ))]
-impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
-    for C3ApplicationExactReapReceipt<LaunchRecord>
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DevelopmentServoLaunchRecord(u32);
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    nagi_dev_servo_media,
+    not(linux_dev_preview_smoke)
+))]
+impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
+    for C3ApplicationProcessIdentity<DevelopmentServoLaunchRecord>
+{
+    type LaunchRecord = DevelopmentServoLaunchRecord;
+    type ExactReapReceipt = C3ApplicationExactReapReceipt<DevelopmentServoLaunchRecord>;
+
+    fn process_id(&self) -> u32 {
+        self.process_id()
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation()
+    }
+
+    fn app_id(&self) -> nagi_sdk::AppId {
+        nagi_desktop_surface_contract::DEVELOPMENT_SERVO_SURFACE_APP_ID
+    }
+
+    fn launch_record(&self) -> &DevelopmentServoLaunchRecord {
+        self.launch_record()
+    }
+
+    fn development_servo_session(
+        &self,
+    ) -> Option<&nagi_identity_session::SessionLeaseRevalidationHandle> {
+        self.development_servo_session()
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    not(linux_dev_preview_smoke)
+))]
+impl<Record> linux_desktop_surface_entry::C3DesktopExactReapReceipt<Record>
+    for C3ApplicationExactReapReceipt<Record>
 {
     fn process_id(&self) -> u32 {
         linux_x86_64_process::SealedC3ApplicationExactReapReceipt::process_id(self)
@@ -2621,7 +2669,7 @@ impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
         linux_x86_64_process::SealedC3ApplicationExactReapReceipt::process_generation(self)
     }
 
-    fn launch_record(&self) -> &LaunchRecord {
+    fn launch_record(&self) -> &Record {
         linux_x86_64_process::SealedC3ApplicationExactReapReceipt::launch_record(self)
     }
 }
@@ -12172,6 +12220,15 @@ struct UnconnectedBackend {
     ))]
     development_model_mount:
         Option<std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelMount>>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_dev_servo_media,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    development_servo_media:
+        Option<std::sync::Arc<linux_mount_prerequisites::development_servo::VerifiedServoWorker>>,
     /// Why nobody can sign in, until the login screen takes over the display.
     #[cfg(all(
         target_os = "linux",
@@ -12226,6 +12283,14 @@ impl UnconnectedBackend {
                 not(linux_dev_preview_smoke)
             ))]
             development_model_mount: None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                nagi_dev_servo_media,
+                nagi_release_build,
+                not(linux_dev_preview_smoke)
+            ))]
+            development_servo_media: None,
             #[cfg(all(
                 target_os = "linux",
                 target_arch = "x86_64",
@@ -12701,6 +12766,8 @@ impl InitBackend for UnconnectedBackend {
                                         &mut self.startup_stop,
                                         #[cfg(nagi_dev_local_ai)]
                                         self.development_model_mount.as_ref(),
+                                        #[cfg(nagi_dev_servo_media)]
+                                        self.development_servo_media.as_ref(),
                                     )
                                 })();
                                 #[cfg(not(all(

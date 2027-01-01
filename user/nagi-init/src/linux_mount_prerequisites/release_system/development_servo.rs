@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::sync::Arc;
 
 const MAPPING_NAME: &[u8] = b"nagi-development-servo";
 const MOUNT_PATH: &str = "/nagi-servo";
@@ -190,7 +191,7 @@ pub(in crate::linux_init) struct VerifiedServoWorker {
 impl VerifiedServoWorker {
     /// Use the launch owner's shmem budget. The source mount stays noexec.
     pub(in crate::linux_init) fn stage(
-        self,
+        self: &Arc<Self>,
         max_executable_bytes: NonZeroU64,
     ) -> Result<StagedServoExecutable, &'static str> {
         let file = stage_executable(
@@ -199,14 +200,17 @@ impl VerifiedServoWorker {
             self.descriptor.worker_sha256(),
             max_executable_bytes,
         )?;
-        Ok(StagedServoExecutable { file, _media: self })
+        Ok(StagedServoExecutable {
+            file,
+            _media: Arc::clone(self),
+        })
     }
 }
 
 pub(in crate::linux_init) struct StagedServoExecutable {
     file: File,
     // Keep authenticated source and mount ownership through exact child reap.
-    _media: VerifiedServoWorker,
+    _media: Arc<VerifiedServoWorker>,
 }
 
 impl StagedServoExecutable {
