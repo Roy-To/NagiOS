@@ -2107,14 +2107,23 @@ enum ProcessEndpointPolicy {
     /// A channel used only by the C3-owned app surface path. Unlike a service
     /// peer channel, this policy is valid only with one app-owned storage root.
     ApplicationSurfaceChannel,
+    /// A development Servo surface with a private root and no app Data.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    DevelopmentServoSurface,
 }
 
 impl ProcessEndpointPolicy {
     const fn carries_peer_channel(self) -> bool {
-        matches!(
-            self,
-            Self::InheritedPeerChannel | Self::ApplicationSurfaceChannel
-        )
+        matches!(self, Self::InheritedPeerChannel) || self.is_surface_channel()
+    }
+
+    const fn is_surface_channel(self) -> bool {
+        match self {
+            Self::ApplicationSurfaceChannel => true,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+            Self::DevelopmentServoSurface => true,
+            _ => false,
+        }
     }
 }
 
@@ -3360,7 +3369,7 @@ where
                     && entry.reaped.is_none()
                     && entry.record == expected_record
                     && entry.process_generation == expected_generation
-                    && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+                    && entry.endpoint_policy.is_surface_channel()
             })
             .ok_or_else(|| {
                 std::io::Error::new(
@@ -3932,9 +3941,18 @@ where
         ) -> Result<(), BackendError>,
         mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
     ) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError> {
-        if launch.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
-            || !launch.filesystem_policy.has_application_filesystem()
-        {
+        let authorized_surface_kind = match launch.endpoint_policy {
+            ProcessEndpointPolicy::ApplicationSurfaceChannel => {
+                launch.filesystem_policy.has_application_filesystem()
+            }
+            #[cfg(nagi_dev_servo_media)]
+            ProcessEndpointPolicy::DevelopmentServoSurface => {
+                matches!(launch.executable, ExecutablePayload::DevelopmentServo { .. })
+                    && matches!(launch.filesystem_policy, ProcessFilesystemPolicy::PrivateTmpfs)
+            }
+            _ => false,
+        };
+        if !authorized_surface_kind {
             return Err(BackendError::ProtocolViolation);
         }
 
@@ -4058,7 +4076,7 @@ where
             entry.process_id == owner.process_id()
                 && entry.process_generation == owner.process_generation()
                 && entry.record == *owner.launch_record()
-                && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+                && entry.endpoint_policy.is_surface_channel()
         });
         if !matches {
             return Err(BackendError::Revoked);
@@ -9068,11 +9086,12 @@ mod linux_x86_64_process {
         let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
         let uses_reserved_credential =
             identity.uid == dedicated.uid || identity.gid == dedicated.gid;
-        if (!has_worker && uses_reserved_credential)
+        let development_surface = endpoint == ProcessEndpointPolicy::DevelopmentServoSurface;
+        if (!has_worker && (uses_reserved_credential || development_surface))
             || (has_worker
                 && (identity != dedicated
                     || !arguments.is_empty()
-                    || endpoint != ProcessEndpointPolicy::Disabled
+                    || !(endpoint == ProcessEndpointPolicy::Disabled || development_surface)
                     || !matches!(filesystem, ProcessFilesystemPolicy::PrivateTmpfs)))
         {
             return Err(io::Error::new(
@@ -9097,6 +9116,31 @@ mod linux_x86_64_process {
             .err()
             .expect("reserved identity must reject ordinary package bytes");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_requires_the_verified_worker_and_private_root() {
+        let endpoint = ProcessEndpointPolicy::DevelopmentServoSurface;
+        let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
+        let ordinary = LinuxExecutionIdentity::APP_FILES;
+        let root = ProcessFilesystemPolicy::PrivateTmpfs;
+        assert!(verify_development_servo_launch(true, dedicated, &[], endpoint, &root).is_ok());
+        assert!(endpoint.carries_peer_channel());
+        for (has_worker, identity, arguments, root) in [
+            (false, ordinary, &[][..], &root),
+            (false, dedicated, &[][..], &root),
+            (true, ordinary, &[][..], &root),
+            (true, dedicated, &["unexpected"][..], &root),
+            (true, dedicated, &[][..], &ProcessFilesystemPolicy::Inherited),
+        ] {
+            assert_eq!(
+                verify_development_servo_launch(has_worker, identity, arguments, endpoint, root)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+            );
+        }
     }
 
     #[cfg(all(test, nagi_dev_servo_media))]
@@ -9127,6 +9171,13 @@ mod linux_x86_64_process {
                 dedicated,
                 &[][..],
                 ProcessEndpointPolicy::InheritedPeerChannel,
+                &private_root,
+            ),
+            (
+                true,
+                dedicated,
+                &[][..],
+                ProcessEndpointPolicy::ApplicationSurfaceChannel,
                 &private_root,
             ),
             (
@@ -9438,6 +9489,10 @@ mod linux_x86_64_process {
                 ProcessEndpointPolicy::Disabled => true,
                 ProcessEndpointPolicy::InheritedPeerChannel => !private_filesystem,
                 ProcessEndpointPolicy::ApplicationSurfaceChannel => app_filesystem,
+                #[cfg(nagi_dev_servo_media)]
+                ProcessEndpointPolicy::DevelopmentServoSurface => {
+                    matches!(filesystem_policy, ProcessFilesystemPolicy::PrivateTmpfs)
+                }
             };
             if !endpoint_filesystem_is_valid {
                 return process_prepare_stage(
@@ -9793,7 +9848,7 @@ mod linux_x86_64_process {
             child: &mut ProcessHandle<Running, Self::Raw>,
             expected_process_id: u32,
         ) -> io::Result<C3ApplicationSurfaceResources> {
-            if child.raw.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel {
+            if !child.raw.endpoint_policy.is_surface_channel() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "launch did not request an app surface channel",
@@ -14428,6 +14483,82 @@ mod process_lifecycle_tests {
         assert_eq!(receipt, owner.exact_reap_receipt().unwrap());
         assert!(lifetime.borrow().dropped);
         assert_eq!(table.active_len(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_rejects_a_package_launch_before_prepare() {
+        let mut table = Table::new(FakeOs::default());
+        let launch = ProcessLaunch {
+            endpoint_policy: ProcessEndpointPolicy::DevelopmentServoSurface,
+            filesystem_policy: ProcessFilesystemPolicy::PrivateTmpfs,
+            ..launch("servo", false)
+        };
+        let result = table.spawn_authorized_application_surface(
+            launch,
+            || false,
+            |_| panic!("unverified executable must not get a launch record"),
+            |_, _, _| panic!("unverified executable must not reach the gate"),
+            no_revoke,
+        );
+        assert_eq!(result.err(), Some(BackendError::ProtocolViolation));
+        assert_eq!(table.os.prepared, 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_uses_the_exact_child_for_handoff_and_reap() {
+        let mut table = Table::new(FakeOs {
+            children: [child(44, None), child(45, None)].into(),
+            ..FakeOs::default()
+        });
+        assert_eq!(
+            table.spawn(launch("servo", false), || false, Ok, no_revoke),
+            Ok(44)
+        );
+        assert_eq!(
+            table.spawn(launch("other", false), || false, Ok, no_revoke),
+            Ok(45)
+        );
+        let entry = &mut table.children[0];
+        entry.endpoint_policy = ProcessEndpointPolicy::DevelopmentServoSurface;
+        let generation = entry.process_generation;
+        let stale = generation.checked_add(1).unwrap();
+        let before = table.os.try_wait_calls.len();
+        assert_eq!(
+            table
+                .take_live_application_surface_handoff(44, 44, stale)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_eq!(table.os.try_wait_calls.len(), before);
+        assert_eq!(
+            table
+                .take_live_application_surface_handoff(44, 44, generation)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported,
+            "the exact child reaches the fake OS transfer step",
+        );
+
+        // Simulate the owner a successful OS transfer would have minted.
+        let signal = C3ApplicationSurfaceReapSignal::default();
+        table.children[0].application_surface_reap_signal = Some(signal.clone());
+        let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            44, generation, 44, signal,
+        );
+        table
+            .terminate_exact_application_surface(&owner, |pid, record| {
+                assert_eq!((pid, *record), (44, 44));
+                Ok(())
+            })
+            .unwrap();
+        assert!(owner.exact_reap_receipt().is_some());
+        assert_eq!(table.os.terminated, [44]);
+        assert_eq!(table.active_len(), 1);
     }
 
     #[cfg(target_os = "linux")]
