@@ -383,7 +383,10 @@ class HomeImageTests(unittest.TestCase):
             for public, markers, allowed in cases:
                 with self.subTest(enabled=public is not None, markers=markers):
                     executable.write_bytes(entry + b" ".join(markers))
-                    with (mock.patch.dict(subject.os.environ, {subject.SERVO_KEY_ENV: "ignored"}),
+                    target_flags = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"
+                    with (mock.patch.dict(subject.os.environ, {
+                              subject.SERVO_KEY_ENV: "ignored", target_flags: "--cfg inherited",
+                          }),
                           mock.patch.object(subject, "run", return_value=mock.Mock(stdout="/tmp/rust")),
                           mock.patch.object(subject, "cargo_build", return_value=executable) as cargo,
                           mock.patch.object(subject, "validate_marker_counts"),
@@ -394,7 +397,9 @@ class HomeImageTests(unittest.TestCase):
                         else:
                             with self.assertRaisesRegex(RuntimeError, "Servo media receiver"):
                                 subject.build_executables(path, path, system_key, servo_public_key=public)
-                    self.assertEqual("nagi_dev_servo_media" in cargo.call_args.args[5], public is not None)
+                    self.assertNotIn("nagi_dev_servo_media", cargo.call_args.args[5])
+                    self.assertEqual(cargo.call_args.args[4].get(target_flags),
+                                     "--cfg nagi_dev_servo_media" if public is not None else None)
                     self.assertEqual(cargo.call_args.args[4].get(subject.SERVO_KEY_ENV),
                                      key.hex() if public is not None else None)
 
