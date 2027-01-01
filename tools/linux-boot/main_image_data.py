@@ -377,9 +377,9 @@ def _decode_note_title(title: bytes) -> str:
 def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
     """Read raw Markdown Notes revisions, respecting each declared body length.
 
-    V1 did not store a body length, so its record ends at the next front-matter
-    header. V2/V3 records carry a byte length; advancing by that length keeps
-    front-matter-like note text inside the body.
+    V1 stores one revision per file and has no body length, so its record ends
+    at end of file. V2/V3 records carry a byte length; advancing by that length
+    keeps front-matter-like note text inside the body.
     """
     records = []
     offset = 0
@@ -405,9 +405,10 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
             raise DataError("invalid legacy Notes v1 body length")
         if version != "1" and length_text is None:
             raise DataError("missing legacy Notes body length")
-        if length_text is None:
-            next_match = NOTES_HEADER.search(payload, body_start)
-            body_end = next_match.start() if next_match else len(payload)
+        if version == "1":
+            body_end = len(payload)
+        elif length_text is None:
+            raise DataError("missing legacy Notes body length")
         else:
             if not re.fullmatch(r"(?:0|[1-9][0-9]{0,7})", length_text):
                 raise DataError("invalid legacy Notes body length")

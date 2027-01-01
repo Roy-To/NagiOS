@@ -173,6 +173,19 @@ integrity body
         self.assertEqual(newest, stored[2:])
         self.assertIn(EDITED_BODY.encode(), newest)
 
+    def test_legacy_v1_body_keeps_front_matter_like_text_through_end_of_file(self) -> None:
+        body = (b"before\n---\nnagi-notes-version: 3\nobject-id: 019e\n"
+                b'title: "fake record"\nrevision: 0\ndeleted: false\n'
+                b"body-byte-length: 0\n---\nafter")
+        stored = (b"---\nnagi-notes-version: 1\nobject-id: 019d\n"
+                  b'title: "legacy note"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
+                  b"revision: 1\nworkspace-id: -\nworkspace-ids: []\n"
+                  b"tags: []\ndeleted: false\n---\n" + body)
+        notes = parse_notes(stored)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0][1].body, body.decode())
+        self.assertEqual(newest_note_revision(stored), stored)
+
     def test_invalid_profile_metadata_or_encoding_cannot_count_as_saved(self) -> None:
         prefix = b"NAGI-PROFILE-NOTES\0\x01" + struct.pack(">I", 1)
         body = EDITED_BODY.encode() + b"\n"
