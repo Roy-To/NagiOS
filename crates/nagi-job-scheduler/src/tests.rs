@@ -20,6 +20,7 @@ struct TestAuthority {
 
 struct BlockNthGetStore {
     inner: Arc<InMemoryJobStore>,
+    list_calls: AtomicUsize,
     get_gate: Mutex<Option<(usize, Arc<Barrier>, Arc<Barrier>)>>,
     interrupted_cas_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     queued_cas_channel_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -29,6 +30,7 @@ impl BlockNthGetStore {
     fn new(inner: Arc<InMemoryJobStore>) -> Self {
         Self {
             inner,
+            list_calls: AtomicUsize::new(0),
             get_gate: Mutex::new(None),
             interrupted_cas_gate: Mutex::new(None),
             queued_cas_channel_gate: Mutex::new(None),
@@ -86,6 +88,7 @@ impl JobStore for BlockNthGetStore {
     }
 
     fn list(&self) -> Result<Vec<JobRecord>, JobStoreError> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list()
     }
 
@@ -2219,6 +2222,49 @@ fn authorization_recovery_gate_times_out_if_dispatch_exits_before_reaching_it() 
         wait_for_gate_signal(&entered_rx, std::time::Duration::from_millis(10)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
+}
+
+#[test]
+fn dispatch_one_refreshes_pending_once_for_the_candidate_batch() {
+    let store = Arc::new(BlockNthGetStore::new(Arc::new(InMemoryJobStore::new())));
+    let authority = Arc::new(TestAuthority::default());
+    let providers = Arc::new(JobProviderRegistry::new());
+    let scheduler = Scheduler::new(
+        store.clone(),
+        Arc::new(ManualClock::new(TimestampMillis(0))),
+        authority,
+        Arc::new(BoundedJobEventRecorder::new(32)),
+        providers.clone(),
+        SchedulerConfig::default(),
+    )
+    .unwrap();
+    let owner = caller("user.alice");
+    let unavailable = handler_ref("missing-provider-before-available-candidate");
+    let available = handler_ref("available-candidate-after-missing-provider");
+    let provider = Arc::new(TestHandler::scripted(
+        available.clone(),
+        [HandlerOutcome::Succeeded],
+    ));
+    providers.register(provider.clone()).unwrap();
+
+    scheduler
+        .enqueue(&owner, JobRequest::new(unavailable))
+        .unwrap();
+    let queued = scheduler
+        .enqueue(&owner, JobRequest::new(available))
+        .unwrap()
+        .record;
+    store.list_calls.store(0, Ordering::SeqCst);
+
+    let DispatchResult::Completed(completed) = scheduler.dispatch_one().unwrap() else {
+        panic!("the later registered candidate should run after the missing handler");
+    };
+    assert_eq!(completed.id(), queued.id());
+    assert_eq!(completed.state(), &JobState::Succeeded);
+    assert_eq!(provider.call_count(), 1);
+    // One lazy marker-index initialization, one dependency refresh, and one
+    // candidate snapshot; the loop must not repeat the full refresh per item.
+    assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
 }
 
 #[test]
