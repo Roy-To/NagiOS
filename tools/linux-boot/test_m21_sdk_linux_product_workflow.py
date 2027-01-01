@@ -34,6 +34,17 @@ class M21SdkLinuxProductWorkflowTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertTrue(expected <= event_paths(source, event))
 
+    def test_signed_package_verification_inputs_trigger_pr_and_main_push(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        expected = {
+            "crates/nagi-model/**",
+            "user/nagi-init-package-provider/**",
+            "user/nagi-package/**",
+        }
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertEqual(expected - event_paths(source, event), set())
+
     def test_boot_dependencies_trigger_pr_and_main_push(self):
         source = WORKFLOW.read_text(encoding="utf-8")
         expected = {

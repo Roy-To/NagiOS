@@ -24,6 +24,7 @@ use nagi_abi::{INPUT_KEY_DOWN, INPUT_KEY_ENTER, INPUT_KEY_ESCAPE, INPUT_KEY_TAB,
 use nagi_desktop_surface_contract::{
     SurfaceInputEvent, SurfaceInputKind, VerticalWheel, MAX_FRAME_BYTES,
 };
+use nagi_ui::text::caret_window_by_advance;
 use nagi_ui::{
     color, role_for_component, AccessibleField, AccessibleNode, AccessibleState, ColorRole,
     ComponentKind, KeyboardOperation, MessageKey, ThemeMode, TypeRole,
@@ -2618,7 +2619,7 @@ impl NotesProductCanvas {
                 Part::Detail => self.draw_lines(line_x, y, &content.detail, LINE_HEIGHT, secondary),
                 Part::Title if title_field.control.state.focused => {
                     let caret = content.caret.unwrap_or(content.title.len());
-                    let shown = window_around(content.title, caret, text_width);
+                    let (caret, shown) = window_around(content.title, caret, text_width);
                     let before = text_advance(&content.title[shown.start..caret]);
                     self.draw_text(line_x, y, &content.title[shown], 1, primary);
                     self.draw_caret(line_x + before, y);
@@ -3085,12 +3086,8 @@ fn caret_at_column(text: &str, lines: &[Range<usize>], line: usize, column: i32)
 
 /// The part of a one-line field to show: as much as fits, with some of the
 /// text after the caret where there is any.
-fn window_around(text: &str, caret: usize, max_width: i32) -> Range<usize> {
-    let (before, after) = text.split_at(caret);
-    let ahead = text_advance(after).min(max_width / 3);
-    let start = caret - fitting(before.chars().rev(), max_width - ahead);
-    let room = max_width - text_advance(&text[start..caret]);
-    start..caret + fitting(after.chars(), room)
+fn window_around(text: &str, caret: usize, max_width: i32) -> (usize, Range<usize>) {
+    caret_window_by_advance(text, caret, max_width, |c| i32::from(glyph(c).advance))
 }
 
 /// The length in bytes of the first characters that fit.

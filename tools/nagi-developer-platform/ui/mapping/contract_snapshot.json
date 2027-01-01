@@ -47,7 +47,7 @@
     },
     {
       "path": "user/nagi-ui/src/text.rs",
-      "sha256": "ee931160817a497de8f53364dbdea1296655913820c70298a35e231c5da31f24"
+      "sha256": "ef61702fe8877242b07a4670ed915d2a90216b0e9cc32272a2d1e247dc37a0c3"
     },
     {
       "path": "user/nagi-ui/src/tokens.rs",

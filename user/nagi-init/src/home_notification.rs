@@ -118,14 +118,9 @@ impl HomeNotification {
     }
 }
 
-fn fitting_line(text: &str, mut available: i32) -> &str {
-    for (offset, character) in text.char_indices() {
-        available -= crate::font::advance_for_char(character);
-        if available < 0 || character.is_control() {
-            return &text[..offset];
-        }
-    }
-    text
+fn fitting_line(text: &str, available: i32) -> &str {
+    let first_line = text.split(char::is_control).next().unwrap_or_default();
+    nagi_ui::text::fit_prefix_by_advance(first_line, available, crate::font::advance_for_char)
 }
 
 #[cfg(test)]
@@ -282,6 +277,18 @@ mod tests {
         assert!(!notice.poll(&source, &locale, refresh + REFRESH_INTERVAL));
         assert_eq!(source.reads.get(), 3);
         assert!(notice.view.is_none());
+    }
+
+    #[test]
+    fn fitting_stops_at_the_first_control_or_glyph_that_does_not_fit() {
+        let mixed = "A通知\tMore";
+        let ascii = crate::font::advance_for_char('A');
+        let japanese = crate::font::advance_for_char('通');
+        assert_eq!(fitting_line(mixed, ascii - 1), "");
+        assert_eq!(fitting_line(mixed, ascii + japanese), "A通");
+        assert_eq!(fitting_line(mixed, i32::MAX), "A通知");
+        assert_eq!(fitting_line("\nNo title", 100), "");
+        assert_eq!(fitting_line("", 100), "");
     }
 
     #[test]
