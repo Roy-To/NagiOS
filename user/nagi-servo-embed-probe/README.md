@@ -23,15 +23,18 @@ The certificate rejection cases exercise name mismatch, an unknown CA, and
 an expired certificate.
 
 The Ubuntu GNU probe uploads the trusted brokered HTTPS frame as
-`servo-trusted-https-fixture-frame`. It contains one 64×32 RGBA PAM file
-captured before the pointer click. The runner passes the optional
+`servo-trusted-https-fixture-frame`. It contains the 64×32 RGBA PAM captured
+before the pointer click and the 320×200 PPM composed by Albert's Host
+preview. The runner passes the optional
 `NAGI_SERVO_TEST_FRAME` output path only to that trusted HTTPS test
 process. The test creates the file after the click and server checks
 succeed, and the workflow validates its dimensions, byte length, and
-reference pixels before upload:
+reference pixels. The workflow also compares every source pixel's RGB
+channels with the matching page region under Albert's chrome before upload:
 
 ```sh
-python3 -B tools/servo/fixture_frame.py /path/to/trusted-https.pam
+python3 -B tools/servo/fixture_frame.py /path/to/trusted-https.pam \
+  --albert-preview /path/to/albert-trusted-https.ppm
 ```
 
 This artifact records the synthetic page rendered on GNU Host.
