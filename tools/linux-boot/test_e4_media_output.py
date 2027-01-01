@@ -7,6 +7,8 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -16,6 +18,7 @@ from unittest import mock
 
 import build_development_ai_media as builder
 import extract_development_ai_artifact as extractor
+import fresh_output_directory as output_directory
 
 
 class E4MediaOutputTests(unittest.TestCase):
@@ -74,6 +77,67 @@ class E4MediaOutputTests(unittest.TestCase):
             builder.build(self.archive, self.model, self.model_pin, output)
         self.assertFalse(output.exists())
         self.assertFalse(output.is_symlink())
+
+    @unittest.skipUnless(
+        shutil.rmtree.avoids_symlink_attacks
+        and all(function in os.supports_dir_fd for function in (os.open, os.rename, os.stat, os.rmdir)),
+        "requires fd-relative tree cleanup",
+    )
+    def test_failed_output_cleanup_preserves_path_replaced_after_identity_check(self) -> None:
+        output = self.root / "replaced-output"
+        real_rename = output_directory._rename_entry
+        swapped = False
+
+        def replace_then_rename(source, target, *, src_dir_fd=None, dst_dir_fd=None):
+            nonlocal swapped
+            if source == output.name and target.startswith(".nagi-output-cleanup-") and not swapped:
+                shutil.rmtree(output)
+                output.mkdir()
+                (output / "replacement-marker").write_text("keep me", encoding="utf-8")
+                swapped = True
+            return real_rename(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.object(output_directory, "_rename_entry", side_effect=replace_then_rename):
+            with self.assertRaisesRegex(RuntimeError, "synthetic operation failure"):
+                with builder.fresh_output_directory(output):
+                    (output / "owned-output").write_text("temporary", encoding="utf-8")
+                    raise RuntimeError("synthetic operation failure")
+
+        self.assertTrue(swapped)
+        self.assertEqual((output / "replacement-marker").read_text(encoding="utf-8"), "keep me")
+        self.assertFalse((output / "owned-output").exists())
+
+    @unittest.skipUnless(
+        shutil.rmtree.avoids_symlink_attacks
+        and all(function in os.supports_dir_fd for function in (os.open, os.rename, os.stat, os.rmdir)),
+        "requires fd-relative tree cleanup",
+    )
+    def test_cleanup_is_bound_to_open_directory_after_quarantine(self) -> None:
+        output = self.root / "bound-output"
+        real_rmtree = shutil.rmtree
+        real_rename = os.rename
+        replaced = False
+
+        def replace_quarantine_then_rmtree(path, *args, **kwargs):
+            nonlocal replaced
+            if path == "." and kwargs.get("dir_fd") is not None and not replaced:
+                quarantine = next(self.root.glob(".nagi-output-cleanup-*"))
+                displaced = self.root / "displaced-original"
+                real_rename(quarantine, displaced)
+                quarantine.mkdir()
+                (quarantine / "replacement-marker").write_text("keep me", encoding="utf-8")
+                replaced = True
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(shutil, "rmtree", side_effect=replace_quarantine_then_rmtree):
+            with self.assertRaisesRegex(RuntimeError, "synthetic operation failure"):
+                with builder.fresh_output_directory(output):
+                    (output / "owned-output").write_text("temporary", encoding="utf-8")
+                    raise RuntimeError("synthetic operation failure")
+
+        self.assertTrue(replaced)
+        self.assertEqual((output / "replacement-marker").read_text(encoding="utf-8"), "keep me")
+        self.assertFalse((output / "owned-output").exists())
 
     def test_builder_keeps_a_complete_output(self) -> None:
         output = self.root / "complete-builder-output"
