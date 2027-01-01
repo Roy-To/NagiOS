@@ -103,13 +103,26 @@ fn verify_digest(disk: &File, length: u64, expected: &str) -> Result<(), &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::fs::{memfd_create, MemfdFlags};
+    use std::fs::{remove_file, OpenOptions};
     use std::io::{Seek, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn fixture_file(name: &str) -> File {
+        let path = std::env::temp_dir().join(format!("nagi-servo-{name}-{}", std::process::id()));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        remove_file(path).unwrap();
+        file
+    }
 
     #[test]
     fn reads_the_entire_descriptor_from_zero_with_a_fixed_size_limit() {
-        let mut file =
-            File::from(memfd_create(c"servo-descriptor-test", MemfdFlags::CLOEXEC).unwrap());
+        let mut file = fixture_file("descriptor");
         assert_eq!(read_descriptor(&file), Err("servo_descriptor_rejected"));
 
         file.write_all(b"complete descriptor").unwrap();
@@ -123,7 +136,7 @@ mod tests {
 
     #[test]
     fn verifies_multiple_chunks_without_moving_the_disk_cursor() {
-        let mut disk = File::from(memfd_create(c"servo-disk-test", MemfdFlags::CLOEXEC).unwrap());
+        let mut disk = fixture_file("disk");
         let bytes = vec![7; 128 * 1024 + 13];
         disk.write_all(&bytes).unwrap();
         let expected = format!("{:x}", Sha256::digest(&bytes));
