@@ -347,6 +347,9 @@ source-only snapshot:
 | webpki-roots / webpki-root-certs | `1.0.9` / `1.0.9` | D | Both declare CDLA-Permissive-2.0; review root-certificate data notices and provenance in the selected target graph |
 | r-efi | `5.3.0`, `6.0.0` | D | Declares MIT OR Apache-2.0 OR LGPL-2.1-or-later; determine the selected target dependency and preserve applicable notices |
 | libfuzzer-sys | `0.4.13` | D | Declares (MIT OR Apache-2.0) AND NCSA; appears in the locked workspace graph, including development tooling, and must be checked against the release dependency graph |
+| serde_json / url / form_urlencoded | `1.0.157` / `2.5.9` / `1.2.3` | D | Each declares MIT OR Apache-2.0. The URL update requires the form_urlencoded patch. |
+| curve25519-dalek | `4.1.4` | D | Declares BSD-3-Clause. The locked Ed25519 verification graph uses this dependency. |
+| rustix | `1.1.6` and newer versions already in individual locks | D | The 1.1.6 package declares Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. |
 
 These entries are intentionally explicit rather than silently treated as
 covered by the direct Servo or Mesa entries. The source lock and Cargo.lock
