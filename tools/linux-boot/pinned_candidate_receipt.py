@@ -50,7 +50,14 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
              home_focus_cycle=False, home_focus_locale=None,
              package_bootstrap_interrupt=False,
              home_registry_open=False, terminal_input=False, sdk_sample=False, home_search=None,
-             notification_dismissal_reboot=False, activity_reboot_only=False):
+             notification_dismissal_reboot=False, activity_reboot_only=False, pointer_sign_out=False):
+    if pointer_sign_out and (home_search is not None or any((
+            activity_reboot_only, include_home, package_inventory, bootstrap_recovery, profile_settings,
+            notification_reboot, home_notification_display, home_focus_cycle, home_focus_locale,
+            package_bootstrap_interrupt, home_registry_open, terminal_input, sdk_sample,
+            notification_dismissal_reboot,
+    ))):
+        raise ValueError("pointer Sign out requires its dedicated development run")
     if activity_reboot_only and (home_search is not None or any((
             include_home, package_inventory, bootstrap_recovery, profile_settings, notification_reboot,
             home_notification_display, home_focus_cycle, home_focus_locale, package_bootstrap_interrupt,
@@ -115,6 +122,27 @@ def complete(directory, run, attempt, outcome, build, flows, pins, *,
     if success and home_focus_cycle != (build.get("home_focus_witness") is True):
         raise ValueError("receipt mode does not match the pinned Home Focus witness")
     identity = {"source": start["source"], "artifacts": pins}
+    if pointer_sign_out:
+        receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
+                   "artifacts": pins if verified else {}, "guest_flows": dict.fromkeys(("en", "ja"), False),
+                   "release_accepted": False}
+        if success:
+            from run_main_image_scenarios import pointer_sign_out_public_result
+
+            if not verified or set(flows) != locales:
+                raise ValueError("successful run lacks matching pointer Sign out evidence")
+            reports = {}
+            for locale, result in sorted(flows.items()):
+                if not isinstance(result, dict):
+                    raise ValueError("successful run lacks matching pointer Sign out evidence")
+                public = pointer_sign_out_public_result(start["source"], locale, result)
+                if public["passed"] is not True or public != result:
+                    raise ValueError("successful run lacks matching pointer Sign out evidence")
+                reports[locale] = public
+            receipt.update(scope="development_pointer_sign_out", guest_flows=dict.fromkeys(reports, True),
+                           pointer_sign_out=reports, boot_count=sum(report["boot_count"] for report in reports.values()))
+        write(directory / "completed.json", receipt)
+        return receipt
     if home_search is not None:
         receipt = {**start, "state": "completed", "outcome": outcome, "scope": "incomplete",
                    "artifacts": pins if verified else {}, "guest_flows": {"home-search": False},
@@ -427,6 +455,7 @@ def main():
     finish.add_argument("--terminal-input", action="store_true")
     finish.add_argument("--home-search", choices=HOME_SEARCH_SCENARIOS)
     finish.add_argument("--activity-reboot-only", action="store_true")
+    finish.add_argument("--pointer-sign-out", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("bundle", type=Path)
     verify.add_argument("candidate")
@@ -465,7 +494,8 @@ def main():
         if args.activity_reboot_only:
             routes = ("notes-activity",)
         for locale in routes:
-            name = "public-result.json" if args.home_search or args.activity_reboot_only else "result.json"
+            public = args.home_search or args.activity_reboot_only or args.pointer_sign_out
+            name = "public-result.json" if public else "result.json"
             result = args.flows / locale / name
             try:
                 flows[locale] = read(result)
@@ -486,7 +516,7 @@ def main():
                  package_bootstrap_interrupt=args.package_bootstrap_interrupt,
                  home_registry_open=args.home_registry_open, terminal_input=args.terminal_input,
                  sdk_sample=args.sdk_sample, home_search=args.home_search,
-                 activity_reboot_only=args.activity_reboot_only)
+                 activity_reboot_only=args.activity_reboot_only, pointer_sign_out=args.pointer_sign_out)
         print("Wrote pinned candidate completion receipt.")
 
 

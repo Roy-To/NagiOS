@@ -22,6 +22,57 @@ BOOT_MEDIA = {
 
 
 class PinnedReceiptTests(unittest.TestCase):
+    def test_pointer_sign_out_requires_two_fixed_single_boot_reports(self):
+        from main_image_evidence import BUNDLE_FILES
+
+        source = "1" * 40
+        workflow = "2" * 40
+        pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+        build = {"source": source, **pins}
+        flows = {
+            locale: {
+                "scope": "development_guest", "scenario": "pointer-sign-out", "locale": locale,
+                "source": source, "passed": True, "release_accepted": False, "boot_count": 1,
+                "boot_media": ["system", "data"], "checks": {"Pointer Sign out returned to Unlock": True},
+            }
+            for locale in ("en", "ja")
+        }
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            begin(directory, source, workflow, 101, 1)
+            for change in ({"locale": "ja"}, {"source": workflow}, {"boot_count": 2},
+                           {"boot_count": True}, {"boot_media": ["data"]}, {"release_accepted": True},
+                           {"checks": {"Pointer Sign out returned to Unlock": 1}}, {"private": "raw"}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "pointer Sign out"):
+                    complete(directory, 101, 1, "success", build,
+                             {**flows, "en": {**flows["en"], **change}}, pins, pointer_sign_out=True)
+            for incomplete in ({}, {"en": flows["en"]}):
+                with self.subTest(locales=incomplete.keys()), self.assertRaisesRegex(ValueError, "pointer Sign out"):
+                    complete(directory, 101, 1, "success", build, incomplete, pins, pointer_sign_out=True)
+            for other in ({"include_home": True}, {"home_search": "search"}, {"activity_reboot_only": True}):
+                with self.subTest(mode=other), self.assertRaisesRegex(ValueError, "pointer Sign out"):
+                    complete(directory, 101, 1, "success", build, flows, pins, pointer_sign_out=True, **other)
+            result = complete(directory, 101, 1, "success", build, flows, pins, pointer_sign_out=True)
+            self.assertEqual(result["source"], source)
+            self.assertEqual(result["workflow_source"], workflow)
+            self.assertEqual((result["run_id"], result["run_attempt"]), (101, 1))
+            self.assertEqual(result["scope"], "development_pointer_sign_out")
+            self.assertEqual(result["guest_flows"], {"en": True, "ja": True})
+            self.assertEqual(result["pointer_sign_out"], flows)
+            self.assertEqual(result["boot_count"], 2)
+            self.assertFalse(result["release_accepted"])
+
+    def test_failed_pointer_sign_out_keeps_only_incomplete_status(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            begin(directory, "1" * 40, "2" * 40, 101, 1)
+            result = complete(directory, 101, 1, "failed", {}, {"en": {"private": "raw"}}, {},
+                              pointer_sign_out=True)
+            self.assertEqual(result["scope"], "incomplete")
+            self.assertEqual(result["guest_flows"], {"en": False, "ja": False})
+            self.assertNotIn("pointer_sign_out", result)
+            self.assertNotIn("boot_count", result)
+
     def test_activity_reboot_completion_accepts_only_bound_two_boot_evidence(self):
         from main_image_evidence import BUNDLE_FILES
         from run_main_image_scenarios import activity_public_result
