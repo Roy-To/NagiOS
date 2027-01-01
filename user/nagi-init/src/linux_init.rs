@@ -1508,12 +1508,16 @@ fn release_failure_backend_error(reason: ReleaseFailureReason) -> BackendError {
     }
 }
 
-/// Borrowed executable bytes, normally obtained from `PackageView::executable()`.
-/// This validates only the static x86_64 ELF shape. It does not assert a signature,
-/// grants, consent, Session validity, or launch authorization.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ExecutablePayload<'a> {
-    bytes: &'a [u8],
+/// Launch input, separate from Session, consent, and launch authorization.
+#[derive(Clone, Copy)]
+enum ExecutablePayload<'a> {
+    /// Normally the exact ELF slice from the authorized PackageView.
+    Bytes(&'a [u8]),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    #[allow(dead_code)] // Constructed when the development Session owner is connected.
+    DevelopmentServo(
+        &'a std::sync::Arc<linux_mount_prerequisites::development_servo::StagedServoExecutable>,
+    ),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1532,7 +1536,7 @@ impl<'a> ExecutablePayload<'a> {
     /// `PackageView::executable()` path. This constructor is not an auth check.
     fn from_package_executable(bytes: &'a [u8]) -> Result<Self, ExecutableFormatError> {
         validate_static_x86_64_elf(bytes)?;
-        Ok(Self { bytes })
+        Ok(Self::Bytes(bytes))
     }
 
     /// Accept a raw static ELF only in the explicitly development-only Linux
@@ -1541,11 +1545,16 @@ impl<'a> ExecutablePayload<'a> {
     #[cfg(linux_dev_preview_smoke)]
     fn from_development_preview_elf(bytes: &'a [u8]) -> Result<Self, ExecutableFormatError> {
         validate_development_static_x86_64_elf(bytes)?;
-        Ok(Self { bytes })
+        Ok(Self::Bytes(bytes))
     }
 
-    fn bytes(self) -> &'a [u8] {
-        self.bytes
+    #[cfg(any(nagi_dev_local_ai, test))]
+    fn package_bytes(&self) -> Option<&'a [u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+            Self::DevelopmentServo(_) => None,
+        }
     }
 }
 
@@ -2619,6 +2628,12 @@ impl LinuxExecutionIdentity {
     const LOCAL_AI_WORKER: Self = Self {
         uid: 65_525,
         gid: 65_525,
+    };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    const DEVELOPMENT_SERVO: Self = Self {
+        uid: 65_524,
+        gid: 65_524,
     };
 
     const APP_FILES: Self = Self {
@@ -9037,6 +9052,97 @@ mod linux_x86_64_process {
 
     pub(super) struct LinuxProcessOs;
 
+    #[cfg(nagi_dev_servo_media)]
+    fn verify_development_servo_launch(
+        has_worker: bool,
+        identity: LinuxExecutionIdentity,
+        arguments: &[&str],
+        endpoint: ProcessEndpointPolicy,
+        filesystem: &ProcessFilesystemPolicy,
+    ) -> io::Result<()> {
+        let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
+        let uses_reserved_credential =
+            identity.uid == dedicated.uid || identity.gid == dedicated.gid;
+        if (!has_worker && uses_reserved_credential)
+            || (has_worker
+                && (identity != dedicated
+                    || !arguments.is_empty()
+                    || endpoint != ProcessEndpointPolicy::Disabled
+                    || !matches!(filesystem, ProcessFilesystemPolicy::PrivateTmpfs)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "development Servo requires its sealed executable, dedicated identity and isolated root",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_identity_cannot_prepare_package_bytes() {
+        let error = LinuxProcessOs
+            .prepare(
+                ExecutablePayload::Bytes(&[]),
+                &[],
+                LinuxExecutionIdentity::DEVELOPMENT_SERVO,
+                ProcessEndpointPolicy::Disabled,
+                ProcessFilesystemPolicy::PrivateTmpfs,
+            )
+            .err()
+            .expect("reserved identity must reject ordinary package bytes");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_worker_requires_exact_credentials_and_isolation() {
+        let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
+        let private_root = ProcessFilesystemPolicy::PrivateTmpfs;
+        let disabled = ProcessEndpointPolicy::Disabled;
+        assert!(
+            verify_development_servo_launch(true, dedicated, &[], disabled, &private_root).is_ok()
+        );
+        let mixed = LinuxExecutionIdentity {
+            gid: LinuxExecutionIdentity::LOCAL_AI_WORKER.gid,
+            ..dedicated
+        };
+        for (has_worker, identity, arguments, endpoint, filesystem) in [
+            (true, mixed, &[][..], disabled, &private_root),
+            (false, mixed, &[][..], disabled, &private_root),
+            (
+                true,
+                dedicated,
+                &["unexpected"][..],
+                disabled,
+                &private_root,
+            ),
+            (
+                true,
+                dedicated,
+                &[][..],
+                ProcessEndpointPolicy::InheritedPeerChannel,
+                &private_root,
+            ),
+            (
+                true,
+                dedicated,
+                &[][..],
+                disabled,
+                &ProcessFilesystemPolicy::Inherited,
+            ),
+        ] {
+            assert_eq!(
+                verify_development_servo_launch(
+                    has_worker, identity, arguments, endpoint, filesystem
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::PermissionDenied,
+            );
+        }
+    }
+
     impl ProcessOs for LinuxProcessOs {
         type Raw = LinuxChildRaw;
 
@@ -9057,6 +9163,20 @@ mod linux_x86_64_process {
                     )),
                 );
             }
+            #[cfg(nagi_dev_servo_media)]
+            let servo_worker = match &executable {
+                ExecutablePayload::DevelopmentServo(worker) => Some(*worker),
+                ExecutablePayload::Bytes(_) => None,
+            };
+            #[cfg(nagi_dev_servo_media)]
+            verify_development_servo_launch(
+                servo_worker.is_some(),
+                execution_identity,
+                arguments,
+                endpoint_policy,
+                &filesystem_policy,
+            )?;
+
             let local_ai = match &filesystem_policy {
                 ProcessFilesystemPolicy::LocalAiWorker(files) => Some(files),
                 _ => None,
@@ -9076,7 +9196,7 @@ mod linux_x86_64_process {
             let local_ai_resources = local_ai.and_then(|files| files.resources.as_ref());
             #[cfg(any(nagi_dev_local_ai, test))]
             if let Some(resources) = local_ai_resources {
-                if resources.media.executable() != executable.bytes() {
+                if executable.package_bytes() != Some(resources.media.executable()) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "local AI executable differs from the verified media",
@@ -9114,12 +9234,20 @@ mod linux_x86_64_process {
                 .as_ref()
                 .map(|args| args.as_slice())
                 .unwrap_or(arguments);
-            // Copy the exact PackageView executable slice into a private memfd and
-            // seal it before creating the gated child. No pathname is resolved.
-            let executable_fd = process_prepare_stage(
-                "process.create_sealed_executable",
-                create_sealed_executable(&mut LinuxSealedExecutableOps, executable.bytes()),
-            )?;
+            let executable_fd = match executable {
+                // The package path seals the exact slice without resolving a pathname.
+                ExecutablePayload::Bytes(bytes) => process_prepare_stage(
+                    "process.create_sealed_executable",
+                    create_sealed_executable(&mut LinuxSealedExecutableOps, bytes),
+                )?,
+                #[cfg(nagi_dev_servo_media)]
+                ExecutablePayload::DevelopmentServo(worker) => process_prepare_stage(
+                    "process.duplicate_sealed_development_servo",
+                    rustix::io::fcntl_dupfd_cloexec(worker.file(), 3)
+                        .map(|fd| OwnedFd(std::os::fd::IntoRawFd::into_raw_fd(fd)))
+                        .map_err(io::Error::from),
+                )?,
+            };
             let task24_endpoint_mount = process_prepare_stage(
                 "process.prepare_endpoint_mount_paths",
                 task24_endpoint_mount_paths(arguments, endpoint_policy, execution_identity),
@@ -9430,11 +9558,16 @@ mod linux_x86_64_process {
                             Err(error) => (spawned, None, Some(error)),
                         };
                     let ticket = ticket_reservation.bind_owned(ticket_spawn);
-                    #[cfg(any(nagi_dev_local_ai, test))]
+                    #[cfg(any(nagi_dev_local_ai, nagi_dev_servo_media, test))]
                     let ticket = {
                         let mut ticket = ticket;
+                        #[cfg(any(nagi_dev_local_ai, test))]
                         if let Some(resources) = local_ai_resources {
                             ticket.retain_resource(resources.clone());
+                        }
+                        #[cfg(nagi_dev_servo_media)]
+                        if let Some(worker) = servo_worker {
+                            ticket.retain_resource(worker.clone());
                         }
                         ticket
                     };
@@ -9862,7 +9995,7 @@ mod linux_x86_64_process {
             let mut os = LinuxProcessOs;
             let child = os
                 .prepare(
-                    ExecutablePayload { bytes: &executable },
+                    ExecutablePayload::Bytes(&executable),
                     &[],
                     LinuxExecutionIdentity::DEV_SERVICE,
                     ProcessEndpointPolicy::Disabled,
@@ -13044,7 +13177,9 @@ mod process_lifecycle_tests {
                 &mut FakeSealedExecutableOps {
                     control: self.memfd_control.clone(),
                 },
-                executable.bytes(),
+                executable
+                    .package_bytes()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
             )?;
             let mut child = self
                 .children
@@ -13283,14 +13418,14 @@ mod process_lifecycle_tests {
     #[test]
     fn package_executable_shape_rejects_dynamic_and_wrong_arch_images() {
         let payload = ExecutablePayload::from_package_executable(&TEST_EXECUTABLE).unwrap();
-        assert_eq!(payload.bytes(), TEST_EXECUTABLE);
+        assert_eq!(payload.package_bytes(), Some(TEST_EXECUTABLE.as_slice()));
 
         let mut wrong_arch = TEST_EXECUTABLE;
         wrong_arch[18] = 183;
         wrong_arch[19] = 0;
         assert_eq!(
-            ExecutablePayload::from_package_executable(&wrong_arch),
-            Err(ExecutableFormatError::WrongArchitecture)
+            ExecutablePayload::from_package_executable(&wrong_arch).err(),
+            Some(ExecutableFormatError::WrongArchitecture)
         );
 
         let mut dynamic = TEST_EXECUTABLE.to_vec();
@@ -13298,8 +13433,8 @@ mod process_lifecycle_tests {
         dynamic[56] = 2;
         dynamic[120..124].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
         assert_eq!(
-            ExecutablePayload::from_package_executable(&dynamic),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_package_executable(&dynamic).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
 
         let mut interpreter = TEST_EXECUTABLE.to_vec();
@@ -13307,27 +13442,27 @@ mod process_lifecycle_tests {
         interpreter[56] = 2;
         interpreter[120..124].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
         assert_eq!(
-            ExecutablePayload::from_package_executable(&interpreter),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_package_executable(&interpreter).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
 
         let mut dynamic_executable = TEST_EXECUTABLE;
         dynamic_executable[16] = 3; // ET_DYN
         assert_eq!(
-            ExecutablePayload::from_package_executable(&dynamic_executable),
-            Err(ExecutableFormatError::NotStaticExecutable)
+            ExecutablePayload::from_package_executable(&dynamic_executable).err(),
+            Some(ExecutableFormatError::NotStaticExecutable)
         );
 
         let mut non_executable_load = TEST_EXECUTABLE;
         non_executable_load[68] = 4; // PF_R without PF_X
         assert_eq!(
-            ExecutablePayload::from_package_executable(&non_executable_load),
-            Err(ExecutableFormatError::MissingExecutableEntry)
+            ExecutablePayload::from_package_executable(&non_executable_load).err(),
+            Some(ExecutableFormatError::MissingExecutableEntry)
         );
 
         assert_eq!(
-            ExecutablePayload::from_package_executable(&TEST_EXECUTABLE[..100]),
-            Err(ExecutableFormatError::Truncated)
+            ExecutablePayload::from_package_executable(&TEST_EXECUTABLE[..100]).err(),
+            Some(ExecutableFormatError::Truncated)
         );
     }
 
@@ -13337,21 +13472,21 @@ mod process_lifecycle_tests {
         let static_pie = synthetic_static_pie(21); // DT_DEBUG, no loader dependency.
         assert!(ExecutablePayload::from_development_preview_elf(&static_pie).is_ok());
         assert_eq!(
-            ExecutablePayload::from_package_executable(&static_pie),
-            Err(ExecutableFormatError::NotStaticExecutable)
+            ExecutablePayload::from_package_executable(&static_pie).err(),
+            Some(ExecutableFormatError::NotStaticExecutable)
         );
 
         let needs_library = synthetic_static_pie(1); // DT_NEEDED
         assert_eq!(
-            ExecutablePayload::from_development_preview_elf(&needs_library),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_development_preview_elf(&needs_library).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
 
         let mut interpreter = static_pie;
         interpreter[120..124].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
         assert_eq!(
-            ExecutablePayload::from_development_preview_elf(&interpreter),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_development_preview_elf(&interpreter).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
     }
 
@@ -16313,13 +16448,13 @@ mod linux_process_resource_tests {
         std::fs::remove_file(untracked_child.executable_path).unwrap();
         let image = wrong_machine_elf();
         assert!(matches!(
-            ExecutablePayload::from_package_executable(&image),
-            Err(ExecutableFormatError::WrongArchitecture)
+            ExecutablePayload::from_package_executable(&image).err(),
+            Some(ExecutableFormatError::WrongArchitecture)
         ));
         // Bypass only the format constructor in this test so the real child
         // reaches execveat and exercises its error-report/cleanup path. Normal
         // launch construction always validates the package executable first.
-        let unchecked_payload = ExecutablePayload { bytes: &image };
+        let unchecked_payload = ExecutablePayload::Bytes(&image);
         let before = open_fd_count();
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
         let registered_pid = std::cell::Cell::new(None);
