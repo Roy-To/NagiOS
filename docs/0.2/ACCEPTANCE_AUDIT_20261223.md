@@ -384,7 +384,7 @@ CI で走っていない根拠: #1165 で6つの standalone クレートが CI �
 | --- | --- | --- | --- |
 | M25.01 | ある（Host のみ） | `user/nagi-history` の `activity_view_distinguishes_the_four_required_actor_kinds` が、USER / AGENT / AUTOMATION / SYSTEM に英語・日本語の異なる表示を与える（#1182。実行: L） | なし（Host のみ） |
 | M25.02 | 一部 | `failed_files_operation_is_recorded_as_failure_without_success_wording` | target のアプリでの確認 |
-| M25.03 | ない | target で Activity から資源を開いた記録がない | target での確認 |
+| M25.03 | 一部 | [英語の開発ゲスト専用票](https://github.com/Roy-To/NagiOS/actions/runs/52437058789/artifacts/18110401730)（固定 `45dde13f`、attempt 1）で、Home の Activity から保存済みの編集対象と同じ Notes を開き、対照画面と区別した（4項目成功）。[別の英語の開発ゲスト完了票](https://github.com/Roy-To/NagiOS/actions/runs/53073503516/artifacts/18375016104)（固定 `82340aa9`、attempt 1）で、再起動後にも同じ Activity 項目から編集済み Notes を開いた | 正式なリリース候補で Activity から対象の資源を開けることを確かめる |
 | M25.04 | 一部 | `confirmed_conditional_undo_forwards_each_declared_inverse_exactly_once` | target のアプリでの確認 |
 | M25.05 | 一部 | `action_affordances_never_offer_undo_for_failed_or_irreversible_events` | target のアプリでの確認 |
 | M25.06 | 一部 | Wayback の復元試験（Host） | target で文書を復元する |
