@@ -409,6 +409,12 @@ pub(super) fn run(
                             ))
                         ))]
                         let allowed_notifications = None;
+                        #[cfg(feature = "linux-settings-surface")]
+                        let settings_publisher = if requested.app == AppId::Settings {
+                            settings.publisher_for_new_owner()
+                        } else {
+                            settings.publisher()
+                        };
                         let chosen = match launch(
                             requested,
                             placement_id,
@@ -423,7 +429,7 @@ pub(super) fn run(
                             console,
                             pointer,
                             #[cfg(feature = "linux-settings-surface")]
-                            settings.publisher(),
+                            settings_publisher,
                             #[cfg(feature = "linux-home-app")]
                             allowed_notifications,
                             #[cfg(all(nagi_dev_local_ai, feature = "linux-home-app"))]
