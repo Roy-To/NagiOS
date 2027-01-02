@@ -539,6 +539,18 @@ impl ActivityDraft {
     }
 
     pub(crate) fn validate(self) -> Result<Self, ActivityError> {
+        for checkpoint in [self.checkpoint_before, self.checkpoint_after]
+            .into_iter()
+            .flatten()
+        {
+            CheckpointId::new(checkpoint.0)?;
+        }
+        if let Reversibility::Reversible(undo) | Reversibility::ConditionallyReversible(undo) =
+            self.reversibility
+        {
+            RevisionId::new(undo.expected_current.0)?;
+            RevisionId::new(undo.target_revision.0)?;
+        }
         if self.actor.kind == ActorKind::Agent
             && !matches!(self.provenance, Provenance::Delegated { .. })
         {
@@ -1471,6 +1483,62 @@ mod tests {
         );
         assert_eq!(EventId::new(0), Err(ActivityError::InvalidEventId));
         assert_eq!(EventId::new(u64::MAX), Err(ActivityError::InvalidEventId));
+    }
+
+    #[test]
+    fn rejects_invalid_checkpoint_and_undo_revision_ids_at_event_boundaries() {
+        let event_id = EventId::new(1).unwrap();
+        let valid_revision = RevisionId::new(1).unwrap();
+
+        for value in [0, u64::MAX] {
+            let checkpoint = CheckpointId(value);
+            for candidate in [
+                draft(1, USER, ActionKind::ObjectChanged).with_checkpoint_before(checkpoint),
+                draft(1, USER, ActionKind::ObjectChanged).with_checkpoint_after(checkpoint),
+            ] {
+                assert_eq!(
+                    candidate.into_event(event_id),
+                    Err(ActivityError::InvalidCheckpointId)
+                );
+                let mut ledger = ActivityLedger::new();
+                assert_eq!(
+                    ledger.append(candidate),
+                    Err(ActivityError::InvalidCheckpointId)
+                );
+                assert_eq!(ledger.len(), 0);
+            }
+
+            for undo in [
+                UndoDescriptor::new(
+                    InverseKind::RestoreObjectRevision,
+                    RevisionId(value),
+                    valid_revision,
+                ),
+                UndoDescriptor::new(
+                    InverseKind::RestoreObjectRevision,
+                    valid_revision,
+                    RevisionId(value),
+                ),
+            ] {
+                for reversibility in [
+                    Reversibility::Reversible(undo),
+                    Reversibility::ConditionallyReversible(undo),
+                ] {
+                    let candidate =
+                        draft(1, USER, ActionKind::ObjectChanged).with_reversibility(reversibility);
+                    assert_eq!(
+                        candidate.into_event(event_id),
+                        Err(ActivityError::InvalidRevisionId)
+                    );
+                    let mut ledger = ActivityLedger::new();
+                    assert_eq!(
+                        ledger.append(candidate),
+                        Err(ActivityError::InvalidRevisionId)
+                    );
+                    assert_eq!(ledger.len(), 0);
+                }
+            }
+        }
     }
 
     #[test]
