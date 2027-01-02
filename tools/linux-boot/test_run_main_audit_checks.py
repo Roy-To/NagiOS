@@ -51,6 +51,19 @@ def legacy_v2(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
     return b"\x01\x02---\n" + metadata + b"\n---\n" + record_body
 
 
+def legacy_crlf_metadata(record: bytes) -> bytes:
+    """Use CRLF between metadata fields while keeping LF front-matter framing."""
+    prefix = b"\x01\x02---\n"
+    if not record.startswith(prefix):
+        raise AssertionError("legacy Notes record lacks its framing prefix")
+    metadata, separator, body = record[len(prefix):].partition(b"\n---\n")
+    if not separator:
+        raise AssertionError("legacy Notes record lacks its closing front matter")
+    lines = metadata.split(b"\n")
+    crlf_metadata = lines[0] + b"\n" + b"\r\n".join(lines[1:-1]) + b"\n" + lines[-1]
+    return prefix + crlf_metadata + separator + body
+
+
 def replace_legacy_metadata(record: bytes, field: bytes, value: bytes) -> bytes:
     prefix = b"\x01\x02---\n"
     if not record.startswith(prefix):
@@ -225,6 +238,18 @@ integrity body
                 self.assertEqual(len(notes), 1)
                 self.assertEqual(notes[0][1].title, title)
                 self.assertEqual(notes[0][1].body, EDITED_BODY)
+
+    def test_legacy_v1_v2_notes_accept_crlf_metadata_lines(self) -> None:
+        records = (
+            ("v1", legacy_crlf_metadata(legacy_v1(1, EDITED_BODY))),
+            ("v2", legacy_crlf_metadata(legacy_v2(1, EDITED_BODY))),
+        )
+        for version, stored in records:
+            with self.subTest(version=version):
+                notes = parse_notes(stored)
+                self.assertEqual(len(notes), 1)
+                self.assertEqual(notes[0][1].body, EDITED_BODY)
+                self.assertEqual(notes[0][1].revision, 1)
 
     def test_legacy_notes_reject_a_truncated_declared_body(self) -> None:
         with self.assertRaisesRegex(DataError, "truncated legacy Notes body"):

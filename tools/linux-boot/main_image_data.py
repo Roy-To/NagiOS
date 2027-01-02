@@ -405,8 +405,11 @@ def legacy_note_records(payload: bytes) -> list[tuple[str, Note, bytes]]:
             raise DataError("unsupported legacy Notes version")
         fields: dict[str, str] = {"nagi-notes-version": version}
         # Notes metadata uses LF-delimited records; keep Unicode separators
-        # inside quoted values, as the Rust decoder's str::lines() does.
+        # inside quoted values, as the Rust decoder's str::lines() does. Rust
+        # also removes the CR from CRLF rows; front-matter framing can leave
+        # that CR at the end of the captured metadata, so remove one suffix.
         for line in metadata.split("\n"):
+            line = line.removesuffix("\r")
             key, separator, value = line.partition(": ")
             if not separator:
                 raise DataError("invalid legacy Notes metadata line")
