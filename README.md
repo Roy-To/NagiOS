@@ -107,7 +107,10 @@ and record host checks and QEMU guest acceptance separately.
 
 For the pinned toolchain, host preparation and build (`./nagi fetch` and `./nagi build`), host
 checks, and development-image boot, see the
-[developer guide (Japanese)](docs/developer-preview/README.md).
+[developer guide (Japanese)](docs/developer-preview/README.md). On a fresh host,
+start with the guide's clean-checkout section: `./nagi` needs a C compiler,
+rustup and a filled Cargo cache before its first command, and host tests use the
+same exclusions as CI rather than a plain `./nagi test`.
 
 ## Contributing
 

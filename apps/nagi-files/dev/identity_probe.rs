@@ -23,20 +23,29 @@ pub const FORGED_CALLER_FIELDS: [(&str, &str); 4] = [
     ("session", "1"),
 ];
 
+/// Launches that end abnormally after the forged fields, one after another.
+pub const CRASHES: usize = 3;
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Outcome {
     /// The channel ended instead of an answer to the forged request. The client
     /// cannot tell a refusal from an owner that stopped for another reason.
     ChannelClosed,
-    /// Every forged field was tried in an earlier launch.
+    /// This launch has left its record and must now end abnormally.
+    Crash,
+    /// Every forged field and every crash was tried in an earlier launch.
     Finished,
 }
 
 /// Runs the requests of one launch. Any other ending is an error, and the
 /// caller must then keep the app open so that no later launch can follow.
 pub fn run(owner: &mut UnixStream) -> io::Result<Outcome> {
-    let launch = completed_launches(owner)?;
+    let (launch, crashes) = completed_launches(owner)?;
     let Some((field, value)) = FORGED_CALLER_FIELDS.get(launch).copied() else {
+        if crashes < CRASHES {
+            create(owner, &format!("{PREFIX}crash-{crashes}"))?;
+            return Ok(Outcome::Crash);
+        }
         create(owner, &format!("{PREFIX}finished"))?;
         return Ok(Outcome::Finished);
     };
@@ -125,7 +134,8 @@ fn refused_requests(folder: &str, id: &str) -> [Request; 9] {
     ]
 }
 
-fn completed_launches(owner: &mut UnixStream) -> io::Result<usize> {
+/// Earlier launches that recorded their refusals, and those that crashed.
+fn completed_launches(owner: &mut UnixStream) -> io::Result<(usize, usize)> {
     let Reply::Listed { entries, .. } = exchange(
         owner,
         &Request::List {
@@ -138,10 +148,13 @@ fn completed_launches(owner: &mut UnixStream) -> io::Result<usize> {
     else {
         return Err(unexpected("the Files root was not listed"));
     };
-    Ok(entries
-        .iter()
-        .filter(|entry| entry.name.starts_with(PREFIX) && entry.name.contains("-refused-"))
-        .count())
+    let recorded = |kind: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry.name.starts_with(PREFIX) && entry.name.contains(kind))
+            .count()
+    };
+    Ok((recorded("-refused-"), recorded("-crash-")))
 }
 
 fn create(owner: &mut UnixStream, name: &str) -> io::Result<String> {
