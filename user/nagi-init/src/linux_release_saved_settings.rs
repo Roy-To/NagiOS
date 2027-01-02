@@ -56,6 +56,10 @@ impl SessionSettings {
         clear_subscription(&mut self.watch, &mut self.home_settings);
         #[cfg(not(any(test, feature = "linux-home-app")))]
         clear_subscription(&mut self.watch);
+        self.publisher()
+    }
+
+    pub(super) fn publisher(&self) -> SyncSender<ConfirmedSettingsCommit> {
         self.publisher.clone()
     }
 
