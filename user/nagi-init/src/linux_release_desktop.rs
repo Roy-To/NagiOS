@@ -69,6 +69,10 @@ impl ApplicationLaunch {
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+#[cfg(nagi_dev_servo_media)]
+#[path = "linux_release_desktop_servo.rs"]
+mod development_servo;
+
 #[path = "linux_release_desktop_pidfd.rs"]
 mod pidfd_liveness;
 use pidfd_liveness::{application_child_state_from_poll, ApplicationChildState};
@@ -197,6 +201,9 @@ pub(super) fn run(
     #[cfg(nagi_dev_local_ai)] development_model_mount: Option<
         &Arc<super::linux_mount_prerequisites::development_model::DevelopmentModelMount>,
     >,
+    #[cfg(nagi_dev_servo_media)] development_servo_media: Option<
+        &Arc<development_servo::VerifiedServoWorker>,
+    >,
     #[cfg(feature = "linux-notification-owner")] notifications: Option<&DesktopNotificationOwner>,
     locale: nagi_localization::Locale,
     #[cfg(feature = "linux-files-app")]
@@ -213,6 +220,10 @@ pub(super) fn run(
     #[cfg(all(nagi_dev_local_ai, not(feature = "linux-home-app")))]
     let _ = development_model_mount;
     let mut model = ShellModel::new(locale);
+    #[cfg(nagi_dev_servo_media)]
+    if development_servo_media.is_some() {
+        model.enable_development_servo();
+    }
     #[cfg(all(
         feature = "linux-home-app",
         any(feature = "linux-notes-app", feature = "linux-files-app")
@@ -275,7 +286,7 @@ pub(super) fn run(
         } else {
             ShellAction::Ignored
         };
-        let action = if matches!(pointer_action, ShellAction::Launch(_) | ShellAction::Logout) {
+        let action = if is_desktop_activation(pointer_action) {
             pointer_action
         } else {
             let wait = if received_pointer {
@@ -311,6 +322,29 @@ pub(super) fn run(
                 render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?
             }
             ShellAction::Logout => return Ok(UserLogout(())),
+            #[cfg(nagi_dev_servo_media)]
+            ShellAction::LaunchDevelopmentServo => {
+                let media = development_servo_media.ok_or(BackendError::Unavailable)?;
+                let session = authority
+                    .desktop_session_revalidation(login_lease)
+                    .map_err(|_| BackendError::Revoked)?;
+                let outcome = with_application_pointer_route(&mut pointer, |_| {
+                    development_servo::run(console, &desktop, media, session, || {
+                        check_desktop_liveness(boot, &mut login_live, "servo_surface").is_ok()
+                    })
+                });
+                match outcome {
+                    Ok(()) => {}
+                    Err(AppLaunchError::Backend(error)) => super::log_pid1_stderr(format_args!(
+                        "nagi-init: development Servo stopped ({error:?})"
+                    )),
+                    Err(AppLaunchError::DisplayUnavailable) => {
+                        return Err(BackendError::Unavailable)
+                    }
+                }
+                check_desktop_liveness(boot, &mut login_live, "after_servo")?;
+                render_desktop_if_login_live(console, &desktop, &model, &mut login_live)?;
+            }
             ShellAction::Launch(app) => {
                 let mut open = |requested: ApplicationLaunch| {
                     let app = requested.app;
@@ -465,6 +499,15 @@ fn prepare_pointer_for_displayed_frame(
     }
 }
 
+fn is_desktop_activation(action: ShellAction) -> bool {
+    match action {
+        ShellAction::Launch(_) | ShellAction::Logout => true,
+        #[cfg(nagi_dev_servo_media)]
+        ShellAction::LaunchDevelopmentServo => true,
+        _ => false,
+    }
+}
+
 fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> ShellAction {
     if report.reset {
         return ShellAction::Ignored;
@@ -481,11 +524,10 @@ fn shell_pointer_action(model: &mut ShellModel, report: pointer::Report) -> Shel
             } => model.pointer_button(button, pressed, x, y),
             _ => ShellAction::Ignored,
         };
-        match action {
-            ShellAction::Launch(_) | ShellAction::Logout => return action,
-            ShellAction::Redraw => redraw = true,
-            _ => {}
+        if is_desktop_activation(action) {
+            return action;
         }
+        redraw |= action == ShellAction::Redraw;
     }
     if redraw {
         ShellAction::Redraw

@@ -738,19 +738,21 @@ pub(crate) fn run() -> ExitCode {
         nagi_release_build,
         not(linux_dev_preview_smoke)
     ))]
-    let _development_servo_media =
-        match linux_mount_prerequisites::development_servo::VerifiedServoDisk::mount_from_boot(
-            &_system_mount,
-        ) {
-            Ok(media) => {
-                pid1_log!("NAGI_DEV_SERVO_MEDIA_VERIFIED");
-                Some(media)
-            }
-            Err(reason) => {
-                pid1_log!("NAGI_DEV_SERVO_MEDIA_UNAVAILABLE reason={reason}");
-                None
-            }
-        };
+    {
+        backend.development_servo_media =
+            match linux_mount_prerequisites::development_servo::VerifiedServoDisk::mount_from_boot(
+                &_system_mount,
+            ) {
+                Ok(media) => {
+                    pid1_log!("NAGI_DEV_SERVO_MEDIA_VERIFIED");
+                    Some(std::sync::Arc::new(media))
+                }
+                Err(reason) => {
+                    pid1_log!("NAGI_DEV_SERVO_MEDIA_UNAVAILABLE reason={reason}");
+                    None
+                }
+            };
+    }
 
     #[cfg(all(
         target_os = "linux",
@@ -1511,12 +1513,18 @@ fn release_failure_backend_error(reason: ReleaseFailureReason) -> BackendError {
     }
 }
 
-/// Borrowed executable bytes, normally obtained from `PackageView::executable()`.
-/// This validates only the static x86_64 ELF shape. It does not assert a signature,
-/// grants, consent, Session validity, or launch authorization.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ExecutablePayload<'a> {
-    bytes: &'a [u8],
+/// Launch input, separate from Session, consent, and launch authorization.
+#[derive(Clone, Copy)]
+enum ExecutablePayload<'a> {
+    /// Normally the exact ELF slice from the authorized PackageView.
+    Bytes(&'a [u8]),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    #[allow(dead_code)] // Constructed when the development Session owner is connected.
+    DevelopmentServo {
+        worker:
+            &'a std::sync::Arc<linux_mount_prerequisites::development_servo::StagedServoExecutable>,
+        session: &'a std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1535,7 +1543,7 @@ impl<'a> ExecutablePayload<'a> {
     /// `PackageView::executable()` path. This constructor is not an auth check.
     fn from_package_executable(bytes: &'a [u8]) -> Result<Self, ExecutableFormatError> {
         validate_static_x86_64_elf(bytes)?;
-        Ok(Self { bytes })
+        Ok(Self::Bytes(bytes))
     }
 
     /// Accept a raw static ELF only in the explicitly development-only Linux
@@ -1544,11 +1552,16 @@ impl<'a> ExecutablePayload<'a> {
     #[cfg(linux_dev_preview_smoke)]
     fn from_development_preview_elf(bytes: &'a [u8]) -> Result<Self, ExecutableFormatError> {
         validate_development_static_x86_64_elf(bytes)?;
-        Ok(Self { bytes })
+        Ok(Self::Bytes(bytes))
     }
 
-    fn bytes(self) -> &'a [u8] {
-        self.bytes
+    #[cfg(any(nagi_dev_local_ai, test))]
+    fn package_bytes(&self) -> Option<&'a [u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+            Self::DevelopmentServo { .. } => None,
+        }
     }
 }
 
@@ -2099,14 +2112,23 @@ enum ProcessEndpointPolicy {
     /// A channel used only by the C3-owned app surface path. Unlike a service
     /// peer channel, this policy is valid only with one app-owned storage root.
     ApplicationSurfaceChannel,
+    /// A development Servo surface with a private root and no app Data.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    DevelopmentServoSurface,
 }
 
 impl ProcessEndpointPolicy {
     const fn carries_peer_channel(self) -> bool {
-        matches!(
-            self,
-            Self::InheritedPeerChannel | Self::ApplicationSurfaceChannel
-        )
+        matches!(self, Self::InheritedPeerChannel) || self.is_surface_channel()
+    }
+
+    const fn is_surface_channel(self) -> bool {
+        match self {
+            Self::ApplicationSurfaceChannel => true,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+            Self::DevelopmentServoSurface => true,
+            _ => false,
+        }
     }
 }
 
@@ -2578,6 +2600,59 @@ impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
     fn launch_record(&self) -> &LaunchRecord {
         linux_x86_64_process::SealedC3ApplicationProcessIdentity::launch_record(self)
     }
+
+    #[cfg(nagi_dev_servo_media)]
+    fn development_servo_session(
+        &self,
+    ) -> Option<&nagi_identity_session::SessionLeaseRevalidationHandle> {
+        linux_x86_64_process::SealedC3ApplicationProcessIdentity::development_servo_session(self)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    nagi_dev_servo_media,
+    not(linux_dev_preview_smoke)
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DevelopmentServoLaunchRecord(u32);
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "desktop-login",
+    nagi_dev_servo_media,
+    not(linux_dev_preview_smoke)
+))]
+impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
+    for C3ApplicationProcessIdentity<DevelopmentServoLaunchRecord>
+{
+    type LaunchRecord = DevelopmentServoLaunchRecord;
+    type ExactReapReceipt = C3ApplicationExactReapReceipt<DevelopmentServoLaunchRecord>;
+
+    fn process_id(&self) -> u32 {
+        self.process_id()
+    }
+
+    fn process_generation(&self) -> NonZeroU64 {
+        self.process_generation()
+    }
+
+    fn app_id(&self) -> nagi_sdk::AppId {
+        nagi_desktop_surface_contract::DEVELOPMENT_SERVO_SURFACE_APP_ID
+    }
+
+    fn launch_record(&self) -> &DevelopmentServoLaunchRecord {
+        self.launch_record()
+    }
+
+    fn development_servo_session(
+        &self,
+    ) -> Option<&nagi_identity_session::SessionLeaseRevalidationHandle> {
+        self.development_servo_session()
+    }
 }
 
 #[cfg(all(
@@ -2586,8 +2661,8 @@ impl linux_desktop_surface_entry::C3DesktopApplicationIdentity
     feature = "desktop-login",
     not(linux_dev_preview_smoke)
 ))]
-impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
-    for C3ApplicationExactReapReceipt<LaunchRecord>
+impl<Record> linux_desktop_surface_entry::C3DesktopExactReapReceipt<Record>
+    for C3ApplicationExactReapReceipt<Record>
 {
     fn process_id(&self) -> u32 {
         linux_x86_64_process::SealedC3ApplicationExactReapReceipt::process_id(self)
@@ -2597,7 +2672,7 @@ impl linux_desktop_surface_entry::C3DesktopExactReapReceipt<LaunchRecord>
         linux_x86_64_process::SealedC3ApplicationExactReapReceipt::process_generation(self)
     }
 
-    fn launch_record(&self) -> &LaunchRecord {
+    fn launch_record(&self) -> &Record {
         linux_x86_64_process::SealedC3ApplicationExactReapReceipt::launch_record(self)
     }
 }
@@ -2622,6 +2697,12 @@ impl LinuxExecutionIdentity {
     const LOCAL_AI_WORKER: Self = Self {
         uid: 65_525,
         gid: 65_525,
+    };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    const DEVELOPMENT_SERVO: Self = Self {
+        uid: 65_524,
+        gid: 65_524,
     };
 
     const APP_FILES: Self = Self {
@@ -3346,7 +3427,7 @@ where
                     && entry.reaped.is_none()
                     && entry.record == expected_record
                     && entry.process_generation == expected_generation
-                    && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+                    && entry.endpoint_policy.is_surface_channel()
             })
             .ok_or_else(|| {
                 std::io::Error::new(
@@ -3918,9 +3999,23 @@ where
         ) -> Result<(), BackendError>,
         mut revoke: impl FnMut(u32, &LaunchRecord) -> Result<(), BackendError>,
     ) -> Result<C3ApplicationSurfaceHandoff<LaunchRecord>, BackendError> {
-        if launch.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel
-            || !launch.filesystem_policy.has_application_filesystem()
-        {
+        let authorized_surface_kind = match launch.endpoint_policy {
+            ProcessEndpointPolicy::ApplicationSurfaceChannel => {
+                launch.filesystem_policy.has_application_filesystem()
+            }
+            #[cfg(nagi_dev_servo_media)]
+            ProcessEndpointPolicy::DevelopmentServoSurface => {
+                matches!(
+                    launch.executable,
+                    ExecutablePayload::DevelopmentServo { .. }
+                ) && matches!(
+                    launch.filesystem_policy,
+                    ProcessFilesystemPolicy::PrivateTmpfs
+                )
+            }
+            _ => false,
+        };
+        if !authorized_surface_kind {
             return Err(BackendError::ProtocolViolation);
         }
 
@@ -4044,7 +4139,7 @@ where
             entry.process_id == owner.process_id()
                 && entry.process_generation == owner.process_generation()
                 && entry.record == *owner.launch_record()
-                && entry.endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel
+                && entry.endpoint_policy.is_surface_channel()
         });
         if !matches {
             return Err(BackendError::Revoked);
@@ -4719,6 +4814,9 @@ mod linux_x86_64_process {
         process_generation: NonZeroU64,
         launch_record: LaunchRecord,
         exact_reap_signal: SealedC3ApplicationSurfaceReapSignal,
+        #[cfg(nagi_dev_servo_media)]
+        development_servo_session:
+            Option<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>>,
     }
 
     impl<LaunchRecord> SealedC3ApplicationProcessIdentity<LaunchRecord> {
@@ -4732,6 +4830,17 @@ mod linux_x86_64_process {
 
         pub(super) fn launch_record(&self) -> &LaunchRecord {
             &self.launch_record
+        }
+
+        #[cfg(all(
+            nagi_dev_servo_media,
+            feature = "desktop-login",
+            not(linux_dev_preview_smoke)
+        ))]
+        pub(super) fn development_servo_session(
+            &self,
+        ) -> Option<&nagi_identity_session::SessionLeaseRevalidationHandle> {
+            self.development_servo_session.as_deref()
         }
 
         pub(super) fn is_same_reap_signal(
@@ -4769,6 +4878,8 @@ mod linux_x86_64_process {
                 process_generation,
                 launch_record,
                 exact_reap_signal,
+                #[cfg(nagi_dev_servo_media)]
+                development_servo_session: None,
             }
         }
     }
@@ -4849,6 +4960,9 @@ mod linux_x86_64_process {
         pidfd: SpawnedProcessPidfd,
         endpoint: StdOwnedFd,
         owner_channel: Option<SealedC3ApplicationOwnerChannelHandoff>,
+        #[cfg(nagi_dev_servo_media)]
+        development_servo_session:
+            Option<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>>,
     }
 
     impl SealedC3ApplicationSurfaceResources {
@@ -4865,6 +4979,8 @@ mod linux_x86_64_process {
                     process_generation,
                     launch_record,
                     exact_reap_signal,
+                    #[cfg(nagi_dev_servo_media)]
+                    development_servo_session: self.development_servo_session,
                 },
                 pidfd: self.pidfd,
                 stream: std::os::unix::net::UnixStream::from(self.endpoint),
@@ -4919,6 +5035,8 @@ mod linux_x86_64_process {
                 process_generation,
                 launch_record,
                 exact_reap_signal,
+                #[cfg(nagi_dev_servo_media)]
+                development_servo_session: None,
             },
             pidfd,
             stream,
@@ -8632,7 +8750,10 @@ mod linux_x86_64_process {
         #[cfg(all(feature = "linux-home-app", linux_task24_initial_login_runtime))]
         storageless_session:
             Option<crate::profile_volume_notes_owner::AuthorizedAppStorageSessionGuard>,
-        app_storage_revocation_sent: bool,
+        #[cfg(nagi_dev_servo_media)]
+        development_servo_session:
+            Option<std::sync::Arc<nagi_identity_session::SessionLeaseRevalidationHandle>>,
+        session_revocation_sent: bool,
         endpoint: Option<StdOwnedFd>,
         application_owner_channel: Option<C3ApplicationOwnerChannelHandoff>,
         fd_delegation_attestation: Option<FdDelegationRestrictionAttestation>,
@@ -9040,6 +9161,178 @@ mod linux_x86_64_process {
 
     pub(super) struct LinuxProcessOs;
 
+    #[cfg(nagi_dev_servo_media)]
+    fn verify_development_servo_launch(
+        has_worker: bool,
+        identity: LinuxExecutionIdentity,
+        arguments: &[&str],
+        endpoint: ProcessEndpointPolicy,
+        filesystem: &ProcessFilesystemPolicy,
+    ) -> io::Result<()> {
+        let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
+        let uses_reserved_credential =
+            identity.uid == dedicated.uid || identity.gid == dedicated.gid;
+        let development_surface = endpoint == ProcessEndpointPolicy::DevelopmentServoSurface;
+        if (!has_worker && (uses_reserved_credential || development_surface))
+            || (has_worker
+                && (identity != dedicated
+                    || !arguments.is_empty()
+                    || !(endpoint == ProcessEndpointPolicy::Disabled || development_surface)
+                    || !matches!(filesystem, ProcessFilesystemPolicy::PrivateTmpfs)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "development Servo requires its sealed executable, dedicated identity and isolated root",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(nagi_dev_servo_media)]
+    fn transfer_development_servo_surface<T>(
+        session_revocation_sent: bool,
+        session: Option<&nagi_identity_session::SessionLeaseRevalidationHandle>,
+        transfer: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        if session_revocation_sent {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "development Servo termination was already requested for Session revocation",
+            ));
+        }
+        let session = session.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "development Servo surface lost its launch Session",
+            )
+        })?;
+        session
+            .with_live_session_effect(transfer)
+            .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_refuses_transfer_after_revocation_before_reap() {
+        let error = transfer_development_servo_surface::<()>(true, None, || {
+            panic!("a child with termination pending cannot transfer its surface")
+        })
+        .expect_err("revocation notice alone must reject handoff before exact reap");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error
+            .to_string()
+            .contains("termination was already requested"));
+
+        let error = transfer_development_servo_surface::<()>(false, None, || {
+            panic!("a child without its Session cannot transfer its surface")
+        })
+        .expect_err("missing launch Session must reject handoff");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("lost its launch Session"));
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_identity_cannot_prepare_package_bytes() {
+        let error = LinuxProcessOs
+            .prepare(
+                ExecutablePayload::Bytes(&[]),
+                &[],
+                LinuxExecutionIdentity::DEVELOPMENT_SERVO,
+                ProcessEndpointPolicy::Disabled,
+                ProcessFilesystemPolicy::PrivateTmpfs,
+            )
+            .err()
+            .expect("reserved identity must reject ordinary package bytes");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_requires_the_verified_worker_and_private_root() {
+        let endpoint = ProcessEndpointPolicy::DevelopmentServoSurface;
+        let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
+        let ordinary = LinuxExecutionIdentity::APP_FILES;
+        let root = ProcessFilesystemPolicy::PrivateTmpfs;
+        assert!(verify_development_servo_launch(true, dedicated, &[], endpoint, &root).is_ok());
+        assert!(endpoint.carries_peer_channel());
+        for (has_worker, identity, arguments, root) in [
+            (false, ordinary, &[][..], &root),
+            (false, dedicated, &[][..], &root),
+            (true, ordinary, &[][..], &root),
+            (true, dedicated, &["unexpected"][..], &root),
+            (
+                true,
+                dedicated,
+                &[][..],
+                &ProcessFilesystemPolicy::Inherited,
+            ),
+        ] {
+            assert_eq!(
+                verify_development_servo_launch(has_worker, identity, arguments, endpoint, root)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+            );
+        }
+    }
+
+    #[cfg(all(test, nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_worker_requires_exact_credentials_and_isolation() {
+        let dedicated = LinuxExecutionIdentity::DEVELOPMENT_SERVO;
+        let private_root = ProcessFilesystemPolicy::PrivateTmpfs;
+        let disabled = ProcessEndpointPolicy::Disabled;
+        assert!(
+            verify_development_servo_launch(true, dedicated, &[], disabled, &private_root).is_ok()
+        );
+        let mixed = LinuxExecutionIdentity {
+            gid: LinuxExecutionIdentity::LOCAL_AI_WORKER.gid,
+            ..dedicated
+        };
+        for (has_worker, identity, arguments, endpoint, filesystem) in [
+            (true, mixed, &[][..], disabled, &private_root),
+            (false, mixed, &[][..], disabled, &private_root),
+            (
+                true,
+                dedicated,
+                &["unexpected"][..],
+                disabled,
+                &private_root,
+            ),
+            (
+                true,
+                dedicated,
+                &[][..],
+                ProcessEndpointPolicy::InheritedPeerChannel,
+                &private_root,
+            ),
+            (
+                true,
+                dedicated,
+                &[][..],
+                ProcessEndpointPolicy::ApplicationSurfaceChannel,
+                &private_root,
+            ),
+            (
+                true,
+                dedicated,
+                &[][..],
+                disabled,
+                &ProcessFilesystemPolicy::Inherited,
+            ),
+        ] {
+            assert_eq!(
+                verify_development_servo_launch(
+                    has_worker, identity, arguments, endpoint, filesystem
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::PermissionDenied,
+            );
+        }
+    }
+
     impl ProcessOs for LinuxProcessOs {
         type Raw = LinuxChildRaw;
 
@@ -9060,6 +9353,26 @@ mod linux_x86_64_process {
                     )),
                 );
             }
+            #[cfg(nagi_dev_servo_media)]
+            let servo = match executable {
+                ExecutablePayload::DevelopmentServo { worker, session } => Some((worker, session)),
+                ExecutablePayload::Bytes(_) => None,
+            };
+            #[cfg(nagi_dev_servo_media)]
+            verify_development_servo_launch(
+                servo.is_some(),
+                execution_identity,
+                arguments,
+                endpoint_policy,
+                &filesystem_policy,
+            )?;
+            #[cfg(nagi_dev_servo_media)]
+            if let Some((_, session)) = servo {
+                session
+                    .check_live()
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            }
+
             let local_ai = match &filesystem_policy {
                 ProcessFilesystemPolicy::LocalAiWorker(files) => Some(files),
                 _ => None,
@@ -9079,7 +9392,7 @@ mod linux_x86_64_process {
             let local_ai_resources = local_ai.and_then(|files| files.resources.as_ref());
             #[cfg(any(nagi_dev_local_ai, test))]
             if let Some(resources) = local_ai_resources {
-                if resources.media.executable() != executable.bytes() {
+                if executable.package_bytes() != Some(resources.media.executable()) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "local AI executable differs from the verified media",
@@ -9117,12 +9430,20 @@ mod linux_x86_64_process {
                 .as_ref()
                 .map(|args| args.as_slice())
                 .unwrap_or(arguments);
-            // Copy the exact PackageView executable slice into a private memfd and
-            // seal it before creating the gated child. No pathname is resolved.
-            let executable_fd = process_prepare_stage(
-                "process.create_sealed_executable",
-                create_sealed_executable(&mut LinuxSealedExecutableOps, executable.bytes()),
-            )?;
+            let executable_fd = match executable {
+                // The package path seals the exact slice without resolving a pathname.
+                ExecutablePayload::Bytes(bytes) => process_prepare_stage(
+                    "process.create_sealed_executable",
+                    create_sealed_executable(&mut LinuxSealedExecutableOps, bytes),
+                )?,
+                #[cfg(nagi_dev_servo_media)]
+                ExecutablePayload::DevelopmentServo { worker, .. } => process_prepare_stage(
+                    "process.duplicate_sealed_development_servo",
+                    rustix::io::fcntl_dupfd_cloexec(worker.file(), 3)
+                        .map(|fd| OwnedFd(std::os::fd::IntoRawFd::into_raw_fd(fd)))
+                        .map_err(io::Error::from),
+                )?,
+            };
             let task24_endpoint_mount = process_prepare_stage(
                 "process.prepare_endpoint_mount_paths",
                 task24_endpoint_mount_paths(arguments, endpoint_policy, execution_identity),
@@ -9302,6 +9623,10 @@ mod linux_x86_64_process {
                 ProcessEndpointPolicy::Disabled => true,
                 ProcessEndpointPolicy::InheritedPeerChannel => !private_filesystem,
                 ProcessEndpointPolicy::ApplicationSurfaceChannel => app_filesystem,
+                #[cfg(nagi_dev_servo_media)]
+                ProcessEndpointPolicy::DevelopmentServoSurface => {
+                    matches!(filesystem_policy, ProcessFilesystemPolicy::PrivateTmpfs)
+                }
             };
             if !endpoint_filesystem_is_valid {
                 return process_prepare_stage(
@@ -9433,11 +9758,16 @@ mod linux_x86_64_process {
                             Err(error) => (spawned, None, Some(error)),
                         };
                     let ticket = ticket_reservation.bind_owned(ticket_spawn);
-                    #[cfg(any(nagi_dev_local_ai, test))]
+                    #[cfg(any(nagi_dev_local_ai, nagi_dev_servo_media, test))]
                     let ticket = {
                         let mut ticket = ticket;
+                        #[cfg(any(nagi_dev_local_ai, test))]
                         if let Some(resources) = local_ai_resources {
                             ticket.retain_resource(resources.clone());
+                        }
+                        #[cfg(nagi_dev_servo_media)]
+                        if let Some((worker, _)) = servo {
+                            ticket.retain_resource(worker.clone());
                         }
                         ticket
                     };
@@ -9506,7 +9836,9 @@ mod linux_x86_64_process {
                             linux_task24_initial_login_runtime
                         ))]
                         storageless_session: None,
-                        app_storage_revocation_sent: false,
+                        #[cfg(nagi_dev_servo_media)]
+                        development_servo_session: servo.map(|(_, session)| session.clone()),
+                        session_revocation_sent: false,
                         endpoint: None,
                         application_owner_channel: None,
                         fd_delegation_attestation: None,
@@ -9585,7 +9917,18 @@ mod linux_x86_64_process {
                     // a cleanup-only ticket before closing the gate so the
                     // single coordinator remains its only wait4 owner.
                     let ticket = ticket_reservation.bind_unverified(process_id);
+                    #[cfg(nagi_dev_servo_media)]
+                    let ticket = {
+                        let mut ticket = ticket;
+                        if let Some((worker, _)) = servo {
+                            ticket.retain_resource(worker.clone());
+                        }
+                        ticket
+                    };
                     let registration = reaper.register(ticket.clone());
+                    if registration.is_err() {
+                        reaper.retain_failed_ticket(ticket.clone());
+                    }
                     let termination = terminate_without_pidfd(process_id);
                     drop(gate_parent);
                     drop(gate_child);
@@ -9639,7 +9982,7 @@ mod linux_x86_64_process {
             child: &mut ProcessHandle<Running, Self::Raw>,
             expected_process_id: u32,
         ) -> io::Result<C3ApplicationSurfaceResources> {
-            if child.raw.endpoint_policy != ProcessEndpointPolicy::ApplicationSurfaceChannel {
+            if !child.raw.endpoint_policy.is_surface_channel() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "launch did not request an app surface channel",
@@ -9651,29 +9994,58 @@ mod linux_x86_64_process {
                     "app surface channel was already transferred or is unavailable",
                 ));
             }
-            let pidfd = child
-                .raw
-                .spawned
-                .as_ref()
-                .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
-                .duplicate_for_authority()?;
-            if pidfd.process_id() != expected_process_id || child.process_id != expected_process_id
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "surface channel pidfd does not match the exact live child",
-                ));
+            #[cfg(nagi_dev_servo_media)]
+            let is_development_servo =
+                child.raw.endpoint_policy == ProcessEndpointPolicy::DevelopmentServoSurface;
+            #[cfg(nagi_dev_servo_media)]
+            let development_servo_session = if is_development_servo {
+                if child.raw.application_owner_channel.is_some() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                child.raw.development_servo_session.clone()
+            } else {
+                None
+            };
+            #[cfg(nagi_dev_servo_media)]
+            let session_revocation_sent = child.raw.session_revocation_sent;
+
+            let mut transfer = || {
+                let pidfd = child
+                    .raw
+                    .spawned
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("launch lost its clone3 pidfd"))?
+                    .duplicate_for_authority()?;
+                if pidfd.process_id() != expected_process_id
+                    || child.process_id != expected_process_id
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "surface channel pidfd does not match the exact live child",
+                    ));
+                }
+                let endpoint = child
+                    .raw
+                    .endpoint
+                    .take()
+                    .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
+                Ok(C3ApplicationSurfaceResources {
+                    pidfd,
+                    endpoint,
+                    owner_channel: child.raw.application_owner_channel.take(),
+                    #[cfg(nagi_dev_servo_media)]
+                    development_servo_session: development_servo_session.clone(),
+                })
+            };
+            #[cfg(nagi_dev_servo_media)]
+            if is_development_servo {
+                return transfer_development_servo_surface(
+                    session_revocation_sent,
+                    development_servo_session.as_deref(),
+                    transfer,
+                );
             }
-            let endpoint = child
-                .raw
-                .endpoint
-                .take()
-                .ok_or_else(|| io::Error::other("app surface channel transfer raced"))?;
-            Ok(C3ApplicationSurfaceResources {
-                pidfd,
-                endpoint,
-                owner_channel: child.raw.application_owner_channel.take(),
-            })
+            transfer()
         }
 
         fn duplicate_pidfd_for_prepared(
@@ -9692,12 +10064,24 @@ mod linux_x86_64_process {
             &mut self,
             child: &mut ProcessHandle<Running, Self::Raw>,
         ) -> io::Result<SpawnedProcessPidfd> {
-            child
-                .raw
-                .spawned
-                .as_ref()
-                .ok_or_else(|| io::Error::other("running child has no clone3 pidfd"))?
-                .duplicate_for_authority()
+            let duplicate = || {
+                child
+                    .raw
+                    .spawned
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("running child has no clone3 pidfd"))?
+                    .duplicate_for_authority()
+            };
+            #[cfg(nagi_dev_servo_media)]
+            if let Some(session) = child.raw.development_servo_session.as_ref() {
+                if child.raw.session_revocation_sent {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                return session
+                    .with_live_session_effect(duplicate)
+                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+            }
+            duplicate()
         }
 
         fn take_fd_delegation_restriction_attestation(
@@ -9733,6 +10117,13 @@ mod linux_x86_64_process {
             _registered: &RegisteredLaunch<LaunchRecord>,
             wait_budget: std::time::Duration,
         ) -> Result<std::time::Instant, ReleaseFailureReason> {
+            #[cfg(nagi_dev_servo_media)]
+            if let Some(session) = child.raw.development_servo_session.clone() {
+                // Only the nonblocking release byte is committed inside C1.
+                return session
+                    .with_live_session_effect(|| child.raw.write_release_gate(wait_budget))
+                    .map_err(|_| ReleaseFailureReason::Cancelled)?;
+            }
             child.raw.write_release_gate(wait_budget)
         }
 
@@ -9747,6 +10138,17 @@ mod linux_x86_64_process {
             ProcessHandle<Running, Self::Raw>,
             ReleaseFailure<ProcessHandle<ReleaseUncertain, Self::Raw>>,
         > {
+            #[cfg(nagi_dev_servo_media)]
+            let session = child.raw.development_servo_session.clone();
+            #[cfg(nagi_dev_servo_media)]
+            let mut cancelled_or_revoked = || {
+                cancelled()
+                    || session
+                        .as_ref()
+                        .is_some_and(|session| session.check_live().is_err())
+            };
+            #[cfg(nagi_dev_servo_media)]
+            let cancelled = &mut cancelled_or_revoked;
             match child.raw.wait_exec_ack(
                 child.process_id,
                 started,
@@ -9788,8 +10190,17 @@ mod linux_x86_64_process {
                 .is_some_and(|session| session.with_live_session_effect(|| ()).is_err());
             #[cfg(not(all(feature = "linux-home-app", linux_task24_initial_login_runtime)))]
             let storageless_session_ended = false;
-            if !child.raw.app_storage_revocation_sent
+            #[cfg(nagi_dev_servo_media)]
+            let development_servo_session_ended = child
+                .raw
+                .development_servo_session
+                .as_ref()
+                .is_some_and(|session| session.check_live().is_err());
+            #[cfg(not(nagi_dev_servo_media))]
+            let development_servo_session_ended = false;
+            if !child.raw.session_revocation_sent
                 && (storageless_session_ended
+                    || development_servo_session_ended
                     || child
                         .raw
                         .app_storage
@@ -9812,7 +10223,7 @@ mod linux_x86_64_process {
                         .is_some_and(|session| session.with_live_session_effect(|| ()).is_err()))
             {
                 self.terminate(child)?;
-                child.raw.app_storage_revocation_sent = true;
+                child.raw.session_revocation_sent = true;
             }
             let status = reap_tracked_child(&child.raw.reap)?;
             if status.is_some() {
@@ -9865,7 +10276,7 @@ mod linux_x86_64_process {
             let mut os = LinuxProcessOs;
             let child = os
                 .prepare(
-                    ExecutablePayload { bytes: &executable },
+                    ExecutablePayload::Bytes(&executable),
                     &[],
                     LinuxExecutionIdentity::DEV_SERVICE,
                     ProcessEndpointPolicy::Disabled,
@@ -11825,6 +12236,15 @@ struct UnconnectedBackend {
     ))]
     development_model_mount:
         Option<std::sync::Arc<linux_mount_prerequisites::development_model::DevelopmentModelMount>>,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        nagi_dev_servo_media,
+        nagi_release_build,
+        not(linux_dev_preview_smoke)
+    ))]
+    development_servo_media:
+        Option<std::sync::Arc<linux_mount_prerequisites::development_servo::VerifiedServoWorker>>,
     /// Why nobody can sign in, until the login screen takes over the display.
     #[cfg(all(
         target_os = "linux",
@@ -11879,6 +12299,14 @@ impl UnconnectedBackend {
                 not(linux_dev_preview_smoke)
             ))]
             development_model_mount: None,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                nagi_dev_servo_media,
+                nagi_release_build,
+                not(linux_dev_preview_smoke)
+            ))]
+            development_servo_media: None,
             #[cfg(all(
                 target_os = "linux",
                 target_arch = "x86_64",
@@ -12354,6 +12782,8 @@ impl InitBackend for UnconnectedBackend {
                                         &mut self.startup_stop,
                                         #[cfg(nagi_dev_local_ai)]
                                         self.development_model_mount.as_ref(),
+                                        #[cfg(nagi_dev_servo_media)]
+                                        self.development_servo_media.as_ref(),
                                     )
                                 })();
                                 #[cfg(not(all(
@@ -13047,7 +13477,9 @@ mod process_lifecycle_tests {
                 &mut FakeSealedExecutableOps {
                     control: self.memfd_control.clone(),
                 },
-                executable.bytes(),
+                executable
+                    .package_bytes()
+                    .ok_or(io::ErrorKind::InvalidInput)?,
             )?;
             let mut child = self
                 .children
@@ -13286,14 +13718,14 @@ mod process_lifecycle_tests {
     #[test]
     fn package_executable_shape_rejects_dynamic_and_wrong_arch_images() {
         let payload = ExecutablePayload::from_package_executable(&TEST_EXECUTABLE).unwrap();
-        assert_eq!(payload.bytes(), TEST_EXECUTABLE);
+        assert_eq!(payload.package_bytes(), Some(TEST_EXECUTABLE.as_slice()));
 
         let mut wrong_arch = TEST_EXECUTABLE;
         wrong_arch[18] = 183;
         wrong_arch[19] = 0;
         assert_eq!(
-            ExecutablePayload::from_package_executable(&wrong_arch),
-            Err(ExecutableFormatError::WrongArchitecture)
+            ExecutablePayload::from_package_executable(&wrong_arch).err(),
+            Some(ExecutableFormatError::WrongArchitecture)
         );
 
         let mut dynamic = TEST_EXECUTABLE.to_vec();
@@ -13301,8 +13733,8 @@ mod process_lifecycle_tests {
         dynamic[56] = 2;
         dynamic[120..124].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
         assert_eq!(
-            ExecutablePayload::from_package_executable(&dynamic),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_package_executable(&dynamic).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
 
         let mut interpreter = TEST_EXECUTABLE.to_vec();
@@ -13310,27 +13742,27 @@ mod process_lifecycle_tests {
         interpreter[56] = 2;
         interpreter[120..124].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
         assert_eq!(
-            ExecutablePayload::from_package_executable(&interpreter),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_package_executable(&interpreter).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
 
         let mut dynamic_executable = TEST_EXECUTABLE;
         dynamic_executable[16] = 3; // ET_DYN
         assert_eq!(
-            ExecutablePayload::from_package_executable(&dynamic_executable),
-            Err(ExecutableFormatError::NotStaticExecutable)
+            ExecutablePayload::from_package_executable(&dynamic_executable).err(),
+            Some(ExecutableFormatError::NotStaticExecutable)
         );
 
         let mut non_executable_load = TEST_EXECUTABLE;
         non_executable_load[68] = 4; // PF_R without PF_X
         assert_eq!(
-            ExecutablePayload::from_package_executable(&non_executable_load),
-            Err(ExecutableFormatError::MissingExecutableEntry)
+            ExecutablePayload::from_package_executable(&non_executable_load).err(),
+            Some(ExecutableFormatError::MissingExecutableEntry)
         );
 
         assert_eq!(
-            ExecutablePayload::from_package_executable(&TEST_EXECUTABLE[..100]),
-            Err(ExecutableFormatError::Truncated)
+            ExecutablePayload::from_package_executable(&TEST_EXECUTABLE[..100]).err(),
+            Some(ExecutableFormatError::Truncated)
         );
     }
 
@@ -13340,21 +13772,21 @@ mod process_lifecycle_tests {
         let static_pie = synthetic_static_pie(21); // DT_DEBUG, no loader dependency.
         assert!(ExecutablePayload::from_development_preview_elf(&static_pie).is_ok());
         assert_eq!(
-            ExecutablePayload::from_package_executable(&static_pie),
-            Err(ExecutableFormatError::NotStaticExecutable)
+            ExecutablePayload::from_package_executable(&static_pie).err(),
+            Some(ExecutableFormatError::NotStaticExecutable)
         );
 
         let needs_library = synthetic_static_pie(1); // DT_NEEDED
         assert_eq!(
-            ExecutablePayload::from_development_preview_elf(&needs_library),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_development_preview_elf(&needs_library).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
 
         let mut interpreter = static_pie;
         interpreter[120..124].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
         assert_eq!(
-            ExecutablePayload::from_development_preview_elf(&interpreter),
-            Err(ExecutableFormatError::DynamicSegment)
+            ExecutablePayload::from_development_preview_elf(&interpreter).err(),
+            Some(ExecutableFormatError::DynamicSegment)
         );
     }
 
@@ -14233,6 +14665,82 @@ mod process_lifecycle_tests {
         assert_eq!(receipt, owner.exact_reap_receipt().unwrap());
         assert!(lifetime.borrow().dropped);
         assert_eq!(table.active_len(), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_rejects_a_package_launch_before_prepare() {
+        let mut table = Table::new(FakeOs::default());
+        let launch = ProcessLaunch {
+            endpoint_policy: ProcessEndpointPolicy::DevelopmentServoSurface,
+            filesystem_policy: ProcessFilesystemPolicy::PrivateTmpfs,
+            ..launch("servo", false)
+        };
+        let result = table.spawn_authorized_application_surface(
+            launch,
+            || false,
+            |_| panic!("unverified executable must not get a launch record"),
+            |_, _, _| panic!("unverified executable must not reach the gate"),
+            no_revoke,
+        );
+        assert_eq!(result.err(), Some(BackendError::ProtocolViolation));
+        assert_eq!(table.os.prepared, 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", nagi_dev_servo_media))]
+    #[test]
+    fn development_servo_surface_uses_the_exact_child_for_handoff_and_reap() {
+        let mut table = Table::new(FakeOs {
+            children: [child(44, None), child(45, None)].into(),
+            ..FakeOs::default()
+        });
+        assert_eq!(
+            table.spawn(launch("servo", false), || false, Ok, no_revoke),
+            Ok(44)
+        );
+        assert_eq!(
+            table.spawn(launch("other", false), || false, Ok, no_revoke),
+            Ok(45)
+        );
+        let entry = &mut table.children[0];
+        entry.endpoint_policy = ProcessEndpointPolicy::DevelopmentServoSurface;
+        let generation = entry.process_generation;
+        let stale = generation.checked_add(1).unwrap();
+        let before = table.os.try_wait_calls.len();
+        assert_eq!(
+            table
+                .take_live_application_surface_handoff(44, 44, stale)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert_eq!(table.os.try_wait_calls.len(), before);
+        assert_eq!(
+            table
+                .take_live_application_surface_handoff(44, 44, generation)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported,
+            "the exact child reaches the fake OS transfer step",
+        );
+
+        // Simulate the owner a successful OS transfer would have minted.
+        let signal = C3ApplicationSurfaceReapSignal::default();
+        table.children[0].application_surface_reap_signal = Some(signal.clone());
+        let owner = linux_x86_64_process::SealedC3ApplicationProcessIdentity::for_test(
+            44, generation, 44, signal,
+        );
+        table
+            .terminate_exact_application_surface(&owner, |pid, record| {
+                assert_eq!((pid, *record), (44, 44));
+                Ok(())
+            })
+            .unwrap();
+        assert!(owner.exact_reap_receipt().is_some());
+        assert_eq!(table.os.terminated, [44]);
+        assert_eq!(table.active_len(), 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -16316,13 +16824,13 @@ mod linux_process_resource_tests {
         std::fs::remove_file(untracked_child.executable_path).unwrap();
         let image = wrong_machine_elf();
         assert!(matches!(
-            ExecutablePayload::from_package_executable(&image),
-            Err(ExecutableFormatError::WrongArchitecture)
+            ExecutablePayload::from_package_executable(&image).err(),
+            Some(ExecutableFormatError::WrongArchitecture)
         ));
         // Bypass only the format constructor in this test so the real child
         // reaches execveat and exercises its error-report/cleanup path. Normal
         // launch construction always validates the package executable first.
-        let unchecked_payload = ExecutablePayload { bytes: &image };
+        let unchecked_payload = ExecutablePayload::Bytes(&image);
         let before = open_fd_count();
         let mut table = ProcessLifecycle::new(linux_x86_64_process::LinuxProcessOs);
         let registered_pid = std::cell::Cell::new(None);

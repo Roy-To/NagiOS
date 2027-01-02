@@ -23,9 +23,9 @@ use crate::{
 
 use super::{
     decode_kind, encode_kind, hex_decode, hex_encode, is_internal_component, map_destination_error,
-    map_io_error, next_trash_id, report_trash_recovery, system_time_seconds, valid_trash_name,
-    StoredTrash, INDEX_FILE, INTERNAL_DIR, MAX_METADATA_INDEX_BYTES, TAG_INDEX_FILE,
-    TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
+    map_io_error, next_trash_id, report_trash_recovery, restore_readback, system_time_seconds,
+    valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR, MAX_METADATA_INDEX_BYTES,
+    TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
 };
 
 /// Owner scope that carries the actual C1 lease handle bound to that root.
@@ -629,7 +629,7 @@ impl<'root, 'report> OwnerScopedView<'root, 'report> {
                 .map_err(|_| FilesError::new(FilesErrorKind::PartialFailure).at(target.clone()))?;
             target
         };
-        self.metadata(&target)
+        restore_readback(self.metadata(&target), &target)
     }
 
     fn checked_restore_destination(
@@ -3387,6 +3387,51 @@ mod tests {
                         ));
                     },
                 );
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_restore_readback_failure_reports_partial_failure() {
+        use crate::{Actor, CapabilityRight};
+
+        let original = Location::parse("report.txt").unwrap();
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                root.create_directory(&internal_path(TRASH_DIR))?;
+                root.create_file_new(Path::new(original.as_str()), b"body")?;
+                Ok(())
+            },
+            |root| {
+                with_files_service(
+                    root,
+                    owner_grants(&[
+                        CapabilityRight::Enumerate,
+                        CapabilityRight::Read,
+                        CapabilityRight::Delete,
+                        CapabilityRight::Restore,
+                    ]),
+                    |files| {
+                        let entry = files.metadata(&original).unwrap();
+                        let trash = files.trash(&entry, Actor::User).unwrap().0;
+                        files.provider_mut().unreadable_metadata = Some(original.clone());
+
+                        let error = files.restore(trash.id, Actor::User).unwrap_err();
+
+                        assert_eq!(error.kind, FilesErrorKind::PartialFailure);
+                        assert_eq!(error.location, Some(original.clone()));
+                        assert!(files.provider().list_trash().unwrap().is_empty());
+                    },
+                );
+                root.with_active_root(|view| {
+                    assert_eq!(
+                        read_file(&view, Path::new(original.as_str())).unwrap(),
+                        b"body"
+                    );
+                })
+                .unwrap();
             },
         );
     }

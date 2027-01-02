@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from prepare_development_model_media import MAX_METADATA, MAX_RECEIPT, is_digest
+from fresh_output_directory import format_output_error, fresh_output_directory
 
 MAX_MODEL_DISK = 3 * 1024**3
 EXPECTED = {
@@ -36,13 +37,13 @@ def extract(archive, destination, archive_sha, receipt_sha):
             receipt = package.read(files["readback.json"])
             if hashlib.sha256(receipt).hexdigest() != receipt_sha:
                 raise ValueError("receipt differs from the reviewed media input")
-            destination.mkdir(mode=0o700)
-            (destination / "geometry").mkdir()
-            for name, entry in files.items():
-                with package.open(entry) as payload, (destination / name).open("xb") as output:
-                    shutil.copyfileobj(payload, output, length=1024 * 1024)
-                    if output.tell() != entry.file_size:
-                        raise ValueError("incomplete media artifact")
+            with fresh_output_directory(destination) as destination:
+                (destination / "geometry").mkdir()
+                for name, entry in files.items():
+                    with package.open(entry) as payload, (destination / name).open("xb") as output:
+                        shutil.copyfileobj(payload, output, length=1024 * 1024)
+                        if output.tell() != entry.file_size:
+                            raise ValueError("incomplete media artifact")
 
 
 def main():
@@ -55,7 +56,7 @@ def main():
     try:
         extract(args.archive, args.destination, args.archive_sha256, args.receipt_sha256)
     except (OSError, ValueError, zipfile.BadZipFile) as error:
-        parser.error(str(error))
+        parser.error(format_output_error(error))
 
 
 if __name__ == "__main__":
