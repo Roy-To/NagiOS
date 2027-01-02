@@ -1424,7 +1424,7 @@ def says_data_is_full(guest: Guest) -> bool:
 
 
 def blocks_left_at_refused_save(guest: Guest) -> int | None:
-    """What PID 1 reported for a Files save refused for lack of space."""
+    """What PID 1 reported for a Files save refused while Data had no room."""
     for line in guest.lines():
         if found := SAVE_REFUSED_FULL.search(line):
             return int(found[1])
@@ -1507,9 +1507,10 @@ def data_full(s: Scenario) -> dict[str, bool]:
     # start then had none (#1119).
     checks["the user's saves leave the reserved blocks"] = used_up >= reserved
     # That proves nothing unless a save was turned away at the limit. An absent
-    # item alone could also mean that the input never became a request.
+    # item alone could also mean that the input never became a request. PID 1 does
+    # not report the reason, so this does not show that the limit caused it.
     s.info["blocks left for app saves at a refused save"] = left_at_refusal
-    checks["a save was refused for lack of space"] = left_at_refusal is not None and any(
+    checks["a save request was refused at the limit"] = left_at_refusal is not None and any(
         f"full-item-{number}" not in saved_files for number in range(1, 5))
 
     guest = s.boot()

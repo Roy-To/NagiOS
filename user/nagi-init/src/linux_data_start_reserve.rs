@@ -280,8 +280,8 @@ impl<S: FnMut(bool) -> io::Result<()>> DeletionAccess<S> {
     }
 }
 
-/// Tells a save that Data had no room for from any other refusal, for the boot
-/// log. The app and the person see the same answer for both.
+/// Notes in the boot log that a save was refused while Data had no room. The
+/// refusal may still have another reason; the Files service does not pass it on.
 pub(super) struct RefusedSaves {
     reported: bool,
 }

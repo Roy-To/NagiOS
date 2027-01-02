@@ -1390,7 +1390,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
                       patch.object(scenarios, "free_space", return_value=[]),
                       patch.object(scenarios, "read_data", return_value=DataView(files=files))):
                     checks = scenarios.data_full(scenario)
-                self.assertIs(checks["a save was refused for lack of space"], refused)
+                self.assertIs(checks["a save request was refused at the limit"], refused)
 
     def test_data_must_be_filled_just_to_the_limit_of_app_saves(self):
         for filled_to, expected in ((601, False), (600, True), (584, True), (583, False)):
