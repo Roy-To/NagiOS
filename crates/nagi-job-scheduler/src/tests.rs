@@ -570,6 +570,18 @@ fn records_are_versioned_validated_and_metadata_only() {
         error,
         JobRecordCodecError::InvalidRecord(ConstraintError::UnsupportedSchemaVersion)
     );
+
+    let mut unsupported_with_invalid_owner: serde_json::Value =
+        serde_json::from_slice(&encoded).unwrap();
+    unsupported_with_invalid_owner["schema_version"] = serde_json::json!(91);
+    unsupported_with_invalid_owner["owner"]["principal"] = serde_json::json!("");
+    assert_eq!(
+        decode_job_record(&serde_json::to_vec(&unsupported_with_invalid_owner).unwrap()),
+        Err(JobRecordCodecError::InvalidRecord(
+            ConstraintError::UnsupportedSchemaVersion
+        )),
+        "unsupported schema version must take precedence over an invalid owner"
+    );
 }
 
 #[test]

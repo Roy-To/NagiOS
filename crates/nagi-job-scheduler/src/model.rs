@@ -1256,6 +1256,11 @@ pub fn encode_job_record(record: &JobRecord) -> Result<Vec<u8>, JobRecordCodecEr
 pub fn decode_job_record(bytes: &[u8]) -> Result<JobRecord, JobRecordCodecError> {
     let raw: RawJobRecord =
         serde_json::from_slice(bytes).map_err(|_| JobRecordCodecError::Malformed)?;
+    if raw.schema_version != JOB_RECORD_SCHEMA_VERSION {
+        return Err(JobRecordCodecError::InvalidRecord(
+            ConstraintError::UnsupportedSchemaVersion,
+        ));
+    }
     let record = JobRecord::try_from(raw).map_err(JobRecordCodecError::InvalidRecord)?;
     record
         .validate()
