@@ -4593,19 +4593,34 @@ where
         }
         #[cfg(test)]
         {
-            self.authorize_recovery(caller)?;
-            let _recovery_admission = self.issuer.admission.begin_recovery()?;
-            if self.store.recovery_quarantined().map_err(map_store_error)?
-                || self
-                    .store
-                    .recovery_operation_active()
-                    .map_err(map_store_error)?
-            {
-                return Err(IdentityError::StoreUnavailable);
-            }
-            self.preflight_recovery_session_gates()?;
-            self.recover_inner_authorized()
+            self.recover_with_candidate_check(caller, |_| true)?
+                .ok_or(IdentityError::StoreUnavailable)
         }
+    }
+
+    /// Reject a recovery before it mutates durable state unless the exact
+    /// current/LKG candidate selected by recovery satisfies the caller's
+    /// startup contract. The callback runs after recovery admission and
+    /// session-gate preflight, but before any saved Session is ended or any
+    /// snapshot is committed.
+    #[cfg(test)]
+    pub(crate) fn recover_with_candidate_check(
+        &mut self,
+        caller: &impl AuthenticatedSystemServicePrincipal,
+        accepts_candidate: impl FnOnce(&IdentitySnapshot) -> bool,
+    ) -> Result<Option<RecoveryReport>, IdentityError> {
+        self.authorize_recovery(caller)?;
+        let _recovery_admission = self.issuer.admission.begin_recovery()?;
+        if self.store.recovery_quarantined().map_err(map_store_error)?
+            || self
+                .store
+                .recovery_operation_active()
+                .map_err(map_store_error)?
+        {
+            return Err(IdentityError::StoreUnavailable);
+        }
+        self.preflight_recovery_session_gates()?;
+        self.recover_inner_authorized_with_candidate_check(accepts_candidate)
     }
 
     /// Persist an intent and run its one recovery effect inside the supplied
@@ -5523,7 +5538,9 @@ where
     }
 
     #[cfg(any(test, feature = "system-service-recovery-contract"))]
-    fn recover_inner_authorized(&mut self) -> Result<RecoveryReport, IdentityError> {
+    fn load_recovery_candidate(
+        &mut self,
+    ) -> Result<(IdentitySnapshot, RecoverySource, Option<SnapshotVersion>), IdentityError> {
         let store_state = self.store.load_current_state().map_err(map_store_error)?;
         let current_version = store_state.high_water_version;
         if store_state
@@ -5596,6 +5613,25 @@ where
         // fail-closed allocation rule survives subsequent restarts.
         if source == RecoverySource::LastKnownGood {
             candidate.profile_id_history_complete = false;
+        }
+
+        Ok((candidate, source, current_version))
+    }
+
+    #[cfg(any(test, feature = "system-service-recovery-contract"))]
+    fn recover_inner_authorized(&mut self) -> Result<RecoveryReport, IdentityError> {
+        self.recover_inner_authorized_with_candidate_check(|_| true)?
+            .ok_or(IdentityError::StoreUnavailable)
+    }
+
+    #[cfg(any(test, feature = "system-service-recovery-contract"))]
+    fn recover_inner_authorized_with_candidate_check(
+        &mut self,
+        accepts_candidate: impl FnOnce(&IdentitySnapshot) -> bool,
+    ) -> Result<Option<RecoveryReport>, IdentityError> {
+        let (mut candidate, source, current_version) = self.load_recovery_candidate()?;
+        if !accepts_candidate(&candidate) {
+            return Ok(None);
         }
 
         let now = self.clock.now();
@@ -5702,11 +5738,11 @@ where
             }
         }
 
-        Ok(RecoveryReport {
+        Ok(Some(RecoveryReport {
             source,
             interrupted_sessions_ended: ended,
             guest_cleanups_pending: pending,
-        })
+        }))
     }
 
     /// Check the exact verified boot principal's first-owner permission before

@@ -13,9 +13,10 @@ use nagi_identity_session::{
     AuthenticatedInteractiveCaller, AuthenticatedProvisioningCaller,
     AuthenticatedSystemServicePrincipal, AuthorizationFailure, AuthorizationRequest,
     CallerContextId, GuestCleanupFailure, GuestProfileCleaner, IdentityAction, IdentityAuthorizer,
-    IdentityError, IdentityService, LinuxIdentitySnapshotStore, LiveStatus, LocalUserMetadata,
-    NoopIdentityEventSink, PrincipalId, ProfileId, ProfileMetadata, RecoverySource, SessionId,
-    SessionKind, SessionLifecycle, TrustedCallerContext, UnixMillis, UserId,
+    IdentityError, IdentityService, IdentitySnapshot, IdentitySnapshotStore,
+    LinuxIdentitySnapshotStore, LiveStatus, LocalUserMetadata, NoopIdentityEventSink, PrincipalId,
+    ProfileId, ProfileMetadata, RecoverySource, SessionId, SessionKind, SessionLifecycle,
+    TrustedCallerContext, UnixMillis, UserId,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -554,4 +555,56 @@ fn supplied_account_mapping_must_match_a_persisted_user_and_owned_profile() {
         ),
         Err(RuntimeError::InvalidAccountMapping)
     ));
+}
+
+#[test]
+fn invalid_account_mapping_is_rejected_before_recovery_ends_saved_sessions() {
+    let directory = TestDirectory::new();
+    let service_caller = TestServiceCaller::new();
+    let caller = TestInteractiveCaller::new();
+    let (user_id, profile_id) = prepare_persistent_user(&directory, &service_caller, &caller);
+    let account = test_account();
+    let mut first_runtime = runtime(
+        &directory,
+        &service_caller,
+        &caller,
+        account.clone(),
+        user_id,
+        profile_id,
+    );
+    let prior_session = login(&mut first_runtime, &caller);
+    drop(first_runtime);
+
+    let before = LinuxIdentitySnapshotStore::open(directory.open())
+        .unwrap()
+        .load_current()
+        .unwrap()
+        .unwrap();
+    let start = LinuxSessionRuntime::start(
+        directory.open(),
+        vec![LocalAccountBinding::new(
+            account,
+            user_id,
+            ProfileId::new("profile_unprovisioned").unwrap(),
+        )],
+        ScopedAuthorizer::for_callers(&service_caller, &caller),
+        NoGuestCleanup,
+        NoopIdentityEventSink,
+        &service_caller,
+    );
+    assert!(matches!(start, Err(RuntimeError::InvalidAccountMapping)));
+
+    let after = LinuxIdentitySnapshotStore::open(directory.open())
+        .unwrap()
+        .load_current()
+        .unwrap()
+        .unwrap();
+    assert_eq!(after, before);
+    let snapshot = IdentitySnapshot::from_json(&after.bytes).unwrap();
+    let saved_session = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.session_id == prior_session)
+        .expect("rejected startup must preserve the saved Session");
+    assert_eq!(saved_session.lifecycle, SessionLifecycle::Active);
 }

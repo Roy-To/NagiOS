@@ -119,7 +119,8 @@ where
 {
     /// Start a real issuer from an externally authorized store directory and
     /// authenticated account records. Recovery ends all saved active Sessions;
-    /// this method never restores one as current.
+    /// this method never restores one as current. The explicit account mapping
+    /// is checked against the exact recovery candidate before that effect.
     pub fn start(
         directory: File,
         accounts: Vec<LocalAccountBinding>,
@@ -140,12 +141,14 @@ where
             events,
         );
         let recovery = service
-            .recover(recovery_caller)
-            .map_err(RuntimeError::Identity)?;
+            .recover_with_candidate_check(recovery_caller, |snapshot| {
+                validate_account_profiles(&accounts, snapshot).is_ok()
+            })
+            .map_err(RuntimeError::Identity)?
+            .ok_or(RuntimeError::InvalidAccountMapping)?;
         clock
             .checked_now()
             .map_err(|_| RuntimeError::ClockUnavailable)?;
-        validate_account_profiles(&accounts, service.snapshot())?;
         Ok(Self {
             service,
             accounts,
