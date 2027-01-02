@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 concurrency:
   group: files-m28-real-ai-${{ github.ref }}
@@ -126,9 +127,19 @@ jobs:
           path: ${{ runner.temp }}/preflight/result.json
           if-no-files-found: error
           retention-days: 14
-      - name: Measure the ordinary four-app flow during real generation
-        # Apply this label only after approving both starts for this fixed head.
+      - name: Claim the one measurement pair for this exact PR head
+        id: measurement_claim
         if: github.event.action == 'labeled' && github.event.label.name == 'files-m28-measurement-approved' && github.run_attempt == 1
+        env:
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          M28_EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}
+          M28_PULL_REQUEST: ${{ github.event.pull_request.number }}
+          M28_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 -B tools/linux-boot/m28_measurement_claim.py claim
+      - name: Measure the ordinary four-app flow during real generation
+        if: steps.measurement_claim.outputs.claimed == 'true'
         env:
           M28_PREFLIGHT_SHA256: ${{ steps.preflight.outputs.receipt_sha256 }}
         run: |
@@ -138,7 +149,7 @@ jobs:
             --reuse-preflight "$RUNNER_TEMP/preflight/result.json" \
             --reuse-preflight-sha256 "$M28_PREFLIGHT_SHA256"
       - name: Measure the same four-app flow with the attached model unused
-        if: github.event.action == 'labeled' && github.event.label.name == 'files-m28-measurement-approved' && github.run_attempt == 1
+        if: steps.measurement_claim.outputs.claimed == 'true'
         env:
           M28_PREFLIGHT_SHA256: ${{ steps.preflight.outputs.receipt_sha256 }}
         run: |
@@ -149,7 +160,7 @@ jobs:
             --reuse-preflight-sha256 "$M28_PREFLIGHT_SHA256" --no-model-control
       - name: Compare the two fixed measurement receipts
         id: comparison
-        if: github.event.action == 'labeled' && github.event.label.name == 'files-m28-measurement-approved' && github.run_attempt == 1
+        if: steps.measurement_claim.outputs.claimed == 'true'
         env:
           M28_PREFLIGHT_SHA256: ${{ steps.preflight.outputs.receipt_sha256 }}
         run: |
@@ -168,3 +179,13 @@ jobs:
             ${{ runner.temp }}/m28-comparison.json
           if-no-files-found: error
           retention-days: 14
+      - name: Finish the measurement claim
+        if: always() && steps.measurement_claim.outputs.claimed == 'true'
+        env:
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          M28_EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}
+          M28_PULL_REQUEST: ${{ github.event.pull_request.number }}
+          M28_WORKFLOW_OUTCOME: ${{ job.status }}
+        run: python3 -B tools/linux-boot/m28_measurement_claim.py finish
