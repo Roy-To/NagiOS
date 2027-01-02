@@ -71,6 +71,11 @@ HOME_SEARCH_MANIFEST = "user/nagi-init/manifests/org.nagi.home.search-dev.manife
 SDK_SAMPLE_PACKAGE = "hello-nagi-dev.xapp"
 SDK_SAMPLE_MANIFEST = "samples/hello-nagi/manifest-linux-dev.manifest"
 SDK_SAMPLE_BINARY = "hello-nagi-guest"
+# Development only: a client that takes the place of the Files executable and
+# sends requests that Files must not get away with. Package ID, manifest and
+# PID 1 stay those of the product.
+FILES_IDENTITY_PROBE = ("nagi-files-linux-identity-probe", "linux-identity-probe")
+FILES_IDENTITY_PROBE_MARKER = b"idprobe-"
 TERMINAL_APP = ("terminal.xapp", "user/nagi-init/manifests/org.nagi.terminal.manifest",
                 "user/nagi-terminal/Cargo.toml", "nagi-terminal-product", "linux-product-entry")
 IDENTITY_EXECUTABLE = "task24-identity-ready.elf"
@@ -179,8 +184,15 @@ def build_executables(
     local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
     development_ab_identity: bool = False, servo_public_key: bytes | None = None,
-    cargo_target_dir: Path | None = None,
+    cargo_target_dir: Path | None = None, files_identity_probe: bool = False,
 ) -> dict[str, Path]:
+    if files_identity_probe and (
+        include_home or include_terminal or sdk_sample or notification_reboot
+        or home_notification_display or package_bootstrap_interrupt or local_ai_media
+        or reuse_builtin_apps or reuse_boot_identity or development_ab_identity
+        or servo_public_key is not None
+    ):
+        raise ValueError("the Files identity probe requires a separate base development image")
     if optional_child_failure and not sdk_sample:
         raise ValueError("the optional child failure requires the development SDK sample")
     if servo_public_key is not None:
@@ -239,7 +251,11 @@ def build_executables(
         for index, (name, _, manifest, binary, features) in enumerate(
             app_packages(include_home, include_terminal)
         ):
+            if name == "files.xapp" and files_identity_probe:
+                binary, features = FILES_IDENTITY_PROBE
             built[name] = cargo_build(repo, manifest, binary, features, services if index == 0 else apps)
+        if (FILES_IDENTITY_PROBE_MARKER in built["files.xapp"].read_bytes()) != files_identity_probe:
+            raise RuntimeError("the Files executable does not match the pinned development mode")
     if sdk_sample:
         built[SDK_SAMPLE_PACKAGE] = build_sdk_sample(repo, work, apps)
     # Same cargo invocation as build_task24_acceptance_elf.sh --release, which
@@ -500,18 +516,27 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           unsigned_projection_output: Path | None = None,
           test_data_filesystem_uuid: str | None = None,
           test_e2fs_time: int | None = None,
-          cargo_target_dir: Path | None = None) -> DataFixture:
+          cargo_target_dir: Path | None = None,
+          files_identity_probe: bool = False) -> DataFixture:
     projection_options = (unsigned_projection_output, test_data_filesystem_uuid, test_e2fs_time)
     if any(value is not None for value in projection_options) and not all(
         value is not None for value in projection_options
     ):
         raise ValueError("the unsigned projection needs an output, fixed test UUID, and fixed test time")
+    if files_identity_probe and (
+        include_home or include_terminal or sdk_sample or notification_reboot
+        or home_notification_display or package_bootstrap_interrupt
+        or local_ai_media is not None or servo_media is not None
+        or shared_signer is not None or data_fixture is not None or shared_apps is not None
+        or shared_identity is not None or trial_identity_generation is not None
+    ):
+        raise ValueError("the Files identity probe requires a separate base development image")
     if unsigned_projection_output is not None and (
         include_home or notification_reboot or home_notification_display or home_focus_witness
         or package_bootstrap_interrupt or include_terminal or sdk_sample or optional_child_failure
         or local_ai_media is not None or home_search_acceptance or shared_signer is not None
         or data_fixture is not None or shared_apps is not None or shared_identity is not None
-        or trial_identity_generation is not None or servo_media is not None
+        or trial_identity_generation is not None or servo_media is not None or files_identity_probe
     ):
         raise ValueError("the unsigned projection is limited to the standard base image")
     if (servo_media is None) != (servo_receipt_sha256 is None):
@@ -615,6 +640,7 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
                                       reuse_boot_identity=shared_identity is not None,
                                       development_ab_identity=trial_identity_generation is not None,
                                       servo_public_key=servo_signer.public if servo_signer else None,
+                                      files_identity_probe=files_identity_probe,
                                       **executable_options)
         finally:
             if unsigned_projection_output is not None:
@@ -755,6 +781,8 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         record["sdk_sample_executable_sha256"] = sha256(built[SDK_SAMPLE_PACKAGE].read_bytes())
     if optional_child_failure:
         record["optional_child_failure"] = True
+    if files_identity_probe:
+        record["files_identity_probe"] = True
     if include_terminal:
         record["terminal_input"] = True
     if notification_reboot:
@@ -814,6 +842,8 @@ def main() -> None:
                         help="include the development-only native SDK package")
     parser.add_argument("--optional-child-failure", action="store_true",
                         help="make the development SDK sample exit 29 after acknowledgment")
+    parser.add_argument("--files-identity-probe", action="store_true",
+                        help="replace the Files executable with the development identity probe")
     parser.add_argument("--home-search-acceptance", action="store_true",
                         help="use the Home manifest that declares resource search for this separate development image")
     parser.add_argument("--local-ai-media", type=Path,
@@ -862,7 +892,8 @@ def main() -> None:
           servo_media=args.servo_media, servo_receipt_sha256=args.servo_receipt_sha256,
           unsigned_projection_output=args.unsigned_projection_output,
           test_data_filesystem_uuid=args.test_data_filesystem_uuid,
-          test_e2fs_time=args.test_e2fs_time, cargo_target_dir=args.cargo_target_dir)
+          test_e2fs_time=args.test_e2fs_time, cargo_target_dir=args.cargo_target_dir,
+          files_identity_probe=args.files_identity_probe)
 
 
 if __name__ == "__main__":

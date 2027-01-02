@@ -1,3 +1,12 @@
+## M08 / M10 Files identity probe — 2027-01-02
+
+Status: `PARTIAL`. A development image mode replaces the Files executable
+with a client that sends forged caller fields and locations outside its
+root over the normal owner channel. One boot is judged from stopped Data.
+Host tests pass; no guest has run it. Files only: ten other checklist
+items are left out with reasons.
+See [Files identity probe](architecture/files-identity-probe.md).
+
 ## M15.04 / M15.06 development A/B Identity recovery — 2027-01-01
 
 Status: `PARTIAL`. Pair the development C1 snapshot store with the
