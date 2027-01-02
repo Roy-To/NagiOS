@@ -8,6 +8,7 @@ from boot_acceptance import _init_from_newc
 
 BUNDLE_FILES = ("kernel.bzImage", "initramfs.cpio", "system.raw", "data-template.raw")
 PACKAGE_LOGIN_WITNESS = "NAGI_DEV_PACKAGE_BOOTSTRAP_LOGIN"
+SECOND_PROFILE_READY = "NAGI_DEV_SECOND_PROFILE_READY"
 FOCUS_PAINT_MARKER = b"NAGI_DEV_HOME_FOCUS_PAINT id_sha256="
 OPTIONAL_CHILD_REAPED = "nagi-init: development optional child exact reap exit=29"
 INPUT_ACCEPTANCE_APPS = ("calendar", "files", "home", "notes", "settings")
@@ -88,7 +89,8 @@ def require_identity_lifecycle_report(report, *, paired):
                 raise ValueError("unexpected Identity lifecycle observation")
 
 
-def evidence(bundle, expected_source, *, home_focus_cycle=False, files_identity_probe=False):
+def evidence(bundle, expected_source, *, home_focus_cycle=False, files_identity_probe=False,
+             second_profile=False):
     build = json.loads((bundle / "build.json").read_text())
     if not isinstance(build, dict):
         raise ValueError("bundle manifest must be a JSON object")
@@ -99,6 +101,11 @@ def evidence(bundle, expected_source, *, home_focus_cycle=False, files_identity_
         raise ValueError("the bundle's Files identity probe mode must be true or false")
     if probe_mode != files_identity_probe:
         raise ValueError("only the Files identity probe runner can use its bundle")
+    second_profile_mode = build.get("second_profile", False)
+    if type(second_profile_mode) is not bool:
+        raise ValueError("the bundle's second Profile mode must be true or false")
+    if second_profile_mode != second_profile:
+        raise ValueError("the saved-work scenario and the second Profile image need each other")
     artifacts = {}
     for name in BUNDLE_FILES:
         if name != "initramfs.cpio":
@@ -108,6 +115,8 @@ def evidence(bundle, expected_source, *, home_focus_cycle=False, files_identity_
     artifacts["initramfs.cpio"] = hashlib.sha256(archive).hexdigest()
     init = _init_from_newc(archive)
     artifacts["init"] = hashlib.sha256(init).hexdigest()
+    if (SECOND_PROFILE_READY.encode("ascii") in init) != second_profile:
+        raise ValueError("bundle second Profile entry does not match the pinned init")
     has_login_witness = PACKAGE_LOGIN_WITNESS.encode("ascii") in init
     if (has_login_witness != (build.get("package_login_witness") is True)
             or (has_login_witness and build.get("package_bootstrap_interrupt") is not True)):

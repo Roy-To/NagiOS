@@ -46,6 +46,7 @@ linux-terminal-app = [
 # build enables it, and no image contains Home.
 linux-home-app = ["desktop-login", "dep:nagi-home-owner-channel", "dep:nagi-i18n", "dep:nagi-local-ai-channel", "dep:nagi-notification-core"]
 linux-notification-owner = ["desktop-login", "dep:nagi-i18n", "dep:nagi-notification-core", "nagi-notification-core/snapshot-json"]
+linux-dev-second-profile = ["nagi-identity-session/linux-development-second-profile"]
 linux-dev-package-bootstrap-interruption = ["nagi-init-package-provider/dev-bootstrap-interruption"]
 system-service-readiness = []
 production-session = []

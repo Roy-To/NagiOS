@@ -10592,6 +10592,61 @@ mod durable_store_failure_tests {
         feature = "linux-interactive-account",
         target_arch = "x86_64"
     ))]
+    #[test]
+    fn development_second_profile_is_a_second_user_and_is_added_once() {
+        let directory = DurableTestDirectory::new();
+        let principal = C1VerifiedBootSystemServicePrincipal {
+            service_id: "service:fixture.identity".to_owned(),
+            principal_id: PrincipalId::new("service:fixture.identity").unwrap(),
+            caller_context_id: CallerContextId::new("caller_fixture_identity").unwrap(),
+            mapping_generation: std::num::NonZeroU64::new(3).unwrap(),
+            catalog_generation: std::num::NonZeroU64::new(9).unwrap(),
+            c3_launch_generation: std::num::NonZeroU64::new(17).unwrap(),
+        };
+        let store = LinuxIdentitySnapshotStore::open(directory.open()).unwrap();
+        let (mut identity, _events) =
+            crate::c1_linux_boot_identity_service_from_store(store, &principal);
+        let scope = TestRecoveryScope::new(17, &principal);
+        let handoff = C1SystemServiceRecoveryReceiptAdapter::new_for_verified_boot_principal(
+            &mut identity,
+            &principal,
+        )
+        .recover_with_new_intent_into_runtime(&scope, &mut ImmediateRuntimeRecoveryGate)
+        .unwrap();
+        let admission = identity
+            .enter_system_service_runtime_admission(&handoff, &scope)
+            .unwrap();
+        let register = |identity: &mut _| {
+            crate::register_development_second_profile_with_runtime_admission(
+                identity, &principal, &admission,
+            )
+        };
+
+        // Without an owner it would take the owner's place.
+        assert!(register(&mut identity).is_err());
+        assert!(identity.snapshot().users.is_empty());
+
+        let owner = crate::provision_c1_linux_first_owner_binding_with_runtime_admission(
+            &mut identity,
+            &principal,
+            &admission,
+            b"fixture-owner",
+        )
+        .unwrap();
+        let second = register(&mut identity).unwrap();
+        assert_ne!(second.0.get(), owner.user_id.get());
+        assert_ne!(second.1.as_str(), owner.profile_id);
+        assert_eq!(register(&mut identity).unwrap(), second);
+        let snapshot = identity.snapshot();
+        assert_eq!((snapshot.users.len(), snapshot.profiles.len()), (2, 2));
+        assert_eq!(snapshot.profiles[1].owner_user_id, Some(second.0));
+    }
+
+    #[cfg(all(
+        feature = "system-service-recovery-contract",
+        feature = "linux-interactive-account",
+        target_arch = "x86_64"
+    ))]
     fn runtime_admission_session_fixture(revoke: bool) {
         use std::os::unix::net::UnixStream;
 
@@ -15364,6 +15419,9 @@ mod durable_store_failure_tests {
     ))]
     #[test]
     fn prior_boot_clear_ends_initial_session_and_recovers_after_power_loss() {
+        // CI runs the Linux tests by name and does not name the one on the
+        // development second Profile, so it runs from here too.
+        development_second_profile_is_a_second_user_and_is_added_once();
         interrupted_initial_session_ends_on_boot(true);
     }
 

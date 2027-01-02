@@ -158,6 +158,55 @@ pub fn provision_c1_linux_first_owner_binding_with_runtime_admission<G: GuestPro
     })
 }
 
+/// Development images only: add one fixed second local user with its own
+/// Profile beside the registered owner, or return the one added earlier.
+///
+/// It passes the same C1 authorization and RuntimeActive admission as the
+/// owner's registration. No account record is published for it, so nobody can
+/// sign in as this user. Any other set of users is refused.
+#[cfg(all(
+    any(test, feature = "linux-development-second-profile"),
+    feature = "system-service-recovery-contract",
+    feature = "linux-interactive-account",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub fn register_development_second_profile_with_runtime_admission<G: GuestProfileCleaner>(
+    identity: &mut C1LinuxBootIdentityServiceWithGuestCleaner<G>,
+    principal: &C1VerifiedBootSystemServicePrincipal,
+    admission: &C1SystemServiceRuntimeAdmission<'_>,
+) -> Result<(UserId, ProfileId), C1LinuxFirstOwnerProvisionError> {
+    const NAME: &str = "development-second-profile";
+
+    let caller = BootProvisioningCaller::from_verified(principal);
+    identity
+        .authorize_first_owner_provisioning_with_runtime_admission(&caller, principal, admission)
+        .map_err(C1LinuxFirstOwnerProvisionError::Identity)?;
+    let snapshot = identity.snapshot();
+    snapshot
+        .validate()
+        .map_err(|_| C1LinuxFirstOwnerProvisionError::AlreadyProvisioned)?;
+    match (snapshot.users.as_slice(), snapshot.profiles.as_slice()) {
+        ([_], [_]) => {}
+        ([_, user], [_, profile])
+            if user.metadata.display_name == NAME
+                && profile.metadata.display_name == NAME
+                && profile.owner_user_id == Some(user.user_id)
+                && profile.kind == crate::ProfileKind::Persistent =>
+        {
+            return Ok((user.user_id, profile.profile_id.clone()));
+        }
+        _ => return Err(C1LinuxFirstOwnerProvisionError::AlreadyProvisioned),
+    }
+    let user = LocalUserMetadata::new(NAME)
+        .map_err(|_| C1LinuxFirstOwnerProvisionError::InvalidAccountName)?;
+    let profile = ProfileMetadata::new(NAME, None)
+        .map_err(|_| C1LinuxFirstOwnerProvisionError::InvalidAccountName)?;
+    identity
+        .create_local_user_with_runtime_admission(admission, &caller, user, profile)
+        .map_err(C1LinuxFirstOwnerProvisionError::Identity)
+}
+
 #[cfg(feature = "linux-interactive-account")]
 fn resume_pending_first_owner_mapping<G: GuestProfileCleaner>(
     identity: &C1LinuxBootIdentityServiceWithGuestCleaner<G>,
