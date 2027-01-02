@@ -785,7 +785,8 @@ class HomePublicResultTests(unittest.TestCase):
                     "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "recorded": {"Home search manifest sha256": "a" * 64, "private": "/tmp/fixture.raw",
-                                 "Home search after relogin reboot media": ["system", "data"]},
+                                 "Home search after relogin reboot media": ["system", "data"],
+                                 "Home search refusal reboot media": ["system", "data"]},
                     "artifacts": {"kernel.bzImage": "b" * 64, "system.raw": "c" * 64},
                     "steps": [{"screen": "private-screen.ppm"}],
                 }
@@ -795,18 +796,21 @@ class HomePublicResultTests(unittest.TestCase):
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "home_manifest_sha256": "a" * 64, "kernel_sha256": "b" * 64,
                 }
-                if scenario == "home-search-setup":
-                    expected["after_relogin_media"] = ["system", "data"]
+                if scenario == "home-search-refusals":
+                    expected["not_covered"] = list(scenarios.HOME_PUBLIC_NOT_COVERED[scenario])
+                recorded_name, public_name = scenarios.HOME_REBOOT_MEDIA.get(scenario, (None, None))
+                if public_name:
+                    expected[public_name] = ["system", "data"]
                 self.assertEqual(public, expected)
-                if scenario == "home-search-setup":
+                if public_name:
                     for recorded in (
                         {"Home search manifest sha256": "a" * 64},
-                        {**raw["recorded"], "Home search after relogin reboot media": ["system"]},
+                        {**raw["recorded"], recorded_name: ["system"]},
                     ):
                         with self.subTest(recorded=recorded):
                             failed = scenarios.home_public_result(scenario, SOURCE, {**raw, "recorded": recorded})
                             self.assertFalse(failed["passed"])
-                            self.assertNotIn("after_relogin_media", failed)
+                            self.assertNotIn(public_name, failed)
                 for invalid in (
                     {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
                     {"release_accepted": True}, {"error": "/tmp/fixture.raw"},
@@ -949,6 +953,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
                         scenario.try_start.side_effect = [True, True, started, True]
                         blocks = (2, 0)
                     with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                           patch.object(scenarios, "fill_data", return_value=([], [])),
                           patch.object(scenarios, "free_blocks", side_effect=blocks),
                           patch.object(scenarios, "free_blocks_after_run", return_value=0),
@@ -1331,7 +1336,9 @@ class ScenarioEvidenceTests(unittest.TestCase):
         for notes, kept in (({"id": original}, True), ({}, False)):
             with self.subTest(kept=kept):
                 scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
                 with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                       patch.object(scenarios, "fill_data", return_value=([], [])),
                       patch.object(scenarios, "free_blocks", return_value=0),
                       patch.object(scenarios, "free_blocks_after_run", return_value=0),
@@ -1342,11 +1349,124 @@ class ScenarioEvidenceTests(unittest.TestCase):
                     checks = scenarios.data_full(scenario)
                 self.assertIs(checks["note on Data before freeing space stays saved"], kept)
 
+    def test_saves_must_leave_the_blocks_that_the_next_start_needs(self):
+        for left, kept in ((400, True), (399, False)):
+            with self.subTest(left=left):
+                scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
+                with (patch.object(scenarios, "reserved_blocks", return_value=400),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=200),
+                      patch.object(scenarios, "fill_data", return_value=([], [])) as fill,
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=left),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", return_value=DataView())):
+                    checks = scenarios.data_full(scenario)
+                self.assertEqual(fill.call_args_list[0], call(scenario.data, keep_free=600))
+                self.assertIs(checks["the user's saves leave the reserved blocks"], kept)
+
+    def test_a_refused_save_needs_the_request_the_shortage_and_the_missing_item(self):
+        every = {f"full-item-{number}" for number in range(1, 5)}
+        text = "nagi-init: Files found no room for a new item; Data has{} blocks left for app saves"
+        report = "[   41.2] " + text.format(" 15") + "\r"
+        other = text.format("")
+        # Any refused save near the limit used to write this, whatever the reason.
+        unspecific = "nagi-init: Files save refused; Data has 3 blocks left for app saves"
+        for started, files, lines, refused in (
+            (True, every - {"full-item-4"}, ["boot", report], True),
+            (True, set(), [report], True),
+            # No item, but nothing shows that a request reached PID 1.
+            (True, set(), [], False),
+            (True, set(), [other], False),
+            (True, set(), [unspecific], False),
+            (True, set(), [text.format(" 0")], True),
+            (True, set(), [text.format(" 16")], False),
+            (True, every, [report], False),
+            (False, set(), [report], False),
+        ):
+            with self.subTest(started=started, files=files, lines=lines):
+                scenario = Mock(steps=[], info={})
+                scenario.try_start.return_value = started
+                filled, later = Mock(), Mock()
+                filled.lines.return_value = lines
+                # A report from another boot must not count.
+                later.lines.return_value = [report]
+                scenario.boot.side_effect = [later, filled, later, later, later]
+                with (patch.object(scenarios, "reserved_blocks", return_value=400),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=200),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=600),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", return_value=DataView(files=files))):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(checks["a save request was refused at the limit"], refused)
+
+    def test_data_must_be_filled_just_to_the_limit_of_app_saves(self):
+        for filled_to, expected in ((601, False), (600, True), (584, True), (583, False)):
+            with self.subTest(filled_to=filled_to):
+                scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
+                with (patch.object(scenarios, "reserved_blocks", return_value=400),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=200),
+                      patch.object(scenarios, "fill_data", return_value=([], [])),
+                      patch.object(scenarios, "free_blocks", side_effect=(filled_to, 0)),
+                      patch.object(scenarios, "free_blocks_after_run", return_value=600),
+                      patch.object(scenarios, "free_space", return_value=[]),
+                      patch.object(scenarios, "read_data", return_value=DataView())):
+                    checks = scenarios.data_full(scenario)
+                self.assertIs(
+                    checks["Data was filled just to the limit of app saves"], expected)
+                self.assertEqual(scenario.info["Data free blocks after filling"], filled_to)
+
+    def test_making_room_in_minagi_needs_the_deletion_both_saves_and_both_starts(self):
+        path = "/profile-files-v1/profile_a/root/large-archive-01"
+        kept = {"kept": Note("kept note", "kept body", False, 1)}
+        final = {**kept, "new": Note("after cleanup", "saved again", False, 1)}
+        for changed, failed in (
+            ({}, set()),
+            ({"trash": {"1-1"}}, {"the large item is gone"}),
+            ({"saved": set()}, {"saving works after the deletion"}),
+            ({"last": kept}, {"saving works after the next start"}),
+            ({"starts": (True, False), "last": kept},
+             {"starts again after the deletion", "saving works after the next start"}),
+            ({"repairs": ["inode"]}, {"no file system damage"}),
+        ):
+            with self.subTest(failed=failed):
+                scenario = Mock(steps=[], info={})
+                scenario.try_start.side_effect = changed.get("starts", (True, True))
+                views = (
+                    DataView(notes=kept, files=changed.get("saved", {"after-delete"}),
+                             trash=changed.get("trash", set()),
+                             repairs=changed.get("repairs", [])),
+                    DataView(notes=changed.get("last", final), files={"after-delete"}),
+                )
+                with (patch.object(scenarios, "fill_data", return_value=([path], [])),
+                      patch.object(scenarios, "free_blocks", return_value=0),
+                      patch.object(scenarios, "files_delete_prompt", return_value=True),
+                      patch.object(scenarios, "read_data", side_effect=views)):
+                    checks = scenarios.data_full_delete(scenario)
+                self.assertEqual({name for name, ok in checks.items() if not ok}, failed)
+
+    def test_making_room_stops_unless_the_confirmation_names_the_large_item(self):
+        path = "/profile-files-v1/profile_a/root/large-archive-01"
+        scenario = Mock(steps=[], info={})
+        scenario.try_start.return_value = True
+        with (patch.object(scenarios, "fill_data", return_value=([path], [])),
+              patch.object(scenarios, "free_blocks", return_value=0),
+              patch.object(scenarios, "files_delete_prompt", return_value=False),
+              patch.object(scenarios, "read_data") as read):
+            with self.assertRaisesRegex(scenarios.FlowError, "expected the large item"):
+                scenarios.data_full_delete(scenario)
+        read.assert_not_called()
+
     def test_files_confirmed_before_space_recovery_are_not_lost(self):
         for files, kept in (({"full-item-1"}, True), (set(), False)):
             with self.subTest(kept=kept):
                 scenario = Mock(steps=[], info={})
+                scenario.boot.return_value.lines.return_value = []
                 with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                      patch.object(scenarios, "ext4_internal_reserve", return_value=2),
                       patch.object(scenarios, "fill_data", return_value=([], [])),
                       patch.object(scenarios, "free_blocks", return_value=0),
                       patch.object(scenarios, "free_blocks_after_run", return_value=0),

@@ -621,6 +621,27 @@ impl AuthorizedProfileSnapshot {
     }
 }
 
+/// The current time as the saved policy records it.
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    linux_task24_owner_co_location,
+    feature = "desktop-login"
+))]
+#[cfg_attr(not(feature = "linux-home-app"), allow(dead_code))]
+pub(crate) fn policy_time() -> Result<
+    nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp,
+    ProfileVolumeNotesOwnerError,
+> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| {
+            nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp::from_unix_seconds(
+                now.as_secs(),
+            )
+        })
+        .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)
+}
+
 /// Whether an explicit refusal is in force, asking `read` for the decision now
 /// and at the end of time. The second look keeps a refusal without an expiry
 /// in force after the clock was set back to before it was saved.
@@ -703,15 +724,10 @@ impl AuthorizedPermissionPolicy {
         registry: nagi_profile_volume_notes_owner::permission_contract::CapabilityRegistry,
         request: &nagi_profile_volume_notes_owner::permission_contract::AccessRequest,
     ) -> Result<bool, ProfileVolumeNotesOwnerError> {
-        use nagi_profile_volume_notes_owner::permission_contract::{
-            SessionId as PolicySessionId, UnixTimestamp,
-        };
+        use nagi_profile_volume_notes_owner::permission_contract::SessionId as PolicySessionId;
         use ProfileVolumeNotesOwnerError::Unavailable;
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Unavailable)?;
-        let now = UnixTimestamp::from_unix_seconds(now.as_secs());
+        let now = policy_time()?;
         self.0
             .revalidation
             .with_live_session_effect(|| {

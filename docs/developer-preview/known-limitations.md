@@ -48,4 +48,5 @@ Notes で入力できるのは半角英小文字と数字だけで、Calendar �
   [段階公開の決定（DEC-103）](../product-decisions/DEC-103-testing-release-evidence-baseline-ai-assisted-staged.md) では、
   Albert、ローカル AI、意味検索、A/B 更新・復旧は後続版の範囲です。
   音声は 0.2 の範囲からも外れています（[DEC-133](../product-decisions/DEC-133-audio-0.2-scope.md)）。
+  0.2 は利用者1人で、2人目の利用者を作る機能はありません。外部アプリの導入・更新・削除は 0.3 の予定で、0.2 は最初から入っているアプリだけです（[DEC-134](../product-decisions/DEC-134-0.2-single-user-and-built-in-apps.md)）。
   0.2 の各項目に `main` でどこまで根拠があるかは [0.2 受入対応表の全体点検](../0.2/ACCEPTANCE_AUDIT_20261223.md) を参照してください。

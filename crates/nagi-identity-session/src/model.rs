@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ProfileId, SessionId, UserId};
 
 pub const IDENTITY_SCHEMA_VERSION: u32 = 1;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -353,6 +354,9 @@ impl IdentitySnapshot {
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(SnapshotError::Malformed);
+        }
         let value: Self = serde_json::from_slice(bytes).map_err(|_| SnapshotError::Malformed)?;
         value.validate()?;
         Ok(value)
@@ -387,3 +391,23 @@ impl fmt::Display for SnapshotError {
 }
 
 impl std::error::Error for SnapshotError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{IdentitySnapshot, SnapshotError, MAX_SNAPSHOT_BYTES};
+
+    #[test]
+    fn snapshot_json_accepts_the_existing_byte_limit_and_rejects_above_it() {
+        let mut bytes = IdentitySnapshot::empty().to_json().unwrap();
+        assert!(bytes.len() < MAX_SNAPSHOT_BYTES);
+        bytes.resize(MAX_SNAPSHOT_BYTES, b' ');
+
+        assert!(IdentitySnapshot::from_json(&bytes).is_ok());
+
+        bytes.push(b' ');
+        assert_eq!(
+            IdentitySnapshot::from_json(&bytes),
+            Err(SnapshotError::Malformed)
+        );
+    }
+}

@@ -8,12 +8,12 @@ use std::sync::Mutex;
 use nagi_home_owner_channel::SearchTarget;
 use nagi_profile_volume_notes_owner::permission_contract::{
     AccessRequest, CapabilityDefinition, CapabilityId, CapabilityRegistry, CapabilityScope,
-    PrincipalId, UnixTimestamp,
+    PrincipalId,
 };
 use nagi_profile_volume_notes_owner::{PermissionPolicyChange, PermissionPolicyOutcome};
 
 use super::grants;
-use crate::profile_volume_notes_owner::{AuthorizedPermissionPolicy, ProfileVolumeNotesOwnerError};
+use crate::profile_volume_notes_owner::{policy_time, AuthorizedPermissionPolicy};
 
 /// `None` when the Profile's policy could not be opened, which refuses every
 /// search. Each Home launch opens it again.
@@ -27,34 +27,58 @@ impl SavedDenials {
     /// Whether the confirmed policy holds no refusal of `target`. An
     /// unreadable policy refuses. Call this outside any C1 Session effect.
     pub(super) fn permits(&self, target: SearchTarget) -> bool {
-        let Some((registry, request)) = search_request(target) else {
-            return false;
-        };
-        self.0.lock().is_ok_and(|policy| {
-            policy
-                .as_ref()
-                .is_some_and(|policy| policy.explicitly_denies(registry, &request) == Ok(false))
-        })
+        self.saved(target) == Some(false)
+    }
+
+    /// Whether a refusal of `target` is saved, or `None` when that cannot be
+    /// read.
+    pub(in super::super) fn saved(&self, target: SearchTarget) -> Option<bool> {
+        let (registry, request) = search_request(target)?;
+        let policy = self.0.lock().ok()?;
+        policy.as_ref()?.explicitly_denies(registry, &request).ok()
     }
 
     /// Save a refusal of `target` that outlives this Session. Desktop calls it
-    /// only after the user chose so on its own confirmation screen. Anything
-    /// but `Applied` and `Unchanged` must not be shown as saved.
-    #[allow(dead_code, reason = "called by the Desktop confirmation screen")]
-    pub(in super::super) fn deny(
-        &self,
-        target: SearchTarget,
-        now: UnixTimestamp,
-    ) -> Result<PermissionPolicyOutcome, ProfileVolumeNotesOwnerError> {
-        use ProfileVolumeNotesOwnerError::Unavailable;
+    /// only after the user chose so on its own confirmation screen. `false`
+    /// means that the refusal is not confirmed as saved.
+    #[cfg_attr(
+        not(all(feature = "linux-notes-app", feature = "linux-files-app")),
+        allow(dead_code)
+    )]
+    pub(in super::super) fn deny(&self, target: SearchTarget) -> bool {
+        self.change(target, PermissionPolicyChange::Deny, true)
+    }
 
-        let (registry, request) = search_request(target).ok_or(Unavailable)?;
-        let mut policy = self.0.lock().map_err(|_| Unavailable)?;
-        let policy = policy.as_mut().ok_or(Unavailable)?;
-        if policy.explicitly_denies(registry.clone(), &request)? {
-            return Ok(PermissionPolicyOutcome::Unchanged);
+    /// Lift the user's saved refusal of `target`, which allows nothing: this
+    /// Session's consent is still needed. Desktop alone may call it, after the
+    /// user confirmed it on Desktop's own screen. No app or AI request may
+    /// lead here. `false` means that the change is not confirmed as saved.
+    #[cfg_attr(
+        not(all(feature = "linux-notes-app", feature = "linux-files-app")),
+        allow(dead_code)
+    )]
+    pub(in super::super) fn lift(&self, target: SearchTarget) -> bool {
+        self.change(target, PermissionPolicyChange::LiftUserDenial, false)
+    }
+
+    /// Make the change unless it is already in force, and read it back.
+    fn change(&self, target: SearchTarget, change: PermissionPolicyChange, denied: bool) -> bool {
+        match self.saved(target) {
+            None => return false,
+            Some(saved) if saved == denied => return true,
+            Some(_) => {}
         }
-        policy.restrict(registry, &request, PermissionPolicyChange::Deny, now)
+        let applied = (|| {
+            let (registry, request) = search_request(target)?;
+            let mut policy = self.0.lock().ok()?;
+            let now = policy_time().ok()?;
+            policy
+                .as_mut()?
+                .restrict(registry, &request, change, now)
+                .ok()
+        })();
+        matches!(applied, Some(PermissionPolicyOutcome::Applied(_)))
+            && self.saved(target) == Some(denied)
     }
 }
 
@@ -86,7 +110,7 @@ pub(super) mod tests {
     use crate::profile_volume_notes_owner::denial_in_force;
     use nagi_profile_volume_notes_owner::permission_contract::{
         FailingPolicyStore, GrantLifetime, GrantSource, InMemoryPolicyStore, PermissionEvaluator,
-        PolicyStore, SessionId,
+        PolicyStore, SessionId, UnixTimestamp,
     };
 
     const SAVED_AT: u64 = 1_000;
@@ -149,9 +173,33 @@ pub(super) mod tests {
         for target in [SearchTarget::Files, SearchTarget::Notes] {
             assert_eq!(denied(FailingPolicyStore, target, SAVED_AT), Err(()));
             assert!(!unopened.permits(target));
-            assert!(unopened
-                .deny(target, UnixTimestamp::from_unix_seconds(SAVED_AT))
-                .is_err());
+            assert_eq!(unopened.saved(target), None);
+            assert!(!unopened.deny(target));
+            assert!(!unopened.lift(target));
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_saved_still_ends_this_sessions_consent() {
+        use super::super::consent::SearchConsent;
+
+        for (target, other) in [
+            (SearchTarget::Files, SearchTarget::Notes),
+            (SearchTarget::Notes, SearchTarget::Files),
+        ] {
+            let consent = SearchConsent::default();
+            consent.set(target, true);
+            consent.set(other, true);
+            let unopened = SavedDenials::new(None);
+            let saved = consent.refuse(target, || {
+                // Searches are refused before the save has an outcome.
+                assert!(!consent.allows(target));
+                unopened.deny(target)
+            });
+            assert!(!saved);
+            assert_eq!(unopened.saved(target), None);
+            assert!(!consent.allows(target));
+            assert!(consent.allows(other));
         }
     }
 
@@ -182,6 +230,7 @@ pub(super) mod tests {
     pub(in super::super) fn check_all() {
         a_saved_refusal_takes_away_only_its_own_search();
         an_unreadable_policy_refuses_every_search();
+        a_refusal_that_cannot_be_saved_still_ends_this_sessions_consent();
         the_saved_identity_uses_the_existing_product_names();
     }
 }

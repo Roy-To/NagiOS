@@ -158,6 +158,13 @@ where
         &self.recovery
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_clock_time_for_test(&self, time: UnixMillis) -> Result<(), RuntimeError> {
+        self.clock
+            .set_time_for_test(time)
+            .map_err(|_| RuntimeError::ClockUnavailable)
+    }
+
     pub fn snapshot(&self) -> &nagi_identity_session::IdentitySnapshot {
         self.service.snapshot()
     }

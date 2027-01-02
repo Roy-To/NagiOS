@@ -84,6 +84,21 @@ mod linux_c1_runtime_admission_correlation;
 ))]
 #[path = "linux_c3_boot_launch.rs"]
 mod linux_c3_boot_launch;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(nagi_release_build), allow(dead_code))]
+#[path = "linux_data_start_reserve.rs"]
+mod linux_data_start_reserve;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(all(nagi_dev_local_ai, feature = "linux-home-app"), test)
+))]
+#[cfg_attr(
+    not(all(nagi_dev_local_ai, feature = "linux-home-app")),
+    allow(dead_code)
+)]
+#[path = "linux_local_ai_memory.rs"]
+mod linux_local_ai_memory;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -12146,6 +12161,12 @@ impl ReleaseIdentityData {
         let selection = DataBootSelection::verify_release(&bytes)
             .map_err(|_| "data_selection_verification_failed")?;
         let (mount, root) = linux_mount_prerequisites::mount_release_data(&selection)?;
+        // Before anything writes to Data. Without the reserve, a start with
+        // enough space still works, and one without stops as it did before.
+        match linux_data_start_reserve::prepare(&root.as_fd()) {
+            Ok(reserve) => pid1_log!("nagi-init: Data start reserve {reserve}"),
+            Err(error) => pid1_log!("nagi-init: Data start reserve unavailable ({error})"),
+        }
         Ok(Self {
             storage: crate::profile_volume_notes_owner::pending_with_verified_data_root(root),
             _mount: mount,
@@ -12769,7 +12790,7 @@ impl InitBackend for UnconnectedBackend {
                                         );
                                         BackendError::Unavailable
                                     })?;
-                                    let (app_owner, app_persistence) =
+                                    let packages =
                                         linux_task24_endpoint_launch::restore_release_system_packages(
                                             product_key,
                                             system,
@@ -12781,8 +12802,8 @@ impl InitBackend for UnconnectedBackend {
                                             );
                                         })?;
                                     let login = linux_task24_endpoint_launch::VerifiedLoginChild::load_release(
-                                        &app_owner,
-                                        &app_persistence,
+                                        &packages.system,
+                                        &packages.system_store,
                                     )?;
                                     linux_task24_endpoint_launch::run_release_login(
                                         &authenticated,
@@ -12795,7 +12816,7 @@ impl InitBackend for UnconnectedBackend {
                                         pending_identity
                                             .as_ref()
                                             .ok_or(BackendError::Unavailable)?,
-                                        &app_persistence,
+                                        &packages,
                                         &mut data.storage,
                                         &mut self.startup_stop,
                                         #[cfg(nagi_dev_local_ai)]

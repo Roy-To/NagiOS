@@ -891,7 +891,7 @@ class PinnedReceiptTests(unittest.TestCase):
                 "interrupted_boot", "initial_boot", "same_data_reboot",
             )}
             flags = {"index_staged_before_cut": True, "package_bootstrap_recovered": True,
-                     "same_data_inventory_preserved": True, "login_used_recovered_package": True}
+                     "same_data_inventory_preserved": True, "login_used_system_package": True}
             flow = {"scope": "development_package_bootstrap_interrupt", "source": source,
                     "artifacts": pins, "passed": True, "release_accepted": False,
                     "boot_media": media, **flags}
@@ -899,8 +899,8 @@ class PinnedReceiptTests(unittest.TestCase):
                 dict(flow, private_path="not for the receipt"),
                 dict(flow, source="3" * 40),
                 dict(flow, same_data_inventory_preserved=1),
-                {key: value for key, value in flow.items() if key != "login_used_recovered_package"},
-                dict(flow, login_used_recovered_package=False),
+                {key: value for key, value in flow.items() if key != "login_used_system_package"},
+                dict(flow, login_used_system_package=False),
                 dict(flow, boot_media={"initial_boot": ["system", "data"]}),
                 dict(flow, boot_media={**media, "same_data_reboot": ["file"]}),
             )
@@ -913,13 +913,13 @@ class PinnedReceiptTests(unittest.TestCase):
                          include_home=True, package_bootstrap_interrupt=True)
 
             legacy_build = {key: value for key, value in build.items() if key != "package_login_witness"}
-            legacy_flow = {key: value for key, value in flow.items() if key != "login_used_recovered_package"}
+            legacy_flow = {key: value for key, value in flow.items() if key != "login_used_system_package"}
             legacy_path = path / "legacy"
             legacy_path.mkdir()
             begin(legacy_path, source, "2" * 40, 121, 1)
             legacy = complete(legacy_path, 121, 1, "success", legacy_build,
                               {"package-interrupt": legacy_flow}, pins, package_bootstrap_interrupt=True)
-            self.assertNotIn("login_used_recovered_package", legacy["package_bootstrap_interrupt"])
+            self.assertNotIn("login_used_system_package", legacy["package_bootstrap_interrupt"])
             receipt = complete(path, 121, 1, "success", build, {"package-interrupt": flow}, pins,
                                package_bootstrap_interrupt=True)
             self.assertNotIn("extra", receipt)
@@ -1236,6 +1236,102 @@ class PinnedReceiptTests(unittest.TestCase):
             self.assertEqual(result["guest_flows"], {"ja": False})
             self.assertEqual(result["scope"], "incomplete")
 
+
+
+class FilesIdentityProbeReceiptTests(unittest.TestCase):
+    SOURCE = "1" * 40
+    WORKFLOW = "2" * 40
+
+    @staticmethod
+    def fixture():
+        from main_image_evidence import BUNDLE_FILES
+        from run_files_identity_probe import expected_check_names
+
+        pins = dict.fromkeys((*BUNDLE_FILES, "init"), "a" * 64)
+        installed = {"version": "0.2.0", "generation": 1,
+                     "signed_package_sha256": "b" * 64, "executable_sha256": "c" * 64}
+        build = {"source": FilesIdentityProbeReceiptTests.SOURCE, **pins,
+                 "files_identity_probe": True,
+                 "system_packages": {"files.xapp": {
+                     "signed_package_sha256": installed["signed_package_sha256"],
+                     "executable_sha256": installed["executable_sha256"],
+                 }}}
+        flow = {"source": FilesIdentityProbeReceiptTests.SOURCE, "artifacts": pins,
+                "scope": "development_files_identity_probe", "passed": True,
+                "release_accepted": False, "boot_media": ["system", "data"], "boot_count": 1,
+                "installed_files": installed, "checks": dict.fromkeys(expected_check_names(), True)}
+        return build, pins, flow
+
+    def finish(self, *, outcome="success", changed=None):
+        build, pins, flow = self.fixture()
+        if changed:
+            flow.update(changed)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            begin(directory, self.SOURCE, self.WORKFLOW, 201, 1)
+            return complete(directory, 201, 1, outcome, build, {"files-identity-probe": flow}, pins,
+                            files_identity_probe=True)
+
+    def test_completion_accepts_only_the_fixed_one_boot_probe(self):
+        receipt = self.finish()
+        self.assertEqual(receipt["scope"], "development_files_identity_probe")
+        self.assertEqual(receipt["guest_flows"], {"files-identity-probe": True})
+        self.assertEqual(receipt["files_identity_probe"]["boot_count"], 1)
+        self.assertFalse(receipt["release_accepted"])
+
+    def test_completion_rejects_wrong_identity_boot_count_checks_and_installed_executable(self):
+        build, pins, flow = self.fixture()
+        bad_flows = (
+            {**flow, "source": self.WORKFLOW},
+            {**flow, "boot_count": 2},
+            {**flow, "checks": {**flow["checks"], "no probe name outside the Files root": False}},
+            {**flow, "checks": {key: True for key in list(flow["checks"])[1:]}},
+            {**flow, "installed_files": {**flow["installed_files"], "executable_sha256": "d" * 64}},
+            {**flow, "installed_files": {**flow["installed_files"], "generation": (1 << 64) - 1}},
+            {**flow, "installed_files": {**flow["installed_files"], "generation": 1 << 64}},
+            {**flow, "release_accepted": True},
+        )
+        for index, candidate in enumerate(bad_flows):
+            with (self.subTest(index=index), tempfile.TemporaryDirectory() as tmp):
+                directory = Path(tmp)
+                begin(directory, self.SOURCE, self.WORKFLOW, 202, 1)
+                with self.assertRaises(ValueError):
+                    complete(directory, 202, 1, "success", build,
+                             {"files-identity-probe": candidate}, pins,
+                             files_identity_probe=True)
+                self.assertFalse((directory / "completed.json").exists())
+
+    def test_failure_records_only_incomplete_status(self):
+        build, pins, flow = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            begin(directory, self.SOURCE, self.WORKFLOW, 203, 1)
+            receipt = complete(directory, 203, 1, "failed", build,
+                               {"files-identity-probe": flow}, pins, files_identity_probe=True)
+        self.assertEqual(receipt["scope"], "incomplete")
+        self.assertEqual(receipt["guest_flows"], {"files-identity-probe": False})
+        self.assertNotIn("files_identity_probe", receipt)
+
+    def test_probe_mode_rejects_combining_other_guest_flows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "dedicated development run"):
+                complete(Path(tmp), 204, 1, "failed", {}, {}, {},
+                         files_identity_probe=True, include_home=True)
+
+    def test_verify_cli_selects_the_identity_probe_bundle_contract(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from pinned_candidate_receipt import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle"
+            argv = ["receipt", "verify", str(bundle), self.SOURCE, "--files-identity-probe"]
+            with patch("sys.argv", argv), patch(
+                    "pinned_candidate_receipt.evidence", return_value={"artifacts": {}}) as evidence, \
+                 redirect_stdout(StringIO()):
+                main()
+            evidence.assert_called_once_with(bundle, self.SOURCE, home_focus_cycle=False,
+                                             files_identity_probe=True)
 
 
 class BootMediaReceiptTests(unittest.TestCase):

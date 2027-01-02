@@ -345,18 +345,18 @@ impl ActivityLedger {
             if record.sequence <= previous_sequence || record.sequence >= next_sequence {
                 return Err(ActivityLedgerError::CorruptArchive);
             }
+            previous_sequence = record.sequence;
             if let Some(transaction_id) = record.transaction_id {
                 if restored.record_for_transaction(transaction_id).is_some() {
                     return Err(ActivityLedgerError::CorruptArchive);
                 }
             }
-            previous_sequence = record.sequence;
             restored.records[index] = Some(record);
+            restored.length = index + 1;
         }
         if offset != input.len() {
             return Err(ActivityLedgerError::CorruptArchive);
         }
-        restored.length = count;
         Ok(restored)
     }
 }
@@ -814,6 +814,30 @@ mod tests {
         (ledger, sequence)
     }
 
+    fn new_two_record_ledger() -> ActivityLedger {
+        let mut ledger = ActivityLedger::new();
+        for occurred_at in 1..=2 {
+            ledger
+                .record_action(ActivityRecordInput {
+                    occurred_at,
+                    context: CONTEXT,
+                    transaction_id: None,
+                    user_intent: "record test activity",
+                    selected_model: None,
+                    action_id: "file.search",
+                    plan_summary: "query=fixture",
+                    object_ids: &[],
+                })
+                .expect("record bounded activity");
+        }
+        ledger
+    }
+
+    fn refresh_archive_checksum(archive: &mut [u8]) {
+        let checksum = crate::archive_checksum(archive);
+        archive[28..36].copy_from_slice(&checksum.to_le_bytes());
+    }
+
     #[test]
     fn archive_round_trip_preserves_context_plan_model_transaction_and_results() {
         let (mut ledger, sequence) = new_move_ledger();
@@ -954,6 +978,133 @@ mod tests {
         assert_eq!(
             ledger.serialize_recoverable(&mut [0; 35]),
             Err(ActivityLedgerError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn restores_sparse_v1_sequences_and_preserves_the_next_sequence() {
+        let ledger = new_two_record_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize bounded archive");
+        let second_record_offset = ARCHIVE_HEADER_BYTES
+            + record_encoded_length(ledger.record_at(0).expect("first record"));
+
+        archive[second_record_offset..second_record_offset + 8]
+            .copy_from_slice(&3_u64.to_le_bytes());
+        archive[8..16].copy_from_slice(&4_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        let mut restored = ActivityLedger::restore_recoverable(&archive[..length])
+            .expect("legacy v1 accepted monotonic sparse sequences");
+        assert_eq!(restored.record_at(0).unwrap().sequence(), 1);
+        assert_eq!(restored.record_at(1).unwrap().sequence(), 3);
+        assert_eq!(restored.next_sequence, 4);
+
+        let mut round_trip = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let round_trip_length = restored
+            .serialize_recoverable(&mut round_trip)
+            .expect("re-serialize legacy v1 archive");
+        assert_eq!(&round_trip[..round_trip_length], &archive[..length]);
+
+        let next = restored
+            .record_action(ActivityRecordInput {
+                occurred_at: 3,
+                context: CONTEXT,
+                transaction_id: None,
+                user_intent: "continue a sparse legacy archive",
+                selected_model: None,
+                action_id: "file.search",
+                plan_summary: "query=continued",
+                object_ids: &[],
+            })
+            .expect("append after legacy sparse sequence");
+        assert_eq!(next, 4);
+    }
+
+    #[test]
+    fn rejects_next_sequence_that_does_not_follow_all_archived_records() {
+        let ledger = new_two_record_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize bounded archive");
+
+        archive[8..16].copy_from_slice(&2_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_transaction_ids_in_a_valid_archive() {
+        let (mut ledger, _) = new_move_ledger();
+        ledger
+            .record_action(ActivityRecordInput {
+                occurred_at: 2,
+                context: CONTEXT,
+                transaction_id: Some(TransactionId(0x33_0000_0033)),
+                user_intent: "record another transaction",
+                selected_model: None,
+                action_id: "file.move",
+                plan_summary: "destinations=fixture",
+                object_ids: &[],
+            })
+            .expect("record a distinct transaction");
+
+        let first_transaction_id = ledger
+            .record_at(0)
+            .expect("first transaction record")
+            .transaction_id()
+            .expect("first transaction id")
+            .0;
+        let second_record_offset = ARCHIVE_HEADER_BYTES
+            + record_encoded_length(ledger.record_at(0).expect("first record"));
+        let second_transaction_id_offset = second_record_offset
+            + 16
+            + 24
+            + optional_id_encoded_length(CONTEXT.surface_id.map(|id| id.0))
+            + optional_id_encoded_length(CONTEXT.workspace_id.map(|id| id.0))
+            + 1;
+
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize valid two-transaction archive");
+        archive[second_transaction_id_offset..second_transaction_id_offset + 8]
+            .copy_from_slice(&first_transaction_id.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
+        );
+    }
+
+    #[test]
+    fn rejects_non_monotonic_record_sequences_with_valid_header_and_checksum() {
+        let ledger = new_two_record_ledger();
+        let mut archive = [0; MAX_ACTIVITY_ARCHIVE_BYTES];
+        let length = ledger
+            .serialize_recoverable(&mut archive)
+            .expect("serialize bounded archive");
+        let first_record_offset = ARCHIVE_HEADER_BYTES;
+        let second_record_offset =
+            first_record_offset + record_encoded_length(ledger.record_at(0).expect("first record"));
+
+        archive[first_record_offset..first_record_offset + 8].copy_from_slice(&2_u64.to_le_bytes());
+        archive[second_record_offset..second_record_offset + 8]
+            .copy_from_slice(&1_u64.to_le_bytes());
+        archive[8..16].copy_from_slice(&3_u64.to_le_bytes());
+        refresh_archive_checksum(&mut archive[..length]);
+
+        assert_eq!(
+            ActivityLedger::restore_recoverable(&archive[..length]),
+            Err(ActivityLedgerError::CorruptArchive)
         );
     }
 

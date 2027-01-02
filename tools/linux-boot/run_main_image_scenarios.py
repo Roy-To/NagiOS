@@ -9,6 +9,8 @@ on-disk text is what the user typed.
 Scenarios:
   pointer-sign-out  register and verify Desktop mouse Sign out in one boot.
   home-search-setup  save Home inputs and observe ordinary Files and Home searches.
+  home-search-refusals  save refusals of Home's searches, reboot the same Data,
+              then undo one and verify that the other stays.
   notes-activity  open an edited note from Home and verify its stored target.
   notes-activity-reboot  reopen the saved Activity target after booting the same Data.
   files-move  duplicate a folder, then move the copy and verify its inode on
@@ -22,9 +24,10 @@ Scenarios:
              once a saved note is on screen; the next boot must unlock and
              keep what was saved before. Whether the first cut came before
              or after the item reached Data is recorded in the steps.
-  data-full  Data is filled from outside to just above ext4's reserved
-             blocks, then the user's own saves take it below that line and
-             the last blocks are used up from outside; each start must reach
+  data-full  Data is filled from outside up to the blocks that app saves may
+             not use, then the user tries to save; a save must be refused and
+             ext4's reserved blocks must be left for the next start. Then the last blocks are
+             used up from outside; each start must reach
              the Desktop, nothing saved before may be lost, and saving must
              work again once space is freed. (The start at 0 free blocks
              does not reach the Desktop today: #1119. It must then show the
@@ -35,6 +38,11 @@ Scenarios:
              the earlier note and item must stay on Data. (The start with
              Data full does not reach the Desktop today: #1119. It must then
              show the Data full screen.)
+  data-full-delete
+             Data is filled from outside; the next start must reach the
+             Desktop, where the user deletes a large item for good in Files
+             and saves a new one. The start after that must work and save
+             too. Nothing is freed from outside.
   fast-typing
              with 11 notes saved, a note title and body, an event title and a
              Files name are typed at about 14 keys a second, then, after a
@@ -79,6 +87,15 @@ from run_qemu_child import qmp_command
 LOGIN_DENIED = "nagi-init: release Login authentication denied"
 # PID 1 logs this only after the screen with the reason was drawn.
 DATA_FULL_SHOWN = "nagi-init: startup stop shown reason=data_full"
+# PID 1 writes this only when creating a Files item failed because the storage
+# was full. Other failures do not write it.
+SAVE_REFUSED_FULL = re.compile(
+    r"nagi-init: Files found no room for a new item; Data has (\d+) blocks left for app saves\s*$")
+# PID 1 reports only fewer blocks than this (LEAST_FOR_A_SAVE).
+LEAST_FOR_A_SAVE = 16
+# Adding an item from outside may also use a block for the folder or the file's
+# block map, so filling can end a little below the limit.
+FILL_TOLERANCE = 16
 
 
 def guard_guest_input(
@@ -1391,6 +1408,13 @@ def reserved_blocks(image: Path) -> int:
     return int(re.search(r"^Reserved block count:\s+(\d+)", header, re.M).group(1))
 
 
+def ext4_internal_reserve(image: Path) -> int:
+    """Blocks the kernel refuses even to root: 2%, at most 4096."""
+    header = subprocess.run(["dumpe2fs", "-h", str(image)], capture_output=True, text=True,
+                            check=True).stdout
+    return min(int(re.search(r"^Block count:\s+(\d+)", header, re.M).group(1)) // 50, 4096)
+
+
 def sign_out(s: Scenario, guest: Guest, tabs: int, name: str) -> None:
     guest.keys(*["tab"] * tabs)
     guest.pause()
@@ -1403,9 +1427,17 @@ def says_data_is_full(guest: Guest) -> bool:
     return any(line.endswith(DATA_FULL_SHOWN) for line in guest.lines())
 
 
+def blocks_left_at_refused_save(guest: Guest) -> int | None:
+    """What PID 1 reported for a new Files item that Data had no room for."""
+    for line in guest.lines():
+        if found := SAVE_REFUSED_FULL.search(line):
+            return int(found[1])
+    return None
+
+
 def data_full(s: Scenario) -> dict[str, bool]:
-    """Data is filled from outside to just above ext4's reserved blocks, then the
-    user saves a note and a few Files items, which takes it below that line."""
+    """Data is filled from outside up to the blocks that app saves may not use,
+    then the user tries to save a note and a few Files items."""
     checks: dict[str, bool] = {}
     repaired: list[str] = []
     guest = s.boot()
@@ -1431,13 +1463,19 @@ def data_full(s: Scenario) -> dict[str, bool]:
     finally:
         guest.stop()
     reserved = reserved_blocks(s.data)
-    fillers, fixed = fill_data(s.data, keep_free=reserved + 2)
+    limit = reserved + ext4_internal_reserve(s.data)
+    fillers, fixed = fill_data(s.data, keep_free=limit)
     repaired += fixed
+    filled_to = free_blocks(s.data)
     s.info["Data blocks reserved by ext4"] = reserved
-    s.info["Data free blocks after filling"] = free_blocks(s.data)
+    s.info["Data free blocks at the limit of app saves"] = limit
+    s.info["Data free blocks after filling"] = filled_to
+    checks["Data was filled just to the limit of app saves"] = (
+        limit - FILL_TOLERANCE <= filled_to <= limit)
     s.steps.append({"step": f"Data filled from outside with {len(fillers)} large Files items",
                     "screen": None})
 
+    left_at_refusal = None
     guest = s.boot()
     try:
         started = s.try_start(guest, "unlock-almost-full", "with Data almost full")
@@ -1457,6 +1495,7 @@ def data_full(s: Scenario) -> dict[str, bool]:
                 guest.type(f"full-item-{number}")
                 guest.keys("ret")
                 s.shot(guest, f"files-save-full-{number}", f"Files item {number} with Data full")
+            left_at_refusal = blocks_left_at_refused_save(guest)
             guest.keys("esc")
             guest.pause()
             sign_out(s, guest, 2, "signed-out-full")
@@ -1468,8 +1507,16 @@ def data_full(s: Scenario) -> dict[str, bool]:
     s.info["Data free blocks after saving while full"] = used_up
     saved_files = {name for name in full.files if name.startswith("full-item-")}
     s.info["Files items saved while full"] = sorted(saved_files)
-    # The next start is only a test of a full Data if the saves crossed the line.
-    checks["the user's saves went below the reserved blocks"] = used_up < reserved
+    # Before the start reserve, saves could use these blocks too, and the next
+    # start then had none (#1119).
+    checks["the user's saves leave the reserved blocks"] = used_up >= reserved
+    # That proves nothing unless a save was turned away at the limit. An absent
+    # item alone could also mean that the input never became a request, or that
+    # the request failed for another reason.
+    s.info["blocks left for app saves at a refused save"] = left_at_refusal
+    checks["a save request was refused at the limit"] = (
+        left_at_refusal is not None and left_at_refusal < LEAST_FOR_A_SAVE
+        and any(f"full-item-{number}" not in saved_files for number in range(1, 5)))
 
     guest = s.boot()
     try:
@@ -1530,6 +1577,115 @@ def data_full(s: Scenario) -> dict[str, bool]:
     again = last.note("after cleanup")
     checks["saving works again after space is freed"] = (
         again is not None and again.body == "saved again")
+    s.info["e2fsck repairs"] = repaired
+    checks["no file system damage"] = not repaired
+    return checks
+
+
+def data_full_delete(s: Scenario) -> dict[str, bool]:
+    """With no free block left, the user makes room inside Minagi."""
+    checks: dict[str, bool] = {}
+    glyphs = desktop_ascii_glyphs()
+    target = "large-archive-01"  # the first item fill_data adds, and the largest
+
+    guest = s.boot()
+    try:
+        s.register(guest)
+        s.unlock(guest, "unlock")
+        guest.keys("ret")  # Notes
+        s.note(guest, "kept note", "kept body", first=True)
+        s.shot(guest, "notes-saved", "note saved in the first session")
+        guest.keys("esc")
+        guest.pause()
+        guest.keys("tab")
+        guest.pause()
+        next_app(guest)  # Files, whose folder must exist before it is filled
+        s.shot(guest, "files", "Files opened")
+        guest.keys("esc")
+        guest.pause()
+        sign_out(s, guest, 2, "signed-out")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    fillers, repaired = fill_data(s.data)
+    s.verify_data_identity()
+    if free_blocks(s.data) != 0:
+        raise DataError("Data did not reach zero free blocks")
+    if not fillers or not fillers[0].endswith(f"/{target}"):
+        raise DataError("the large Files item has an unexpected name")
+    s.steps.append({"step": "Data filled from outside", "screen": None})
+
+    guest = s.boot()
+    try:
+        started = s.try_start(guest, "unlock-full", "with Data full")
+        checks["starts with Data full"] = started
+        checks["starts or says that Data is full"] = started or says_data_is_full(guest)
+        if started:
+            guest.keys("ret")  # Notes
+            guest.pause()
+            guest.keys("esc")
+            guest.pause()
+            guest.keys("tab")
+            guest.pause()
+            next_app(guest)  # Files
+            guest.keys("home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, "trashed", "large item moved to the trash")
+            guest.keys("t")
+            s.shot(guest, "trash", "Files trash opened")
+            guest.keys("home")
+            guest.pause()
+            guest.keys("delete")
+            s.shot(guest, "confirm", "permanent deletion confirmation")
+            if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=False):
+                raise FlowError("expected the large item on the trusted confirmation")
+            guest.keys("tab")
+            s.shot(guest, "confirm-focused", "permanent deletion approval focused")
+            if not files_delete_prompt(guest.ppm_frame(), glyphs, target, approve=True):
+                raise FlowError("expected approval focus for the large item")
+            guest.keys("ret")
+            s.shot(guest, "deleted", "returned to Files after the deletion")
+            guest.keys("t")
+            guest.pause()
+            guest.keys("n")
+            guest.pause()
+            guest.type("after-delete")
+            guest.keys("ret")
+            s.shot(guest, "saved", "item saved after the deletion")
+    finally:
+        guest.stop()
+    s.verify_data_identity()
+    if started:
+        view = read_data(s.data)
+        repaired += view.repairs
+        checks["the large item is gone"] = (
+            target not in view.files and not view.trash)
+        checks["saving works after the deletion"] = "after-delete" in view.files
+
+        guest = s.boot()
+        try:
+            again = s.try_start(guest, "unlock-again", "after the deletion")
+            checks["starts again after the deletion"] = again
+            if again:
+                guest.keys("ret")
+                s.note(guest, "after cleanup", "saved again")
+                s.shot(guest, "notes-saved-again", "note saved after the next start")
+        finally:
+            guest.stop()
+        s.verify_data_identity()
+        view = read_data(s.data)
+        repaired += view.repairs
+        checks["saving works after the next start"] = any(
+            note.title == "after cleanup" and note.body == "saved again" and not note.deleted
+            for note in view.notes.values())
+        checks["the item saved after the deletion stays saved"] = "after-delete" in view.files
+    else:
+        view = read_data(s.data)
+        repaired += view.repairs
+    kept = view.note("kept note")
+    checks["earlier note still on Data"] = (
+        kept is not None and kept.body == "kept body" and not kept.deleted)
     s.info["e2fsck repairs"] = repaired
     checks["no file system damage"] = not repaired
     return checks
@@ -1976,6 +2132,24 @@ def notes_activity_reboot(s: Scenario) -> dict[str, bool]:
     return notes_activity(s, reboot=True)
 
 
+def home_launcher_visible(frame: bytes, *, signout_focused: bool = False) -> bool:
+    pixel = flow.l9_surface_pixels(frame)
+    # Sample the Home and Notes title bars and the surrounding Desktop canvas.
+    return pixel is not None and (
+        pixel(91, 112) == pixel(197, 32) == bytes((8, 119, 110))
+        and pixel(0, 195) == pixel(319, 195) == bytes((243, 247, 247))
+        and (not signout_focused or pixel(244, 1) == pixel(317, 18) == bytes((0, 116, 108)))
+    )
+
+
+def home_footer_visible(frame: bytes) -> bool:
+    try:
+        flow.home_footer_point(frame)
+    except FlowError:
+        return False
+    return True
+
+
 def exercise_home_search_prompt_targets(
     s: Scenario, guest: Guest, *, control: bool = False, after_reboot: bool = False,
 ) -> None:
@@ -1998,29 +2172,13 @@ def exercise_home_search_prompt_targets(
         s.shot(guest, name, description, expected_frame=expected_frame,
                before_publish=lambda: require_home_search_input_health(guest, name))
 
-    def launcher_visible(frame: bytes, *, signout_focused: bool = False) -> bool:
-        pixel = flow.l9_surface_pixels(frame)
-        # Sample the Home and Notes title bars and the surrounding Desktop canvas.
-        return pixel is not None and (
-            pixel(91, 112) == pixel(197, 32) == bytes((8, 119, 110))
-            and pixel(0, 195) == pixel(319, 195) == bytes((243, 247, 247))
-            and (not signout_focused or pixel(244, 1) == pixel(317, 18) == bytes((0, 116, 108)))
-        )
-
-    def home_visible(frame: bytes) -> bool:
-        try:
-            flow.home_footer_point(frame)
-        except FlowError:
-            return False
-        return True
-
     def open_home(launcher: str, home: str) -> None:
-        capture(launcher, "Desktop Home tile ready", expected_frame=launcher_visible)
+        capture(launcher, "Desktop Home tile ready", expected_frame=home_launcher_visible)
         guest.move_pointer(*flow.DESKTOP_TILES["home"])
-        guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=launcher_visible)
+        guest.settle(guest.run / "pending.ppm", accept_unchanged=True, expected_frame=home_launcher_visible)
         require_home_search_input_health(guest, launcher)
         guest.click_pointer()
-        capture(home, "Opened Home from the Desktop", expected_frame=home_visible)
+        capture(home, "Opened Home from the Desktop", expected_frame=home_footer_visible)
 
     def search_home(stage: str, phase: str) -> None:
         keys("tab")
@@ -2094,7 +2252,7 @@ def exercise_home_search_prompt_targets(
     if not after_reboot:
         s.record_home_search_stage("verify-consent")
     for key, provider, caption, cancelled, phase in (
-        ("f7", "notes", "Let Home search note titles?", home_visible, "notes_enabled"),
+        ("f7", "notes", "Let Home search note titles?", home_footer_visible, "notes_enabled"),
         ("f8", "files", "Let Home search file names?", notes_visible, "both_enabled"),
     ):
         if not after_reboot:
@@ -2166,10 +2324,10 @@ def exercise_home_search_prompt_targets(
     guest.pause()
     keys("esc")
     capture("home-signout-launcher", "Returned to Desktop before signing out",
-           expected_frame=launcher_visible)
+           expected_frame=home_launcher_visible)
     keys("tab")  # Desktop focus advances from Home to Sign out.
     capture("home-signout-focused", "Desktop Sign out has keyboard focus",
-           expected_frame=lambda frame: launcher_visible(frame, signout_focused=True))
+           expected_frame=lambda frame: home_launcher_visible(frame, signout_focused=True))
     keys("ret")
     capture("home-signed-out", "Sign out returned to Unlock", expected_frame=is_unlock_screen)
     s.record_home_search_stage("relogin-unlock")
@@ -2363,6 +2521,15 @@ HOME_SEARCH_STAGES = (
     "reboot-after-relogin",
     "verify-search-after-reboot",
     "finalize-relogin-reboot",
+    "start-refuse-boot",
+    "refuse-files",
+    "refuse-notes",
+    "stop-refuse-boot",
+    "start-reboot-boot",
+    "verify-refusals-after-reboot",
+    "undo-files-refusal",
+    "verify-refusals-after-relogin",
+    "stop-reboot-boot",
 )
 
 HOME_SETUP_CHECKS = (
@@ -2384,10 +2551,38 @@ HOME_PUBLIC_CHECKS = {
         "Standard Home displayed no fixture rows or consent dialog after either shortcut",
         "Standard Home opened Notes from the Apps result",
     ),
+    "home-search-refusals": HOME_SETUP_CHECKS[:1] + (
+        "M28.06 both prompts offered a lasting refusal and showed it as saved once chosen",
+        "M28.06 refusing Files left the Notes consent available",
+        "M28.06 refusing Notes ended a consent given in the same Session",
+        "M28.06 after reboot Home found neither provider and both prompts showed the saved refusal",
+        "M28.06 leaving the prompt kept the saved refusal",
+        "M28.06 undoing the Files refusal allowed nothing until a new consent",
+        "M28.06 undoing the Files refusal kept the Notes refusal",
+        "M28.06 after signing in again the undo and the Notes refusal were both kept",
+    ),
+}
+# What a passing run still leaves open. Published with the result, whatever it is.
+HOME_PUBLIC_NOT_COVERED = {
+    "home-search-refusals": (
+        "opening an earlier result of a search that was refused since",
+        "a search reply under way while the refusal is made or its failed save is shown",
+        "the prompts for a failed save and for unreadable saved choices",
+        "a saved refusal beside a saved allow, and a refusal that is not the user's own",
+        "the saved choices of another Profile",
+    ),
+}
+# The recorded media of a later boot, and its name in the public result.
+HOME_REBOOT_MEDIA = {
+    "home-search-setup": ("Home search after relogin reboot media", "after_relogin_media"),
+    "home-search-refusals": ("Home search refusal reboot media", "reboot_media"),
 }
 
 
-def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
+def home_search_setup(
+    s: Scenario, *, control: bool = False,
+    exercise: Callable[[Scenario, Path], None] | None = None,
+) -> dict[str, bool]:
     """Prepare the first Profile through ordinary Notes and Files actions."""
     from home_search_fixture import DIRECTORY, NOTE_BODY, NOTE_TITLE, QUERY, seed_home_search_files
     from home_search_receipt import require_bundle_home_manifest
@@ -2451,6 +2646,9 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
     with tempfile.TemporaryDirectory(prefix="home-search-setup-", dir=s.run) as private:
         copy = Path(private)
         seed_home_search_files(s.data, copy / "data.raw")
+        if exercise is not None:
+            exercise(s, copy)
+            return {HOME_SETUP_CHECKS[0]: True}
         exercise_home_search_seeded_files(s, copy, (DIRECTORY, f"{QUERY}.txt"), control=control)
     scenario = "home-search-control" if control else "home-search-setup"
     return dict.fromkeys(HOME_PUBLIC_CHECKS[scenario], True)
@@ -2458,6 +2656,14 @@ def home_search_setup(s: Scenario, *, control: bool = False) -> dict[str, bool]:
 
 def home_search_control(s: Scenario) -> dict[str, bool]:
     return home_search_setup(s, control=True)
+
+
+def home_search_refusals(s: Scenario) -> dict[str, bool]:
+    from home_search_denials import exercise
+
+    # Every step raises on a mismatch, so returning means that all were seen.
+    home_search_setup(s, exercise=exercise)
+    return dict.fromkeys(HOME_PUBLIC_CHECKS["home-search-refusals"], True)
 
 
 POINTER_SIGN_OUT_CHECK = "Pointer Sign out returned to Unlock"
@@ -2507,11 +2713,13 @@ SCENARIOS: dict[str, Callable[[Scenario], dict[str, bool]]] = {
     "pointer-sign-out": pointer_sign_out,
     "home-search-setup": home_search_setup,
     "home-search-control": home_search_control,
+    "home-search-refusals": home_search_refusals,
     "files-move": files_move, "files-delete-confirmation": files_delete_confirmation,
     "files-search-consent": files_search_consent,
     "files-search-consent-reboot": files_search_consent_reboot,
     "edits": edits, "power-cut": power_cut, "data-full": data_full,
-    "data-full-start": data_full_start, "fast-typing": fast_typing,
+    "data-full-start": data_full_start, "data-full-delete": data_full_delete,
+    "fast-typing": fast_typing,
     "notes-activity": notes_activity,
     "notes-activity-reboot": notes_activity_reboot,
 }
@@ -2759,14 +2967,17 @@ def home_public_result(scenario: str, expected_source: str, result: dict) -> dic
     manifest = recorded.get("Home search manifest sha256") if isinstance(recorded, dict) else None
     kernel = artifacts.get("kernel.bzImage") if isinstance(artifacts, dict) else None
     public["locale"] = "en"
+    if scenario in HOME_PUBLIC_NOT_COVERED:
+        public["not_covered"] = list(HOME_PUBLIC_NOT_COVERED[scenario])
     public["passed"] = (public["passed"] and result.get("locale") == "en"
                         and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                                 for value in (manifest, kernel)))
-    if scenario == "home-search-setup":
-        media = recorded.get("Home search after relogin reboot media") if isinstance(recorded, dict) else None
+    if scenario in HOME_REBOOT_MEDIA:
+        recorded_name, public_name = HOME_REBOOT_MEDIA[scenario]
+        media = recorded.get(recorded_name) if isinstance(recorded, dict) else None
         public["passed"] = public["passed"] and media == ["system", "data"]
         if public["passed"]:
-            public["after_relogin_media"] = media
+            public[public_name] = media
     if public["passed"]:
         public.update(home_manifest_sha256=manifest, kernel_sha256=kernel)
     return public

@@ -37,6 +37,8 @@ struct Fixture {
     end: HomeEnd,
     choice: Arc<Choice<Shell>>,
     session: Arc<AtomicBool>,
+    #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+    consent: Arc<consent::SearchConsent>,
     answering: Receiver<io::Result<()>>,
     /// Closing it is the exit of the child.
     child: Option<UnixStream>,
@@ -69,6 +71,8 @@ impl Fixture {
         let (quiet, child) = UnixStream::pair().unwrap();
         let choice = Arc::new(Choice::new());
         let session = Arc::new(AtomicBool::new(true));
+        #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+        let consent: Arc<consent::SearchConsent> = Arc::default();
         let owner = HomeOwner {
             apps,
             app_id: AppId::from_identifier(HOME.as_bytes()),
@@ -76,6 +80,8 @@ impl Fixture {
             choice: Arc::clone(&choice),
             session: FakeSession(Arc::clone(&session)),
             resource_lookup,
+            #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+            consent: Arc::clone(&consent),
             #[cfg(feature = "linux-files-app")]
             files_search: None,
             #[cfg(feature = "linux-notes-app")]
@@ -101,6 +107,8 @@ impl Fixture {
             end: HomeEnd::new(),
             choice,
             session,
+            #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+            consent,
             answering,
             child: Some(child),
         }
@@ -190,7 +198,48 @@ fn home_search_choices_are_independent_and_start_denied_each_session() {
     assert!(!next_session.allows(SearchTarget::Notes));
 
     #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
-    denials::tests::check_all();
+    {
+        denials::tests::check_all();
+        consent::tests::check_refusal_order();
+        a_search_reply_waits_for_the_delivery_guard();
+    }
+}
+
+#[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+#[test]
+fn a_search_reply_waits_for_the_delivery_guard() {
+    let _serial = MOCK_RESOURCE_SEARCH.lock().unwrap();
+    let target = SearchTarget::Notes;
+    let lookup: Arc<ResourceLookup> =
+        Arc::new(move |_, _, _| ResourceResult::unavailable(&[target]));
+    let mut fixture = Fixture::with_lookup(
+        Some(apps()),
+        |_| GrantCheck::ConsentRequired,
+        |_| {},
+        Some(lookup),
+    );
+    let consent = Arc::clone(&fixture.consent);
+    let delivery = consent.delivery();
+    fixture.send(HomeOperation::Search {
+        text: "held".into(),
+        targets: vec![target],
+    });
+    let mut home = libc::pollfd {
+        fd: fixture.home.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the fixture holds the socket throughout this bounded poll.
+    assert_eq!(unsafe { libc::poll(&mut home, 1, 200) }, 0);
+    drop(delivery);
+    assert_eq!(
+        fixture.receive().unwrap(),
+        Some(HomeResult::Found {
+            items: vec![],
+            unavailable: vec![target]
+        })
+    );
+    wait_for_resource_slot(target);
 }
 
 #[test]
@@ -525,6 +574,8 @@ fn real_child_exit_ends_a_pending_open_without_a_reply(exit_code: i32) {
         choice: Arc::new(Choice::<Shell>::new()),
         session: FakeSession(Arc::new(AtomicBool::new(true))),
         resource_lookup: None,
+        #[cfg(any(feature = "linux-notes-app", feature = "linux-files-app"))]
+        consent: Arc::default(),
         #[cfg(feature = "linux-files-app")]
         files_search: None,
         #[cfg(feature = "linux-notes-app")]

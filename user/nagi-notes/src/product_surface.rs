@@ -3206,6 +3206,8 @@ mod discard_tests;
 #[cfg(test)]
 mod edit_rows_tests;
 #[cfg(test)]
+mod fit_sweep_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod paragraph_tests;

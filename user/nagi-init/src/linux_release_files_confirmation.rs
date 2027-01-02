@@ -25,6 +25,9 @@ pub(super) enum Choice {
     #[default]
     Deny,
     Confirm,
+    /// Refuse and save the refusal. Only Home's search prompts offer it.
+    #[cfg_attr(not(feature = "linux-home-app"), allow(dead_code))]
+    AlwaysDeny,
     Previous,
     Next,
 }
@@ -32,6 +35,7 @@ pub(super) enum Choice {
 pub(super) struct ConfirmationPages {
     page: usize,
     count: usize,
+    single: &'static [Choice],
 }
 
 impl ConfirmationPages {
@@ -41,6 +45,17 @@ impl ConfirmationPages {
         Self {
             page: 0,
             count: rows.div_ceil(Self::ROWS).max(1),
+            single: &[Choice::Deny, Choice::Confirm],
+        }
+    }
+
+    /// One page that offers exactly `choices`.
+    #[cfg_attr(not(feature = "linux-home-app"), allow(dead_code))]
+    pub(super) fn single(choices: &'static [Choice]) -> Self {
+        Self {
+            page: 0,
+            count: 1,
+            single: choices,
         }
     }
 
@@ -56,7 +71,7 @@ impl ConfirmationPages {
     pub(super) fn choices(&self) -> &'static [Choice] {
         use Choice::{Confirm, Deny, Next, Previous};
         match (self.page > 0, self.page + 1 < self.count) {
-            (false, false) => &[Deny, Confirm],
+            (false, false) => self.single,
             (false, true) => &[Deny, Next],
             (true, true) => &[Deny, Previous, Next],
             (true, false) => &[Deny, Previous, Confirm],
@@ -70,7 +85,9 @@ impl ConfirmationPages {
         match choice {
             Choice::Previous => self.page -= 1,
             Choice::Next => self.page += 1,
-            Choice::Deny | Choice::Confirm => return InputResult::Answer(choice),
+            Choice::Deny | Choice::Confirm | Choice::AlwaysDeny => {
+                return InputResult::Answer(choice)
+            }
         }
         InputResult::Redraw
     }
@@ -195,6 +212,38 @@ mod tests {
             pages.choose(Choice::Deny),
             InputResult::Answer(Choice::Deny)
         );
+    }
+
+    #[test]
+    fn a_saved_refusal_is_offered_only_where_the_prompt_lists_it() {
+        use Choice::{AlwaysDeny, Confirm, Deny};
+
+        let mut plain = ConfirmationPages::new(0);
+        assert_eq!(plain.choices(), &[Deny, Confirm]);
+        assert_eq!(plain.choose(AlwaysDeny), InputResult::Ignore);
+
+        let mut notice = ConfirmationPages::single(&[Deny]);
+        assert_eq!(notice.choose(Confirm), InputResult::Ignore);
+        assert_eq!(notice.choose(AlwaysDeny), InputResult::Ignore);
+
+        let mut home = ConfirmationPages::single(&[Deny, Confirm, AlwaysDeny]);
+        let mut input = ConfirmationInput::default();
+        // Cancel keeps the initial focus, and Escape never saves anything.
+        assert_eq!(input.focused(), Deny);
+        for focused in [Confirm, AlwaysDeny, Deny, Confirm, AlwaysDeny] {
+            input.key(INPUT_KEY_TAB, 1, home.choices());
+            assert_eq!(input.focused(), focused);
+        }
+        assert_eq!(
+            input.key(INPUT_KEY_ESCAPE, 1, home.choices()),
+            InputResult::Answer(Deny)
+        );
+        input.key(INPUT_KEY_ENTER, 1, home.choices());
+        assert_eq!(
+            input.key(INPUT_KEY_ENTER, 0, home.choices()),
+            InputResult::Answer(AlwaysDeny)
+        );
+        assert_eq!(home.choose(AlwaysDeny), InputResult::Answer(AlwaysDeny));
     }
 
     #[test]

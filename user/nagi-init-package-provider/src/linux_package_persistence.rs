@@ -29,6 +29,8 @@ const INDEX_NAME: &str = "package-digest-index.v1";
 const LOCK_NAME: &str = ".package-store.lock";
 const BLOB_PREFIX: &str = "package-";
 const BLOB_SUFFIX: &str = ".xapp";
+#[cfg(target_os = "linux")]
+const BLOB_STAGING_PREFIX: &str = ".package-blob-";
 const INDEX_MAGIC: &[u8; 8] = b"NGPKIDX1";
 const INDEX_HEADER_BYTES: usize = 12;
 const INDEX_RECORD_BYTES: usize = 88;
@@ -394,17 +396,27 @@ impl LinuxInstalledPackagePersistence {
         }
         // `insert_blob_durably` links a complete staging file to its body name
         // and then unlinks the staging name. Stopping between the two leaves
-        // one file under both names. Accept a second link only when this
-        // directory accounts for both; any other link is not ours to remove.
-        let staging_files: std::collections::HashSet<_> =
-            staging.iter().map(|(_, file, _)| *file).collect();
+        // one file under both names. Accept a second link only for that pair.
+        // The index is published by rename, so its staging file never has one,
+        // and any other link is not ours to remove.
+        let blob_staging_files: std::collections::HashSet<_> = staging
+            .iter()
+            .filter(|(name, _, _)| is_blob_staging(name))
+            .map(|(_, file, _)| *file)
+            .collect();
         let accounted = |candidates: &[(CString, _, _)],
                          other_names: &std::collections::HashSet<_>| {
             candidates
                 .iter()
                 .all(|(_, file, links)| *links == 1 || (*links == 2 && other_names.contains(file)))
         };
-        if !accounted(&staging, &body_files) || !accounted(&stale, &staging_files) {
+        let index_staging_is_single = staging
+            .iter()
+            .all(|(name, _, links)| *links == 1 || is_blob_staging(name));
+        if !index_staging_is_single
+            || !accounted(&staging, &body_files)
+            || !accounted(&stale, &blob_staging_files)
+        {
             return Err(Failed);
         }
         if !staging.is_empty() || !stale.is_empty() {
@@ -425,10 +437,18 @@ impl LinuxInstalledPackagePersistence {
         sha256: &[u8; 32],
         bytes: &[u8],
     ) -> Result<(), InstalledPackageBlobError> {
+        self.publish_blob_durably(sha256, bytes, &temp_name("blob"))
+    }
+
+    fn publish_blob_durably(
+        &self,
+        sha256: &[u8; 32],
+        bytes: &[u8],
+        staging: &str,
+    ) -> Result<(), InstalledPackageBlobError> {
         let _lock = self.lock(LOCK_EX).map_err(map_blob_io_error)?;
         let final_name = blob_name(sha256);
-        let temp_name = temp_name("blob");
-        let temp = c_string(&temp_name).map_err(|_| InstalledPackageBlobError::Failed)?;
+        let temp = c_string(staging).map_err(|_| InstalledPackageBlobError::Failed)?;
         let destination =
             c_string_from_blob(&final_name).map_err(|_| InstalledPackageBlobError::Failed)?;
         let file = match self.write_temp_and_sync(&temp, bytes) {
@@ -750,11 +770,17 @@ fn is_blob_name(name: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn is_staging_name(name: &str) -> bool {
     let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix(".package-blob-")
+    name.strip_prefix(BLOB_STAGING_PREFIX)
         .or_else(|| name.strip_prefix(".package-index-"))
         .and_then(|name| name.strip_suffix(".tmp"))
         .and_then(|name| name.split_once('-'))
         .is_some_and(|(process, serial)| number(process) && number(serial))
+}
+
+/// Whether a name accepted by `is_staging_name` was for a package body.
+#[cfg(target_os = "linux")]
+fn is_blob_staging(name: &CString) -> bool {
+    name.as_bytes().starts_with(BLOB_STAGING_PREFIX.as_bytes())
 }
 
 fn unlink_at(dirfd: c_int, name: &CString) -> io::Result<()> {
@@ -865,7 +891,9 @@ mod tests {
     #[test]
     fn boot_reclaim_can_retry_after_rejecting_an_untrusted_orphan() {
         use super::{
-            blob_name, temp_name, InstalledPackageDigestIndex, InstalledPackageDigestIndexError,
+            blob_name, sha256_bytes, temp_name, AppId, InstalledPackageBlobError,
+            InstalledPackageDigestIndex, InstalledPackageDigestIndexError,
+            InstalledPackageDigestRecord,
         };
         use std::os::unix::fs::symlink;
 
@@ -914,6 +942,25 @@ mod tests {
         }
         fs::remove_file(&staging).unwrap();
 
+        // The index is never published by linking, so an index staging name
+        // that shares a file with a body is not an interrupted publication,
+        // whether or not the index still refers to that body.
+        let linked_index = path.join(temp_name("index"));
+        fs::hard_link(&orphan, &linked_index).unwrap();
+        let record =
+            InstalledPackageDigestRecord::from_parts(AppId(1), 1, [1; 32], [3; 32], 4, 1).unwrap();
+        for records in [&[][..], &[record][..]] {
+            persistence.replace_snapshot(records).unwrap();
+            assert_eq!(
+                persistence.reclaim_unreferenced_at_boot(),
+                Err(InstalledPackageDigestIndexError::Failed)
+            );
+            assert_eq!(fs::read(&orphan).unwrap(), b"unreferenced body");
+            assert!(linked_index.exists());
+        }
+        persistence.replace_snapshot(&[]).unwrap();
+        fs::remove_file(&linked_index).unwrap();
+
         // Stop after linking a complete body but before removing its staging
         // name: both names are ours and refer to one file.
         fs::hard_link(&orphan, &staging).unwrap();
@@ -934,6 +981,29 @@ mod tests {
         assert!(!partial_index.exists());
         assert_eq!(fs::read(&similar).unwrap(), b"not a staging name");
         assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated data");
+
+        // PID 1 restarts its staging numbers on every boot, so the next install
+        // can pick the very name an interrupted one left. The boot must free it.
+        let reused = ".package-blob-1-1.tmp";
+        let body = b"complete body";
+        let digest = sha256_bytes(body);
+        let published = path.join(blob_name(&digest));
+        for after_link in [false, true] {
+            fs::write(path.join(reused), body).unwrap();
+            fs::set_permissions(path.join(reused), fs::Permissions::from_mode(0o600)).unwrap();
+            if after_link {
+                fs::hard_link(path.join(reused), &published).unwrap();
+            }
+            reopened.reclaim_unreferenced_at_boot().unwrap();
+            assert!(!path.join(reused).exists() && !published.exists());
+            assert_eq!(
+                reopened.publish_blob_durably(&digest, body, reused),
+                Ok::<(), InstalledPackageBlobError>(())
+            );
+            assert_eq!(fs::read(&published).unwrap(), body);
+            assert!(!path.join(reused).exists());
+            fs::remove_file(&published).unwrap();
+        }
         drop(reopened);
         fs::remove_dir_all(path).unwrap();
     }

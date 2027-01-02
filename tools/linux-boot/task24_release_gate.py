@@ -37,6 +37,9 @@ DEVELOPMENT_TERMINAL_MARKERS = (
     "NAGI_DEV_TERMINAL_SESSION_REVOKED",
     "NAGI_DEV_TERMINAL_STORAGE_END_FAILED",
 )
+DEVELOPMENT_LOCAL_AI_MARKERS = (
+    "NAGI_DEV_LOCAL_AI",
+)
 VALID_PROFILES = frozenset({"debug", "release"})
 NON_LINKED_TARGET_KINDS = frozenset({"custom-build", "proc-macro"})
 ISOLATED_TARGET_PREFIX = "task24-release-pid1-"
@@ -374,6 +377,10 @@ def validate_login_markers(executable: bytes, profile: str) -> dict[str, int]:
                              if marker.encode("ascii") in executable]
         if retained_terminal:
             raise GateError("release ELF retained Terminal test markers: " + ", ".join(retained_terminal))
+        retained_local_ai = [marker for marker in DEVELOPMENT_LOCAL_AI_MARKERS
+                             if marker.encode("ascii") in executable]
+        if retained_local_ai:
+            raise GateError("release ELF retained Local AI development markers: " + ", ".join(retained_local_ai))
     return counts
 
 

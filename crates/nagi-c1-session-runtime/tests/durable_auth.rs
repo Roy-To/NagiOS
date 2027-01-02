@@ -14,8 +14,9 @@ use nagi_identity_session::{
     AuthenticatedSystemServicePrincipal, AuthorizationFailure, AuthorizationRequest,
     CallerContextId, GuestCleanupFailure, GuestProfileCleaner, IdentityAction, IdentityAuthorizer,
     IdentityError, IdentityService, LinuxIdentitySnapshotStore, LiveStatus, LocalUserMetadata,
-    NoopIdentityEventSink, PrincipalId, ProfileId, ProfileMetadata, RecoverySource, SessionId,
-    SessionKind, SessionLifecycle, TrustedCallerContext, UnixMillis, UserId,
+    NoopIdentityEventSink, PrincipalId, ProfileId, ProfileMetadata, RecoverySource,
+    ResolutionError, SessionId, SessionKind, SessionLifecycle, TrustedCallerContext, UnixMillis,
+    UserId,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -196,8 +197,21 @@ fn identity_service(
 }
 
 fn test_account() -> AccountRecord {
-    let credential = Credential::derive(b"test", [0x53; 16], 10_000).unwrap();
+    let credential =
+        Credential::derive(&synthetic_test_password(), synthetic_test_salt(), 10_000).unwrap();
     AccountRecord::new(b"owner", credential).unwrap()
+}
+
+fn synthetic_test_password() -> [u8; 4] {
+    std::process::id().to_ne_bytes()
+}
+
+fn synthetic_test_salt() -> [u8; 16] {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    (time ^ u128::from(std::process::id())).to_ne_bytes()
 }
 
 fn expires_later() -> UnixMillis {
@@ -251,7 +265,7 @@ fn login(
         .authenticate_and_login(
             caller,
             b"owner",
-            b"test",
+            &synthetic_test_password(),
             expires_later(),
             &nagi_identity_session::IdempotencyKey::new("runtime-login").unwrap(),
         )
@@ -300,7 +314,7 @@ fn actual_account_record_authenticates_a_durable_c1_session_and_logout_revokes_i
         initial_runtime.authenticate_and_login(
             &caller,
             b"unknown-account",
-            b"test",
+            &synthetic_test_password(),
             expires_later(),
             &nagi_identity_session::IdempotencyKey::new("unknown-account").unwrap(),
         ),
@@ -443,6 +457,62 @@ fn restart_ends_the_saved_session_and_reauthentication_persists_user_profile_wit
     assert_eq!(
         current_handle.with_live_session_effect(|| "second session"),
         Ok("second session")
+    );
+}
+
+#[test]
+fn durable_runtime_rejects_a_guarded_effect_at_session_expiry() {
+    let directory = TestDirectory::new();
+    let service_caller = TestServiceCaller::new();
+    let caller = TestInteractiveCaller::new();
+    let (user_id, profile_id) = prepare_persistent_user(&directory, &service_caller, &caller);
+    let mut runtime = runtime(
+        &directory,
+        &service_caller,
+        &caller,
+        test_account(),
+        user_id,
+        profile_id,
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let expires_at = UnixMillis::new(now + 60_000);
+    let session_id = runtime
+        .authenticate_and_login(
+            &caller,
+            b"owner",
+            &synthetic_test_password(),
+            expires_at,
+            &nagi_identity_session::IdempotencyKey::new("runtime-expiry").unwrap(),
+        )
+        .unwrap();
+    let context = runtime.interactive_session(&caller).unwrap();
+    let lease = context.revalidation_handle().unwrap();
+    assert_eq!(lease.session_id(), &session_id);
+    let mut effect_calls = 0;
+    assert_eq!(lease.with_live_session_effect(|| effect_calls += 1), Ok(()));
+    assert_eq!(effect_calls, 1);
+
+    let before_expiry = UnixMillis::new(expires_at.get() - 1);
+    runtime.set_clock_time_for_test(before_expiry).unwrap();
+    assert!(runtime.revalidate(&context).is_ok());
+    assert_eq!(lease.with_live_session_effect(|| effect_calls += 1), Ok(()));
+    assert_eq!(effect_calls, 2);
+
+    runtime.set_clock_time_for_test(expires_at).unwrap();
+    assert_eq!(
+        runtime.revalidate(&context),
+        Err(RuntimeError::Resolution(ResolutionError::Expired))
+    );
+    assert_eq!(
+        lease.with_live_session_effect(|| effect_calls += 1),
+        Err(ResolutionError::Expired)
+    );
+    assert_eq!(
+        effect_calls, 2,
+        "expired Session admitted a protected effect"
     );
 }
 

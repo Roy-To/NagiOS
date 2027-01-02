@@ -5,7 +5,7 @@ use crate::model::IdentitySnapshot;
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+pub(crate) use crate::model::MAX_SNAPSHOT_BYTES;
 
 #[cfg(target_os = "linux")]
 mod linux;

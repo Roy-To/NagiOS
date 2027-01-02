@@ -12,7 +12,8 @@ Output directory: kernel.bzImage, initramfs.cpio, system.raw,
 data-template.raw, build.json (hashes only). The optional E-4 mode also stages
 local-ai-model.raw for an explicitly selected development run. The separate
 Servo mode stages servo-development.raw and signs its descriptor with a
-dedicated throwaway key.
+dedicated throwaway key. An explicit M29 test mode can also write a projection
+of key-independent output content while retaining a fresh key per build.
 """
 
 from __future__ import annotations
@@ -83,8 +84,10 @@ SYSTEM_DOMAIN = b"nagi-system-boot-metadata-v1\0"
 SELECTION_DOMAIN = b"nagi-data-selection-v1\0"
 KEY_FILE = Path("release/linux-0.1/public/ed25519.raw")
 DATA_TEMPLATE_BYTES = 128 * 1024 * 1024
+REPRO_TEST_EXT4_HASH_SEED = "c11970ee-60e2-4a06-81fb-eb50572333c9"
 SERVO_KEY_ENV = "NAGI_LINUX_DEVELOPMENT_SERVO_PUBLIC_KEY_HEX"
 SERVO_MEDIA_MARKERS = (b"NAGI_DEV_SERVO_MEDIA_VERIFIED", b"NAGI_DEV_SERVO_MEDIA_UNAVAILABLE")
+M29_PID1_KEY_PLACEHOLDER = hashlib.sha256(b"Nagi M29 PID 1 public-key placeholder v1\0").digest()
 
 
 def run(argv, **kwargs) -> subprocess.CompletedProcess:
@@ -93,6 +96,18 @@ def run(argv, **kwargs) -> subprocess.CompletedProcess:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _replace_m29_pid1_key_placeholder(image: bytes, public_key: bytes) -> tuple[bytes, int]:
+    if len(public_key) != 32 or public_key == M29_PID1_KEY_PLACEHOLDER:
+        raise ValueError("M29 PID 1 test key must be a distinct 32-byte public key")
+    occurrences = image.count(M29_PID1_KEY_PLACEHOLDER)
+    if occurrences == 0:
+        raise RuntimeError("M29 PID 1 key placeholder is missing from the linked ELF")
+    replaced = image.replace(M29_PID1_KEY_PLACEHOLDER, public_key)
+    if M29_PID1_KEY_PLACEHOLDER in replaced or replaced.count(public_key) != occurrences:
+        raise RuntimeError("M29 PID 1 key placeholder replacement was not exact")
+    return replaced, occurrences
 
 
 class Signer:
@@ -169,7 +184,7 @@ def build_executables(
     local_ai_media: bool = False, home_search_acceptance: bool = False,
     reuse_builtin_apps: bool = False, reuse_boot_identity: bool = False,
     development_ab_identity: bool = False, servo_public_key: bytes | None = None,
-    files_identity_probe: bool = False,
+    cargo_target_dir: Path | None = None, files_identity_probe: bool = False,
 ) -> dict[str, Path]:
     if files_identity_probe and (
         include_home or include_terminal or sdk_sample or notification_reboot
@@ -210,7 +225,8 @@ def build_executables(
     libdir = run(["rustc", f"+{TOOLCHAIN}", "--print", "target-libdir", "--target", TARGET],
                  capture_output=True, text=True).stdout.strip()
     base = {key: value for key, value in os.environ.items() if "RUSTFLAGS" not in key}
-    base["CARGO_TARGET_DIR"] = str(work / "target")
+    target_dir = cargo_target_dir if cargo_target_dir is not None else work / "target"
+    base["CARGO_TARGET_DIR"] = str(target_dir)
     base["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = (
         f"{sysroot}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld")
     # Static non-PIE ELFs (ET_EXEC), as PID 1 requires. The no_std Identity and
@@ -253,8 +269,8 @@ def build_executables(
     if development_ab_identity:
         cfgs.extend(("--cfg", "nagi_dev_ab_identity"))
     if include_home:
-        features += ",linux-home-app"
-        cfgs.extend(("--cfg", "nagi_dev_home_input_acceptance"))
+        # The same features as the release PID 1. Home is where notices appear.
+        features += ",linux-home-app,linux-notification-owner"
     if home_search_acceptance:
         cfgs.extend(("--cfg", "nagi_dev_home_search_acceptance"))
     if local_ai_media:
@@ -267,8 +283,6 @@ def build_executables(
     if include_terminal:
         features += ",linux-terminal-app"
         cfgs.extend(("--cfg", "nagi_dev_terminal_input_acceptance"))
-    if notification_reboot or home_notification_display:
-        features += ",linux-notification-owner"
     if notification_reboot:
         cfgs.extend(("--cfg", "nagi_dev_notification_reboot"))
     if home_focus_witness:
@@ -359,21 +373,129 @@ class DataFixture:
     signed_selection: bytes
 
 
-def prepare_data_fixture(template: Path, signer: Signer, reuse: DataFixture | None) -> DataFixture:
+def prepare_data_fixture(template: Path, signer: Signer, reuse: DataFixture | None, *,
+                         test_filesystem_uuid: str | None = None,
+                         test_e2fs_time: int | None = None) -> DataFixture:
+    if (test_filesystem_uuid is None) != (test_e2fs_time is None):
+        raise ValueError("test-only Data UUID and e2fs time must be supplied together")
+    if test_e2fs_time is not None and test_e2fs_time < 0:
+        raise ValueError("test-only e2fs time must be nonnegative")
     if reuse is not None:
+        if test_filesystem_uuid is not None or test_e2fs_time is not None:
+            raise ValueError("test-only Data inputs cannot be combined with a reused fixture")
         shutil.copyfile(reuse.template, template)
         return DataFixture(template, reuse.signed_selection)
-    data_uuid = str(uuid.uuid4())
+    data_uuid = str(uuid.uuid4()) if test_filesystem_uuid is None else str(
+        uuid.UUID(test_filesystem_uuid)
+    )
     with template.open("xb") as stream:
         stream.truncate(DATA_TEMPLATE_BYTES)
-    run(["mke2fs", "-q", "-t", "ext4", "-U", data_uuid, template])
+    e2fs_env = None
+    if test_e2fs_time is not None:
+        e2fs_env = dict(os.environ, E2FSPROGS_FAKE_TIME=str(test_e2fs_time), LC_ALL="C")
+    command = ["mke2fs", "-q", "-t", "ext4", "-U", data_uuid]
+    if test_e2fs_time is not None:
+        command += ["-E", f"lazy_itable_init=0,lazy_journal_init=0,hash_seed={REPRO_TEST_EXT4_HASH_SEED}"]
+    run([*command, template], env=e2fs_env)
     for directory in ("accounts", "snapshots"):
-        run(["debugfs", "-w", "-R", f"mkdir {directory}", template], stderr=subprocess.DEVNULL)
+        run(["debugfs", "-w", "-R", f"mkdir {directory}", template],
+            env=e2fs_env, stderr=subprocess.DEVNULL)
         run(["debugfs", "-w", "-R", f"set_inode_field {directory} mode 040700", template],
-            stderr=subprocess.DEVNULL)
+            env=e2fs_env, stderr=subprocess.DEVNULL)
     selection = (b"nagi-data-selection 1\nmode=identity\nfilesystem-uuid=" + data_uuid.encode()
                  + b"\naccounts=accounts\nsnapshots=snapshots\n")
     return DataFixture(template, selection + signer.sign(SELECTION_DOMAIN + selection))
+
+
+def unsigned_initramfs_projection(
+    records: list[tuple[str, list[int], bytes]], public_key: bytes,
+) -> list[dict]:
+    """Describe output CPIO entries whose payloads do not depend on signing keys."""
+    signing_entries = {
+        "catalog.bin", "nagi-data-selection.signed", "nagi-system-boot-metadata.signed",
+    }
+    projected = []
+    for name, fields, payload in records:
+        if (name in signing_entries or name == "TRAILER!!!"
+                or name.startswith("package-store/")):
+            continue
+        (inode, mode, uid, gid, nlink, mtime, size, devmajor, devminor,
+         rdevmajor, rdevminor, namesize, check) = fields
+        if len(payload) != size:
+            raise RuntimeError(f"CPIO projection payload size mismatch for {name}")
+        key_occurrences = 0
+        projected_payload = payload
+        if name == "init":
+            key_occurrences = payload.count(public_key)
+            if len(public_key) != 32 or key_occurrences == 0:
+                raise RuntimeError("PID 1 does not contain the active test public key")
+            projected_payload = payload.replace(public_key, bytes(len(public_key)))
+        entry = {
+            "inode": inode,
+            "name": name,
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+            "nlink": nlink,
+            "mtime": mtime,
+            "size": size,
+            "devmajor": devmajor,
+            "devminor": devminor,
+            "rdevmajor": rdevmajor,
+            "rdevminor": rdevminor,
+            "namesize": namesize,
+            "check": check,
+            "sha256": sha256(projected_payload),
+        }
+        if name == "init":
+            entry["public_key_occurrences_zeroed"] = key_occurrences
+        projected.append(entry)
+    return projected
+
+
+def unsigned_output_projection(repo: Path, assets: Path, work: Path, output: Path,
+                               built: dict[str, Path],
+                               records: list[tuple[str, list[int], bytes]], *,
+                               public_key: bytes,
+                               data: DataFixture,
+                               source_commit: str, test_filesystem_uuid: str,
+                               test_e2fs_time: int) -> dict:
+    """Return the M29 projection, excluding every signature/key-dependent payload.
+
+    Raw System, signed package-store entries, catalog and boot metadata are
+    deliberately excluded. Their unsigned XAPP preimages, executables,
+    manifests and CPIO payloads are included below.
+    """
+    package_regions = {}
+    for name, manifest, *_ in APPS:
+        manifest_path = work / "org.nagi.files.manifest" if manifest is None else repo / manifest
+        package_regions[name] = {
+            "manifest_sha256": sha256(manifest_path.read_bytes()),
+            "unsigned_xapp_preimage_sha256": sha256((work / f"{name}.region").read_bytes()),
+            "executable_sha256": sha256(built[name].read_bytes()),
+        }
+    if len(data.signed_selection) < 64:
+        raise RuntimeError("signed Data selection is shorter than its Ed25519 signature")
+    return {
+        "schema": "nagi-main-image-unsigned-projection-v1",
+        "source_commit": source_commit,
+        "toolchain": TOOLCHAIN,
+        "target": TARGET,
+        "test_inputs": {
+            "data_filesystem_uuid": str(uuid.UUID(test_filesystem_uuid)),
+            "e2fsprogs_fake_time": test_e2fs_time,
+            "ext4_hash_seed": REPRO_TEST_EXT4_HASH_SEED,
+        },
+        "kernel_bzimage_sha256": sha256((assets / "kernel.bzImage").read_bytes()),
+        "identity": {
+            "unsigned_xapp_preimage_sha256": sha256((work / "identity.xapp.region").read_bytes()),
+            "executable_sha256": sha256(built[IDENTITY_EXECUTABLE].read_bytes()),
+        },
+        "packages": package_regions,
+        "initramfs_unsigned_entries": unsigned_initramfs_projection(records, public_key),
+        "data_selection_preimage_sha256": sha256(data.signed_selection[:-64]),
+        "data_template_sha256": sha256_file(output / "data-template.raw"),
+    }
 
 
 def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: bool = False,
@@ -389,7 +511,16 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
           shared_identity: BootIdentityFixture | None = None,
           trial_identity_generation: int | None = None,
           servo_media: Path | None = None, servo_receipt_sha256: str | None = None,
+          unsigned_projection_output: Path | None = None,
+          test_data_filesystem_uuid: str | None = None,
+          test_e2fs_time: int | None = None,
+          cargo_target_dir: Path | None = None,
           files_identity_probe: bool = False) -> DataFixture:
+    projection_options = (unsigned_projection_output, test_data_filesystem_uuid, test_e2fs_time)
+    if any(value is not None for value in projection_options) and not all(
+        value is not None for value in projection_options
+    ):
+        raise ValueError("the unsigned projection needs an output, fixed test UUID, and fixed test time")
     if files_identity_probe and (
         include_home or include_terminal or sdk_sample or notification_reboot
         or home_notification_display or package_bootstrap_interrupt
@@ -398,6 +529,14 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         or shared_identity is not None or trial_identity_generation is not None
     ):
         raise ValueError("the Files identity probe requires a separate base development image")
+    if unsigned_projection_output is not None and (
+        include_home or notification_reboot or home_notification_display or home_focus_witness
+        or package_bootstrap_interrupt or include_terminal or sdk_sample or optional_child_failure
+        or local_ai_media is not None or home_search_acceptance or shared_signer is not None
+        or data_fixture is not None or shared_apps is not None or shared_identity is not None
+        or trial_identity_generation is not None or servo_media is not None or files_identity_probe
+    ):
+        raise ValueError("the unsigned projection is limited to the standard base image")
     if (servo_media is None) != (servo_receipt_sha256 is None):
         raise ValueError("Servo media and its receipt SHA-256 must be supplied together")
     if servo_receipt_sha256 is not None and (
@@ -473,24 +612,49 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         key_path.write_bytes(signer.public)
         public = work / "test-public.raw"
         public.write_bytes(signer.public)
-        built = build_executables(repo, work, public, include_home=include_home,
-                                  notification_reboot=notification_reboot,
-                                  home_notification_display=home_notification_display,
-                                  home_focus_witness=home_focus_witness,
-                                  package_bootstrap_interrupt=package_bootstrap_interrupt,
-                                  include_terminal=include_terminal, sdk_sample=sdk_sample,
-                                  optional_child_failure=optional_child_failure,
-                                  local_ai_media=local_ai_media is not None,
-                                  home_search_acceptance=home_search_acceptance,
-                                  reuse_builtin_apps=shared_apps is not None,
-                                  reuse_boot_identity=shared_identity is not None,
-                                  development_ab_identity=trial_identity_generation is not None,
-                                  servo_public_key=servo_signer.public if servo_signer else None,
-                                  files_identity_probe=files_identity_probe)
-        tool_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
+        build_target = (cargo_target_dir if cargo_target_dir is not None else work / "target").resolve()
+        build_public = public
+        if unsigned_projection_output is not None:
+            if cargo_target_dir is None:
+                raise ValueError("the M29 projection requires a shared Cargo target directory")
+            build_target.mkdir(parents=True, exist_ok=True)
+            build_public = build_target / "m29-pid1-compile-public.raw"
+            build_public.write_bytes(M29_PID1_KEY_PLACEHOLDER)
+            key_path.write_bytes(M29_PID1_KEY_PLACEHOLDER)
+        executable_options = {}
+        if cargo_target_dir is not None:
+            executable_options["cargo_target_dir"] = build_target
+        try:
+            built = build_executables(repo, work, build_public, include_home=include_home,
+                                      notification_reboot=notification_reboot,
+                                      home_notification_display=home_notification_display,
+                                      home_focus_witness=home_focus_witness,
+                                      package_bootstrap_interrupt=package_bootstrap_interrupt,
+                                      include_terminal=include_terminal, sdk_sample=sdk_sample,
+                                      optional_child_failure=optional_child_failure,
+                                      local_ai_media=local_ai_media is not None,
+                                      home_search_acceptance=home_search_acceptance,
+                                      reuse_builtin_apps=shared_apps is not None,
+                                      reuse_boot_identity=shared_identity is not None,
+                                      development_ab_identity=trial_identity_generation is not None,
+                                      servo_public_key=servo_signer.public if servo_signer else None,
+                                      files_identity_probe=files_identity_probe,
+                                      **executable_options)
+        finally:
+            if unsigned_projection_output is not None:
+                key_path.write_bytes(signer.public)
+        if unsigned_projection_output is not None:
+            patched_init = work / "m29-init-test-key.elf"
+            shutil.copy2(built["init"], patched_init)
+            patched_bytes, _ = _replace_m29_pid1_key_placeholder(
+                patched_init.read_bytes(), signer.public,
+            )
+            patched_init.write_bytes(patched_bytes)
+            built["init"] = patched_init
+        tool_env = dict(os.environ, CARGO_TARGET_DIR=str(build_target))
         run(["cargo", f"+{TOOLCHAIN}", "build", "--locked", "--release", "--manifest-path",
              repo / "tools/linux-boot/main-boot-image/Cargo.toml"], env=tool_env)
-        tool = work / "target/release/nagi-main-boot-image"
+        tool = build_target / "release/nagi-main-boot-image"
 
         staging = work / "system"
         staging.mkdir(mode=0o755)
@@ -559,7 +723,12 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
             )
         metadata += signer.sign(SYSTEM_DOMAIN + metadata)
 
-        data = prepare_data_fixture(output / "data-template.raw", signer, data_fixture)
+        data_options = {}
+        if test_data_filesystem_uuid is not None:
+            data_options["test_filesystem_uuid"] = test_data_filesystem_uuid
+            data_options["test_e2fs_time"] = test_e2fs_time
+        data = prepare_data_fixture(output / "data-template.raw", signer, data_fixture,
+                                    **data_options)
     finally:
         try:
             key_path.write_bytes(original_key)
@@ -626,6 +795,26 @@ def build(repo: Path, assets: Path, work: Path, output: Path, *, include_home: b
         if PACKAGE_LOGIN_WITNESS.encode("ascii") in init_bytes:
             record["package_login_witness"] = True
     (output / "build.json").write_text(json.dumps(record, indent=2) + "\n")
+    if unsigned_projection_output is not None:
+        projection_names = {
+            name for name, _, _ in files
+            if name not in {
+                "catalog.bin", "nagi-data-selection.signed", "nagi-system-boot-metadata.signed",
+            }
+            and not name.startswith("package-store/")
+        }
+        _, projection_records = _parse_newc_records(
+            (output / "initramfs.cpio").read_bytes(), retain_payloads=projection_names,
+        )
+        projection = unsigned_output_projection(
+            repo, assets, work, output, built, projection_records, data=data,
+            public_key=signer.public,
+            source_commit=record["source"],
+            test_filesystem_uuid=test_data_filesystem_uuid,
+            test_e2fs_time=test_e2fs_time,
+        )
+        unsigned_projection_output.parent.mkdir(parents=True, exist_ok=True)
+        unsigned_projection_output.write_text(json.dumps(projection, indent=2) + "\n")
     return data
 
 
@@ -663,7 +852,23 @@ def main() -> None:
                         help="stage the pinned Servo media for a separate development image")
     parser.add_argument("--servo-receipt-sha256",
                         help="fixed SHA-256 of the Servo media readback receipt")
+    parser.add_argument("--unsigned-projection-output", type=Path,
+                        help="write the test-only unsigned output projection for the standard base image")
+    parser.add_argument("--test-data-filesystem-uuid",
+                        help="fixed Data UUID for an explicit unsigned-projection test")
+    parser.add_argument("--test-e2fs-time", type=int,
+                        help="fixed e2fsprogs timestamp for an explicit unsigned-projection test")
+    parser.add_argument("--cargo-target-dir", type=Path,
+                        help="reuse this Cargo target directory across equivalent test builds")
     args = parser.parse_args()
+    projection_options = (args.unsigned_projection_output, args.test_data_filesystem_uuid,
+                          args.test_e2fs_time)
+    if any(value is not None for value in projection_options) and not all(
+        value is not None for value in projection_options
+    ):
+        parser.error("the unsigned projection requires its output path, fixed Data UUID, and fixed e2fs time")
+    if args.test_e2fs_time is not None and args.test_e2fs_time < 0:
+        parser.error("--test-e2fs-time must be nonnegative")
     if args.package_bootstrap_interrupt and (args.include_home or args.include_terminal):
         parser.error("--package-bootstrap-interrupt requires the base image")
     if args.notification_reboot and not args.include_home:
@@ -683,6 +888,9 @@ def main() -> None:
           local_ai_media=args.local_ai_media, local_ai_receipt_sha256=args.local_ai_receipt_sha256,
           home_search_acceptance=args.home_search_acceptance,
           servo_media=args.servo_media, servo_receipt_sha256=args.servo_receipt_sha256,
+          unsigned_projection_output=args.unsigned_projection_output,
+          test_data_filesystem_uuid=args.test_data_filesystem_uuid,
+          test_e2fs_time=args.test_e2fs_time, cargo_target_dir=args.cargo_target_dir,
           files_identity_probe=args.files_identity_probe)
 
 

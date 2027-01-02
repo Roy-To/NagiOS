@@ -1,5 +1,7 @@
 # DEC-083 — Nagi Identityを正本とするLinux資格情報との連携
 
+> **2027-01-02 補足:** [DEC-134](DEC-134-0.2-single-user-and-built-in-apps.md)で、0.2 は利用者1人とし、2人目の利用者を作る機能は入れないことにした。利用者どうしのデータの分離は、0.2 では開発用の起動だけで確かめる。本 DEC の分離の方針そのものは変えない。ゲストの扱いは DEC-134 で未確定のまま。
+
 **状態:** CONFIRMED（Nagi独自User／Profile／SessionをIdentityの正本とし、Linux UID／GIDは低レイヤー保護に利用・ログイン等をNagiが管理・Profile単位の分離・AI権限非昇格）／PROVISIONAL（ID対応方式・認証技術・Session lease／失効条件・Linux強制機構・実装版）
 **最終合意日:** 2026-11-16
 **適用範囲:** Nagi OS Foundation Checklist #7「Identity / Session」（検討束B2）。LinuxカーネルとNagi専用ユーザーランドにおけるIdentity／Sessionの製品境界

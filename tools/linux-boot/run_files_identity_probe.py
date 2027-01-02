@@ -5,7 +5,9 @@ The bundle comes from `build_main_image.py --files-identity-probe`. The probe
 runs as org.nagi.files with the product manifest, sandbox and owner channel,
 and sends requests that Files must not get away with. Each launch ends its own
 window only after its channel has ended on a forged caller field, so a later
-launch is evidence of that ending, though not of PID 1's reason for it. See
+launch is evidence of that ending, though not of PID 1's reason for it. Three
+more launches then crash one after another, and Files must stay closed after
+each of them until a key opens it again. See
 docs/architecture/files-identity-probe.md for what this does not cover.
 """
 
@@ -23,7 +25,7 @@ import time
 from pathlib import Path
 
 from main_image_data import DataError, read_data_tree
-from main_image_evidence import evidence
+from main_image_evidence import evidence, identity_lifecycle
 from package_inventory_observation import read_installed_inventory
 from run_main_image_flow import FAILURE_MARKERS, Flow, FlowError, Guest
 
@@ -32,6 +34,12 @@ FILES_ID = "org.nagi.files"
 PREFIX = "idprobe-"
 FINISHED = f"{PREFIX}finished"
 RECORD = re.compile(rf"{PREFIX}([0-3])-refused-([0-9a-f]{{3}})")
+CRASHES = 3  # CRASHES in apps/nagi-files/dev/identity_probe.rs.
+CRASH = re.compile(rf"{PREFIX}crash-([0-9]+)")
+QUIET_SECONDS = 15
+# app_start_line() and app_exit_line() in
+# user/nagi-init/src/linux_service_lifecycle_log.rs.
+APP_LINE = re.compile(r"nagi-init: release app launch=([1-9][0-9]*) (?:(start)|exit=([a-z_]+))")
 # Order of FORGED_CALLER_FIELDS and refused_requests() in
 # apps/nagi-files/dev/identity_probe.rs.
 FORGED_CALLER_FIELDS = ("app_id", "user", "profile", "session")
@@ -46,6 +54,24 @@ REFUSED_REQUESTS = (
     "permanently delete an unknown trash item",
     "open a Home selection that was not handed over",
 )
+
+
+CRASH_CHECKS = (
+    "PID 1 saw each of the crashes in a row as an abnormal exit",
+    f"no app launch in the {QUIET_SECONDS} seconds after each crash",
+    "Files opened and saved again after the crashes",
+    "Identity stayed ready through the crashes",
+)
+
+
+def expected_check_names() -> set[str]:
+    return {
+        *(f"refused: {request}" for request in REFUSED_REQUESTS),
+        *(f"channel ended without an answer after a forged {field}" for field in FORGED_CALLER_FIELDS),
+        "the Files root holds only the probe records",
+        "no probe name outside the Files root",
+        *CRASH_CHECKS,
+    }
 
 
 def probe_paths(data: Path, **options) -> tuple[set[str], set[str], list[str]]:
@@ -81,10 +107,38 @@ def judge(inside: set[str], elsewhere: set[str]) -> dict[str, bool]:
         leftovers = {f"{PREFIX}{launch}-{end}" for end in ("started", "forged", "answered", "after")}
         checks[f"channel ended without an answer after a forged {field}"] = (
             launch in masks and followed and not leftovers & inside)
-    expected = {name for name in inside if RECORD.fullmatch(name)} | {FINISHED}
+    expected = {name for name in inside if RECORD.fullmatch(name)} | {FINISHED} | {
+        f"{PREFIX}crash-{crash}" for crash in range(CRASHES)}
     checks["the Files root holds only the probe records"] = complete and inside == expected
     checks["no probe name outside the Files root"] = not elsewhere
     return checks
+
+
+def app_launches(lines: list[str]) -> tuple[list[int], list[tuple[int, str]]]:
+    """PID 1's own record: every launch it attempted, and how the ended ones ended."""
+    events = [match.groups() for line in lines if (match := APP_LINE.fullmatch(line.strip()))]
+    return ([int(number) for number, start, _ in events if start],
+            [(int(number), end) for number, _, end in events if end])
+
+
+def judge_crashes(inside: set[str], lines: list[str], unprompted: bool) -> dict[str, bool]:
+    """`lines` is the serial log of the whole boot, `unprompted` whether PID 1
+    started an app in a quiet time. The last launch is still open at the end."""
+    starts, exits = app_launches(lines)
+    ends = [end for _, end in exits]
+    ended = len(FORGED_CALLER_FIELDS) + CRASHES
+    recorded = {int(match[1]) for name in inside if (match := CRASH.fullmatch(name))}
+    in_turn = (len(starts) == ended + 1 and starts == list(range(starts[0], starts[0] + ended + 1))
+               and [number for number, _ in exits] == starts[:-1])
+    crashed = (recorded == set(range(CRASHES)) and len(ends) == ended
+               and ends[-CRASHES:] == ["crashed"] * CRASHES and "crashed" not in ends[:-CRASHES])
+    identity = identity_lifecycle("".join(f"{line}\n" for line in lines))
+    return dict(zip(CRASH_CHECKS, (
+        crashed,
+        in_turn and not unprompted,
+        crashed and FINISHED in inside,
+        crashed and identity == {"ready": True, "terminal": None},
+    ), strict=True))
 
 
 def require_one_running_pid1(lines: list[str]) -> None:
@@ -110,17 +164,31 @@ def wait_for_name(data: Path, wanted, timeout: float) -> bool:
         time.sleep(1.0)
 
 
+def wait_for_exit(guest: Guest, ended: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while len(app_launches(guest.lines())[1]) < ended:
+        if time.monotonic() >= deadline:
+            raise FlowError(f"PID 1 did not report the end of Files launch {ended}")
+        time.sleep(0.2)
+
+
 def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float = 30.0,
-                  leave: float = 4.0) -> None:
-    """Open Files until every launch has left its record.
+                  quiet: float = QUIET_SECONDS) -> bool:
+    """Open Files until every launch has left its record. True if PID 1 started
+    an app in the `quiet` seconds after it reaped a crash, with no key pressed.
+    PID 1's start lines decide this, so an unreadable Data copy cannot hide one.
 
     Return pressed while the previous window is still open does nothing there:
     the list in that window is empty.
     """
-    for launch in range(len(FORGED_CALLER_FIELDS) + 1):
+    forged = len(FORGED_CALLER_FIELDS)
+    for launch in range(forged + CRASHES + 1):
         def recorded(name: str, launch: int = launch) -> bool:
-            record = RECORD.fullmatch(name)
-            return name == FINISHED or (record is not None and int(record[1]) >= launch)
+            if record := RECORD.fullmatch(name):
+                return int(record[1]) >= launch
+            if crash := CRASH.fullmatch(name):
+                return forged + int(crash[1]) >= launch
+            return name == FINISHED
 
         for _ in range(attempts):
             guest.keys("ret")
@@ -128,8 +196,15 @@ def launch_probes(guest: Guest, data: Path, *, attempts: int = 3, timeout: float
                 break
         else:
             raise FlowError(f"Files launch {launch + 1} left no probe record")
-        time.sleep(leave)  # The probe keeps its window for two seconds.
+        if launch == forged + CRASHES:
+            break  # This one stays open.
+        wait_for_exit(guest, launch + 1, timeout)
+        if launch >= forged:
+            time.sleep(quiet)
+            if len(app_launches(guest.lines())[0]) != launch + 1:
+                return True
         guest.pause()
+    return False
 
 
 def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool: Path) -> dict:
@@ -149,7 +224,7 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool
             for _ in ("calendar", "files"):  # Notes has the focus first.
                 guest.keys("tab")
                 guest.pause()
-            launch_probes(guest, data)
+            unprompted = launch_probes(guest, data)
         except BaseException as primary:
             try:
                 guest.stop()
@@ -158,9 +233,11 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool
             raise
         if not guest.stop():
             raise ValueError("QEMU did not confirm a clean quit")
-        require_one_running_pid1(guest.lines())
+        lines = guest.lines()
+        require_one_running_pid1(lines)
         installed = read_installed_inventory(
-            data, bundle / "system.raw", public_key, receipt_tool, expected_data_identity=before,
+            data, bundle / "system.raw", public_key, receipt_tool, lines,
+            expected_data_identity=before,
         )[FILES_ID]
         inside, elsewhere, fixed = probe_paths(data, expected_identity=before)
         if fixed:
@@ -170,7 +247,7 @@ def run(bundle: Path, scratch: Path, source: str, public_key: Path, receipt_tool
     # read_installed_inventory has matched this entry to the built ELF.
     if installed["executable_sha256"] != build["system_packages"]["files.xapp"]["executable_sha256"]:
         raise ValueError("the installed Files executable is not the built probe")
-    checks = judge(inside, elsewhere)
+    checks = judge(inside, elsewhere) | judge_crashes(inside, lines, unprompted)
     return {
         **identity, "scope": SCOPE, "passed": all(checks.values()), "release_accepted": False,
         "boot_media": media, "boot_count": 1, "installed_files": installed, "checks": checks,
