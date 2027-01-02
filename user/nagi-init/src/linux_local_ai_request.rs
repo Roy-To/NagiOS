@@ -14,7 +14,9 @@ use nagi_identity_session::{
     LocalAiAdmissionError, LocalAiRequestSession, SessionLeaseRevalidationHandle,
 };
 use nagi_local_ai_channel::Failure;
+use nagi_model::MemoryAdmissionAccount;
 
+use super::linux_local_ai_memory::{with_admission, GuestMemory, PROVISIONAL_MINIMUM_BYTES};
 use super::linux_local_ai_session_check;
 use super::linux_local_ai_worker::{LaunchFailure, LocalAiWorker};
 use super::linux_mount_prerequisites::development_model::{
@@ -256,26 +258,29 @@ fn execute(session: &Session, mount: &Arc<DevelopmentModelMount>, home_launch: u
         if stopped() {
             return Err(deadline.stop_stage("media_revalidation_deadline"));
         }
-        let worker = LocalAiWorker::launch(
-            job.attempt,
-            home_launch,
-            &job.binding,
-            session,
-            media,
-            || cancelled() || expired(),
-        )
-        .map_err(|failure| match failure {
-            LaunchFailure::Session => deadline.stop_stage("worker_launch_deadline"),
-            _ => failure.stage(),
-        })?;
-        let text = worker
-            .generate(job.prompt, job.deadline, session_stopped)
-            .map_err(|(failure, checkpoint)| {
-                if matches!(failure, Failure::EngineExited | Failure::Deadline) {
-                    worker_checkpoint = Some(checkpoint);
-                }
-                exchange_failure_stage(failure)
+        let memory = MemoryAdmissionAccount::new(GuestMemory, 0);
+        let text = with_admission(&memory, PROVISIONAL_MINIMUM_BYTES, || {
+            let worker = LocalAiWorker::launch(
+                job.attempt,
+                home_launch,
+                &job.binding,
+                session,
+                media,
+                || cancelled() || expired(),
+            )
+            .map_err(|failure| match failure {
+                LaunchFailure::Session => deadline.stop_stage("worker_launch_deadline"),
+                _ => failure.stage(),
             })?;
+            worker
+                .generate(job.prompt, job.deadline, session_stopped)
+                .map_err(|(failure, checkpoint)| {
+                    if matches!(failure, Failure::EngineExited | Failure::Deadline) {
+                        worker_checkpoint = Some(checkpoint);
+                    }
+                    exchange_failure_stage(failure)
+                })
+        })?;
         if text.trim().is_empty()
             || text
                 .chars()
