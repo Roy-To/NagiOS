@@ -299,7 +299,10 @@ mod tests {
         assert!(settings.watch.is_none());
         assert!(settings.home_settings.is_none());
 
-        settings.refresh(|| Some(Stored(Ok(None))), || None, |_| Ok(()));
+        let refreshed = encode_replacement(None, CURRENT.locale, CURRENT.theme)
+            .unwrap()
+            .1;
+        settings.refresh(|| Some(Stored(Ok(Some(refreshed)))), || None, |_| Ok(()));
         assert!(settings.watch.is_some());
         let restarted_view =
             refresh_subscriber(settings.watch.as_mut().unwrap(), settings.home_settings).unwrap();
