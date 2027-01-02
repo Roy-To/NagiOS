@@ -24,8 +24,8 @@ use crate::{
 use super::{
     decode_kind, encode_kind, hex_decode, hex_encode, is_internal_component, map_destination_error,
     map_io_error, next_trash_id, report_trash_recovery, restore_readback, system_time_seconds,
-    valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR, MAX_METADATA_INDEX_BYTES,
-    TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
+    tags_on_device, valid_trash_name, StoredTrash, INDEX_FILE, INTERNAL_DIR,
+    MAX_METADATA_INDEX_BYTES, TAG_INDEX_FILE, TEMP_INDEX_FILE, TEMP_TAG_INDEX_FILE, TRASH_DIR,
 };
 
 /// Owner scope that carries the actual C1 lease handle bound to that root.
@@ -1573,7 +1573,10 @@ fn load_tags_index(
     let Some(contents) = read_index_text(root, &internal_path(TAG_INDEX_FILE))? else {
         return Ok(BTreeMap::new());
     };
-    parse_tags_index(&contents)
+    let volume = root
+        .metadata(Path::new(INTERNAL_DIR))
+        .map_err(map_io_error)?;
+    Ok(tags_on_device(parse_tags_index(&contents)?, volume.device))
 }
 
 fn parse_tags_index(contents: &str) -> Result<BTreeMap<ResourceId, Vec<String>>, FilesError> {
@@ -3684,6 +3687,9 @@ mod tests {
     #[test]
     #[ignore = "requires root to create a Linux C1 Files owner fixture"]
     fn owner_scoped_reopen_requires_a_fresh_confirmation_before_permanent_delete() {
+        // CI runs the privileged tests by name, and this is the one on reopening.
+        owner_scoped_tags_survive_a_new_device_number_and_stay_editable();
+
         use crate::{Actor, CapabilityRight};
 
         let location = Location::parse("confirm.txt").unwrap();
@@ -3822,6 +3828,46 @@ mod tests {
                         );
                         let provider = OwnerScopedView::new(root, &recovery_reported);
                         assert_eq!(provider.metadata(&item).unwrap().tags, ["original"]);
+                    })
+                    .unwrap();
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root to create a Linux C1 Files owner fixture"]
+    fn owner_scoped_tags_survive_a_new_device_number_and_stay_editable() {
+        with_owner_scoped_root(
+            |_, root| {
+                root.create_directory(Path::new(INTERNAL_DIR))?;
+                let mut saved = BTreeMap::new();
+                for name in ["first", "second"] {
+                    root.create_file_new(Path::new(name), b"body")?;
+                    let id = resource_id(root.metadata(Path::new(name))?);
+                    let earlier_boot = ResourceId(id.0 ^ (1 << 64));
+                    saved.insert(earlier_boot, vec!["before".to_owned()]);
+                }
+                let index = encode_tags_index(&saved).unwrap();
+                root.create_file_new(&internal_path(TAG_INDEX_FILE), index.as_bytes())?;
+                Ok(())
+            },
+            |files_root| {
+                let [first, second] =
+                    ["first", "second"].map(|name| Location::parse(name).unwrap());
+                let recovery_reported = Cell::new(false);
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert_eq!(provider.metadata(&first).unwrap().tags, ["before"]);
+                        assert_eq!(provider.metadata(&second).unwrap().tags, ["before"]);
+                        provider.set_tags(&first, &[]).unwrap();
+                    })
+                    .unwrap();
+                files_root
+                    .with_active_root(|root| {
+                        let provider = OwnerScopedView::new(root, &recovery_reported);
+                        assert!(provider.metadata(&first).unwrap().tags.is_empty());
+                        assert_eq!(provider.metadata(&second).unwrap().tags, ["before"]);
                     })
                     .unwrap();
             },

@@ -2108,7 +2108,8 @@ mod save_crash_tests {
         fs::create_dir(&internal).unwrap();
         let index_path = internal.join(TAG_INDEX_FILE);
         let mut original = String::new();
-        let mut id = 1u128 << 120;
+        // Inodes that no fixture file has.
+        let mut id = 1u128 << 63;
         while original.len() < MAX_METADATA_INDEX_BYTES - 64 {
             writeln!(original, "{id:032x}\t6f6c64").unwrap();
             id += 1;
@@ -2154,8 +2155,8 @@ mod save_crash_tests {
         fs::write(internal.join(TAG_INDEX_FILE), b"1\t616263\r\n2\t646566").unwrap();
         let internal = Dir::open_ambient_dir(&internal, cap_std::ambient_authority()).unwrap();
         let (index, _) = load_tags_index(&internal).unwrap();
-        assert_eq!(index.get(&ResourceId(1)).unwrap(), &["abc"]);
-        assert_eq!(index.get(&ResourceId(2)).unwrap(), &["def"]);
+        let tags = index.values().collect::<Vec<_>>();
+        assert_eq!(tags, [&["abc"], &["def"]]);
     }
 
     #[test]
@@ -2173,6 +2174,73 @@ mod save_crash_tests {
         );
         let reopened = SandboxProvider::new(temp.path()).unwrap();
         assert_eq!(reopened.metadata(&location).unwrap().tags, tags);
+    }
+
+    /// The tag index as a boot that numbered the volume `device` saved it.
+    #[cfg(unix)]
+    fn renumber_saved_tags(path: &Path, device: u64) -> String {
+        let renumbered = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|row| format!("{device:016x}{}\n", &row[16..]))
+            .collect::<String>();
+        fs::write(path, &renumbered).unwrap();
+        renumbered
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_tags_survive_a_new_device_number_and_stay_editable() {
+        let temp = TempSandbox::new();
+        let locations = ["first", "second"].map(|name| {
+            fs::write(temp.path().join(name), name).unwrap();
+            Location::parse(name).unwrap()
+        });
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for location in &locations {
+            provider.set_tags(location, &["before".into()]).unwrap();
+        }
+        let device = (provider.metadata(&locations[0]).unwrap().id.0 >> 64) as u64;
+        drop(provider);
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        let saved = renumber_saved_tags(&index, device.wrapping_add(1));
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        for location in &locations {
+            assert_eq!(reopened.metadata(location).unwrap().tags, ["before"]);
+        }
+        // Reading alone does not rewrite the saved index.
+        assert_eq!(fs::read_to_string(&index).unwrap(), saved);
+
+        // Removing one tag removes the earlier boot's row with it.
+        reopened.set_tags(&locations[0], &[]).unwrap();
+        renumber_saved_tags(&index, device.wrapping_add(2));
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        assert!(reopened.metadata(&locations[0]).unwrap().tags.is_empty());
+        assert_eq!(reopened.metadata(&locations[1]).unwrap().tags, ["before"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tags_saved_under_the_current_device_number_win_over_earlier_ones() {
+        let temp = TempSandbox::new();
+        fs::write(temp.path().join("item"), b"item").unwrap();
+        let location = Location::parse("item").unwrap();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        let entry = provider.set_tags(&location, &["now".into()]).unwrap();
+        drop(provider);
+        let index = temp.path().join(INTERNAL_DIR).join(TAG_INDEX_FILE);
+        let current = fs::read_to_string(&index).unwrap();
+        // An earlier version left one row for each device number.
+        for device in [0, u64::MAX] {
+            let earlier = ResourceId((u128::from(device) << 64) | u128::from(entry.id.0 as u64));
+            let row = format!("{earlier}\t{}\n", hex_encode(b"earlier"));
+            for rows in [format!("{row}{current}"), format!("{current}{row}")] {
+                fs::write(&index, rows).unwrap();
+                let reopened = SandboxProvider::new(temp.path()).unwrap();
+                assert_eq!(reopened.metadata(&location).unwrap().tags, ["now"]);
+            }
+        }
     }
 
     #[test]
@@ -2806,7 +2874,33 @@ fn load_tags_index(internal: &Dir) -> Result<(TagsIndex, IndexMode), FilesError>
             return Err(FilesError::new(FilesErrorKind::CorruptMetadata));
         }
     }
+    #[cfg(unix)]
+    let tags_by_id = tags_on_device(
+        tags_by_id,
+        internal.dir_metadata().map_err(map_io_error)?.dev(),
+    );
     Ok((tags_by_id, index_mode(&contents)))
+}
+
+/// Saved tags under the number this boot gave the volume that holds them.
+///
+/// A `ResourceId` starts with the device number, which another disk or kernel
+/// can change while the inodes stay. The index and the files it describes are
+/// on one volume, so only the inode tells whose tags a row holds. Where earlier
+/// boots left several rows for one inode, the row of the current number wins,
+/// and otherwise the first.
+#[cfg(unix)]
+fn tags_on_device(saved: TagsIndex, device: u64) -> TagsIndex {
+    let mut tags = TagsIndex::new();
+    for (id, values) in saved {
+        let current = ResourceId((u128::from(device) << 64) | u128::from(id.0 as u64));
+        if current == id {
+            tags.insert(current, values);
+        } else {
+            tags.entry(current).or_insert(values);
+        }
+    }
+    tags
 }
 
 /// A path-based resource ID is insufficient to prove that two Windows file
