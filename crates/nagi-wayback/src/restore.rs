@@ -226,85 +226,117 @@ fn resolve_snapshot_inner<S: SnapshotStore>(
         boundary.check_reusable(snapshot_id, expectation)?;
         return Ok(boundary.clone());
     }
-    if !dependencies.resolving.insert(snapshot_id.clone()) {
-        return Err(PlanBlocker::SnapshotDependencyCycle {
-            snapshot_id: snapshot_id.clone(),
-        });
-    }
-    dependencies.required.insert(snapshot_id.clone());
-    let result = (|| {
-        let manifest = match snapshot_store.get_manifest(snapshot_id) {
+    // Walk parent links iteratively. Snapshot manifests can be persisted for
+    // long periods and their parent chain is input data, so recursive descent
+    // lets a sufficiently deep but valid chain exhaust the process stack.
+    let mut path = Vec::new();
+    let mut resolving = Vec::new();
+    let mut current_id = snapshot_id.clone();
+    let mut allowed_scopes = expectation.scopes.to_vec();
+    let walk_result = (|| loop {
+        if let Some(boundary) = dependencies.resolved.get(&current_id) {
+            boundary.check_reusable(
+                &current_id,
+                SnapshotExpectation {
+                    scopes: &allowed_scopes,
+                    ..expectation
+                },
+            )?;
+            break Ok(Some(boundary.clone()));
+        }
+        if !dependencies.resolving.insert(current_id.clone()) {
+            return Err(PlanBlocker::SnapshotDependencyCycle {
+                snapshot_id: current_id.clone(),
+            });
+        }
+        resolving.push(current_id.clone());
+        dependencies.required.insert(current_id.clone());
+        let manifest = match snapshot_store.get_manifest(&current_id) {
             Ok(Some(manifest)) => manifest,
             Ok(None) => {
                 return Err(PlanBlocker::MissingSnapshot {
-                    snapshot_id: snapshot_id.clone(),
+                    snapshot_id: current_id.clone(),
                 });
             }
             Err(_) => {
                 return Err(PlanBlocker::SnapshotBackendUnavailable {
-                    snapshot_id: snapshot_id.clone(),
+                    snapshot_id: current_id.clone(),
                 });
             }
         };
+        if &manifest.id != &current_id {
+            return Err(PlanBlocker::InvalidSnapshotManifest {
+                snapshot_id: current_id.clone(),
+                reason: "manifest id does not match requested id".into(),
+            });
+        }
         if let Err(error) = manifest.validate() {
             return Err(PlanBlocker::InvalidSnapshotManifest {
-                snapshot_id: snapshot_id.clone(),
+                snapshot_id: current_id.clone(),
                 reason: error.to_string(),
             });
         }
-        if !expectation.scopes.contains(&manifest.scope) {
+        if !allowed_scopes.contains(&manifest.scope) {
             return Err(PlanBlocker::SnapshotScopeMismatch {
-                snapshot_id: snapshot_id.clone(),
+                snapshot_id: current_id.clone(),
             });
         }
         if let Some(expected) = expectation.compatibility {
             if manifest.compatibility_version != expected {
                 return Err(PlanBlocker::CompatibilityMismatch {
-                    snapshot_id: snapshot_id.clone(),
+                    snapshot_id: current_id.clone(),
                     expected: expected.to_owned(),
                     actual: manifest.compatibility_version,
                 });
             }
         }
-        let mut boundary = SnapshotBoundary {
-            id: snapshot_id.clone(),
+        let boundary = SnapshotBoundary {
+            id: current_id,
             sequence: manifest.source_ledger_boundary.sequence,
             scope: manifest.scope.clone(),
         };
         boundary.check_before_action(expectation)?;
-        if let Some(parent_snapshot) = &manifest.parent_snapshot {
-            let parent_boundary = resolve_snapshot_inner(
-                snapshot_store,
-                parent_snapshot,
-                SnapshotExpectation {
-                    scopes: std::slice::from_ref(&manifest.scope),
-                    ..expectation
-                },
-                steps,
-                dependencies,
-            )?;
-            if parent_boundary.sequence > boundary.sequence {
-                boundary.id = parent_boundary.id;
-                boundary.sequence = parent_boundary.sequence;
+        let parent_snapshot = manifest.parent_snapshot.clone();
+        allowed_scopes = vec![manifest.scope.clone()];
+        path.push(manifest);
+        match parent_snapshot {
+            Some(parent_snapshot) => current_id = parent_snapshot,
+            None => break Ok(None),
+        }
+    })();
+
+    for id in resolving {
+        dependencies.resolving.remove(&id);
+    }
+    let mut boundary = walk_result?;
+    for manifest in path.into_iter().rev() {
+        let mut current = SnapshotBoundary {
+            id: manifest.id.clone(),
+            sequence: manifest.source_ledger_boundary.sequence,
+            scope: manifest.scope.clone(),
+        };
+        if let Some(parent_boundary) = &boundary {
+            if parent_boundary.sequence > current.sequence {
+                current.id = parent_boundary.id.clone();
+                current.sequence = parent_boundary.sequence;
             }
         }
         let step = RestoreStep::SnapshotRestore {
-            snapshot_id: snapshot_id.clone(),
+            snapshot_id: manifest.id.clone(),
             scope: manifest.scope.clone(),
         };
         if !steps.contains(&step) {
             steps.push(step);
         }
-        dependencies.resolved_scopes.insert(manifest.scope);
-        Ok(boundary)
-    })();
-    dependencies.resolving.remove(snapshot_id);
-    if let Ok(boundary) = &result {
+        dependencies.resolved_scopes.insert(manifest.scope.clone());
         dependencies
             .resolved
-            .insert(snapshot_id.clone(), boundary.clone());
+            .insert(manifest.id.clone(), current.clone());
+        boundary = Some(current);
     }
-    result
+    boundary.ok_or_else(|| PlanBlocker::MissingSnapshot {
+        snapshot_id: snapshot_id.clone(),
+    })
 }
 
 fn resolve_snapshot<S: SnapshotStore>(

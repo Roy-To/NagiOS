@@ -20,10 +20,12 @@ struct Record {
     kind: u16,
     code: u16,
     value: i32,
+    monotonic_ns: Option<u64>,
 }
 
 pub(super) struct Report {
     pub(super) events: Vec<SurfaceInputKind>,
+    pub(super) event_monotonic_ns: Vec<Option<u64>>,
     pub(super) reset: bool,
 }
 
@@ -72,7 +74,7 @@ impl PointerState {
     fn reset(&mut self) -> Report {
         self.pending.clear();
         let held = std::mem::take(&mut self.held);
-        let events = (1..=3)
+        let events: Vec<SurfaceInputKind> = (1..=3)
             .filter(|button| held & (1 << (button - 1)) != 0)
             .map(|button| SurfaceInputKind::PointerButton {
                 button,
@@ -82,6 +84,7 @@ impl PointerState {
             })
             .collect();
         Report {
+            event_monotonic_ns: vec![None; events.len()],
             events,
             reset: true,
         }
@@ -96,6 +99,7 @@ impl PointerState {
         let high_vertical = high_resolution(REL_WHEEL_HI_RES);
         let high_horizontal = high_resolution(REL_HWHEEL_HI_RES);
         let mut events = Vec::new();
+        let mut event_monotonic_ns = Vec::new();
         for record in self.pending.drain(..) {
             let value = record.value;
             let event = match (record.kind, record.code) {
@@ -153,11 +157,14 @@ impl PointerState {
                 && matches!(events.last(), Some(SurfaceInputKind::PointerMotion { .. }))
             {
                 events.pop();
+                event_monotonic_ns.pop();
             }
             events.push(event);
+            event_monotonic_ns.push(record.monotonic_ns);
         }
         Report {
             events,
+            event_monotonic_ns,
             reset: false,
         }
     }
@@ -176,9 +183,11 @@ mod linux {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
     const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+    const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
 
     pub(in super::super) struct PointerDevice {
         device: File,
+        clock_is_monotonic: bool,
         state: PointerState,
     }
 
@@ -219,13 +228,22 @@ mod linux {
                 if unsafe { libc::ioctl(device.as_raw_fd(), EVIOCGRAB as _, 1) } < 0 {
                     continue;
                 }
+                let clock_is_monotonic = unsafe {
+                    libc::ioctl(
+                        device.as_raw_fd(),
+                        EVIOCSCLOCKID as _,
+                        &libc::CLOCK_MONOTONIC,
+                    ) == 0
+                };
                 if selected.is_some() {
                     return None;
                 }
-                selected = Some(device);
+                selected = Some((device, clock_is_monotonic));
             }
+            let (device, clock_is_monotonic) = selected?;
             Some(Self {
-                device: selected?,
+                device,
+                clock_is_monotonic,
                 state: PointerState::new(width, height),
             })
         }
@@ -263,6 +281,10 @@ mod linux {
                     kind: u16::from_ne_bytes([bytes[16], bytes[17]]),
                     code: u16::from_ne_bytes([bytes[18], bytes[19]]),
                     value: i32::from_ne_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+                    monotonic_ns: self
+                        .clock_is_monotonic
+                        .then(|| evdev_monotonic_ns(&bytes))
+                        .flatten(),
                 })),
                 Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(_) => Err(io::ErrorKind::InvalidData.into()),
@@ -270,6 +292,18 @@ mod linux {
                 Err(error) => Err(error),
             }
         }
+    }
+
+    fn evdev_monotonic_ns(bytes: &[u8; 24]) -> Option<u64> {
+        let seconds = i64::from_ne_bytes(bytes[0..8].try_into().ok()?);
+        let micros = i64::from_ne_bytes(bytes[8..16].try_into().ok()?);
+        if seconds < 0 || !(0..1_000_000).contains(&micros) {
+            return None;
+        }
+        u64::try_from(seconds)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(micros).ok()?.checked_mul(1_000)?)
     }
 
     #[cfg(test)]
@@ -295,6 +329,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = Some(PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             });
             write_record(&mut input, EV_KEY, BTN_LEFT, 1);
@@ -334,6 +369,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = Some(PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             });
             write_record(&mut input, EV_REL, REL_X, 9);
@@ -397,6 +433,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = Some(PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             });
             let mut edge = |pressed| {
@@ -454,11 +491,23 @@ mod linux {
                     client.initialize().unwrap();
 
                     let (sender, receiver) = sync_channel(4);
-                    let mut pending = VecDeque::from(report.events);
+                    let mut pending = VecDeque::from(
+                        report
+                            .events
+                            .into_iter()
+                            .zip(report.event_monotonic_ns)
+                            .map(|(kind, input_monotonic_ns)| {
+                                super::super::super::SurfaceDispatchInput {
+                                    kind,
+                                    input_monotonic_ns,
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    );
                     assert!(flush_pointer(&mut pending, &sender).unwrap());
                     let mut route = AppPointerRoute::default();
                     for raw in receiver.try_iter() {
-                        if let Some(event) = route.route(raw, Some((20, 12))) {
+                        if let Some(event) = route.route(raw.kind, Some((20, 12))) {
                             assert!(server
                                 .dispatch_input(InputSecurityMode::Ordinary, event)
                                 .unwrap());
@@ -510,6 +559,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = Some(PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             });
             // Write the SYN_REPORT records together so the Unix stream cannot
@@ -537,6 +587,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = Some(PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             });
             let refused = with_application_pointer_route(&mut pointer, |_| {
@@ -572,6 +623,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = Some(PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             });
 
@@ -601,6 +653,7 @@ mod linux {
             reader.set_nonblocking(true).unwrap();
             let mut pointer = PointerDevice {
                 device: File::from(OwnedFd::from(reader)),
+                clock_is_monotonic: false,
                 state: PointerState::new(20, 12),
             };
             assert!(pointer.read_report().unwrap().is_none());
@@ -656,7 +709,32 @@ mod tests {
     use super::*;
 
     fn record(kind: u16, code: u16, value: i32) -> Record {
-        Record { kind, code, value }
+        Record {
+            kind,
+            code,
+            value,
+            monotonic_ns: None,
+        }
+    }
+
+    fn record_at(kind: u16, code: u16, value: i32, monotonic_ns: u64) -> Record {
+        Record {
+            kind,
+            code,
+            value,
+            monotonic_ns: Some(monotonic_ns),
+        }
+    }
+
+    #[test]
+    fn coalesced_motion_keeps_the_origin_timestamp_of_the_published_event() {
+        let mut pointer = PointerState::new(20, 12);
+        pointer.push(record_at(EV_REL, REL_X, 1, 100));
+        pointer.push(record_at(EV_REL, REL_Y, 1, 200));
+        let report = pointer.push(record(EV_SYN, SYN_REPORT, 0)).unwrap();
+
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.event_monotonic_ns, [Some(200)]);
     }
 
     #[test]

@@ -9669,8 +9669,28 @@ mod linux_x86_64_process {
                 feature = "system-service-readiness",
                 not(linux_dev_preview_smoke)
             ))]
+            let input_context_hint =
+                (endpoint_policy == ProcessEndpointPolicy::ApplicationSurfaceChannel).then(|| {
+                    std::ffi::CString::new(format!(
+                        "{}=1",
+                        nagi_desktop_surface_contract::INPUT_CONTEXT_LAUNCH_ENV
+                    ))
+                    .expect("fixed surface capability contains no NUL")
+                });
+            #[cfg(all(
+                nagi_release_build,
+                linux_boot_owner_registration,
+                linux_task24_owner_co_location,
+                linux_task24_initial_login_runtime,
+                feature = "desktop-login",
+                feature = "system-service-readiness",
+                not(linux_dev_preview_smoke)
+            ))]
             let envp = [
                 wheel_hint
+                    .as_ref()
+                    .map_or(ptr::null(), |hint| hint.as_ptr()),
+                input_context_hint
                     .as_ref()
                     .map_or(ptr::null(), |hint| hint.as_ptr()),
                 ptr::null(),

@@ -69,6 +69,20 @@ impl ApplicationLaunch {
 const APP_CLOSE_INPUT_DRAIN: Duration = Duration::from_secs(1);
 const DISPLAY_CLEAR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy)]
+struct SurfaceDispatchInput {
+    kind: SurfaceInputKind,
+    input_monotonic_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct DisplayedSurfaceFrame {
+    width: u16,
+    height: u16,
+    frame_id: u64,
+    displayed_monotonic_ns: Option<u64>,
+}
+
 #[cfg(nagi_dev_servo_media)]
 #[path = "linux_release_desktop_servo.rs"]
 mod development_servo;
@@ -306,7 +320,7 @@ pub(super) fn run(
                 DesktopInput::SyncLost => ShellAction::Redraw,
                 DesktopInput::Key(event) => {
                     let key_action = desktop
-                        .with_live_session_effect(|_| model.on_key(event))
+                        .with_live_session_effect(|_| model.on_key(event.event))
                         .map_err(|_| release_login_revoked("desktop_input", "session"))?;
                     if key_action == ShellAction::Ignored {
                         pointer_action
@@ -1395,11 +1409,11 @@ fn launch(
     };
     #[cfg(not(feature = "linux-notes-app"))]
     let notes_broker = ();
-    let (input_tx, inputs) = mpsc::sync_channel(16);
+    let (input_tx, inputs) = mpsc::sync_channel::<SurfaceDispatchInput>(16);
     let frames = Arc::new(worker::LatestFrame::new());
     let worker_frames = Arc::clone(&frames);
-    let displayed_bounds = Arc::new(Mutex::new(None));
-    let worker_bounds = Arc::clone(&displayed_bounds);
+    let displayed_frame_state = Arc::new(Mutex::new(None));
+    let worker_displayed_frame_state = Arc::clone(&displayed_frame_state);
     let worker_observer = Arc::clone(&observer);
     let (returned, returned_rx) = mpsc::sync_channel(1);
     #[cfg(feature = "linux-files-app")]
@@ -1415,7 +1429,7 @@ fn launch(
                         &worker_session,
                         inputs,
                         &worker_frames,
-                        &worker_bounds,
+                        &worker_displayed_frame_state,
                     ));
                 }
             })
@@ -1501,7 +1515,7 @@ fn launch(
     let mut displayed_frame = None;
     let mut worker_return = None;
     let mut key_input = worker::AppKeyInput::default();
-    let mut pointer_pending = VecDeque::new();
+    let mut pointer_pending: VecDeque<SurfaceDispatchInput> = VecDeque::new();
     let mut close_deadline = None;
     #[cfg(all(
         feature = "linux-home-app",
@@ -1598,13 +1612,14 @@ fn launch(
                 return displayed_frame.is_some() || Instant::now() < first_frame_deadline;
             };
             {
-                // Publish the dimensions in the same critical section as the
-                // visible update. The worker routes raw pointer reports under
-                // this lock immediately before its nonblocking send.
-                let Ok(mut bounds) = displayed_bounds.lock() else {
+                // Publish frame identity and dimensions only after the
+                // framebuffer commit succeeded. Input is dispatched under
+                // this same lock so its context names the actually visible
+                // frame rather than the latest received app frame.
+                let Ok(mut displayed) = displayed_frame_state.lock() else {
                     return false;
                 };
-                *bounds = None;
+                *displayed = None;
                 if present_frame(
                     console,
                     desktop,
@@ -1618,7 +1633,12 @@ fn launch(
                 {
                     return false;
                 }
-                *bounds = Some((frame.width, frame.height));
+                *displayed = Some(DisplayedSurfaceFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    frame_id: frame.frame_id,
+                    displayed_monotonic_ns: monotonic_clock_ns(),
+                });
             }
             if application_child_state(&reaper) != ApplicationChildState::Live
                 || frames.is_terminal()
@@ -1776,7 +1796,16 @@ fn launch(
             if let (Some(device), Some(_)) = (pointer.as_mut(), displayed_frame.as_ref()) {
                 match device.read_report() {
                     Ok(Some(report)) => {
-                        pointer_pending.extend(report.events);
+                        pointer_pending.extend(
+                            report
+                                .events
+                                .into_iter()
+                                .zip(report.event_monotonic_ns)
+                                .map(|(kind, input_monotonic_ns)| SurfaceDispatchInput {
+                                    kind,
+                                    input_monotonic_ns,
+                                }),
+                        );
                         report.reset
                     }
                     Ok(None) => false,
@@ -1816,7 +1845,7 @@ fn launch(
                     DesktopInput::Other => worker::KeyRecord::Other,
                     #[cfg(linux_dev_terminal_session_end)]
                     DesktopInput::Key(event)
-                        if test_revocation.takes_key(event.code, event.value == 1) =>
+                        if test_revocation.takes_key(event.event.code, event.event.value == 1) =>
                     {
                         worker::KeyRecord::Quiet
                     }
@@ -1828,15 +1857,15 @@ fn launch(
                     DesktopInput::Key(event)
                         if app == AppId::Home
                             && matches!(
-                                event.code,
+                                event.event.code,
                                 HOME_NOTES_PERMISSION_KEY | HOME_FILES_PERMISSION_KEY
                             ) =>
                     {
                         home_search_prompt = home_search_permission_key(
                             app,
                             displayed_frame.is_some(),
-                            event.code,
-                            event.value,
+                            event.event.code,
+                            event.event.value,
                         );
                         if home_search_prompt.is_some() {
                             worker::KeyRecord::Quiet
@@ -1848,8 +1877,9 @@ fn launch(
                         app,
                         displayed_frame.is_some(),
                         worker::AppKey {
-                            code: event.code,
-                            pressed: event.value == 1,
+                            code: event.event.code,
+                            pressed: event.event.value == 1,
+                            monotonic_ns: event.monotonic_ns,
                         },
                     ),
                     DesktopInput::SyncLost => worker::KeyRecord::SyncLost,
@@ -2638,20 +2668,39 @@ impl AppPointerRoute {
 }
 
 fn send_app_key(
-    sender: &mpsc::SyncSender<SurfaceInputKind>,
+    sender: &mpsc::SyncSender<SurfaceDispatchInput>,
     key: worker::AppKey,
-) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
-    let event = SurfaceInputKind::Key {
-        code: key.code,
-        pressed: key.pressed,
+) -> Result<bool, mpsc::SendError<SurfaceDispatchInput>> {
+    let input = SurfaceDispatchInput {
+        kind: SurfaceInputKind::Key {
+            code: key.code,
+            pressed: key.pressed,
+        },
+        input_monotonic_ns: key.monotonic_ns,
     };
-    Ok(worker::flush_input(&mut Some(event), sender)?.is_some())
+    Ok(worker::flush_input(&mut Some(input), sender)?.is_some())
+}
+
+fn monotonic_clock_ns() -> Option<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: clock_gettime initializes the timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let time = unsafe { time.assume_init() };
+    if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
 fn flush_pointer(
-    events: &mut VecDeque<SurfaceInputKind>,
-    sender: &mpsc::SyncSender<SurfaceInputKind>,
-) -> Result<bool, mpsc::SendError<SurfaceInputKind>> {
+    events: &mut VecDeque<SurfaceDispatchInput>,
+    sender: &mpsc::SyncSender<SurfaceDispatchInput>,
+) -> Result<bool, mpsc::SendError<SurfaceDispatchInput>> {
     while let Some(event) = events.front().copied() {
         if worker::flush_input(&mut Some(event), sender)?.is_none() {
             return Ok(false);
@@ -2665,9 +2714,9 @@ fn surface_worker(
     mut server: SurfaceServer,
     observer: Arc<UnixStream>,
     session: &nagi_identity_session::SessionLeaseRevalidationHandle,
-    input: Receiver<SurfaceInputKind>,
+    input: Receiver<SurfaceDispatchInput>,
     frames: &worker::LatestFrame<SurfaceFrame>,
-    displayed_bounds: &Mutex<Option<(u16, u16)>>,
+    displayed_frame_state: &Mutex<Option<DisplayedSurfaceFrame>>,
 ) -> (SurfaceServer, Result<(), BackendError>) {
     let _terminal = worker::LatestFrameTerminalGuard::new(frames);
     let outcome = (|| {
@@ -2680,8 +2729,8 @@ fn surface_worker(
         let mut pointer_route = AppPointerRoute::default();
         while !frames.is_terminal() && session.check_live().is_ok() {
             match input.try_recv() {
-                Ok(event) => {
-                    let bounds = displayed_bounds
+                Ok(input) => {
+                    let displayed = displayed_frame_state
                         .lock()
                         .map_err(|_| BackendError::Unavailable)?;
                     // The worker owns all reads and writes on this endpoint.
@@ -2691,10 +2740,23 @@ fn surface_worker(
                         session.with_live_session_effect(|| {
                             frames
                                 .dispatch_if_current(|| {
-                                    let Some(event) = pointer_route.route(event, *bounds) else {
+                                    let bounds =
+                                        displayed.as_ref().map(|frame| (frame.width, frame.height));
+                                    let Some(event) = pointer_route.route(input.kind, bounds)
+                                    else {
                                         return Ok(false);
                                     };
-                                    server.dispatch_input(InputSecurityMode::Ordinary, event)
+                                    let presented = displayed.as_ref().and_then(|frame| {
+                                        frame
+                                            .displayed_monotonic_ns
+                                            .map(|at| (frame.frame_id, Some(at)))
+                                    });
+                                    server.dispatch_input_with_context(
+                                        InputSecurityMode::Ordinary,
+                                        event,
+                                        input.input_monotonic_ns,
+                                        presented,
+                                    )
                                 })
                                 .unwrap_or(Ok(false))
                         })
@@ -3103,7 +3165,7 @@ fn observe_files_confirmation(
         if !page_changed {
             match console.next_desktop_input(Duration::from_millis(10)) {
                 Ok(DesktopInput::Key(event)) => {
-                    let result = input.key(event.code, event.value, pages.choices());
+                    let result = input.key(event.event.code, event.event.value, pages.choices());
                     match result {
                         InputResult::Answer(choice) => match pages.choose(choice) {
                             InputResult::Answer(answer) => {
@@ -3326,7 +3388,7 @@ fn painter_pixel_from_rgba(pixel: [u8; 4]) -> u32 {
 mod tests {
     use super::{
         commit_prepared_desktop_frame, escape_closes_application, painter_pixel_from_rgba,
-        BackendError,
+        BackendError, SurfaceDispatchInput,
     };
     use crate::desktop_shell_model::AppId;
     use std::cell::Cell;
@@ -3347,6 +3409,7 @@ mod tests {
         };
         let report = |reset| pointer::Report {
             events: vec![press, SurfaceInputKind::PointerMotion { x: 100, y: 100 }],
+            event_monotonic_ns: vec![None, None],
             reset,
         };
 
@@ -3440,7 +3503,12 @@ mod tests {
             code: 7,
             pressed: true,
         };
-        sender.try_send(fill).unwrap();
+        sender
+            .try_send(SurfaceDispatchInput {
+                kind: fill,
+                input_monotonic_ns: None,
+            })
+            .unwrap();
         let stale_click = PointerButton {
             button: 1,
             pressed: true,
@@ -3453,16 +3521,25 @@ mod tests {
             horizontal: 0,
             vertical: -120,
         };
-        let mut pending = VecDeque::from([stale_click, stale_wheel]);
+        let mut pending = VecDeque::from([
+            SurfaceDispatchInput {
+                kind: stale_click,
+                input_monotonic_ns: None,
+            },
+            SurfaceDispatchInput {
+                kind: stale_wheel,
+                input_monotonic_ns: None,
+            },
+        ]);
         let mut route = AppPointerRoute::default();
         assert!(route.route(stale_click, Some((100, 50))).is_some());
         assert!(!flush_pointer(&mut pending, &sender).unwrap());
-        assert_eq!(receiver.recv().unwrap(), fill);
+        assert_eq!(receiver.recv().unwrap().kind, fill);
 
         let shrunk = Some((40, 15));
         for _ in 0..2 {
             flush_pointer(&mut pending, &sender).unwrap();
-            assert_eq!(route.route(receiver.recv().unwrap(), shrunk), None);
+            assert_eq!(route.route(receiver.recv().unwrap().kind, shrunk), None);
         }
         assert!(pending.is_empty());
         assert_eq!(
@@ -3802,7 +3879,11 @@ mod tests {
     fn home_startup_keys_are_discarded_before_the_worker_can_receive_them() {
         use super::{app_key_record, worker};
 
-        let key = |code, pressed| worker::AppKey { code, pressed };
+        let key = |code, pressed| worker::AppKey {
+            code,
+            pressed,
+            monotonic_ns: None,
+        };
         let escape = key(libnagi::INPUT_KEY_ESCAPE, true);
         let down = key(libnagi::INPUT_KEY_DOWN, true);
         let enter = key(libnagi::INPUT_KEY_ENTER, true);
