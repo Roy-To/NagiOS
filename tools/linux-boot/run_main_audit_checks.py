@@ -29,7 +29,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from main_image_data import DataError, calendar_titles, legacy_note_records, profile_note_records
+from main_image_data import DataError, Note, calendar_titles, legacy_note_records, parse_notes
 from run_main_image_flow import (
     DESKTOP_READY, DISPLAY_READY, EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE,
     Flow, FlowError, Guest, scrub_secret,
@@ -61,30 +61,43 @@ def newest_note_revision(store: bytes) -> bytes:
     return records[-1][2]
 
 
-def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
-    """Look for the typed text in the files copied out of the Data disk."""
-
-    def files(name: str) -> list[Path]:
-        return sorted(path for path in (root / name).rglob("*") if path.is_file())
-
-    title = f'"{NOTE_TITLE}"'.encode()
-    note_title = note_body_edited = False
-    for path in files("profile-notes-v1"):
+def latest_live_notes(root: Path) -> list[Note]:
+    """Select each note's newest revision across all files in its Profile."""
+    notes_root = root / "profile-notes-v1"
+    latest: dict[tuple[str, str], Note] = {}
+    for path in sorted(path for path in notes_root.rglob("*") if path.is_file()):
         if path.name.startswith("."):
             continue
         store = path.read_bytes()
+        is_snapshot = store.startswith(b"NAGSNP01")
+        has_legacy_marker = b"nagi-notes-version: " in store
+        if not is_snapshot and not has_legacy_marker:
+            continue
         try:
-            notes = profile_note_records(store)
+            records = parse_notes(store)
         except DataError as error:
             raise FlowError(str(error)) from error
-        if notes is not None:
-            note_title |= any(name == title for name, _ in notes)
-            note_body_edited |= any(name == title and EDITED_BODY.encode() in body
-                                    for name, body in notes)
-        elif b"nagi-notes-version: " in store:
-            newest = newest_note_revision(store)
-            note_title |= b"title: " + title in newest
-            note_body_edited |= EDITED_BODY.encode() in newest
+        if has_legacy_marker and not is_snapshot and not records:
+            raise FlowError("no Notes revision record found on the Data disk")
+        relative = path.relative_to(notes_root)
+        profile = relative.parts[0] if relative.parts else ""
+        for object_id, note in records:
+            identity = (profile, object_id.lower())
+            previous = latest.get(identity)
+            if previous is None or note.revision > previous.revision:
+                latest[identity] = note
+            elif note.revision == previous.revision and note != previous:
+                raise FlowError("conflicting Notes records have the same revision")
+    return [note for note in latest.values() if not note.deleted]
+
+
+def check_stored_text(root: Path, locale: str) -> dict[str, bool]:
+    """Look for the typed text in the files copied out of the Data disk."""
+
+    live_notes = latest_live_notes(root)
+    note_title = any(note.title == NOTE_TITLE for note in live_notes)
+    note_body_edited = any(note.title == NOTE_TITLE and EDITED_BODY in note.body
+                           for note in live_notes)
     event_title = False
     for path in sorted(root.glob("profile-calendar-v1/*/objects/snapshot-*")):
         if not path.is_file():

@@ -13,40 +13,43 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_build_main_image as image_tests  # noqa: E402
-from main_image_data import DataError, parse_notes  # noqa: E402
+from main_image_data import DataError, parse_notes, profile_note_records  # noqa: E402
 from run_main_audit_checks import (  # noqa: E402
-    EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision, profile_note_records,
+    EDITED_BODY, check_stored_text, desktops_differ, newest_note_revision,
 )
 from run_main_image_flow import EVENT_TITLE, FOLDER, NOTE_BODY, NOTE_TITLE, FlowError  # noqa: E402
 
 
-def revision(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+def revision(number: int, body: str, title: str = NOTE_TITLE, object_id: int = 0x019d,
+             deleted: bool = False) -> bytes:
     record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
-    metadata = (f"nagi-notes-version: 3\nobject-id: 000000000000019d\n"
+    metadata = (f"nagi-notes-version: 3\nobject-id: {object_id:016x}\n"
                 f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
                 f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
-                f"deleted: false\nbody-byte-length: {len(record_body)}\n"
+                f"deleted: {'true' if deleted else 'false'}\nbody-byte-length: {len(record_body)}\n"
                 f"body-sha256: {hashlib.sha256(record_body).hexdigest()}").encode()
     document_sha = hashlib.sha256(b"---\n" + metadata + b"\n---\n" + record_body).hexdigest()
     return (b"\x01\x02---\n" + metadata + b"\ndocument-sha256: "
             + document_sha.encode() + b"\n---\n" + record_body)
 
 
-def legacy_v1(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+def legacy_v1(number: int, body: str, title: str = NOTE_TITLE, object_id: int = 0x019d,
+              deleted: bool = False) -> bytes:
     record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
-    metadata = ("nagi-notes-version: 1\nobject-id: 000000000000019d\n"
+    metadata = (f"nagi-notes-version: 1\nobject-id: {object_id:016x}\n"
                 f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
                 f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
-                "deleted: false").encode()
+                f"deleted: {'true' if deleted else 'false'}").encode()
     return b"\x01\x02---\n" + metadata + b"\n---\n" + record_body
 
 
-def legacy_v2(number: int, body: str, title: str = NOTE_TITLE) -> bytes:
+def legacy_v2(number: int, body: str, title: str = NOTE_TITLE, object_id: int = 0x019d,
+              deleted: bool = False) -> bytes:
     record_body = b"<!--nagi:block-id=a44b-->\n" + body.encode() + b"\n"
-    metadata = ("nagi-notes-version: 2\nobject-id: 000000000000019d\n"
+    metadata = (f"nagi-notes-version: 2\nobject-id: {object_id:016x}\n"
                 f'title: "{title}"\ncreated-at-ms: 1\nupdated-at-ms: 1\n'
                 f"revision: {number}\nworkspace-id: -\nworkspace-ids: []\ntags: []\n"
-                f"deleted: false\nbody-byte-length: {len(record_body)}\n"
+                f"deleted: {'true' if deleted else 'false'}\nbody-byte-length: {len(record_body)}\n"
                 f"body-sha256: {hashlib.sha256(record_body).hexdigest()}").encode()
     return b"\x01\x02---\n" + metadata + b"\n---\n" + record_body
 
@@ -145,9 +148,37 @@ class AuditChecksTest(unittest.TestCase):
                          locale=b"NAGI-SYSLOCALE-1\nja-JP\n",
                          event="other event", folder="other-folder")
         stored = check_stored_text(root, "en")
-        self.assertEqual(stored, {"note_title": False, "note_body_edited": True,
+        self.assertEqual(stored, {"note_title": False, "note_body_edited": False,
                                   "event_title": False, "folder": False, "locale": False})
         self.assertTrue(check_stored_text(root, "ja")["locale"])
+
+    def test_legacy_notes_do_not_combine_title_and_edit_across_objects(self) -> None:
+        root = self.data(b"")
+        objects = root / "profile-notes-v1/profile_x/objects"
+        builders = (("v1", legacy_v1), ("v2", legacy_v2), ("v3", revision))
+        for version, build in builders:
+            with self.subTest(version=version):
+                (objects / "target").write_bytes(
+                    build(1, NOTE_BODY, NOTE_TITLE, object_id=0x019d))
+                (objects / "other").write_bytes(
+                    build(1, EDITED_BODY, "another note", object_id=0x019e))
+                stored = check_stored_text(root, "en")
+                self.assertTrue(stored["note_title"])
+                self.assertFalse(stored["note_body_edited"])
+
+    def test_deleted_latest_legacy_note_revision_cannot_count_as_saved(self) -> None:
+        root = self.data(b"")
+        objects = root / "profile-notes-v1/profile_x/objects"
+        builders = (("v1", legacy_v1), ("v2", legacy_v2), ("v3", revision))
+        for version, build in builders:
+            with self.subTest(version=version):
+                (objects / "live").write_bytes(
+                    build(1, EDITED_BODY, object_id=0x019d))
+                (objects / "deleted").write_bytes(
+                    build(2, EDITED_BODY, object_id=0x019d, deleted=True))
+                stored = check_stored_text(root, "en")
+                self.assertFalse(stored["note_title"])
+                self.assertFalse(stored["note_body_edited"])
 
     def test_profile_index_uses_record_boundaries_and_note_identity(self) -> None:
         body = EDITED_BODY + "\nrevision: 0\n---\nnagi-notes-version: 3\n"
