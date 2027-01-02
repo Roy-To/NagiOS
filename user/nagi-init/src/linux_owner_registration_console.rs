@@ -1096,7 +1096,7 @@ impl BootOwnerConsole {
         }
     }
 
-    #[cfg(linux_task24_initial_login_runtime)]
+    #[cfg(all(linux_task24_owner_co_location, linux_task24_initial_login_runtime))]
     pub(super) fn next_unlock_key_timeout(
         &mut self,
         timeout: std::time::Duration,
