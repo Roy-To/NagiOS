@@ -170,6 +170,13 @@ impl ModelStoreRecord {
                 RemovalEligibility::SystemRequired => return Err(StoreError::SystemRequired),
                 RemovalEligibility::Removable => {}
             },
+            InstallState::UpdateAvailable => {
+                if self.update_version.as_deref().is_none_or(|version| {
+                    version.trim().is_empty() || self.installed_version.as_deref() == Some(version)
+                }) {
+                    return Err(StoreError::InvalidTransition);
+                }
+            }
             _ => {}
         }
         let allowed = matches!(
@@ -337,6 +344,18 @@ mod tests {
             record.removal_eligibility(),
             RemovalEligibility::NotInstalled
         );
+    }
+
+    #[test]
+    fn direct_update_transition_cannot_skip_update_version() {
+        let mut record = installed_granite();
+        assert_eq!(
+            record.transition(InstallState::UpdateAvailable),
+            Err(StoreError::InvalidTransition)
+        );
+        assert_eq!(record.state(), InstallState::Installed);
+        assert_eq!(record.update_version(), None);
+        assert_eq!(record.installed_version(), Some("4.2"));
     }
 
     #[test]
