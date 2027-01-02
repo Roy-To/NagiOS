@@ -79,6 +79,15 @@ def latest_live_notes(root: Path) -> list[Note]:
             raise FlowError(str(error)) from error
         if has_legacy_marker and not is_snapshot and not records:
             raise FlowError("no Notes revision record found on the Data disk")
+        if has_legacy_marker and not is_snapshot:
+            file_revisions: dict[str, int] = {}
+            for object_id, note in records:
+                previous_revision = file_revisions.get(object_id)
+                if previous_revision is not None and note.revision <= previous_revision:
+                    raise FlowError(
+                        "Notes revisions are duplicated or out of order within a legacy file"
+                    )
+                file_revisions[object_id] = note.revision
         relative = path.relative_to(notes_root)
         profile = relative.parts[0] if relative.parts else ""
         for object_id, note in records:

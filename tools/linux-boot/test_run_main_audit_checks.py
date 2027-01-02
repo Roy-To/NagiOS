@@ -137,6 +137,17 @@ class AuditChecksTest(unittest.TestCase):
         root = self.data(revision(1, EDITED_BODY) + revision(2, NOTE_BODY))
         self.assertFalse(check_stored_text(root, "en")["note_body_edited"])
 
+    def test_reversed_legacy_revisions_fail_at_audit_entry(self) -> None:
+        root = self.data(b"")
+        objects = root / "profile-notes-v1/profile_x/objects"
+        builders = (("v2", legacy_v2), ("v3", revision))
+        for version, build in builders:
+            with self.subTest(version=version):
+                (objects / "same-object").write_bytes(
+                    build(2, EDITED_BODY) + build(1, NOTE_BODY))
+                with self.assertRaisesRegex(FlowError, "out of order"):
+                    check_stored_text(root, "en")
+
     def test_unedited_body_does_not_count_as_the_edit(self) -> None:
         root = self.data(revision(1, NOTE_BODY))
         stored = check_stored_text(root, "en")
