@@ -43,8 +43,13 @@ Rust ツールチェーンは [`rust-toolchain.toml`](../../rust-toolchain.toml)
    ビルドが ``linker `cc` not found`` で止まります。
 
    ```sh
+   sudo apt-get update
    sudo apt-get install -y git curl ca-certificates build-essential
    ```
+
+   パッケージ一覧が空の新しい Ubuntu（コンテナーの既定など）では、先に
+   `apt-get update` をしないと `Unable to locate package` で止まります。
+   この節は `sudo` が使える普通のホストを前提に書いています。
 
 2. [rustup](https://rustup.rs/) を入れます。Rust 本体は入れなくてかまいません
    （`--default-toolchain none`）。リポジトリで最初に `cargo` を実行したときに、
@@ -52,26 +57,40 @@ Rust ツールチェーンは [`rust-toolchain.toml`](../../rust-toolchain.toml)
    rustup を入れていない状態の `./nagi` は
    `Cargo was not found; install the toolchain from rust-toolchain.toml` で止まります。
 
+   ```sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+   . "$HOME/.cargo/env"
+   ```
+
+   2 行目は今のシェルで `cargo` を使えるようにします。新しいシェルでは、
+   rustup がシェルの設定に足した行で自動的に使えるようになります。
+
 3. `doctor` が調べる道具を入れます。Ubuntu 24.04 の `clang` は 18 で、
    `nagi.toml` の下限 19 を満たさないため、`doctor` が
    `reported unsupported or unparseable version` で失敗します。19 の版を入れ、
    先に見つかるようにします。
 
    ```sh
-   sudo apt-get install -y clang-19 lld-19 llvm-19 qemu-system-x86 ovmf cmake meson ninja-build python3
-   export PATH=/usr/lib/llvm-19/bin:$PATH
+   sudo apt-get install -y clang-19 lld lld-19 llvm-19 qemu-system-x86 ovmf cmake meson ninja-build python3
+   sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 190
+   sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 190
    ```
 
-   CI（`.github/workflows/ci.yml` の `ubuntu-host`）は PATH の代わりに
-   `update-alternatives` で `clang` を 19 に切り替えています。CI はほかに
-   `acl`、`lsof`、`e2fsprogs`、`openssl` も入れますが、この節の手順では使いませんでした。
+   これは CI（`.github/workflows/ci.yml` の `ubuntu-host`）と同じ切り替えで、
+   新しいシェルでも効きます。`doctor` は `ld.lld` を探すので、`lld-19` だけでなく
+   `lld` も入れます（`lld-19` だけでは `ld.lld-19` しか入らず、`LLD: not found` で失敗します）。ホスト全体の `clang` を変えたくない場合は、代わりに
+   `export PATH=/usr/lib/llvm-19/bin:$PATH` を使えます。ただしこれは今のシェルにしか
+   効かないので、新しいシェルでは `doctor` が clang 18 に戻って失敗します。続けて使うなら
+   シェルの設定（`~/.bashrc` など）にも書いてください。CI はほかに `acl`、`lsof`、
+   `e2fsprogs`、`openssl` も入れますが、この節の手順では使いませんでした。
 
-4. Cargo の依存を取得します。ネットワークが要るのはここまでです。
+4. Cargo の依存を取得します。Cargo の依存でネットワークが要るのはここまでです
+   （次の `./nagi fetch` もフォントを取得するのでネットワークが要ります）。
    `./nagi` は `cargo run --offline` で動くため、取得前の `./nagi --help` は
    ``no matching package named `serde_json` found`` で失敗します。
    `tools/legal` は別の lockfile なので別に取得が要り、取得しないと `./nagi test` の
    Legal の試験が ``no matching package named `toml` found`` で失敗します。
-   `./nagi fetch` はフォントと smoltcp の固定情報の準備だけで、Cargo の依存は取得しません。
+   `./nagi fetch` はフォントの取得と smoltcp の固定情報の確認だけで、Cargo の依存は取得しません。
 
    ```sh
    cargo fetch --locked
@@ -172,10 +191,15 @@ CI では除外し、別の手順で diskless QEMU の PID 1 として実行し�
 「Required Linux PID1 lifecycle tests in diskless QEMU」と、root で確かめる手順で実行されます。
 
 CI の `ubuntu-host` の「Test host-compatible workspace」と同じ範囲は、
-リポジトリのルートで次のように実行します（bash）。
+リポジトリのルートで次のように実行します（bash）。workspace の外にある
+`crates/nagi-system-principal-contract` の試験も、CI と同じく先に実行します。
 
 ```bash
+(
+set -e
+cargo test --manifest-path crates/nagi-system-principal-contract/Cargo.toml --locked --offline
 mapfile -t guest_only < <(python3 -c 'import json; from pathlib import Path; print(*json.loads(Path("tools/linux-boot/live_pid1_ci_tests.json").read_text()), sep=chr(10))')
+test "${#guest_only[@]}" -eq 36
 host_args=(--exact)
 for test_name in "${guest_only[@]}"; do host_args+=(--skip "$test_name"); done
 host_args+=(
@@ -186,18 +210,24 @@ host_args+=(
 CODEC_CANDIDATE_TMP=$(mktemp -d)
 export CODEC_CANDIDATE_TMP
 cargo test --workspace --locked --offline --no-fail-fast -- "${host_args[@]}"
+)
 ```
 
-最後の 3 件は、CI が root で別に確かめる試験です。除外する一覧は CI と同じものを使い、
-ここに書き写した一覧と `ci.yml` が違っていれば `ci.yml` に合わせてください。
+`--skip` で足した 3 件は、CI が root で別に確かめる試験です。`test ... -eq 36` は
+CI と同じく除外一覧の件数を確かめ、一覧が変わっていれば止まります。そのときは、
+ここに書き写した手順を `ci.yml` に合わせてください。全体を `( )` で囲んでいるのは、
+`set -e` で途中で止まっても、貼り付けたシェル自体は閉じないようにするためです。`--offline` と `--no-fail-fast` は
+CI にはありませんが、実行する範囲は変えません。
 
 ディレクトリの権限を確かめる試験は、umask が `022` のときの権限を前提にしています。
 umask が `000` のシェル（たとえば `docker exec` の既定）では、package store や
 Data root の試験が `Unavailable` や `not an owner-controlled directory` で失敗します。
 実行前に `umask 022` にしてください。
 
-2027-01-02 の確認（commit `1324d189`、Ubuntu 24.04 のコンテナー、umask 022）では、
-この手順で 2091 件が通り、失敗は 0 件、無視は 15 件でした。同じ commit の CI
+2027-01-02 の確認（main `48f2555` にこの節を足した checkout、Ubuntu 24.04 のコンテナー、
+umask 022）では、この手順で `crates/nagi-system-principal-contract` の 11 件と workspace の
+2091 件が通り、失敗は 0 件、無視は 16 件（それぞれ 1 件と 15 件）でした。commit `1324d189`
+でも workspace は同じ件数でした。`1324d189` の CI
 （[run 53280173448](https://github.com/Roy-To/NagiOS/actions/runs/53280173448)）の
 `ubuntu-host` も成功しています。これはホストの試験で、QEMU でのゲストの受け入れではありません。
 
