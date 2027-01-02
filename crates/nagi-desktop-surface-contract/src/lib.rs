@@ -2797,6 +2797,63 @@ mod tests {
     }
 
     #[test]
+    fn first_legacy_frame_enables_legacy_input_after_startup() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        server.focus(7).unwrap();
+        client.initialize().unwrap();
+        let (mut writer, mut input, _cancel) = client.into_split().unwrap();
+
+        // Do not send legacy input until the first frame proves this client
+        // did not opt into input-context messages.
+        assert!(!server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(900),
+                None,
+            )
+            .unwrap());
+
+        writer.present_frame(2, 2, &[0x5a; 16]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+
+        assert!(server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(901),
+                Some((1, Some(800))),
+            )
+            .unwrap());
+        assert_eq!(
+            input.receive_input_event().unwrap(),
+            Some(SurfaceInputEvent {
+                surface_id: 3,
+                surface_generation: 5,
+                focus_generation: 7,
+                sequence: 1,
+                kind: SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+            })
+        );
+    }
+
+    #[test]
     fn input_context_rejects_a_partial_display_clock_pair() {
         let context = SurfaceInputContext {
             event: SurfaceInputEvent {
