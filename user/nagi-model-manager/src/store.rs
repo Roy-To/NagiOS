@@ -1,6 +1,7 @@
 use alloc::string::String;
 use core::fmt;
 
+use crate::manifest::valid_text;
 use crate::{IntegrityMetadata, LicenseMetadata, ManifestError, ModelId, ModelManifest};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +127,7 @@ impl ModelStoreRecord {
     pub fn publish_update(&mut self, version: impl Into<String>) -> Result<(), StoreError> {
         let version = version.into();
         if self.state != InstallState::Installed
-            || version.trim().is_empty()
+            || !valid_text(&version)
             || self.installed_version.as_deref() == Some(version.as_str())
         {
             return Err(StoreError::InvalidTransition);
@@ -170,6 +171,13 @@ impl ModelStoreRecord {
                 RemovalEligibility::SystemRequired => return Err(StoreError::SystemRequired),
                 RemovalEligibility::Removable => {}
             },
+            InstallState::UpdateAvailable => {
+                if self.update_version.as_deref().is_none_or(|version| {
+                    version.trim().is_empty() || self.installed_version.as_deref() == Some(version)
+                }) {
+                    return Err(StoreError::InvalidTransition);
+                }
+            }
             _ => {}
         }
         let allowed = matches!(
@@ -227,6 +235,7 @@ impl ModelStoreRecord {
 mod tests {
     use super::*;
     use crate::ModelManifest;
+    use alloc::format;
 
     fn manifest(name: &str) -> ModelManifest {
         let mut manifest = ModelManifest::parse_json(name.as_bytes()).unwrap();
@@ -337,6 +346,40 @@ mod tests {
             record.removal_eligibility(),
             RemovalEligibility::NotInstalled
         );
+    }
+
+    #[test]
+    fn direct_update_transition_cannot_skip_update_version() {
+        let mut record = installed_granite();
+        assert_eq!(
+            record.transition(InstallState::UpdateAvailable),
+            Err(StoreError::InvalidTransition)
+        );
+        assert_eq!(record.state(), InstallState::Installed);
+        assert_eq!(record.update_version(), None);
+        assert_eq!(record.installed_version(), Some("4.2"));
+    }
+
+    #[test]
+    fn update_versions_match_manifest_text_limits() {
+        let accepted_4096_bytes = format!("{}a", "あ".repeat(1365));
+        assert_eq!(accepted_4096_bytes.len(), 4096);
+        let mut valid_record = installed_granite();
+        valid_record.publish_update(accepted_4096_bytes).unwrap();
+
+        let invalid_versions = [
+            format!("{}aa", "あ".repeat(1365)),
+            String::from("4.2.1\0日本語"),
+        ];
+        for version in invalid_versions {
+            let mut record = installed_granite();
+            let before = record.clone();
+            assert_eq!(
+                record.publish_update(version),
+                Err(StoreError::InvalidTransition)
+            );
+            assert_eq!(record, before);
+        }
     }
 
     #[test]
