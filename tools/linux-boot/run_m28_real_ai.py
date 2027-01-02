@@ -16,7 +16,8 @@ from boot_acceptance import _parse_newc_records
 from m28_real_ai_evidence import (
     CONTROL_ARGUMENT, CONTROL_READY, CONTROL_SAMPLE, CONTROL_STOPPED, GUEST_MEMORY_MIB,
     LOGIN_REVOKED, MEASUREMENT_ENGINE, MEASUREMENT_VCPUS, OOM, READY, SAMPLE, STOPPED,
-    assess, assess_control, model_pin, require_measurement_preflight, stage_model_disk,
+    MeasurementRejected, assess, assess_control, model_pin, require_measurement_preflight,
+    stage_model_disk,
 )
 from run_main_image_baseline import (
     BUNDLE_FILES, LOGIN_AUTHENTICATED, LOGIN_COMMITTED, LOGIN_PUBLICATIONS, OPEN_SHOTS,
@@ -485,6 +486,8 @@ def run(bundle, wrapper, completion, model, output, expected_source, prepare_onl
     except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
         result["error_type"] = type(error).__name__
         result["failure_stage"] = stage
+        if isinstance(error, MeasurementRejected):
+            result["rejection"] = error.reason
         if isinstance(error, FlowError):
             detail = str(error)
             if flow is None or flow.password not in detail:

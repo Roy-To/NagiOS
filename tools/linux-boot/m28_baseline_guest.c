@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "m28_real_ai_serial.h"
+
 enum { MEMORY_MIB = 512, PAGE_BYTES = 4096, FILE_BYTES = 4 * 1024 * 1024 };
 static volatile sig_atomic_t finished;
 
@@ -30,9 +32,9 @@ static void worker(void) {
     }
     unlink("/tmp/m28-workload");
     for (size_t i = 0; i < bytes; i += PAGE_BYTES) pages[i] = 0;
-    dprintf(console,
-            "nagi-m28: workload=started memory_mib=%zu cpu_workers=1 io=initramfs\n",
-            bytes / (1024 * 1024));
+    serial_record(console,
+                  "nagi-m28: workload=started memory_mib=%zu cpu_workers=1 io=initramfs\n",
+                  bytes / (1024 * 1024));
     size_t at = 0;
     while (!finished) {
         for (int sweep = 0; sweep < 8; ++sweep)
@@ -42,7 +44,7 @@ static void worker(void) {
     }
     close(scratch);
     free((void *)pages);
-    dprintf(console, "nagi-m28: workload=stopped signal=%d\n", (int)finished);
+    serial_record(console, "nagi-m28: workload=stopped signal=%d\n", (int)finished);
     _exit(0);
 }
 
