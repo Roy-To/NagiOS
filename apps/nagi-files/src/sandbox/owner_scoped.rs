@@ -3870,6 +3870,23 @@ mod tests {
                         assert_eq!(provider.metadata(&second).unwrap().tags, ["before"]);
                     })
                     .unwrap();
+                // Trash from an earlier boot keeps that boot's ID. Deleting it must
+                // still forget its tag, or a new file with its inode would show it.
+                files_root
+                    .with_active_root(|root| {
+                        let mut provider = OwnerScopedView::new(root, &recovery_reported);
+                        let id = provider.trash(&second).unwrap().id;
+                        let state = provider.load_state(false).unwrap();
+                        let mut trash = state.trash.clone();
+                        let earlier_boot = ResourceId(id.0 ^ (1 << 64));
+                        trash[0].entry.id = earlier_boot;
+                        provider.persist_index(&state, &trash).unwrap();
+                        provider
+                            .permanently_delete_with_admission(earlier_boot, &mut || Ok(()))
+                            .unwrap();
+                        assert!(provider.load_state(false).unwrap().tags.is_empty());
+                    })
+                    .unwrap();
             },
         );
     }

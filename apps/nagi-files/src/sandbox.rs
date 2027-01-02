@@ -2222,6 +2222,36 @@ mod save_crash_tests {
 
     #[cfg(unix)]
     #[test]
+    fn deleting_trash_from_before_a_new_device_number_forgets_its_tags() {
+        let temp = TempSandbox::new();
+        let mut provider = SandboxProvider::new(temp.path()).unwrap();
+        for name in ["gone", "kept"] {
+            fs::write(temp.path().join(name), name).unwrap();
+            let location = Location::parse(name).unwrap();
+            provider.set_tags(&location, &["private".into()]).unwrap();
+        }
+        let id = provider.trash(&Location::parse("gone").unwrap()).unwrap().id;
+        drop(provider);
+        // The tags move to the current number when read; the trash row does not.
+        let earlier_device = ((id.0 >> 64) as u64).wrapping_add(1);
+        let internal = temp.path().join(INTERNAL_DIR);
+        for index in [TAG_INDEX_FILE, INDEX_FILE] {
+            renumber_saved_tags(&internal.join(index), earlier_device);
+        }
+
+        let mut reopened = SandboxProvider::new(temp.path()).unwrap();
+        let trashed = reopened.list_trash().unwrap()[0].id;
+        assert_ne!(trashed, id);
+        reopened.permanently_delete(trashed).unwrap();
+        // A new file may get the deleted file's inode, and would show its tag.
+        let reopened = SandboxProvider::new(temp.path()).unwrap();
+        let kept = reopened.metadata(&Location::parse("kept").unwrap()).unwrap();
+        assert_eq!(kept.tags, ["private"]);
+        assert_eq!(reopened.tags.keys().copied().collect::<Vec<_>>(), [kept.id]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn tags_saved_under_the_current_device_number_win_over_earlier_ones() {
         let temp = TempSandbox::new();
         fs::write(temp.path().join("item"), b"item").unwrap();
