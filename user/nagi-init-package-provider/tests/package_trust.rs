@@ -920,6 +920,172 @@ fn assert_persistent_update_retry(
     );
 }
 
+/// Names in the store other than its lock and index.
+#[cfg(target_os = "linux")]
+fn stored_body_names(persistence: &TestPackagePersistence) -> Vec<String> {
+    let mut names = fs::read_dir(&persistence.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != ".package-store.lock" && name != "package-digest-index.v1")
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+/// Run the store half of a release boot, then require the list shown to
+/// consumers, the durable index, and the files on disk to agree exactly.
+#[cfg(target_os = "linux")]
+fn boot_and_check_inventory<'key>(
+    persistence: &TestPackagePersistence,
+    trusted_key: &'key [u8; 32],
+    expected: &[&[u8]],
+) -> PackageServiceSessionOwner<'key> {
+    let store = persistence.open_adapter();
+    store.initialize_empty_index().unwrap();
+    store
+        .reclaim_unreferenced_at_boot()
+        .expect("an interrupted package operation must not stop the next boot");
+    let owner = PackageServiceSessionOwner::restore_from_persistent_storage(
+        Some(trusted_key),
+        InstallPolicy {
+            developer_mode: false,
+            require_signature: true,
+        },
+        &store,
+        &store,
+    )
+    .unwrap();
+
+    let (_, records) = durable_index_snapshot(persistence, expected.len());
+    let mut expected_bodies = Vec::new();
+    for bytes in expected {
+        let manifest = PackageView::parse(bytes).unwrap().manifest();
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let record = records
+            .iter()
+            .flatten()
+            .find(|record| record.app_id() == manifest.app_id())
+            .expect("the durable index lists the package");
+        assert_eq!(record.signed_package_sha256(), &digest);
+        assert_eq!(
+            owner.read_installed_system_service_package(manifest.id(), &store),
+            Ok(bytes.to_vec())
+        );
+        let snapshot = owner
+            .capture_for_system_service(bytes, manifest.id())
+            .unwrap();
+        let lease = owner.lease_for_system_service_dispatch(&snapshot).unwrap();
+        let provider = PackageSecurityProvider::new(Some(trusted_key), lease.inventory());
+        let mut listed = [InstalledPackage {
+            manifest,
+            generation: 0,
+        }; MAX_SLOTS];
+        let count = provider.list_installed(&mut listed).unwrap();
+        assert_eq!(count, expected.len());
+        assert!(listed[..count]
+            .iter()
+            .any(|row| { row.manifest == manifest && row.generation == record.generation() }));
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        expected_bodies.push(format!("package-{hex}.xapp"));
+    }
+    expected_bodies.sort();
+    assert_eq!(stored_body_names(persistence), expected_bodies);
+    owner
+}
+
+/// Leave the files that an installer stopped while publishing `bytes` leaves:
+/// either part of the staging file, or the finished file under both names.
+#[cfg(target_os = "linux")]
+fn interrupt_body_publication(
+    persistence: &TestPackagePersistence,
+    bytes: &[u8],
+    after_link: bool,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // PID 1 restarts both numbers on every boot, so a later boot reuses them.
+    let staging = persistence
+        .path
+        .join(format!(".package-blob-{}-1.tmp", std::process::id()));
+    if after_link {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        persistence
+            .open_adapter()
+            .insert_immutable(&digest, bytes)
+            .unwrap();
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        fs::hard_link(
+            persistence.path.join(format!("package-{hex}.xapp")),
+            &staging,
+        )
+        .unwrap();
+    } else {
+        fs::write(&staging, &bytes[..bytes.len() / 2]).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inventory_matches_storage_after_each_interrupted_install_update_and_removal() {
+    let key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);
+    let trusted_key = key.verifying_key().to_bytes();
+    let first = signed_package(MANIFEST, &key);
+    let peer = signed_package(OTHER_MANIFEST, &key);
+    let update = signed_package_with_executable(
+        b"id=org.nagi.fixture\nname=Fixture\nversion=2.0.0\nentry=fixture.elf\nsurfaces=compact\n",
+        b"updated fixture ELF",
+        &key,
+    );
+    let app_id = PackageView::parse(&first).unwrap().manifest().app_id();
+    let policy = InstallPolicy {
+        developer_mode: false,
+        require_signature: true,
+    };
+
+    for after_link in [false, true] {
+        let persistence = TestPackagePersistence::new();
+        let boot =
+            |expected: &[&[u8]]| boot_and_check_inventory(&persistence, &trusted_key, expected);
+        let install = |mut owner: PackageServiceSessionOwner<'_>, bytes: &[u8]| {
+            owner
+                .install_with_persistent_storage(
+                    bytes,
+                    policy,
+                    &mut persistence.open_adapter(),
+                    &mut persistence.open_adapter(),
+                )
+                .unwrap();
+        };
+
+        // First install, including the release boot that fills an empty store.
+        drop(boot(&[]));
+        interrupt_body_publication(&persistence, &first, after_link);
+        install(boot(&[]), &first);
+        install(boot(&[&first]), &peer);
+
+        // Update. The old version stays selected until the retry commits.
+        drop(boot(&[&first, &peer]));
+        interrupt_body_publication(&persistence, &update, after_link);
+        install(boot(&[&first, &peer]), &update);
+
+        // Removal, then an interrupted reinstall of the removed version.
+        boot(&[&update, &peer])
+            .remove_with_digest_index(app_id, &mut persistence.open_adapter())
+            .unwrap();
+        drop(boot(&[&peer]));
+        interrupt_body_publication(&persistence, &update, after_link);
+        install(boot(&[&peer]), &update);
+        drop(boot(&[&update, &peer]));
+    }
+}
+
 #[test]
 fn persistent_restore_rejects_tampered_blob_and_digest_index() {
     let signing_key = SigningKey::from_bytes(&TEST_ONLY_RFC8032_SEED);

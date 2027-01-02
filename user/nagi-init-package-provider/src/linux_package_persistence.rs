@@ -332,9 +332,10 @@ impl LinuxInstalledPackagePersistence {
         decode_snapshot(&bytes)
     }
 
-    /// Reclaim bodies on a trusted boot store before starting any package
-    /// reader or installer. The caller must own this startup phase exclusively:
-    /// a runtime reader can retain a digest after releasing the advisory lock.
+    /// Reclaim interrupted staging files and unreferenced bodies on a trusted
+    /// boot store before starting any package reader or installer. The caller
+    /// must own this startup phase exclusively: a runtime reader can retain a
+    /// digest after releasing the advisory lock.
     #[cfg(target_os = "linux")]
     pub fn reclaim_unreferenced_at_boot(&self) -> Result<(), InstalledPackageDigestIndexError> {
         use rustix::fs::{openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
@@ -357,41 +358,60 @@ impl LinuxInstalledPackagePersistence {
             Mode::empty(),
         )
         .map_err(|_| Failed)?;
+        let mut staging = Vec::new();
         let mut stale = Vec::new();
+        let mut body_files = std::collections::HashSet::new();
         for entry in Dir::new(directory).map_err(|_| Failed)? {
             let entry = entry.map_err(|_| Failed)?;
             let name = entry.file_name();
             let Ok(text) = name.to_str() else {
                 continue;
             };
-            let Some(digest) = text
-                .strip_prefix(BLOB_PREFIX)
-                .and_then(|s| s.strip_suffix(BLOB_SUFFIX))
-            else {
-                continue;
-            };
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                || referenced.contains(text)
-            {
+            let is_staging = is_staging_name(text);
+            if !is_staging && !is_blob_name(text) {
                 continue;
             }
             let stat = statat(&self.root, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| Failed)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                || stat.st_uid != self.owner_uid
-                || stat.st_nlink != 1
-                || stat.st_mode & 0o077 != 0
-            {
+            let file = (stat.st_dev, stat.st_ino);
+            let private = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_uid == self.owner_uid
+                && stat.st_mode & 0o077 == 0;
+            if !is_staging {
+                body_files.insert(file);
+                if referenced.contains(text) {
+                    continue;
+                }
+            }
+            if !private {
                 return Err(Failed);
             }
-            stale.push(CString::from(name));
+            let candidate = (CString::from(name), file, stat.st_nlink);
+            if is_staging {
+                staging.push(candidate);
+            } else {
+                stale.push(candidate);
+            }
         }
-        if !stale.is_empty() {
-            let deleted = stale
+        // `insert_blob_durably` links a complete staging file to its body name
+        // and then unlinks the staging name. Stopping between the two leaves
+        // one file under both names. Accept a second link only when this
+        // directory accounts for both; any other link is not ours to remove.
+        let staging_files: std::collections::HashSet<_> =
+            staging.iter().map(|(_, file, _)| *file).collect();
+        let accounted = |candidates: &[(CString, _, _)],
+                         other_names: &std::collections::HashSet<_>| {
+            candidates
                 .iter()
-                .try_for_each(|name| unlink_at(self.root.as_raw_fd(), name));
+                .all(|(_, file, links)| *links == 1 || (*links == 2 && other_names.contains(file)))
+        };
+        if !accounted(&staging, &body_files) || !accounted(&stale, &staging_files) {
+            return Err(Failed);
+        }
+        if !staging.is_empty() || !stale.is_empty() {
+            let deleted = staging
+                .iter()
+                .chain(&stale)
+                .try_for_each(|(name, _, _)| unlink_at(self.root.as_raw_fd(), name));
             let synced = self.root.sync_all();
             if deleted.is_err() || synced.is_err() {
                 return Err(OutcomeUnknown);
@@ -713,6 +733,30 @@ fn temp_name(kind: &str) -> String {
     format!(".package-{kind}-{}-{serial}.tmp", std::process::id())
 }
 
+/// Match only the names produced by `blob_name`.
+#[cfg(target_os = "linux")]
+fn is_blob_name(name: &str) -> bool {
+    name.strip_prefix(BLOB_PREFIX)
+        .and_then(|name| name.strip_suffix(BLOB_SUFFIX))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// Match only the names produced by `temp_name`.
+#[cfg(target_os = "linux")]
+fn is_staging_name(name: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(".package-blob-")
+        .or_else(|| name.strip_prefix(".package-index-"))
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(process, serial)| number(process) && number(serial))
+}
+
 fn unlink_at(dirfd: c_int, name: &CString) -> io::Result<()> {
     // SAFETY: `name` is a NUL-terminated single component below an open directory.
     if unsafe { unlinkat(dirfd, name.as_ptr(), 0) } == 0 {
@@ -820,7 +864,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn boot_reclaim_can_retry_after_rejecting_an_untrusted_orphan() {
-        use super::{blob_name, InstalledPackageDigestIndex, InstalledPackageDigestIndexError};
+        use super::{
+            blob_name, temp_name, InstalledPackageDigestIndex, InstalledPackageDigestIndexError,
+        };
         use std::os::unix::fs::symlink;
 
         let path = test_path("boot-reclaim-retry");
@@ -848,6 +894,34 @@ mod tests {
         assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated data");
 
         fs::remove_file(&untrusted).unwrap();
+
+        // A body or staging file that is also linked under a name this store
+        // did not create stays untouched, and so does everything else.
+        let staging = path.join(temp_name("blob"));
+        let foreign = path.join("foreign-link");
+        for linked in [&orphan, &staging] {
+            if linked == &staging {
+                fs::write(&staging, b"partial body").unwrap();
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            fs::hard_link(linked, &foreign).unwrap();
+            assert_eq!(
+                persistence.reclaim_unreferenced_at_boot(),
+                Err(InstalledPackageDigestIndexError::Failed)
+            );
+            assert!(orphan.exists() && linked.exists() && foreign.exists());
+            fs::remove_file(&foreign).unwrap();
+        }
+        fs::remove_file(&staging).unwrap();
+
+        // Stop after linking a complete body but before removing its staging
+        // name: both names are ours and refer to one file.
+        fs::hard_link(&orphan, &staging).unwrap();
+        let partial_index = path.join(temp_name("index"));
+        fs::write(&partial_index, b"partial index").unwrap();
+        fs::set_permissions(&partial_index, fs::Permissions::from_mode(0o600)).unwrap();
+        let similar = path.join(".package-blob-1-x.tmp");
+        fs::write(&similar, b"not a staging name").unwrap();
         drop(persistence);
         let reopened = LinuxInstalledPackagePersistence::from_trusted_directory(
             File::open(&path).unwrap(),
@@ -856,6 +930,9 @@ mod tests {
         .unwrap();
         reopened.reclaim_unreferenced_at_boot().unwrap();
         assert!(!orphan.exists());
+        assert!(!staging.exists());
+        assert!(!partial_index.exists());
+        assert_eq!(fs::read(&similar).unwrap(), b"not a staging name");
         assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated data");
         drop(reopened);
         fs::remove_dir_all(path).unwrap();

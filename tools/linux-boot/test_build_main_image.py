@@ -814,9 +814,14 @@ class KnownFailureTests(unittest.TestCase):
 
     def test_only_the_known_checks_failing_is_not_a_new_failure(self):
         known = self.result(**{"starts with Data full": False,
-                               "starts again after space is freed": False,
+                               "starts again after space is freed": True,
                                "earlier note still on Data": True})
         self.assertEqual(scenarios.exit_code("data-full-start", known), 0)
+        # The start after space is freed works since the #1119 fixes.
+        broken = self.result(**{"starts with Data full": False,
+                                "starts again after space is freed": False,
+                                "earlier note still on Data": True})
+        self.assertEqual(scenarios.exit_code("data-full-start", broken), 1)
 
     def test_fast_typing_fails_only_on_the_32_keys_text_checks_as_known(self):
         known = self.result(**{"at 32 keys/s: note body whole": False,
