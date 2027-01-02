@@ -42,8 +42,12 @@ pub const INPUT_EVENT_PAYLOAD_TYPE: &str = "nagi.desktop.input-event@1";
 pub const SURFACE_READY_PAYLOAD_TYPE: &str = "nagi.desktop.surface-ready@1";
 /// The release launcher sets this exact variable on supported app surfaces.
 pub const POINTER_WHEEL_LAUNCH_ENV: &str = "NAGI_DESKTOP_POINTER_WHEEL";
+/// The release launcher sets this exact variable for timestamped input delivery.
+pub const INPUT_CONTEXT_LAUNCH_ENV: &str = "NAGI_DESKTOP_INPUT_CONTEXT";
 
 const WHEEL_SUPPORT_PAYLOAD_TYPE: &str = "nagi.desktop.pointer-wheel-support@1";
+const INPUT_CONTEXT_SUPPORT_PAYLOAD_TYPE: &str = "nagi.desktop.input-context-support@1";
+pub const INPUT_CONTEXT_EVENT_PAYLOAD_TYPE: &str = "nagi.desktop.input-context@1";
 
 const FRAME_BEGIN_BYTES: usize = 28;
 const FRAME_CHUNK_HEADER_BYTES: usize = 28;
@@ -546,6 +550,44 @@ impl SurfaceInputEvent {
         Ok(common)
     }
 
+    fn decode_payload(payload: &[u8]) -> Result<Self, SurfaceError> {
+        if payload.len() < INPUT_COMMON_BYTES {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let kind = match payload[32] {
+            1 if payload.len() == 36 => SurfaceInputKind::Key {
+                code: read_u16(payload, 33)?,
+                pressed: read_bool(payload, 35)?,
+            },
+            2 if payload.len() == 37 => SurfaceInputKind::PointerMotion {
+                x: read_u16(payload, 33)?,
+                y: read_u16(payload, 35)?,
+            },
+            3 if payload.len() == 40 => SurfaceInputKind::PointerButton {
+                button: read_u16(payload, 33)?,
+                pressed: read_bool(payload, 35)?,
+                x: read_u16(payload, 36)?,
+                y: read_u16(payload, 38)?,
+            },
+            4 if payload.len() == 41 => SurfaceInputKind::PointerWheel {
+                x: read_u16(payload, 33)?,
+                y: read_u16(payload, 35)?,
+                horizontal: read_u16(payload, 37)? as i16,
+                vertical: read_u16(payload, 39)? as i16,
+            },
+            _ => return Err(SurfaceError::InvalidInputEvent),
+        };
+        let event = Self {
+            surface_id: read_u64(payload, 0)?,
+            surface_generation: read_u64(payload, 8)?,
+            focus_generation: read_u64(payload, 16)?,
+            sequence: read_u64(payload, 24)?,
+            kind,
+        };
+        event.validate()?;
+        Ok(event)
+    }
+
     fn validate(self) -> Result<(), SurfaceError> {
         if self.surface_id == 0
             || self.surface_generation == 0
@@ -579,6 +621,88 @@ impl SurfaceInputEvent {
             }
             _ => Err(SurfaceError::InvalidInputEvent),
         }
+    }
+}
+
+/// Trusted Desktop observation attached to one focus-routed input. Timestamps
+/// use CLOCK_MONOTONIC and are absent when the kernel device did not confirm
+/// that clock. The visible frame metadata is sampled only after its framebuffer
+/// commit succeeds; apps may use it to reject input that predates a prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceInputContext {
+    pub event: SurfaceInputEvent,
+    pub input_monotonic_ns: Option<u64>,
+    pub displayed_frame_id: Option<u64>,
+    pub displayed_monotonic_ns: Option<u64>,
+}
+
+impl SurfaceInputContext {
+    pub fn encode_payload(self) -> Result<Vec<u8>, SurfaceError> {
+        self.event.validate()?;
+        if self.displayed_frame_id.is_some() != self.displayed_monotonic_ns.is_some()
+            || self.displayed_frame_id == Some(0)
+        {
+            return Err(SurfaceError::InvalidInputEvent);
+        }
+        let mut payload = self.event.encode_payload()?;
+        for value in [
+            self.input_monotonic_ns,
+            self.displayed_frame_id,
+            self.displayed_monotonic_ns,
+        ] {
+            payload.push(u8::from(value.is_some()));
+            push_u64(&mut payload, value.unwrap_or(0));
+        }
+        if payload.len() > MAX_IPC_PAYLOAD_BYTES {
+            return Err(SurfaceError::InvalidInputEvent);
+        }
+        Ok(payload)
+    }
+
+    pub fn decode(envelope: &IpcEnvelope<'_>) -> Result<Self, SurfaceError> {
+        validate_event_envelope(envelope)?;
+        if envelope.payload_type != INPUT_CONTEXT_EVENT_PAYLOAD_TYPE
+            || envelope.payload.len() < INPUT_COMMON_BYTES + 27
+        {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let payload = envelope.payload;
+        let event_len = match payload[32] {
+            1 => 36,
+            2 => 37,
+            3 => 40,
+            4 => 41,
+            _ => return Err(SurfaceError::InvalidInputEvent),
+        };
+        if payload.len() != event_len + 27 {
+            return Err(SurfaceError::InvalidPayload);
+        }
+        let event = SurfaceInputEvent::decode_payload(&payload[..event_len])?;
+        let mut offset = event_len;
+        let mut take_optional = || -> Result<Option<u64>, SurfaceError> {
+            let present = read_bool(payload, offset)?;
+            let value = read_u64(payload, offset + 1)?;
+            offset += 9;
+            if present {
+                Ok(Some(value))
+            } else if value == 0 {
+                Ok(None)
+            } else {
+                Err(SurfaceError::InvalidPayload)
+            }
+        };
+        let context = Self {
+            event,
+            input_monotonic_ns: take_optional()?,
+            displayed_frame_id: take_optional()?,
+            displayed_monotonic_ns: take_optional()?,
+        };
+        if context.displayed_frame_id.is_some() != context.displayed_monotonic_ns.is_some()
+            || context.displayed_frame_id == Some(0)
+        {
+            return Err(SurfaceError::InvalidInputEvent);
+        }
+        Ok(context)
     }
 }
 
@@ -925,6 +1049,11 @@ pub struct SurfaceServer {
     lease: SurfaceLease,
     last_app_sequence: u64,
     next_desktop_sequence: u64,
+    // `None` means the app has not yet sent either its context capability or
+    // its first frame. Drop input during that short startup window: treating
+    // an unconsumed opt-in as a legacy client could send the wrong wire event
+    // to a context-aware reader.
+    input_context_supported: Option<bool>,
     initialized: bool,
 }
 
@@ -1067,6 +1196,7 @@ impl SurfaceServer {
             lease,
             last_app_sequence: 0,
             next_desktop_sequence: 1,
+            input_context_supported: None,
             initialized: false,
         })
     }
@@ -1216,13 +1346,32 @@ impl SurfaceServer {
         if envelope.ordering.sequence != Some(expected_sequence) {
             return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidEnvelope));
         }
+        let frame_started =
+            self.lease.assembler.pending.is_some() || self.lease.presented.is_some();
         if envelope.payload_type == WHEEL_SUPPORT_PAYLOAD_TYPE {
-            // This is the already authenticated child route. An opt-in is
-            // valid only as the first app event, before any frame.
-            if expected_sequence != 1 || !envelope.payload.is_empty() {
+            // Optional capabilities are the first one or two app events,
+            // before any frame starts. Legacy clients still send their first
+            // frame at sequence one.
+            if expected_sequence > 2
+                || frame_started
+                || !envelope.payload.is_empty()
+                || self.lease.input_support != SurfaceInputSupport::Legacy
+            {
                 return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidPayload));
             }
             self.lease.input_support = SurfaceInputSupport::PointerWheel;
+            self.last_app_sequence = expected_sequence;
+            return Ok(Some(false));
+        }
+        if envelope.payload_type == INPUT_CONTEXT_SUPPORT_PAYLOAD_TYPE {
+            if expected_sequence > 2
+                || frame_started
+                || !envelope.payload.is_empty()
+                || self.input_context_supported == Some(true)
+            {
+                return self.poison(SurfaceServerError::Contract(SurfaceError::InvalidPayload));
+            }
+            self.input_context_supported = Some(true);
             self.last_app_sequence = expected_sequence;
             return Ok(Some(false));
         }
@@ -1230,6 +1379,12 @@ impl SurfaceServer {
             Ok(message) => message,
             Err(error) => return self.poison(SurfaceServerError::Contract(error)),
         };
+        // A first frame without the optional capability establishes the
+        // legacy wire mode. Until either this or the opt-in is read, input
+        // dispatch stays fail-closed.
+        if self.input_context_supported.is_none() {
+            self.input_context_supported = Some(false);
+        }
         match self.lease.receive_frame(&self.owner, message) {
             Ok(presented) => {
                 // If cancellation raced with frame assembly, revoke before the
@@ -1261,6 +1416,55 @@ impl SurfaceServer {
             Err(error) => return self.poison(SurfaceServerError::Contract(error)),
         };
         self.write_desktop_event(INPUT_EVENT_PAYLOAD_TYPE, &payload)?;
+        Ok(true)
+    }
+
+    /// Dispatch an input event with kernel origin and the last successfully
+    /// committed display frame. Context-aware clients must use this instead of
+    /// guessing input age from socket receive time. Legacy clients keep the
+    /// original wire event unchanged.
+    pub fn dispatch_input_with_context(
+        &mut self,
+        mode: InputSecurityMode,
+        kind: SurfaceInputKind,
+        input_monotonic_ns: Option<u64>,
+        displayed_frame: Option<(u64, Option<u64>)>,
+    ) -> Result<bool, SurfaceServerError> {
+        self.ensure_initialized()?;
+        self.ensure_usable()?;
+        match self.input_context_supported {
+            // The app's capability event may already be queued on the stream
+            // while the desktop input queue wakes first. Do not emit legacy
+            // input until the app has explicitly opted in or its first frame
+            // has established that it is a legacy client.
+            None => return Ok(false),
+            Some(false) => return self.dispatch_input(mode, kind),
+            Some(true) => {}
+        }
+        let event = match self.lease.dispatch_input(&self.owner, mode, kind) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(false),
+            Err(error) => return self.poison(SurfaceServerError::Contract(error)),
+        };
+        let (displayed_frame_id, displayed_monotonic_ns) = match displayed_frame {
+            // If the display clock is unavailable, omit both fields instead
+            // of poisoning an otherwise valid input channel with a partial
+            // context. Confirmation-sensitive apps will fail closed on None.
+            Some((frame_id, Some(timestamp))) => (Some(frame_id), Some(timestamp)),
+            None | Some((_, None)) => (None, None),
+        };
+        let payload = match (SurfaceInputContext {
+            event,
+            input_monotonic_ns,
+            displayed_frame_id,
+            displayed_monotonic_ns,
+        })
+        .encode_payload()
+        {
+            Ok(payload) => payload,
+            Err(error) => return self.poison(SurfaceServerError::Contract(error)),
+        };
+        self.write_desktop_event(INPUT_CONTEXT_EVENT_PAYLOAD_TYPE, &payload)?;
         Ok(true)
     }
 
@@ -1395,6 +1599,7 @@ pub struct SurfaceClient<S> {
     next_event_sequence: u64,
     last_input_sequence: u64,
     last_focus_generation: u64,
+    input_context_supported: bool,
     poisoned: bool,
 }
 
@@ -1416,6 +1621,7 @@ impl<S: Read + Write> SurfaceClient<S> {
             next_event_sequence: 1,
             last_input_sequence: 0,
             last_focus_generation: 0,
+            input_context_supported: false,
             poisoned: false,
         }
     }
@@ -1537,6 +1743,34 @@ impl<S: Read + Write> SurfaceClient<S> {
     /// a Desktop that understands the initial capability event.
     pub fn negotiate_launched_pointer_wheel(&mut self) -> Result<(), SurfaceClientError> {
         self.negotiate_pointer_wheel(std::env::var_os(POINTER_WHEEL_LAUNCH_ENV).as_deref())
+    }
+
+    /// Opt in to Desktop input carrying the evdev origin timestamp and last
+    /// successful display commit. The launcher only sets this for a matching
+    /// server; a missing capability remains a fail-closed app condition.
+    pub fn negotiate_launched_input_context(&mut self) -> Result<bool, SurfaceClientError> {
+        if std::env::var_os(INPUT_CONTEXT_LAUNCH_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            return Ok(false);
+        }
+        self.advertise_input_context_support()?;
+        Ok(true)
+    }
+
+    pub fn advertise_input_context_support(&mut self) -> Result<(), SurfaceClientError> {
+        self.ensure_usable()?;
+        if self.ready.is_none()
+            || self.next_frame_id != 1
+            || self.next_event_sequence > 2
+            || self.input_context_supported
+        {
+            return Err(SurfaceClientError::Contract(
+                SurfaceError::InvalidInputEvent,
+            ));
+        }
+        self.write_app_event(INPUT_CONTEXT_SUPPORT_PAYLOAD_TYPE, &[])?;
+        self.input_context_supported = true;
+        Ok(())
     }
 
     fn negotiate_pointer_wheel(
@@ -1784,6 +2018,7 @@ pub struct SurfaceInputReceiver {
     ready: SurfaceReady,
     last_input_sequence: u64,
     last_focus_generation: u64,
+    input_context_supported: bool,
     shared: Arc<SharedSurfaceChannel>,
 }
 
@@ -1830,6 +2065,55 @@ impl SurfaceInputReceiver {
         self.last_input_sequence = event.sequence;
         self.last_focus_generation = event.focus_generation;
         Ok(Some(event))
+    }
+
+    /// Receive a context-aware event after `advertise_input_context_support`.
+    /// Missing timestamps are retained as `None`; callers making a visible
+    /// confirmation decision must reject them.
+    pub fn receive_input_context(
+        &mut self,
+    ) -> Result<Option<SurfaceInputContext>, SurfaceClientError> {
+        if self.shared.is_poisoned() {
+            return Err(SurfaceClientError::ChannelPoisoned);
+        }
+        if !self.input_context_supported {
+            return self.poison_contract(SurfaceError::InvalidInputEvent);
+        }
+        let Some(wire) = (match read_frame(&mut self.stream) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.shared.poison();
+                return Err(SurfaceClientError::Transport(error));
+            }
+        }) else {
+            self.shared.poison();
+            return Ok(None);
+        };
+        let envelope = match IpcEnvelope::decode(&wire) {
+            Ok(envelope) => envelope,
+            Err(_) => return self.poison_contract(SurfaceError::InvalidEnvelope),
+        };
+        if !route_matches(&envelope, self.config.desktop_id, self.config.app_id)
+            || envelope.payload_type != INPUT_CONTEXT_EVENT_PAYLOAD_TYPE
+            || envelope.correlation_id != self.config.correlation_id
+        {
+            return self.poison_contract(SurfaceError::InvalidEnvelope);
+        }
+        let context = match SurfaceInputContext::decode(&envelope) {
+            Ok(context) => context,
+            Err(error) => return self.poison_contract(error),
+        };
+        let event = context.event;
+        if event.surface_id != self.ready.surface_id
+            || event.surface_generation != self.ready.surface_generation
+            || event.sequence <= self.last_input_sequence
+            || event.focus_generation < self.last_focus_generation
+        {
+            return self.poison_contract(SurfaceError::StaleInputEvent);
+        }
+        self.last_input_sequence = event.sequence;
+        self.last_focus_generation = event.focus_generation;
+        Ok(Some(context))
     }
 
     fn poison_contract<T>(&mut self, error: SurfaceError) -> Result<T, SurfaceClientError> {
@@ -1949,6 +2233,7 @@ impl SurfaceClient<UnixStream> {
                 ready,
                 last_input_sequence: self.last_input_sequence,
                 last_focus_generation: self.last_focus_generation,
+                input_context_supported: self.input_context_supported,
                 shared: Arc::clone(&shared),
             },
             SurfaceInputCancel { shared },
@@ -2407,6 +2692,188 @@ mod tests {
             .dispatch_input(InputSecurityMode::Ordinary, wheel)
             .unwrap());
         assert_eq!(client.receive_input_event().unwrap().unwrap().kind, wheel);
+    }
+
+    #[test]
+    fn input_context_is_bound_to_focus_event_and_last_committed_display_frame() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        server.focus(7).unwrap();
+        client.initialize().unwrap();
+        client.advertise_input_context_support().unwrap();
+        let (mut writer, mut input, _cancel) = client.into_split().unwrap();
+
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(writer.present_frame(2, 2, &[0x5a; 16]).unwrap(), 1);
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+        assert!(server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(900),
+                Some((1, Some(800))),
+            )
+            .unwrap());
+
+        let context = input.receive_input_context().unwrap().unwrap();
+        assert_eq!(context.event.focus_generation, 7);
+        assert_eq!(context.input_monotonic_ns, Some(900));
+        assert_eq!(context.displayed_frame_id, Some(1));
+        assert_eq!(context.displayed_monotonic_ns, Some(800));
+
+        assert!(server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                None,
+                Some((2, None)),
+            )
+            .unwrap());
+        let context = input.receive_input_context().unwrap().unwrap();
+        assert_eq!(context.input_monotonic_ns, None);
+        assert_eq!(context.displayed_frame_id, None);
+        assert_eq!(context.displayed_monotonic_ns, None);
+    }
+
+    #[test]
+    fn input_before_context_capability_is_consumed_is_dropped() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        server.focus(7).unwrap();
+        client.initialize().unwrap();
+        client.advertise_input_context_support().unwrap();
+        let (mut writer, mut input, _cancel) = client.into_split().unwrap();
+
+        // Model the desktop input queue becoming ready before its surface
+        // worker has consumed the opt-in already written by the app.
+        assert!(!server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(900),
+                None,
+            )
+            .unwrap());
+
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        writer.present_frame(2, 2, &[0x5a; 16]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+
+        assert!(server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(901),
+                Some((1, Some(800))),
+            )
+            .unwrap());
+        let context = input.receive_input_context().unwrap().unwrap();
+        assert_eq!(context.event.sequence, 1);
+        assert_eq!(context.input_monotonic_ns, Some(901));
+    }
+
+    #[test]
+    fn first_legacy_frame_enables_legacy_input_after_startup() {
+        let (desktop_stream, app_stream) = UnixStream::pair().unwrap();
+        let config = route_config();
+        let ready = assignment();
+        let mut server = SurfaceServer::new(desktop_stream, owner(), config, ready).unwrap();
+        let mut client = SurfaceClient::new(app_stream, config);
+        server.initialize().unwrap();
+        server.focus(7).unwrap();
+        client.initialize().unwrap();
+        let (mut writer, mut input, _cancel) = client.into_split().unwrap();
+
+        // Do not send legacy input until the first frame proves this client
+        // did not opt into input-context messages.
+        assert!(!server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(900),
+                None,
+            )
+            .unwrap());
+
+        writer.present_frame(2, 2, &[0x5a; 16]).unwrap();
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(false));
+        assert_eq!(server.receive_frame().unwrap(), Some(true));
+
+        assert!(server
+            .dispatch_input_with_context(
+                InputSecurityMode::Ordinary,
+                SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+                Some(901),
+                Some((1, Some(800))),
+            )
+            .unwrap());
+        assert_eq!(
+            input.receive_input_event().unwrap(),
+            Some(SurfaceInputEvent {
+                surface_id: 3,
+                surface_generation: 5,
+                focus_generation: 7,
+                sequence: 1,
+                kind: SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn input_context_rejects_a_partial_display_clock_pair() {
+        let context = SurfaceInputContext {
+            event: SurfaceInputEvent {
+                surface_id: 3,
+                surface_generation: 5,
+                focus_generation: 7,
+                sequence: 1,
+                kind: SurfaceInputKind::Key {
+                    code: 28,
+                    pressed: true,
+                },
+            },
+            input_monotonic_ns: Some(900),
+            displayed_frame_id: Some(1),
+            displayed_monotonic_ns: None,
+        };
+        assert_eq!(
+            context.encode_payload(),
+            Err(SurfaceError::InvalidInputEvent)
+        );
     }
 
     #[test]

@@ -1,3 +1,12 @@
+## M08 / M10 Files identity probe — 2027-01-02
+
+Status: `PARTIAL`. A development image mode replaces the Files executable
+with a client that sends forged caller fields and locations outside its
+root over the normal owner channel. One boot is judged from stopped Data.
+Host tests pass; no guest has run it. Files only: ten other checklist
+items are left out with reasons.
+See [Files identity probe](architecture/files-identity-probe.md).
+
 ## M15.04 / M15.06 development A/B Identity recovery — 2027-01-01
 
 Status: `PARTIAL`. Pair the development C1 snapshot store with the
@@ -6,6 +15,8 @@ C1 recovery store retains A's active operation and rejects B's next
 intent when B has no terminal receipt for A. The isolated trial can
 initialize its store. A confirmed boot must reopen an existing recovery
 record. The next guest run and product Data migration remain open.
+The readback after recovery now checks the row that recovery committed;
+the earlier check rejected every recovered B. No guest has run this fix.
 See [development System A/B](decisions/linux-system-ab-development.md).
 
 ## NDP-02/08/09 real Manifest validator connection — 2026-11-17

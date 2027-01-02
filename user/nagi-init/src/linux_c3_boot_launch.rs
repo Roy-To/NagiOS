@@ -834,7 +834,7 @@ impl AuthenticatedBootService<'_> {
     }
 
     #[cfg(nagi_dev_ab_identity)]
-    pub(super) fn report_development_ab_readback(&self) -> io::Result<()> {
+    fn report_development_ab_readback(&self, recovered: &C3DurableSlotReceipt) -> io::Result<()> {
         let selection = self.owner.development_ab.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -848,9 +848,11 @@ impl AuthenticatedBootService<'_> {
             )
         })?;
         let filesystem_uuid = data.verified_filesystem_uuid()?;
-        self.owner
-            .c3
-            .require_current_boot_live_receipt(self.recovery_scope(), &self.proof)?;
+        self.owner.c3.require_recovered_boot_live_receipt(
+            self.recovery_scope(),
+            &self.proof,
+            recovered,
+        )?;
         super::log_pid1_stderr(format_args!(
             "{}",
             selection.durable_readback_message(filesystem_uuid)

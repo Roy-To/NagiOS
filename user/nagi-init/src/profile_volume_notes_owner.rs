@@ -621,6 +621,63 @@ impl AuthorizedProfileSnapshot {
     }
 }
 
+/// The current time as the saved policy records it.
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    linux_task24_owner_co_location,
+    feature = "desktop-login"
+))]
+#[cfg_attr(not(feature = "linux-home-app"), allow(dead_code))]
+pub(crate) fn policy_time() -> Result<
+    nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp,
+    ProfileVolumeNotesOwnerError,
+> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|now| {
+            nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp::from_unix_seconds(
+                now.as_secs(),
+            )
+        })
+        .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)
+}
+
+/// Whether an explicit refusal is in force, asking `read` for the decision now
+/// and at the end of time. The second look keeps a refusal without an expiry
+/// in force after the clock was set back to before it was saved.
+#[cfg(all(
+    linux_task24_initial_login_runtime,
+    linux_task24_owner_co_location,
+    feature = "desktop-login"
+))]
+#[cfg_attr(not(feature = "linux-home-app"), allow(dead_code))]
+pub(crate) fn denial_in_force(
+    now: nagi_profile_volume_notes_owner::permission_contract::UnixTimestamp,
+    session: nagi_profile_volume_notes_owner::permission_contract::SessionId,
+    mut read: impl FnMut(
+        &nagi_profile_volume_notes_owner::permission_contract::EvaluationContext,
+    ) -> Result<
+        nagi_profile_volume_notes_owner::permission_contract::DecisionReason,
+        ProfileVolumeNotesOwnerError,
+    >,
+) -> Result<bool, ProfileVolumeNotesOwnerError> {
+    use nagi_profile_volume_notes_owner::permission_contract::{
+        DecisionReason::*, EvaluationContext, UnixTimestamp,
+    };
+
+    for at in [now, UnixTimestamp::from_unix_seconds(u64::MAX)] {
+        match read(&EvaluationContext::new(at, Some(session.clone())))? {
+            ExplicitlyDenied => return Ok(true),
+            InvalidRequest | UnknownCapability | PolicyStoreUnavailable => {
+                return Err(ProfileVolumeNotesOwnerError::Unavailable)
+            }
+            AuthorizedByGrant | NoGrant | ScopeMismatch | NotYetValid | Expired | Revoked
+            | WrongSession | OneShotConsumed => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Restricted access to the permission object for one authenticated Session.
 #[cfg(all(
     linux_task24_initial_login_runtime,
@@ -658,6 +715,34 @@ impl AuthorizedPermissionPolicy {
                     .restrict_permission(registry, request, change, now)
             })
             .map_err(|_| ProfileVolumeNotesOwnerError::Unavailable)?
+    }
+
+    /// Whether the user saved a refusal of `request`. This never allows
+    /// anything: the caller's other gates still decide, and an error refuses.
+    pub(crate) fn explicitly_denies(
+        &self,
+        registry: nagi_profile_volume_notes_owner::permission_contract::CapabilityRegistry,
+        request: &nagi_profile_volume_notes_owner::permission_contract::AccessRequest,
+    ) -> Result<bool, ProfileVolumeNotesOwnerError> {
+        use nagi_profile_volume_notes_owner::permission_contract::SessionId as PolicySessionId;
+        use ProfileVolumeNotesOwnerError::Unavailable;
+
+        let now = policy_time()?;
+        self.0
+            .revalidation
+            .with_live_session_effect(|| {
+                let session = PolicySessionId::new(self.0.revalidation.session_id().as_str())
+                    .map_err(|_| Unavailable)?;
+                denial_in_force(now, session, |context| {
+                    self.0.storage.with_permission_decision(
+                        registry.clone(),
+                        request,
+                        context,
+                        |decision| decision.reason(),
+                    )
+                })
+            })
+            .map_err(|_| Unavailable)?
     }
 
     /// Keep the live Session and confirmed policy throughout an authorized effect.

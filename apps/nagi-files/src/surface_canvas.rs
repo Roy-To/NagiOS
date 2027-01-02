@@ -177,7 +177,7 @@ pub(crate) fn caption_shows_filename(path: &str, width: i32) -> bool {
 /// Returns the part of `value` that fits `max_width` unscaled pixels, and the
 /// ellipsis to draw after it when the line had to be shortened. A box too
 /// narrow for an ellipsis keeps only the complete glyphs that fit.
-fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
+pub(crate) fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
     let ellipsis_width = i32::from(glyph(ELLIPSIS).width);
     let mut used = 0;
     let mut shortened = 0;
@@ -196,6 +196,64 @@ fn fit_line(value: &str, max_width: i32) -> (&str, Option<char>) {
         used += i32::from(glyph.advance);
     }
     (value, None)
+}
+
+/// Pixels that `value` needs to be drawn whole by `fit_line`'s rule: the
+/// advance of every glyph but the last, and the width of the last.
+pub(crate) fn caption_text_width(value: &str) -> i32 {
+    let mut used = 0;
+    let mut needed = 0;
+    for character in value.chars() {
+        let glyph = glyph(character);
+        needed = used + i32::from(glyph.width);
+        used += i32::from(glyph.advance);
+    }
+    needed
+}
+
+/// Splits a message into at most `max_rows` caption rows that each fit
+/// `max_width`, breaking at spaces where a row has one and between other
+/// characters otherwise. A row never starts with closing punctuation while
+/// the character before it can go down with it. If the message needs more
+/// rows, the rest stays on the last row and the painter ends it with an
+/// ellipsis, so text is only shortened where the surface has no more room.
+pub(crate) fn wrap_caption(value: &str, max_width: i32, max_rows: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() && rows.len() + 1 < max_rows.max(1) {
+        if caption_text_width(rest) <= max_width {
+            break;
+        }
+        let mut end = 0;
+        let mut last_space = None;
+        for (index, character) in rest.char_indices() {
+            let next = index + character.len_utf8();
+            if caption_text_width(rest[..next].trim_end()) > max_width {
+                break;
+            }
+            if character == ' ' {
+                last_space = Some(index);
+            }
+            end = next;
+        }
+        if let Some(space) = last_space.filter(|&space| !rest[..space].trim_end().is_empty()) {
+            end = space;
+        } else if end == 0 {
+            // Not even one glyph fits: keep one per row rather than none.
+            end = rest.chars().next().map_or(0, char::len_utf8);
+        } else if rest[end..].starts_with(['、', '。', '）', '」', ')', ',', '.']) {
+            let previous = rest[..end].chars().next_back().map_or(0, char::len_utf8);
+            if end > previous {
+                end -= previous;
+            }
+        }
+        rows.push(rest[..end].trim_end().to_owned());
+        rest = rest[end..].trim_start();
+    }
+    if !rest.is_empty() || rows.is_empty() {
+        rows.push(rest.to_owned());
+    }
+    rows
 }
 
 #[derive(Clone, Copy)]

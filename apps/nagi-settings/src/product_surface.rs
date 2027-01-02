@@ -406,7 +406,8 @@ pub(crate) fn draw_product_settings(
         let line_bounds = ProductCanvasRect::new(
             8,
             status_top + index as i32 * line_height,
-            PRODUCT_SETTINGS_WIDTH - 16,
+            (PRODUCT_SETTINGS_WIDTH - 16)
+                .max(display_width(&line).min(PRODUCT_SETTINGS_WIDTH - 16 + STATUS_HANG)),
             line_height,
         );
         canvas.text(line_bounds, &line, TypeRole::Caption, ColorRole::Danger);
@@ -448,7 +449,9 @@ fn wrap_text(value: &str, maximum: i32) -> Vec<String> {
     let mut last_space_end = None;
     for (index, character) in value.char_indices() {
         let next = character_width(character);
-        if width > 0 && width + next > maximum {
+        // Closing punctuation hangs past the line's end instead of starting
+        // a line of its own; the status box leaves room for one such glyph.
+        if width > 0 && width + next > maximum && !hangs(character) {
             let end = last_space_end.unwrap_or(index);
             lines.push(value[start..end].to_owned());
             start = end;
@@ -465,6 +468,14 @@ fn wrap_text(value: &str, maximum: i32) -> Vec<String> {
     }
     lines
 }
+
+/// Japanese closing punctuation may hang past the end of a status line.
+const fn hangs(character: char) -> bool {
+    matches!(character, '、' | '。' | '，' | '．' | '」' | '）')
+}
+
+/// Room to the right of a status line for one hanging glyph.
+const STATUS_HANG: i32 = 8;
 
 // The standalone Settings surface uses the shared bitmap painter's fixed
 // cell metrics. Keeping these values local avoids pulling Nagi-target font
@@ -623,3 +634,6 @@ pub(crate) use client::ProductSettingsClient;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fit_tests;

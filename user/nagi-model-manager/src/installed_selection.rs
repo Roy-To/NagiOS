@@ -2027,6 +2027,34 @@ mod tests {
             }
         }
         #[test]
+        fn idle_session_revocation_reaps_the_resident_model_once() {
+            let (mut service, state, cap, id) = setup();
+            selected(&mut service, &cap, &id);
+            service
+                .generate(1, &1, &generation(&cap, 1), &NeverCancel)
+                .unwrap();
+            assert_eq!(service.backend().inner.load_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+            assert_eq!(service.backend().live.get(), 1);
+
+            state.locked.set(true);
+            assert_eq!(
+                service.sync_session(&1, &NeverCancel),
+                Err(InstalledSelectionError::Owner(ReceiptError::Denied))
+            );
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().live.get(), 0);
+            assert_eq!(service.resource_report().loaded_model_sessions, 0);
+            assert!(service.model_id().is_none());
+
+            assert_eq!(
+                service.sync_session(&1, &NeverCancel),
+                Err(InstalledSelectionError::Owner(ReceiptError::Denied))
+            );
+            assert_eq!(service.backend().inner.unload_count, 1);
+            assert_eq!(service.backend().inner.infer_count, 1);
+        }
+        #[test]
         fn old_epoch_receipt_and_live_session_fail_without_inference() {
             for mode in 0..4 {
                 let (mut service, state, cap, id) = setup();

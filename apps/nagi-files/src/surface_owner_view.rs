@@ -22,6 +22,8 @@ const MIN_PANE_HEIGHT_WITH_FOCUSED_ROW: i32 = 67;
 const OVERLAY_CAPTION_HEIGHT: i32 = 16;
 const OVERLAY_LINE_HEIGHT: i32 = 12;
 const MAX_TRASH_VISIBLE_LINES: usize = 7;
+/// A message longer than this many rows ends with an ellipsis on the last.
+const MAX_CAPTION_ROWS: usize = 3;
 const POINTER_ROW_HEIGHT: i32 = 20;
 const POINTER_FULL_WIDTH: i32 = 300;
 const POINTER_COMPACT_WIDTH: i32 = 72;
@@ -404,16 +406,18 @@ impl OwnerView {
         locale: Locale,
         buttons: &[(u16, &str, bool)],
     ) {
-        let cell = (width - 12) / buttons.len() as i32;
-        for (i, &(code, key, enabled)) in buttons.iter().enumerate() {
+        let cells = pointer_cells(width - 12, locale, buttons);
+        let mut x = 6;
+        for (&(code, key, enabled), cell) in buttons.iter().zip(cells) {
+            let cell_x = x;
+            x += cell;
             if !enabled {
                 continue;
             }
             let Some(label) = crate::localization::text(locale, key) else {
                 continue;
             };
-            let x = 6 + i as i32 * cell;
-            let rect = FilesCanvasRect::new(x, y + 2, cell - 4, POINTER_ROW_HEIGHT - 4);
+            let rect = FilesCanvasRect::new(cell_x, y + 2, cell - 4, POINTER_ROW_HEIGHT - 4);
             canvas.fill_rect(rect, ColorRole::Surface);
             canvas.frame_rect(rect, ColorRole::Border);
             canvas.text(
@@ -1154,13 +1158,17 @@ impl OwnerView {
                 .unwrap_or_default()
                 .to_owned()
         };
+        // Messages wrap instead of being cut; paths and file text do not.
+        let text_width = width - 12;
+        let wrapped_in =
+            |key, rows| crate::surface_canvas::wrap_caption(&message(key), text_width, rows);
+        let wrapped = |key| wrapped_in(key, MAX_CAPTION_ROWS);
+        let extra_caption_rows = |key| wrapped(key).len().saturating_sub(1);
         let (caption, lines) = if self.reconciliation_required {
             (
                 "files.error.partial_failure",
-                vec![
-                    message("files.error.partial_close"),
-                    message("files.error.partial_check"),
-                ],
+                // Both messages are wrapped below with the caption.
+                Vec::new(),
             )
         } else if let Some((name, invalid)) = self.keys.name_input() {
             let caption = if self.keys.choosing_search_query() {
@@ -1188,7 +1196,13 @@ impl OwnerView {
                 .iter()
                 .position(|entry| Some(entry.id) == selected)
                 .unwrap_or(0);
+            let caption = if self.rejected {
+                "files.error.permission"
+            } else {
+                "files.owner.trash"
+            };
             let visible = overlay_line_capacity(height)
+                .saturating_sub(extra_caption_rows(caption))
                 .clamp(1, MAX_TRASH_VISIBLE_LINES)
                 .min(self.trash.len());
             let start = focus.saturating_sub(visible.saturating_sub(1));
@@ -1203,11 +1217,6 @@ impl OwnerView {
                     format!("{mark} {}", entry.original_location.as_str())
                 })
                 .collect();
-            let caption = if self.rejected {
-                "files.error.permission"
-            } else {
-                "files.owner.trash"
-            };
             (caption, lines)
         } else if self.copy_conflict {
             ("files.error.conflict", Vec::new())
@@ -1220,10 +1229,14 @@ impl OwnerView {
                 self.search_selectable.clear();
                 ("files.owner.search_no_results", Vec::new())
             } else {
-                let capacity =
-                    ((height - MIN_PANE_HEIGHT_WITH_FOCUSED_ROW - OVERLAY_CAPTION_HEIGHT)
-                        / OVERLAY_LINE_HEIGHT)
-                        .clamp(0, MAX_TRASH_VISIBLE_LINES as i32) as usize;
+                let caption_rows = extra_caption_rows("files.owner.search_results") as i32;
+                let capacity = ((height
+                    - MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
+                    - OVERLAY_CAPTION_HEIGHT
+                    - OVERLAY_LINE_HEIGHT * caption_rows)
+                    / OVERLAY_LINE_HEIGHT)
+                    .clamp(0, MAX_TRASH_VISIBLE_LINES as i32)
+                    as usize;
                 self.search_visible = capacity.min(results.len());
                 self.search_start = self
                     .search_start
@@ -1258,7 +1271,10 @@ impl OwnerView {
                 "files.owner.preview",
                 self.preview
                     .iter()
-                    .take(overlay_line_capacity(height))
+                    .take(
+                        overlay_line_capacity(height)
+                            .saturating_sub(extra_caption_rows("files.owner.preview")),
+                    )
                     .cloned()
                     .collect(),
             )
@@ -1267,8 +1283,35 @@ impl OwnerView {
         } else {
             ("files.owner.shortcuts", Vec::new())
         };
-        let caption = crate::localization::text(locale, caption).unwrap_or_default();
-        let overlay_height = OVERLAY_CAPTION_HEIGHT + OVERLAY_LINE_HEIGHT * lines.len() as i32;
+        // A message that has no room for all its rows keeps fewer, the last
+        // one ending in an ellipsis: a hint is never hidden where one row
+        // fits beside the list, and an active overlay stays on the surface.
+        let mut lines = lines;
+        let room = if active_overlay {
+            height
+        } else {
+            height.saturating_sub(MIN_PANE_HEIGHT_WITH_FOCUSED_ROW)
+        };
+        let mut max_rows = MAX_CAPTION_ROWS;
+        let caption = loop {
+            let rows = wrapped_in(caption, max_rows);
+            if self.reconciliation_required {
+                lines = [
+                    wrapped_in("files.error.partial_close", max_rows),
+                    wrapped_in("files.error.partial_check", max_rows),
+                ]
+                .concat();
+            }
+            let needed = OVERLAY_CAPTION_HEIGHT
+                + OVERLAY_LINE_HEIGHT * (rows.len() + lines.len() - 1) as i32;
+            if max_rows == 1 || room >= needed {
+                break rows;
+            }
+            max_rows -= 1;
+        };
+        let lines_height = OVERLAY_LINE_HEIGHT * lines.len() as i32;
+        let lines_offset = OVERLAY_LINE_HEIGHT * (caption.len() as i32 - 1);
+        let overlay_height = OVERLAY_CAPTION_HEIGHT + lines_offset + lines_height;
         if !active_overlay
             && height.saturating_sub(overlay_height) < MIN_PANE_HEIGHT_WITH_FOCUSED_ROW
         {
@@ -1280,7 +1323,7 @@ impl OwnerView {
         if self.search_results.is_some() && self.search_visible > 0 {
             self.search_scroll_bounds = Some(FilesCanvasRect::new(
                 6,
-                top + 14,
+                top + 14 + lines_offset,
                 width - 12,
                 OVERLAY_LINE_HEIGHT * lines.len() as i32,
             ));
@@ -1289,17 +1332,24 @@ impl OwnerView {
             FilesCanvasRect::new(0, top, width, height - top),
             ColorRole::Canvas,
         );
-        canvas.text(
-            FilesCanvasRect::new(6, top + 2, width - 12, 12),
-            caption,
-            TypeRole::Caption,
-            ColorRole::TextSecondary,
-        );
+        for (index, row) in caption.iter().enumerate() {
+            canvas.text(
+                FilesCanvasRect::new(
+                    6,
+                    top + 2 + OVERLAY_LINE_HEIGHT * index as i32,
+                    width - 12,
+                    12,
+                ),
+                row,
+                TypeRole::Caption,
+                ColorRole::TextSecondary,
+            );
+        }
 
         for (index, line) in lines.iter().enumerate() {
             let row = FilesCanvasRect::new(
                 6,
-                top + 14 + OVERLAY_LINE_HEIGHT * index as i32,
+                top + 14 + lines_offset + OVERLAY_LINE_HEIGHT * index as i32,
                 width - 12,
                 OVERLAY_LINE_HEIGHT,
             );
@@ -1340,6 +1390,34 @@ fn reconciliation_input_disposition(kind: &SurfaceInputKind) -> InputDisposition
     }
 }
 
+/// Widths of the pointer buttons in one row. Each button first gets the room
+/// its label needs (label, text inset and gap), so no label is cut while the
+/// row can hold them all; the rest of the row is shared out evenly. The
+/// widths depend on every label, not only the enabled ones, so a button stays
+/// where it is when another one is enabled or disabled. A row too narrow for
+/// all labels falls back to equal cells.
+fn pointer_cells(available: i32, locale: Locale, buttons: &[(u16, &str, bool)]) -> Vec<i32> {
+    let count = buttons.len().max(1) as i32;
+    let natural: Vec<i32> = buttons
+        .iter()
+        .map(|&(_, key, _)| {
+            crate::localization::text(locale, key)
+                .map_or(0, crate::surface_canvas::caption_text_width)
+                + 12
+        })
+        .collect();
+    let total: i32 = natural.iter().sum();
+    if total > available {
+        return vec![available / count; buttons.len()];
+    }
+    let spare = available - total;
+    natural
+        .iter()
+        .enumerate()
+        .map(|(index, width)| width + spare / count + i32::from((index as i32) < spare % count))
+        .collect()
+}
+
 fn overlay_line_capacity(height: i32) -> usize {
     height
         .saturating_sub(MIN_PANE_HEIGHT_WITH_FOCUSED_ROW + OVERLAY_CAPTION_HEIGHT)
@@ -1350,6 +1428,10 @@ fn overlay_line_capacity(height: i32) -> usize {
 fn unexpected() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
+
+#[cfg(test)]
+#[path = "surface_owner_view_fit_tests.rs"]
+mod fit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1804,9 +1886,11 @@ mod tests {
         view.rejected = true;
         canvas.texts.clear();
         view.draw_overlay(&mut canvas, 320, 180, Locale::EnUs);
-        assert!(canvas.texts.iter().any(|line| {
-            line == crate::localization::text(Locale::EnUs, "files.error.permission").unwrap()
-        }));
+        // The warning wraps onto as many rows as it needs at this width.
+        assert!(canvas
+            .texts
+            .join(" ")
+            .contains(crate::localization::text(Locale::EnUs, "files.error.permission").unwrap()));
         assert!(view.trash_pointer_rows.len() > 1);
         let (first_id, first_row) = view.trash_pointer_rows[0];
         assert_ne!(first_id, id);
@@ -2169,7 +2253,7 @@ mod tests {
         let mut canvas = OverlayCanvas::default();
         view.draw_overlay(&mut canvas, 320, 160, Locale::EnUs);
         let message = crate::localization::text(Locale::EnUs, "files.error.permission").unwrap();
-        assert!(canvas.texts.iter().any(|line| line == message));
+        assert!(canvas.texts.join(" ").contains(message));
         assert_eq!(
             view.on_input(&mut app, key_input(108)).unwrap(),
             InputDisposition::Unchanged

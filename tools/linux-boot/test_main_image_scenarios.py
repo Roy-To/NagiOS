@@ -785,7 +785,8 @@ class HomePublicResultTests(unittest.TestCase):
                     "scope": "development_guest", "scenario": scenario, "locale": "en", "source": SOURCE,
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "recorded": {"Home search manifest sha256": "a" * 64, "private": "/tmp/fixture.raw",
-                                 "Home search after relogin reboot media": ["system", "data"]},
+                                 "Home search after relogin reboot media": ["system", "data"],
+                                 "Home search refusal reboot media": ["system", "data"]},
                     "artifacts": {"kernel.bzImage": "b" * 64, "system.raw": "c" * 64},
                     "steps": [{"screen": "private-screen.ppm"}],
                 }
@@ -795,18 +796,21 @@ class HomePublicResultTests(unittest.TestCase):
                     "passed": True, "release_accepted": False, "checks": dict.fromkeys(names, True),
                     "home_manifest_sha256": "a" * 64, "kernel_sha256": "b" * 64,
                 }
-                if scenario == "home-search-setup":
-                    expected["after_relogin_media"] = ["system", "data"]
+                if scenario == "home-search-refusals":
+                    expected["not_covered"] = list(scenarios.HOME_PUBLIC_NOT_COVERED[scenario])
+                recorded_name, public_name = scenarios.HOME_REBOOT_MEDIA.get(scenario, (None, None))
+                if public_name:
+                    expected[public_name] = ["system", "data"]
                 self.assertEqual(public, expected)
-                if scenario == "home-search-setup":
+                if public_name:
                     for recorded in (
                         {"Home search manifest sha256": "a" * 64},
-                        {**raw["recorded"], "Home search after relogin reboot media": ["system"]},
+                        {**raw["recorded"], recorded_name: ["system"]},
                     ):
                         with self.subTest(recorded=recorded):
                             failed = scenarios.home_public_result(scenario, SOURCE, {**raw, "recorded": recorded})
                             self.assertFalse(failed["passed"])
-                            self.assertNotIn("after_relogin_media", failed)
+                            self.assertNotIn(public_name, failed)
                 for invalid in (
                     {"source": "2" * 40}, {"scenario": "files-move"}, {"locale": "ja"},
                     {"release_accepted": True}, {"error": "/tmp/fixture.raw"},
@@ -909,6 +913,7 @@ class ScenarioEvidenceTests(unittest.TestCase):
             with self.subTest(started=started, before=before, after=after):
                 scenario = Mock(steps=[], info={})
                 first, full, recovered = Mock(), Mock(), Mock()
+                full.lines.return_value = [scenarios.DATA_FULL_SHOWN]
                 scenario.boot.side_effect = [first, full, recovered]
                 scenario.try_start.side_effect = [False, started]
                 with (patch.object(scenarios, "fill_data", return_value=([], [])),
@@ -920,6 +925,60 @@ class ScenarioEvidenceTests(unittest.TestCase):
                 self.assertIs(checks.get("saving works again after space is freed"), expected)
                 recovery_save = call(recovered, "after cleanup", "saved again")
                 self.assertEqual(scenario.note.call_args_list.count(recovery_save), int(started))
+
+    def test_a_stop_at_zero_blocks_must_say_that_data_is_full(self):
+        shown = scenarios.DATA_FULL_SHOWN
+        prefix = "nagi-init: startup stop "
+        for started, lines, expected in (
+            (True, [], True),
+            (False, ["nagi-init: startup failed", shown], True),
+            (False, ["nagi-init: startup failed"], False),
+            (False, [f"{prefix}shown reason=other"], False),
+            (False, [f"{prefix}shown reason=previous_start_unconfirmed"], False),
+            (False, [f"{prefix}not shown reason=data_full (no display)"], False),
+        ):
+            for name in ("data-full-start", "data-full"):
+                with self.subTest(name=name, started=started, lines=lines):
+                    scenario = Mock(steps=[], info={})
+                    stopped, later = Mock(), Mock()
+                    stopped.lines.return_value = lines
+                    # A reason from another boot must not count.
+                    later.lines.return_value = [shown]
+                    if name == "data-full-start":
+                        scenario.boot.side_effect = [later, stopped, later]
+                        scenario.try_start.side_effect = [started, True]
+                        blocks = (0, 1)
+                    else:
+                        scenario.boot.side_effect = [later, later, later, stopped, later]
+                        scenario.try_start.side_effect = [True, True, started, True]
+                        blocks = (2, 0)
+                    with (patch.object(scenarios, "reserved_blocks", return_value=4),
+                          patch.object(scenarios, "fill_data", return_value=([], [])),
+                          patch.object(scenarios, "free_blocks", side_effect=blocks),
+                          patch.object(scenarios, "free_blocks_after_run", return_value=0),
+                          patch.object(scenarios, "free_space", return_value=[]),
+                          patch.object(scenarios, "read_data", return_value=DataView())):
+                        checks = scenarios.SCENARIOS[name](scenario)
+                    self.assertIs(checks["starts or says that Data is full"], expected)
+
+    def test_only_the_start_at_zero_blocks_is_a_known_data_full_failure(self):
+        for name, start in (("data-full-start", "starts with Data full"),
+                            ("data-full", "starts with Data completely full")):
+            for broken, expected in (
+                (None, 0),
+                ("starts or says that Data is full", 1),
+                ("starts again after space is freed", 1),
+                ("saving works again after space is freed", 1),
+                ("no file system damage", 1),
+            ):
+                with (self.subTest(name=name, broken=broken),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    checks = {start: False}
+                    if broken is not None:
+                        checks[broken] = False
+                    self.assertEqual(scenarios.exit_code(name, {
+                        "passed": False, "locale": "en", "checks": checks,
+                    }), expected)
 
     def test_files_move_requires_the_same_inode(self):
         source = "z-m23-source"
