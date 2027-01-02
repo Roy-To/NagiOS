@@ -60,8 +60,7 @@ impl<'de> Deserialize<'de> for JobId {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
+        Ok(Self(deserialize_token(deserializer, MAX_ID_BYTES)?))
     }
 }
 
@@ -92,8 +91,7 @@ impl<'de> Deserialize<'de> for OpaqueRef {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
+        Ok(Self(deserialize_token(deserializer, MAX_ID_BYTES)?))
     }
 }
 
@@ -118,8 +116,7 @@ impl<'de> Deserialize<'de> for ProgressCode {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
+        Ok(Self(deserialize_token(deserializer, 48)?))
     }
 }
 
@@ -146,8 +143,7 @@ macro_rules! opaque_ref_type {
             where
                 D: serde::Deserializer<'de>,
             {
-                let value = String::deserialize(deserializer)?;
-                Self::new(value).map_err(serde::de::Error::custom)
+                Ok(Self(deserialize_token(deserializer, MAX_ID_BYTES)?))
             }
         }
     };
@@ -211,11 +207,33 @@ impl<'de> Deserialize<'de> for HandlerRef {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobTrigger {
     schema_version: u16,
     kind: TriggerKind,
+}
+
+impl<'de> Deserialize<'de> for JobTrigger {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawJobTrigger {
+            schema_version: u16,
+            kind: TriggerKind,
+        }
+
+        let raw = RawJobTrigger::deserialize(deserializer)?;
+        let trigger = Self {
+            schema_version: raw.schema_version,
+            kind: raw.kind,
+        };
+        trigger.validate().map_err(serde::de::Error::custom)?;
+        Ok(trigger)
+    }
 }
 
 impl JobTrigger {
@@ -335,7 +353,7 @@ pub enum ExecutionCondition {
     ExternalPower,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobConstraints {
     deadline: Option<TimestampMillis>,
@@ -344,6 +362,36 @@ pub struct JobConstraints {
     resource_class: ResourceClass,
     network_policy: NetworkPolicy,
     required_conditions: BTreeSet<ExecutionCondition>,
+}
+
+impl<'de> Deserialize<'de> for JobConstraints {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawJobConstraints {
+            deadline: Option<TimestampMillis>,
+            timeout: Option<DurationMillis>,
+            max_runtime: Option<DurationMillis>,
+            resource_class: ResourceClass,
+            network_policy: NetworkPolicy,
+            required_conditions: BTreeSet<ExecutionCondition>,
+        }
+
+        let raw = RawJobConstraints::deserialize(deserializer)?;
+        let constraints = Self {
+            deadline: raw.deadline,
+            timeout: raw.timeout,
+            max_runtime: raw.max_runtime,
+            resource_class: raw.resource_class,
+            network_policy: raw.network_policy,
+            required_conditions: raw.required_conditions,
+        };
+        constraints.validate().map_err(serde::de::Error::custom)?;
+        Ok(constraints)
+    }
 }
 
 impl Default for JobConstraints {
@@ -433,7 +481,7 @@ impl JobConstraints {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetryPolicy {
     max_attempts: u8,
@@ -442,6 +490,36 @@ pub struct RetryPolicy {
     multiplier_milli: u32,
     retryable: BTreeSet<JobFailureCode>,
     exhausted_action: RetryTerminalAction,
+}
+
+impl<'de> Deserialize<'de> for RetryPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawRetryPolicy {
+            max_attempts: u8,
+            initial_delay: DurationMillis,
+            max_delay: DurationMillis,
+            multiplier_milli: u32,
+            retryable: BTreeSet<JobFailureCode>,
+            exhausted_action: RetryTerminalAction,
+        }
+
+        let raw = RawRetryPolicy::deserialize(deserializer)?;
+        let policy = Self {
+            max_attempts: raw.max_attempts,
+            initial_delay: raw.initial_delay,
+            max_delay: raw.max_delay,
+            multiplier_milli: raw.multiplier_milli,
+            retryable: raw.retryable,
+            exhausted_action: raw.exhausted_action,
+        };
+        policy.validate().map_err(serde::de::Error::custom)?;
+        Ok(policy)
+    }
 }
 
 impl RetryPolicy {
@@ -889,6 +967,7 @@ struct RawJobRecord {
     constraints: JobConstraints,
     state: JobState,
     retry_policy: RetryPolicy,
+    #[serde(deserialize_with = "deserialize_dependencies")]
     dependencies: Vec<DependencyRef>,
     dependency_failure_policy: DependencyFailurePolicy,
     idempotency_key: Option<IdempotencyKey>,
@@ -1372,6 +1451,7 @@ struct PersistedJobRecordWire {
     constraints: JobConstraints,
     state: JobState,
     retry_policy: RetryPolicy,
+    #[serde(deserialize_with = "deserialize_dependencies")]
     dependencies: Vec<DependencyRef>,
     dependency_failure_policy: DependencyFailurePolicy,
     idempotency_key: Option<IdempotencyKey>,
@@ -1467,6 +1547,83 @@ fn validate_token(value: &str, max: usize, _label: &'static str) -> Result<(), C
         return Err(ConstraintError::InvalidIdentifier);
     }
     Ok(())
+}
+
+fn deserialize_token<'de, D>(deserializer: D, max: usize) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TokenVisitor {
+        max: usize,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for TokenVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a valid token of at most {} bytes", self.max)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            validate_token(value, self.max, "token").map_err(E::custom)?;
+            Ok(value.to_owned())
+        }
+
+        fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            self.visit_str(value)
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            validate_token(&value, self.max, "token").map_err(E::custom)?;
+            Ok(value)
+        }
+    }
+
+    deserializer.deserialize_str(TokenVisitor { max })
+}
+
+fn deserialize_dependencies<'de, D>(deserializer: D) -> Result<Vec<DependencyRef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct DependencyVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for DependencyVisitor {
+        type Value = Vec<DependencyRef>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a bounded sequence of dependency references")
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let capacity = sequence.size_hint().unwrap_or(0).min(MAX_DEPENDENCIES + 1);
+            let mut dependencies = Vec::with_capacity(capacity);
+            let mut count = 0usize;
+
+            while let Some(dependency) = sequence.next_element()? {
+                if count <= MAX_DEPENDENCIES {
+                    dependencies.push(dependency);
+                }
+                count = count.saturating_add(1);
+            }
+
+            Ok(dependencies)
+        }
+    }
+
+    deserializer.deserialize_seq(DependencyVisitor)
 }
 
 #[cfg(test)]
