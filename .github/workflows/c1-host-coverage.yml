@@ -19,7 +19,6 @@ jobs:
       contents: read
     env:
       CARGO_BUILD_JOBS: '2'
-      CARGO_TARGET_DIR: ${{ runner.temp }}/c1-coverage-target
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -32,6 +31,8 @@ jobs:
 
       - name: Measure C1, Files, Notes, owner-channel and Home-search Host tests
         shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/c1-coverage-target
         run: |
           set -euo pipefail
           coverage_dir="$GITHUB_WORKSPACE/out/coverage"
