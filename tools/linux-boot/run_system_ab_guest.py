@@ -29,6 +29,14 @@ PID1_STAGE_FAILURES = (
     ("nagi-init: release Identity recovery rejected (", "identity-recovery"),
     ("nagi-init: release Identity retirement unavailable (", "identity-retirement"),
 )
+# Fixed outer BootIdentityRecoveryError variants. LiveEffect is shared by
+# several operations, so its nested message cannot identify a trusted phase.
+IDENTITY_RECOVERY_KINDS = {
+    "Principal": "principal",
+    "Data": "data",
+    "Recovery": "identity-recovery",
+    "LiveEffect": "live-effect",
+}
 PID1_CHECKPOINTS = (
     ("nagi-init: devtmpfs mounted before service startup", "devtmpfs-mounted"),
     ("nagi-init: procfs/sysfs mount prerequisites verified before service startup (", "procfs-sysfs-verified"),
@@ -41,9 +49,10 @@ OOM = re.compile(r"out of memory|oom-kill|oom_reaper", re.IGNORECASE)
 class GuestStartupFailure(RuntimeError):
     """The serial log reported a startup failure or could not establish startup."""
 
-    def __init__(self, message: str, reason: str):
+    def __init__(self, message: str, reason: str, *, identity_recovery_kind: str | None = None):
         super().__init__(message)
         self.reason = reason
+        self.identity_recovery_kind = identity_recovery_kind
 
 
 class GuestExitedBeforeReady(RuntimeError):
@@ -79,9 +88,16 @@ def add_checkpoint(failure: Exception, serial_text: str) -> None:
 def startup_failure_for_line(line: str) -> GuestStartupFailure | None:
     for prefix, stage in PID1_STAGE_FAILURES:
         if line.startswith(prefix):
+            kind = None
+            if stage == "identity-recovery":
+                diagnostic = line[len(prefix):].rstrip("\r\n")
+                variant, separator, _ = diagnostic.partition("(")
+                if separator and diagnostic.endswith("))"):
+                    kind = IDENTITY_RECOVERY_KINDS.get(variant)
             return GuestStartupFailure(
                 f"System trial reported a Linux startup failure (pid1:{stage})",
                 f"pid1:{stage}",
+                identity_recovery_kind=kind,
             )
     for marker in FAILURE_MARKERS:
         if marker in line:
